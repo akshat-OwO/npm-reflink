@@ -57,144 +57,144 @@ See [Usage](docs/usage.md) for every command and environment variable.
 
 ## Benchmarks
 
-- **New worktree, warm cache:** 6× to 31× faster than npm, and faster than pnpm in every row.
-- **Cold, no lockfile** (a new project): 1.5× to 3.5× faster than npm, from [Resolution Prefetch](docs/how-it-works.md#resolution-prefetch). On macOS APFS it is faster than pnpm on every project.
-- **Cold, with a lockfile** (CI without a cache): up to 1.3× faster than `npm ci`, and faster than pnpm on `typescript` and `t3` on every filesystem.
+- **New worktree, warm cache:** 4.6× to 52× faster than npm, and faster than pnpm in 15 of 16 rows.
+- **Cold, no lockfile** (a new project): 1.7× to 3.7× faster than npm, from [Resolution Prefetch](docs/how-it-works.md#resolution-prefetch).
+- **Cold, with a lockfile** (CI without a cache): 1.1× to 2.0× faster than `npm ci`, and faster than pnpm on `vscode` on every filesystem.
 
 <!-- BENCH:START -->
-Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up `npm install` and `npm ci` alike: these tables use `npm install`, except the cold one, which uses `npm ci` as CI does; the full report has both. npm-reflink at `608aeec`; npm 11.21.3, pnpm 12.26.0, bun 1.4.5, node v26.14.0. Every install fetches from a recorded registry mirror over an emulated 50 ms, 200 Mbit/s link. Full tables, all six scenarios and the machines: [benchmark_2026-12-08_0525.md](benchmarks/benchmark_2026-12-08_0525.md).
+Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up `npm install` and `npm ci` alike: these tables use `npm install`, except the cold one, which uses `npm ci` as CI does; the full report has both. npm-reflink at `003311a`; npm 12.2.3, pnpm 12.30.1, bun 1.4.5, node v26.15.1. Every install fetches from a recorded registry mirror over an emulated 50 ms, 200 Mbit/s link. Full tables, all six scenarios and the machines: [benchmark_2026-12-20_1746.md](benchmarks/benchmark_2026-12-20_1746.md).
 
 **Fresh worktree, warm cache** (a new clone or worktree on a developer machine)
 
-| Project | Filesystem | npm install 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm install + **npm-reflink** |
+| Project | Filesystem | npm install 12.2.3 | pnpm 12.30.1 | bun 1.4.5 | npm install + **npm-reflink** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `typescript` | macOS APFS | 0.839 | 0.237 | **0.131** | 0.140 |
-| `typescript` | Linux Btrfs | 1.586 | 0.808 | **0.096** | 0.146 |
-| `typescript` | Linux XFS (reflink=1) | 1.878 | 0.233 | **0.044** | 0.119 |
-| `typescript` | Linux ext4 | 1.386 | 0.234 | **0.079** | 0.117 |
-| `t3` | macOS APFS | 2.311 | 0.290 | **0.195** | 0.213 |
-| `t3` | Linux Btrfs | 3.992 | 0.263 | **0.148** | 0.206 |
-| `t3` | Linux XFS (reflink=1) | 3.073 | 0.162 | **0.050** | 0.116 |
-| `t3` | Linux ext4 | 3.902 | 0.232 | **0.120** | 0.168 |
-| `vscode` | macOS APFS | 4.919 | 0.820 | 0.493 | **0.457** |
-| `vscode` | Linux Btrfs | 11.725 | 1.429 | **0.418** | 0.485 |
-| `vscode` | Linux XFS (reflink=1) | 12.243 | 0.547 | **0.109** | 0.398 |
-| `vscode` | Linux ext4 | 10.207 | 0.872 | **0.434** | 0.657 |
-| `gutenberg` | macOS APFS | 11.857 | 3.007 | 2.037 | **1.709** |
-| `gutenberg` | Linux Btrfs | 21.106 | 2.747 | **1.256** | 1.502 |
-| `gutenberg` | Linux XFS (reflink=1) | 18.418 | 1.800 | **0.451** | 1.405 |
-| `gutenberg` | Linux ext4 | 21.477 | 2.573 | **1.501** | 2.172 |
+| `typescript` | macOS APFS | 2.417 | 0.712 | 0.648 | **0.528** |
+| `typescript` | Linux Btrfs | 1.456 | 1.136 | **0.101** | 0.132 |
+| `typescript` | Linux ext4 | 1.498 | 0.120 | **0.038** | 0.143 |
+| `typescript` | Linux XFS (reflink=1) | 2.236 | 0.250 | **0.096** | 0.154 |
+| `t3` | macOS APFS | 5.802 | 0.570 | **0.343** | 0.348 |
+| `t3` | Linux Btrfs | 4.372 | 0.652 | **0.260** | 0.306 |
+| `t3` | Linux ext4 | 6.995 | 0.278 | **0.183** | 0.276 |
+| `t3` | Linux XFS (reflink=1) | 4.291 | 0.248 | **0.132** | 0.216 |
+| `vscode` | macOS APFS | 21.139 | 5.668 | **1.667** | 2.335 |
+| `vscode` | Linux Btrfs | 9.392 | 2.085 | **0.545** | 0.550 |
+| `vscode` | Linux ext4 | 10.500 | 0.938 | **0.373** | 0.382 |
+| `vscode` | Linux XFS (reflink=1) | 10.284 | 0.492 | **0.136** | 0.196 |
+| `gutenberg` | macOS APFS | 48.070 | 16.452 | **6.358** | 6.681 |
+| `gutenberg` | Linux Btrfs | 19.269 | 3.061 | 1.709 | **1.705** |
+| `gutenberg` | Linux ext4 | 21.043 | 1.492 | **0.537** | 0.864 |
+| `gutenberg` | Linux XFS (reflink=1) | 35.193 | 2.511 | **0.863** | 1.568 |
 
 **New disk per worktree, MiB** (`df` delta for one fresh worktree with a warm cache)
 
-| Project | Filesystem | npm install 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm install + npm-reflink |
+| Project | Filesystem | npm install 12.2.3 | pnpm 12.30.1 | bun 1.4.5 | npm install + npm-reflink |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `typescript` | macOS APFS | 158 | 4.9 | **3.3** | 3.4 |
-| `typescript` | Linux Btrfs | 181 | 6.1 | **3.9** | 4.0 |
-| `typescript` | Linux XFS (reflink=1) | 188 | 3.0 | **1.4** | 1.5 |
-| `typescript` | Linux ext4 | 185 | 11.6 | **6.1** | 6.7 |
-| `t3` | macOS APFS | 510 | 7.6 | 6.8 | **6.7** |
-| `t3` | Linux Btrfs | 515 | 8.4 | **7.5** | 7.6 |
-| `t3` | Linux XFS (reflink=1) | 530 | 2.7 | **2.2** | **2.2** |
-| `t3` | Linux ext4 | 554 | 16.3 | **13.3** | 15.9 |
-| `vscode` | macOS APFS | 1650 | 20.1 | **13.7** | 13.8 |
-| `vscode` | Linux Btrfs | 1736 | 26.9 | **16.0** | 18.5 |
-| `vscode` | Linux XFS (reflink=1) | 1757 | 11.0 | **4.9** | 5.9 |
-| `vscode` | Linux ext4 | 1994 | 223 | **24.0** | 174 |
-| `gutenberg` | macOS APFS | 1648 | 62.8 | 45.0 | **41.7** |
-| `gutenberg` | Linux Btrfs | 1594 | 86.7 | **55.0** | 66.3 |
-| `gutenberg` | Linux XFS (reflink=1) | 1671 | 35.2 | **15.7** | 20.4 |
-| `gutenberg` | Linux ext4 | 1903 | 190 | **91.5** | 147 |
+| `typescript` | macOS APFS | 157 | 4.2 | 2.8 | **2.7** |
+| `typescript` | Linux Btrfs | 181 | 6.1 | **3.8** | 3.9 |
+| `typescript` | Linux ext4 | 188 | 9.7 | **5.0** | 5.1 |
+| `typescript` | Linux XFS (reflink=1) | 187 | 2.9 | **1.5** | **1.5** |
+| `t3` | macOS APFS | 537 | 7.1 | **5.6** | 5.7 |
+| `t3` | Linux Btrfs | 516 | 8.4 | 7.5 | **7.4** |
+| `t3` | Linux ext4 | 525 | 8.3 | **5.9** | 12.4 |
+| `t3` | Linux XFS (reflink=1) | 528 | 2.6 | **2.2** | **2.2** |
+| `vscode` | macOS APFS | 1723 | 17.1 | 11.5 | **11.4** |
+| `vscode` | Linux Btrfs | 1729 | 26.8 | **15.8** | 16.4 |
+| `vscode` | Linux ext4 | 1755 | 215 | **19.5** | **19.5** |
+| `vscode` | Linux XFS (reflink=1) | 1755 | 9.0 | **4.4** | 4.6 |
+| `gutenberg` | macOS APFS | 1671 | 53.9 | 36.5 | **34.5** |
+| `gutenberg` | Linux Btrfs | 1581 | 87.6 | 55.1 | **54.4** |
+| `gutenberg` | Linux ext4 | 1702 | 166 | **81.7** | 91.9 |
+| `gutenberg` | Linux XFS (reflink=1) | 1662 | 27.6 | **12.5** | 14.4 |
 
 <details><summary><b>Cold install with a lockfile</b> (CI without a cache)</summary>
 
-| Project | Filesystem | npm ci 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm ci + **npm-reflink** |
+| Project | Filesystem | npm ci 12.2.3 | pnpm 12.30.1 | bun 1.4.5 | npm ci + **npm-reflink** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `typescript` | macOS APFS | 2.074 | 2.829 | **1.502** | 1.766 |
-| `typescript` | Linux Btrfs | 3.084 | 3.547 | **1.940** | 2.328 |
-| `typescript` | Linux XFS (reflink=1) | 2.712 | 2.921 | **1.928** | 2.246 |
-| `typescript` | Linux ext4 | 2.668 | 2.962 | **1.942** | 2.319 |
-| `t3` | macOS APFS | 5.909 | 7.485 | **5.644** | 5.866 |
-| `t3` | Linux Btrfs | 6.684 | 7.669 | **5.807** | 6.464 |
-| `t3` | Linux XFS (reflink=1) | 6.348 | 7.384 | **5.761** | 6.080 |
-| `t3` | Linux ext4 | 6.670 | 7.079 | **5.809** | 6.229 |
-| `vscode` | macOS APFS | 23.364 | 25.269 | **22.097** | 22.670 |
-| `vscode` | Linux Btrfs | 26.114 | 27.506 | **23.660** | 28.942 |
-| `vscode` | Linux XFS (reflink=1) | 26.214 | 28.829 | **23.514** | 24.379 |
-| `vscode` | Linux ext4 | 26.152 | 27.764 | **23.950** | 25.029 |
-| `gutenberg` | macOS APFS | 20.166 | 19.326 | **15.187** | 20.053 |
-| `gutenberg` | Linux Btrfs | 25.017 | 23.101 | **17.194** | 25.994 |
-| `gutenberg` | Linux XFS (reflink=1) | 24.670 | – | **15.896** | 22.376 |
-| `gutenberg` | Linux ext4 | 24.554 | 19.766 | **16.125** | 24.922 |
+| `typescript` | macOS APFS | 4.107 | 3.513 | **2.813** | 3.558 |
+| `typescript` | Linux Btrfs | 2.696 | **1.582** | 1.929 | 2.137 |
+| `typescript` | Linux ext4 | 2.742 | **1.614** | 2.009 | 2.144 |
+| `typescript` | Linux XFS (reflink=1) | 3.119 | **1.767** | 1.943 | 2.225 |
+| `t3` | macOS APFS | 7.740 | 8.548 | **6.159** | 6.742 |
+| `t3` | Linux Btrfs | 6.761 | 6.072 | **5.856** | 6.270 |
+| `t3` | Linux ext4 | 7.988 | 5.997 | **5.871** | 6.337 |
+| `t3` | Linux XFS (reflink=1) | 6.832 | 6.073 | **5.810** | 6.142 |
+| `vscode` | macOS APFS | 30.381 | 32.373 | **26.425** | 27.519 |
+| `vscode` | Linux Btrfs | 25.674 | 25.579 | **23.541** | 23.917 |
+| `vscode` | Linux ext4 | 25.891 | 25.621 | **23.458** | 23.891 |
+| `vscode` | Linux XFS (reflink=1) | 25.742 | 25.522 | **23.441** | 23.807 |
+| `gutenberg` | macOS APFS | 49.130 | 39.313 | **27.439** | 34.412 |
+| `gutenberg` | Linux Btrfs | 23.645 | 16.370 | **15.862** | 17.897 |
+| `gutenberg` | Linux ext4 | 24.876 | 16.747 | **16.008** | 18.060 |
+| `gutenberg` | Linux XFS (reflink=1) | 37.179 | 16.987 | **15.943** | 18.530 |
 
 </details>
 
 <details><summary><b>Install again, nothing changed</b> (running install again)</summary>
 
-| Project | Filesystem | npm install 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm install + **npm-reflink** |
+| Project | Filesystem | npm install 12.2.3 | pnpm 12.30.1 | bun 1.4.5 | npm install + **npm-reflink** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `typescript` | macOS APFS | 0.184 | 0.040 | **0.022** | 0.040 |
-| `typescript` | Linux Btrfs | 0.279 | 0.030 | **0.008** | 0.032 |
-| `typescript` | Linux XFS (reflink=1) | 0.304 | 0.081 | **0.011** | 0.055 |
-| `typescript` | Linux ext4 | 0.294 | 0.025 | **0.006** | 0.031 |
-| `t3` | macOS APFS | 0.160 | 0.028 | **0.018** | 0.033 |
-| `t3` | Linux Btrfs | 0.199 | 0.035 | **0.004** | 0.028 |
-| `t3` | Linux XFS (reflink=1) | 0.159 | 0.022 | **0.004** | 0.026 |
-| `t3` | Linux ext4 | 0.200 | 0.022 | **0.004** | 0.029 |
-| `vscode` | macOS APFS | 0.358 | **0.040** | 0.041 | 0.050 |
-| `vscode` | Linux Btrfs | 0.661 | 0.120 | **0.026** | 0.049 |
-| `vscode` | Linux XFS (reflink=1) | 0.515 | 0.073 | **0.021** | 0.055 |
-| `vscode` | Linux ext4 | 0.529 | 0.044 | **0.025** | 0.054 |
-| `gutenberg` | macOS APFS | 5.731 | 0.455 | **0.096** | 0.209 |
-| `gutenberg` | Linux Btrfs | 8.460 | 0.526 | **0.104** | 0.233 |
-| `gutenberg` | Linux XFS (reflink=1) | 9.365 | 0.419 | **0.089** | 0.237 |
-| `gutenberg` | Linux ext4 | 9.587 | 0.548 | **0.111** | 0.271 |
+| `typescript` | macOS APFS | 0.498 | 0.067 | **0.035** | 0.089 |
+| `typescript` | Linux Btrfs | 0.304 | 0.033 | **0.007** | 0.036 |
+| `typescript` | Linux ext4 | 0.307 | 0.035 | **0.007** | 0.037 |
+| `typescript` | Linux XFS (reflink=1) | 0.402 | 0.041 | **0.012** | 0.049 |
+| `t3` | macOS APFS | 0.382 | 0.044 | **0.022** | 0.066 |
+| `t3` | Linux Btrfs | 0.238 | 0.029 | **0.006** | 0.037 |
+| `t3` | Linux ext4 | 0.388 | 0.046 | **0.009** | 0.056 |
+| `t3` | Linux XFS (reflink=1) | 0.238 | 0.030 | **0.007** | 0.038 |
+| `vscode` | macOS APFS | 1.274 | **0.348** | 0.768 | 0.452 |
+| `vscode` | Linux Btrfs | 0.663 | 0.075 | **0.029** | 0.065 |
+| `vscode` | Linux ext4 | 0.647 | 0.080 | **0.021** | 0.058 |
+| `vscode` | Linux XFS (reflink=1) | 0.641 | 0.066 | **0.022** | 0.052 |
+| `gutenberg` | macOS APFS | 22.407 | 2.654 | **1.117** | 2.267 |
+| `gutenberg` | Linux Btrfs | 9.308 | 0.520 | **0.120** | 0.278 |
+| `gutenberg` | Linux ext4 | 11.518 | 0.583 | **0.129** | 0.253 |
+| `gutenberg` | Linux XFS (reflink=1) | 15.662 | 0.871 | **0.174** | 0.383 |
 
 </details>
 
 <details><summary><b>Add dependencies to an installed project</b> (new dependencies in `package.json`, then `npm install`)</summary>
 
-| Project | Filesystem | npm install 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm install + **npm-reflink** |
+| Project | Filesystem | npm install 12.2.3 | pnpm 12.30.1 | bun 1.4.5 | npm install + **npm-reflink** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `typescript` | macOS APFS | 1.069 | 0.226 | **0.122** | 0.310 |
-| `typescript` | Linux Btrfs | 1.071 | 0.424 | **0.060** | 0.493 |
-| `typescript` | Linux XFS (reflink=1) | 2.053 | 1.810 | **0.247** | 1.460 |
-| `typescript` | Linux ext4 | 1.363 | 0.249 | **0.094** | 0.486 |
-| `t3` | macOS APFS | 0.707 | 0.185 | **0.098** | 0.283 |
-| `t3` | Linux Btrfs | 1.541 | 0.292 | **0.075** | 0.390 |
-| `t3` | Linux XFS (reflink=1) | 0.865 | 0.291 | **0.057** | 0.469 |
-| `t3` | Linux ext4 | 1.288 | 0.200 | **0.067** | 0.384 |
-| `vscode` | macOS APFS | 0.953 | 0.339 | **0.265** | 0.513 |
-| `vscode` | Linux Btrfs | 1.862 | 0.831 | **0.129** | 0.921 |
-| `vscode` | Linux XFS (reflink=1) | 2.332 | 1.325 | **0.164** | 1.152 |
-| `vscode` | Linux ext4 | 1.707 | 0.659 | **0.145** | 0.906 |
-| `gutenberg` | macOS APFS | 8.006 | 1.723 | **0.202** | 6.600 |
-| `gutenberg` | Linux Btrfs | 12.298 | 3.195 | **0.196** | 9.568 |
-| `gutenberg` | Linux XFS (reflink=1) | 15.047 | 3.243 | **0.115** | 8.406 |
-| `gutenberg` | Linux ext4 | 12.794 | 3.123 | **0.190** | 9.517 |
+| `typescript` | macOS APFS | 3.298 | 0.795 | **0.400** | 1.443 |
+| `typescript` | Linux Btrfs | 1.170 | 0.378 | **0.078** | 0.456 |
+| `typescript` | Linux ext4 | 1.168 | 0.380 | **0.052** | 0.428 |
+| `typescript` | Linux XFS (reflink=1) | 1.968 | 0.501 | **0.101** | 0.644 |
+| `t3` | macOS APFS | 1.638 | 0.702 | **0.137** | 0.463 |
+| `t3` | Linux Btrfs | 1.201 | 0.491 | **0.110** | 0.432 |
+| `t3` | Linux ext4 | 2.028 | 0.570 | **0.104** | 0.666 |
+| `t3` | Linux XFS (reflink=1) | 1.237 | 0.466 | **0.072** | 0.427 |
+| `vscode` | macOS APFS | 4.246 | 1.123 | **0.910** | 1.204 |
+| `vscode` | Linux Btrfs | 2.018 | 0.609 | **0.167** | 0.700 |
+| `vscode` | Linux ext4 | 1.659 | 0.695 | **0.075** | 0.682 |
+| `vscode` | Linux XFS (reflink=1) | 1.636 | 0.668 | **0.061** | 0.668 |
+| `gutenberg` | macOS APFS | 25.797 | 8.371 | **0.485** | 3.301 |
+| `gutenberg` | Linux Btrfs | 11.076 | 3.342 | **0.270** | 1.875 |
+| `gutenberg` | Linux ext4 | 13.612 | 4.791 | **0.178** | 2.038 |
+| `gutenberg` | Linux XFS (reflink=1) | 20.808 | 4.879 | **0.283** | 3.235 |
 
 </details>
 
 <details><summary><b>Cold install without a lockfile</b> (a new project)</summary>
 
-| Project | Filesystem | npm install 11.21.3 | pnpm 12.26.0 | bun 1.4.5 | npm install + **npm-reflink** |
+| Project | Filesystem | npm install 12.2.3 | pnpm 12.30.1 | bun 1.4.5 | npm install + **npm-reflink** |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `typescript` | macOS APFS | 10.662 | 4.746 | **3.128** | 3.719 |
-| `typescript` | Linux Btrfs | 14.221 | 4.911 | **3.150** | 4.455 |
-| `typescript` | Linux XFS (reflink=1) | 14.864 | 5.054 | **3.254** | 4.264 |
-| `typescript` | Linux ext4 | 14.178 | 4.636 | **3.143** | 4.127 |
-| `t3` | macOS APFS | 11.360 | 8.503 | **6.984** | 7.832 |
-| `t3` | Linux Btrfs | 14.042 | 8.107 | **7.155** | 8.170 |
-| `t3` | Linux XFS (reflink=1) | 14.020 | 8.634 | **7.021** | 8.012 |
-| `t3` | Linux ext4 | 15.331 | 8.227 | **7.125** | 8.353 |
-| `vscode` | macOS APFS | 48.174 | 26.571 | **25.981** | 26.418 |
-| `vscode` | Linux Btrfs | 62.511 | 29.517 | **29.347** | 29.748 |
-| `vscode` | Linux XFS (reflink=1) | 61.414 | 29.416 | **27.436** | 31.313 |
-| `vscode` | Linux ext4 | 61.497 | 28.478 | **28.131** | 28.997 |
-| `gutenberg` | macOS APFS | 60.288 | 30.704 | **21.380** | 27.539 |
-| `gutenberg` | Linux Btrfs | 109.386 | 29.981 | **21.571** | 35.320 |
-| `gutenberg` | Linux XFS (reflink=1) | 86.880 | 28.127 | **21.336** | 33.107 |
-| `gutenberg` | Linux ext4 | 85.010 | 27.589 | **21.791** | 35.333 |
+| `typescript` | macOS APFS | 21.051 | 5.330 | **4.077** | 6.127 |
+| `typescript` | Linux Btrfs | 14.081 | 3.185 | **3.180** | 3.948 |
+| `typescript` | Linux ext4 | 14.422 | 3.298 | **3.099** | 3.928 |
+| `typescript` | Linux XFS (reflink=1) | 15.000 | 3.407 | **3.185** | 4.541 |
+| `t3` | macOS APFS | 21.180 | 10.195 | **7.820** | 10.696 |
+| `t3` | Linux Btrfs | 14.081 | 7.992 | **7.255** | 8.351 |
+| `t3` | Linux ext4 | 16.843 | 7.549 | **7.188** | 8.622 |
+| `t3` | Linux XFS (reflink=1) | 14.514 | 7.438 | **7.129** | 8.387 |
+| `vscode` | macOS APFS | 76.909 | **31.177** | 31.913 | 35.837 |
+| `vscode` | Linux Btrfs | 58.908 | 27.794 | **27.579** | 28.273 |
+| `vscode` | Linux ext4 | 59.452 | 27.439 | **27.111** | 28.320 |
+| `vscode` | Linux XFS (reflink=1) | 59.761 | 27.291 | **27.092** | 28.181 |
+| `gutenberg` | macOS APFS | 141.331 | 56.647 | **36.386** | 48.157 |
+| `gutenberg` | Linux Btrfs | 82.321 | 23.700 | **20.939** | 25.519 |
+| `gutenberg` | Linux ext4 | 83.844 | 22.597 | **20.127** | 25.880 |
+| `gutenberg` | Linux XFS (reflink=1) | 100.908 | 23.970 | **20.690** | 28.574 |
 
 </details>
 <!-- BENCH:END -->
