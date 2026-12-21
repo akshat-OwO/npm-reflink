@@ -117,7 +117,7 @@ async function finishFastPath(h, f, api, served = null) {
       }
       const isBuilt = (item) =>
         Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
-      const scriptsToRun = scriptPlan.filter((item) => !isBuilt(item)).length;
+      let scriptsToRun = scriptPlan.filter((item) => !isBuilt(item)).length;
       let scriptsRan = 0;
       let scriptsDone = 0;
       if (ui && scriptsToRun > 0) {
@@ -151,12 +151,13 @@ async function finishFastPath(h, f, api, served = null) {
           const { code, signal } = scriptErr || {};
           log.info('run', pkg._id, item.event, { code, signal });
           throw scriptErr;
+        } finally {
+          scriptsDone += 1;
+          if (ui) {
+            ui.update({ done: scriptsDone });
+          }
         }
         log.info('run', pkg._id, item.event, { code: ran && ran.code, signal: ran && ran.signal });
-        scriptsDone += 1;
-        if (ui) {
-          ui.update({ done: scriptsDone });
-        }
       };
       try {
         await runPlannedScripts(scriptPlan, binPhases, {
@@ -167,6 +168,12 @@ async function finishFastPath(h, f, api, served = null) {
             linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations),
           saveBuilds: buildCache ? (skip) => buildCache.save(skip) : null,
           run: runDependencyScript,
+          onSkipped: () => {
+            scriptsToRun -= 1;
+            if (ui) {
+              ui.update({ total: scriptsToRun });
+            }
+          },
           onOptionalFailure: (item, scriptErr) => {
             debugLog(
               `optional script failed (${item.location} ${item.event}):` +

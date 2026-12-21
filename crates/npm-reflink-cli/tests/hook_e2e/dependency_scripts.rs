@@ -201,12 +201,16 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
             "expected Fast-Path done: {}",
             stderr_str(&h_out)
         );
-        let parallel = std::thread::available_parallelism().map_or(1, |n| n.get()) > 2;
         for name in ["good-dep", "pair-dep"] {
+            let rel = format!("node_modules/{name}/meet.txt");
+            let vanilla_meet = fs::read_to_string(v_opt.path().join(&rel)).unwrap();
+            let hooked_meet = fs::read_to_string(h_opt.path().join(&rel)).unwrap();
+            assert_ne!(
+                vanilla_meet, "alone",
+                "{name}: npm itself ran the pair apart"
+            );
             assert_eq!(
-                fs::read_to_string(h_opt.path().join(format!("node_modules/{name}/meet.txt")))
-                    .unwrap(),
-                if parallel { "met" } else { "serial" },
+                hooked_meet, vanilla_meet,
                 "{name}: scripts of one phase must run concurrently, as npm runs them"
             );
         }

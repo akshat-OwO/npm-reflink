@@ -57,6 +57,7 @@ const harness = (scripts, opts = {}) => {
       log.push('save');
     },
     run,
+    onSkipped: (item) => log.push(`skip ${item.event} ${item.location}`),
     onOptionalFailure: (item) => {
       log.push(`optional ${item.location}`);
       for (const loc of item.optionalRemovePaths) {
@@ -120,11 +121,13 @@ const main = async () => {
         'start install node_modules/o',
         'end install node_modules/o',
         'optional node_modules/o',
+        'skip install node_modules/o-child',
+        'skip postinstall node_modules/o',
         'start postinstall node_modules/z',
         'end postinstall node_modules/z',
         'save',
       ],
-      'case optional: a failed optional script skips its set in this and later phases',
+      'case optional: a failed optional script skips its set in this and later phases, reported',
     );
     assert.deepEqual(h.saves, [['node_modules/o', 'node_modules/o-child']], 'case optional');
   }
