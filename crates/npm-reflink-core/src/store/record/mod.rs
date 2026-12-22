@@ -21,6 +21,7 @@ pub type ContentHash = [u8; CONTENT_HASH_LEN];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {
     Ingested,
+    Built,
     Adopted,
 }
 
@@ -135,6 +136,13 @@ impl EntryRecord {
             provenance,
             paths,
         })
+    }
+
+    pub(super) fn read(path: &Path) -> Option<Self> {
+        match format::decode(&fs::read(path).ok()?) {
+            format::Decoded::Record(record) => Some(record),
+            format::Decoded::NewerFormat | format::Decoded::Torn => None,
+        }
     }
 
     pub(super) fn with_modes_of(mut self, kind: EntryKind) -> Self {

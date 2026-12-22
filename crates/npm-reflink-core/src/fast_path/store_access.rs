@@ -9,7 +9,7 @@ use std::{
 use rayon::prelude::*;
 
 use crate::{
-    cacache::{CacacheBridge, sha1_content_path},
+    cacache::CacacheBridge,
     eligibility::{Plan, PlannedNodeKind},
     fast_path::{options::FastPathOptions, result::FastPathError},
     integrity_lookup::Sha1Digest,
@@ -48,11 +48,8 @@ pub(crate) fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, 
     Ok(set.into_iter().collect())
 }
 
-pub(crate) fn collect_sha1_aliases(
-    plan: &Plan,
-    cacache_dir: &std::path::Path,
-) -> BTreeMap<Integrity, PathBuf> {
-    let mut aliases = BTreeMap::new();
+pub(crate) fn collect_sha1s(plan: &Plan) -> BTreeMap<Integrity, Sha1Digest> {
+    let mut found = BTreeMap::new();
     for node in &plan.nodes {
         if let PlannedNodeKind::Package {
             integrity,
@@ -62,10 +59,10 @@ pub(crate) fn collect_sha1_aliases(
             && let Some(sha1) = derived.sha1.as_deref().and_then(Sha1Digest::parse_sri_only)
             && let Ok(integrity) = Integrity::parse(integrity)
         {
-            aliases.insert(integrity, sha1_content_path(cacache_dir, &sha1.0));
+            found.insert(integrity, sha1);
         }
     }
-    aliases
+    found
 }
 
 pub(crate) fn resolve_store_root_for_opts(

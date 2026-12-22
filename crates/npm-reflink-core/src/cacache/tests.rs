@@ -4,7 +4,7 @@ use flate2::{Compression, write::GzEncoder};
 use tempfile::TempDir;
 
 use super::*;
-use crate::store::STAGING_PREFIX;
+use crate::{integrity_lookup::Sha1Digest, store::STAGING_PREFIX};
 
 struct TestEnv {
     store_temp: TempDir,
@@ -181,7 +181,30 @@ fn index_bucket_paths_match_npm_and_sha1_blobs_bridge_by_sha512() {
         .ensure_all_with_aliases(&[integrity], &aliases)
         .unwrap();
     assert_eq!(report.bridged, vec![integrity]);
-    assert!(fx.store.lookup(&integrity).is_some());
+    let entry = fx.store.lookup(&integrity).unwrap();
+
+    make_writable_recursive(entry.path()).unwrap();
+    fs::write(entry.path().join("package.json"), "").unwrap();
+    fs::remove_file(fx.store.entry_record_path(&integrity, entry.kind())).unwrap();
+    let used = UsedEntries {
+        store_root: fx.store.root().to_path_buf(),
+        cacache_dir: fx.bridge.cacache_dir().to_path_buf(),
+        entries: BTreeMap::from([((entry.kind(), integrity), Some(Sha1Digest(sha1)))]),
+    };
+    let listed = parse_used_entries(&used.render());
+    assert_eq!(listed, used.entries);
+    let now = std::time::SystemTime::now();
+    let install = InstallUse {
+        project: Path::new("/app"),
+        started: now,
+        finished: now,
+    };
+    fx.bridge.check_used(&listed, &install).unwrap();
+    assert_eq!(
+        fs::read_to_string(entry.path().join("package.json")).unwrap(),
+        r#"{"name":"a"}"#,
+        "the tarball npm keeps under its SHA-1 proves the entry wrong"
+    );
 
     let other = Integrity::from_sha512_bytes([3; 64]);
     assert_eq!(

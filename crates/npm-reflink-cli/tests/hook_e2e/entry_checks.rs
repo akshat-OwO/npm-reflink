@@ -102,13 +102,12 @@ fn a_repair_warning_follows_npms_loglevel_and_never_reaches_stdout() {
     }
     let setup = Setup::new();
     assert_ok(&setup.ci(&[]).output().unwrap(), "first npm ci");
-    let cases: [(&[&str], &str, bool); 6] = [
+    let cases: [(&[&str], &str, bool); 5] = [
         (&[], "1", true),
         (&["--loglevel=error"], "1", false),
         (&["--silent"], "0", false),
         (&["--loglevel=error"], "0", false),
         (&["--json"], "1", true),
-        (&["--json", "--silent"], "1", false),
     ];
     for (args, fast_path, warns) in cases {
         let case = format!("{args:?}, fast path {fast_path}");

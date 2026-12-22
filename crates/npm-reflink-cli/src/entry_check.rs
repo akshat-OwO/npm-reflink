@@ -2,11 +2,11 @@ use std::{
     io::{self, Read as _, Seek as _, Write as _},
     path::Path,
     process::{ExitCode, Stdio},
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use npm_reflink_core::{
-    cacache::{CacacheBridge, UsedEntries, parse_used_entries},
+    cacache::{CacacheBridge, InstallUse, UsedEntries, parse_used_entries},
     store::Store,
 };
 use npm_reflink_fs::Materializer;
@@ -16,7 +16,7 @@ use crate::{cli::CheckEntriesArgs, detached::detached_command, stdio::errln};
 const TEST_WAIT_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
 
 pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
-    let used_before = SystemTime::now();
+    let finished = SystemTime::now();
     npm_reflink_fs::run_in_background();
     let mut listed = String::new();
     if let Err(err) = io::stdin().read_to_string(&mut listed) {
@@ -28,7 +28,14 @@ pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     }
     let store = Store::with_copier(&args.store_dir, Materializer::new());
     let bridge = CacacheBridge::new(store, &args.cacache_dir);
-    match bridge.check_used(&parse_used_entries(&listed), &args.project, used_before) {
+    let install = InstallUse {
+        project: &args.project,
+        started: UNIX_EPOCH
+            .checked_add(Duration::from_secs(args.started))
+            .unwrap_or(UNIX_EPOCH),
+        finished,
+    };
+    match bridge.check_used(&parse_used_entries(&listed), &install) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             errln!("npm-reflink check-entries: {err}");
@@ -40,6 +47,7 @@ pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
 pub(crate) fn spawn_entry_check(
     used: &UsedEntries,
     project: &Path,
+    started: SystemTime,
     after_pid: Option<u32>,
 ) -> io::Result<()> {
     let mut listed = tempfile::tempfile()?;
@@ -51,6 +59,13 @@ pub(crate) fn spawn_entry_check(
         .arg(cacache_dir)
         .arg("--project")
         .arg(project)
+        .arg("--started")
+        .arg(
+            started
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs())
+                .to_string(),
+        )
         .stdin(Stdio::from(listed));
     if cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some() {
         return cmd.status().map(drop);
@@ -73,7 +88,7 @@ pub(crate) fn npm_pid() -> Option<u32> {
 
 #[cfg(unix)]
 fn wait_for_exit(pid: u32) {
-    use std::{thread, time::Duration};
+    use std::thread;
 
     use rustix::process::{Pid, test_kill_process};
 

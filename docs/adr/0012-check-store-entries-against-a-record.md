@@ -8,7 +8,7 @@ Ingestion now writes an Entry Record beside each Store Entry. After an install, 
 
 - **Place.** `<shard>/<rest of the SHA-512>.record`, next to the entry. Older builds, their `gc` included, read only directories there, so they skip it. Inside the entry it would be cloned into `node_modules`.
 - **Contents.** A magic number and format version, the entry's SHA-512, a provenance, then each path in the order a sorted directory walk finds it: directories with their mode, files with mode, size, mtime and BLAKE3 hash, symlinks with their target. A BLAKE3 checksum ends the file. The format is binary because a path can hold any byte.
-- **Provenance.** `Ingested` means the hashes come from what npm-reflink wrote, or from a comparison with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
+- **Provenance.** `Built` marks a Built Store Entry, whose contents only its scripts can reproduce. `Ingested` means the hashes come from what npm-reflink wrote, or from a comparison with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
 - **Hashes come from the source, not from the disk.** Unpacking a tarball hashes each file's bytes as it writes them. An entry that is copied from a folder is hashed after the copy. A migrated entry takes over the source entry's record, sizes and mtimes included, so copying a damaged entry never makes it look sound.
 - **Order.** The record is renamed into place before the entry. An entry with no record therefore comes from an older build. A record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
 
@@ -20,6 +20,9 @@ Work that needs to know what an entry must contain can build on this: distrustin
 - `ctime` isn't used: each hardlink into a project changes it.
 - Wrong modes are put back when nothing else links to the file. If a project shares the inode, putting them back would change that project's file, so the entry counts as damaged and is replaced.
 - Setting aside renames the entry to a staging name and deletes it. If the renamed directory isn't the one that was checked, another process has replaced it, and it is put back.
+- Finding damage also drops every Built Store Entry, because a build made from the damaged files has a sound record of its own and the build key can't tell. A check drops them too when `v2/repairs` shows that another check repaired an entry its install used while that install ran. The scripts then run once more: a miss beats a wrong hit.
+- When a damaged writable entry was migrated from a read-only one, both are checked, or the next install would copy the damage again.
+- An error while reading or unpacking the tarball in npm's cache leaves an entry without a record as it is. Only a missing or corrupt tarball makes the entry `Adopted`. The tarball is also looked up under the lockfile's SHA-1.
 - The check doesn't take the Store Lock, so `gc` never reports the store as busy because of it. A concurrent install that loses an entry to it falls back to npm before `node_modules` changes.
 
 ## When it runs: after npm exits
@@ -40,10 +43,11 @@ The first version checked every entry before Materialization. The `Benchmark` wo
 
 So no path waits for the check:
 
-- **Fast-Path Install.** The binary starts `npm-reflink check-entries` in its own process group with the list of entries the install used. It waits for npm to exit, so it takes no CPU from install scripts.
-- **Extract Hook, and builds restored from the Build Cache.** The worker notes each entry it uses, and checks them once npm closes its stdin.
-
-One check runs at a time, on one thread. Entries the same process ingested are skipped. A damaged entry is set aside and built again from npm's cache. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install finds it missing and fetches, builds or prepares it. That install also prints which package was damaged and which project used it.
+- A Fast-Path Install starts `npm-reflink check-entries` with the list of entries it used, also when the run falls back or fails. The Extract Hook's worker does the same once npm closes its stdin.
+- The process has its own process group and no descriptor of npm's, so nothing that waits for npm's group, output or terminal waits for the check. It waits for npm to exit and lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
+- One check runs at a time, on one thread. A sound entry's record gets the time its check began as its mtime, and a check skips entries that another check covered after its own install used them, so checks of quick successive installs don't add up.
+- Entries the same process ingested are skipped.
+- A damaged entry is renamed aside, then logged and noted for the next install, then deleted and built again from npm's cache. A check killed at any of these steps leaves the entry missing, not damaged, and the notice in place. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install fetches, builds or prepares it.
 
 **This leaves the first install uncovered.** An install that uses a damaged entry installs the damage, where plain npm would have recovered. Only the installs after its check get a sound copy. [Checking Store Entries](../how-it-works.md#checking-store-entries) lists this and the other gaps.
 

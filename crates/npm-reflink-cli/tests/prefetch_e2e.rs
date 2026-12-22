@@ -401,7 +401,7 @@ fn partial_cache_prefetches_only_missing_packages() {
             let warning = format!(
                 "npm warn npm-reflink discarded a damaged Package Store copy of {package}: \
                  `index.js` changed size. The last install in {} used it, so run `npm ci` there\n",
-                again.display()
+                fs::canonicalize(&again).unwrap().display()
             );
             assert_eq!(log.matches(&warning).count(), 1, "{log}");
         }

@@ -30,6 +30,7 @@ impl Worker {
             .arg(store)
             .arg("--cacache-dir")
             .arg(cacache)
+            .env(WAIT_FOR_ENTRY_CHECK_ENV, "1")
             .env_remove("NPM_REFLINK_DEBUG");
         let mut child = cmd
             .stdin(Stdio::piped())

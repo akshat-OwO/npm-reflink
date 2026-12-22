@@ -12,7 +12,8 @@ use std::{
 use common::*;
 use tempfile::TempDir;
 
-#[cfg(all(test, unix, debug_assertions))]
+#[cfg(test)]
+#[cfg(all(unix, debug_assertions))]
 mod entry_checks;
 
 #[cfg(test)]

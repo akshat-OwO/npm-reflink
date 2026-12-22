@@ -139,7 +139,7 @@ mod blob;
 use blob::VerifiedBlob;
 
 mod used;
-pub use used::{UsedEntries, parse_used_entries};
+pub use used::{InstallUse, UsedEntries, parse_used_entries};
 
 mod bridge;
 pub use bridge::CacacheBridge;

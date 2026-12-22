@@ -5,6 +5,7 @@ const FORMAT_VERSION: u8 = 1;
 const CHECKSUM_LEN: usize = 32;
 
 const INGESTED: u8 = b'I';
+const BUILT: u8 = b'B';
 const ADOPTED: u8 = b'A';
 
 const DIR: u8 = b'd';
@@ -24,6 +25,7 @@ pub(super) fn encode(record: &EntryRecord) -> io::Result<Vec<u8>> {
     out.extend_from_slice(record.integrity.as_bytes());
     out.push(match record.provenance {
         Provenance::Ingested => INGESTED,
+        Provenance::Built => BUILT,
         Provenance::Adopted => ADOPTED,
     });
     push_len(&mut out, record.paths.len())?;
@@ -87,6 +89,7 @@ impl Fields<'_> {
         let integrity = Integrity::from_sha512_bytes(self.array::<SHA512_DIGEST_LEN>()?);
         let provenance = match self.array::<1>()? {
             [INGESTED] => Provenance::Ingested,
+            [BUILT] => Provenance::Built,
             [ADOPTED] => Provenance::Adopted,
             _ => return None,
         };

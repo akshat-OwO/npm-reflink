@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::*;
+use super::{entry_check::UnpackTarball, *};
 
 const INTEGRITY: Integrity = Integrity::from_sha512_bytes([0x42; 64]);
 
@@ -25,8 +25,12 @@ fn fill(staging: &Path) -> io::Result<()> {
     fs::write(staging.join("lib/index.js"), "module.exports = 1;\n")
 }
 
-fn unpack(staging: &Path, _hashes: &mut ContentHashes) -> io::Result<()> {
-    fill(staging)
+fn cached(staging: &Path, _hashes: &mut ContentHashes) -> io::Result<bool> {
+    fill(staging).map(|()| true)
+}
+
+fn not_cached(_staging: &Path, _hashes: &mut ContentHashes) -> io::Result<bool> {
+    Ok(false)
 }
 
 fn edit(path: &Path, contents: &str) {
@@ -66,9 +70,7 @@ fn used_now() -> Use<'static> {
 fn after_check(dir: &tempfile::TempDir, kind: EntryKind) -> Option<EntryKind> {
     let store = open(dir, kind);
     store
-        .check_entry(&INTEGRITY, kind, &used_now(), || {
-            None::<fn(&Path, &mut ContentHashes) -> _>
-        })
+        .check_entry(&INTEGRITY, kind, &used_now(), &not_cached)
         .unwrap();
     store.lookup(&INTEGRITY).map(|entry| entry.kind())
 }
@@ -209,10 +211,12 @@ fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_w
             }
 
             let store = open(&dir, kind);
+            let unpack: UnpackTarball<'_> = match tarball {
+                Tarball::Cached => &cached,
+                Tarball::Gone => &not_cached,
+            };
             store
-                .check_entry(&INTEGRITY, kind, &used_now(), || {
-                    (tarball == Tarball::Cached).then_some(unpack)
-                })
+                .check_entry(&INTEGRITY, kind, &used_now(), unpack)
                 .unwrap();
 
             assert_eq!(after_check(&dir, kind), Some(kind), "{case}");
@@ -250,17 +254,89 @@ fn migrating_an_entry_carries_its_record_over_damage_included() {
         }
         let migrated = open(&dir, EntryKind::Writable).migrate(&entry).unwrap();
         assert_eq!(migrated.kind(), EntryKind::Writable);
-        let expected = if damaged && cfg!(unix) {
-            EntryKind::ReadOnly
-        } else {
-            EntryKind::Writable
-        };
+        let sound = (!damaged || cfg!(not(unix))).then_some(EntryKind::Writable);
         assert_eq!(
             after_check(&dir, EntryKind::Writable),
-            Some(expected),
-            "damaged={damaged}: a damaged copy is set aside, and the check of the read-only entry \
-             finds the original"
+            sound,
+            "damaged={damaged}: neither the copy nor its damaged original survives"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_damaged_migrated_entry_is_rebuilt_in_place_of_the_original_it_was_copied_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = open(&dir, EntryKind::ReadOnly)
+        .ingest_with(&INTEGRITY, fill)
+        .unwrap();
+    make_writable(&original.path().join("lib"));
+    edit(&original.path().join("lib/index.js"), "");
+    let store = open(&dir, EntryKind::Writable);
+    store.migrate(&original).unwrap();
+    store
+        .check_entry(&INTEGRITY, EntryKind::Writable, &used_now(), &cached)
+        .unwrap();
+    let entry = store.lookup(&INTEGRITY).unwrap();
+    assert_eq!(entry.kind(), EntryKind::Writable);
+    assert_eq!(
+        fs::read_to_string(entry.path().join("lib/index.js")).unwrap(),
+        "module.exports = 1;\n"
+    );
+}
+
+#[test]
+fn an_unrecorded_entry_is_not_adopted_while_its_tarball_cannot_be_read() {
+    for (case, dir, kind) in stores() {
+        let store = open(&dir, kind);
+        store.ingest_with(&INTEGRITY, fill).unwrap();
+        fs::remove_file(store.entry_record_path(&INTEGRITY, kind)).unwrap();
+        for unreadable in [
+            (&|_: &Path, _: &mut ContentHashes| Err(io::ErrorKind::PermissionDenied.into()))
+                as UnpackTarball<'_>,
+            &|staging, _| {
+                fill(staging)?;
+                Err(io::ErrorKind::StorageFull.into())
+            },
+        ] {
+            assert!(
+                store
+                    .check_entry(&INTEGRITY, kind, &used_now(), unreadable)
+                    .is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                store.entry_record(&INTEGRITY, kind),
+                RecordState::Absent,
+                "{case}"
+            );
+            assert!(store.lookup(&INTEGRITY).is_some(), "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn builds_are_dropped_when_an_entry_the_install_used_turns_out_damaged() {
+    const BUILD: Integrity = Integrity::from_sha512_bytes([0x24; 64]);
+    const OTHER: Integrity = Integrity::from_sha512_bytes([0x99; 64]);
+    for (case, dir, kind) in stores() {
+        let started = SystemTime::now();
+        let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+        make_writable(&entry.path().join("lib"));
+        edit(&entry.path().join("lib/index.js"), "");
+        open(&dir, kind).ingest_build(&BUILD, fill).unwrap();
+        open(&dir, kind).ingest_with(&OTHER, fill).unwrap();
+        assert_eq!(after_check(&dir, kind), None, "{case}");
+
+        let store = open(&dir, kind);
+        let later = SystemTime::now() + Duration::from_secs(5);
+        store.drop_builds_made_from_damage([&(kind, OTHER)], started);
+        store.drop_builds_made_from_damage([&(kind, INTEGRITY)], later);
+        assert!(store.lookup(&BUILD).is_some(), "{case}: unrelated installs");
+        store.drop_builds_made_from_damage([&(kind, INTEGRITY)], started);
+        assert!(store.lookup(&BUILD).is_none(), "{case}");
+        assert!(store.lookup(&OTHER).is_some(), "{case}");
     }
 }
 
@@ -298,14 +374,13 @@ fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_insta
     edit(&entry.path().join("lib/index.js"), "");
 
     let store = open(&dir, kind);
-    let no_tarball = || None::<fn(&Path, &mut ContentHashes) -> _>;
     store
-        .check_entry(&INTEGRITY, kind, &earlier, no_tarball)
+        .check_entry(&INTEGRITY, kind, &earlier, &not_cached)
         .unwrap();
     assert!(store.lookup(&INTEGRITY).is_some());
     std::thread::sleep(Duration::from_millis(20));
     store
-        .check_entry(&INTEGRITY, kind, &used_now(), no_tarball)
+        .check_entry(&INTEGRITY, kind, &used_now(), &not_cached)
         .unwrap();
     assert!(store.lookup(&INTEGRITY).is_none());
 }

@@ -19,7 +19,7 @@ use std::{
     process::ExitCode,
     sync::{Mutex, mpsc},
     thread,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use npm_reflink_core::{
@@ -43,6 +43,7 @@ pub(crate) struct WorkerOptions {
 }
 
 pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
+    let started = SystemTime::now();
     let debug = is_debug_enabled();
     let service = match open_service(&opts) {
         Ok(service) => service,
@@ -114,7 +115,7 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
     }
     if let Some(used) = service.bridge().take_used() {
         let project = std::env::current_dir().unwrap_or_default();
-        if let Err(err) = spawn_entry_check(&used, &project, None)
+        if let Err(err) = spawn_entry_check(&used, &project, started, None)
             && debug
         {
             errln!("[npm-reflink] worker could not start the entry check: {err}");

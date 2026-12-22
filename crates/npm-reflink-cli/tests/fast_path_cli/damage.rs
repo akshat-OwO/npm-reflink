@@ -358,3 +358,23 @@ fn a_check_killed_at_any_step_leaves_a_store_the_next_install_can_use() {
         );
     }
 }
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn an_entry_too_damaged_to_install_is_repaired_after_the_failed_run() {
+    let sandbox = Sandbox::new();
+    let (first, _) = sandbox.install(&[]);
+    let pristine = installed(&first);
+    let entry = sandbox.entry();
+    unlock(&entry);
+    std::os::unix::fs::symlink("nowhere", entry.join("dangling")).unwrap();
+
+    let project = sandbox.project();
+    let failed = sandbox.fast_path(&project, &[]).output().unwrap();
+    assert!(!failed.status.success());
+    assert!(!project.path().join("node_modules").exists());
+
+    let (after, answer) = sandbox.install(&[]);
+    assert_eq!(answer["status"], "done", "{answer}");
+    assert_eq!(installed(&after), pristine);
+}

@@ -44,6 +44,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
             Err(reason) => return Ok(ExtractOutcome::Miss(reason)),
         };
         let _ = self.bridge.store().touch(&entry);
+        self.bridge.store().note_used([&entry]);
 
         if !dest_accepts_package(dest)? {
             return Ok(ExtractOutcome::Miss(MissReason::DestOccupied));
@@ -84,7 +85,6 @@ impl<M: PackageMaterializer> ExtractService<M> {
         match place_staged(&staging, dest)? {
             Placement::Placed => {
                 guard.disarm();
-                self.bridge.store().note_used([&entry]);
                 Ok(ExtractOutcome::Hit { source, mutable })
             }
             Placement::Occupied => Ok(ExtractOutcome::Miss(MissReason::DestOccupied)),

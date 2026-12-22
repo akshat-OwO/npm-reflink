@@ -9,12 +9,13 @@ use std::{
     path::Path,
     process::ExitCode,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use npm_reflink_core::fast_path::{
     FastPathOptions, GitKeys, PublicationOutcome, ResolvedLockfile, is_debug_enabled_in,
     publication_outcome, run_fast_path, run_fast_path_with_git_session,
-    run_fast_path_with_prefetch_session, set_publication_listener,
+    run_fast_path_with_prefetch_session, set_publication_listener, take_entries_a_failed_run_used,
 };
 use npm_reflink_fs::Materializer;
 
@@ -35,6 +36,7 @@ use crate::{
 
 pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     let npm = npm_pid();
+    let started = SystemTime::now();
     if let Some(fd) = args.progress_fd {
         npm_reflink_fs::keep_from_children(fd);
     }
@@ -192,7 +194,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
                 spawn_or_reap_trash(trash);
             }
             if let Some(used) = &result.used_entries {
-                let _ = spawn_entry_check(used, &opts.cwd, npm);
+                let _ = spawn_entry_check(used, &opts.cwd, started, npm);
             }
             match serde_json::to_string(&result) {
                 Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
@@ -204,6 +206,9 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         }
         Err(err) => {
             errln!("npm-reflink fast-path internal error: {err}");
+            if let Some(used) = take_entries_a_failed_run_used() {
+                let _ = spawn_entry_check(&used, &opts.cwd, started, npm);
+            }
             if post_resolve {
                 match publication_outcome() {
                     PublicationOutcome::RolledBack => {

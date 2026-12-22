@@ -327,3 +327,61 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         env.parity(&vanilla, dir);
     }
 }
+
+#[test]
+fn a_build_made_from_a_damaged_store_entry_is_not_reused() {
+    if skip("a_build_made_from_a_damaged_store_entry_is_not_reused") {
+        return;
+    }
+    let scripted = pkg(
+        "fixture-scripted",
+        "1.0.0",
+        json!({ "scripts": { "postinstall": "node build.js" } }),
+        &[
+            (
+                "build.js",
+                b"require('node:fs').writeFileSync('built.txt', 'built');\n",
+                0o644,
+            ),
+            ("index.js", b"module.exports = 1;\n", 0o644),
+        ],
+        json!({ "hasInstallScript": true }),
+    );
+    let env = Env::new(&[&scripted]);
+    let project = TempDir::new().unwrap();
+    let dir = project.path();
+    env.write_project(dir, &[&scripted], &[&scripted], json!({}));
+    let index = || fs::read_to_string(dir.join("node_modules/fixture-scripted/index.js")).unwrap();
+
+    let mut warm = env.hooked_cmd(dir);
+    warm.env("NPM_REFLINK_BUILD_CACHE", "0");
+    assert_ok(&warm.output().unwrap(), "npm ci that warms the store");
+    assert_eq!(
+        empty_stored_file(env.store.path(), "fixture-scripted", "index.js"),
+        1
+    );
+
+    let mut damaged = env.hooked_cmd(dir);
+    damaged.env_remove(WAIT_FOR_ENTRY_CHECK_ENV);
+    let out = damaged.output().unwrap();
+    assert_ok(&out, "npm ci that builds from the damaged entry");
+    let log = stderr_str(&out);
+    assert!(
+        log.contains("build save saved node_modules/fixture-scripted"),
+        "{log}"
+    );
+    assert_eq!(index(), "");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !env.store.path().join("v2/repairs").exists() {
+        assert!(std::time::Instant::now() < deadline, "no repair: {log}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let check = fs::File::open(env.store.path().join("v2/check.lock")).unwrap();
+    check.lock().unwrap();
+    drop(check);
+
+    let out = env.hooked(dir);
+    assert_ok(&out, "npm ci after the repair");
+    assert_eq!(index(), "module.exports = 1;\n", "{}", stderr_str(&out));
+}

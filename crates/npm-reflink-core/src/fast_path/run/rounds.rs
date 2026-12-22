@@ -6,7 +6,7 @@ use std::{
 
 use super::RunCtx;
 use crate::{
-    cacache::CacacheBridge,
+    cacache::{CacacheBridge, sha1_content_path},
     eligibility::PlannedNodeKind,
     fast_path::{
         CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
@@ -19,8 +19,7 @@ use crate::{
         prefetch_session::{self, EarlyStaging},
         result::{FastPathError, FastPathResult, FastPathStatus},
         store_access::{
-            collect_sha1_aliases, collect_unique_integrities, open_cacache_bridge,
-            store_check_summary,
+            collect_sha1s, collect_unique_integrities, open_cacache_bridge, store_check_summary,
         },
     },
     progress,
@@ -96,7 +95,15 @@ pub(super) fn ensure_store_entries(
                 Some(bridge) => bridge,
                 None => bridge.insert(open_cacache_bridge(store.clone(), opts, &ctx.config)?),
             };
-            let aliases = collect_sha1_aliases(&ctx.plan, bridge.cacache_dir());
+            let sha1s = collect_sha1s(&ctx.plan);
+            store.note_sha1(&sha1s);
+            let aliases = sha1s
+                .iter()
+                .map(|(integrity, sha1)| {
+                    let blob = sha1_content_path(bridge.cacache_dir(), &sha1.0);
+                    (*integrity, blob)
+                })
+                .collect();
             progress::start("Checking store", pending.len());
             let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
             if !store_reported {
@@ -270,6 +277,7 @@ pub(super) fn ensure_store_entries(
             })?;
         entries.insert(integrity, entry);
     }
+    store.note_used(entries.values());
     Ok(ControlFlow::Continue(Ensured {
         entries,
         git_locations,

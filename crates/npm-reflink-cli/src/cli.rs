@@ -101,6 +101,12 @@ pub(crate) struct CheckEntriesArgs {
     #[arg(long, help = "Project whose install used the entries")]
     pub(crate) project: PathBuf,
 
+    #[arg(
+        long,
+        help = "When that install started, in seconds since the Unix epoch"
+    )]
+    pub(crate) started: u64,
+
     #[arg(long, help = "Start once this process has exited")]
     pub(crate) after_pid: Option<u32>,
 }

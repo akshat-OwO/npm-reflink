@@ -4,7 +4,10 @@ use std::{
 };
 
 use super::{ingest::set_aside_fault_point, install_scripts::no_follow, record::Damage, *};
-use crate::fast_path::{FsIdentity, fs_identity};
+use crate::{
+    fast_path::{FsIdentity, fs_identity},
+    integrity_lookup::Sha1Digest,
+};
 
 pub const REPAIR_LOG_FILE: &str = "repairs";
 
@@ -38,6 +41,7 @@ pub type EntryKey = (EntryKind, Integrity);
 pub(super) struct Checks {
     ingested: Mutex<BTreeSet<EntryKey>>,
     used: Mutex<BTreeSet<EntryKey>>,
+    sha1: Mutex<BTreeMap<Integrity, Sha1Digest>>,
     notices_read: AtomicBool,
 }
 
@@ -63,8 +67,16 @@ impl Store {
         notices
     }
 
-    pub fn take_used(&self) -> BTreeSet<EntryKey> {
+    pub(crate) fn take_used(&self) -> BTreeMap<EntryKey, Option<Sha1Digest>> {
+        let sha1 = locked(&self.checks.sha1);
         std::mem::take(&mut *locked(&self.checks.used))
+            .into_iter()
+            .map(|key| (key, sha1.get(&key.1).copied()))
+            .collect()
+    }
+
+    pub(crate) fn note_sha1(&self, known: &BTreeMap<Integrity, Sha1Digest>) {
+        locked(&self.checks.sha1).extend(known);
     }
 
     pub fn has_used(&self) -> bool {

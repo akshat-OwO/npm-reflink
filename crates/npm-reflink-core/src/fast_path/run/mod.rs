@@ -1,6 +1,13 @@
-use std::{collections::BTreeSet, ops::ControlFlow, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeSet,
+    ops::ControlFlow,
+    path::PathBuf,
+    sync::{Mutex, PoisonError},
+    time::Instant,
+};
 
 use crate::{
+    cacache::UsedEntries,
     eligibility::{InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
@@ -92,10 +99,30 @@ pub(crate) fn run_fast_path_inner(
 
     let store = open_store(opts, materializer.tree_copier())?;
     let bridge = open_cacache_bridge(store.clone(), opts, &ctx.config).ok();
-    let mut result = install_from_store(ctx, &store, &required_nm_roots, in_place, session, early)?;
+    let installed = install_from_store(ctx, &store, &required_nm_roots, in_place, session, early);
+    let used = bridge.and_then(|bridge| bridge.take_used());
+    let mut result = match installed {
+        Ok(result) => result,
+        Err(err) => {
+            *failed_run().lock().unwrap_or_else(PoisonError::into_inner) = used;
+            return Err(err);
+        }
+    };
     result.repaired = store.take_repair_notices();
-    result.used_entries = bridge.and_then(|bridge| bridge.take_used());
+    result.used_entries = used;
     Ok(result)
+}
+
+fn failed_run() -> &'static Mutex<Option<UsedEntries>> {
+    static USED: Mutex<Option<UsedEntries>> = Mutex::new(None);
+    &USED
+}
+
+pub fn take_entries_a_failed_run_used() -> Option<UsedEntries> {
+    failed_run()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
 }
 
 fn install_from_store(

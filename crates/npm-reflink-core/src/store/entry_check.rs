@@ -12,17 +12,16 @@ pub(crate) struct Use<'a> {
     pub(crate) before: SystemTime,
 }
 
+pub(crate) type UnpackTarball<'a> = &'a dyn Fn(&Path, &mut ContentHashes) -> io::Result<bool>;
+
 impl Store {
-    pub(crate) fn check_entry<U>(
+    pub(crate) fn check_entry(
         &self,
         integrity: &Integrity,
         kind: EntryKind,
         used: &Use<'_>,
-        tarball: impl FnOnce() -> Option<U>,
-    ) -> Result<(), StoreError>
-    where
-        U: FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
-    {
+        unpack: UnpackTarball<'_>,
+    ) -> Result<(), StoreError> {
         let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
@@ -36,7 +35,7 @@ impl Store {
         }
         let identity = fs_identity(&entry.path);
         let damage = match self.entry_record(integrity, kind) {
-            RecordState::Absent => return self.record_unrecorded(&entry, used, tarball()),
+            RecordState::Absent => return self.record_unrecorded(&entry, used, unpack),
             RecordState::Unreadable => {
                 Some(Damage::new(Path::new(""), DamageKind::RecordUnreadable))
             }
@@ -49,20 +48,104 @@ impl Store {
                     })?
             }
         };
-        match damage {
-            None => {
-                let _ = open_for_set_times(&record_path)
-                    .and_then(|record| record.set_modified(started));
-            }
-            Some(damage) => {
-                if self.set_aside(&entry, identity, &damage, used.project)
-                    && let Some(unpack) = tarball()
-                {
-                    self.ingest_hashed(integrity, unpack)?;
+        let Some(damage) = damage else {
+            let _ =
+                open_for_set_times(&record_path).and_then(|record| record.set_modified(started));
+            return Ok(());
+        };
+        if !self.set_aside(&entry, identity, &damage, used.project) {
+            return Ok(());
+        }
+        self.rebuild(integrity, kind, unpack)?;
+        if kind == EntryKind::Writable {
+            self.check_entry(integrity, EntryKind::ReadOnly, used, unpack)?;
+        }
+        Ok(())
+    }
+
+    fn rebuild(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        unpack: UnpackTarball<'_>,
+    ) -> Result<(), StoreError> {
+        let mut has_tarball = true;
+        let rebuilt = self.ingest_as(
+            integrity,
+            kind,
+            Provenance::Ingested,
+            None,
+            |staging, hashes| {
+                has_tarball = unpack(staging, hashes)?;
+                if has_tarball {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            },
+        );
+        match rebuilt {
+            Err(err) if has_tarball => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn drop_builds_made_from_damage<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a EntryKey>,
+        since: SystemTime,
+    ) {
+        let since = since
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let used: BTreeSet<String> = entries
+            .into_iter()
+            .map(|(_, integrity)| integrity.to_sri())
+            .collect();
+        let used_damage = self
+            .logged_repairs()
+            .iter()
+            .any(|logged| logged.at >= since && used.contains(&logged.repair.integrity));
+        if !used_damage {
+            return;
+        }
+        for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
+            for record in self.records_of(kind) {
+                if record.provenance == Provenance::Built {
+                    self.retire_build(&record.integrity, kind);
                 }
             }
         }
-        Ok(())
+    }
+
+    fn records_of(&self, kind: EntryKind) -> Vec<EntryRecord> {
+        let read_dirs = |dir: &Path| {
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        };
+        read_dirs(&self.entries_dir_of(kind))
+            .iter()
+            .filter(|shard| is_real_dir(shard))
+            .flat_map(|shard| read_dirs(shard))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == ENTRY_RECORD_EXTENSION)
+            })
+            .filter_map(|path| EntryRecord::read(&path))
+            .collect()
+    }
+
+    fn retire_build(&self, integrity: &Integrity, kind: EntryKind) {
+        let path = self.entry_path_of(integrity, kind);
+        let aside = self.unique_staging_path(integrity, kind);
+        let _ = ensure_dir_owner_writable(&path);
+        if crate::fs_ops::rename_managed(&path, &aside).is_ok() {
+            let _ = remove_tree_force(&aside);
+        }
     }
 
     fn damage_against(
@@ -87,7 +170,7 @@ impl Store {
         &self,
         entry: &StoreEntry,
         used: &Use<'_>,
-        unpack: Option<impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>>,
+        unpack: UnpackTarball<'_>,
     ) -> Result<(), StoreError> {
         let StoreEntry {
             integrity, kind, ..
@@ -97,9 +180,7 @@ impl Store {
             path: self.entry_record_path(&integrity, kind),
             source,
         };
-        if let Some(unpack) = unpack
-            && self.compare_with_tarball(entry, used, unpack)?
-        {
+        if self.compare_with_tarball(entry, used, unpack)? {
             return Ok(());
         }
         scan_tree(&entry.path)
@@ -120,7 +201,7 @@ impl Store {
         &self,
         entry: &StoreEntry,
         used: &Use<'_>,
-        unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+        unpack: UnpackTarball<'_>,
     ) -> Result<bool, StoreError> {
         let StoreEntry {
             integrity, kind, ..
@@ -133,7 +214,12 @@ impl Store {
         let staging = self.unique_staging_path(&integrity, kind);
         let mut guard = StagingGuard::new(staging.clone());
         let mut hashes = ContentHashes::default();
-        if unpack(&staging, &mut hashes).is_err() {
+        let unpacked = unpack(&staging, &mut hashes).map_err(|source| StoreError::Stage {
+            integrity,
+            dst: staging.clone(),
+            source,
+        })?;
+        if !unpacked {
             return Ok(false);
         }
         let expected = self.finalize_staged(&integrity, kind, &staging, |found| {

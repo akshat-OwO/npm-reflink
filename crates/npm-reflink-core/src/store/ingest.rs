@@ -24,7 +24,7 @@ impl Store {
             });
         }
 
-        self.ingest_with_source(integrity, Some(src), |dst, _| {
+        self.ingest_with_source(integrity, Provenance::Ingested, Some(src), |dst, _| {
             self.copier.copy_tree(src, dst)
         })
     }
@@ -34,7 +34,15 @@ impl Store {
         integrity: &Integrity,
         fill: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
-        self.ingest_with_source(integrity, None, |dst, _| fill(dst))
+        self.ingest_with_source(integrity, Provenance::Ingested, None, |dst, _| fill(dst))
+    }
+
+    pub(crate) fn ingest_build(
+        &self,
+        integrity: &Integrity,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        self.ingest_with_source(integrity, Provenance::Built, None, |dst, _| fill(dst))
     }
 
     pub(crate) fn ingest_hashed(
@@ -42,12 +50,13 @@ impl Store {
         integrity: &Integrity,
         fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
-        self.ingest_with_source(integrity, None, fill)
+        self.ingest_with_source(integrity, Provenance::Ingested, None, fill)
     }
 
     fn ingest_with_source(
         &self,
         integrity: &Integrity,
+        provenance: Provenance,
         src: Option<&Path>,
         fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
@@ -60,6 +69,17 @@ impl Store {
         } else {
             EntryKind::ReadOnly
         };
+        self.ingest_as(integrity, kind, provenance, src, fill)
+    }
+
+    pub(super) fn ingest_as(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        provenance: Provenance,
+        src: Option<&Path>,
+        fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
         self.publish_staged(integrity, kind, Phase::Ingest, |staging_path| {
             let stage_err = |source: io::Error| match src {
                 Some(src_path) => StoreError::CopyTree {
@@ -82,7 +102,7 @@ impl Store {
                     "staging callback did not create a directory",
                 )));
             }
-            Ok(StagedContents::Unpacked(hashes))
+            Ok(StagedContents::Filled(provenance, hashes))
         })
     }
 
@@ -168,9 +188,9 @@ impl Store {
 
         let record = self.finalize_staged(integrity, kind, &staging_path, |found| {
             Ok(match contents {
-                StagedContents::Unpacked(hashes) => Some(EntryRecord::of_tree(
+                StagedContents::Filled(provenance, hashes) => Some(EntryRecord::of_tree(
                     *integrity,
-                    Provenance::Ingested,
+                    provenance,
                     &staging_path,
                     found,
                     &hashes,
@@ -271,7 +291,7 @@ impl Store {
 
 #[derive(Debug)]
 pub(super) enum StagedContents {
-    Unpacked(ContentHashes),
+    Filled(Provenance, ContentHashes),
     Copied(EntryRecord),
     Unknown,
 }
