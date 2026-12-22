@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -9,6 +10,7 @@ use serde_json::{Map, Value};
 use super::{Halt, Purpose, folder::NAME_PREFIX};
 use crate::admin::{AdminEnv, interrupts::Interrupts};
 
+const MAX_LINKS: usize = 40;
 const LOCKFILES: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
 
 pub(super) struct ProjectFiles {
@@ -144,11 +146,11 @@ impl ProjectFiles {
             dest,
             interrupts,
             links: Vec::new(),
+            seen_links: BTreeSet::new(),
             left_out: Vec::new(),
         };
         copy.walk(Path::new(""), self.local_packages.contains(Path::new("")))?;
         copy.follow_links()?;
-        copy.remove_escaping_links()?;
         copy.left_out.sort();
         Ok(copy.left_out)
     }
@@ -159,7 +161,14 @@ struct LocalCopy<'a> {
     dest: &'a Path,
     interrupts: &'a Interrupts,
     links: Vec<PathBuf>,
+    seen_links: BTreeSet<PathBuf>,
     left_out: Vec<PathBuf>,
+}
+
+enum LinkTarget {
+    Inside(PathBuf),
+    Escapes,
+    NotInCopy,
 }
 
 impl LocalCopy<'_> {
@@ -188,7 +197,7 @@ impl LocalCopy<'_> {
             } else if kind.is_file() && (wanted || text == "package.json") {
                 self.copy_new_file(&path)?;
             } else if kind.is_symlink() && wanted {
-                self.copy_link(path)?;
+                self.copy_link(&path)?;
             }
         }
         Ok(())
@@ -205,66 +214,96 @@ impl LocalCopy<'_> {
         copy_file(&self.files.root.join(path), &to)
     }
 
-    fn copy_link(&mut self, path: PathBuf) -> Result<(), Halt> {
-        let to = self.dest.join(&path);
-        if fs::symlink_metadata(&to).is_ok() {
+    fn copy_link(&mut self, path: &Path) -> Result<(), Halt> {
+        let to = self.dest.join(path);
+        if !self.seen_links.insert(path.to_path_buf()) || fs::symlink_metadata(&to).is_ok() {
             return Ok(());
         }
-        let source = self.files.root.join(&path);
-        let target = fs::read_link(&source).map_err(|err| copy_error(&source, &err))?;
-        let from_root = path.parent().unwrap_or(Path::new("")).join(&target);
-        if contained(&from_root).is_some() && symlink(&target, &to).is_ok() {
-            self.links.push(path);
-        } else {
-            self.left_out.push(path);
+        if let Some(parent) = to.parent() {
+            create_dir(parent)?;
         }
+        let source = self.files.root.join(path);
+        fs::read_link(&source)
+            .and_then(|target| symlink(&target, &to))
+            .map_err(|err| copy_error(&source, &err))?;
+        self.links.push(path.to_path_buf());
         Ok(())
     }
 
     fn follow_links(&mut self) -> Result<(), Halt> {
-        let mut followed = BTreeSet::new();
+        let mut walked = BTreeSet::new();
         let mut next = 0;
         while let Some(link) = self.links.get(next).cloned() {
             next += 1;
-            let to = fs::read_link(self.dest.join(&link)).map_err(|err| copy_error(&link, &err))?;
-            let from_root = link.parent().unwrap_or(Path::new("")).join(to);
-            let Some(target) = contained(&from_root) else {
-                continue;
-            };
-            let excluded = target
-                .iter()
-                .any(|part| is_excluded(&part.to_string_lossy()));
-            if excluded || link.starts_with(&target) || !followed.insert(target.clone()) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(self.files.root.join(&target)) else {
-                continue;
-            };
-            if meta.is_dir() {
-                self.walk(&target, true)?;
-            } else if meta.is_file() {
-                self.copy_new_file(&target)?;
-            } else if meta.is_symlink() {
-                if let Some(parent) = self.dest.join(&target).parent() {
-                    create_dir(parent)?;
+            match self.resolve(&link)? {
+                LinkTarget::NotInCopy => {}
+                LinkTarget::Escapes => {
+                    let copied = self.dest.join(&link);
+                    fs::remove_file(&copied).map_err(|err| copy_error(&copied, &err))?;
+                    self.left_out.push(link);
                 }
-                self.copy_link(target)?;
+                LinkTarget::Inside(target) => {
+                    if !self.files.root.join(&target).is_dir() {
+                        self.copy_new_file(&target)?;
+                    } else if !link.starts_with(&target) && walked.insert(target.clone()) {
+                        self.walk(&target, true)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    fn remove_escaping_links(&mut self) -> Result<(), Halt> {
-        let root = fs::canonicalize(self.dest).map_err(|err| copy_error(self.dest, &err))?;
-        for path in std::mem::take(&mut self.links) {
-            let link = self.dest.join(&path);
-            if fs::canonicalize(&link).is_ok_and(|target| !target.starts_with(&root)) {
-                fs::remove_file(&link).map_err(|err| copy_error(&link, &err))?;
-                self.left_out.push(path);
+    fn resolve(&mut self, link: &Path) -> Result<LinkTarget, Halt> {
+        let mut at = link.parent().unwrap_or(Path::new("")).to_path_buf();
+        let mut left = self.link_steps(link)?;
+        let mut links = 1;
+        while let Some(step) = left.pop() {
+            match step {
+                Step::Root => return Ok(LinkTarget::Escapes),
+                Step::Up if !at.pop() => return Ok(LinkTarget::Escapes),
+                Step::Up => {}
+                Step::Down(name) => {
+                    at.push(&name);
+                    let Ok(meta) = fs::symlink_metadata(self.files.root.join(&at)) else {
+                        return Ok(LinkTarget::NotInCopy);
+                    };
+                    if is_excluded(&name.to_string_lossy()) || links > MAX_LINKS {
+                        return Ok(LinkTarget::NotInCopy);
+                    }
+                    if meta.is_symlink() {
+                        links += 1;
+                        self.copy_link(&at)?;
+                        left.extend(self.link_steps(&at)?);
+                        at.pop();
+                    } else if !meta.is_dir() && !(meta.is_file() && left.is_empty()) {
+                        return Ok(LinkTarget::NotInCopy);
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(LinkTarget::Inside(at))
     }
+
+    fn link_steps(&self, link: &Path) -> Result<Vec<Step>, Halt> {
+        let source = self.files.root.join(link);
+        let target = fs::read_link(&source).map_err(|err| copy_error(&source, &err))?;
+        let steps = target.components().filter_map(|component| match component {
+            Component::CurDir => None,
+            Component::Normal(name) => Some(Step::Down(name.to_owned())),
+            Component::ParentDir => Some(Step::Up),
+            Component::RootDir | Component::Prefix(_) => Some(Step::Root),
+        });
+        let mut steps: Vec<Step> = steps.collect();
+        steps.reverse();
+        Ok(steps)
+    }
+}
+
+enum Step {
+    Root,
+    Up,
+    Down(OsString),
 }
 
 pub(super) fn copy_tree(from: &Path, to: &Path, interrupts: &Interrupts) -> Result<(), Halt> {
@@ -323,7 +362,7 @@ fn contained(path: &Path) -> Option<PathBuf> {
     Some(parts)
 }
 
-fn read_dir_sorted(dir: &Path) -> io::Result<Vec<(std::ffi::OsString, fs::FileType)>> {
+fn read_dir_sorted(dir: &Path) -> io::Result<Vec<(OsString, fs::FileType)>> {
     let mut entries = fs::read_dir(dir)?
         .map(|entry| entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?))))
         .collect::<io::Result<Vec<_>>>()?;

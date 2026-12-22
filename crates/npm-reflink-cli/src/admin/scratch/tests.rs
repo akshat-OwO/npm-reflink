@@ -73,19 +73,25 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
     ] {
         write(&root.join(file), file);
     }
-    fs::write(root.parent().unwrap().join("outside"), "").unwrap();
+    let sibling = root.parent().unwrap().join("sibling");
+    write(&sibling.join("secret.js"), "secret");
+    symlink("../sibling", root.join("shared")).unwrap();
+    symlink("node_modules/registry", root.join("dependency")).unwrap();
     let package = root.join("packages/a");
     for (name, target) in [
         ("license", "../../LICENSE"),
         ("cli", "bin/cli.js"),
         ("absolute", package.join("bin/cli.js").to_str().unwrap()),
-        ("above", "../../../outside"),
+        ("above", "../../../sibling/secret.js"),
         ("around", "../../../project/LICENSE"),
         ("vendor", "../../vendor"),
         ("climb", "vendor/../../LICENSE"),
         ("tool", "../../tools/current.js"),
         ("installed", "../../node_modules/registry"),
         ("root", "../.."),
+        ("loop", "loop"),
+        ("through-sibling", "../../shared/secret.js"),
+        ("through-dependency", "../../dependency/package.json"),
     ] {
         symlink(target, package.join(name)).unwrap();
     }
@@ -102,14 +108,17 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
         [
             ".npmrc",
             "LICENSE",
+            "dependency",
             "package-lock.json",
             "package.json",
             "packages/a/bin/cli.js",
             "packages/a/cli",
             "packages/a/installed",
             "packages/a/license",
+            "packages/a/loop",
             "packages/a/package.json",
             "packages/a/root",
+            "packages/a/through-dependency",
             "packages/a/tool",
             "packages/a/vendor",
             "packages/not-in-lockfile/package.json",
@@ -121,7 +130,15 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
     );
     assert_eq!(
         left_out,
-        ["above", "absolute", "around", "climb"].map(|name| PathBuf::from("packages/a").join(name))
+        [
+            "packages/a/above",
+            "packages/a/absolute",
+            "packages/a/around",
+            "packages/a/climb",
+            "packages/a/through-sibling",
+            "shared",
+        ]
+        .map(PathBuf::from)
     );
 }
 
