@@ -114,10 +114,12 @@ pub(crate) fn first_problem_edge(
     graph: &LockfileGraph<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
-    overridden: &crate::overrides::OverriddenEdges,
+    verified_overrides: Option<&crate::overrides::OverriddenEdges>,
     trusts_peer_optional: &mut dyn FnMut() -> bool,
     adds_missing_optional: &dyn Fn() -> bool,
 ) -> Option<ProblemEdge> {
+    let unverified = crate::overrides::OverriddenEdges::new();
+    let overridden = verified_overrides.unwrap_or(&unverified);
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     visited.insert("");
     for path in workspace_paths {
@@ -176,8 +178,9 @@ pub(crate) fn first_problem_edge(
     }
 
     let mut reached: Option<Vec<bool>> = None;
-    if let Some(edge) =
-        first_invalid_dependency(packages, graph, &visited, overridden, &mut reached)
+    if verified_overrides.is_some()
+        && let Some(edge) =
+            first_invalid_dependency(packages, graph, &visited, overridden, &mut reached)
     {
         keep(&mut found, edge);
     }

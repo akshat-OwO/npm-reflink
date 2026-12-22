@@ -22,7 +22,7 @@ fn problem(raw: &str, overridden: &[(&str, &str)], trusts: bool) -> Option<Probl
         &graph,
         &ws(&["packages/a"]),
         false,
-        &overridden,
+        Some(&overridden),
         &mut || trusts,
         &|| true,
     )

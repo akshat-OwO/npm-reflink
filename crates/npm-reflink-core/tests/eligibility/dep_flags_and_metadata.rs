@@ -252,6 +252,33 @@ fn an_invalid_transitive_peer_goes_to_npm_resolver() {
 }
 
 #[test]
+fn an_unsupported_override_is_not_also_reported_as_an_invalid_dependency() {
+    let dir = TempDir::new().unwrap();
+    let deps = json!({"mid": "1.0.0"});
+    write_json(
+        &dir.path().join("package.json"),
+        &json!({"name": "root", "version": "1.0.0", "dependencies": deps, "overrides": {"leaf": "github:owner/leaf"}}),
+    );
+    write_json(
+        &dir.path().join("package-lock.json"),
+        &json!({
+            "lockfileVersion": 3, "name": "root", "requires": true, "version": "1.0.0",
+            "packages": {
+                "": {"name": "root", "version": "1.0.0", "dependencies": deps},
+                "node_modules/leaf": reg_entry("leaf", "2.0.0"),
+                "node_modules/mid": reg_entry_extra("mid", "1.0.0", j(r#"{"dependencies":{"leaf":"^1.0.0"}}"#)),
+            }
+        }),
+    );
+    let (_install, rt) = npm_runtime_with_version("12.2.3");
+    let reasons = eval_all(dir.path(), &["ci"], Some(&rt));
+    assert!(
+        matches!(&reasons[..], [IneligibleReason::UnsupportedOverride { .. }]),
+        "{reasons:?}"
+    );
+}
+
+#[test]
 fn a_missing_dependency_goes_to_npm_when_the_running_npm_adds_it() {
     let checks_valid_edges = "if (!edge.valid) {";
     let checks_targets = "if ((!edge.to && edge.type !== 'peerOptional') || !edge.valid) {";

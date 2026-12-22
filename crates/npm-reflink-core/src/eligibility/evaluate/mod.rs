@@ -144,8 +144,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
                 workspace_mode,
             },
             resolved_by_npm,
-        ),
-        crate::overrides::VerifiedOverrides::default,
+        )
+        .map(Some),
+        || None,
     )?;
 
     let all_packages = packages;
