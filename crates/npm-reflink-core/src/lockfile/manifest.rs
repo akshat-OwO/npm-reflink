@@ -8,8 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BinField, BundleDependencies, EnginesField, LockfileError, OrderedJson, PeerDependencyMeta,
-    StringOrList, WorkspacesField, borrowed, normalize_bin_field,
+    BinField, BundleDependencies, DependencyMap, EnginesField, LockfileError, OrderedJson,
+    PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, funding, normalize_bin_field,
     workspaces::discover_workspace_dirs,
 };
 use crate::json_format::JsonFormat;
@@ -29,29 +29,17 @@ pub struct Manifest<'a> {
     #[serde(default)]
     pub bin: Option<BinField<'a>>,
 
-    #[serde(default, deserialize_with = "borrowed::cow_map")]
-    pub dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default)]
+    pub dependencies: DependencyMap<'a>,
 
-    #[serde(
-        default,
-        rename = "devDependencies",
-        deserialize_with = "borrowed::cow_map"
-    )]
-    pub dev_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default, rename = "devDependencies")]
+    pub dev_dependencies: DependencyMap<'a>,
 
-    #[serde(
-        default,
-        rename = "optionalDependencies",
-        deserialize_with = "borrowed::cow_map"
-    )]
-    pub optional_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default, rename = "optionalDependencies")]
+    pub optional_dependencies: DependencyMap<'a>,
 
-    #[serde(
-        default,
-        rename = "peerDependencies",
-        deserialize_with = "borrowed::cow_map"
-    )]
-    pub peer_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default, rename = "peerDependencies")]
+    pub peer_dependencies: DependencyMap<'a>,
 
     #[serde(
         default,
@@ -59,6 +47,14 @@ pub struct Manifest<'a> {
         deserialize_with = "borrowed::cow_keyed_map"
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
+
+    #[serde(
+        default,
+        rename = "funding",
+        deserialize_with = "funding::seeks_funding",
+        skip_serializing
+    )]
+    pub seeks_funding: bool,
 
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,
@@ -173,15 +169,16 @@ impl<'a> Manifest<'a> {
                 ),
                 BinField::Other => BinField::Other,
             }),
-            dependencies: own_cow_map(self.dependencies),
-            dev_dependencies: own_cow_map(self.dev_dependencies),
-            optional_dependencies: own_cow_map(self.optional_dependencies),
-            peer_dependencies: own_cow_map(self.peer_dependencies),
+            dependencies: self.dependencies.into_owned(),
+            dev_dependencies: self.dev_dependencies.into_owned(),
+            optional_dependencies: self.optional_dependencies.into_owned(),
+            peer_dependencies: self.peer_dependencies.into_owned(),
             peer_dependencies_meta: self
                 .peer_dependencies_meta
                 .into_iter()
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
+            seeks_funding: self.seeks_funding,
             bundle_dependencies: self.bundle_dependencies.map(BundleDependencies::into_owned),
             overrides: self.overrides,
             package_extensions: self.package_extensions,

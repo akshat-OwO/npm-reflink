@@ -201,6 +201,7 @@ async function finishFastPath(h, f, api, served = null) {
       }
 
       let effectiveAdded = added;
+      let { funding } = result;
       if (trashedLocations.size > 0) {
         pruneTrashedOptionalDeps(
           fs,
@@ -217,6 +218,15 @@ async function finishFastPath(h, f, api, served = null) {
           }
         }
         effectiveAdded = Math.max(0, effectiveAdded - trashedCounted);
+        if (funding > 0) {
+          funding = await countInstalledFunding(
+            path,
+            h.npmDir,
+            where,
+            npm.flatOptions,
+            funding,
+          );
+        }
       } else if (scriptPlan.length > 0) {
         const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
         try {
@@ -246,6 +256,7 @@ async function finishFastPath(h, f, api, served = null) {
         silentNow: Boolean(npm.silent),
         colorNow: npmColor,
         warnedByNpm: true,
+        funding,
         write: (line) => output.standard(line),
       });
       if (!npm.silent) {

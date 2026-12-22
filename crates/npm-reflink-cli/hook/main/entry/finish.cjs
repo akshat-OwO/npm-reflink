@@ -65,8 +65,12 @@ function startFinish(
   const engineWarnings = resultEngineWarnings(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
-    const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
-      options;
+    const {
+      silentNow = silent,
+      colorNow = result.color !== false,
+      warnedByNpm = false,
+      funding = typeof result.funding === 'number' ? result.funding : 0,
+    } = options;
     if (ui) {
       ui.close();
     }
@@ -82,6 +86,9 @@ function startFinish(
       }
       if (!silentNow) {
         write(formatSummaryLine(count, startedAt, removed, changed));
+        if (funding > 0) {
+          write(formatFunding(funding));
+        }
       }
       return;
     }
@@ -105,6 +112,9 @@ function startFinish(
       })(),
       deprecations: mode.minimal ? [] : cleanDeprecations(npmDir, deprecations),
     });
+    if (funding > 0 && !silentNow) {
+      lines.push(formatFunding(funding));
+    }
     process.stdout.write(`${lines.join('\n')}\n`);
   };
   const disarmInterrupt =

@@ -73,6 +73,7 @@ pub(super) struct ConfigLayer {
     pub(super) allow_file: Option<ConfigValue<AllowSourceMode>>,
     pub(super) json: Option<ConfigValue<bool>>,
     pub(super) color: Option<ConfigValue<bool>>,
+    pub(super) fund: Option<bool>,
     pub(super) progress: Option<bool>,
     pub(super) timing: Option<bool>,
     pub(super) loglevel: Option<ConfigValue<String>>,

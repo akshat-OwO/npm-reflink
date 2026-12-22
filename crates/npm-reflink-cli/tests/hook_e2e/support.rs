@@ -93,6 +93,7 @@ pub(super) fn create_warm_fixtures_shared_registry(
                     "resolved": registry.url("/alpha-pkg/-/alpha-pkg-1.0.0.tgz"),
                     "integrity": alpha_int.to_sri(),
                     "license": "MIT",
+                    "funding": { "url": "https://example.com/alpha" },
                     "dependencies": {
                         "beta-pkg": "^1.0.0"
                     }
@@ -101,7 +102,8 @@ pub(super) fn create_warm_fixtures_shared_registry(
                     "version": "1.0.0",
                     "resolved": registry.url("/beta-pkg/-/beta-pkg-1.0.0.tgz"),
                     "integrity": beta_int.to_sri(),
-                    "license": "MIT"
+                    "license": "MIT",
+                    "funding": { "url": "https://example.com/beta" }
                 }
             }
         });

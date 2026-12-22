@@ -18,6 +18,7 @@ pub(in crate::eligibility) struct EffectiveConfig {
     pub(in crate::eligibility) color: bool,
     pub(in crate::eligibility) loglevel: String,
     pub(in crate::eligibility) progress: bool,
+    pub(in crate::eligibility) fund: bool,
     pub(in crate::eligibility) timing: bool,
     pub(in crate::eligibility) script_shell: Option<String>,
     pub(in crate::eligibility) npm_umask: Umask,
@@ -309,6 +310,11 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         .filter_map(|(_, layer)| layer.timing)
         .next_back()
         .unwrap_or(false);
+    let fund = layers
+        .iter()
+        .filter_map(|(_, layer)| layer.fund)
+        .next_back()
+        .unwrap_or(true);
     let progress = layers
         .iter()
         .filter_map(|(_, layer)| layer.progress)
@@ -388,6 +394,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         color,
         loglevel,
         progress,
+        fund,
         timing,
         script_shell,
         npm_umask,

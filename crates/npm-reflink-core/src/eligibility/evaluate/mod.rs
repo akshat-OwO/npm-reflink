@@ -351,6 +351,19 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
+    let funding = if effective.fund && effective.loglevel != "silent" && !resolved_by_npm {
+        let omit_counts = effective.install_strategy == InstallStrategy::Linked;
+        FundingTree {
+            packages,
+            workspace_paths: &workspace_paths,
+            manifests,
+            raw_edges: &graph.raw_edges,
+            legacy_peer_deps: effective.legacy_peer_deps,
+        }
+        .count(|location| inert.contains(location) || (!omit_counts && omitted.contains(location)))
+    } else {
+        0
+    };
     if !integrity_fetches.is_empty()
         && nodes
             .iter()
@@ -398,6 +411,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             recomputed_flags,
             inert,
             deprecations,
+            funding,
             supports_dev_engines,
             bin_dir_step,
             nodes,

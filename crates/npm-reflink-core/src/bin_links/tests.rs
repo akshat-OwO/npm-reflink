@@ -32,6 +32,7 @@ fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         omitted: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: 0,
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,

@@ -140,14 +140,10 @@ fn apply_cli_flag_body<'a>(
         }
         "--no-fund" => {
             reject_eq_val(flag, eq_val)?;
+            state.layer.fund = Some(false);
         }
         "--fund" => {
-            let val = parse_cli_bool(flag, eq_val, true)?;
-            if val {
-                return Err(IneligibleReason::UnsupportedFlag {
-                    flag: arg.to_owned(),
-                });
-            }
+            state.layer.fund = Some(parse_cli_bool(flag, eq_val, true)?);
         }
         "--no-save" => {
             reject_eq_val(flag, eq_val)?;
