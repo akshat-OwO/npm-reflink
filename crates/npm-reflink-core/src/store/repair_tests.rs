@@ -392,3 +392,15 @@ fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_insta
         .unwrap();
     assert!(store.lookup(&INTEGRITY).is_none());
 }
+
+#[test]
+fn an_entry_an_install_uses_is_handed_to_its_check_once() {
+    for (case, dir, kind) in stores() {
+        let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+        let install = open(&dir, kind);
+        install.note_used([&entry]);
+        assert_eq!(install.take_used().len(), 1, "{case}");
+        install.note_used([&entry]);
+        assert!(!install.has_used(), "{case}: owed twice");
+    }
+}

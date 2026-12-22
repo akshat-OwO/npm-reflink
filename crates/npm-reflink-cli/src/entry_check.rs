@@ -2,11 +2,14 @@ use std::{
     io,
     path::Path,
     process::ExitCode,
+    sync::{Arc, Mutex, PoisonError},
+    thread::JoinHandle,
     time::{Duration, SystemTime},
 };
 
 use npm_reflink_core::{
     cacache::{CheckWait, InstallUse, NpmProcess, UsedEntries, check_pending},
+    fast_path::set_used_entries_listener,
     store::Store,
 };
 use npm_reflink_fs::Materializer;
@@ -44,13 +47,63 @@ fn idle_before_check() -> Duration {
     IDLE_BEFORE_CHECK
 }
 
+#[derive(Default)]
+pub(crate) struct ChecksStarting(Arc<Mutex<Vec<JoinHandle<()>>>>);
+
+impl ChecksStarting {
+    pub(crate) fn while_installing(
+        project: &Path,
+        started: SystemTime,
+        npm: Option<&NpmProcess>,
+    ) -> Self {
+        let starting = Self::default();
+        if waits_for_check() {
+            return starting;
+        }
+        let threads = Arc::clone(&starting.0);
+        let project = project.to_path_buf();
+        let npm = npm.cloned();
+        set_used_entries_listener(Box::new(move |used| {
+            let project = project.clone();
+            let npm = npm.clone();
+            let thread = std::thread::Builder::new()
+                .name("entry-check".to_owned())
+                .spawn(move || {
+                    let _ = spawn_entry_check(&used, &project, started, npm.as_ref());
+                });
+            if let Ok(thread) = thread {
+                threads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(thread);
+            }
+        }));
+        starting
+    }
+
+    pub(crate) fn finish(self) {
+        for thread in self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn waits_for_check() -> bool {
+    cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some()
+}
+
 pub(crate) fn spawn_entry_check(
     used: &UsedEntries,
     project: &Path,
     started: SystemTime,
     npm: Option<&NpmProcess>,
 ) -> io::Result<()> {
-    let waits_for_check = cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some();
+    let waits_for_check = waits_for_check();
     used.owe_check(&InstallUse {
         project,
         started,

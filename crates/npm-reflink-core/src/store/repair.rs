@@ -41,6 +41,7 @@ pub type EntryKey = (EntryKind, Integrity);
 pub(super) struct Checks {
     ingested: Mutex<BTreeSet<EntryKey>>,
     used: Mutex<BTreeSet<EntryKey>>,
+    taken: Mutex<BTreeSet<EntryKey>>,
     sha1: Mutex<BTreeMap<Integrity, Sha1Digest>>,
     notices_read: AtomicBool,
     builds_dropped: AtomicBool,
@@ -74,8 +75,9 @@ impl Store {
 
     pub(crate) fn take_used(&self) -> BTreeMap<EntryKey, Option<Sha1Digest>> {
         let sha1 = locked(&self.checks.sha1);
-        std::mem::take(&mut *locked(&self.checks.used))
-            .into_iter()
+        let used = std::mem::take(&mut *locked(&self.checks.used));
+        locked(&self.checks.taken).extend(&used);
+        used.into_iter()
             .map(|key| (key, sha1.get(&key.1).copied()))
             .collect()
     }
@@ -90,11 +92,12 @@ impl Store {
 
     pub(crate) fn note_used<'a>(&self, entries: impl IntoIterator<Item = &'a StoreEntry>) {
         let ingested = locked(&self.checks.ingested);
+        let taken = locked(&self.checks.taken);
         locked(&self.checks.used).extend(
             entries
                 .into_iter()
                 .map(|entry| (entry.kind, entry.integrity))
-                .filter(|key| !ingested.contains(key)),
+                .filter(|key| !ingested.contains(key) && !taken.contains(key)),
         );
     }
 

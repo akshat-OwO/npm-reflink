@@ -45,7 +45,7 @@ The first version checked every entry before Materialization. The `Benchmark` wo
 
 So no path waits for the check:
 
-- A Fast-Path Install writes the list of entries it used to `v2/pending-checks/`, also when the run falls back or fails, and starts `npm-reflink check-entries`. The Extract Hook's worker does the same once npm closes its stdin.
+- A Fast-Path Install writes the list of entries it used to `v2/pending-checks/`, also when the run falls back or fails, and starts `npm-reflink check-entries`. It does both on another thread while Materialization runs, so npm doesn't wait for them. The Extract Hook's worker does the same once npm closes its stdin.
 - The process has its own process group and no descriptor of npm's, so nothing that waits for npm's group, output or terminal waits for the check. Its working directory is the store. It lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
 - A sound entry's record gets the time its check began as its mtime, and a check skips entries that another check covered after its own install used them, so checks of quick successive installs don't add up.
 - Entries the same process ingested are skipped.

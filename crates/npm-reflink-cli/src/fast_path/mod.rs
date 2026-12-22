@@ -27,7 +27,7 @@ use self::{
 };
 use crate::{
     cli::FastPathArgs,
-    entry_check::{npm_process, spawn_entry_check},
+    entry_check::{ChecksStarting, npm_process, spawn_entry_check},
     hook, progress,
     runtime_env::resolve_runtime_env,
     stdio::{errln, print_out},
@@ -151,6 +151,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         resolved_lockfile,
     };
 
+    let checks_starting = ChecksStarting::while_installing(&opts.cwd, started, npm.as_ref());
     let mut materializer = Materializer::new();
     if post_resolve
         && prefetch_session.is_none()
@@ -183,6 +184,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         run_fast_path(&opts, &materializer)
     };
+    checks_starting.finish();
     let report = display.map(progress::TtyProgress::finish);
     if let Some(refresh) = hook_refresh {
         let _ = refresh.join();

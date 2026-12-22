@@ -2,12 +2,12 @@ use std::{
     collections::BTreeSet,
     ops::ControlFlow,
     path::PathBuf,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, OnceLock, PoisonError},
     time::Instant,
 };
 
 use crate::{
-    cacache::UsedEntries,
+    cacache::{CacacheBridge, UsedEntries},
     eligibility::{InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
@@ -113,6 +113,22 @@ pub(crate) fn run_fast_path_inner(
     Ok(result)
 }
 
+type UsedEntriesListener = Box<dyn Fn(UsedEntries) + Send + Sync>;
+
+static USED_ENTRIES_LISTENER: OnceLock<UsedEntriesListener> = OnceLock::new();
+
+pub fn set_used_entries_listener(listener: UsedEntriesListener) -> bool {
+    USED_ENTRIES_LISTENER.set(listener).is_ok()
+}
+
+fn tell_used_entries_listener(bridge: Option<&CacacheBridge>) {
+    if let Some(listener) = USED_ENTRIES_LISTENER.get()
+        && let Some(used) = bridge.and_then(CacacheBridge::take_used)
+    {
+        listener(used);
+    }
+}
+
 fn failed_run() -> &'static Mutex<Option<UsedEntries>> {
     static USED: Mutex<Option<UsedEntries>> = Mutex::new(None);
     &USED
@@ -178,6 +194,7 @@ fn install_from_store(
         return stage::publish_empty_plan(&mut ctx, store, required_nm_roots);
     }
 
+    tell_used_entries_listener(bridge.as_ref());
     let stage::Staged {
         mut staging_guard,
         entries,
