@@ -12,7 +12,7 @@ pub fn materialize_bin_links(
     let mut targets = TargetCache::default();
     let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut links: Vec<(PathBuf, &str)> = Vec::with_capacity(planned.len());
-    let mut fix_groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut fix_targets: BTreeSet<PathBuf> = BTreeSet::new();
 
     for bin in &planned {
         let staged_link = resolve_in_staged(staged_nm_roots, &bin.link_rel_path)
@@ -34,10 +34,7 @@ pub fn materialize_bin_links(
 
         bin_dirs.insert(staged_bin_dir);
         links.push((staged_link, bin.symlink_target.as_str()));
-        let group = fix_groups.entry(canonical_target).or_default();
-        if !group.contains(&target_abs) {
-            group.push(target_abs);
-        }
+        fix_targets.insert(canonical_target);
     }
 
     let bin_dirs: Vec<PathBuf> = bin_dirs.into_iter().collect();
@@ -55,17 +52,10 @@ pub fn materialize_bin_links(
         |(link, _)| link.as_path(),
         |(link, target)| create_file_symlink(Path::new(target), link),
     )?;
-    let fix_groups: Vec<(PathBuf, Vec<PathBuf>)> = fix_groups.into_iter().collect();
-    for_each_entry(
-        &fix_groups,
-        workers,
-        |(canonical_target, _)| canonical_target.as_path(),
-        |(_, spellings)| {
-            spellings
-                .iter()
-                .try_for_each(|target| fix_bin_target(target, umask))
-        },
-    )
+    let fix_targets: Vec<PathBuf> = fix_targets.into_iter().collect();
+    for_each_entry(&fix_targets, workers, PathBuf::as_path, |target| {
+        fix_bin_target(target, umask)
+    })
 }
 
 pub fn mark_manifest_bins_executable(
@@ -101,11 +91,9 @@ pub fn relink_bins(
     let mut relinked = 0;
     let mut targets = TargetCache::default();
     for bin in bins {
-        if !needs_relink(cwd, bin, &mut targets)? {
+        let Some(canonical_target) = needs_relink(cwd, bin, &mut targets)? else {
             continue;
-        }
-        let pkg_root = join_posix(cwd, bin.package_rel());
-        let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
+        };
         let link_abs = join_posix(cwd, &bin.link_rel_path);
         let bin_dir = join_posix(cwd, &bin.bin_dir_rel);
         if fs::symlink_metadata(&bin_dir).is_err() {
@@ -131,7 +119,7 @@ pub fn relink_bins(
                 });
             }
         }
-        targets.fix_bin_target_once(&target_abs, umask)?;
+        targets.fix_bin_target_once(&canonical_target, umask)?;
         relinked += 1;
     }
     Ok(relinked)
@@ -144,7 +132,7 @@ pub fn bins_to_relink<'a>(
     let mut pending = Vec::new();
     let mut targets = TargetCache::default();
     for bin in bins {
-        if needs_relink(cwd, bin, &mut targets)? {
+        if needs_relink(cwd, bin, &mut targets)?.is_some() {
             pending.push(bin);
         }
     }
@@ -155,11 +143,17 @@ fn needs_relink(
     cwd: &Path,
     bin: &PlannedBinLink,
     targets: &mut TargetCache,
-) -> Result<bool, BinLinksError> {
+) -> Result<Option<PathBuf>, BinLinksError> {
     validate_relink(bin)?;
     let pkg_root = join_posix(cwd, bin.package_rel());
     let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
-    Ok(targets.bin_target_exists(&pkg_root, &target_abs, bin)? && !bin.is_in_place(cwd))
+    let Some(canonical_target) = targets.existing_bin_target(&pkg_root, &target_abs, bin)? else {
+        return Ok(None);
+    };
+    if bin.is_in_place(cwd) {
+        return Ok(None);
+    }
+    Ok(Some(canonical_target))
 }
 
 pub fn fix_bin_targets(
@@ -171,8 +165,8 @@ pub fn fix_bin_targets(
     for bin in bins {
         let pkg_root = join_posix(cwd, bin.package_rel());
         let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
-        if targets.bin_target_exists(&pkg_root, &target_abs, bin)? {
-            targets.fix_bin_target_once(&target_abs, umask)?;
+        if let Some(canonical_target) = targets.existing_bin_target(&pkg_root, &target_abs, bin)? {
+            targets.fix_bin_target_once(&canonical_target, umask)?;
         }
     }
     Ok(())

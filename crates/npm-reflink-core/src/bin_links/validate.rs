@@ -65,17 +65,6 @@ pub(super) struct TargetCache {
 }
 
 impl TargetCache {
-    pub(super) fn bin_target_exists(
-        &mut self,
-        pkg_root: &Path,
-        target_abs: &Path,
-        bin: &PlannedBinLink,
-    ) -> Result<bool, BinLinksError> {
-        Ok(self
-            .existing_bin_target(pkg_root, target_abs, bin)?
-            .is_some())
-    }
-
     pub(super) fn existing_bin_target(
         &mut self,
         pkg_root: &Path,
@@ -85,23 +74,25 @@ impl TargetCache {
         let Some(canonical_target) = self.resolved_target(target_abs)? else {
             return Ok(None);
         };
-        let canonical_pkg = self.canonical_root(pkg_root)?;
-        if !canonical_target.starts_with(&canonical_pkg) {
-            return Err(BinLinksError::UnsafeTarget {
-                package: bin.node_path.clone(),
-                bin_name: bin
-                    .link_rel_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-                target: bin.target_rel_in_pkg.clone(),
-                reason: format!(
-                    "resolved target `{}` escapes package root `{}`",
-                    canonical_target.display(),
-                    canonical_pkg.display()
-                ),
-            });
+        if bin.workspace_target.is_none() {
+            let canonical_pkg = self.canonical_root(pkg_root)?;
+            if !canonical_target.starts_with(&canonical_pkg) {
+                return Err(BinLinksError::UnsafeTarget {
+                    package: bin.node_path.clone(),
+                    bin_name: bin
+                        .link_rel_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    target: bin.target_rel_in_pkg.clone(),
+                    reason: format!(
+                        "resolved target `{}` escapes package root `{}`",
+                        canonical_target.display(),
+                        canonical_pkg.display()
+                    ),
+                });
+            }
         }
         Ok(Some(canonical_target))
     }
