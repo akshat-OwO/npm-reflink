@@ -363,6 +363,9 @@ jobs:
       - name: Test the nightly parity scripts
         run: node --test scripts/nightly-parity/nightly-parity.test.mjs
 
+      - name: Test the generated parity scripts
+        run: node --test scripts/generated-parity/generated-parity.test.mjs
+
       # nightly-npm.yml runs only on a schedule, so its version choice and issue handling are
       # tested here.
       - name: Test the nightly npm script

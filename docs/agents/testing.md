@@ -137,6 +137,28 @@ The run's summary shows which path every install took and why any fell back. A f
 
 To add a project, append its repository, full commit SHA, path and traits to `corpus.json`. Pick one with something the corpus lacks.
 
+## Parity on generated projects
+
+`scripts/generated-parity/run.mjs` builds small random projects, runs the same steps in each with plain npm and with npm-reflink, and compares every step. It finds combinations nobody wrote a fixture for. `.github/workflows/generated-parity.yml` runs it on fresh seeds every night with a time limit.
+
+```bash
+cargo build --release -p npm-reflink-cli
+node scripts/generated-parity/run.mjs --npm 11 --seed 1797940000-12    # one project from a report
+node scripts/generated-parity/run.mjs --case case.json                 # a shrunk project
+node scripts/generated-parity/run.mjs --npm 10 --npm 11 --npm latest --minutes 10
+```
+
+- **The seed is the project.** `generate.mjs` uses only the seed, so a seed gives the same project on every machine until someone changes the generator. `case.json` in the results keeps working after that.
+- **No network.** Each job has its own registry on a loopback port, and requests to any other host go to a proxy that doesn't exist.
+- **Steps.** Plain npm writes the first lockfile. Then come `npm ci` with an empty cache and Package Store, and edits followed by `npm install` or `npm ci` on the same checkout. The comparison stops at the first step that differs, because the projects are no longer the same after it.
+- **The rules are the nightly run's.** `compare.mjs`, `sandbox.mjs` and `compare-trees.cjs` decide what is a difference and what is noise, and stop the run when the harness changes a stored file.
+- **Failures shrink.** The report has a smaller project whose differences are all of kinds the generated one also had. Two bugs in one project can shrink to either one, so run the seed again after a fix.
+- **Known issues.** `known-issues.mjs` skips differences that an open issue explains and counts them in the summary. Remove a rule in the pull request that fixes its issue.
+- **Fast-Path share.** The summary shows it by npm version and step. If it drops, the run proves less: look at the fallback reasons before you trust a clean result.
+- **Check the harness with `--control`.** It runs plain npm on both sides, so every difference it reports is the harness's fault.
+
+A failing night opens or updates one issue. It never closes it: the next night has other seeds, so a clean night doesn't show that a bug is gone. Reproduce each cause by hand, file it as its own issue, and close the nightly one.
+
 ## The nightly run against npm releases
 
 `.github/workflows/nightly-npm.yml` runs the workspace tests and `scripts/e2e/parity.sh` on Linux and macOS every night, so a new npm release fails there before a user finds it. `scripts/nightly-npm/nightly-npm.mjs` picks the versions and reports the result.

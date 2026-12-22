@@ -131,6 +131,7 @@ async function main() {
     });
   }
   const results = [];
+  let broken = null;
   try {
     const npms = await installNpms(setup, values);
     console.log(`npm ${npms.map(({ version }) => version).join(', ')}, node ${process.version}, ${process.platform} ${process.arch}`);
@@ -148,7 +149,7 @@ async function main() {
       };
       const sandbox = new Sandbox({ workDir: path.join(workDir, `job-${id}`), bin: values.bin, env });
       await sandbox.prepare();
-      for (let next = queue.next(); !next.done && Date.now() < deadline; next = queue.next()) {
+      for (let next = queue.next(); !next.done && !broken && Date.now() < deadline; next = queue.next()) {
         const testCase = next.value;
         // One seed runs on every npm; generated ones take turns.
         const turn = index++;
@@ -193,11 +194,18 @@ async function main() {
       await runner.clean();
       return entry;
     };
-    await Promise.all(Array.from({ length: Number(values.jobs) }, (_, id) => work(id)));
+    // When the harness itself fails, the other jobs finish their project before the cleanup.
+    const jobs = Array.from({ length: Number(values.jobs) }, (_, id) =>
+      work(id).catch((error) => {
+        broken ??= error;
+      }),
+    );
+    await Promise.all(jobs);
   } finally {
     for (const registry of workers) await registry.stop();
     await setup.remove('.');
   }
+  if (broken) throw broken;
   fs.writeFileSync(path.join(out, 'results.json'), `${JSON.stringify(results)}\n`);
   const summary = renderSummary(results);
   fs.writeFileSync(path.join(out, 'summary.md'), summary);

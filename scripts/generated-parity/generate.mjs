@@ -119,7 +119,7 @@ function rangeFor(random, versions) {
     [6, '*'],
     [5, `${major}.x`],
     [3, `${major}.${minor}`],
-    [5, `${version} || ${random.pick(versions)}`],
+    [5, random.sample(versions, 2).join(' || ')],
     [3, `>=${version} <9`],
     [2, 'latest'],
     [2, ''],

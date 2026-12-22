@@ -72,8 +72,16 @@ export class CaseRunner {
 
     const compare = (index, run) => {
       const { found } = compareRuns(plain[index], run, sandbox.workDir);
-      const context = { found, plain: plain[index], reflink: run, workDir: sandbox.workDir };
-      return splitKnown({ ...context, npmMajor: this.npmMajor, testCase, step: testCase.steps[index] });
+      return splitKnown({
+        found,
+        plain: plain[index],
+        reflink: run,
+        // The repeated run isn't in debug mode and doesn't say which path it took.
+        path: installPath(reflink[index].stderr),
+        workDir: sandbox.workDir,
+        npmMajor: this.npmMajor,
+        testCase,
+      });
     };
     let repeated;
     const steps = [];

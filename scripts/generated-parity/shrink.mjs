@@ -50,6 +50,21 @@ function withoutPackage(testCase, name) {
   return next;
 }
 
+/** Replaces a dependency on `name` by the dependencies of its version, to shorten a chain. */
+function withoutLink(testCase, name, version) {
+  const next = structuredClone(testCase);
+  const { dependencies = {}, optionalDependencies } = next.packages[name][version];
+  for (const manifest of [...Object.values(next.packages).flatMap(Object.values), ...Object.values(next.files)]) {
+    if (manifest.dependencies?.[name] === undefined) continue;
+    delete manifest.dependencies[name];
+    manifest.dependencies = { ...dependencies, ...manifest.dependencies };
+    if (optionalDependencies) {
+      manifest.optionalDependencies = { ...optionalDependencies, ...manifest.optionalDependencies };
+    }
+  }
+  return withoutPackage(next, name);
+}
+
 /** Only the package versions the lockfile or an edit names. */
 function onlyUsed(testCase, lockfile) {
   const next = structuredClone(testCase);
@@ -116,6 +131,11 @@ function* candidates(testCase) {
     if (file !== 'package.json') yield change((next) => delete next.files[file]);
   }
   for (const name of Object.keys(testCase.packages)) yield withoutPackage(testCase, name);
+  for (const [name, versions] of Object.entries(testCase.packages)) {
+    const [version, ...others] = Object.keys(versions);
+    const { dependencies, optionalDependencies } = versions[version];
+    if (others.length === 0 && (dependencies || optionalDependencies)) yield withoutLink(testCase, name, version);
+  }
   for (const [index, { edits, run }] of steps.entries()) {
     if (edits.length + steps.length > 1) {
       for (const at of edits.keys()) yield change((next) => next.steps[index].edits.splice(at, 1));
@@ -154,9 +174,9 @@ export async function shrink(testCase, result, { run, deadline }) {
     const used = onlyUsed(best, result.lockfile);
     if (await fails(used)) best = used;
   }
-  for (let smaller = true; smaller; ) {
+  // Each round tries every candidate, and goes on from the smaller case where the last one worked.
+  for (let smaller = true; smaller && Date.now() < deadline; ) {
     smaller = false;
-    // Each success restarts nothing: later candidates of this round are made from the smaller case.
     let position = 0;
     for (let next = nth(best, position); next && Date.now() < deadline; next = nth(best, position)) {
       if (await fails(next)) {
@@ -166,7 +186,6 @@ export async function shrink(testCase, result, { run, deadline }) {
         position += 1;
       }
     }
-    if (Date.now() >= deadline) break;
   }
   return { testCase: best, tries };
 }

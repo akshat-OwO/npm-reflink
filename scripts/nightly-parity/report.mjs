@@ -22,8 +22,8 @@ import { readCorpus, selectProjects } from './corpus.mjs';
 import { ROTATION } from './plan.mjs';
 
 const ISSUE_TITLE = 'Nightly project parity: npm-reflink differs from plain npm';
-const LABELS = ['bug', 'needs-triage'];
-const BOT = 'github-actions[bot]';
+export const LABELS = ['bug', 'needs-triage'];
+export const BOT = 'github-actions[bot]';
 const STATE_START = '<!-- nightly-parity-state ';
 // GitHub rejects bodies over 65,536 characters.
 const MAX_BODY = 65_000;
@@ -258,7 +258,7 @@ export function renderIssue(state, corpus, runUrl) {
   return render(listed, detailed);
 }
 
-async function github(method, route, body) {
+export async function github(method, route, body) {
   const base = process.env.GITHUB_API_URL ?? 'https://api.github.com';
   const response = await fetch(`${base}/repos/${process.env.GITHUB_REPOSITORY}${route}`, {
     method,
