@@ -47,6 +47,13 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         return ineligible(IneligibleReason::UnknownNpmRuntime);
     };
     let config = NpmConfig::load(cwd, env, home, runtime, platform);
+    if let Some(major) = config.npm_major
+        && !npm_support::is_supported_npm_major(major)
+        && !npm_support::opts_in_to_untested_npm(env)
+        && let Err(stop) = sink.report(IneligibleReason::UntestedNpmMajor { major })
+    {
+        return ineligible(stop);
+    }
 
     let shrinkwrap_path = cwd.join("npm-shrinkwrap.json");
     let lock_path = if !shrinkwrap_path.is_file() {

@@ -26,28 +26,56 @@ fn clones(_a: &Path, _b: &Path) -> Result<Capabilities, FsError> {
 }
 
 #[test]
-fn npm_behind_a_shim_reports_its_own_version() {
+fn npm_behind_a_shim_reports_its_own_version_and_support() {
     let tmp = TempDir::new().unwrap();
     let home = fs::canonicalize(tmp.path()).unwrap();
     let cwd = home.join("project");
     fs::create_dir_all(&cwd).unwrap();
     let bin = home.join("shims");
-    write_exec(
-        &bin.join("npm"),
-        "#!/bin/sh\n[ \"${0##*/}\" = npm ] && [ \"$NPM_REFLINK\" = 0 ] && echo 11.2.0\n",
-    );
-    let env = AdminEnv::for_test(
-        BTreeMap::from([("PATH".to_owned(), bin.display().to_string())]),
-        &home,
-        &cwd,
-        false,
-    );
-    let checks = checks(&DoctorInputs {
-        env: &env,
-        bin_version: "1.0.0",
-        bin_path: None,
-        probe: &clones,
-    });
-    assert_eq!(checks[4].level, Level::Ok);
-    assert_eq!(checks[4].detail, "11.2.0 (~/shims/npm)");
+    for (version, opt_in, level, detail, helps) in [
+        ("11.2.0", false, Level::Ok, "11.2.0 (~/shims/npm)", false),
+        ("11.99.0", false, Level::Ok, "11.99.0 (~/shims/npm)", false),
+        (
+            "99.0.0-pre.1",
+            false,
+            Level::Warn,
+            "99.0.0-pre.1 (~/shims/npm) is untested, so npm-reflink leaves it unchanged",
+            true,
+        ),
+        (
+            "99.0.0",
+            true,
+            Level::Warn,
+            "99.0.0 (~/shims/npm) is untested, and NPM_REFLINK_UNTESTED_NPM=1 turns npm-reflink \
+             on for it",
+            false,
+        ),
+    ] {
+        write_exec(
+            &bin.join("npm"),
+            &format!(
+                "#!/bin/sh\n[ \"${{0##*/}}\" = npm ] && [ \"$NPM_REFLINK\" = 0 ] && echo {version}\n"
+            ),
+        );
+        let mut vars = BTreeMap::from([("PATH".to_owned(), bin.display().to_string())]);
+        if opt_in {
+            vars.insert("NPM_REFLINK_UNTESTED_NPM".to_owned(), "1".to_owned());
+        }
+        let env = AdminEnv::for_test(vars, &home, &cwd, false);
+        let checks = checks(&DoctorInputs {
+            env: &env,
+            bin_version: "1.0.0",
+            bin_path: None,
+            probe: &clones,
+        });
+        let npm = &checks[4];
+        assert_eq!((npm.level, npm.detail.as_str()), (level, detail));
+        let help = npm.help.as_deref().unwrap_or_default();
+        assert_eq!(
+            help.contains("A newer npm-reflink may support npm 99")
+                && help.contains("NPM_REFLINK_UNTESTED_NPM=1"),
+            helps,
+            "{version}: {help}"
+        );
+    }
 }

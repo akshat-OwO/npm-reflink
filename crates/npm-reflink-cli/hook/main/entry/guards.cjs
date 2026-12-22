@@ -53,6 +53,18 @@ function hookContext() {
   if (npmMajor === null) {
     return;
   }
+  if (
+    !SUPPORTED_NPM_MAJORS.includes(npmMajor) &&
+    process.env.NPM_REFLINK_UNTESTED_NPM !== '1'
+  ) {
+    module.npmReflinkServed = true;
+    debugLog(
+      `skip: npm ${npmVersion} is untested with npm-reflink ${HOOK_VERSION}, which supports` +
+        ` npm ${SUPPORTED_NPM_MAJORS.join(', ')}; npm runs unchanged. A newer npm-reflink may` +
+        ` support npm ${npmMajor}. To use this one anyway, set NPM_REFLINK_UNTESTED_NPM=1`,
+    );
+    return;
+  }
 
   const cwd = process.cwd();
   let canonicalCwd;

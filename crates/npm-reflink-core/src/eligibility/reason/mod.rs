@@ -5,6 +5,9 @@ use super::*;
 pub enum IneligibleReason {
     MissingCommand,
     UnknownNpmRuntime,
+    UntestedNpmMajor {
+        major: u32,
+    },
     UnsupportedOverride {
         detail: String,
     },

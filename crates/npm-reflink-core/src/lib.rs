@@ -22,6 +22,7 @@ pub mod maintenance;
 mod manifest_extensions;
 mod nopt;
 mod npm_semver;
+pub mod npm_support;
 mod overrides;
 pub mod packument_index;
 pub mod policy;

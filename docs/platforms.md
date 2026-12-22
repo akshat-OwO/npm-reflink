@@ -14,8 +14,14 @@ Windows and other operating systems are not supported. The npm package and the i
 
 | Tool | Versions |
 | --- | --- |
-| npm | 10, 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. Other versions are untested. |
+| npm | 10, 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. On any other major version, older or newer, npm-reflink leaves npm unchanged. |
 | Node.js | 18 or later for the `npm-reflink` npm package. The hook runs on the Node that runs npm. |
+
+A new npm major can change the tree, the lockfile or which scripts run, so npm-reflink waits until it is tested with that major. New minor and patch versions of a supported major work as before.
+
+- `npm-reflink doctor` warns when your npm is untested. `NPM_REFLINK_DEBUG=1` prints the reason on each install.
+- A newer npm-reflink may support your npm, so update npm-reflink first.
+- To try npm-reflink on an untested major anyway, such as an npm prerelease, set `NPM_REFLINK_UNTESTED_NPM=1`. The install may then differ from npm's.
 
 ## Materialization by filesystem
 

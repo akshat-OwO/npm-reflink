@@ -52,6 +52,9 @@ mod entry_modes;
 mod npm_checks;
 
 #[cfg(test)]
+mod npm_versions;
+
+#[cfg(test)]
 mod resolution_wrappers;
 
 #[cfg(test)]

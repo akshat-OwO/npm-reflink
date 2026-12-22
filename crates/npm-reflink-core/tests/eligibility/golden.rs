@@ -493,6 +493,26 @@ fn all_reasons_reports_every_independent_blocker_in_order() {
         eval_all(&dir, &["ci"], None),
         vec![IneligibleReason::UnknownNpmRuntime]
     );
+
+    let (_install, untested) = npm_runtime_with_version("99.0.0");
+    for (vars, expected) in [
+        (
+            &[][..],
+            vec![IneligibleReason::UntestedNpmMajor { major: 99 }],
+        ),
+        (&[("NPM_REFLINK_UNTESTED_NPM", "1")][..], vec![]),
+    ] {
+        let (reasons, _) = evaluate_dir_all_reasons(
+            &ts,
+            None,
+            &owned_args(&["ci"]),
+            darwin(),
+            &env_map(vars),
+            None,
+            Some(&untested),
+        );
+        assert_eq!(reasons, expected, "{vars:?}");
+    }
 }
 
 #[test]

@@ -85,6 +85,7 @@ Set these for one command, as in `NPM_REFLINK=0 npm ci`, or in your shell profil
 | Variable | Effect |
 | --- | --- |
 | `NPM_REFLINK=0` | Turns the hook off. npm runs unchanged. |
+| `NPM_REFLINK_UNTESTED_NPM=1` | Turns npm-reflink on for an npm major version it [wasn't tested with](platforms.md#npm-and-nodejs-versions), for testing npm prereleases. Without it, npm runs unchanged there. |
 | `NPM_REFLINK_DIR` | Package Store location. The default is `~/.npm-reflink`. |
 | `NPM_REFLINK_DEBUG=1` | Prints the hook's decisions and timings to stderr, for example `fast-path status=fallback reason="cache-miss"`. |
 | `NPM_REFLINK_FAST_PATH=0` | Skips the Fast-Path Install. npm installs with the [Extract Hook](how-it-works.md#extract-hook). |
