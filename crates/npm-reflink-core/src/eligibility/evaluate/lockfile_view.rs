@@ -94,13 +94,15 @@ pub(super) fn lockfile_view<'a>(
     if !resolved_by_npm {
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
+        let adds_missing_optional = || config.adds_missing_optional() != Some(false);
         if let Some(edge) = crate::ideal_tree::first_problem_edge(
             packages,
-            &graph.raw_edges,
+            graph,
             workspace_paths,
             effective.legacy_peer_deps,
             &overridden,
             &mut trusts_peer_optional,
+            &adds_missing_optional,
         ) {
             sink.report(IneligibleReason::ManifestOutOfSync {
                 path: edge.from,

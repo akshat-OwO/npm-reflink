@@ -1,6 +1,7 @@
 mod flags;
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -8,12 +9,14 @@ pub(crate) use flags::{DepFlags, calc_dep_flags};
 
 use crate::{
     eligibility::{
-        RawEdge, edge_specs, is_top_node, normalize_relpath, parent_resolve_dir,
-        resolve_link_target, resolve_raw_dep_location,
+        LockfileGraph, MissingDependency, RawEdge, edge_specs, is_top_node, normalize_relpath,
+        parent_resolve_dir, resolve_link_target, resolve_raw_dep_location,
     },
     extraneous::PeerOptionalRule,
     lockfile::{BundleDependencies, LockfilePackage},
 };
+
+const UNRESOLVED: &str = "no lockfile entry resolves it";
 
 type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 
@@ -59,10 +62,7 @@ fn edge_problem<'a>(
 ) -> (Option<String>, Option<&'a str>) {
     let peer_optional = peer == Some(true);
     let Some(raw_target) = resolve_raw_dep_location(packages, from, name) else {
-        return (
-            (!peer_optional).then(|| "no lockfile entry resolves it".to_owned()),
-            None,
-        );
+        return ((!peer_optional).then(|| UNRESOLVED.to_owned()), None);
     };
     let Some(raw_entry) = packages.get(raw_target) else {
         return (None, None);
@@ -109,11 +109,12 @@ fn edge_problem<'a>(
 
 pub(crate) fn first_problem_edge(
     packages: &Packages<'_>,
-    raw_edges: &[Vec<RawEdge<'_>>],
+    graph: &LockfileGraph<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
     overridden: &crate::overrides::OverriddenEdges,
     trusts_peer_optional: &mut dyn FnMut() -> bool,
+    adds_missing_optional: &dyn Fn() -> bool,
 ) -> Option<ProblemEdge> {
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     visited.insert("");
@@ -171,11 +172,29 @@ pub(crate) fn first_problem_edge(
             }
         }
     }
+
+    let mut reached: Option<Vec<bool>> = None;
+    if let Some(dependency) = first_missing_dependency(
+        packages,
+        graph,
+        &visited,
+        adds_missing_optional,
+        &mut reached,
+    ) {
+        keep(
+            &mut found,
+            ProblemEdge {
+                from: dependency.location.to_owned(),
+                name: dependency.name.to_owned(),
+                spec: dependency.spec.to_owned(),
+                detail: UNRESOLVED.to_owned(),
+            },
+        );
+    }
     if legacy_peer_deps {
         return found;
     }
 
-    let mut reached: Option<Vec<bool>> = None;
     for (i, (loc, entry)) in packages.iter().enumerate() {
         let loc = loc.as_ref();
         if entry.link || entry.peer_dependencies.is_empty() || visited.contains(loc) {
@@ -205,7 +224,7 @@ pub(crate) fn first_problem_edge(
             ) else {
                 continue;
             };
-            let reached = reached.get_or_insert_with(|| init_tree_walk(packages, raw_edges));
+            let reached = reached.get_or_insert_with(|| init_tree_walk(packages, &graph.raw_edges));
             if !reached.get(i).copied().unwrap_or(false) {
                 break;
             }
@@ -222,6 +241,27 @@ pub(crate) fn first_problem_edge(
         }
     }
     found
+}
+
+fn first_missing_dependency<'g>(
+    packages: &Packages<'_>,
+    graph: &'g LockfileGraph<'_>,
+    checked: &BTreeSet<&str>,
+    adds_missing_optional: &dyn Fn() -> bool,
+    reached: &mut Option<Vec<bool>>,
+) -> Option<&'g MissingDependency<'g>> {
+    let adds_optional = OnceCell::new();
+    graph.missing.iter().find(|dependency| {
+        !checked.contains(dependency.location)
+            && (!dependency.optional || *adds_optional.get_or_init(adds_missing_optional))
+            && !packages
+                .get(dependency.location)
+                .is_some_and(|entry| bundles(entry, dependency.name))
+            && reached
+                .get_or_insert_with(|| init_tree_walk(packages, &graph.raw_edges))
+                .get(dependency.from)
+                .is_some_and(|&reached| reached)
+    })
 }
 
 fn keep(found: &mut Option<ProblemEdge>, edge: ProblemEdge) {

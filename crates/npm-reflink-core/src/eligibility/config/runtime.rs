@@ -24,6 +24,15 @@ pub(super) fn top_bin_dir_step_of(version: (u32, u32, u32)) -> BinDirStep {
     }
 }
 
+pub(super) fn adds_missing_optional_since(version: (u32, u32, u32)) -> bool {
+    version >= (11, 6, 2)
+}
+
+fn method_body<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
+    let tail = &source[source.find(signature)?..];
+    Some(tail.find("\n  }").map_or(tail, |end| &tail[..end]))
+}
+
 impl NpmRuntime {
     pub(crate) fn npm_version(&self) -> Option<String> {
         let raw = fs::read_to_string(self.npm_dir.join("package.json")).ok()?;
@@ -59,12 +68,8 @@ impl NpmRuntime {
         let Ok(content) = fs::read_to_string(build_ideal) else {
             return false;
         };
-        let Some(start) = content.find("async #checkEngineAndPlatform") else {
-            return false;
-        };
-        let tail = &content[start..];
-        let body = tail.find("\n  }").map_or(tail, |end| &tail[..end]);
-        body.contains("shouldOmit")
+        method_body(&content, "async #checkEngineAndPlatform")
+            .is_some_and(|body| body.contains("shouldOmit"))
     }
 
     pub fn supports_modern_linked_layout(&self) -> bool {
@@ -151,6 +156,16 @@ impl NpmRuntime {
         )
         .ok()?;
         Some(src.contains("this.options.save !== false"))
+    }
+
+    pub(crate) fn adds_missing_optional(&self) -> Option<bool> {
+        fs::read_to_string(
+            self.npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js"),
+        )
+        .ok()
+        .and_then(|src| Some(method_body(&src, "async #initTree")?.contains("!edge.to")))
+        .or_else(|| self.npm_semver().map(adds_missing_optional_since))
     }
 
     pub(crate) fn peer_optional_rule(&self) -> Option<crate::extraneous::PeerOptionalRule> {
