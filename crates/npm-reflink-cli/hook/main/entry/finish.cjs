@@ -60,7 +60,7 @@ function startFinish(
   };
 
   const deprecations = showsWarnings(result.loglevel || 'notice')
-    ? resultDeprecations(result, () => npmTextCleaner(npmDir))
+    ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
   const configWarnings = resultConfigWarnings(result);
@@ -81,7 +81,7 @@ function startFinish(
     const mode = installUiMode({ silent: silentNow, color: colorNow });
     if (!mode) {
       if (!warnedByNpm) {
-        writeDeprecations(deprecations, colorNow);
+        writeDeprecations(npmDir, deprecations, colorNow);
       }
       if (!silentNow) {
         write(formatSummaryLine(count, startedAt, removed, changed));
@@ -106,7 +106,7 @@ function startFinish(
           ...(built > 0 ? [`${built} prepared`] : []),
         ];
       })(),
-      deprecations: mode.minimal ? [] : deprecations,
+      deprecations: mode.minimal ? [] : cleanDeprecations(npmDir, deprecations),
     });
     process.stdout.write(`${lines.join('\n')}\n`);
   };

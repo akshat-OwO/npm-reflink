@@ -59,17 +59,20 @@ function npmTextCleaner(npmDir) {
   };
 }
 
-function resultDeprecations(result, cleaner = () => (text) => text) {
-  const listed = Array.isArray(result.deprecations)
+function resultDeprecations(result) {
+  return Array.isArray(result.deprecations)
     ? result.deprecations.filter(
         (d) => d && typeof d.id === 'string' && typeof d.message === 'string',
       )
     : [];
-  if (listed.length === 0) {
+}
+
+function cleanDeprecations(npmDir, deprecations) {
+  if (deprecations.length === 0) {
     return [];
   }
-  const clean = cleaner();
-  return listed.map((d) => ({ id: clean(d.id), message: clean(d.message) }));
+  const clean = npmTextCleaner(npmDir);
+  return deprecations.map((d) => ({ id: clean(d.id), message: clean(d.message) }));
 }
 
 function writeInterrupted(startedAt, state, { color = true, silent = false } = {}) {
@@ -94,12 +97,16 @@ function warnPrefix(title, paint) {
     : ['npm', 'warn', title];
 }
 
-function writeDeprecations(deprecations, color) {
-  const paint = color && process.stderr.isTTY && !process.env.NO_COLOR;
-  const prefix = warnPrefix('deprecated', paint).join(' ');
-  for (const { id, message } of deprecations) {
-    process.stderr.write(`${prefix} ${id}: ${message}\n`);
-  }
+function prefixLines(prefix, text) {
+  return text.split(/\r?\n/).map((line) => (line ? `${prefix} ${line}` : prefix));
+}
+
+function writeDeprecations(npmDir, deprecations, color) {
+  writeNpmWarnings(
+    npmDir,
+    deprecations.map(({ id, message }) => ['deprecated', `${id}: ${message}`]),
+    color,
+  );
 }
 
 function resultEngineWarnings(result) {
@@ -176,13 +183,7 @@ function writeNpmWarnings(npmDir, warnings, color) {
       process.stderr.write(format({ colors: paint, prefix }, ...args));
       continue;
     }
-    const head = prefix.join(' ');
     const text = require('node:util').formatWithOptions({ colors: paint }, ...args);
-    process.stderr.write(
-      text
-        .split(/\r?\n/)
-        .map((l) => `${head}${l ? ' ' : ''}${l}\n`)
-        .join(''),
-    );
+    process.stderr.write(`${prefixLines(prefix.join(' '), stripControl(text)).join('\n')}\n`);
   }
 }
