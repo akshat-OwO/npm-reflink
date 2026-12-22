@@ -1,3 +1,5 @@
+use std::ops::Bound;
+
 use super::*;
 
 pub(super) struct SkipInputs<'s, 'a> {
@@ -62,25 +64,21 @@ pub(super) fn skipped_packages<'a>(
         skipped.extend(set);
     }
     if !skipped.is_empty() && optional_sets.rule().skips_while_unpacking() {
-        let nested: Vec<&str> = packages
-            .keys()
-            .map(AsRef::as_ref)
-            .filter(|loc| has_ancestor_in(loc, &skipped))
+        let nested: Vec<&str> = skipped
+            .iter()
+            .flat_map(|loc| packages_inside(packages, loc))
             .collect();
         skipped.extend(nested);
     }
     Ok(skipped)
 }
 
-fn has_ancestor_in(loc: &str, skipped: &BTreeSet<&str>) -> bool {
-    let mut parent = parent_resolve_dir(loc);
-    while !parent.is_empty() {
-        if skipped.contains(parent) {
-            return true;
-        }
-        parent = parent_resolve_dir(parent);
-    }
-    false
+fn packages_inside<'a>(packages: &'a Packages<'a>, loc: &str) -> impl Iterator<Item = &'a str> {
+    let folder = format!("{loc}/node_modules/");
+    packages
+        .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
+        .map(|(inside, _)| inside.as_ref())
+        .take_while(move |inside| inside.starts_with(folder.as_str()))
 }
 
 pub(super) fn skipped_parent_dirs(
@@ -109,7 +107,20 @@ pub(super) fn skipped_parent_dirs(
     if left_out.is_empty() {
         return BTreeSet::new();
     }
-    let planned: BTreeSet<&str> = nodes.iter().map(|node| node.path.as_str()).collect();
+    let owners: BTreeSet<&str> = left_out
+        .iter()
+        .map(|loc| parent_resolve_dir(loc))
+        .filter(|owner| !owner.is_empty() && !inputs.workspace_paths.contains(*owner))
+        .collect();
+    let planned: BTreeSet<&str> = if owners.is_empty() {
+        BTreeSet::new()
+    } else {
+        nodes
+            .iter()
+            .map(|node| node.path.as_str())
+            .filter(|path| owners.contains(path))
+            .collect()
+    };
     left_out
         .into_iter()
         .filter(|loc| {
