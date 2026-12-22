@@ -143,6 +143,7 @@ mod linked {
             omitted: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
+            funding: crate::eligibility::FundingCount::default(),
             engine_warnings: Vec::new(),
             config_warnings: Vec::new(),
             lockfile_save: None,
@@ -237,7 +238,7 @@ mod linked {
             }),
         ];
         for (want, break_tree) in cases {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
             let dir = tmp.path();
             write_tree(dir);
             plan_linked_reconcile(dir, &plan()).unwrap();
@@ -249,7 +250,7 @@ mod linked {
 
     #[test]
     fn normalized_bins_update_in_place_but_raw_bin_checks_go_to_npm() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let dir = tmp.path();
         write_tree(dir);
         let mut unnormalized = plan();
@@ -286,7 +287,7 @@ mod linked {
             })
         };
         for listed in [false, true] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
             let dir = tmp.path();
             write_package(dir, "node_modules/a");
             let mut packages = serde_json::Map::new();
@@ -425,7 +426,7 @@ mod linked {
             ),
         ];
         for (case, edit, want) in cases {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
             let dir = tmp.path();
             for path in [PARENT, BUNDLER, BUNDLED] {
                 write_package(dir, path);
@@ -473,7 +474,7 @@ mod linked {
             })
         };
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let dir = tmp.path();
         write_package(dir, "packages/ws");
         write_link(dir, WS, "packages/ws");

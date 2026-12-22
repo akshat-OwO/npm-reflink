@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) struct Fixture {
-    pub(super) tmp: tempfile::TempDir,
+    pub(super) tmp: npm_reflink_testing::TempDir,
     pub(super) registry: LocalTarballRegistry,
     pub(super) hook: PathBuf,
     pub(super) store: PathBuf,
@@ -31,15 +31,9 @@ pub(super) const OFFLINE: Net = Net {
     git: false,
 };
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        make_removable(self.tmp.path());
-    }
-}
-
 impl Fixture {
     pub(super) fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let registry = start_registry();
         let hook = write_isolated_hook(&tmp.path().join("home"));
         let repos = tmp.path().join("repos");
@@ -92,6 +86,7 @@ impl Fixture {
                 ),
                 ("index.js", "module.exports = 'hosted';\n"),
                 ("extra.txt", "only in a clone\n"),
+                (".gitignore", "node_modules\n"),
                 (".gitattributes", "extra.txt export-ignore\n"),
             ],
         );

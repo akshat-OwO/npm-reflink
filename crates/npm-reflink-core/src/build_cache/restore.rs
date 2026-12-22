@@ -19,16 +19,17 @@ impl BuildExtractOutcome {
     }
 }
 
-pub const BUILD_STAGING_MARKER: &str = ".npm-reflink-tmp-";
+pub const BUILD_STAGING_PREFIX: &str = ".npm-reflink-stage.npm-reflink-tmp-";
 
 pub fn build_staging_path(dest: &Path, tag: &str) -> Option<PathBuf> {
     if !dest.is_absolute() {
         return None;
     }
     let parent = dest.parent()?;
-    let mut staged = dest.file_name()?.to_os_string();
-    staged.push(BUILD_STAGING_MARKER);
+    let mut staged = OsString::from(BUILD_STAGING_PREFIX);
     staged.push(tag);
+    staged.push("-");
+    staged.push(dest.file_name()?);
     Some(parent.join(staged))
 }
 

@@ -119,6 +119,19 @@ function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins
   }
 }
 
+async function countInstalledFunding(path, npmDir, where, flatOptions, planned) {
+  try {
+    const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
+    const Arborist = load('@npmcli/arborist');
+    const { readTree } = load('libnpmfund');
+    const tree = await new Arborist({ ...flatOptions, path: where }).loadActual();
+    return readTree(tree, { countOnly: true }).length;
+  } catch (err) {
+    debugLog(`funding: could not recount after an optional failure: ${err && err.message}`);
+    return planned;
+  }
+}
+
 function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
   if (!unreviewedScripts.length) {
     return;

@@ -89,7 +89,7 @@ fn write_blob(path: &Path, bytes: &[u8]) {
 fn bridge_requests_ingest_from_cacache_and_record_the_memo() {
     use npm_reflink_core::cacache::{content_path, sha1_content_path};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let store_dir = dir.path().join("store");
     let cacache = dir.path().join("_cacache");
     let service = open_service(&WorkerOptions {
@@ -240,7 +240,7 @@ fn bridge_requests_ingest_from_cacache_and_record_the_memo() {
 fn build_extract_aborts_before_swap_on_broken_pipe() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let open = || {
         open_service(&WorkerOptions {
             store_dir: Some(dir.path().join("store")),

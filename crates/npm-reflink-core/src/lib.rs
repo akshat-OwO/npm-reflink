@@ -10,6 +10,7 @@ pub mod engine_warnings;
 pub mod extract;
 mod extraneous;
 pub mod fast_path;
+pub mod fault;
 pub mod fs_ops;
 pub mod git_cache;
 pub mod hidden_lockfile;

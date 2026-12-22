@@ -49,6 +49,7 @@ fn cli_commands_and_safe_flag_allowlist() {
                 "--ignore-scripts",
                 "--no-audit",
                 "--no-fund",
+                "--fund",
                 "--prefer-offline",
                 "--offline",
                 "--loglevel",
@@ -107,7 +108,6 @@ fn cli_commands_and_safe_flag_allowlist() {
         "-f",
         "--unknown-flag",
         "--audit",
-        "--fund",
         "--save",
         "--progress",
     ] {
@@ -296,6 +296,73 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
         panic!("expected eligible")
     };
     assert!(p_col.color);
+}
+
+#[test]
+fn an_audit_the_user_asked_for_falls_back_with_npm_precedence() {
+    let (raw, manifests) = load_fixture_lock_and_manifests("workspace-monorepo");
+    let lock = Lockfile::parse(&raw).unwrap();
+    let on = Some("audit=true");
+    let off = Some("audit=false");
+    for (global, user, project, env, args, asked) in [
+        (None, None, None, None, &[][..], false),
+        (on, None, None, None, &[], true),
+        (None, on, None, None, &[], true),
+        (None, None, on, None, &[], true),
+        (None, None, None, Some("true"), &[], true),
+        (on, off, None, None, &[], false),
+        (None, on, off, None, &[], false),
+        (None, off, on, None, &[], true),
+        (None, None, on, Some("false"), &[], false),
+        (None, None, off, Some("true"), &[], true),
+        (None, None, on, Some("true"), &["--no-audit"], false),
+        (None, None, on, None, &["--audit=false"], false),
+        (None, None, Some("audit"), None, &[], true),
+        (None, None, Some("[audit]"), None, &[], true),
+        (None, None, Some("audit=1"), None, &[], true),
+        (None, None, Some("audit=0"), None, &[], true),
+        (None, None, Some("audit=null"), None, &[], true),
+        (None, None, Some("audit=${CHECK}"), None, &[], true),
+        (None, None, Some("audit=${UNSET?}"), None, &[], true),
+    ] {
+        let mut env_vars = env_map(&[("CHECK", "yes")]);
+        if let Some(value) = env {
+            env_vars.insert("npm_config_audit".to_owned(), value.to_owned());
+        }
+        let cfg = NpmConfig::from_sources(global, user, project, &env_vars, darwin());
+        let decision = Eligibility::evaluate("ci", args, &cfg, &lock, &manifests);
+        if asked {
+            assert_unsupported_config(&decision, "audit");
+        } else {
+            assert!(
+                decision.is_eligible(),
+                "{global:?} {user:?} {project:?} {env:?} {args:?}: {decision:?}"
+            );
+        }
+    }
+    let (lower, upper) = ("npm_config_audit", "NPM_CONFIG_AUDIT");
+    for (first, last, asked) in [
+        ((lower, "false"), (upper, "true"), true),
+        ((lower, "true"), (upper, "false"), false),
+        ((upper, "false"), (lower, "true"), true),
+        ((upper, "true"), (lower, "false"), false),
+        ((upper, "false"), (lower, "false"), false),
+    ] {
+        let vars = [first, last].map(|(key, value)| (key.to_owned(), value.to_owned()));
+        let cfg = NpmConfig::from_sources(
+            None,
+            None,
+            None,
+            &npm_reflink_core::eligibility::collect_env(vars),
+            darwin(),
+        );
+        let decision = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
+        assert_eq!(
+            decision.is_eligible(),
+            !asked,
+            "{first:?} {last:?}: {decision:?}"
+        );
+    }
 }
 
 #[test]

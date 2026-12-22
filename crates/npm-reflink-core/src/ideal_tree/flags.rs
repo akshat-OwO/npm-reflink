@@ -121,6 +121,7 @@ pub(crate) fn calc_dep_flags<'a>(
                 .iter()
                 .map(|(&name, &to)| RawEdge {
                     name,
+                    spec: "*",
                     to,
                     dev: false,
                     optional: false,

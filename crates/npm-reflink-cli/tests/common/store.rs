@@ -189,22 +189,3 @@ pub fn empty_stored_file(store: &Path, package: &str, rel: &str) -> usize {
     }
     emptied
 }
-
-pub fn make_store_removable(store: &Path) {
-    for dir in store_entry_dirs(store) {
-        make_dirs_writable(&dir);
-    }
-}
-
-fn make_dirs_writable(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            make_dirs_writable(&entry.path());
-        }
-    }
-}

@@ -5,7 +5,7 @@ use std::{
 };
 
 use flate2::{Compression, write::GzEncoder};
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::*;
 use crate::{integrity_lookup::Sha1Digest, store::STAGING_PREFIX};

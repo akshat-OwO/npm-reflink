@@ -17,12 +17,6 @@ struct Setup {
     _registry: LocalTarballRegistry,
 }
 
-impl Drop for Setup {
-    fn drop(&mut self) {
-        make_store_removable(self.store.path());
-    }
-}
-
 impl Setup {
     fn new() -> Self {
         let scratch = TempDir::new().unwrap();
@@ -137,8 +131,7 @@ fn one_check_waits_after_many_installs_and_holds_nothing_of_npms() {
             let held = files_held_outside(&store, &pid);
             assert!(held.is_empty(), "fast_path={fast_path}: {held:?}");
         }
-        make_store_removable(&store);
-        fs::remove_dir_all(&store).unwrap();
+        npm_reflink_testing::remove_tree(&store).unwrap();
         fs::create_dir(&store).unwrap();
         wait_until("the check to end with its store", || {
             waiting_checks(&store).is_empty()

@@ -59,14 +59,20 @@ function startFinish(
     }
   };
 
+  const plannedFunding = plannedFundingCount(result.funding);
   const deprecations = showsWarnings(result.loglevel || 'notice')
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
+  const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
-    const { silentNow = silent, colorNow = result.color !== false, warnedByNpm = false } =
-      options;
+    const {
+      silentNow = silent,
+      colorNow = result.color !== false,
+      warnedByNpm = false,
+      funding = plannedFunding,
+    } = options;
     if (ui) {
       ui.close();
     }
@@ -77,17 +83,27 @@ function startFinish(
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
       });
     }
+    const writePackWarnings = () => {
+      if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
+        writeNpmWarnings(npmDir, packWarnings, colorNow);
+      }
+    };
     const write = options.write || ((line) => process.stdout.write(`${line}\n`));
     const mode = installUiMode({ silent: silentNow, color: colorNow });
     if (!mode) {
       if (!warnedByNpm) {
         writeDeprecations(npmDir, deprecations, colorNow);
       }
+      writePackWarnings();
       if (!silentNow) {
         write(formatSummaryLine(count, startedAt, removed, changed));
+        if (funding > 0) {
+          write(formatFunding(funding));
+        }
       }
       return;
     }
+    writePackWarnings();
     const { deps, total } = installUiData(fs, path, where);
     const lines = renderInstallUi(mode, {
       added: count,
@@ -108,6 +124,9 @@ function startFinish(
       })(),
       deprecations: mode.minimal ? [] : cleanDeprecations(npmDir, deprecations),
     });
+    if (funding > 0 && !silentNow) {
+      lines.push(formatFunding(funding));
+    }
     process.stdout.write(`${lines.join('\n')}\n`);
   };
   const disarmInterrupt =
@@ -228,6 +247,7 @@ function startFinish(
   Object.assign(f, {
     engineWarnings,
     gitWarnings,
+    packWarnings,
     result,
     buildCandidates,
     serveBuildCache,
@@ -236,6 +256,7 @@ function startFinish(
     publishedTrees,
     scriptPlan,
     added,
+    plannedFunding,
     saveLockfile,
     needsRootLifecycle,
     writeSummary,

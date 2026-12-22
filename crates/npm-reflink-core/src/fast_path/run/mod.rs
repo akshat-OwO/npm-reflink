@@ -99,7 +99,14 @@ pub(crate) fn run_fast_path_inner(
 
     let store = open_store(opts, materializer.tree_copier())?;
     let bridge = open_cacache_bridge(store.clone(), opts, &ctx.config).ok();
-    let installed = install_from_store(ctx, &store, &required_nm_roots, in_place, session, early);
+    let installed = run_from_store(
+        &mut ctx,
+        &store,
+        &required_nm_roots,
+        in_place,
+        session,
+        early,
+    );
     let used = bridge.and_then(|bridge| bridge.take_used());
     let mut result = match installed {
         Ok(result) => result,
@@ -141,31 +148,49 @@ pub fn take_entries_a_failed_run_used() -> Option<UsedEntries> {
         .take()
 }
 
-fn install_from_store(
-    mut ctx: RunCtx<'_>,
+fn run_from_store(
+    ctx: &mut RunCtx<'_>,
     store: &Store,
     required_nm_roots: &BTreeSet<String>,
-    mut in_place: Option<InPlace>,
+    in_place: Option<InPlace>,
     session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
-    let rounds::Ensured {
-        entries,
-        git_locations,
-        store_guard,
-        bridge,
-    } = proceed!(rounds::ensure_store_entries(
-        &mut ctx,
+    let mut ensured = proceed!(rounds::ensure_store_entries(
+        ctx,
         store,
         required_nm_roots,
         in_place.is_none(),
         session,
         early.as_deref_mut(),
     )?);
+    let pack_warnings = std::mem::take(&mut ensured.pack_warnings);
+    let mut result = install_from_store(ctx, store, ensured, required_nm_roots, in_place, early)?;
+    if result.status == FastPathStatus::Done {
+        result.pack_warnings = pack_warnings;
+    }
+    Ok(result)
+}
+
+fn install_from_store(
+    ctx: &mut RunCtx<'_>,
+    store: &Store,
+    ensured: rounds::Ensured,
+    required_nm_roots: &BTreeSet<String>,
+    mut in_place: Option<InPlace>,
+    early: Option<&mut EarlyStaging<'_>>,
+) -> Result<FastPathResult, FastPathError> {
+    let rounds::Ensured {
+        entries,
+        git_locations,
+        store_guard,
+        bridge,
+        ..
+    } = ensured;
     let _store_guard = store_guard;
 
     let (resolved_scripts, manifest_bins) = proceed!(stage::resolve_scripts(
-        &mut ctx,
+        ctx,
         &mut in_place,
         &entries,
         store,
@@ -175,7 +200,7 @@ fn install_from_store(
 
     if let Some(in_place) = in_place {
         return stage::publish_in_place_or_fallback(
-            &ctx,
+            ctx,
             in_place,
             &resolved_scripts,
             &manifest_bins,
@@ -191,7 +216,7 @@ fn install_from_store(
             .as_ref()
             .is_none_or(|linked| linked.workspaces.is_empty())
     {
-        return stage::publish_empty_plan(&mut ctx, store, required_nm_roots);
+        return stage::publish_empty_plan(ctx, store, required_nm_roots);
     }
 
     tell_used_entries_listener(bridge.as_ref());
@@ -200,7 +225,7 @@ fn install_from_store(
         entries,
         staged_hidden_path,
     } = stage::stage_and_materialize(
-        &mut ctx,
+        ctx,
         early,
         entries,
         store,
@@ -210,7 +235,7 @@ fn install_from_store(
     )?;
 
     let published = proceed!(commit::commit_publication(
-        &mut ctx,
+        ctx,
         &mut staging_guard,
         store,
         required_nm_roots,
@@ -218,7 +243,7 @@ fn install_from_store(
     )?);
 
     Ok(commit::finish(
-        &mut ctx,
+        ctx,
         store,
         &entries,
         resolved_scripts,

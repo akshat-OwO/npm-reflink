@@ -19,7 +19,7 @@ function pathExists(fs, p) {
 function recoverBuildExtract(fs, path, dest, claim, pid, id) {
   const base = path.basename(dest);
   const parent = path.dirname(dest);
-  const staging = path.join(parent, `${base}.npm-reflink-tmp-${pid}-b${id}`);
+  const staging = path.join(parent, `.npm-reflink-stage.npm-reflink-tmp-${pid}-b${id}-${base}`);
   const remove = (dir) => {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -34,7 +34,7 @@ function recoverBuildExtract(fs, path, dest, claim, pid, id) {
     }
     const displaced = [];
     try {
-      const aside = `${base}.npm-reflink-old-${pid}-`;
+      const aside = `.npm-reflink-stage.npm-reflink-old-${pid}-`;
       for (const name of fs.readdirSync(parent)) {
         const p = path.join(parent, name);
         if (name.startsWith(aside) && dirIdentity(fs, p) === claim.dest) {

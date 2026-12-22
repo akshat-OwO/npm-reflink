@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use npm_reflink_testing::TempDir;
+
 use super::{entry_check::UnpackTarball, *};
 
 const INTEGRITY: Integrity = Integrity::from_sha512_bytes([0x42; 64]);
@@ -38,22 +40,22 @@ fn edit(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
-fn stores() -> [(&'static str, tempfile::TempDir, EntryKind); 2] {
+fn stores() -> [(&'static str, TempDir, EntryKind); 2] {
     [
         (
             "read-only store",
-            tempfile::tempdir().unwrap(),
+            TempDir::new().unwrap(),
             EntryKind::ReadOnly,
         ),
         (
             "writable store",
-            tempfile::tempdir().unwrap(),
+            TempDir::new().unwrap(),
             EntryKind::Writable,
         ),
     ]
 }
 
-fn open(dir: &tempfile::TempDir, kind: EntryKind) -> Store {
+fn open(dir: &TempDir, kind: EntryKind) -> Store {
     match kind {
         EntryKind::ReadOnly => Store::new(dir.path()),
         EntryKind::Writable => Store::with_copier(dir.path(), WritableCopier),
@@ -67,7 +69,7 @@ fn used_now() -> Use<'static> {
     }
 }
 
-fn after_check(dir: &tempfile::TempDir, kind: EntryKind) -> Option<EntryKind> {
+fn after_check(dir: &TempDir, kind: EntryKind) -> Option<EntryKind> {
     let store = open(dir, kind);
     store
         .check_entry(&INTEGRITY, kind, &used_now(), &not_cached)
@@ -157,7 +159,7 @@ fn changed_permissions_are_put_back_unless_a_project_shares_the_file() {
         assert_eq!(after_check(&dir, kind), Some(kind), "{case}");
         assert_eq!(mode(), published, "{case}");
 
-        let project = tempfile::tempdir().unwrap();
+        let project = TempDir::new().unwrap();
         let linked = project.path().join("index.js");
         fs::hard_link(&file, &linked).unwrap();
         fs::set_permissions(&linked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -243,7 +245,7 @@ fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_w
 #[test]
 fn migrating_an_entry_carries_its_record_over_damage_included() {
     for damaged in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = TempDir::new().unwrap();
         let entry = open(&dir, EntryKind::ReadOnly)
             .ingest_with(&INTEGRITY, fill)
             .unwrap();
@@ -266,7 +268,7 @@ fn migrating_an_entry_carries_its_record_over_damage_included() {
 #[cfg(unix)]
 #[test]
 fn a_damaged_migrated_entry_is_rebuilt_in_place_of_the_original_it_was_copied_from() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let original = open(&dir, EntryKind::ReadOnly)
         .ingest_with(&INTEGRITY, fill)
         .unwrap();
@@ -372,7 +374,7 @@ fn a_check_reads_no_contents_when_an_archive_cut_mtimes_to_whole_seconds() {
 #[cfg(unix)]
 #[test]
 fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_install() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let kind = EntryKind::ReadOnly;
     let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
     let earlier = used_now();

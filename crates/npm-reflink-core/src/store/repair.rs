@@ -3,7 +3,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
-use super::{ingest::set_aside_fault_point, install_scripts::no_follow, record::Damage, *};
+use super::{install_scripts::no_follow, record::Damage, *};
 use crate::{
     fast_path::{FsIdentity, fs_identity},
     integrity_lookup::Sha1Digest,
@@ -144,7 +144,7 @@ impl Store {
                 project: project.to_path_buf(),
             },
         );
-        set_aside_fault_point();
+        crate::fault::point("check-set-aside");
         let _ = remove_tree_force(&aside);
         true
     }

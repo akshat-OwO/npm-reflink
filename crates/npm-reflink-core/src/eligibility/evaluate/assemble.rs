@@ -1,4 +1,5 @@
 use super::*;
+use crate::fast_path::Deprecation;
 
 pub(super) struct Assembly<'a> {
     pub(super) cmd: InstallCommand,
@@ -17,7 +18,8 @@ pub(super) struct Assembly<'a> {
     pub(super) orphaned_extraneous: Vec<String>,
     pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
     pub(super) inert: BTreeSet<&'a str>,
-    pub(super) deprecations: BTreeMap<String, String>,
+    pub(super) deprecations: BTreeMap<String, Deprecation>,
+    pub(super) funding: FundingCount,
     pub(super) supports_dev_engines: bool,
     pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
     pub(super) nodes: Vec<PlannedNode>,
@@ -54,6 +56,7 @@ pub(super) fn assemble(
         recomputed_flags,
         inert,
         deprecations,
+        funding,
         supports_dev_engines,
         bin_dir_step,
         nodes,
@@ -189,6 +192,7 @@ pub(super) fn assemble(
         omitted,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,
+        funding,
         engine_warnings,
         config_warnings: effective.config_warnings,
         lockfile_save: saves.fresh,

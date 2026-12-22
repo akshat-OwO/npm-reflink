@@ -184,7 +184,11 @@ impl Store {
         let staging_path = self.unique_staging_path(integrity, kind);
         let mut guard = StagingGuard::new(staging_path.clone());
         let contents = stage(&staging_path)?;
-        fault_point(phase, FaultStep::Staged);
+        crate::fault::step(phase.staged(), || Ok(())).map_err(|source| StoreError::Stage {
+            integrity: *integrity,
+            dst: staging_path.clone(),
+            source,
+        })?;
 
         let record = self.finalize_staged(integrity, kind, &staging_path, |found| {
             Ok(match contents {
@@ -200,14 +204,14 @@ impl Store {
             })
         })?;
         if let Some(record) = &record {
-            self.write_entry_record(record, kind)
+            crate::fault::step("entry-recorded", || self.write_entry_record(record, kind))
                 .map_err(|source| StoreError::Record {
                     integrity: *integrity,
                     path: self.entry_record_path(integrity, kind),
                     source,
                 })?;
         }
-        fault_point(phase, FaultStep::Finalized);
+        crate::fault::point(phase.finalized());
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {
@@ -300,42 +304,24 @@ pub(super) enum StagedContents {
 pub(super) enum Phase {
     Ingest,
     Migrate,
-    Check,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FaultStep {
-    Staged,
-    Finalized,
-    SetAside,
-}
+impl Phase {
+    fn staged(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest-staged",
+            Self::Migrate => "migrate-staged",
+        }
+    }
 
-pub(super) fn set_aside_fault_point() {
-    fault_point(Phase::Check, FaultStep::SetAside);
-}
-
-#[cfg(debug_assertions)]
-fn fault_point(phase: Phase, step: FaultStep) {
-    let Some(raw) = std::env::var_os("NPM_REFLINK_TEST_FAULT") else {
-        return;
-    };
-    let phase = match phase {
-        Phase::Ingest => "ingest",
-        Phase::Migrate => "migrate",
-        Phase::Check => "check",
-    };
-    let step = match step {
-        FaultStep::Staged => "staged",
-        FaultStep::Finalized => "finalized",
-        FaultStep::SetAside => "set-aside",
-    };
-    if raw.to_str() == Some(&format!("{phase}-{step}")) {
-        std::process::exit(86);
+    fn finalized(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest-finalized",
+            Self::Migrate => "migrate-finalized",
+        }
     }
 }
 
-#[cfg(not(debug_assertions))]
-fn fault_point(_phase: Phase, _step: FaultStep) {}
 fn is_rename_race_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),

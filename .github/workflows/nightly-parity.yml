@@ -1,0 +1,170 @@
+name: Nightly project parity
+
+# Installs public projects, pinned in scripts/nightly-parity/corpus.json, with plain npm and with
+# npm-reflink and compares the results. docs/agents/testing.md describes the method.
+#
+#   plan + build -> compare (one job per shard) -> report
+#
+# The projects are third-party code. The jobs that install them never run it, hold a read-only
+# token that no step passes on, and get no secrets. Only `report` can write issues, and it reads
+# results without checking out or installing any project.
+on:
+  schedule:
+    # Every shard moves to the next npm each day, so three nights cover npm 10, 11 and latest.
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      npm:
+        description: "npm version or dist-tag for every shard, or `rotate`"
+        type: string
+        default: rotate
+      project:
+        description: "Only this project (owner/name or owner/name:path) or trait. Empty runs all."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  plan:
+    name: plan
+    if: github.repository == 'akshat-OwO/npm-reflink' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Assign shards and npm versions
+        id: plan
+        env:
+          NPM: ${{ inputs.npm || 'rotate' }}
+          PROJECT: ${{ inputs.project }}
+        run: |
+          set -euo pipefail
+          matrix="$(node scripts/nightly-parity/plan.mjs --npm "$NPM" --project "$PROJECT")"
+          jq . <<< "$matrix"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p npm-reflink-cli
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-reflink
+          path: target/release/npm-reflink
+          retention-days: 7
+
+  compare:
+    name: compare (${{ matrix.shard }}/${{ matrix.shards }}, npm ${{ matrix.npm }})
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      # GitHub runs a limited number of jobs at a time. Leave some to pull requests.
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Download binary
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-reflink
+          path: ${{ runner.temp }}/bin
+
+      # Exits 1 when an install differs, so the shard shows red. `report` runs either way.
+      - name: Compare projects
+        env:
+          NPM: ${{ matrix.npm }}
+          PROJECT: ${{ inputs.project }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/bin/npm-reflink"
+          df -hT "$RUNNER_TEMP"
+          node scripts/nightly-parity/run.mjs --bin "$RUNNER_TEMP/bin/npm-reflink" \
+            --npm "$NPM" --shard "$SHARD" --project "$PROJECT" --out "$RUNNER_TEMP/results"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.shard }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: report
+    needs: [plan, build, compare]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          path: ${{ runner.temp }}/results
+
+      # Only a full run on main updates the issue: a filtered one or one with a fixed npm would drop
+      # what the other nights found. Every other run prints the issue it would open.
+      - name: Summarize and update the issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FULL: ${{ github.ref == 'refs/heads/main' && (inputs.npm || 'rotate') == 'rotate' && inputs.project == '' }}
+          PROJECT: ${{ inputs.project }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          issue=print
+          if [ "$FULL" = true ]; then issue=update; fi
+          node scripts/nightly-parity/report.mjs --results "$RUNNER_TEMP/results" \
+            --project "$PROJECT" --run-url "$RUN_URL" --issue "$issue" >> "$GITHUB_STEP_SUMMARY"

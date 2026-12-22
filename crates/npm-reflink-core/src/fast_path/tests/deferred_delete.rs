@@ -144,7 +144,7 @@ fn commit_parks_displaced_dirs_as_one_batch_once_their_total_reaches_the_thresho
 
     for case in cases {
         let label = case.label;
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let nm = tmp.path().join("node_modules");
         fs::create_dir_all(&nm).unwrap();
         let outside = tmp.path().join("outside");
@@ -156,7 +156,7 @@ fn commit_parks_displaced_dirs_as_one_batch_once_their_total_reaches_the_thresho
         }
 
         let m = RemovesDisplaced;
-        let mut tx = PublishTransaction::new(&m);
+        let mut tx = PublishTransaction::new(&m, tmp.path());
         let mut displaced_paths = Vec::new();
         let mut link_targets = Vec::new();
         for (i, kind) in case.displaced.iter().enumerate() {

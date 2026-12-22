@@ -20,7 +20,7 @@ Count the processes a change starts, including probes, warm-ups, both sides of a
 
 For a new or expanded end-to-end case, report the extra npm launches and why a cheaper check misses the regression. Compare affected tests before and after with the same npm and runner. Use `cargo nextest run --workspace --no-fail-fast` for the CI workload. Record slow cases separately from elapsed time because tests overlap. Never assert a speed threshold in a test.
 
-When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage without `NODE_COMPILE_CACHE` so cached code cannot distort the report.
+When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage with `NODE_DISABLE_COMPILE_CACHE=1` so cached code cannot distort the report.
 
 ## Keep the suite lean
 
@@ -93,6 +93,19 @@ The hook's source is a set of fragments under `crates/npm-reflink-cli/hook/main/
 - Give each test its own temporary paths and let the OS allocate ports. Reap children and release listeners on failure as well as success.
 - Repeat a suspected flake alone and under normal parallel load on the affected runner and npm version. Record the failing observation and the cause. A green retry, a longer sleep or a weaker assertion does not fix a race.
 
+## Leave nothing behind
+
+A full test run leaves the temp directory as it found it, also when tests fail.
+
+- **Use `npm_reflink_testing::TempDir`.** Store Entries are read-only, so `tempfile::TempDir` can't delete a folder that holds a Package Store, and it ignores the error. This one makes folders writable first, retries for up to 10 seconds if files are still being added, and then fails the test. Clippy rejects `tempfile::tempdir()` and `tempfile::TempDir::new()`.
+- **Wait for a worker that outlives npm.** The worker writes Packument Indexes after npm exits, and would create a deleted store again. With `NPM_REFLINK_DEBUG=1` it inherits npm's stderr, so `Command::output()` returns only when it has exited. Without debug, wait for the index files before the test ends.
+- **Give a Node script its own `TMPDIR`.** If the script calls `mkdtemp` in `os.tmpdir()`, start it with `TMPDIR` set to a `TempDir`, so its folders go even when it throws.
+- **npm's compile cache is in `target/`.** npm writes compiled JavaScript to the temp directory unless `NODE_COMPILE_CACHE` is set. `.cargo/config.toml` sets it for `cargo test`, unless you set it yourself.
+
+- **Keep the `TempDir` alive.** In `Store::new(TempDir::new().unwrap().path())` the folder is deleted at the end of the statement, and the code under test creates it again. Bind the `TempDir` to a variable first.
+
+CI runs the suite with `TMPDIR` set to an empty folder and fails if anything is left in it. To check a change yourself, do the same and list the folder afterwards.
+
 ## Testing against real npm
 
 The e2e tests in `crates/npm-reflink-cli/tests/` drive whichever `npm` is first on `PATH`. CI runs the suite with npm 10, npm 11 and npm@latest (`.github/workflows/ci.yml`): a pull request runs one npm per OS, and `main` runs all three on every OS.
@@ -115,6 +128,27 @@ Delete both prefixes when you are done.
 The `npm` on `PATH` may be a toolchain shim (corepack, volta, a version manager) that adds `npm_config_*` variables to the environment. A test that checks which environment a script sees, or how npm orders environment variables, can then behave differently than under a plain npm. Check with a prefix from `install-npm.sh` before concluding the code is wrong.
 
 `npm-reflink doctor --parity` applies the rules of `scripts/e2e/compare-trees.cjs` in Rust (`admin/parity/compare.rs`). Change both together: `verdicts_match_the_script_ci_compares_trees_with` compares their verdicts.
+
+## Nightly project parity
+
+`.github/workflows/nightly-parity.yml` installs about 300 public projects with plain npm and with npm-reflink every night and compares the results. `scripts/nightly-parity/corpus.json` pins each project to a commit and names the traits it is there for, such as `git-dependencies` or `peer-conflicts`. Reproduce a difference, or check a change against one project or one trait, with:
+
+```bash
+cargo build --release -p npm-reflink-cli
+node scripts/nightly-parity/run.mjs --npm 10.9.11 --project markedjs/marked
+```
+
+- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile. Each install starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
+- **What it compares:** the whole checkout with contents, modes and links, both lockfiles, the exit code, and npm's output without times, cache paths and the hook's debug lines. It ignores the order of neighbouring deprecation warnings and of neighbouring `EBADENGINE` warnings, which plain npm changes from run to run.
+- **What counts as a difference:** when something differs, both sides run again. A difference plain npm doesn't reproduce itself is discarded. Its repeat asks the registry for fresh metadata, so a version published during the run is discarded too. One the second npm-reflink run doesn't show is reported as intermittent, since a race in the hook is a bug too. The first npm-reflink run sets `NPM_REFLINK_DEBUG` to learn the path, and the second doesn't, so debug output is never reported.
+- **What is skipped:** a project it can't fetch, and an install that still ends in a registry failure, a network failure, a full disk or an npm crash after three tries. Skipped is never counted as passed.
+- **Third-party code never runs.** `--ignore-scripts` isn't enough: npm 10 still runs a Git dependency's `prepare` script. The harness also points `script-shell` at a shell that does nothing and builds every process's environment from nothing. Keep both when you change `sandbox.mjs`.
+- **The harness must not change stored files.** Checkouts hold hardlinks to the Package Store, so a recursive `chmod` on one changes what later installs start from. That once made a correct install look wrong. The run stops when a stored file's mode, owner, size or mtime changes between two installs.
+- **It passes `--no-audit --no-fund`,** so it can't see differences in npm's audit and funding summary.
+
+The run's summary shows which path every install took and why any fell back. A full run on `main` keeps one issue up to date with every open difference and closes it when none is left. A difference leaves the list only when the same project matches again on the same npm major. File each cause as its own issue, reduced to a minimal reproduction.
+
+To add a project, append its repository, full commit SHA, path and traits to `corpus.json`. Pick one with something the corpus lacks.
 
 ## The nightly run against npm releases
 

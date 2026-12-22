@@ -7,7 +7,7 @@ use crate::{
     bin_links::BinLinksError,
     build_cache::BuildCandidate,
     cacache::{CacacheError, UsedEntries},
-    eligibility::{LockfileSave, Plan, PlannedNodeKind, group_reasons},
+    eligibility::{FundingCount, LockfileSave, Plan, PlannedNodeKind, group_reasons},
     fast_path::{
         git::{GitNodeRequest, GitPrepareRequest, GitProbeRequest},
         materializer::DeferredTrash,
@@ -17,6 +17,7 @@ use crate::{
         publish::rollback::PublishedTree,
         scripts::{BinPhase, PlannedScript, UnreviewedScript},
     },
+    git_cache::PackWarning,
     hidden_lockfile::HiddenLockfileError,
     json_format::JsonFormat,
     progress,
@@ -100,17 +101,8 @@ pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
             ) && !node.in_bundle
         })
         .filter_map(|node| {
-            let message = plan
-                .deprecations
-                .get(plan.source_lockfile_path(&node.path))?;
-            let id = match &node.version {
-                Some(version) => format!("{}@{version}", node.name),
-                None => "undefined".to_owned(),
-            };
-            Some(Deprecation {
-                id,
-                message: message.clone(),
-            })
+            let entry = plan.source_lockfile_path(&node.path);
+            plan.deprecations.get(entry).cloned()
         })
         .collect()
 }
@@ -147,6 +139,10 @@ pub struct FastPathResult {
     pub unreviewed_scripts: Vec<UnreviewedScript>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deprecations: Vec<Deprecation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pack_warnings: Vec<PackWarning>,
+    #[serde(default, skip_serializing_if = "FundingCount::is_zero")]
+    pub funding: FundingCount,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -241,6 +237,8 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
+            pack_warnings: Vec::new(),
+            funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
@@ -292,6 +290,8 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
+            pack_warnings: Vec::new(),
+            funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
@@ -337,6 +337,8 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts: Vec::new(),
             deprecations: Vec::new(),
+            pack_warnings: Vec::new(),
+            funding: FundingCount::default(),
             engine_warnings: Vec::new(),
             config_warnings: Vec::new(),
             published_trees: Vec::new(),

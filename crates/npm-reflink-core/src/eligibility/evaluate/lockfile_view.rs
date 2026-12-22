@@ -82,25 +82,28 @@ pub(super) fn lockfile_view<'a>(
     workspace_paths: &BTreeSet<String>,
     graph: &LockfileGraph<'_>,
     left_out: &BTreeSet<&str>,
-    overrides: crate::overrides::VerifiedOverrides,
+    overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
 ) -> Result<FlaggedView<'a>, IneligibleReason> {
+    let verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
         overridden,
         resolved_again,
-    } = overrides;
+    } = overrides.unwrap_or_default();
     let mut flagged_lockfile: Option<Lockfile<'_>> = None;
     let mut recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags> = BTreeMap::new();
     if !resolved_by_npm {
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
+        let adds_missing_optional = || config.adds_missing_optional() != Some(false);
         if let Some(edge) = crate::ideal_tree::first_problem_edge(
             packages,
-            &graph.raw_edges,
+            graph,
             workspace_paths,
             effective.legacy_peer_deps,
-            &overridden,
+            verified.then_some(&overridden),
             &mut trusts_peer_optional,
+            &adds_missing_optional,
         ) {
             sink.report(IneligibleReason::ManifestOutOfSync {
                 path: edge.from,

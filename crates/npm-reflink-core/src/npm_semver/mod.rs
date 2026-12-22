@@ -13,6 +13,57 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_LENGTH: usize = 256;
 const MAX_IDENTIFIER_LENGTH: usize = MAX_LENGTH - 6;
 
+pub(crate) fn plainly_satisfies(version: &str, spec: &str) -> bool {
+    let Some((locked, 3)) = plain_version(version.as_bytes()) else {
+        return false;
+    };
+    spec == "*"
+        || plainly_in_range(locked, spec.as_bytes())
+        || (spec.as_bytes().contains(&b'|')
+            && spec
+                .split("||")
+                .any(|alternative| plainly_in_range(locked, alternative.as_bytes().trim_ascii())))
+}
+
+fn plainly_in_range(locked: [u32; 3], range: &[u8]) -> bool {
+    let (operator, floor) = match range {
+        [b'>', b'=', floor @ ..] => (b'>', floor.trim_ascii_start()),
+        [operator @ (b'^' | b'~'), floor @ ..] => (*operator, floor),
+        _ => (b'=', range),
+    };
+    let Some((floor, _)) = plain_version(floor) else {
+        return false;
+    };
+    match operator {
+        b'>' => locked >= floor,
+        b'^' if floor[0] > 0 => locked[0] == floor[0] && locked >= floor,
+        b'^' if floor[1] > 0 => locked[..2] == floor[..2] && locked >= floor,
+        b'~' => locked[..2] == floor[..2] && locked >= floor,
+        _ => locked == floor,
+    }
+}
+
+fn plain_version(mut text: &[u8]) -> Option<([u32; 3], usize)> {
+    let mut parts = [0; 3];
+    for (index, part) in parts.iter_mut().enumerate() {
+        let mut digits = 0;
+        while let [digit @ b'0'..=b'9', rest @ ..] = text {
+            *part = *part * 10 + u32::from(digit - b'0');
+            digits += 1;
+            text = rest;
+            if digits == 9 {
+                break;
+            }
+        }
+        match text {
+            [] if digits > 0 => return Some((parts, index + 1)),
+            [b'.', rest @ ..] if digits > 0 => text = rest,
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Range {
     set: Vec<Vec<Comparator>>,

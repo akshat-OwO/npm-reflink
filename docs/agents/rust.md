@@ -21,6 +21,7 @@ Enforce in root `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, and `.rustfmt
 - **`clippy.toml`:**
   - `allow-unwrap-in-tests = true` and `allow-expect-in-tests = true` so tests stay concise while production code stays panic-free.
   - `disallowed-types = ["std::collections::hash_map::DefaultHasher"]` to prevent non-deterministic cache/store keys.
+  - `disallowed-methods` rejects `tempfile::tempdir()` and `tempfile::TempDir::new()`: tests use `npm_reflink_testing::TempDir` ([why](testing.md#leave-nothing-behind)).
 - **Formatting (`.rustfmt.toml`):** `max_width = 100`, `imports_granularity = "Crate"`, `group_imports = "StdExternalCrate"`. The two import options are nightly-only, so format with the nightly pinned in `.github/workflows/ci.yml` (`RUSTFMT_TOOLCHAIN`): `cargo +nightly-2026-11-20 fmt`. Stable `cargo fmt` silently skips them.
 - **Cargo aliases (`.cargo/config.toml`):** `lint = "clippy --workspace --all-targets -- -D warnings"` and `repo-lint = "run --quiet --locked -p npm-reflink-lint --"`. Keep all warnings fixed rather than suppressed; any `#[allow(...)]` requires a `reason = "..."` explaining the invariant.
 

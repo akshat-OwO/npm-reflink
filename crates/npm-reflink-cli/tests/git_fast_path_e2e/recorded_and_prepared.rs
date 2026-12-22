@@ -39,7 +39,9 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     let first = f.project("first", true);
     f.copy_lockfile(&vanilla, &first);
     let before = f.prepare_runs();
-    let log = stderr_str(&f.hooked(&first, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]));
+    let out = f.hooked(&first, PRIVATE, &[("NPM_REFLINK_PREFETCH", "0")]);
+    let log = stderr_str(&out);
+    assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
     assert!(
         log.contains("hook fallback: status=fallback reason=git-miss: no Git Memo record"),
         "{log}"
@@ -49,6 +51,13 @@ fn git_dependencies_take_the_fast_path_once_recorded() {
     assert_eq!(f.prepare_runs() - before, runs_per_install, "{log}");
     wait_for_git_records(&f.store, 2);
     assert_eq!(git_record_count(&f.store), 2, "{log}");
+    assert_project_matches(&vanilla, &first);
+    f.codeload_requests();
+
+    let out = f.hooked(&first, OFFLINE, &[("NPM_REFLINK_FAST_PATH", "0")]);
+    let log = stderr_str(&out);
+    assert_eq!(count(&log, "hook git hit ("), 2, "{log}");
+    assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
     assert_project_matches(&vanilla, &first);
     f.codeload_requests();
 

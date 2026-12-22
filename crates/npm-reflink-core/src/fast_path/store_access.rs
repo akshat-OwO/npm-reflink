@@ -12,6 +12,7 @@ use crate::{
     cacache::CacacheBridge,
     eligibility::{Plan, PlannedNodeKind},
     fast_path::{options::FastPathOptions, result::FastPathError},
+    hidden_lockfile::HIDDEN_LOCKFILE_NAME,
     integrity_lookup::Sha1Digest,
     progress,
     store::{Integrity, Store, StoreEntry, TreeCopier},
@@ -25,12 +26,20 @@ pub(crate) fn touch_store_entries(store: &Store, entries: &BTreeMap<Integrity, S
 }
 
 pub(crate) fn touch_file_now(path: &Path) -> Result<(), FastPathError> {
+    set_file_modified(path, SystemTime::now())
+}
+
+pub(crate) fn distrust_hidden_lockfile(root_nm: &Path) -> Result<(), FastPathError> {
+    set_file_modified(&root_nm.join(HIDDEN_LOCKFILE_NAME), SystemTime::UNIX_EPOCH)
+}
+
+fn set_file_modified(path: &Path, modified: SystemTime) -> Result<(), FastPathError> {
     let file = fs::File::open(path).map_err(|source| FastPathError::Io {
         operation: "open",
         path: path.to_path_buf(),
         source,
     })?;
-    file.set_modified(SystemTime::now())
+    file.set_modified(modified)
         .map_err(|source| FastPathError::Io {
             operation: "set_modified",
             path: path.to_path_buf(),

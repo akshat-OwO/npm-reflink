@@ -15,8 +15,8 @@ use std::{
 
 use common::*;
 use npm_reflink_core::{cacache::content_path, integrity_lookup::Sha1Digest, store::Integrity};
+use npm_reflink_testing::TempDir;
 use sha1::{Digest as _, Sha1};
-use tempfile::TempDir;
 
 #[cfg(test)]
 struct Pkg {

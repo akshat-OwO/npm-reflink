@@ -19,11 +19,12 @@ fn problem(raw: &str, overridden: &[(&str, &str)], trusts: bool) -> Option<Probl
     let graph = crate::eligibility::build_lockfile_graph(packages, &ws(&["packages/a"]), false);
     first_problem_edge(
         packages,
-        &graph.raw_edges,
+        &graph,
         &ws(&["packages/a"]),
         false,
-        &overridden,
+        Some(&overridden),
         &mut || trusts,
+        &|| true,
     )
 }
 
@@ -159,4 +160,145 @@ fn peer_specs_npm_reflink_cannot_check_go_to_npm() {
         problem(&workspace_lock("^01.0.0", "2.0.0"), &[], false),
         None
     );
+}
+
+#[test]
+fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
+    let lock = |root: serde_json::Value, reaches: &str, host: serde_json::Value| {
+        let mut packages = serde_json::json!({
+            "": { "workspaces": ["packages/a"], "dependencies": root },
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "packages/a": { "version": "1.0.0" },
+            "node_modules/mid": { "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
+            "node_modules/other": { "version": "1.0.0" },
+            "node_modules/host": host
+        });
+        packages[reaches]["dependencies"]["mid"] = serde_json::json!("1.0.0");
+        serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
+    };
+    let host = |fields: serde_json::Value| {
+        let mut host = serde_json::json!({ "version": "1.0.0" });
+        for (key, value) in fields.as_object().expect("object") {
+            host[key] = value.clone();
+        }
+        host
+    };
+    let needs = || serde_json::json!({ "dependencies": { "zlib": "1.0.0", "lib": "^2.0.0" } });
+    let none = serde_json::json!({});
+    let root = "";
+    let from_host = |name: &str| Some(("node_modules/host".to_owned(), name.to_owned()));
+    for (case, lock, expected) in [
+        (
+            "the root reaches it",
+            lock(none.clone(), root, host(needs())),
+            from_host("lib"),
+        ),
+        (
+            "a nested entry is missing, so the wrong version resolves",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "dependencies": { "mid": "~1.0.0", "other": "^2.0.0" } })),
+            ),
+            from_host("other"),
+        ),
+        (
+            "an optional dependency resolves to the wrong version",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "optionalDependencies": { "other": "2.x || 3.x" } })),
+            ),
+            from_host("other"),
+        ),
+        (
+            "every version is in range",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "mid": "^1.0.0", "other": "1.x || 3.x" },
+                    "optionalDependencies": { "a": "1.0.0" }
+                })),
+            ),
+            None,
+        ),
+        (
+            "npm-reflink can't check the spec",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "mid": "latest", "other": "github:owner/other" }
+                })),
+            ),
+            None,
+        ),
+        (
+            "the bundled package has another version",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "other": "^2.0.0" }, "bundleDependencies": ["other"]
+                })),
+            ),
+            None,
+        ),
+        (
+            "npm skips it on this platform",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "optional": true, "os": ["none"], "dependencies": { "lib": "^2.0.0" }
+                })),
+            ),
+            from_host("lib"),
+        ),
+        (
+            "an alias",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "dependencies": { "nick": "npm:other@1.0.0" } })),
+            ),
+            from_host("nick"),
+        ),
+        (
+            "bundled",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "lib": "^2.0.0" }, "bundleDependencies": ["lib"]
+                })),
+            ),
+            None,
+        ),
+        (
+            "only a workspace reaches it",
+            lock(none.clone(), "packages/a", host(needs())),
+            None,
+        ),
+        (
+            "nothing reaches it",
+            lock(none.clone(), "node_modules/mid", host(needs())),
+            None,
+        ),
+        (
+            "an earlier problem of the root wins",
+            lock(serde_json::json!({ "gone": "1.0.0" }), root, host(needs())),
+            Some((String::new(), "gone".to_owned())),
+        ),
+    ] {
+        assert_eq!(found_at(problem(&lock, &[], false)), expected, "{case}");
+    }
+    let wrong = lock(
+        none,
+        root,
+        host(serde_json::json!({ "dependencies": { "other": "^2.0.0" } })),
+    );
+    let overridden = [("node_modules/host", "other")];
+    assert_eq!(problem(&wrong, &overridden, false), None, "overridden");
 }

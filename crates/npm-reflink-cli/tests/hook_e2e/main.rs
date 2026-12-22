@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::*;
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 #[cfg(test)]
 #[cfg(all(unix, debug_assertions))]
