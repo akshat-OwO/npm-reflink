@@ -93,7 +93,7 @@ impl CacacheBridge {
                 failure.get_or_insert(err);
             }
         }
-        store.drop_builds_made_from_damage(entries.keys(), install.started);
+        store.drop_builds_if_used_entry_was_repaired(entries.keys(), install.started);
         failure.map_or(Ok(()), |err| Err(err.into()))
     }
 

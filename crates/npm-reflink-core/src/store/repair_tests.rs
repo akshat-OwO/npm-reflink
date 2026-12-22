@@ -328,14 +328,22 @@ fn builds_are_dropped_when_an_entry_the_install_used_turns_out_damaged() {
         open(&dir, kind).ingest_build(&BUILD, fill).unwrap();
         open(&dir, kind).ingest_with(&OTHER, fill).unwrap();
         assert_eq!(after_check(&dir, kind), None, "{case}");
-
         let store = open(&dir, kind);
+        assert!(
+            store.lookup(&BUILD).is_none(),
+            "{case}: a check killed after its repair must not leave the build"
+        );
+
+        store.ingest_build(&BUILD, fill).unwrap();
         let later = SystemTime::now() + Duration::from_secs(5);
-        store.drop_builds_made_from_damage([&(kind, OTHER)], started);
-        store.drop_builds_made_from_damage([&(kind, INTEGRITY)], later);
+        store.drop_builds_if_used_entry_was_repaired([&(kind, OTHER)], started);
+        store.drop_builds_if_used_entry_was_repaired([&(kind, INTEGRITY)], later);
         assert!(store.lookup(&BUILD).is_some(), "{case}: unrelated installs");
-        store.drop_builds_made_from_damage([&(kind, INTEGRITY)], started);
-        assert!(store.lookup(&BUILD).is_none(), "{case}");
+        store.drop_builds_if_used_entry_was_repaired([&(kind, INTEGRITY)], started);
+        assert!(
+            store.lookup(&BUILD).is_none(),
+            "{case}: saved by an install that ran while another check repaired the entry"
+        );
         assert!(store.lookup(&OTHER).is_some(), "{case}");
     }
 }

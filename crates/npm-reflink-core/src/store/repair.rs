@@ -43,6 +43,7 @@ pub(super) struct Checks {
     used: Mutex<BTreeSet<EntryKey>>,
     sha1: Mutex<BTreeMap<Integrity, Sha1Digest>>,
     notices_read: AtomicBool,
+    builds_dropped: AtomicBool,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,6 +105,9 @@ impl Store {
         damage: &Damage,
         project: &Path,
     ) -> bool {
+        if !self.checks.builds_dropped.swap(true, Ordering::Relaxed) {
+            self.drop_builds_except(Some(&entry.integrity));
+        }
         let package = package_id(&entry.path);
         let aside = self.unique_staging_path(&entry.integrity, entry.kind);
         if ensure_dir_owner_writable(&entry.path)

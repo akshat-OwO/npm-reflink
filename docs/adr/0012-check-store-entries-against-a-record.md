@@ -47,7 +47,7 @@ So no path waits for the check:
 - The process has its own process group and no descriptor of npm's, so nothing that waits for npm's group, output or terminal waits for the check. It waits for npm to exit and lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
 - One check runs at a time, on one thread. A sound entry's record gets the time its check began as its mtime, and a check skips entries that another check covered after its own install used them, so checks of quick successive installs don't add up.
 - Entries the same process ingested are skipped.
-- A damaged entry is renamed aside, then logged and noted for the next install, then deleted and built again from npm's cache. A check killed at any of these steps leaves the entry missing, not damaged, and the notice in place. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install fetches, builds or prepares it.
+- Saved builds are dropped before the first damaged entry is touched, so a check killed in between still finds the damage next time. A damaged entry is renamed aside, then logged and noted for the next install, then deleted and built again from npm's cache. A check killed at any of these steps leaves the entry missing, not damaged, and the notice in place. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install fetches, builds or prepares it.
 
 **This leaves the first install uncovered.** An install that uses a damaged entry installs the damage, where plain npm would have recovered. Only the installs after its check get a sound copy. [Checking Store Entries](../how-it-works.md#checking-store-entries) lists this and the other gaps.
 

@@ -90,7 +90,7 @@ impl Store {
         }
     }
 
-    pub(crate) fn drop_builds_made_from_damage<'a>(
+    pub(crate) fn drop_builds_if_used_entry_was_repaired<'a>(
         &self,
         entries: impl IntoIterator<Item = &'a EntryKey>,
         since: SystemTime,
@@ -106,12 +106,15 @@ impl Store {
             .logged_repairs()
             .iter()
             .any(|logged| logged.at >= since && used.contains(&logged.repair.integrity));
-        if !used_damage {
-            return;
+        if used_damage {
+            self.drop_builds_except(None);
         }
+    }
+
+    pub(super) fn drop_builds_except(&self, kept: Option<&Integrity>) {
         for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
             for record in self.records_of(kind) {
-                if record.provenance == Provenance::Built {
+                if record.provenance == Provenance::Built && Some(&record.integrity) != kept {
                     self.retire_build(&record.integrity, kind);
                 }
             }
