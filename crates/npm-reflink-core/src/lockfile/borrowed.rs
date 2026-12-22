@@ -53,36 +53,6 @@ where
     Ok(Option::<BorrowedCow<'a>>::deserialize(deserializer)?.map(|c| c.0))
 }
 
-pub(super) fn cow_map<'de: 'a, 'a, D>(
-    deserializer: D,
-) -> Result<BTreeMap<Cow<'a, str>, Cow<'a, str>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct CowMapVisitor<'a>(std::marker::PhantomData<&'a ()>);
-
-    impl<'de: 'a, 'a> Visitor<'de> for CowMapVisitor<'a> {
-        type Value = BTreeMap<Cow<'a, str>, Cow<'a, str>>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a map of strings")
-        }
-
-        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-        where
-            A: MapAccess<'de>,
-        {
-            let mut out = BTreeMap::new();
-            while let Some((k, v)) = map.next_entry::<BorrowedCow<'a>, BorrowedCow<'a>>()? {
-                out.insert(k.0, v.0);
-            }
-            Ok(out)
-        }
-    }
-
-    deserializer.deserialize_map(CowMapVisitor(std::marker::PhantomData))
-}
-
 struct OptStringCow<'a>(Option<Cow<'a, str>>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for OptStringCow<'a> {

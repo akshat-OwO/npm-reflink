@@ -283,6 +283,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         omitted: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,
@@ -313,8 +314,8 @@ fn packages(
                     .collect()
             };
             let pkg = LockfilePackage {
-                dependencies: range(deps),
-                peer_dependencies: range(peers),
+                dependencies: range(deps).into(),
+                peer_dependencies: range(peers).into(),
                 ..LockfilePackage::default()
             };
             (Cow::Owned((*path).to_owned()), pkg)

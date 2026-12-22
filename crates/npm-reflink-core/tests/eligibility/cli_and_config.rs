@@ -49,6 +49,7 @@ fn cli_commands_and_safe_flag_allowlist() {
                 "--ignore-scripts",
                 "--no-audit",
                 "--no-fund",
+                "--fund",
                 "--prefer-offline",
                 "--offline",
                 "--loglevel",
@@ -107,7 +108,6 @@ fn cli_commands_and_safe_flag_allowlist() {
         "-f",
         "--unknown-flag",
         "--audit",
-        "--fund",
         "--save",
         "--progress",
     ] {

@@ -220,6 +220,11 @@ pub(super) fn apply_config_entry(
                 ConfigValue::Valid(false)
             ));
         }
+        "fund" => {
+            if let ConfigValue::Valid(fund) = parse_bool_value(&value, env) {
+                layer.fund = Some(fund);
+            }
+        }
         "progress" => {
             if let ConfigValue::Valid(progress) = parse_bool_value(&value, env) {
                 layer.progress = Some(progress);
