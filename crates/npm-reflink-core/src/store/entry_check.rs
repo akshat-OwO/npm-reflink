@@ -16,7 +16,7 @@ pub(crate) type UnpackTarball<'a> = &'a dyn Fn(&Path, &mut ContentHashes) -> io:
 
 impl Store {
     pub(crate) fn has_entry(&self, (kind, integrity): &EntryKey) -> bool {
-        self.lookup_kind(integrity, *kind).is_some()
+        is_real_dir(&self.entry_path_of(integrity, *kind))
     }
 
     pub(crate) fn last_checked(&self, (kind, integrity): &EntryKey) -> Option<SystemTime> {
