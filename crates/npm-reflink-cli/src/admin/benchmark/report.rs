@@ -2,8 +2,8 @@ use std::{fmt::Write as _, time::Duration};
 
 use serde_json::{Value, json};
 
-use super::{Benchmark, HookPath, NPM_ARGS, Timings};
-use crate::admin::AdminEnv;
+use super::{Benchmark, HookPath, Timings};
+use crate::admin::{AdminEnv, scratch::NPM_ARGS};
 
 fn secs(d: Duration) -> String {
     format!("{:.3} s", d.as_secs_f64())
@@ -68,7 +68,7 @@ pub fn render(env: &AdminEnv, benchmark: &Benchmark, runs: u32) -> String {
                 HookPath::Fallback(reason) => {
                     let _ = write!(hooked_row, ", fell back to npm ({reason})");
                 }
-                HookPath::Unknown => {}
+                HookPath::Unused(_) => {}
             }
             let _ = writeln!(out, "{hooked_row}");
         }
@@ -92,7 +92,7 @@ pub fn to_json(benchmark: &Benchmark, runs: u32) -> Value {
             let (path, reason) = match path {
                 HookPath::FastPath => ("fast-path", None),
                 HookPath::Fallback(reason) => ("fallback", Some(reason.as_str())),
-                HookPath::Unknown => ("unknown", None),
+                HookPath::Unused(_) => ("unknown", None),
             };
             json!({
                 "status": "done",

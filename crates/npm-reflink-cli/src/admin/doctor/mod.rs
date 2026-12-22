@@ -8,9 +8,10 @@ use std::{fmt::Write as _, path::Path};
 
 use npm_reflink_fs::{Capabilities, FsError};
 
+pub use self::npm::{NpmInstall, find_npm, npm_cache_dir};
 use self::{
     checks::{filesystem_check, node_options_check, store_check, version_check},
-    npm::{find_npm, npm_cache_check, npm_check},
+    npm::{npm_cache_check, npm_check},
 };
 use super::AdminEnv;
 
@@ -67,7 +68,7 @@ pub fn checks(inputs: &DoctorInputs<'_>) -> Vec<Check> {
     ]
 }
 
-pub fn render(checks: &[Check]) -> String {
+pub fn render(checks: &[Check], trial: Option<(Level, &str)>) -> String {
     let mut out = String::from("npm-reflink doctor\n");
     for check in checks {
         let level = match check.level {
@@ -80,8 +81,13 @@ pub fn render(checks: &[Check]) -> String {
             let _ = writeln!(out, "  {:<5} {:<13} help: {help}", "", "");
         }
     }
-    let warnings = checks.iter().filter(|c| c.level == Level::Warn).count();
-    let failures = checks.iter().filter(|c| c.level == Level::Fail).count();
+    if let Some((_, text)) = trial {
+        out.push_str(text);
+    }
+    let levels = checks.iter().map(|check| check.level);
+    let levels: Vec<Level> = levels.chain(trial.map(|(level, _)| level)).collect();
+    let count = |level: Level| levels.iter().filter(|l| **l == level).count();
+    let (warnings, failures) = (count(Level::Warn), count(Level::Fail));
     let plural = |n: usize, word: &str| {
         if n == 1 {
             format!("1 {word}")
