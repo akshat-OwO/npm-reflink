@@ -28,6 +28,7 @@ pub use self::{
     bin::{BinField, BinNormalization, classify_bin_field, normalize_bin_field},
     dependency_map::DependencyMap,
     fields::{BundleDependencies, EnginesField, LicenseField, StringOrList, WorkspacesField},
+    funding::FundingSources,
     manifest::{INSTALL_LIFECYCLE_SCRIPT_EVENTS, Manifest, ProjectManifests, name_from_folder},
     ordered_json::OrderedJson,
 };
@@ -229,13 +230,8 @@ pub struct LockfilePackage<'a> {
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
-    #[serde(
-        default,
-        rename = "funding",
-        deserialize_with = "funding::seeks_funding",
-        skip_serializing
-    )]
-    pub seeks_funding: bool,
+    #[serde(default, skip_serializing)]
+    pub funding: FundingSources,
 
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,

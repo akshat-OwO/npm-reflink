@@ -18,7 +18,7 @@ pub(super) struct Assembly<'a> {
     pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
     pub(super) inert: BTreeSet<&'a str>,
     pub(super) deprecations: BTreeMap<String, String>,
-    pub(super) funding: usize,
+    pub(super) funding: FundingCount,
     pub(super) supports_dev_engines: bool,
     pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
     pub(super) nodes: Vec<PlannedNode>,

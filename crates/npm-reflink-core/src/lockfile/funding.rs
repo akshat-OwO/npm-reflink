@@ -5,15 +5,73 @@ use serde::{
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
-pub(super) fn seeks_funding<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(match Funding::deserialize(deserializer)? {
-        Funding::List(valid) | Funding::Source(valid) => valid,
-    })
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum FundingSources {
+    #[default]
+    Invalid,
+    Valid,
+    Unchecked(Vec<String>),
+}
+
+impl FundingSources {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Invalid, _) | (_, Self::Invalid) => Self::Invalid,
+            (Self::Valid, other) | (other, Self::Valid) => other,
+            (Self::Unchecked(mut urls), Self::Unchecked(more)) => {
+                urls.extend(more);
+                Self::Unchecked(urls)
+            }
+        }
+    }
+
+    fn of_url(url: &str) -> Self {
+        let Some((scheme, rest)) = url.split_once(':') else {
+            return Self::Invalid;
+        };
+        if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+            let rest = rest.trim_start_matches(['/', '\\']);
+            let host = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+            if is_plain_domain(host) {
+                return Self::Valid;
+            }
+        } else if !scheme.contains(|c| c <= ' ') {
+            return Self::Invalid;
+        }
+        Self::Unchecked(vec![url.to_owned()])
+    }
+}
+
+fn is_plain_domain(host: &str) -> bool {
+    let top_level = host.rsplit('.').next().unwrap_or_default();
+    host.len() <= 63
+        && top_level.starts_with(|c: char| c.is_ascii_alphabetic())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && !host.to_ascii_lowercase().contains("xn--")
+}
+
+impl<'de> Deserialize<'de> for FundingSources {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match Funding::deserialize(deserializer)? {
+            Funding::List(sources) | Funding::Source(sources) => sources,
+        })
+    }
 }
 
 enum Funding {
-    List(bool),
-    Source(bool),
+    List(FundingSources),
+    Source(FundingSources),
+}
+
+impl Funding {
+    fn into_source(self) -> FundingSources {
+        match self {
+            Self::List(_) => FundingSources::Invalid,
+            Self::Source(source) => source,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Funding {
@@ -28,96 +86,50 @@ impl<'de> Deserialize<'de> for Funding {
             }
 
             fn visit_str<E>(self, url: &str) -> Result<Self::Value, E> {
-                Ok(Funding::Source(is_web_url(url)))
+                Ok(Funding::Source(FundingSources::of_url(url)))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut valid = false;
+                let mut source = FundingSources::Invalid;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "url" {
-                        valid = matches!(map.next_value()?, Funding::Source(true));
+                        source = map.next_value::<Funding>()?.into_source();
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(Funding::Source(valid))
+                Ok(Funding::Source(source))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut valid = true;
-                while let Some(item) = seq.next_element()? {
-                    valid &= matches!(item, Funding::Source(true));
+                let mut sources = FundingSources::Valid;
+                while let Some(item) = seq.next_element::<Funding>()? {
+                    sources = sources.and(item.into_source());
                 }
-                Ok(Funding::List(valid))
+                Ok(Funding::List(sources))
             }
 
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Funding::Source(false))
+                Ok(Funding::Source(FundingSources::Invalid))
             }
 
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Funding::Source(false))
+                Ok(Funding::Source(FundingSources::Invalid))
             }
 
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Funding::Source(false))
+                Ok(Funding::Source(FundingSources::Invalid))
             }
 
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Funding::Source(false))
+                Ok(Funding::Source(FundingSources::Invalid))
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Funding::Source(false))
+                Ok(Funding::Source(FundingSources::Invalid))
             }
         }
 
         deserializer.deserialize_any(FundingVisitor)
     }
 }
-
-pub(super) fn is_web_url(raw: &str) -> bool {
-    let cleaned: String;
-    let mut url = raw.trim_matches(|c: char| c <= ' ');
-    if url.contains(['\t', '\n', '\r']) {
-        cleaned = url.replace(['\t', '\n', '\r'], "");
-        url = &cleaned;
-    }
-    let Some((scheme, rest)) = url.split_once(':') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-        return false;
-    }
-    let rest = rest.trim_start_matches(['/', '\\']);
-    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-    let host_and_port = authority.rsplit_once('@').map_or(authority, |(_, at)| at);
-    let (host, port) = match host_and_port.strip_prefix('[') {
-        Some(ipv6) => match ipv6.split_once(']') {
-            Some((address, after)) if address.parse::<std::net::Ipv6Addr>().is_ok() => {
-                match after.strip_prefix(':') {
-                    Some(port) => (address, port),
-                    None if after.is_empty() => (address, ""),
-                    None => return false,
-                }
-            }
-            _ => return false,
-        },
-        None => match host_and_port.split_once(':') {
-            Some((host, port)) => {
-                if host.contains(FORBIDDEN_IN_HOST) {
-                    return false;
-                }
-                (host, port)
-            }
-            None if host_and_port.contains(FORBIDDEN_IN_HOST) => return false,
-            None => (host_and_port, ""),
-        },
-    };
-    !host.is_empty()
-        && (port.is_empty()
-            || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()))
-}
-
-const FORBIDDEN_IN_HOST: fn(char) -> bool =
-    |c| c <= ' ' || matches!(c, '<' | '>' | '[' | ']' | '^' | '|' | '%' | '\x7f');

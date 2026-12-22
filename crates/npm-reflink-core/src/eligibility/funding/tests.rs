@@ -26,7 +26,7 @@ impl Default for Case {
     }
 }
 
-fn count(case: &Case) -> usize {
+fn count(case: &Case) -> FundingCount {
     let lock = format!(
         r#"{{ "lockfileVersion": 3, "packages": {{ "": {}, {} }} }}"#,
         case.root, case.packages
@@ -158,39 +158,74 @@ fn funding_count_follows_libnpmfund() {
             expected: 1,
             ..Case::default()
         },
+        Case {
+            label: "names and versions that join to the same text are one package",
+            root: r#"{ "dependencies": { "foo1": "*", "foo": "*" } }"#,
+            packages: format!(
+                r#""node_modules/foo": {{ "version": "12.0.0", {FUNDED} }},
+                "node_modules/foo1": {{ "version": "2.0.0", {FUNDED} }}"#
+            ),
+            expected: 1,
+            ..Case::default()
+        },
     ];
     for case in &cases {
-        assert_eq!(count(case), case.expected, "{}", case.label);
+        assert_eq!(count(case).count, case.expected, "{}", case.label);
     }
 }
 
 #[test]
 fn funding_needs_a_web_url() {
-    for (funding, counts) in [
-        (r#""https://example.com/fund""#, true),
+    let unchecked = |urls: &[&str]| FundingCount {
+        count: 0,
+        unchecked: vec![urls.iter().map(|url| (*url).to_owned()).collect()],
+    };
+    let valid = || FundingCount {
+        count: 1,
+        unchecked: Vec::new(),
+    };
+    let invalid = FundingCount::default;
+    for (funding, expected) in [
+        (r#""https://example.com/fund""#, valid()),
         (
-            r#"{ "type": "patreon", "url": "HTTP://Example.com:80" }"#,
-            true,
+            r#"{ "type": "patreon", "url": "HTTP://Example.com?a b" }"#,
+            valid(),
         ),
         (
             r#"["https://a.example", { "url": "https://b.example" }]"#,
-            true,
+            valid(),
         ),
-        ("[]", true),
-        (r#"" https://user@example.com ""#, true),
-        (r#""https://[::1]/""#, true),
-        (r#"["https://a.example", "b"]"#, false),
-        (r#"[["https://a.example"]]"#, false),
-        (r#"{ "type": "patreon" }"#, false),
-        (r#""ftp://example.com""#, false),
-        (r#""example.com/fund""#, false),
-        (r#""https://""#, false),
-        (r#""https://exa mple.com""#, false),
-        (r#""https://example.com:99999""#, false),
-        (r#""""#, false),
-        ("null", false),
-        ("true", false),
-        ("1", false),
+        ("[]", valid()),
+        (
+            r#""https://999.999.999.999""#,
+            unchecked(&["https://999.999.999.999"]),
+        ),
+        (
+            r#"{ "url": "https://%65xample.com" }"#,
+            unchecked(&["https://%65xample.com"]),
+        ),
+        (
+            r#"["https://[::1]", "https://a.example", "https://b.example:99999"]"#,
+            unchecked(&["https://[::1]", "https://b.example:99999"]),
+        ),
+        (
+            r#"" https://example.com""#,
+            unchecked(&[" https://example.com"]),
+        ),
+        (r#""https://""#, unchecked(&["https://"])),
+        (
+            r#""https://xn--a.example""#,
+            unchecked(&["https://xn--a.example"]),
+        ),
+        (r#"["https://[::1]", "b"]"#, invalid()),
+        (r#"[["https://a.example"]]"#, invalid()),
+        (r#"{ "type": "patreon" }"#, invalid()),
+        (r#""ftp://example.com""#, invalid()),
+        (r#""example.com/fund""#, invalid()),
+        (r#""""#, invalid()),
+        ("null", invalid()),
+        ("true", invalid()),
+        ("1", invalid()),
     ] {
         let case = Case {
             label: funding,
@@ -200,6 +235,6 @@ fn funding_needs_a_web_url() {
             ),
             ..Case::default()
         };
-        assert_eq!(count(&case), usize::from(counts), "{funding}");
+        assert_eq!(count(&case), expected, "{funding}");
     }
 }

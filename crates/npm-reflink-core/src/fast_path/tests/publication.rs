@@ -82,7 +82,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         omitted: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
-        funding: 0,
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,

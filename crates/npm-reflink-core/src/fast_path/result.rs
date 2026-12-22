@@ -7,7 +7,7 @@ use crate::{
     bin_links::BinLinksError,
     build_cache::BuildCandidate,
     cacache::CacacheError,
-    eligibility::{LockfileSave, Plan, PlannedNodeKind, group_reasons},
+    eligibility::{FundingCount, LockfileSave, Plan, PlannedNodeKind, group_reasons},
     fast_path::{
         git::{GitNodeRequest, GitPrepareRequest, GitProbeRequest},
         materializer::DeferredTrash,
@@ -147,8 +147,8 @@ pub struct FastPathResult {
     pub unreviewed_scripts: Vec<UnreviewedScript>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deprecations: Vec<Deprecation>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub funding: usize,
+    #[serde(default, skip_serializing_if = "FundingCount::is_zero")]
+    pub funding: FundingCount,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -239,7 +239,7 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
-            funding: plan.funding,
+            funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
@@ -289,7 +289,7 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
-            funding: plan.funding,
+            funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
@@ -333,7 +333,7 @@ impl FastPathResult {
             bin_phases: Vec::new(),
             unreviewed_scripts: Vec::new(),
             deprecations: Vec::new(),
-            funding: 0,
+            funding: FundingCount::default(),
             engine_warnings: Vec::new(),
             config_warnings: Vec::new(),
             published_trees: Vec::new(),

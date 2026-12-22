@@ -36,6 +36,7 @@ use dep_flags::*;
 use dev_engines::*;
 use engines::*;
 use evaluate::*;
+pub use funding::FundingCount;
 use funding::*;
 use git::*;
 pub(crate) use install_options::should_omit;

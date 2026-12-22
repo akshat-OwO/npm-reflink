@@ -59,6 +59,7 @@ function startFinish(
     }
   };
 
+  const plannedFunding = plannedFundingCount(result.funding);
   const deprecations = showsWarnings(result.loglevel || 'notice')
     ? resultDeprecations(result)
     : [];
@@ -69,7 +70,7 @@ function startFinish(
       silentNow = silent,
       colorNow = result.color !== false,
       warnedByNpm = false,
-      funding = typeof result.funding === 'number' ? result.funding : 0,
+      funding = plannedFunding,
     } = options;
     if (ui) {
       ui.close();
@@ -243,6 +244,7 @@ function startFinish(
     publishedTrees,
     scriptPlan,
     added,
+    plannedFunding,
     saveLockfile,
     needsRootLifecycle,
     writeSummary,

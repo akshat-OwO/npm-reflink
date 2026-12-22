@@ -362,7 +362,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
         .count(|location| inert.contains(location) || (!omit_counts && omitted.contains(location)))
     } else {
-        0
+        FundingCount::default()
     };
     if !integrity_fetches.is_empty()
         && nodes

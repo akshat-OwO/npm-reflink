@@ -97,7 +97,7 @@ pub struct Plan {
     #[serde(skip)]
     pub deprecations: BTreeMap<String, String>,
     #[serde(skip)]
-    pub funding: usize,
+    pub funding: FundingCount,
     #[serde(skip)]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(skip)]

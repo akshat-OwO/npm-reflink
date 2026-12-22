@@ -2,7 +2,28 @@
 mod tests;
 
 use super::*;
-use crate::hidden_lockfile::en_locale_cmp;
+use crate::{hidden_lockfile::en_locale_cmp, lockfile::FundingSources};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingCount {
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<Vec<String>>,
+}
+
+impl FundingCount {
+    pub(crate) fn is_zero(&self) -> bool {
+        self.count == 0 && self.unchecked.is_empty()
+    }
+
+    fn add(&mut self, sources: &FundingSources) {
+        match sources {
+            FundingSources::Invalid => {}
+            FundingSources::Valid => self.count += 1,
+            FundingSources::Unchecked(urls) => self.unchecked.push(urls.clone()),
+        }
+    }
+}
 
 pub(super) struct FundingTree<'a> {
     pub(super) packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
@@ -66,7 +87,7 @@ impl<'a> DeclaredDependencies<'a> {
 }
 
 impl<'a> FundingTree<'a> {
-    pub(super) fn count(&self, is_absent: impl Fn(&str) -> bool) -> usize {
+    pub(super) fn count(&self, is_absent: impl Fn(&str) -> bool) -> FundingCount {
         let nodes: Vec<FundingNode<'a>> = self
             .packages
             .iter()
@@ -84,11 +105,11 @@ impl<'a> FundingTree<'a> {
             })
             .collect();
         let Ok(root) = index_of(&nodes, "") else {
-            return 0;
+            return FundingCount::default();
         };
 
-        let mut counted = 0;
-        let mut seen: BTreeSet<(Option<&str>, Option<&str>)> = BTreeSet::new();
+        let mut counted = FundingCount::default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut first_visits = Vec::new();
         let mut stack = vec![root];
         while let Some(from) = stack.pop() {
@@ -106,8 +127,8 @@ impl<'a> FundingTree<'a> {
                     continue;
                 };
                 let node = &nodes[to];
-                if seen.insert(node.identity()) {
-                    counted += usize::from(node.seeks_funding());
+                if seen.insert(node.libnpmfund_key()) {
+                    counted.add(node.funding());
                     first_visits.push(to);
                 }
             }
@@ -163,8 +184,8 @@ impl<'a> FundingTree<'a> {
 }
 
 impl<'a> FundingNode<'a> {
-    fn identity(&self) -> (Option<&'a str>, Option<&'a str>) {
-        match self.manifest {
+    fn libnpmfund_key(&self) -> String {
+        let (name, version) = match self.manifest {
             Some(manifest) => (manifest.name.as_deref(), manifest.version.as_deref()),
             None => {
                 let name = self.entry.name.as_deref();
@@ -173,12 +194,15 @@ impl<'a> FundingNode<'a> {
                     self.entry.version.as_deref(),
                 )
             }
-        }
+        };
+        [name, version]
+            .map(|part| part.unwrap_or("undefined"))
+            .concat()
     }
 
-    fn seeks_funding(&self) -> bool {
+    fn funding(&self) -> &'a FundingSources {
         self.manifest
-            .map_or(self.entry.seeks_funding, |manifest| manifest.seeks_funding)
+            .map_or(&self.entry.funding, |manifest| &manifest.funding)
     }
 }
 

@@ -130,7 +130,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         omitted: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
-        funding: 0,
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,

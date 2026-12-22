@@ -84,6 +84,7 @@ pub(super) fn create_warm_fixtures_shared_registry(
                     "resolved": registry.url("/@demo/tool/-/tool-2.0.0.tgz"),
                     "integrity": tool_int.to_sri(),
                     "license": "MIT",
+                    "funding": { "url": "https://999.999.999.999" },
                     "bin": {
                         "demo-tool": "bin/cli.js"
                     }
@@ -103,7 +104,7 @@ pub(super) fn create_warm_fixtures_shared_registry(
                     "resolved": registry.url("/beta-pkg/-/beta-pkg-1.0.0.tgz"),
                     "integrity": beta_int.to_sri(),
                     "license": "MIT",
-                    "funding": { "url": "https://example.com/beta" }
+                    "funding": { "url": "https://%65xample.com/beta" }
                 }
             }
         });

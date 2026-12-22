@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BinField, BundleDependencies, DependencyMap, EnginesField, LockfileError, OrderedJson,
-    PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, funding, normalize_bin_field,
+    PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, normalize_bin_field,
     workspaces::discover_workspace_dirs,
 };
 use crate::json_format::JsonFormat;
@@ -48,13 +48,8 @@ pub struct Manifest<'a> {
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
-    #[serde(
-        default,
-        rename = "funding",
-        deserialize_with = "funding::seeks_funding",
-        skip_serializing
-    )]
-    pub seeks_funding: bool,
+    #[serde(default, skip_serializing)]
+    pub funding: FundingSources,
 
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,
@@ -178,7 +173,7 @@ impl<'a> Manifest<'a> {
                 .into_iter()
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
-            seeks_funding: self.seeks_funding,
+            funding: self.funding,
             bundle_dependencies: self.bundle_dependencies.map(BundleDependencies::into_owned),
             overrides: self.overrides,
             package_extensions: self.package_extensions,

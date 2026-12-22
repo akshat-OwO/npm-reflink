@@ -23,6 +23,7 @@ async function finishFastPath(h, f, api, served = null) {
     publishedTrees,
     scriptPlan,
     added,
+    plannedFunding,
     saveLockfile,
     needsRootLifecycle,
     writeSummary,
@@ -201,7 +202,7 @@ async function finishFastPath(h, f, api, served = null) {
       }
 
       let effectiveAdded = added;
-      let { funding } = result;
+      let funding = plannedFunding;
       if (trashedLocations.size > 0) {
         pruneTrashedOptionalDeps(
           fs,
