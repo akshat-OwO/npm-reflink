@@ -457,15 +457,18 @@ fn plan_deprecations_match_the_raw_lockfile_on_hoisted_and_linked_plans() {
                 ) && !n.in_bundle
             })
             .filter_map(|n| {
-                let msg = pkgs
-                    .get(plan.source_lockfile_path(&n.path))?
+                let entry = pkgs.get(plan.source_lockfile_path(&n.path))?;
+                let msg = entry
                     .get("deprecated")?
                     .as_str()
                     .filter(|m| !m.is_empty())?;
-                let id = n
-                    .version
-                    .as_ref()
-                    .map_or_else(|| "undefined".to_owned(), |v| format!("{}@{v}", n.name));
+                let id = n.version.as_ref().map_or_else(
+                    || "undefined".to_owned(),
+                    |v| {
+                        let name = entry.get("name").and_then(Value::as_str);
+                        format!("{}@{v}", name.unwrap_or(&n.name))
+                    },
+                );
                 Some(Deprecation {
                     id,
                     message: msg.to_owned(),
