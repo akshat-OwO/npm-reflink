@@ -183,6 +183,117 @@ fn enable_twice_then_disable_restores_original_bytes() {
     );
 }
 
+const UNGUARDED_SH: &str = r#"case " ${NODE_OPTIONS-} " in
+  *' --require /old/hook.cjs '*) ;;
+  *) export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }"'--require /old/hook.cjs' ;;
+esac"#;
+
+const UNGUARDED_FISH: &str = r#"if not string replace -q -- ' --require /old/hook.cjs ' '' " $NODE_OPTIONS "
+    if test -n "$NODE_OPTIONS"
+        set -gx NODE_OPTIONS "$NODE_OPTIONS"' --require /old/hook.cjs'
+    else
+        set -gx NODE_OPTIONS '--require /old/hook.cjs'
+    end
+end"#;
+
+#[cfg(test)]
+fn node_options_after_startup(
+    program: &Path,
+    flags: &[&str],
+    profile: &Path,
+    inherited: Option<&str>,
+) -> String {
+    let home = profile.parent().unwrap();
+    let mut cmd = Command::new(program);
+    cmd.args(flags)
+        .args(["-c", r#"source "$PROFILE"; printf %s "$NODE_OPTIONS""#])
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", home.join("no-programs"))
+        .env("PROFILE", profile);
+    if let Some(value) = inherited {
+        cmd.env("NODE_OPTIONS", value);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{program:?} with {inherited:?}: {out:?}"
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn upgraded_profile_loads_the_hook_only_while_its_file_exists() {
+    let mut sb = Sandbox::new();
+    sb.home = sb.home.join("it's a home");
+    let hook = sb.home.join(".npm-reflink/hook.cjs");
+    let fragment = format!("--require \"{}\"", hook.display());
+    let appended = format!("--trace-warnings {fragment}");
+    let search_path = std::env::var_os("PATH").unwrap();
+
+    for (shell, flags, profile, unguarded) in [
+        ("zsh", &["-f"][..], ".zshrc", UNGUARDED_SH),
+        ("bash", &["--noprofile", "--norc"], ".bashrc", UNGUARDED_SH),
+        (
+            "fish",
+            &["--no-config"],
+            ".config/fish/conf.d/npm-reflink.fish",
+            UNGUARDED_FISH,
+        ),
+    ] {
+        let profile = sb.home.join(profile);
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        let old = format!(
+            "# mine\n\n# >>> npm-reflink >>>\n# Added by `npm-reflink enable`; remove with \
+             `npm-reflink disable`.\n{unguarded}\n# <<< npm-reflink <<<\n"
+        );
+
+        fs::write(&profile, &old).unwrap();
+        sb.ok(&["disable"], &[]);
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "# mine\n", "{shell}");
+
+        fs::write(&profile, &old).unwrap();
+        let first = sb.ok(&["enable", "--shell", shell], &[]);
+        assert!(first.contains("  updated "), "{shell}: {first}");
+        let upgraded = fs::read_to_string(&profile).unwrap();
+        assert!(!upgraded.contains("/old/hook.cjs"), "{shell}: {upgraded}");
+        let second = sb.ok(&["enable", "--shell", shell], &[]);
+        assert!(second.contains("  unchanged "), "{shell}: {second}");
+        assert_eq!(fs::read_to_string(&profile).unwrap(), upgraded, "{shell}");
+        let printed = sb.ok(&["enable", "--print", "--shell", shell], &[]);
+        assert_eq!(upgraded, format!("# mine\n\n{printed}"), "{shell}");
+
+        let program = std::env::split_paths(&search_path)
+            .map(|dir| dir.join(shell))
+            .find(|path| path.is_file());
+        if let Some(program) = program {
+            for (inherited, expected) in [
+                (None, fragment.as_str()),
+                (Some("--trace-warnings"), &appended),
+                (Some(&appended), &appended),
+            ] {
+                let loaded = node_options_after_startup(&program, flags, &profile, inherited);
+                assert_eq!(loaded, expected, "{shell} with {inherited:?}");
+            }
+            fs::remove_file(&hook).unwrap();
+            for inherited in [None, Some("--trace-warnings")] {
+                let loaded = node_options_after_startup(&program, flags, &profile, inherited);
+                assert_eq!(
+                    loaded,
+                    inherited.unwrap_or_default(),
+                    "{shell} without the hook file, with {inherited:?}"
+                );
+            }
+        } else {
+            eprintln!("{shell} is not on PATH; its snippet did not run");
+        }
+
+        sb.ok(&["disable"], &[]);
+        assert_eq!(fs::read_to_string(&profile).unwrap(), "# mine\n", "{shell}");
+    }
+}
+
 #[test]
 fn status_and_gc_use_npm_reflink_dir() {
     let sb = Sandbox::new();

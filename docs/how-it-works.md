@@ -6,8 +6,8 @@ npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Packag
 
 ## The hook
 
-- `npm-reflink enable` writes `~/.npm-reflink/hook.cjs` and adds `--require <hook>` to `NODE_OPTIONS` in your shell profile.
-- `hook.cjs` is a small loader. The hook itself is `hook-main-<digest>.cjs` next to it, named after a hash of its contents. The loader compiles it from a V8 code cache, `hook-main-<digest>.cjs.<node version>-<platform>-<arch>-<V8 tag>.v8cache`, which the first install the hook serves on that Node and set of V8 flags writes at exit. Compiling the hook without the cache adds about 2 ms to every npm start. The loader checks `NPM_REFLINK=0` and npm's entry point first, so other Node processes read nothing more. `npm-reflink` holds `hook.lock` while it writes these files and removes other versions' files.
+- `npm-reflink enable` writes `~/.npm-reflink/hook.cjs` and adds a block to your shell profile. The block adds `--require <hook>` to `NODE_OPTIONS` if the hook file exists. It uses only shell builtins, so it starts no process.
+- `hook.cjs` is a small loader. The hook itself is `hook-main-<digest>.cjs` next to it, named after a hash of its contents. The loader compiles it from a V8 code cache, `hook-main-<digest>.cjs.<node version>-<platform>-<arch>-<V8 tag>.v8cache`, which the first install the hook sees on that Node and set of V8 flags writes at exit. Compiling the hook without the cache adds about 2 ms to every npm start. The loader checks `NPM_REFLINK=0` and npm's entry point first, so other Node processes read nothing more. `npm-reflink` holds `hook.lock` while it writes these files and removes other versions' files.
 - Node loads the hook in every process. The hook returns at once unless the process is npm.
 - It acts on these npm commands:
 
@@ -19,6 +19,7 @@ npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Packag
   | `rebuild`, `rb` | Gives each package private files before npm runs its scripts, if it still holds hardlinks into the Package Store. |
   | Anything else | Nothing. |
 
+- On an npm major version npm-reflink [wasn't tested with](platforms.md#npm-and-nodejs-versions), the hook does nothing for these commands either.
 - If the hook or the binary fails, npm installs as it would without npm-reflink.
 - `NPM_REFLINK=0` turns the hook off for one process.
 
@@ -217,6 +218,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `git_cache/` | The Git Memo. |
 | `build_cache/` | Built Store Entries. |
 | `policy/` | The Script Policy. |
+| `npm_support/` | The npm majors npm-reflink supports. The binary, the hook and `doctor` read them from here, and a test checks that the user docs name the same ones. |
 | `npm_semver/`, `nopt/` | Ports of npm's `semver` and `nopt`. `scripts/gen-nopt-tables.cjs` generates `nopt/tables/`. Regenerate it, never edit it by hand. |
 
 ### The hook bundle
@@ -227,7 +229,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 - The bundle is one script with one top-level scope, as if the hook were one file. Fragments hold only top-level declarations and never `require` each other. A function in one fragment calls a function in another by name.
 - Top-level `function` declarations are hoisted, so calls between fragments at run time work in any order. Top-level `const` and `let` bindings stay in the temporal dead zone until their fragment runs, so an expression evaluated at load may use only bindings from fragments earlier in `main.order`. Moving a fragment in the manifest changes the load order.
 - Module state, such as `fastPathFailed`, `packumentIndexState` and `npmStderrColor`, is one top-level binding that every fragment shares. Never declare a top-level name another fragment declares, and never shadow module state in a function. `build.rs` rejects duplicate top-level functions.
-- `prelude.cjs` comes first. It holds the version and binary placeholders, and `const RECORDED_BIN` stays on one line, because `scripts/release/verify-package.sh` matches it.
+- `prelude.cjs` comes first. It holds the version, binary and supported npm major placeholders, and `const RECORDED_BIN` stays on one line, because `scripts/release/verify-package.sh` matches it.
 - `entry/main.cjs`, the `npmReflinkHook` IIFE that runs the hook, comes last, followed only by `exports.cjs`, the test-only `module.exports`.
 - To add a fragment, create the file and add its path to `main.order`. `cargo build` and `cargo repo-lint` fail on a fragment the manifest doesn't list.
 

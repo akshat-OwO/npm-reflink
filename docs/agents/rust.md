@@ -42,7 +42,7 @@ A test file is one of `crates/*/tests/**/*.rs`, `src/**/tests.rs`, `src/**/tests
 | L8 `no-path-attr` | No `#[path = ...]`, except `#[path = "../common/mod.rs"] mod common;` in `tests/<name>/main.rs`. |
 | L9 `no-doc-attr` | No `#[doc = ...]` or `#![doc = ...]`. `#[doc(hidden)]` is allowed. |
 | L10 `hook-manifest` | `hook/main.order` lists every fragment under `hook/main/` exactly once and nothing else. Fragments are kebab-case `.cjs` files. |
-| L11 `hook-header` | `loader.cjs` keeps its line-1 header. `'__NPM_REFLINK_VERSION__'` and `'__NPM_REFLINK_BIN__'` occur once each, in `prelude.cjs`. |
+| L11 `hook-header` | `loader.cjs` keeps its line-1 header. `'__NPM_REFLINK_VERSION__'`, `'__NPM_REFLINK_BIN__'` and `'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'` occur once each, in `prelude.cjs`. |
 
 - **Module roots are `foo/mod.rs`.** Never put `foo.rs` beside a `foo/` directory. `clippy::self_named_module_files` denies it.
 - **Tests sit beside the module, never inline.** Write `#[cfg(test)] mod tests;` in `foo/mod.rs` and put the tests in `foo/tests.rs`, or in `foo/tests/mod.rs` and its children past 800 lines. `use super::*` works unchanged. An integration test that outgrows one file becomes a directory target ([testing guide](testing.md#where-tests-live)).

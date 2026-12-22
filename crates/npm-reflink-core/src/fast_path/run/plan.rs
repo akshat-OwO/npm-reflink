@@ -28,6 +28,7 @@ use crate::{
         store_access::resolve_store_root_for_opts,
     },
     hidden_lockfile::noop_tree_state,
+    npm_support::blocked_npm_major,
     policy::ScriptPolicy,
     progress,
     store::Store,
@@ -42,6 +43,17 @@ pub(super) fn evaluate<'r>(
     let mut timings = PhaseTimings::default();
     let plan_only = early.is_some_and(EarlyStaging::plan_only);
     let owned = early.map(EarlyStaging::owned_paths).unwrap_or_default();
+
+    if let Some(major) = blocked_npm_major(opts.npm_major, &opts.env) {
+        let reason = IneligibleReason::UntestedNpmMajor { major }.to_string();
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
+        }
+        return Ok(ControlFlow::Break(FastPathResult::fallback(
+            reason, elapsed,
+        )));
+    }
 
     let t_plan = Instant::now();
     let evaluated = evaluate_dir_skipping(

@@ -5,7 +5,12 @@ use std::{
     process::{Command, Stdio},
 };
 
-use npm_reflink_core::eligibility::{NpmConfig, NpmRuntime, Platform};
+use npm_reflink_core::{
+    eligibility::{NpmConfig, NpmRuntime, Platform},
+    npm_support::{
+        UNTESTED_NPM_ENV, is_supported_npm_major, opts_in_to_untested_npm, untested_npm_advice,
+    },
+};
 
 use super::{Check, Level};
 use crate::admin::AdminEnv;
@@ -15,6 +20,13 @@ pub(super) struct NpmInstall {
     dir: Option<PathBuf>,
     location: PathBuf,
     version: Option<String>,
+}
+
+impl NpmInstall {
+    fn untested_major(&self) -> Option<u32> {
+        let major = self.version.as_deref()?.split('.').next()?.parse().ok()?;
+        (!is_supported_npm_major(major)).then_some(major)
+    }
 }
 
 pub(super) fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
@@ -58,18 +70,28 @@ pub(super) fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
 }
 
 pub(super) fn npm_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
-    match npm {
-        Some(npm) => Check::new(
-            Level::Ok,
+    let Some(npm) = npm else {
+        return Check::new(Level::Warn, "npm", "not found on PATH".to_owned())
+            .help("install Node.js and npm, or fix PATH");
+    };
+    let found = format!(
+        "{} ({})",
+        npm.version.as_deref().unwrap_or("unknown version"),
+        env.display(&npm.location)
+    );
+    match npm.untested_major() {
+        None => Check::new(Level::Ok, "npm", found),
+        Some(_) if opts_in_to_untested_npm(&env.vars) => Check::new(
+            Level::Warn,
             "npm",
-            format!(
-                "{} ({})",
-                npm.version.as_deref().unwrap_or("unknown version"),
-                env.display(&npm.location)
-            ),
+            format!("{found} is untested, and {UNTESTED_NPM_ENV}=1 turns npm-reflink on for it"),
         ),
-        None => Check::new(Level::Warn, "npm", "not found on PATH".to_owned())
-            .help("install Node.js and npm, or fix PATH"),
+        Some(major) => Check::new(
+            Level::Warn,
+            "npm",
+            format!("{found} is untested, so npm-reflink leaves it unchanged"),
+        )
+        .help(untested_npm_advice(major)),
     }
 }
 

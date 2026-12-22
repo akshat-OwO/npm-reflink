@@ -360,6 +360,11 @@ jobs:
       - name: Test the npm launcher
         run: node --test scripts/release/launcher.test.cjs
 
+      # nightly-npm.yml runs only on a schedule, so its version choice and issue handling are
+      # tested here.
+      - name: Test the nightly npm script
+        run: node --test scripts/nightly-npm/nightly-npm.test.mjs
+
       - name: Install Rust toolchain
         run: rustup toolchain install --profile minimal
 

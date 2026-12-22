@@ -495,7 +495,8 @@ fn root_shrinkwrap_is_read_only_before_npm_12() {
     lock["lockfileVersion"] = json!(4);
     write_json(&lp, &lock);
 
-    let eval = |rt: &NpmRuntime| eval_dir_rt(tmp.path(), &["ci"], darwin(), &empty_env(), Some(rt));
+    let env = env_map(&[("NPM_REFLINK_UNTESTED_NPM", "1")]);
+    let eval = |rt: &NpmRuntime| eval_dir_rt(tmp.path(), &["ci"], darwin(), &env, Some(rt));
     for ver in ["10.9.11", "11.21.3"] {
         assert!(eval(&npm_runtime_with_version(ver).1).is_eligible());
     }
