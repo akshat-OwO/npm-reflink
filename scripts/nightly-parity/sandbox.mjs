@@ -138,8 +138,11 @@ export class Sandbox {
     };
   }
 
-  /** `dir` holds the npm cache and Package Store. `debug` prints the path the hook takes. */
-  npmEnv({ dir, hook, debug }) {
+  /**
+   * `dir` holds the npm cache and Package Store. `debug` prints the path the hook takes.
+   * `revalidate` makes npm ask the registry for package metadata it has cached.
+   */
+  npmEnv({ dir, hook, debug, revalidate }) {
     const env = {
       ...this.baseEnv(),
       npm_config_cache: path.join(this.workDir, dir, 'cache'),
@@ -151,6 +154,7 @@ export class Sandbox {
       npm_config_git: this.git,
       ...this.env,
     };
+    if (revalidate) env.npm_config_prefer_online = 'true';
     if (hook) {
       env.NPM_REFLINK_DIR = path.join(this.workDir, dir, 'store');
       if (debug) env.NPM_REFLINK_DEBUG = '1';

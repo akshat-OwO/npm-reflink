@@ -60,12 +60,15 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
     if (scenario.cold) await sandbox.remove(dir);
     const lowDisk = sandbox.lowDisk();
     if (lowDisk) throw new Skip(lowDisk);
-    const run = await sandbox.npm({ ...side, dir, debug: !again }, project, {
+    // npm reuses metadata for five minutes. A version published between the two sides would look like
+    // a difference if plain npm's repeat didn't see it either.
+    const revalidate = again && !side.hook;
+    const run = await sandbox.npm({ ...side, dir, debug: !again, revalidate }, project, {
       ...scenario,
       timeoutMs,
       log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,
     });
-    const failure = inconclusive(run) ?? sandbox.lowDisk();
+    const failure = inconclusive(run, { plain: !side.hook }) ?? sandbox.lowDisk();
     if (!failure) {
       // A tree npm was still writing can't serve as the reference, in the first run or the repeat.
       if (run.exit === 'timeout' && !side.hook) throw new Skip('plain npm timed out');

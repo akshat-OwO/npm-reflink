@@ -79,7 +79,7 @@ test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
   ]);
 });
 
-test('ignores the order of deprecations only', () => {
+test('ignores the order of deprecations and engine warnings only', () => {
   const lines = (...names) => run({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated b', 'deprecated a')), []);
   // The lines of one message, one of them empty.
@@ -87,6 +87,12 @@ test('ignores the order of deprecations only', () => {
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated a')), [
     'stderr: - npm warn deprecated b',
   ]);
+  const engine = (name, node = '1.x') =>
+    ['Unsupported engine {', `  package: '${name}',`, `  required: { node: '${node}' }`, '}'].map((line) => `EBADENGINE ${line}`);
+  assert.deepEqual(kinds(lines(...engine('a'), ...engine('b')), lines(...engine('b'), ...engine('a'))), []);
+  // The same lines, but each package with the other one's range.
+  const swapped = kinds(lines(...engine('a', '1.x'), ...engine('b', '2.x')), lines(...engine('a', '2.x'), ...engine('b', '1.x')));
+  assert.match(swapped.join(), /^stderr: same lines, other order/);
   const [moved] = kinds(lines('ERESOLVE a', 'EBADENGINE b'), lines('EBADENGINE b', 'ERESOLVE a'));
   assert.match(moved, /^stderr: same lines, other order from line 1/);
 });
@@ -127,6 +133,9 @@ test('tells failures of the network, the disk or npm itself from results', () =>
     [0, 'npm-reflink fast-path internal error: write: No space left on device (os error 28)\n', 'No space left on device'],
   ];
   for (const [exit, stderr, expected] of cases) assert.equal(inconclusive({ exit, stderr }), expected, stderr);
+  const killed = { exit: 'SIGKILL', stderr: '' };
+  assert.equal(inconclusive(killed, { plain: true }), 'killed by SIGKILL');
+  assert.equal(inconclusive(killed), null, 'a killed npm-reflink install is a difference');
 });
 
 test('names the path an install took', () => {
@@ -143,6 +152,19 @@ test('names the path an install took', () => {
     [
       line('fast-path status=prefetch') + 'npm-reflink fast-path internal error: bad gzip\n' + line('hook fallback: fast-path exited with status 1'),
       { status: 'error', reason: 'bad gzip', extract: null },
+    ],
+    [
+      line('fast-path status=prefetch') + line('hook fallback: prefetch failed (fetch error)'),
+      { status: 'fallback', reason: 'prefetch failed (fetch error)', extract: null },
+    ],
+    [
+      fallback + line('hook fallback: status=fallback reason=missing "x" lockfile') + line('hook fallback: 2 reasons in all (`x`):') + line('hook fallback:   - other') +
+        line('fast-path status=prefetch') + line('hook post-resolve fast-path: fallback: status=fallback reason=git-miss'),
+      { status: 'fallback-after-resolve', reason: 'git-miss', extract: null },
+    ],
+    [
+      line('fast-path status=prefetch') + line('hook fallback: prefetch failed (x)') + line('fast-path status=done'),
+      { status: 'done-after-resolve', reason: 'prefetch failed (x)', extract: null },
     ],
     [fallback + line('fast-path status=done'), { status: 'done-after-resolve', reason: 'missing \\"x\\" lockfile', extract: null }],
   ];
@@ -191,7 +213,7 @@ test('a difference stays open until the same project and npm major match again',
 });
 
 test('an issue body carries its state and cannot be broken by project text', () => {
-  const hostile = 'x --> <!-- @someone ``` | \u001b[31m‮\nsecond';
+  const hostile = 'x --> <!-- nightly-parity-state example --> <!-- @someone ``` | \u001b[31m‮\nsecond';
   const results = [result(0, 'different', '10.9.0', hostile)];
   const { state } = mergeState([], results, CORPUS, '2026-01-02');
   const body = renderIssue(state, CORPUS, 'https://run');
