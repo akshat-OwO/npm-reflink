@@ -87,7 +87,7 @@ It adds the tarball npm packed and extracted for a Git dependency to the Package
 
 It replaces the package folder `dest` with the Built Store Entry for `key`, keeping `dest/node_modules`. `key` is a `BuildKeyInputs` (`npm_reflink_core::build_cache`, camelCase fields).
 
-- It stages in `<dest>.npm-reflink-tmp-<pid>-b<id>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
+- It stages beside `dest`, in `.npm-reflink-stage.npm-reflink-tmp-<pid>-b<id>-<name of dest>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. If npm dies too, the next install removes the folder. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
 - Before it renames anything, it writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`: the identities of `dest` and of the staging directory. Only then does it write the final response. A rename keeps a directory's identity, so after the swap `dest` has the staging identity. That is how the hook tells this request's restore apart from another install's tree at `dest`.
 - If writing the `staged` line fails, the request fails before it changes `dest`.
 - On a platform without stable identities, it touches nothing and answers `"reason":"no-identity"`.

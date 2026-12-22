@@ -188,7 +188,7 @@ fn recovery_never_claims_another_installs_tree() {
         child: Some(cmd.spawn().unwrap()),
         pid: None,
     };
-    let staging_prefix = "fixture-outer.npm-reflink-tmp-";
+    let staging_prefix = ".npm-reflink-stage.npm-reflink-tmp-";
     let deadline = Instant::now() + Duration::from_secs(60);
     let worker_pid = loop {
         let staged = fs::read_dir(dir.join("node_modules"))

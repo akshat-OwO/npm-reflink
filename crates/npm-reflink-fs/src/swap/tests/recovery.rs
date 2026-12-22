@@ -109,11 +109,15 @@ fn recovery_leaves_packages_and_live_trees_alone() {
         ))),
         write(nm.join(".cache/data")),
     ];
-    let stale = write(nm.join(format!(
-        "@scope/.npm-reflink-stage.npm-reflink-tmp-{pid}-1/index.js"
-    )));
+    let stale = [
+        format!("@scope/.npm-reflink-stage.npm-reflink-tmp-{pid}-1/index.js"),
+        format!("pkg/node_modules/.npm-reflink-stage.npm-reflink-tmp-{pid}-b8-dep/index.js"),
+    ]
+    .map(|path| write(nm.join(path)));
     assert!(recover(tmp.path(), &[], true).cleaned);
-    assert!(!stale.exists());
+    for path in stale {
+        assert!(!path.exists(), "{}", path.display());
+    }
     for path in kept {
         assert!(path.exists(), "{}", path.display());
     }
