@@ -1,3 +1,5 @@
+mod record;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -6,6 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub use record::{GitRecord, PackWarning};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -398,12 +401,12 @@ impl GitMemo {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Git memo secret vanished"))
     }
 
-    pub fn get(&self, key: &GitKey) -> Option<Integrity> {
-        Integrity::parse(&read_record(&self.dir, key.render())?).ok()
+    pub fn get(&self, key: &GitKey) -> Option<GitRecord> {
+        GitRecord::parse(&read_record(&self.dir, key.render())?)
     }
 
-    pub fn put(&self, key: &GitKey, integrity: &Integrity) -> io::Result<()> {
-        write_record(&self.dir, key.render(), &integrity.to_sri())
+    pub fn put(&self, key: &GitKey, record: &GitRecord) -> io::Result<()> {
+        write_record(&self.dir, key.render(), &record.render()?)
     }
 
     pub fn recorded_integrities(&self) -> BTreeSet<Integrity> {

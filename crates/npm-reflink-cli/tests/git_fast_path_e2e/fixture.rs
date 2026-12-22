@@ -86,6 +86,7 @@ impl Fixture {
                 ),
                 ("index.js", "module.exports = 'hosted';\n"),
                 ("extra.txt", "only in a clone\n"),
+                (".gitignore", "node_modules\n"),
                 (".gitattributes", "extra.txt export-ignore\n"),
             ],
         );

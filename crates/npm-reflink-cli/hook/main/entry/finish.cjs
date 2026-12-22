@@ -64,6 +64,7 @@ function startFinish(
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
+  const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
     const {
@@ -79,12 +80,18 @@ function startFinish(
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
       writeEngineWarnings(npmDir, engineWarnings, colorNow);
     }
+    const writePackWarnings = () => {
+      if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
+        writeNpmWarnings(npmDir, packWarnings, colorNow);
+      }
+    };
     const write = options.write || ((line) => process.stdout.write(`${line}\n`));
     const mode = installUiMode({ silent: silentNow, color: colorNow });
     if (!mode) {
       if (!warnedByNpm) {
         writeDeprecations(npmDir, deprecations, colorNow);
       }
+      writePackWarnings();
       if (!silentNow) {
         write(formatSummaryLine(count, startedAt, removed, changed));
         if (funding > 0) {
@@ -93,6 +100,7 @@ function startFinish(
       }
       return;
     }
+    writePackWarnings();
     const { deps, total } = installUiData(fs, path, where);
     const lines = renderInstallUi(mode, {
       added: count,
@@ -236,6 +244,7 @@ function startFinish(
   Object.assign(f, {
     engineWarnings,
     gitWarnings,
+    packWarnings,
     result,
     buildCandidates,
     serveBuildCache,

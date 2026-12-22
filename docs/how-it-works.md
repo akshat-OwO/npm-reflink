@@ -128,7 +128,7 @@ If you delete that cache, run the package's own install command, such as `npx cy
 For a Git dependency, npm clones or downloads the repository, runs `npm install` and `prepare` in it, and packs the result, on every install. npm-reflink keeps that packed result.
 
 - The first install prepares the dependency through npm's own pacote. The worker stores the result and records it in the Git Memo, `<store>/v2/git`.
-- A later install with the same key materializes the stored result. No `git` process runs, and no `prepare` runs.
+- A later install with the same key materializes the stored result. No `git` process runs, and no `prepare` runs. The record also keeps npm's `gitignore-fallback` warning, which npm 11 and later print when they pack a dependency that has a `.gitignore` and no `.npmignore`, so the install prints it as npm does.
 - The key covers the commit, whether npm used the host's tarball or a clone, the npm and Node versions, the platform, `NODE_ENV`, `ignore-scripts`, and the config the inner `npm install` resolves.
 - For GitHub, GitLab, and Bitbucket, a hit still makes one tarball request, to learn which source npm would use.
 

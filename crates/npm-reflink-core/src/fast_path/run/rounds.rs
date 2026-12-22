@@ -23,6 +23,7 @@ use crate::{
             store_check_summary,
         },
     },
+    git_cache::PackWarning,
     progress,
     store::{Integrity, Store, StoreEntry},
     store_lock::StoreReadGuard,
@@ -31,6 +32,7 @@ use crate::{
 pub(super) struct Ensured {
     pub(super) entries: BTreeMap<Integrity, StoreEntry>,
     pub(super) git_locations: BTreeSet<String>,
+    pub(super) pack_warnings: Vec<PackWarning>,
     pub(super) store_guard: Option<StoreReadGuard>,
     pub(super) bridge: Option<CacacheBridge>,
 }
@@ -59,7 +61,7 @@ pub(super) fn ensure_store_entries(
     let mut store_guard = None;
     let mut bridge: Option<CacacheBridge> = None;
     let mut store_reported = false;
-    let integrities = loop {
+    let (integrities, pack_warnings) = loop {
         let t_git = Instant::now();
         let git = resolve_git_nodes(opts, git_keys.as_ref(), &ctx.plan, store, opts.prefetch);
         ctx.timings.git += t_git.elapsed();
@@ -72,9 +74,9 @@ pub(super) fn ensure_store_entries(
         let mut integrities = registry.clone();
         let mut git_entries: BTreeMap<Integrity, Vec<usize>> = BTreeMap::new();
         if let GitResolution::Keyed(keyed) = &git {
-            for &(i, integrity) in &keyed.found {
-                git_entries.entry(integrity).or_default().push(i);
-                integrities.push(integrity);
+            for (i, record) in &keyed.found {
+                git_entries.entry(record.integrity).or_default().push(*i);
+                integrities.push(record.integrity);
             }
             if !opts.prefetch && !keyed.probes.is_empty() {
                 integrities.extend(keyed.candidates.iter().copied());
@@ -167,7 +169,9 @@ pub(super) fn ensure_store_entries(
                 result.git_nodes = nodes;
                 result
             }
-            GitResolution::NoGit if requests.is_empty() && !ctx.plan_only => break integrities,
+            GitResolution::NoGit if requests.is_empty() && !ctx.plan_only => {
+                break (integrities, Vec::new());
+            }
             GitResolution::NoGit => {
                 prefetch_answer(&ctx.plan, elapsed, requests, Vec::new(), Vec::new())
             }
@@ -177,8 +181,8 @@ pub(super) fn ensure_store_entries(
                     && keyed.probes.is_empty()
                     && !ctx.plan_only =>
             {
-                resolve_found_git_nodes(&mut ctx.plan, &keyed.found);
-                break collect_unique_integrities(&ctx.plan)?;
+                let pack_warnings = resolve_found_git_nodes(&mut ctx.plan, keyed.found);
+                break (collect_unique_integrities(&ctx.plan)?, pack_warnings);
             }
             GitResolution::Keyed(keyed) => {
                 if probed && let Some(probe) = keyed.probes.first() {
@@ -273,6 +277,7 @@ pub(super) fn ensure_store_entries(
     Ok(ControlFlow::Continue(Ensured {
         entries,
         git_locations,
+        pack_warnings,
         store_guard,
         bridge,
     }))

@@ -69,7 +69,7 @@ It handles a tarball npm just extracted whose lockfile entry has no SHA-512:
 
 ### `git-extract`
 
-`{"id":5,"op":"git-extract","key":{…},"dest":"/abs","umask":0}` → the `extract` response plus `"integrity"` on a hit, or `{"id":5,"ok":true,"hit":false,"reason":"not-recorded"}`.
+`{"id":5,"op":"git-extract","key":{…},"dest":"/abs","umask":0}` → the `extract` response plus `"integrity"`, and `"packWarnings"` when the record has any, on a hit, or `{"id":5,"ok":true,"hit":false,"reason":"not-recorded"}`.
 
 It materializes the Store Entry the Git Memo records for `key`, which names its `source`. It accepts `mutable` like `extract`.
 
@@ -77,7 +77,7 @@ It materializes the Store Entry the Git Memo records for `key`, which names its 
 
 `{"id":6,"op":"git-ingest","key":{…},"integrity":"sha512-…"}` → `{"id":6,"ok":true,"ingested":"cacache","recorded":true}`.
 
-It adds the tarball npm packed and extracted for a Git dependency to the Package Store from `_cacache`, then records its SHA-512 under the key. `"ingested":"not-cached"` with `"recorded":false` means `_cacache` has no such tarball.
+It adds the tarball npm packed and extracted for a Git dependency to the Package Store from `_cacache`, then records its SHA-512 under the key. The optional `"packWarnings"` lists the arguments of each warning npm logged while it packed, such as `[["gitignore-fallback","No .npmignore file found, …"]]`. They are recorded with the SHA-512, and the hook prints them again whenever it reuses the record. `"ingested":"not-cached"` with `"recorded":false` means `_cacache` has no such tarball.
 
 `git-*` requests validate `key` before they touch the store. Only a `git-ingest` that records something creates the Git Memo's secret, so a rejected or bypassed request writes nothing.
 

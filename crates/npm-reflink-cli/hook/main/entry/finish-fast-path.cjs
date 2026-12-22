@@ -15,6 +15,7 @@ async function finishFastPath(h, f, api, served = null) {
   const {
     engineWarnings,
     gitWarnings,
+    packWarnings,
     result,
     buildCandidates,
     serveBuildCache,
@@ -79,6 +80,9 @@ async function finishFastPath(h, f, api, served = null) {
         for (const { id, message } of resultDeprecations(result)) {
           log.warn('deprecated', `${id}: ${message}`);
         }
+      }
+      for (const args of packWarnings) {
+        log.warn(...args);
       }
       const where = npm.prefix || cwd;
       f.rollbackWhere = where;

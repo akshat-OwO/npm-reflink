@@ -163,6 +163,7 @@ function attachPrefetch(h) {
         op: 'git-ingest',
         key: { ...entry.key, source: prepared.source },
         integrity: prepared.integrity,
+        packWarnings: prepared.warnings,
       });
       if (!ingested || !ingested.ok || !ingested.recorded) {
         const why = ingested ? ingested.error || ingested.ingested : 'worker unavailable';
