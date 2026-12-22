@@ -10,9 +10,10 @@ import { Sandbox } from '../nightly-parity/sandbox.mjs';
 import { CaseRunner } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
 import { describeCase } from './project.mjs';
+import { appliesTo, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
 import { shrink, signatureOf } from './shrink.mjs';
-import { failures, renderSummary } from './summary.mjs';
+import { failures, nameOf, renderSummary } from './summary.mjs';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -20,6 +21,8 @@ const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
 
   --seed <seed>       Only the project of this seed. Repeatable.
   --case <file>       Only the project in this file, such as the case.json of a failure.
+  --known             Also install the project of each known difference, and fail when one no longer
+                      differs. Without other seeds, only these.
   --base <text>       Generate the seeds <text>-0, <text>-1, ... Default: the time.
   --cases <n>         How many seeds to generate. Default: 30, or no limit with --minutes.
   --minutes <n>       Start no new project after this time, and stop shrinking.
@@ -34,7 +37,8 @@ const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
   --no-shrink         Report failures as generated.
   --control           Compare plain npm with plain npm. Every difference is the harness's fault.
 
-Exits 1 when an install differs from plain npm or no project could be compared.`;
+Exits 1 when an install has a difference that isn't known, a known one stopped, or no project could be
+compared.`;
 
 const SHRINK_MINUTES = 6;
 
@@ -52,6 +56,7 @@ function options() {
       jobs: { type: 'string', default: '2' },
       out: { type: 'string', default: path.join(REPO_ROOT, 'target', 'generated-parity') },
       'work-dir': { type: 'string' },
+      known: { type: 'boolean' },
       'no-shrink': { type: 'boolean' },
       control: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
@@ -70,13 +75,14 @@ function options() {
 }
 
 /** The cases to run, in order. Endless with --minutes and no --cases. */
-function* cases({ seed: seeds, case: file, base, cases: limit, minutes }) {
+function* cases({ seed: seeds, case: file, known, base, cases: limit, minutes }) {
   if (file) {
     yield JSON.parse(fs.readFileSync(file, 'utf8'));
     return;
   }
-  for (const seed of seeds) yield generateCase(seed);
-  if (seeds.length > 0 && !limit && !minutes) return;
+  if (known) yield* KNOWN_CASES;
+  for (const seed of seeds) yield KNOWN_CASES.find((testCase) => testCase.seed === seed) ?? generateCase(seed);
+  if ((known || seeds.length > 0) && !limit && !minutes) return;
   const count = Number(limit ?? (minutes ? Infinity : 30));
   for (let index = 0; index < count; index += 1) yield generateCase(`${base}-${index}`);
 }
@@ -151,10 +157,11 @@ async function main() {
       await sandbox.prepare();
       for (let next = queue.next(); !next.done && !broken && Date.now() < deadline; next = queue.next()) {
         const testCase = next.value;
-        // One seed runs on every npm; generated ones take turns.
-        const turn = index++;
-        const all = values.seed.includes(testCase.seed) || values.case;
-        for (const npm of all ? npms : [npms[turn % npms.length]]) {
+        // A chosen project runs on every npm, a known one on those that have it. The others take turns.
+        let chosen = npms;
+        if (testCase.npm) chosen = npms.filter(({ version }) => appliesTo(testCase, version));
+        else if (!values.seed.includes(testCase.seed) && !values.case) chosen = [npms[index++ % npms.length]];
+        for (const npm of chosen) {
           sandbox.useNpm(npm.binDir);
           const runner = new CaseRunner({ sandbox, registry, npmMajor: npm.major, control: values.control });
           results.push(await check(runner, testCase, npm.version));
@@ -164,7 +171,8 @@ async function main() {
     const check = async (runner, testCase, npm) => {
       let result = await runner.run(testCase);
       const { status, reason } = result;
-      const entry = { seed: testCase.seed, npm, status, reason, steps: result.steps };
+      const { seed, known, publicTarballs } = testCase;
+      const entry = { seed, npm, known, publicTarballs, status, reason, steps: result.steps };
       if (status === 'different') {
         let small = testCase;
         if (!values['no-shrink']) {
@@ -187,9 +195,20 @@ async function main() {
         writeFailure(out, `${testCase.seed}-npm-${npm}`, { original: testCase, small, result, text });
         console.log(`\n${text}\n`);
       } else {
-        const known = [...new Set(entry.steps.flatMap(({ issues }) => issues))].map((issue) => `#${issue}`);
+        const names = [...new Set(entry.steps.flatMap((step) => step.known))];
+        if (known !== undefined && !names.includes(known) && !values.control) {
+          entry.status = 'stopped';
+          entry.failure = {
+            stopped: known,
+            signature: [`${nameOf(known)} no longer differs`],
+            size: JSON.stringify(testCase).length,
+            description: describeCase(testCase),
+          };
+          console.log(`\n${failures([entry])[0]}\n`);
+        }
         const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
-        console.log(`${testCase.seed}, npm ${npm}: ${status}${reason ? ` (${reason})` : ''} [${paths}] ${known.join(' ')}`);
+        const why = reason ? ` (${reason})` : '';
+        console.log(`${seed}, npm ${npm}: ${entry.status}${why} [${paths}] ${names.map(nameOf).join(', ')}`);
       }
       await runner.clean();
       return entry;
@@ -211,7 +230,7 @@ async function main() {
   fs.writeFileSync(path.join(out, 'summary.md'), summary);
   console.log(`\n${summary}`);
   const compared = results.filter(({ status }) => status !== 'skipped');
-  return compared.length === 0 || compared.some(({ status }) => status === 'different') ? 1 : 0;
+  return compared.length === 0 || compared.some(({ failure }) => failure) ? 1 : 0;
 }
 
 process.exitCode = await main();

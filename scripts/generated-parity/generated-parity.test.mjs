@@ -3,11 +3,13 @@
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { compareRuns } from '../nightly-parity/compare.mjs';
 import { editManifest, generateCase } from './generate.mjs';
-import { splitKnown } from './known-issues.mjs';
+import { appliesTo, KNOWN_CASES } from './known-cases.mjs';
+import { RULES, splitKnown } from './known-issues.mjs';
 import { describeCase } from './project.mjs';
 import { Registry, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
@@ -43,7 +45,7 @@ test('generated projects have everything the generator promises', () => {
     const bins = Object.values(testCase.packages).map((versions) => new Set(
       Object.values(versions).flatMap(({ bin }) => (typeof bin === 'object' ? Object.keys(bin) : [])),
     ));
-    if (bins.some((a, at) => bins.slice(at + 1).some((b) => !a.isDisjointFrom(b)))) colliding += 1;
+    if (bins.some((a, at) => bins.slice(at + 1).some((b) => [...a].some((bin) => b.has(bin))))) colliding += 1;
     assert.equal(testCase.steps[0].run[0], 'ci');
     assert.ok(testCase.steps.some(({ run }) => run[0] === 'install'), testCase.seed);
   }
@@ -94,7 +96,7 @@ test('the registry serves what npm checks', async () => {
 const failing = (run, text, kind = 'node_modules') => ({
   status: 'different',
   lockfile: null,
-  steps: [{ run, path: { status: 'done' }, issues: [], differences: [{ kind, text, intermittent: false }] }],
+  steps: [{ run, path: { status: 'done' }, known: [], differences: [{ kind, text, intermittent: false }] }],
 });
 
 test('a failure shrinks to what causes it and keeps its kind', async () => {
@@ -152,7 +154,7 @@ function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', 
 function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, run = ['ci'], packages = {} } = {}) {
   const { found } = compareRuns(install(plain), install(reflink), WORK);
   assert.ok(found.size > 0, 'the case has a difference');
-  const { unknown, issues, diverged } = splitKnown({
+  const { unknown, known: names, diverged } = splitKnown({
     found,
     plain: install(plain),
     reflink: install(reflink),
@@ -162,10 +164,10 @@ function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, 
     run,
     testCase: { packages },
   });
-  return [issues, unknown.size, diverged];
+  return [names, unknown.size, diverged];
 }
 
-test('skips exactly what an open issue explains', () => {
+test('skips exactly what a known difference explains', () => {
   const audited = '\nadded 1 package, and audited 2 packages in 1s\n\nfound 0 vulnerabilities\n';
   const funding = '\n1 package is looking for funding\n  run `npm fund` for details\n';
   assert.deepEqual(known({ stdout: audited }, {}), [[237], 0, false]);
@@ -213,18 +215,20 @@ test('skips exactly what an open issue explains', () => {
     hidden: JSON.stringify({ packages: { 'node_modules/a': { dev } } }),
   });
   const [stale, fresh] = [flagged(true), flagged()];
-  assert.deepEqual(known(fresh, stale, resolved), [[265], 0, true]);
+  assert.deepEqual(known(fresh, stale, resolved), [['old dev flags in the Hidden Lockfile'], 0, true]);
   assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
   assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
 
-  const counted = (n) => ({ stdout: `\nadded 1 package, and audited ${n} packages in 1s\n\nfound 0 vulnerabilities\n` });
+  const omitted = { 'node_modules/b': { dev: true } };
+  const counted = (n) => ({ packages: omitted, stdout: `\nadded 1 package, and audited ${n} packages in 1s\n\nfound 0 vulnerabilities\n` });
   const omit = { status: 'done-after-resolve', run: ['install', '--omit=dev'] };
-  assert.deepEqual(known(counted(2), counted(3), omit), [[266], 0, false]);
+  assert.deepEqual(known(counted(2), counted(3), omit), [['omitted packages in the summary'], 0, false]);
+  assert.deepEqual(known(counted(2), counted(4), omit)[0], [], 'more than were omitted');
   assert.deepEqual(known(counted(3), counted(2), omit)[0], []);
   assert.deepEqual(known(counted(2), counted(3), { ...omit, run: ['install'] })[0], []);
-  const funded = { stdout: `${counted(3).stdout}${funding}` };
-  assert.deepEqual(known(counted(2), funded, omit), [[266], 0, false]);
-  assert.deepEqual(known({ stdout: `${counted(2).stdout}${funding}` }, counted(3), omit)[0], []);
+  const funded = { packages: omitted, stdout: `${counted(3).stdout}${funding}` };
+  assert.deepEqual(known(counted(2), funded, omit), [['omitted packages in the summary'], 0, false]);
+  assert.deepEqual(known({ packages: omitted, stdout: `${counted(2).stdout}${funding}` }, counted(3), omit)[0], []);
 
   const spare = (extraneous, inBundle = true) => ({
     packages: { 'node_modules/a': { inBundle } },
@@ -235,14 +239,26 @@ test('skips exactly what an open issue explains', () => {
 
   const claims = { packages: { 'node_modules/a': { optional: true, os: ['win32'], bin: { tool: 'cli.js' } } } };
   const linked = (name) => ({ ...claims, tree: `l node_modules/.bin/${name} -> ../b/cli.js\n` });
-  assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [[272], 0, true]);
+  assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [['bin of a skipped package on npm 10'], 0, true]);
   assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
   assert.deepEqual(known(claims, linked('tool'))[0], [], 'npm 10 only');
 
   const folder = 'd packages/a/node_modules 0755\n';
-  assert.deepEqual(known({ tree: folder }, {}), [[273], 0, true]);
+  assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
   assert.deepEqual(known({ tree: folder }, {}, { run: ['install'] })[0], []);
   assert.deepEqual(known({ tree: `${folder}d packages/a/node_modules/b 0755\n` }, {})[0], [], 'it was not empty');
+});
+
+test('every rule has a project that shows it, and names its docs section', () => {
+  const rules = RULES.map(({ known: name }) => name).filter((name) => name !== 254);
+  assert.deepEqual(KNOWN_CASES.map(({ known: name }) => name).sort(), rules.sort());
+  const platforms = fs.readFileSync(new URL('../../docs/platforms.md', import.meta.url), 'utf8');
+  for (const { known: name, docs } of RULES) {
+    if (docs) assert.ok(platforms.includes(`### ${/"(.+)"/.exec(docs)[1]}\n`), `${name}: ${docs}`);
+  }
+  const inert = KNOWN_CASES.find(({ versions }) => versions);
+  const applies = ['10.9.0', '11.2.9', '11.3.0', '11.6.1', '11.6.2', '11.10.0'].map((version) => appliesTo(inert, version));
+  assert.deepEqual(applies, [false, false, true, true, false, false]);
 });
 
 const failure = (signature, size) => ({
@@ -254,7 +270,7 @@ const failure = (signature, size) => ({
   differences: [{ kind: 'exit', text: 'exit 1 -> 0', intermittent: false }],
   differenceCount: 1,
 });
-const step = (status, exit = 0) => ({ run: ['ci'], exit, path: { status }, issues: [], differences: [] });
+const step = (status, exit = 0) => ({ run: ['ci'], exit, path: { status }, known: [], differences: [] });
 
 test('the summary counts Fast-Path installs by npm and step, and shows each kind once', () => {
   const text = renderSummary([

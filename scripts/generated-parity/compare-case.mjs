@@ -92,8 +92,8 @@ export class CaseRunner {
         return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile };
       }
       const taken = installPath(reflink[index].stderr);
-      const { unknown, issues, diverged } = compare(index, reflink[index]);
-      const result = { run: step.run, exit: plain[index].exit, path: taken, issues, differences: [], discarded: 0 };
+      const { unknown, known, diverged } = compare(index, reflink[index]);
+      const result = { run: step.run, exit: plain[index].exit, path: taken, known, differences: [], discarded: 0 };
       steps.push(result);
       if (taken.status === 'not-loaded' && !this.control) {
         result.differences.push({ kind: 'hook', text: 'the hook did not load', intermittent: false });

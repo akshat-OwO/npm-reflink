@@ -22,11 +22,11 @@ const kindOf = ([smallest]) => `npm ${smallest.npm.split('.')[0]} ${smallest.fai
 
 export function renderIssue(groups, seen, runUrl) {
   const out = [
-    '`npm ci` or `npm install` with npm-reflink ended differently from plain npm on these generated projects. Plain npm gave the same result twice each time.',
+    '`npm ci` or `npm install` with npm-reflink ended differently from plain npm on these generated projects, or a known difference stopped. Plain npm gave the same result twice each time.',
     '',
     `This is what the last failing night found: ${runUrl}`,
     '',
-    'Nothing closes this issue by itself, because every night has other projects. Reproduce each cause by hand, file it as its own issue, and add it to `scripts/generated-parity/known-issues.mjs`. Then close this one.',
+    'Nothing closes this issue by itself, because every night has other projects. Reproduce each cause by hand and add it to `known-issues.mjs` and `known-cases.mjs` in `scripts/generated-parity/`. File an issue for it when npm-reflink installs something wrong, fails where npm succeeds, or changes a file people commit. Then close this one.',
   ];
   // An HTML comment ends at `-->`.
   const state = `${STATE_START}${JSON.stringify(seen).replaceAll('>', '\\u003e')} -->`;

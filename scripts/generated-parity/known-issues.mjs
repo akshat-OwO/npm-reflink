@@ -1,11 +1,14 @@
-// Differences that already have an open issue. A rule takes the differences between plain npm and
-// npm-reflink after one step and returns the keys of those its issue explains. Keep each rule as
-// narrow as its issue, and delete it in the pull request that fixes the issue.
+// Known differences, so that a run fails only on new ones. A rule takes the differences between plain
+// npm and npm-reflink after one step and returns the keys of those it explains. `known` is its open issue,
+// or a short name when nobody plans to fix it. `docs` is the section that tells users about it. Keep each
+// rule narrow, give it a case in known-cases.mjs, and delete both when the difference is gone.
 //
 // Four open issues need no rule, because no generated project has what they need: #249 (a workspace
 // bin that is a symlink), #252 (an uncompressed tarball), #253 (yarn.lock) and #256 (a Git dependency).
 
 import { normalizeOutput } from '../nightly-parity/compare.mjs';
+
+const ACCEPTED = 'docs/platforms.md, "Small differences from npm"';
 
 /** `[key, { kind, path, at, text }]` of each difference. `at` is a JSON path in a lockfile. */
 function entriesOf(found, ...kinds) {
@@ -19,9 +22,9 @@ function entriesOf(found, ...kinds) {
 
 const keysOf = (entries) => entries.map(([key]) => key);
 
-function lockedPackages({ locks }) {
+function lockedPackages({ locks }, file = 'package-lock.json') {
   try {
-    return JSON.parse(locks['package-lock.json']).packages ?? {};
+    return JSON.parse(locks[file]).packages ?? {};
   } catch {
     return {};
   }
@@ -57,10 +60,10 @@ function skippedPackages(run) {
 
 const COUNTS = /^[-+] (?:(?:added|removed|changed|up to date)\b.*|\d+ packages? (?:is|are) looking for funding| {2}run `npm fund` for details|)$/;
 
-const RULES = [
+export const RULES = [
   {
     // An install straight from the lockfile prints npm's summary line without the audit.
-    issue: 237,
+    known: 237,
     explains({ found, plain, reflink, path, workDir }) {
       if (!['done', 'noop'].includes(path.status)) return [];
       const text = (run) => normalizeOutput(run.stdout, workDir).join('\n');
@@ -73,7 +76,7 @@ const RULES = [
   },
   {
     // npm 10 installs what a skipped optional package depends on, and leaves empty folders behind.
-    issue: 250,
+    known: 250,
     explains({ found, plain, npmMajor }) {
       if (npmMajor !== 10) return [];
       const skipped = [...skippedPackages(plain)];
@@ -94,7 +97,7 @@ const RULES = [
   {
     // The Fast-Path keeps lockfile fields that npm drops or recomputes: `libc` on npm 10, and the
     // flags of bundled packages.
-    issue: 254,
+    known: 254,
     explains({ found, plain, npmMajor }) {
       const packages = lockedPackages(plain);
       return keysOf(
@@ -108,7 +111,7 @@ const RULES = [
   },
   {
     // A deprecation warning names the alias, not the package.
-    issue: 255,
+    known: 255,
     explains({ found, testCase }) {
       const aliases = new Map();
       for (const definition of Object.values(testCase.packages).flatMap(Object.values)) {
@@ -129,7 +132,7 @@ const RULES = [
   {
     // `npm ci` refuses a lockfile that misses a transitive dependency. In a lockfile plain npm wrote,
     // that can only be an optional one it couldn't fetch. The two installs share nothing after that.
-    issue: 263,
+    known: 263,
     explains({ found, plain, reflink, path }) {
       if (plain.exit !== 1 || reflink.exit !== 0 || path.status !== 'done') return [];
       const missing = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): .*$/gm)].map(([line]) => line);
@@ -144,14 +147,15 @@ const RULES = [
   },
   {
     // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
-    // flags. npm writes the ones it also saves in package-lock.json.
-    issue: 265,
+    // `dev` flags. npm writes the ones it also saves in package-lock.json.
+    known: 'old dev flags in the Hidden Lockfile',
+    docs: ACCEPTED,
     explains({ found, plain, path }) {
       if (path.status !== 'noop' || !path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|devOptional)"\]$/.exec(at) ?? [];
           if (!field || !packages[location]) return false;
           return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
         }),
@@ -160,7 +164,8 @@ const RULES = [
   },
   {
     // After npm resolved the tree, the summary counts packages that `--omit` left out.
-    issue: 266,
+    known: 'omitted packages in the summary',
+    docs: ACCEPTED,
     explains({ found, plain, reflink, path, run, workDir }) {
       if (path.status !== 'done-after-resolve' || !run.some((arg) => arg.startsWith('--omit='))) return [];
       const summary = ({ stdout }) => {
@@ -174,13 +179,15 @@ const RULES = [
         return { audited, funded, rest };
       };
       const [npm, ours] = [summary(plain), summary(reflink)];
-      const more = ours.audited >= npm.audited && ours.funded >= npm.funded;
-      return more && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
+      const omitted = Object.keys(lockedPackages(plain)).filter((at) => at && !plain.tree.includes(`f ${at}/package.json `));
+      const more = ['audited', 'funded'].map((count) => ours[count] - npm[count]);
+      const explained = more.every((n) => n >= 0 && n <= omitted.length);
+      return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
     },
   },
   {
     // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
-    issue: 271,
+    known: 271,
     explains({ found, plain, path }) {
       if (!path.reason) return [];
       const packages = lockedPackages(plain);
@@ -194,7 +201,8 @@ const RULES = [
   },
   {
     // On npm 10, a skipped optional package keeps its bin names, so npm links nobody's.
-    issue: 272,
+    known: 'bin of a skipped package on npm 10',
+    docs: ACCEPTED,
     explains({ found, plain, npmMajor }) {
       if (npmMajor !== 10) return [];
       const packages = lockedPackages(plain);
@@ -211,7 +219,8 @@ const RULES = [
   },
   {
     // `npm ci` keeps the folder of a workspace's `node_modules` when it has nothing to put there.
-    issue: 273,
+    known: 'empty node_modules of a workspace',
+    docs: ACCEPTED,
     explains({ found, plain, run }) {
       if (run[0] !== 'ci') return [];
       return keysOf(
@@ -222,24 +231,64 @@ const RULES = [
       );
     },
   },
+  {
+    // npm 11.3.0 to 11.6.1 lists the optional packages it skipped in the Hidden Lockfile, and counts them.
+    known: 'ideallyInert packages',
+    docs: ACCEPTED,
+    explains({ found, plain }) {
+      const hidden = lockedPackages(plain, 'node_modules/.package-lock.json');
+      const inert = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+        return hidden[location]?.ideallyInert === true && text.endsWith(' -> (absent)');
+      });
+      if (inert.length === 0) return [];
+      return keysOf([...inert, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
+    },
+  },
+  {
+    // After npm resolved the tree, a package loses `inBundle` when its bundler doesn't list it.
+    known: 'inBundle flag in the Hidden Lockfile',
+    explains({ found, plain, path }) {
+      if (path.status !== 'done-after-resolve') return [];
+      const packages = lockedPackages(plain);
+      return keysOf(
+        entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+          const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
+          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+        }),
+      );
+    },
+  },
+  {
+    // With `linked`, npm also counts a package it didn't add, below a skipped optional one.
+    known: 'added count with linked',
+    explains({ found, plain, reflink, path, workDir, testCase }) {
+      if (path.status !== 'done-after-resolve' || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
+      const text = (side) => normalizeOutput(side.stdout, workDir).join('\n');
+      const added = /(?<=^added )(\d+) packages?/m;
+      const [npm, ours] = [plain, reflink].map((side) => Number(added.exec(text(side))?.[1]));
+      if (!(npm > ours)) return [];
+      return text(plain).replace(added, '') === text(reflink).replace(added, '') ? keysOf(entriesOf(found, 'stdout')) : [];
+    },
+  },
 ];
 
 /**
- * Splits differences into the unknown ones and the issues that explain the rest. `diverged` says that
+ * Splits differences into the unknown ones and the rules that explain the rest. `diverged` says that
  * a known one left other files behind, so later steps no longer start from the same project.
  */
 export function splitKnown(context) {
   const unknown = new Map(context.found);
-  const issues = [];
+  const known = [];
   let diverged = false;
-  for (const { issue, explains } of RULES) {
+  for (const { known: name, explains } of RULES) {
     const keys = [...new Set(explains({ ...context, found: unknown }))];
     if (keys.length === 0) continue;
-    issues.push(issue);
+    known.push(name);
     for (const key of keys) {
       diverged ||= !['stdout', 'stderr'].includes(unknown.get(key).kind);
       unknown.delete(key);
     }
   }
-  return { unknown, issues, diverged };
+  return { unknown, known, diverged };
 }
