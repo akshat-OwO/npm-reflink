@@ -1,6 +1,8 @@
 mod bin;
 mod borrowed;
+mod dependency_map;
 mod fields;
+mod funding;
 mod manifest;
 mod ordered_json;
 #[cfg(test)]
@@ -24,7 +26,9 @@ use self::{
 };
 pub use self::{
     bin::{BinField, BinNormalization, classify_bin_field, normalize_bin_field},
+    dependency_map::DependencyMap,
     fields::{BundleDependencies, EnginesField, LicenseField, StringOrList, WorkspacesField},
+    funding::FundingSources,
     manifest::{INSTALL_LIFECYCLE_SCRIPT_EVENTS, Manifest, ProjectManifests, name_from_folder},
     ordered_json::OrderedJson,
 };
@@ -207,29 +211,17 @@ pub struct LockfilePackage<'a> {
     #[serde(default)]
     pub workspaces: Option<WorkspacesField<'a>>,
 
-    #[serde(default, deserialize_with = "borrowed::cow_map")]
-    pub dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default)]
+    pub dependencies: DependencyMap<'a>,
 
-    #[serde(
-        default,
-        rename = "devDependencies",
-        deserialize_with = "borrowed::cow_map"
-    )]
-    pub dev_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default, rename = "devDependencies")]
+    pub dev_dependencies: DependencyMap<'a>,
 
-    #[serde(
-        default,
-        rename = "optionalDependencies",
-        deserialize_with = "borrowed::cow_map"
-    )]
-    pub optional_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default, rename = "optionalDependencies")]
+    pub optional_dependencies: DependencyMap<'a>,
 
-    #[serde(
-        default,
-        rename = "peerDependencies",
-        deserialize_with = "borrowed::cow_map"
-    )]
-    pub peer_dependencies: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    #[serde(default, rename = "peerDependencies")]
+    pub peer_dependencies: DependencyMap<'a>,
 
     #[serde(
         default,
@@ -237,6 +229,9 @@ pub struct LockfilePackage<'a> {
         deserialize_with = "borrowed::cow_keyed_map"
     )]
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
+
+    #[serde(default, skip_serializing)]
+    pub funding: FundingSources,
 
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,

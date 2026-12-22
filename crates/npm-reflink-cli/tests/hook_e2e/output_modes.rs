@@ -1,5 +1,7 @@
 use super::*;
 
+const FUNDING: &str = "\n2 packages are looking for funding\n  run `npm fund` for details\n";
+
 #[test]
 fn hook_output_modes_silent_quiet_json_and_tty() {
     if !assert_npm_available() {
@@ -43,7 +45,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
 
     let env_silent = hook_cmd(proj.path(), true)
         .env("npm_config_loglevel", "silent")
-        .args(["ci", "--no-audit", "--no-fund"])
+        .args(["ci", "--no-audit", "--fund"])
         .output()
         .unwrap();
     assert!(env_silent.status.success());
@@ -51,7 +53,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
     assert_eq!(String::from_utf8_lossy(&env_silent.stdout), "");
 
     let quiet_out = hook_cmd(proj.path(), true)
-        .args(["ci", "--no-audit", "--no-fund", "--quiet"])
+        .args(["ci", "--no-audit", "--fund", "--quiet"])
         .output()
         .unwrap();
     assert!(quiet_out.status.success());
@@ -62,6 +64,10 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
         "unexpected --quiet stdout: {quiet_stdout:?}"
     );
     assert!(!quiet_stdout.contains("(npm-reflink)"));
+    assert!(
+        quiet_stdout.ends_with(FUNDING),
+        "the funding summary follows npm's summary line: {quiet_stdout:?}"
+    );
 
     for (args, env_json) in [
         (vec!["ci", "--no-audit", "--no-fund", "--json"], false),
@@ -146,12 +152,16 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
                 "the mark is plum: {raw:?}"
             );
 
-            let quiet = run_in_pty(&tty_cmd(&["--quiet"], false)).unwrap();
+            let quiet = run_in_pty(&tty_cmd(&["--quiet", "--fund"], false)).unwrap();
             assert!(quiet.status.success());
             let quiet_text = strip_ansi(&String::from_utf8_lossy(&quiet.stdout));
             assert!(
                 quiet_text.contains("npm-reflink v") && quiet_text.contains("3 packages installed"),
                 "TTY --quiet keeps the full UI: {quiet_text:?}"
+            );
+            assert!(
+                quiet_text.ends_with(FUNDING) && !text.contains("looking for funding"),
+                "the funding summary follows the UI unless --no-fund hides it: {quiet_text:?}"
             );
 
             let no_color = run_in_pty(&tty_cmd(&[], true)).unwrap();
@@ -163,7 +173,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
             );
 
             for silent_flag in ["--silent", "--loglevel=silent"] {
-                let tty_silent = run_in_pty(&tty_cmd(&[silent_flag], false)).unwrap();
+                let tty_silent = run_in_pty(&tty_cmd(&[silent_flag, "--fund"], false)).unwrap();
                 assert!(tty_silent.status.success());
                 let silent_text = strip_ansi(&String::from_utf8_lossy(&tty_silent.stdout));
                 let lines: Vec<&str> = silent_text
