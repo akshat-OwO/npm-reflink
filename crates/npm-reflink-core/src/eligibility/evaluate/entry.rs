@@ -10,7 +10,10 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
     ) -> Result<(), IneligibleReason> {
         let rejections = ctx.host_checks.rejections(loc, entry, engine_eval);
         if rejections.is_empty()
-            || (should_omit(entry, &ctx.effective.omit) && ctx.config.skips_omitted_engine_checks())
+            || (should_omit(entry, &ctx.effective.omit)
+                && *self
+                    .skips_omitted_checks
+                    .get_or_init(|| ctx.config.skips_omitted_engine_checks()))
         {
             return Ok(());
         }

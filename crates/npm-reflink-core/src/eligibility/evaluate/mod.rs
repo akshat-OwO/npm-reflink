@@ -35,6 +35,7 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     pub(super) sink: &'s mut S,
     lookup: &'s mut dyn IntegrityLookup,
     bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
+    skips_omitted_checks: std::cell::OnceCell<bool>,
 }
 
 #[allow(
@@ -287,6 +288,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         sink,
         lookup,
         bin_dir_step: std::cell::OnceCell::new(),
+        skips_omitted_checks: std::cell::OnceCell::new(),
     };
     let deprecations: BTreeMap<String, Deprecation> = packages
         .iter()
