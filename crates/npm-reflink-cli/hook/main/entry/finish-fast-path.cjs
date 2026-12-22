@@ -70,6 +70,7 @@ async function finishFastPath(h, f, api, served = null) {
       for (const message of gitWarnings) {
         log.warn(message);
       }
+      flushStoreRepairs((message) => log.warn('npm-reflink', message));
       const npmColor = typeof npm.color === 'boolean' ? npm.color : result.color !== false;
       const uiShowsWarnings = Boolean(
         installUiMode({ silent: Boolean(npm.silent), color: npmColor }),

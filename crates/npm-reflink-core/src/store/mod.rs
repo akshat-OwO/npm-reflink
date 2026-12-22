@@ -238,3 +238,6 @@ pub(crate) use modes::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod repair_tests;

@@ -184,3 +184,6 @@ impl Store {
         written
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -219,7 +219,7 @@ fn git_dependencies_without_a_usable_record_are_prepared() {
     assert!(!has_extra(&tarball), "served the clone's files: {log}");
     assert_project_matches(&tarball_vanilla, &tarball);
 
-    assert!(remove_store_entries_named(&f.store, "git-tool") >= 1);
+    assert!(empty_stored_file(&f.store, "git-tool", "post.js") >= 1);
     let missing = f.project("missing", true);
     f.copy_lockfile(&vanilla, &missing);
     let before = f.prepare_runs();

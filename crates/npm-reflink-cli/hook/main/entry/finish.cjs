@@ -73,6 +73,9 @@ function startFinish(
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
       writeEngineWarnings(npmDir, engineWarnings, colorNow);
+      flushStoreRepairs((message) => {
+        writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
+      });
     }
     const write = options.write || ((line) => process.stdout.write(`${line}\n`));
     const mode = installUiMode({ silent: silentNow, color: colorNow });

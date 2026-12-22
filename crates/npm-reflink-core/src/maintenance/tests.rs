@@ -96,6 +96,9 @@ fn gc_older_than_reads_the_throttled_last_use() {
     );
     assert_eq!(dry_run(Duration::ZERO), vec![integrity(1), integrity(2)]);
 
+    let record = |seed| store.entry_record_path(&integrity(seed), EntryKind::ReadOnly);
+    fs::create_dir_all(record(9).parent().unwrap()).unwrap();
+    fs::copy(record(1), record(9)).unwrap();
     let report = collect_garbage(
         &store,
         &GcOptions {
@@ -109,6 +112,9 @@ fn gc_older_than_reads_the_throttled_last_use() {
     assert_eq!(report.removed.len(), 1);
     assert!(!throttled.path().exists());
     assert!(rewritten.path().is_dir());
+    assert!(!record(1).exists(), "an evicted entry leaves no record");
+    assert!(record(2).is_file());
+    assert!(!record(9).exists(), "a record without an entry goes too");
 }
 
 #[test]

@@ -2,12 +2,14 @@
 
 mod admin;
 mod cli;
+mod detached;
 mod fast_path;
 mod hook;
 mod plan;
 mod progress;
 mod publication;
 mod runtime_env;
+mod settle;
 mod stdio;
 mod trash;
 mod worker;
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
             worker::run_ingest_stream(args.store_dir, &args.integrity)
         }
         Some(Command::ReapTrash(args)) => trash::run_reap_trash_cmd(args),
+        Some(Command::SettleStore(args)) => settle::run_settle_store_cmd(args),
     }
 }
 

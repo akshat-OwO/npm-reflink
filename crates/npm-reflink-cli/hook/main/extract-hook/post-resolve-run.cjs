@@ -75,6 +75,7 @@ function runPostResolve(x, r, input, pending = new Map()) {
         opening = JSON.parse(line);
       } catch {
       }
+      noteStoreRepairs(opening);
       if (!opening || opening.status !== 'prefetch') {
         answerText += `${line}\n`;
         return;
@@ -197,7 +198,10 @@ function runPostResolve(x, r, input, pending = new Map()) {
         }
         if (!parsed || typeof parsed !== 'object') {
           fail('non-object JSON response');
-        } else if (
+          return;
+        }
+        noteStoreRepairs(parsed);
+        if (
           publishing &&
           !rolledBack &&
           parsed.status !== 'done' &&

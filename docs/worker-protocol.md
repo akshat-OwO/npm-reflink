@@ -13,6 +13,11 @@
 
 Every request carries an `id`, which the response echoes. Any failure answers `{"id":n,"ok":false,"error":"…"}`. A line that is not JSON answers with `"id":null`. A panic while handling a request answers `"error":"worker panicked"`.
 
+Any response can also carry these fields:
+
+- `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size"}]` lists the damaged Store Entries the worker set aside since its last response. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry.
+- `"settles":true` says the worker used a Store Entry without an Entry Record. The worker settles those entries after stdin closes, so the hook doesn't kill it when npm exits.
+
 `umask` is npm's `umask` config (pacote's `opts.umask`): a non-negative integer that defaults to `0` when absent. Only its permission bits (`& 0o777`) count, because pacote applies it as `mode & ~umask`.
 
 Paths (`dest`, `src`, `cwd`, `cachePath`) must be absolute.
@@ -134,6 +139,10 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 ## `ingest-stream`
 
 `npm-reflink ingest-stream --integrity <sri> [--store-dir <dir>]` is a one-shot command, not a worker op. The hook pipes pacote's download into its stdin. It unpacks the tarball into the Package Store while it downloads and prints one JSON line: `{"ok":true,"ingested":"streamed"|"present"}` or `{"ok":false,"error":"…"}`. Nothing is published unless the whole tarball's SHA-512 matches.
+
+## `settle-store`
+
+`npm-reflink settle-store --store-dir <dir> --cacache-dir <dir> [--after-pid <pid>]` is a one-shot command, not a worker op. A Fast-Path Install that used Store Entries without an Entry Record starts it in its own process group and lists the entries on its stdin, one `<directory under v2> <sri>` per line. It waits until the process `--after-pid` names (npm) has exited, for up to an hour, and then settles each entry. It takes `<store>/v2/settle.lock` first, and does nothing while another process holds it.
 
 ## Fast-Path session lines
 

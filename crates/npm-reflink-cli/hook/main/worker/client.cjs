@@ -192,6 +192,10 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         markDead('invalid response');
         return;
       }
+      noteStoreRepairs(res);
+      if (res && res.settles) {
+        hasDeferredWork = true;
+      }
       const entry = res && pending.get(res.id);
       if (entry && res.staged && res.ok === undefined) {
         entry.local.claim = res.staged;

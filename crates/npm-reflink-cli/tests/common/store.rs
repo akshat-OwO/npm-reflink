@@ -163,3 +163,29 @@ pub fn integrity_memo_files(store: &Path) -> Vec<PathBuf> {
     out.sort();
     out
 }
+
+#[cfg(unix)]
+pub fn empty_stored_file(store: &Path, package: &str, rel: &str) -> usize {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut emptied = 0;
+    for entry in store_entry_dirs(store) {
+        let manifest = fs::read_to_string(entry.join("package.json")).unwrap_or_default();
+        let named = serde_json::from_str::<serde_json::Value>(&manifest)
+            .is_ok_and(|manifest| manifest["name"] == package);
+        let file = entry.join(rel);
+        if !named || !file.is_file() {
+            continue;
+        }
+        let dir = file.parent().unwrap();
+        let modes = [dir, &file].map(|path| fs::metadata(path).unwrap().permissions());
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "").unwrap();
+        for (path, mode) in [dir, &file].into_iter().zip(modes) {
+            fs::set_permissions(path, mode).unwrap();
+        }
+        emptied += 1;
+    }
+    emptied
+}

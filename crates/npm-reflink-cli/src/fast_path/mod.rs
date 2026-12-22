@@ -28,6 +28,7 @@ use crate::{
     cli::FastPathArgs,
     hook, progress,
     runtime_env::resolve_runtime_env,
+    settle::spawn_settle,
     stdio::{errln, print_out},
     trash::{is_sync_delete_enabled_in, spawn_or_reap_trash},
 };
@@ -185,6 +186,9 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             result.progress_report = report;
             if let Some(trash) = &result.deferred_trash {
                 spawn_or_reap_trash(trash);
+            }
+            if let Some(unsettled) = &result.unsettled {
+                let _ = spawn_settle(unsettled);
             }
             match serde_json::to_string(&result) {
                 Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),

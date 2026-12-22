@@ -112,6 +112,12 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
     if !deferred.is_empty() {
         run_deferred_packument_indexes(&service, deferred, threads, debug);
     }
+    if let Some(unsettled) = service.bridge().take_unsettled()
+        && let Err(err) = service.bridge().settle(&unsettled.entries)
+        && debug
+    {
+        errln!("[npm-reflink] worker could not settle the Package Store: {err}");
+    }
 
     ExitCode::SUCCESS
 }
@@ -155,7 +161,8 @@ fn handle_line(
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         handle_request(service, &request, &id, notify, deferred_packuments)
     }));
-    let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    let mut response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    note_store_checks(service.bridge().store(), &mut response);
     if debug {
         errln!(
             "[npm-reflink] worker {} {} -> {} in {:.2}ms",
@@ -170,6 +177,16 @@ fn handle_line(
         );
     }
     response
+}
+
+fn note_store_checks(store: &Store, response: &mut Value) {
+    let repaired = store.take_repairs();
+    if !repaired.is_empty() {
+        response["repaired"] = json!(repaired);
+    }
+    if store.has_unrecorded() {
+        response["settles"] = Value::Bool(true);
+    }
 }
 
 fn handle_request(
