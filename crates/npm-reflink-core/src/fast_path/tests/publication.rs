@@ -80,6 +80,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
+        skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
         engine_warnings: Vec::new(),

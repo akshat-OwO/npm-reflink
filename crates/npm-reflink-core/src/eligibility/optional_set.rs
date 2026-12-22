@@ -1,0 +1,120 @@
+use std::cell::OnceCell;
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OptionalSetRule {
+    RequiredEdges,
+    AllEdges,
+    #[default]
+    EdgesFromInstalled,
+}
+
+impl OptionalSetRule {
+    pub(super) fn of_source(optional_set_js: &str) -> Option<Self> {
+        if optional_set_js.contains("!edge.from?.inert") {
+            Some(Self::EdgesFromInstalled)
+        } else if optional_set_js.contains("edge => !set.has(edge.to)") {
+            Some(Self::AllEdges)
+        } else if optional_set_js.contains("edge => !edge.optional") {
+            Some(Self::RequiredEdges)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn of_version(version: (u32, u32, u32)) -> Self {
+        if version >= (11, 13, 0) {
+            Self::EdgesFromInstalled
+        } else if version >= (11, 6, 2) {
+            Self::AllEdges
+        } else {
+            Self::RequiredEdges
+        }
+    }
+
+    pub(super) fn skips_while_unpacking(self) -> bool {
+        self == Self::RequiredEdges
+    }
+}
+
+pub(super) struct OptionalSets<'a> {
+    graph: &'a LockfileGraph<'a>,
+    workspace_paths: &'a BTreeSet<String>,
+    config: &'a NpmConfig,
+    rule: OnceCell<OptionalSetRule>,
+}
+
+impl<'a> OptionalSets<'a> {
+    pub(super) fn new(
+        graph: &'a LockfileGraph<'a>,
+        workspace_paths: &'a BTreeSet<String>,
+        config: &'a NpmConfig,
+    ) -> Self {
+        Self {
+            graph,
+            workspace_paths,
+            config,
+            rule: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn rule(&self) -> OptionalSetRule {
+        *self.rule.get_or_init(|| self.config.optional_set_rule())
+    }
+
+    pub(super) fn of(&self, start: &'a str, skipped: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
+        let rule = self.rule();
+        let boundary = self.required_dependents(start);
+        let counts = |from: &str, to: &str, is_optional: bool| match rule {
+            OptionalSetRule::RequiredEdges => !is_optional,
+            OptionalSetRule::AllEdges => !boundary.contains(to),
+            OptionalSetRule::EdgesFromInstalled => {
+                !boundary.contains(to) && !skipped.contains(from)
+            }
+        };
+
+        let mut set = boundary.clone();
+        let mut expand: VecDeque<&'a str> = boundary.iter().copied().collect();
+        while let Some(from) = expand.pop_front() {
+            for &(to, is_optional) in self.graph.edges_out.get(from).into_iter().flatten() {
+                if counts(from, to, is_optional) && set.insert(to) {
+                    expand.push_back(to);
+                }
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let candidates: Vec<&'a str> = set.difference(&boundary).copied().collect();
+            for to in candidates {
+                let needed_outside = self.graph.edges_in.get(to).into_iter().flatten().any(
+                    |&(from, is_optional)| !set.contains(from) && counts(from, to, is_optional),
+                );
+                if needed_outside {
+                    set.remove(to);
+                    changed = true;
+                }
+            }
+        }
+        set
+    }
+
+    fn required_dependents(&self, start: &'a str) -> BTreeSet<&'a str> {
+        let mut dependents = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(to) = queue.pop_front() {
+            for &(from, is_optional) in self.graph.edges_in.get(to).into_iter().flatten() {
+                if !is_optional
+                    && !from.is_empty()
+                    && !self.workspace_paths.contains(from)
+                    && dependents.insert(from)
+                {
+                    queue.push_back(from);
+                }
+            }
+        }
+        dependents
+    }
+}

@@ -12,7 +12,6 @@ pub(super) fn assert_project_matches(vanilla: &Path, actual: &Path) {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&actual.join("node_modules")),
-        false,
     );
     for file in [
         "package.json",

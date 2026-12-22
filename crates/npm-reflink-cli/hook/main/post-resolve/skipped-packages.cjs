@@ -1,0 +1,79 @@
+const skippedByTree = new WeakMap();
+
+function omittedByOptions(node, options) {
+  const omit = Array.isArray(options.omit) ? options.omit : [];
+  return (
+    (node.peer && omit.includes('peer')) ||
+    (node.dev && omit.includes('dev')) ||
+    (node.optional && omit.includes('optional')) ||
+    (node.devOptional && omit.includes('optional') && omit.includes('dev'))
+  );
+}
+
+function skippedPackages(tree, { arboristLib, options, path }) {
+  const known = skippedByTree.get(tree);
+  if (known) {
+    return known;
+  }
+  const skipped = new Set();
+  if (typeof tree.inert === 'boolean') {
+    for (const node of tree.inventory.values()) {
+      if (node.inert) {
+        skipped.add(node);
+      }
+    }
+  } else {
+    const optionalSet = require(path.join(arboristLib, 'optional-set.js'));
+    const { checkEngine, checkPlatform } = require(
+      require.resolve('npm-install-checks', { paths: [path.join(arboristLib, 'arborist')] }),
+    );
+    const { npmVersion, nodeVersion, cpu, os, libc } = options;
+    for (const node of tree.inventory.values()) {
+      if (!node.optional || node.isProjectRoot || omittedByOptions(node, options)) {
+        continue;
+      }
+      try {
+        checkEngine(node.package, npmVersion, nodeVersion, false);
+        checkPlatform(node.package, false, { cpu, os, libc });
+      } catch {
+        for (const member of optionalSet(node)) {
+          skipped.add(member);
+        }
+      }
+    }
+  }
+  skippedByTree.set(tree, skipped);
+  return skipped;
+}
+
+function installedBelowSkipped(skipped, options) {
+  const kept = new Set();
+  for (const from of [...skipped]) {
+    for (const edge of from.edgesOut.values()) {
+      if (edge.to && !skipped.has(edge.to)) {
+        kept.add(edge.to);
+      }
+    }
+  }
+  for (const from of kept) {
+    for (const edge of from.edgesOut.values()) {
+      if (edge.to && !skipped.has(edge.to)) {
+        kept.add(edge.to);
+      }
+    }
+  }
+  return [...kept].filter(
+    (node) => !node.isLink && !node.inBundle && !omittedByOptions(node, options),
+  );
+}
+
+function postResolveDetachSkipped(tree, skipped, reifySource) {
+  if (!reifyDetachesInert(reifySource) && !reifyTrashesSkippedOptional(reifySource)) {
+    return;
+  }
+  for (const node of skipped) {
+    if (node.root === tree) {
+      node.parent = null;
+    }
+  }
+}

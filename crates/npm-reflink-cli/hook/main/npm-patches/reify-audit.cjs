@@ -73,44 +73,6 @@ function reifyTrashesSkippedOptional(text) {
   );
 }
 
-function postResolveDetachSkipped(tree, { reifySource, arboristLib, options, path }) {
-  if (reifyDetachesInert(reifySource)) {
-    for (const node of tree.inventory.values()) {
-      if (node.inert) {
-        node.parent = null;
-      }
-    }
-    return;
-  }
-  if (!reifyTrashesSkippedOptional(reifySource)) {
-    return;
-  }
-  const optionalSet = require(path.join(arboristLib, 'optional-set.js'));
-  const { checkEngine, checkPlatform } = require(
-    require.resolve('npm-install-checks', { paths: [path.join(arboristLib, 'arborist')] }),
-  );
-  const { npmVersion, nodeVersion, cpu, os, libc } = options;
-  const trash = new Set();
-  for (const node of tree.inventory.values()) {
-    if (!node.optional || node.isProjectRoot) {
-      continue;
-    }
-    try {
-      checkEngine(node.package, npmVersion, nodeVersion, false);
-      checkPlatform(node.package, false, { cpu, os, libc });
-    } catch {
-      for (const member of optionalSet(node)) {
-        trash.add(member);
-      }
-    }
-  }
-  for (const node of trash) {
-    if (node.root === tree) {
-      node.parent = null;
-    }
-  }
-}
-
 const REIFY_LINKED_DEFINITION = new RegExp(
   String.raw`\n {4}const linked = (?:!this\.options\.global &&\s+)?` +
     String.raw`\(options\.installStrategy \|\| this\.options\.installStrategy\) === 'linked'\n`,

@@ -124,6 +124,13 @@ pub(crate) struct CreatedDirs {
 }
 
 impl CreatedDirs {
+    pub(crate) fn kept() -> Self {
+        Self {
+            dirs: Vec::new(),
+            armed: false,
+        }
+    }
+
     pub(crate) fn ensure(&mut self, dir: &Path, umask: Umask) -> Result<(), FastPathError> {
         let mut missing = Vec::new();
         let mut cur = dir;

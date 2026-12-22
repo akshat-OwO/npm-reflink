@@ -404,11 +404,7 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
         );
     }
     assert_eq!(env.memo_keys(), want);
-    assert_trees_match_npm(
-        &vanilla,
-        &snapshot_tree(&cold.join("node_modules")),
-        npm_major_version().unwrap_or(11) < 11,
-    );
+    assert_trees_match_npm(&vanilla, &snapshot_tree(&cold.join("node_modules")));
     fs::remove_file(&env.log).unwrap();
 
     let warm = env.project("warm", "");
@@ -432,9 +428,5 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
         !env.path("npm-cache").join("_cacache").exists(),
         "the warm install must not fetch anything"
     );
-    assert_trees_match_npm(
-        &vanilla,
-        &snapshot_tree(&warm.join("node_modules")),
-        npm_major_version().unwrap_or(11) < 11,
-    );
+    assert_trees_match_npm(&vanilla, &snapshot_tree(&warm.join("node_modules")));
 }

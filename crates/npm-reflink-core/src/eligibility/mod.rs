@@ -11,6 +11,7 @@ mod lockfile_graph;
 mod lockfile_paths;
 mod lockfile_save;
 mod manifest_sync;
+mod optional_set;
 mod plan;
 mod platform;
 mod project_dir;
@@ -51,6 +52,7 @@ pub(crate) use lockfile_paths::{
 };
 use lockfile_save::*;
 use manifest_sync::*;
+use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
     DerivedIntegrity, Eligibility, IntegrityFetch, LockfileSave, Plan, PlannedNode,

@@ -100,7 +100,8 @@ async function tryPostResolve(x, r, arb, options) {
     } catch (err) {
       return why_(`lockfile: ${err && err.message}`);
     }
-    const facts = postResolveTreeFacts(tree, { linked });
+    const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
+    const facts = postResolveTreeFacts(tree, { linked, skipped });
     const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
@@ -135,6 +136,7 @@ async function tryPostResolve(x, r, arb, options) {
       bundlers,
       normalizeBin,
       pending,
+      skipped,
     };
   };
   let prepared;
@@ -146,8 +148,16 @@ async function tryPostResolve(x, r, arb, options) {
   if (prepared.why) {
     return decline(prepared.why);
   }
-  const { lockText, lockJson, saveFormat, AuditReport, bundlers, normalizeBin, pending } =
-    prepared;
+  const {
+    lockText,
+    lockJson,
+    saveFormat,
+    AuditReport,
+    bundlers,
+    normalizeBin,
+    pending,
+    skipped,
+  } = prepared;
   let { audit } = prepared;
   const declineAfterAudit = (why) => {
     if (audit) {
@@ -206,12 +216,7 @@ async function tryPostResolve(x, r, arb, options) {
     );
   }
   arb.diff = postResolveDiff(result, tree);
-  postResolveDetachSkipped(tree, {
-    reifySource: readReifySource(),
-    arboristLib,
-    options: arb.options,
-    path,
-  });
+  postResolveDetachSkipped(tree, skipped, readReifySource());
   arb.actualTree = tree;
   arb.idealTree = null;
   arb.auditReport = audit ? await audit : null;

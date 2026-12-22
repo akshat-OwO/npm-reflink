@@ -94,29 +94,8 @@ fn walk_snapshot(
 pub fn assert_trees_match_npm(
     npm_tree: &BTreeMap<String, TreeEntry>,
     fp_tree: &BTreeMap<String, TreeEntry>,
-    ignore_empty_npm_scope_dirs: bool,
 ) {
-    let filtered_npm: BTreeMap<&String, &TreeEntry> = npm_tree
-        .iter()
-        .filter(|(rel, entry)| {
-            if !ignore_empty_npm_scope_dirs {
-                return true;
-            }
-            let is_empty_scope_dir = matches!(entry, TreeEntry::Dir { .. })
-                && rel
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|seg| seg.starts_with('@'))
-                && !npm_tree.keys().any(|k| {
-                    k.len() > rel.len()
-                        && k.starts_with(rel.as_str())
-                        && k.as_bytes()[rel.len()] == b'/'
-                });
-            !is_empty_scope_dir
-        })
-        .collect();
-
-    let npm_keys: Vec<&String> = filtered_npm.keys().copied().collect();
+    let npm_keys: Vec<&String> = npm_tree.keys().collect();
     let fp_keys: Vec<&String> = fp_tree.keys().collect();
     if npm_keys != fp_keys {
         let only_npm: Vec<&&String> = npm_keys
@@ -125,7 +104,7 @@ pub fn assert_trees_match_npm(
             .collect();
         let only_fp: Vec<&&String> = fp_keys
             .iter()
-            .filter(|k| !filtered_npm.contains_key(*k))
+            .filter(|k| !npm_tree.contains_key(**k))
             .collect();
         panic!(
             "node_modules path set mismatch!\nonly in npm ci ({}): {:?}\nonly in fast-path ({}): {:?}",
@@ -136,7 +115,7 @@ pub fn assert_trees_match_npm(
         );
     }
 
-    for (rel, npm_entry) in filtered_npm {
+    for (rel, npm_entry) in npm_tree {
         let fp_entry = &fp_tree[rel];
         if rel == ".package-lock.json" {
             let (
@@ -234,17 +213,14 @@ pub fn assert_trees_match_npm(
 }
 
 pub fn assert_project_parity(vanilla: &Path, hooked: &Path, extra_subtrees: &[&str], label: &str) {
-    let ignore_empty = npm_leaves_empty_scope_dirs();
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&hooked.join("node_modules")),
-        ignore_empty,
     );
     for sub in extra_subtrees {
         assert_trees_match_npm(
             &snapshot_tree(&vanilla.join(sub)),
             &snapshot_tree(&hooked.join(sub)),
-            ignore_empty,
         );
     }
     let v_lock = vanilla.join("package-lock.json");

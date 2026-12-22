@@ -79,7 +79,6 @@ fn real_npm_invalid_peer_edges_match_npm() {
     let cache = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
     let hook_path = write_isolated_hook(scratch.path());
-    let npm_major = npm_major_version().unwrap_or(11);
     let npm_text = |bytes: &[u8]| {
         String::from_utf8_lossy(bytes)
             .lines()
@@ -209,7 +208,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
         );
         assert_eq!(h.2, v.2, "{what}: package-lock.json");
         match (&v.1, &h.1) {
-            (Some(vt), Some(ht)) => assert_trees_match_npm(vt, ht, npm_major < 11),
+            (Some(vt), Some(ht)) => assert_trees_match_npm(vt, ht),
             (None, None) => {}
             _ => panic!("{what}: node_modules exists for only one of npm and the hook"),
         }

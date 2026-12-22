@@ -141,6 +141,7 @@ mod linked {
             registry_manifests: BTreeMap::new(),
             integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
+            skipped_parent_dirs: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             engine_warnings: Vec::new(),

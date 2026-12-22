@@ -71,6 +71,7 @@ impl Project {
             fetch_misses: false,
             resolved_lockfile: None,
             resolved_key_orders: None,
+            resolved_skips: None,
         }
     }
 

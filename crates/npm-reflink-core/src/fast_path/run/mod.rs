@@ -125,6 +125,7 @@ pub(crate) fn run_fast_path_inner(
     }
 
     if ctx.plan.nodes.is_empty()
+        && ctx.plan.skipped_parent_dirs.is_empty()
         && ctx
             .plan
             .linked

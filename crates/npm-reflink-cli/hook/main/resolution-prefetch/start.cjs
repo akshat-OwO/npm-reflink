@@ -12,6 +12,7 @@ function startResolutionPrefetch(ctx, arb, options) {
     root,
     deps,
     queueLockedTarballs,
+    queueTarball,
     walk,
     resolveEdge,
     packumentAbort,
@@ -95,10 +96,40 @@ function startResolutionPrefetch(ctx, arb, options) {
     .catch((err) => debugLog(`resolution prefetch: seeding failed (${err && err.message})`))
     .finally(() => lockSeeded());
 
+  function queueBelowSkipped(tree) {
+    if (!tree || !tree.inventory || typeof tree.inert === 'boolean') {
+      return;
+    }
+    const installedVersion = (node) => {
+      try {
+        return JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8')).version;
+      } catch {
+        return null;
+      }
+    };
+    try {
+      const { arboristLib } = ctx;
+      const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
+      for (const node of installedBelowSkipped(skipped, opts)) {
+        if (/^https?:/.test(node.resolved || '') && installedVersion(node) !== node.version) {
+          queueTarball(
+            node.packageName,
+            node.resolved,
+            pickSha512(node.integrity),
+            () => node.isRegistryDependency,
+          );
+        }
+      }
+    } catch (err) {
+      debugLog(`resolution prefetch: skipped packages: ${err && err.message}`);
+    }
+  }
+
   function settle(tree) {
     if (p.settled) {
       return;
     }
+    queueBelowSkipped(tree);
     p.settled = true;
     packumentAbort.abort();
     const needed = new Set();

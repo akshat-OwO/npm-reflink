@@ -39,4 +39,7 @@ mod concurrency;
 #[cfg(test)]
 mod trash;
 
+#[cfg(test)]
+mod skipped_optionals;
+
 use support::*;

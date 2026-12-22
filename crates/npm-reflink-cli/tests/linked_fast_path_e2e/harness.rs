@@ -142,7 +142,7 @@ pub(super) fn assert_dir_parity(vanilla: &Path, hooked: &Path, label: &str) {
         "{label}: node_modules existence"
     );
     if v_nm.exists() {
-        assert_trees_match_npm(&snapshot_tree(&v_nm), &snapshot_tree(&h_nm), false);
+        assert_trees_match_npm(&snapshot_tree(&v_nm), &snapshot_tree(&h_nm));
     }
     let v_lock = fs::read_to_string(vanilla.join("package-lock.json")).unwrap();
     let h_lock = fs::read_to_string(hooked.join("package-lock.json")).unwrap();
@@ -158,6 +158,6 @@ pub(super) fn assert_ws_nm_parity(vanilla: &Path, hooked: &Path, ws_rel: &str, l
         "{label}: {ws_rel}/node_modules existence"
     );
     if v_nm.exists() {
-        assert_trees_match_npm(&snapshot_tree(&v_nm), &snapshot_tree(&h_nm), false);
+        assert_trees_match_npm(&snapshot_tree(&v_nm), &snapshot_tree(&h_nm));
     }
 }

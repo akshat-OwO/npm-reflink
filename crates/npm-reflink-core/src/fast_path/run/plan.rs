@@ -7,22 +7,22 @@ use crate::{
         evaluate_dir_skipping,
     },
     fast_path::{
-        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_INERT_REASON,
-        POST_RESOLVE_LOCKFILE_SAVE_REASON, POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON,
-        UNSAFE_COMMIT_REASON,
+        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
+        POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, UNSAFE_COMMIT_REASON,
         in_place::{InPlace, plan_in_place},
         isolation::isolate_hardlinked_packages,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
             build_noop_or_fallback, has_existing_tree_to_reconcile, link_noop_bins,
-            project_has_any_scripts, root_has_project_scripts, sync_noop_hidden_lockfile,
+            project_has_any_scripts, restore_skipped_parent_dirs, root_has_project_scripts,
+            sync_noop_hidden_lockfile,
         },
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
         prefetch_session::EarlyStaging,
         preflight::{
             can_commit_plan_safely, check_script_policy_preflight, effective_npm_major,
-            fill_store_integrity, plans_any, post_resolve_noop_declines,
+            fill_store_integrity, post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
         store_access::resolve_store_root_for_opts,
@@ -164,11 +164,6 @@ pub(super) fn preflight(
         return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON));
     }
     if let Some(resolved) = opts.resolved_lockfile.as_deref()
-        && plans_any(&ctx.plan, &resolved.inert)
-    {
-        return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_INERT_REASON));
-    }
-    if let Some(resolved) = opts.resolved_lockfile.as_deref()
         && let Some(linked) = ctx.plan.linked.as_deref_mut()
     {
         fill_store_integrity(linked, &resolved.manifest_integrity);
@@ -270,6 +265,7 @@ pub(super) fn noop_or_in_place(
                     )?;
                 }
                 link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
+                restore_skipped_parent_dirs(&opts.cwd, &ctx.plan, materializer.umask())?;
                 if !sync_noop_hidden_lockfile(
                     &opts.cwd,
                     &ctx.lockfile_raw,
@@ -295,6 +291,7 @@ pub(super) fn noop_or_in_place(
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
+                    ctx.plan.skipped_parent_dirs.clear();
                     in_place = Some(InPlace {
                         full,
                         delta,

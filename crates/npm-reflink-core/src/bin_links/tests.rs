@@ -30,6 +30,7 @@ fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
+        skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
         engine_warnings: Vec::new(),

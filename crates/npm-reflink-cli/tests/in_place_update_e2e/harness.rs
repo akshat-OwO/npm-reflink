@@ -236,7 +236,6 @@ pub(super) fn assert_projects_match(vanilla: &Path, hooked: &Path) {
         assert_trees_match_npm(
             &snapshot_tree(&vanilla.join(tree)),
             &snapshot_tree(&hooked.join(tree)),
-            false,
         );
     }
     for file in [

@@ -144,8 +144,7 @@ fn hook_e2e_npm_ci_and_install_match_vanilla_npm_tree_and_run_root_scripts() {
     }
 
     let hooked_tree = snapshot_tree(&hooked_proj.path().join("node_modules"));
-    let ignore_empty_scope = npm_major < 11;
-    assert_trees_match_npm(&vanilla_tree, &hooked_tree, ignore_empty_scope);
+    assert_trees_match_npm(&vanilla_tree, &hooked_tree);
 
     let hooked_scripts = fs::read_to_string(&hooked_log).unwrap();
     assert_eq!(

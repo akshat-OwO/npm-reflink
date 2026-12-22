@@ -9,6 +9,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) packages: &'a Packages<'a>,
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) graph: &'a LockfileGraph<'a>,
+    pub(super) optional_sets: &'a OptionalSets<'a>,
     pub(super) host_libc: Option<&'a str>,
     pub(super) check_required_engines: bool,
     pub(super) skips_omitted_engines: bool,
@@ -17,6 +18,11 @@ pub(super) struct PlanContext<'a> {
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) lockfile_raw: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedByNpm<'a> {
+    pub(super) skipped: Option<&'a BTreeSet<String>>,
 }
 
 pub(super) struct PlanBuilder<'a, 's, S> {
@@ -49,7 +55,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     cwd: Option<&Path>,
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
-    resolved_by_npm: bool,
+    resolved: Option<ResolvedByNpm<'_>>,
 ) -> Result<Plan, IneligibleReason> {
     let cmd = match InstallCommand::parse(command) {
         Some(cmd) => cmd,
@@ -143,7 +149,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
                 matches_raw_spec: config.override_matches_raw_spec,
                 workspace_mode,
             },
-            resolved_by_npm,
+            resolved.is_some(),
         ),
         crate::overrides::VerifiedOverrides::default,
     )?;
@@ -197,7 +203,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &graph,
         &left_out,
         overrides,
-        resolved_by_npm,
+        resolved.is_some(),
     )?;
     let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
@@ -221,34 +227,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         None => None,
     };
 
-    let mut inert: BTreeSet<&str> = BTreeSet::new();
-    for (loc, entry) in packages {
-        if loc.is_empty() || entry.link || workspace_paths.contains(loc.as_ref()) {
-            continue;
-        }
-        if entry.optional && !inert.contains(loc.as_ref()) {
-            let platform_ok = check_platform_entry(entry, opt_os, opt_cpu, opt_libc);
-            let engine_ok = if platform_ok {
-                match engine_eval.check(entry.engines.as_ref()) {
-                    EngineCheck::Pass => true,
-                    EngineCheck::Mismatch(_) => false,
-                    EngineCheck::Indeterminate(detail) => {
-                        sink.report(IneligibleReason::IncompatibleEngine {
-                            path: loc.to_string(),
-                            detail,
-                        })?;
-                        true
-                    }
-                }
-            } else {
-                true
-            };
-            if !platform_ok || !engine_ok {
-                let set = compute_optional_set(loc.as_ref(), &graph, &inert, &workspace_paths);
-                inert.extend(set);
-            }
-        }
-    }
+    let optional_sets = OptionalSets::new(&graph, &workspace_paths, config);
+    let skip_inputs = SkipInputs {
+        packages,
+        workspace_paths: &workspace_paths,
+        optional_sets: &optional_sets,
+        omit: &effective.omit,
+        host: (opt_os, opt_cpu, opt_libc),
+        skipped_by_npm: resolved.and_then(|resolved| resolved.skipped),
+    };
+    let inert = skipped_packages(sink, &skip_inputs, &mut engine_eval)?;
 
     let check_required_engines = effective.engine_strict || effective.engine_strict_configured;
     let skips_omitted_engines = if check_required_engines && !effective.omit.is_empty() {
@@ -307,6 +295,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         packages,
         workspace_paths: &workspace_paths,
         graph: &graph,
+        optional_sets: &optional_sets,
         host_libc,
         check_required_engines,
         skips_omitted_engines,
@@ -351,6 +340,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
+    let skipped_parent_dirs = skipped_parent_dirs(&skip_inputs, config, &inert, &omitted, &nodes);
     if !integrity_fetches.is_empty()
         && nodes
             .iter()
@@ -405,6 +395,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             registry_manifests,
             integrity_fetches,
             omitted,
+            skipped_parent_dirs,
             link_target_bins,
             workspace_link_bins,
         },
@@ -416,6 +407,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
 mod bundles;
 use bundles::*;
+
+mod skipped;
+use skipped::*;
 
 mod lockfile_view;
 use lockfile_view::*;
