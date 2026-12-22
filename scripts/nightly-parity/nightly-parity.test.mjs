@@ -1,0 +1,219 @@
+// Tests for the parts of the nightly parity run that decide what is a difference and what is
+// published. Run: node --test scripts/nightly-parity/nightly-parity.test.mjs
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compareRuns, inconclusive, installPath, normalizeOutput, settle } from './compare.mjs';
+import { readCorpus, shardOf } from './corpus.mjs';
+import { planShards } from './plan.mjs';
+import { mergeState, parseState, renderIssue, renderSummary, updateIssue } from './report.mjs';
+
+const WORK = '/work';
+const HASH = 'a'.repeat(64);
+const LOCK = JSON.stringify({ packages: { 'node_modules/a': { version: '1.0.0', dev: true } } });
+const HIDDEN = 'node_modules/.package-lock.json';
+
+function run(changes = {}) {
+  return {
+    exit: 0,
+    stdout: '\nadded 1 package in 2s\n',
+    stderr: '',
+    tree: `f package-lock.json 0644 10 ${HASH} links=1\nf node_modules/a/x.js 0644 5 ${HASH} links=1\n`,
+    locks: { 'package-lock.json': LOCK },
+    ...changes,
+  };
+}
+
+function kinds(a, b) {
+  return [...compareRuns(a, b, WORK).found.values()].map(({ kind, text }) => `${kind}: ${text}`);
+}
+
+test('reports each part of an install that differs, and nothing else', () => {
+  const other = 'b'.repeat(64);
+  const cases = [
+    ['same install', {}, []],
+    ['time and debug lines', { stdout: '\nadded 1 package in 340ms\n', stderr: '[npm-reflink] hook x\n' }, []],
+    ['exit code', { exit: 1 }, ['exit: exit 0 -> 1']],
+    ['hang', { exit: 'timeout' }, ['exit: exit 0 -> timeout']],
+    ['lost warning', { stderr: 'npm warn x\n' }, ['stderr: + npm warn x']],
+    ['repeated line', { stdout: '\n\nadded 1 package in 2s\n' }, ['stdout: + ']],
+    [
+      'package missing',
+      { tree: `f package-lock.json 0644 10 ${HASH} links=1\n` },
+      [`node_modules: - f node_modules/a/x.js 0644 5 ${HASH} links=1`],
+    ],
+    [
+      'mode',
+      { tree: run().tree.replace('x.js 0644', 'x.js 0755') },
+      ['node_modules: ~ node_modules/a/x.js: mode 0644 -> 0755'],
+    ],
+    ['read-only hardlink', { tree: run().tree.replace('x.js 0644', 'x.js 0444').replace(/links=1\n$/, 'links=2\n') }, []],
+    [
+      'lockfile field',
+      { tree: run().tree.replace(HASH, other), locks: { 'package-lock.json': LOCK.replace('true', 'false') } },
+      ['package-lock: package-lock.json: ["packages"]["node_modules/a"]["dev"]: true -> false'],
+    ],
+    [
+      'lockfile bytes',
+      { tree: run().tree.replace(HASH, other), locks: { 'package-lock.json': `${LOCK}\n` } },
+      ['package-lock: package-lock.json: same JSON, different key order or formatting'],
+    ],
+  ];
+  for (const [name, changes, expected] of cases) assert.deepEqual(kinds(run(), run(changes)), expected, name);
+});
+
+test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
+  const tree = (target, hash) =>
+    `l app/node_modules/.bin/a -> ${target}\nf app/${HIDDEN} 0644 5 ${hash} links=1\n`;
+  const a = run({ tree: tree('../a/x', HASH), locks: { [`app/${HIDDEN}`]: '{"a":1}' } });
+  const b = run({ tree: tree('../b/x', 'b'.repeat(64)), locks: { [`app/${HIDDEN}`]: '{}' } });
+  assert.deepEqual(kinds(a, b), [
+    'bin-links: ~ app/node_modules/.bin/a: symlink target ../a/x -> ../b/x',
+    `hidden-lockfile: app/${HIDDEN}: ["a"]: 1 -> (absent)`,
+  ]);
+});
+
+test('ignores the order of deprecations only', () => {
+  const lines = (...names) => run({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
+  assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated b', 'deprecated a')), []);
+  assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated a')), [
+    'stderr: - npm warn deprecated b',
+  ]);
+  const [moved] = kinds(lines('ERESOLVE a', 'EBADENGINE b'), lines('EBADENGINE b', 'ERESOLVE a'));
+  assert.match(moved, /^stderr: same lines, other order from line 1/);
+});
+
+test('hides the paths that name a cache, a log or a temporary clone', () => {
+  const line = (side, id) =>
+    `npm error in ${WORK}/${side}/cache/_logs/2026-12-22T00_00_0${id}Z-debug-0.log and ${WORK}/${side}/cache/_cacache/tmp/git-clone${id}/x`;
+  assert.deepEqual(normalizeOutput(line('npm', 1), WORK), normalizeOutput(line('reflink-again', 2), WORK));
+});
+
+test('discards only what plain npm does not reproduce', () => {
+  const found = (changes) => compareRuns(run(), run(changes), WORK).found;
+  const both = { exit: 1, stderr: 'npm warn x\n' };
+  const settled = settle(found(both), [found({ stderr: 'npm warn x\n' })], found(both));
+  assert.deepEqual(settled, {
+    differences: [{ kind: 'exit', text: 'exit 0 -> 1', intermittent: false }],
+    discarded: 1,
+  });
+  const [difference] = settle(found({ exit: 1 }), [found({})], found({})).differences;
+  assert.equal(difference.intermittent, true);
+});
+
+test('tells failures of the network or npm itself from results', () => {
+  const cases = [
+    [1, 'npm error code E503\n', 'E503'],
+    [1, 'npm ERR! code ECONNRESET\n', 'ECONNRESET'],
+    [1, 'npm error code 128\nnpm error fatal: Could not resolve host: github.com\n', 'Could not resolve host'],
+    [1, 'npm error Exit handler never called!\n', 'Exit handler never called'],
+    [1, 'npm error code E404\n', null],
+    [1, 'npm error code ERESOLVE\n', null],
+    [1, 'npm error code EINTEGRITY\n', null],
+    [0, 'npm warn code E503\n', null],
+  ];
+  for (const [exit, stderr, expected] of cases) assert.equal(inconclusive({ exit, stderr }), expected, stderr);
+});
+
+test('names the path an install took', () => {
+  const line = (text) => `[npm-reflink] ${text}\n`;
+  const fallback = line('fast-path status=fallback reason="missing \\"x\\" lockfile" plan=1ms');
+  const cases = [
+    ['', { status: 'not-loaded' }],
+    [line('hook x'), { status: 'none', reason: null, extract: null }],
+    [line('fast-path status=prefetch') + line('fast-path status=done'), { status: 'done', reason: null, extract: null }],
+    [
+      fallback + line('hook extract hook: hits=3 (2 prefetched) misses=1 bypassed=0'),
+      { status: 'fallback', reason: 'missing \\"x\\" lockfile', extract: { hits: 3, misses: 1 } },
+    ],
+    [fallback + line('fast-path status=done'), { status: 'done-after-resolve', reason: 'missing \\"x\\" lockfile', extract: null }],
+  ];
+  for (const [stderr, expected] of cases) assert.deepEqual(installPath(stderr), expected);
+});
+
+test('every project meets npm 10, 11 and latest within three nights', () => {
+  const corpus = readCorpus();
+  const met = new Map(corpus.map(({ id }) => [id, new Set()]));
+  for (const day of [20_000, 20_001, 20_002]) {
+    const jobs = planShards({ projects: corpus.length, npm: 'rotate', day });
+    for (const { shard, shards, npm_spec: npm } of jobs) {
+      for (const { id } of shardOf(corpus, shard, shards)) met.get(id).add(npm);
+    }
+  }
+  for (const [id, npms] of met) assert.deepEqual([...npms].sort(), ['10', '11', 'latest'], id);
+});
+
+const CORPUS = ['a', 'b'].map((name) => ({ id: `o/${name}`, repo: `o/${name}`, commit: name.repeat(40), path: '', traits: [] }));
+
+function result(index, status, npm, text = 'exit 0 -> 1') {
+  const differences = status === 'different' ? [{ kind: 'exit', text, intermittent: false }] : [];
+  const scenario = { scenario: 'ci-warm', status, differences, differenceCount: differences.length };
+  const extra = status === 'skipped' ? { reason: 'no result from plain npm: E503' } : { path: { status: 'done', reason: null } };
+  return { ...CORPUS[index], versions: { npm, node: 'v24.0.0' }, status, scenarios: [{ ...scenario, ...extra }] };
+}
+
+const keys = ({ state }) => state.map(({ id, npm }) => `${id} ${npm}`);
+
+test('a difference stays open until the same project and npm major match again', () => {
+  const night = (previous, ...results) => mergeState(previous, results, CORPUS, '2026-01-02');
+  const { state } = night([], result(0, 'different', '10.9.0'));
+  const cases = [
+    ['other npm matches', [result(0, 'identical', '11.0.0')], ['o/a 10.9.0']],
+    ['skipped', [result(0, 'skipped', '10.9.1')], ['o/a 10.9.0']],
+    ['no results at all', [], ['o/a 10.9.0']],
+    ['newer latest', [result(1, 'identical', '13.0.0')], ['o/a 10.9.0']],
+    ['same major matches', [result(0, 'identical', '10.9.1')], []],
+  ];
+  for (const [name, results, expected] of cases) assert.deepEqual(keys(night(state, ...results)), expected, name);
+
+  const old = night([], result(0, 'different', '12.0.0')).state;
+  assert.deepEqual(keys(night(old, result(1, 'identical', '13.0.0'))), [], 'major nothing tests any more');
+  assert.deepEqual(keys(night(old, result(1, 'identical', '11.0.0'))), ['o/a 12.0.0'], 'latest had no result');
+  assert.deepEqual(night([{ ...state[0], commit: 'c'.repeat(40) }]).gone, ['o/a npm 10'], 'project repinned');
+});
+
+test('an issue body carries its state and cannot be broken by project text', () => {
+  const hostile = 'x --> <!-- @someone ``` | \u001b[31m‮\nsecond';
+  const results = [result(0, 'different', '10.9.0', hostile)];
+  const { state } = mergeState([], results, CORPUS, '2026-01-02');
+  const body = renderIssue(state, CORPUS, 'https://run');
+  assert.deepEqual(parseState(body), state);
+  assert.equal(body.split('```').length % 2, 1, 'every fence is closed');
+  assert.ok(body.includes('node scripts/nightly-parity/run.mjs --npm 10.9.0 --project o/a'));
+  for (const text of [body, renderSummary(results, [])]) assert.doesNotMatch(text, /[\u001b‮]/);
+
+  const many = Array.from({ length: 300 }, (_, i) => ({ ...CORPUS[0], id: `o/${i}`, repo: `o/${i}` }));
+  const full = many.map((project) => ({ ...results[0], ...project, scenarios: [{ ...results[0].scenarios[0], differences: [{ kind: 'exit', text: 'y'.repeat(500) }] }] }));
+  const large = mergeState([], full, many, '2026-01-02').state;
+  const long = renderIssue(large, many, 'https://run');
+  assert.ok(long.length <= 65_536);
+  const listed = parseState(long).length;
+  assert.ok(listed > 100 && long.includes(`${300 - listed} more didn't fit`), `${listed} listed`);
+});
+
+test('opens one issue, updates it, and closes it when nothing is left', async () => {
+  const issues = [{ number: 1, title: 'Nightly project parity: npm-reflink differs from plain npm', pull_request: {} }];
+  const calls = [];
+  const api = async (method, route, body) => {
+    calls.push(`${method} ${route.split('?')[0]}`);
+    if (method === 'GET') return issues.filter((issue) => issue.state !== 'closed');
+    if (route === '/issues') issues.push({ number: 2, ...body });
+    else if (method === 'PATCH') Object.assign(issues[1], body);
+    return issues[1];
+  };
+  const night = (...results) => updateIssue(results, CORPUS, 'https://run', '2026-01-02', api);
+  assert.equal(await night(result(0, 'identical', '10.9.0')), 'no differences and no open issue');
+  assert.equal(await night(result(0, 'different', '10.9.0')), 'opened #2');
+  assert.equal(await night(result(0, 'different', '10.9.0')), 'updated #2: 0 new, 0 gone');
+  assert.equal(await night(result(1, 'different', '11.0.0')), 'updated #2: 1 new, 0 gone');
+  assert.equal(await night(result(0, 'identical', '10.9.0'), result(1, 'identical', '11.0.0')), 'closed #2');
+  assert.equal(calls.filter((call) => call === 'POST /issues').length, 1);
+  assert.equal(calls.filter((call) => call === 'POST /issues/2/comments').length, 2);
+});
+
+test('a summary never counts a project without a result as passed', () => {
+  const summary = renderSummary([result(0, 'skipped', '10.9.0')], [CORPUS[1]]);
+  assert.match(summary, /\*\*0 identical, 0 different, 1 skipped\*\*, 1 without a result/);
+  assert.match(summary, /o\/a.*no result from plain npm: E503/);
+  assert.match(summary, /o\/b.*the job wrote no result/);
+});

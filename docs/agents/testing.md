@@ -114,6 +114,26 @@ Delete both prefixes when you are done.
 
 The `npm` on `PATH` may be a toolchain shim (corepack, volta, a version manager) that adds `npm_config_*` variables to the environment. A test that checks which environment a script sees, or how npm orders environment variables, can then behave differently than under a plain npm. Check with a prefix from `install-npm.sh` before concluding the code is wrong.
 
+## Nightly project parity
+
+`.github/workflows/nightly-parity.yml` installs about 300 public projects with plain npm and with npm-reflink every night and compares the results. `scripts/nightly-parity/corpus.json` pins each project to a commit and names the traits it is there for, such as `git-dependencies` or `peer-conflicts`. Reproduce a difference, or check a change against one project or one trait, with:
+
+```bash
+cargo build --release -p npm-reflink-cli
+node scripts/nightly-parity/run.mjs --npm 10.9.11 --project markedjs/marked
+```
+
+- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile. Each install starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
+- **What it compares:** the whole checkout with contents, modes and links, both lockfiles, the exit code, and npm's output without times, cache paths and the hook's debug lines. It ignores the order of consecutive `npm warn deprecated` lines, which npm prints from concurrent extraction.
+- **What counts as a difference:** when something differs, both sides run again. A difference plain npm doesn't reproduce itself is discarded. One the second npm-reflink run doesn't show is reported as intermittent, since a race in the hook is a bug too.
+- **What is skipped:** a project it can't fetch, and an install that still ends in a registry failure, a network failure or an npm crash after three tries. Skipped is never counted as passed.
+- **Third-party code never runs.** `--ignore-scripts` isn't enough: npm 10 still runs a Git dependency's `prepare` script. The harness also points `script-shell` at a shell that does nothing and builds every process's environment from nothing. Keep both when you change `sandbox.mjs`.
+- **It passes `--no-audit --no-fund`,** so it can't see differences in npm's audit and funding summary.
+
+The run's summary shows which path every install took and why any fell back. A full run on `main` keeps one issue up to date with every open difference and closes it when none is left. A difference leaves the list only when the same project matches again on the same npm major. File each cause as its own issue, reduced to a minimal reproduction.
+
+To add a project, append its repository, full commit SHA, path and traits to `corpus.json`. Pick one with something the corpus lacks.
+
 ## Write tests that hold on every npm and every run
 
 - Gate a test on the npm capability it needs, not on a major version number: npm 10.0 and 10.9 differ. Use or add a probe in `tests/common/`, such as `active_npm_has_lifecycle_api()`.

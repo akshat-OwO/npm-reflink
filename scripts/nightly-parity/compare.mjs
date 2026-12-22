@@ -1,0 +1,197 @@
+// What counts as a parity difference between two npm runs of one project, and what is noise.
+//
+// A run is what run.mjs records about one npm process:
+//   { exit, stdout, stderr, tree, locks }
+// `exit` is a number, a signal name or `timeout`. `tree` is tree-manifest.cjs output for the whole
+// checkout. `locks` maps lockfile paths in that checkout to their text.
+
+import { createRequire } from 'node:module';
+
+const { compareTrees } = createRequire(import.meta.url)('../e2e/compare-trees.cjs');
+
+export const HOOK_PREFIX = '[npm-reflink]';
+
+// npm ended without a verdict on the project: the network or the registry failed, or npm crashed.
+// Anything else npm rejects, such as ERESOLVE or E404, is a result to compare.
+const INCONCLUSIVE = [
+  /^npm (?:error|ERR!) code (E429|E5\d\d|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET_TIMEOUT|ERR_STREAM_PREMATURE_CLOSE|EIDLETIMEOUT|ECONNECTIONTIMEOUT|ERESPONSETIMEOUT|ETRANSFERTIMEOUT)\b/m,
+  /\b(Could not resolve host|The requested URL returned error: (?:429|5\d\d)|RPC failed|early EOF|the remote end hung up unexpectedly|Connection (?:reset|refused|timed out))\b/,
+  /\b(Exit handler never called)\b/,
+];
+
+/** Why a failed run says nothing about the project, or null when it does. */
+export function inconclusive(run) {
+  if (run.exit === 0) return null;
+  for (const pattern of INCONCLUSIVE) {
+    const match = pattern.exec(run.stderr);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+// npm prints these while it extracts packages concurrently, so their order depends on timing: npm 10
+// changed it in one of eight identical warm installs. Only the order within a block is ignored.
+function sortDeprecations(lines) {
+  const isDeprecation = (line) => line?.startsWith('npm warn deprecated ');
+  for (let start = 0; start < lines.length; start += 1) {
+    let end = start;
+    while (isDeprecation(lines[end])) end += 1;
+    if (end > start) {
+      lines.splice(start, end - start, ...lines.slice(start, end).sort());
+      start = end;
+    }
+  }
+  return lines;
+}
+
+/** npm's own output lines, without the hook's debug lines and what differs between any two runs. */
+export function normalizeOutput(text, workDir) {
+  const lines = text
+    .split('\n')
+    .filter((line) => !line.startsWith(HOOK_PREFIX))
+    .map((line) =>
+      line
+        .replaceAll(workDir, '<work>')
+        .replace(/<work>\/(?:npm|reflink)(?:-again)?\/cache/g, '<cache>')
+        .replace(/_logs\/[\w.-]+-debug-\d+\.log/g, '_logs/<log>')
+        .replace(/_cacache\/tmp\/[\w.-]+/g, '_cacache/tmp/<tmp>')
+        .replace(/ in \d+(?:\.\d+)?(?:ms|s|m|h)$/, ' in <time>'),
+    );
+  return sortDeprecations(lines);
+}
+
+/** What the hook did, from its NPM_REFLINK_DEBUG lines. */
+export function installPath(stderr) {
+  const lines = stderr.split('\n').filter((line) => line.startsWith(HOOK_PREFIX));
+  if (lines.length === 0) return { status: 'not-loaded' };
+  const statuses = [];
+  let reason = null;
+  let extract = null;
+  for (const line of lines) {
+    const status = /fast-path status=([a-z_-]+)/.exec(line);
+    if (status) {
+      statuses.push(status[1]);
+      reason ??= /status=fallback reason="((?:[^"\\]|\\.)*)"/.exec(line)?.[1] ?? null;
+    }
+    const counts = /extract hook: hits=(\d+).*? misses=(\d+)/.exec(line);
+    if (counts) extract = { hits: Number(counts[1]), misses: Number(counts[2]) };
+  }
+  const last = statuses.at(-1) ?? 'none';
+  // `npm install` that npm resolved first: a fallback, then the Fast-Path installs npm's tree.
+  const status = last === 'done' && statuses.includes('fallback') ? 'done-after-resolve' : last;
+  return { status, reason, extract };
+}
+
+function show(value) {
+  const text = JSON.stringify(value);
+  if (text === undefined) return '(absent)';
+  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
+}
+
+function jsonDifferences(a, b, at, out) {
+  const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (isObject(a) && isObject(b)) {
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      jsonDifferences(a[key], b[key], `${at}[${JSON.stringify(key)}]`, out);
+    }
+  } else if (JSON.stringify(a) !== JSON.stringify(b)) {
+    out.push({ at, text: `${at}: ${show(a)} -> ${show(b)}` });
+  }
+}
+
+function lockDifferences(path, a, b) {
+  const out = [];
+  try {
+    jsonDifferences(JSON.parse(a), JSON.parse(b), '', out);
+  } catch {
+    return [{ at: '', text: `${path}: contents differ` }];
+  }
+  if (out.length === 0) out.push({ at: '', text: 'same JSON, different key order or formatting' });
+  return out.map(({ at, text }) => ({ at, text: `${path}: ${text}` }));
+}
+
+function treeKind(path) {
+  if (/(?:^|\/)node_modules\/\.package-lock\.json$/.test(path)) return 'hidden-lockfile';
+  if (/(?:^|\/)package-lock\.json$/.test(path) && !/(?:^|\/)node_modules\//.test(path)) {
+    return 'package-lock';
+  }
+  if (/(?:^|\/)node_modules\/\.bin(?:\/|$)/.test(path)) return 'bin-links';
+  if (/(?:^|\/)node_modules(?:\/|$)/.test(path)) return 'node_modules';
+  return 'project-files';
+}
+
+function count(lines) {
+  const counts = new Map();
+  for (const line of lines) counts.set(line, (counts.get(line) ?? 0) + 1);
+  return counts;
+}
+
+function outputDifferences(stream, a, b, add) {
+  const before = count(a);
+  const after = count(b);
+  let same = true;
+  for (const line of new Set([...a, ...b])) {
+    const delta = (after.get(line) ?? 0) - (before.get(line) ?? 0);
+    if (delta === 0) continue;
+    same = false;
+    const sign = delta < 0 ? '-' : '+';
+    const times = Math.abs(delta) > 1 ? ` (${Math.abs(delta)} times)` : '';
+    add(stream, `${sign}${line}`, `${sign} ${line}${times}`);
+  }
+  const at = same ? a.findIndex((line, i) => line !== b[i]) : -1;
+  if (at !== -1) {
+    add(stream, 'order', `same lines, other order from line ${at + 1}: ${show(a[at])} -> ${show(b[at])}`);
+  }
+}
+
+/**
+ * Every difference from run `a` to run `b`, as a Map from a key that names what differs to
+ * `{ kind, text }`. Two comparisons that share a key disagree about the same thing.
+ */
+export function compareRuns(a, b, workDir) {
+  const found = new Map();
+  const add = (kind, key, text) => found.set(`${kind}\0${key}`, { kind, text });
+
+  if (a.exit !== b.exit) add('exit', '', `exit ${a.exit} -> ${b.exit}`);
+  const trees = compareTrees(a.tree, b.tree);
+  for (const { path, lines } of trees.differences) {
+    const kind = treeKind(path);
+    const [before, after] = [a.locks[path], b.locks[path]];
+    if (before !== undefined && after !== undefined && before !== after && !lines[0].includes(': mode ')) {
+      for (const { at, text } of lockDifferences(path, before, after)) {
+        add(kind, `${path}\0${at}`, text);
+      }
+    } else {
+      add(kind, `${path}\0${lines[0].includes(': mode ') ? 'mode' : ''}`, lines.join('\n'));
+    }
+  }
+  for (const stream of ['stdout', 'stderr']) {
+    outputDifferences(
+      stream,
+      normalizeOutput(a[stream], workDir),
+      normalizeOutput(b[stream], workDir),
+      add,
+    );
+  }
+  return { found, hardlinkReadonly: trees.hardlinkReadonly };
+}
+
+/**
+ * Splits the differences between plain npm and npm-reflink into real ones and noise.
+ *
+ * A difference is noise when plain npm doesn't agree with itself about the same thing in any of
+ * its repeat runs. What remains is real. It is `intermittent` when the repeated npm-reflink run
+ * matched npm there: the hook does something different only some of the time.
+ */
+export function settle(found, plainRepeats, reflinkRepeat) {
+  const differences = [];
+  let discarded = 0;
+  for (const [key, difference] of found) {
+    if (plainRepeats.some((repeat) => repeat.has(key))) {
+      discarded += 1;
+    } else {
+      differences.push({ ...difference, intermittent: !reflinkRepeat.has(key) });
+    }
+  }
+  return { differences, discarded };
+}
