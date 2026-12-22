@@ -1,0 +1,116 @@
+// Runs the steps of one generated case with plain npm and with npm-reflink and compares every step.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { compareRuns, inconclusive, installPath, settle } from '../nightly-parity/compare.mjs';
+import { splitKnown } from './known-issues.mjs';
+import { applyEdits, writeProject } from './project.mjs';
+
+const PLAIN = { dir: 'npm', hook: false };
+const REFLINK = { dir: 'reflink', hook: true };
+
+const changesFiles = ({ kind }) => !['stdout', 'stderr'].includes(kind);
+
+export class CaseRunner {
+  /** `control` runs plain npm on both sides, to show what the harness itself makes different. */
+  constructor({ sandbox, registry, npmMajor, timeoutMs = 120_000, control = false }) {
+    Object.assign(this, { sandbox, registry, npmMajor, timeoutMs });
+    this.other = control ? { ...REFLINK, hook: false } : REFLINK;
+    this.control = control;
+  }
+
+  /** The lockfile the project starts with, or null when npm rejects the project. */
+  async #lockfile(testCase) {
+    const { sandbox } = this;
+    await sandbox.remove('project', 'lock');
+    writeProject(sandbox.checkout, testCase);
+    const { exit } = await sandbox.npmIn({ dir: 'lock', hook: false }, sandbox.checkout, {
+      // Not `--package-lock-only`: npm 12 then refuses packages with bundled dependencies.
+      args: ['install', '--no-audit'],
+      timeoutMs: this.timeoutMs,
+      log: '0.lock',
+    });
+    const file = path.join(sandbox.checkout, 'package-lock.json');
+    const lockfile = exit === 0 && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    await sandbox.remove('lock');
+    return lockfile;
+  }
+
+  /** Every step on one side, on one checkout, from an empty npm cache and Package Store. */
+  async #play(testCase, lockfile, side, again = false) {
+    const { sandbox } = this;
+    const dir = again ? `${side.dir}-again` : side.dir;
+    await sandbox.remove('project', dir);
+    writeProject(sandbox.checkout, testCase);
+    if (lockfile) fs.writeFileSync(path.join(sandbox.checkout, 'package-lock.json'), lockfile);
+    const runs = [];
+    for (const [index, { edits, run }] of testCase.steps.entries()) {
+      await applyEdits(sandbox.checkout, edits, (name) => sandbox.remove(path.join('project', name)));
+      runs.push(
+        await sandbox.npmIn({ ...side, dir, debug: !again }, sandbox.checkout, {
+          args: run,
+          timeoutMs: this.timeoutMs,
+          log: `${index + 1}.${dir}`,
+        }),
+      );
+    }
+    return runs;
+  }
+
+  /**
+   * `{ status, steps }`. Steps end at the first real difference, because the projects differ from
+   * there on. Without `repeat`, a difference that plain npm wouldn't reproduce counts as real.
+   */
+  async run(testCase, { repeat = true } = {}) {
+    const { sandbox } = this;
+    this.registry.serve(testCase);
+    await sandbox.remove('logs', 'tmp');
+    for (const dir of [sandbox.logs, sandbox.tmp]) fs.mkdirSync(dir);
+    const lockfile = await this.#lockfile(testCase);
+    const plain = await this.#play(testCase, lockfile, PLAIN);
+    const reflink = await this.#play(testCase, lockfile, this.other);
+
+    const compare = (index, run) => {
+      const { found } = compareRuns(plain[index], run, sandbox.workDir);
+      const context = { found, plain: plain[index], reflink: run, workDir: sandbox.workDir };
+      return splitKnown({ ...context, npmMajor: this.npmMajor, testCase, step: testCase.steps[index] });
+    };
+    let repeated;
+    const steps = [];
+    for (const [index, step] of testCase.steps.entries()) {
+      const reason = inconclusive(plain[index]);
+      if (reason || plain[index].exit === 'timeout') {
+        return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile };
+      }
+      const taken = installPath(reflink[index].stderr);
+      const { unknown, issues, diverged } = compare(index, reflink[index]);
+      const result = { run: step.run, exit: plain[index].exit, path: taken, issues, differences: [], discarded: 0 };
+      steps.push(result);
+      if (taken.status === 'not-loaded' && !this.control) {
+        result.differences.push({ kind: 'hook', text: 'the hook did not load', intermittent: false });
+      }
+      if (unknown.size > 0 && repeat) {
+        repeated ??= {
+          plain: await this.#play(testCase, lockfile, PLAIN, true),
+          reflink: await this.#play(testCase, lockfile, this.other, true),
+        };
+        const plainRepeat = compareRuns(plain[index], repeated.plain[index], sandbox.workDir).found;
+        const settled = settle(unknown, plainRepeat, compare(index, repeated.reflink[index]).unknown);
+        result.differences.push(...settled.differences);
+        result.discarded = settled.discarded;
+      } else {
+        result.differences.push(...[...unknown.values()].map((d) => ({ ...d, intermittent: false })));
+      }
+      if (result.differences.length > 0) return { status: 'different', steps, lockfile };
+      if (diverged || [...unknown.values()].some(changesFiles)) break;
+    }
+    return { status: 'identical', steps, lockfile };
+  }
+
+  /** Deletes what the last case left behind. */
+  async clean() {
+    const { dir } = this.other;
+    await this.sandbox.remove('project', 'npm', 'npm-again', dir, `${dir}-again`, 'tmp', 'logs');
+    for (const name of ['tmp', 'logs']) fs.mkdirSync(path.join(this.sandbox.workDir, name));
+  }
+}

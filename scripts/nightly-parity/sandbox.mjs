@@ -96,11 +96,13 @@ export class Sandbox {
   // Package Store -> its files when the last install that used it ended.
   #stores = new Map();
 
-  constructor({ workDir, bin, npmBinDir }) {
+  /** `env` adds to the environment of every npm process. */
+  constructor({ workDir, bin, npmBinDir, env = {} }) {
     fs.mkdirSync(workDir, { recursive: true });
     // npm mishandles a cache reached through a symlink, such as macOS's /tmp.
     this.workDir = fs.realpathSync(workDir);
     this.bin = path.resolve(bin);
+    this.env = env;
     this.logs = path.join(this.workDir, 'logs');
     this.source = path.join(this.workDir, 'source');
     this.checkout = path.join(this.workDir, 'project');
@@ -147,6 +149,7 @@ export class Sandbox {
       npm_config_ignore_scripts: 'true',
       npm_config_script_shell: this.noShell,
       npm_config_git: this.git,
+      ...this.env,
     };
     if (hook) {
       env.NPM_REFLINK_DIR = path.join(this.workDir, dir, 'store');
@@ -268,7 +271,11 @@ export class Sandbox {
     await this.tool('cp', ['-RPp', this.source, this.checkout]);
     const cwd = path.join(this.checkout, project.path);
     if (removeLockfile) fs.rmSync(path.join(cwd, 'package-lock.json'));
+    return this.npmIn(side, cwd, { args, timeoutMs, log });
+  }
 
+  /** One npm process in `cwd`, a folder of the checkout, as earlier installs left it. */
+  async npmIn(side, cwd, { args, timeoutMs, log }) {
     const store = side.hook ? path.join(this.workDir, side.dir, 'store') : null;
     if (store) this.checkStore(store);
     const [stdout, stderr] = ['stdout', 'stderr'].map((name) => path.join(this.logs, `${log}.${name}`));
