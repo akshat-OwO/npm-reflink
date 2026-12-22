@@ -76,11 +76,22 @@ function installedOnlyBelowSkipped(skipped, options) {
   );
 }
 
-function postResolveDetachSkipped(tree, skipped, reifySource) {
-  if (!reifyDetachesInert(reifySource) && !reifyTrashesSkippedOptional(reifySource)) {
-    return;
+function omittedPackages(tree, options) {
+  if (options.installStrategy === 'linked' || !(options.omit || []).length) {
+    return [];
   }
-  for (const node of skipped) {
+  return [...tree.inventory.values()].filter(
+    (node) =>
+      (node.top.isProjectRoot || node.top.isWorkspace) && omittedByOptions(node, options),
+  );
+}
+
+function postResolveDetachAbsent(tree, { skipped, options, reifySource }) {
+  const absent = omittedPackages(tree, options);
+  if (reifyDetachesInert(reifySource) || reifyTrashesSkippedOptional(reifySource)) {
+    absent.push(...skipped);
+  }
+  for (const node of absent) {
     if (node.root === tree) {
       node.parent = null;
     }

@@ -216,9 +216,13 @@ async function tryPostResolve(x, r, arb, options) {
     );
   }
   arb.diff = postResolveDiff(result, tree);
-  postResolveDetachSkipped(tree, skipped, readReifySource());
+  arb.auditReport = audit ? await audit : null;
+  postResolveDetachAbsent(tree, {
+    skipped,
+    options: arb.options,
+    reifySource: readReifySource(),
+  });
   arb.actualTree = tree;
   arb.idealTree = null;
-  arb.auditReport = audit ? await audit : null;
   return arb.actualTree;
 }
