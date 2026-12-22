@@ -19,6 +19,22 @@ const CASES = [
     steps: [step('ci')],
   },
   {
+    // npm 10 leaves out `c`, because only the skipped `b` needs it: `a` has its own copy. npm-reflink
+    // installs `c`. The first step puts it in the Package Store.
+    known: 250,
+    npm: [10],
+    packages: {
+      a: { '1.0.0': { dependencies: { c: '1.0.0' }, bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
+      b: { '1.0.0': { os: ['win32'], dependencies: { c: '1.0.0' } } },
+      c: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '1.0.0' }, optionalDependencies: { b: '1.0.0' } }) },
+    steps: [
+      step('ci'),
+      step('install', set('dependencies', 'c', null), { remove: 'node_modules' }, { remove: 'package-lock.json' }),
+    ],
+  },
+  {
     // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
     // and `c`. npm-reflink also puts it on `d`, which `c` bundles, in package-lock.json.
     known: 254,
