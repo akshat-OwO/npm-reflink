@@ -671,3 +671,103 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     assert!(env.store.lookup(&wrong_integrity).is_none());
     assert!(staging_leftovers(&env.store).is_empty());
 }
+
+#[test]
+fn handles_zero_padded_and_multi_member_gzip_and_rejects_trailing_garbage() {
+    let env = TestEnv::new();
+    let make_tar = |name: &str, body: &[u8]| {
+        let mut tar_buf = Vec::new();
+        append_raw_tar_entry(&mut tar_buf, name, EntryType::Regular, 0o644, None, body);
+        tar_buf
+    };
+    let gzip_part = |data: &[u8]| {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let mut padded = finish_tar_gz(make_tar("package/index.js", b"padded\n"));
+    padded.extend(std::iter::repeat_n(0u8, 1152));
+    let padded_id = env.put_blob(&padded);
+    let BridgeOutcome::Bridged(entry) = env.bridge.ensure(&padded_id).unwrap() else {
+        panic!("expected zero-padded gzip tarball to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(entry.path().join("index.js")).unwrap(),
+        "padded\n"
+    );
+
+    let stream_padded_id = Integrity::from_sha512_bytes(Sha512::digest(&padded).into());
+    let stream_env = TestEnv::new();
+    let BridgeOutcome::Bridged(stream_entry) = stream_env
+        .bridge
+        .ensure_stream(&stream_padded_id, padded.as_slice(), Path::new("<test>"))
+        .unwrap()
+    else {
+        panic!("expected zero-padded gzip stream to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(stream_entry.path().join("index.js")).unwrap(),
+        "padded\n"
+    );
+
+    let mut full_tar = make_tar("package/index.js", b"multi\n");
+    full_tar.extend(std::iter::repeat_n(0u8, 1024));
+    let split = full_tar.len() / 2;
+    let mut multi = gzip_part(&full_tar[..split]);
+    multi.extend(gzip_part(&full_tar[split..]));
+    let multi_id = env.put_blob(&multi);
+    let BridgeOutcome::Bridged(multi_entry) = env.bridge.ensure(&multi_id).unwrap() else {
+        panic!("expected multi-member gzip tarball to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(multi_entry.path().join("index.js")).unwrap(),
+        "multi\n"
+    );
+
+    let base = finish_tar_gz(make_tar("package/index.js", b"bad\n"));
+    for (case, suffix) in [
+        ("non-zero byte", vec![0x01u8]),
+        ("zero then non-zero", vec![0x00u8, 0x01u8]),
+        ("truncated second header", vec![0x1f, 0x8b, 0x08]),
+    ] {
+        let mut blob = base.clone();
+        blob.extend(suffix);
+        let id = env.put_blob(&blob);
+        let err = env.bridge.ensure(&id).unwrap_err();
+        assert!(
+            matches!(err, CacacheError::InvalidArchive { .. }),
+            "case `{case}`: expected InvalidArchive, got {err}"
+        );
+        assert!(env.store.lookup(&id).is_none(), "case `{case}`");
+        let stream_id = Integrity::from_sha512_bytes(Sha512::digest(&blob).into());
+        let stream_err = stream_env
+            .bridge
+            .ensure_stream(&stream_id, blob.as_slice(), Path::new("<test>"))
+            .unwrap_err();
+        assert!(
+            matches!(stream_err, CacacheError::InvalidArchive { .. }),
+            "stream case `{case}`: expected InvalidArchive, got {stream_err}"
+        );
+        assert!(
+            stream_env.store.lookup(&stream_id).is_none(),
+            "stream case `{case}`"
+        );
+    }
+
+    let mut large_padded = finish_tar_gz(make_tar("package/index.js", b"bigpad\n"));
+    large_padded.extend(std::iter::repeat_n(0u8, 70 * 1024));
+    let mut non_zero_late = large_padded.clone();
+    non_zero_late.push(0x01);
+    let late_id = env.put_blob(&non_zero_late);
+    assert!(matches!(
+        env.bridge.ensure(&late_id),
+        Err(CacacheError::InvalidArchive { .. })
+    ));
+    let large_id = env.put_blob(&large_padded);
+    assert!(matches!(
+        env.bridge.ensure(&large_id),
+        Ok(BridgeOutcome::Bridged(_))
+    ));
+    assert!(staging_leftovers(&env.store).is_empty());
+}
