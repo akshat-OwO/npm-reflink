@@ -1,8 +1,8 @@
 use std::{
     collections::BTreeMap,
-    io::{BufRead as _, BufReader},
+    io::{BufRead as _, BufReader, Read as _},
     os::unix::process::ExitStatusExt as _,
-    time::Instant,
+    sync::mpsc,
 };
 
 use super::{
@@ -29,6 +29,8 @@ eval "$FAKE_CASE"
 "#;
 
 const DONE: &str = "answer 'fast-path status=done total=1ms'; ";
+
+const FAIL_HOOKED: &str = "[ -z \"$hooked\" ] || exit 7; ";
 
 struct Fake {
     sandbox: Sandbox,
@@ -120,6 +122,35 @@ fn parity_reports_what_differs_and_what_it_could_not_compare() {
             3,
         ),
         (
+            "npm's contents vary, and npm-reflink lacks the file",
+            format!(
+                "{DONE}wc -l < \"$FAKE_STATE/runs\" > node_modules/pkg/count; \
+                 [ -z \"$hooked\" ] || rm node_modules/pkg/count"
+            ),
+            1,
+            "different",
+            "only npm has it",
+            3,
+        ),
+        (
+            "npm is killed on the retry",
+            format!(
+                "{DONE}{FAIL_HOOKED}[ \"$(wc -l < \"$FAKE_STATE/runs\")\" -lt 3 ] || kill -TERM $$"
+            ),
+            1,
+            "not-compared",
+            "it ended with exit code 0, then with signal 15",
+            3,
+        ),
+        (
+            "npm fails on the retry",
+            format!("{DONE}{FAIL_HOOKED}[ \"$(wc -l < \"$FAKE_STATE/runs\")\" -lt 3 ] || exit 1"),
+            1,
+            "not-compared",
+            "it ended with exit code 0, then with exit code 1",
+            3,
+        ),
+        (
             "same failure",
             format!("{DONE}echo 'npm error code EUSAGE' >&2; exit 1"),
             0,
@@ -196,14 +227,6 @@ fn parity_refuses_before_it_installs() {
     }
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn signal(name: &str, pid: &str) -> bool {
     Command::new("kill")
         .args([name, pid])
@@ -215,17 +238,35 @@ fn signal(name: &str, pid: &str) -> bool {
 
 const NPM_THAT_IGNORES_SIGNALS: &str = r#"
 trap '' INT TERM
+exec 3> "$FAKE_STATE/alive"
 sleep 300 &
-echo $! > "$FAKE_STATE/pid"
-mv "$FAKE_STATE/pid" "$FAKE_STATE/started"
 wait
 "#;
 
+fn watch_lifetime(fifo: PathBuf) -> mpsc::Receiver<&'static str> {
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (sender, events) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut alive = fs::File::open(fifo).unwrap();
+        let _ = sender.send("started");
+        alive.read_to_end(&mut Vec::new()).unwrap();
+        let _ = sender.send("ended");
+    });
+    events
+}
+
 #[test]
 fn interrupted_twice_parity_still_stops_npm_and_removes_its_scratch_folder() {
+    let limit = Duration::from_secs(60);
     for (name, number) in [("-INT", 2), ("-TERM", 15)] {
         let fake = Fake::new();
-        let started = fake.state.join("started");
+        let npm = watch_lifetime(fake.state.join("alive"));
         let mut child = fake
             .command(NPM_THAT_IGNORES_SIGNALS)
             .stdout(Stdio::piped())
@@ -233,7 +274,7 @@ fn interrupted_twice_parity_still_stops_npm_and_removes_its_scratch_folder() {
             .spawn()
             .unwrap();
         let pid = child.id().to_string();
-        wait_until("npm to start", || started.exists());
+        assert_eq!(npm.recv_timeout(limit), Ok("started"), "{name}");
         assert_ne!(snapshot_tree(&fake.project), fake.before, "{name}");
         assert!(signal(name, &pid), "{name}");
         let said = BufReader::new(child.stderr.take().unwrap())
@@ -247,8 +288,7 @@ fn interrupted_twice_parity_still_stops_npm_and_removes_its_scratch_folder() {
         assert_eq!(out.status.signal(), Some(number), "{name}: {out:?}");
         assert!(out.stdout.is_empty(), "{name}: {out:?}");
         fake.assert_project_untouched(name);
-        let descendant = fs::read_to_string(&started).unwrap();
-        wait_until("npm's child to end", || !signal("-0", descendant.trim()));
+        assert_eq!(npm.recv_timeout(limit), Ok("ended"), "{name}");
     }
 }
 

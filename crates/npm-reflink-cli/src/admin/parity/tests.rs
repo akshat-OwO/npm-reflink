@@ -183,12 +183,12 @@ fn a_lockfile_value_npm_changes_itself_hides_no_other_value() {
         fs::write(root.join("package-lock.json"), lockfile).unwrap();
         install(&root)
     };
-    let npm = with_lockfiles("npm", r#"{"p":{"a":1,"b":1}}"#, r#"{"a":1}"#);
-    let again = with_lockfiles("again", r#"{"p":{"a":2,"b":1}}"#, r#"{"a":1}"#);
+    let npm = with_lockfiles("npm", r#"{"p":{"a":1,"b":1,"d":1}}"#, r#"{"a":1}"#);
+    let again = with_lockfiles("again", r#"{"p":{"a":2,"b":1,"d":2}}"#, r#"{"a":1}"#);
     let reflink = with_lockfiles("reflink", r#"{"p":{"a":3,"c":1}}"#, r#"{ "a": 1 }"#);
 
     let mut comparison = compare(&npm, &reflink);
-    assert_eq!(comparison.differences.len(), 4);
+    assert_eq!(comparison.differences.len(), 5);
     assert_eq!(
         comparison.discard_shared_with(&compare(&npm, &again)),
         1,
@@ -205,6 +205,10 @@ fn a_lockfile_value_npm_changes_itself_hides_no_other_value() {
             (
                 Kind::HiddenLockfile,
                 format!(r#"{hidden}: ["p"]["c"]: npm has none, npm-reflink 1"#)
+            ),
+            (
+                Kind::HiddenLockfile,
+                format!(r#"{hidden}: ["p"]["d"]: npm 1, npm-reflink has none"#)
             ),
             (
                 Kind::ProjectLockfile,

@@ -147,6 +147,7 @@ impl ProjectFiles {
             left_out: Vec::new(),
         };
         copy.walk(Path::new(""), self.local_packages.contains(Path::new("")))?;
+        copy.follow_links()?;
         copy.remove_escaping_links()?;
         copy.left_out.sort();
         Ok(copy.left_out)
@@ -177,7 +178,7 @@ impl LocalCopy<'_> {
                 return Err(Halt::Interrupted);
             }
             let text = name.to_string_lossy();
-            if text == "node_modules" || text == ".git" || text.starts_with(NAME_PREFIX) {
+            if is_excluded(&text) {
                 continue;
             }
             let path = dir.join(&name);
@@ -216,6 +217,39 @@ impl LocalCopy<'_> {
             self.links.push(path);
         } else {
             self.left_out.push(path);
+        }
+        Ok(())
+    }
+
+    fn follow_links(&mut self) -> Result<(), Halt> {
+        let mut followed = BTreeSet::new();
+        let mut next = 0;
+        while let Some(link) = self.links.get(next).cloned() {
+            next += 1;
+            let to = fs::read_link(self.dest.join(&link)).map_err(|err| copy_error(&link, &err))?;
+            let from_root = link.parent().unwrap_or(Path::new("")).join(to);
+            let Some(target) = contained(&from_root) else {
+                continue;
+            };
+            let excluded = target
+                .iter()
+                .any(|part| is_excluded(&part.to_string_lossy()));
+            if excluded || link.starts_with(&target) || !followed.insert(target.clone()) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(self.files.root.join(&target)) else {
+                continue;
+            };
+            if meta.is_dir() {
+                self.walk(&target, true)?;
+            } else if meta.is_file() {
+                self.copy_new_file(&target)?;
+            } else if meta.is_symlink() {
+                if let Some(parent) = self.dest.join(&target).parent() {
+                    create_dir(parent)?;
+                }
+                self.copy_link(target)?;
+            }
         }
         Ok(())
     }
@@ -266,6 +300,10 @@ fn read_lockfile(root: &Path, name: &str) -> Result<Map<String, Value>, Halt> {
         },
         _ => Err(Halt::refused(format!("{name} is not valid JSON"), None)),
     }
+}
+
+fn is_excluded(name: &str) -> bool {
+    name == "node_modules" || name == ".git" || name.starts_with(NAME_PREFIX)
 }
 
 fn contained(path: &Path) -> Option<PathBuf> {

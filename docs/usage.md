@@ -56,7 +56,7 @@ In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment setting
 
 Run `npm-reflink doctor --parity` in a project with a `package.json` and a `package-lock.json` (version 2 or later).
 
-- It copies what npm reads into `.npm-reflink-parity-<pid>` inside the project: those files, `.npmrc`, and the workspace and `file:` packages in the lockfile. Your own files and `node_modules` stay as they are.
+- It copies what npm reads into `.npm-reflink-parity-<pid>` inside the project: those files, `.npmrc`, and the workspace and `file:` packages in the lockfile, with what their symlinks point to inside the project. Your own files and `node_modules` stay as they are.
 - It runs `npm ci --ignore-scripts --no-audit --no-fund` there with plain npm, then on a fresh copy with npm-reflink. Both use this machine's npm cache and Package Store, as any install does.
 - It compares every path, file contents, modes, symlinks, `.bin` links, both lockfiles (`package-lock.json` and `node_modules/.package-lock.json`) and the exit code. It doesn't compare npm's output.
 - If something differs, it runs plain npm again and ignores the differences npm also has with itself.
@@ -76,7 +76,7 @@ With `--json`, the `parity` object has `status` (`identical`, `different` or `no
 It can't compare a project when:
 
 - the lockfile uses a local package outside the project or behind a symlink
-- the registry or the network fails
+- the registry or the network fails, or plain npm ends differently when it runs again
 - npm-reflink doesn't support this npm version and [leaves it unchanged](platforms.md), so it would compare npm with itself
 - a `workspaces` pattern matches hidden folders, so npm would install into your project instead of the copy
 

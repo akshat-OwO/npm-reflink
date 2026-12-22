@@ -118,6 +118,15 @@ fn compare_installs(
         );
         scratch.reset()?;
         let (again, _) = install(&scratch, Mode::Npm)?;
+        if again.exit != npm_install.exit {
+            return Err(Halt::Failed(format!(
+                "the installs differ ({} differences), but plain npm doesn't repeat itself either: \
+                 it ended with {}, then with {}",
+                comparison.differences.len(),
+                npm_install.exit,
+                again.exit
+            )));
+        }
         not_reproduced_by_npm = comparison.discard_shared_with(&compare(&npm_install, &again));
     }
 

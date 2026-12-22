@@ -58,6 +58,8 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
         ".npmrc",
         "LICENSE",
         "data/unrelated.bin",
+        "tools/real.js",
+        "tools/unused.js",
         "vendor/tgz.tgz",
         "vendor/other.tgz",
         "packages/a/package.json",
@@ -81,9 +83,13 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
         ("around", "../../../project/LICENSE"),
         ("vendor", "../../vendor"),
         ("climb", "vendor/../../LICENSE"),
+        ("tool", "../../tools/current.js"),
+        ("installed", "../../node_modules/registry"),
+        ("root", "../.."),
     ] {
         symlink(target, package.join(name)).unwrap();
     }
+    symlink("real.js", root.join("tools/current.js")).unwrap();
 
     let files = ProjectFiles::inspect(&env, Purpose::Parity).unwrap();
     let copy = root.join(".npm-reflink-copy");
@@ -95,14 +101,21 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
         copied,
         [
             ".npmrc",
+            "LICENSE",
             "package-lock.json",
             "package.json",
             "packages/a/bin/cli.js",
             "packages/a/cli",
+            "packages/a/installed",
             "packages/a/license",
             "packages/a/package.json",
+            "packages/a/root",
+            "packages/a/tool",
             "packages/a/vendor",
             "packages/not-in-lockfile/package.json",
+            "tools/current.js",
+            "tools/real.js",
+            "vendor/other.tgz",
             "vendor/tgz.tgz",
         ]
     );

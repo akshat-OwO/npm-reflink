@@ -51,8 +51,10 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Subject {
     Exit,
+    Presence(PathBuf),
     Contents(PathBuf),
     Mode(PathBuf),
+    JsonKey(PathBuf, String),
     JsonValue(PathBuf, String),
 }
 
@@ -123,7 +125,7 @@ pub(super) fn compare(expected: &Install, actual: &Install) -> Comparison {
                     (_, Some(b)) => format!("only npm-reflink has it ({})", describe(b)),
                     (None, None) => continue,
                 };
-                out.differences.push(contents_difference(path, detail));
+                out.differences.push(presence_difference(path, detail));
             }
         }
     }
@@ -177,7 +179,7 @@ fn compare_entries(path: &Path, a: &Entry, b: &Entry, trees: (&Tree, &Tree), out
         }
         (a, b) => {
             let detail = format!("npm: {}, npm-reflink: {}", describe(a), describe(b));
-            out.differences.push(contents_difference(path, detail));
+            out.differences.push(presence_difference(path, detail));
             return;
         }
     };
@@ -188,6 +190,10 @@ fn compare_entries(path: &Path, a: &Entry, b: &Entry, trees: (&Tree, &Tree), out
             format!("mode: npm {a_mode:04o}, npm-reflink {b_mode:04o}"),
         ));
     }
+}
+
+fn presence_difference(path: &Path, detail: String) -> Difference {
+    Difference::at(path, Subject::Presence(path.to_path_buf()), detail)
 }
 
 fn contents_difference(path: &Path, detail: String) -> Difference {
@@ -215,18 +221,34 @@ fn lockfile_differences(path: &Path, a: &str, b: &str) -> Vec<Difference> {
     }
     found
         .into_iter()
-        .map(|(at, detail)| {
+        .map(|difference| {
+            let JsonDifference {
+                at,
+                in_both,
+                detail,
+            } = difference;
             let detail = format!("{at}: {detail}");
-            Difference::at(path, Subject::JsonValue(path.to_path_buf(), at), detail)
+            let subject = if in_both {
+                Subject::JsonValue(path.to_path_buf(), at)
+            } else {
+                Subject::JsonKey(path.to_path_buf(), at)
+            };
+            Difference::at(path, subject, detail)
         })
         .collect()
+}
+
+struct JsonDifference {
+    at: String,
+    in_both: bool,
+    detail: String,
 }
 
 fn json_differences(
     a: Option<&Value>,
     b: Option<&Value>,
     at: String,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<JsonDifference>,
 ) {
     if let (Some(Value::Object(a)), Some(Value::Object(b))) = (a, b) {
         let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
@@ -235,7 +257,11 @@ fn json_differences(
             json_differences(a.get(key), b.get(key), at, out);
         }
     } else if a != b {
-        out.push((at, format!("npm {}, npm-reflink {}", shown(a), shown(b))));
+        out.push(JsonDifference {
+            at,
+            in_both: a.is_some() && b.is_some(),
+            detail: format!("npm {}, npm-reflink {}", shown(a), shown(b)),
+        });
     }
 }
 
