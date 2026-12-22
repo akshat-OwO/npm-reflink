@@ -84,6 +84,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
         match place_staged(&staging, dest)? {
             Placement::Placed => {
                 guard.disarm();
+                self.bridge.store().note_used([&entry]);
                 Ok(ExtractOutcome::Hit { source, mutable })
             }
             Placement::Occupied => Ok(ExtractOutcome::Miss(MissReason::DestOccupied)),
@@ -225,7 +226,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
         &self,
         integrity: &Integrity,
     ) -> Result<(StoreEntry, EntrySource), MissReason> {
-        if let Some(entry) = self.bridge.store().lookup_sound(integrity) {
+        if let Some(entry) = self.bridge.store().lookup(integrity) {
             let entry = if entry.kind() == EntryKind::ReadOnly {
                 self.bridge.store().migrate(&entry).unwrap_or(entry)
             } else {

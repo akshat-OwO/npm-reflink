@@ -37,7 +37,7 @@ impl Sandbox {
         entries.into_iter().next().unwrap()
     }
 
-    fn install(&self, extra: &[&str]) -> (TempDir, serde_json::Value) {
+    fn project(&self) -> TempDir {
         let project = TempDir::new().unwrap();
         write_json_file(
             &project.path().join("package.json"),
@@ -68,11 +68,15 @@ impl Sandbox {
                 }
             }),
         );
+        project
+    }
+
+    fn fast_path(&self, project: &TempDir, extra: &[&str]) -> Command {
         let fake_node = self.scratch.path().join("bin/node");
         let fake_npm = self.scratch.path().join("lib/node_modules/npm");
         let mut args = extra.to_vec();
         args.extend(["--command", "ci", "--", "--no-audit"]);
-        let out = fast_path_cli_cmd(
+        fast_path_cli_cmd(
             project.path(),
             self.store.path(),
             self.cache.path(),
@@ -81,9 +85,11 @@ impl Sandbox {
             &args,
             false,
         )
-        .env("NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK", "1")
-        .output()
-        .unwrap();
+    }
+
+    fn install(&self, extra: &[&str]) -> (TempDir, serde_json::Value) {
+        let project = self.project();
+        let out = self.fast_path(&project, extra).output().unwrap();
         assert_ok(&out, "fast-path run");
         let answer = parse_single_json_stdout(&out);
         (project, answer)
@@ -242,38 +248,51 @@ fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache()
 
 #[cfg(unix)]
 #[test]
-fn an_entry_check_waits_for_npm_to_exit() {
-    use std::{io::Write as _, process::Stdio};
+fn the_entry_check_runs_once_npm_has_exited() {
+    use std::process::Stdio;
 
     let sandbox = Sandbox::new();
-    sandbox.install(&[]);
-    let entry = sandbox.entry();
-    unlock(&entry.join("index.js"));
-    fs::write(entry.join("index.js"), "").unwrap();
+    let (first, _) = sandbox.install(&[]);
+    let pristine = installed(&first);
+    let damaged = sandbox.entry().join("index.js");
+    unlock(&damaged);
+    fs::write(&damaged, "").unwrap();
 
-    let mut npm = Command::new("sleep").arg("600").spawn().unwrap();
-    let mut check = Command::new(bin_path())
-        .args(["check-entries", "--project", "/app", "--store-dir"])
-        .arg(sandbox.store.path())
-        .arg("--cacache-dir")
-        .arg(sandbox.scratch.path().join("no-cache"))
-        .args(["--after-pid", &npm.id().to_string()])
+    let project = sandbox.project();
+    let fast_path = sandbox.fast_path(&project, &[]);
+    let mut npm = Command::new("sh");
+    npm.args(["-c", "\"$@\"; read -r _", "sh"])
+        .arg(fast_path.get_program())
+        .args(fast_path.get_args())
         .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let kind = entry.ancestors().nth(2).unwrap().file_name().unwrap();
-    writeln!(
-        check.stdin.take().unwrap(),
-        "{} {}",
-        kind.to_str().unwrap(),
-        sandbox.integrity.to_sri()
-    )
-    .unwrap();
+        .stdout(Stdio::null());
+    for (name, value) in fast_path.get_envs() {
+        match value {
+            Some(value) => npm.env(name, value),
+            None => npm.env_remove(name),
+        };
+    }
+    let mut npm = npm.env_remove(WAIT_FOR_ENTRY_CHECK_ENV).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for("the install", &|| {
+        project.path().join("node_modules/victim").is_dir()
+    });
     std::thread::sleep(Duration::from_millis(300));
-    let waited = entry.exists() && check.try_wait().unwrap().is_none();
-    npm.kill().unwrap();
+    let store = Store::new(sandbox.store.path());
+    let repairs_before_exit = store.logged_repairs().len();
+    drop(npm.stdin.take());
     npm.wait().unwrap();
-    assert!(check.wait().unwrap().success());
-    assert!(waited, "the check ran while npm was still running");
-    assert!(!entry.exists());
+    assert_eq!(repairs_before_exit, 0, "the check ran before npm exited");
+
+    wait_for("the repair", &|| {
+        damaged.metadata().is_ok_and(|m| m.len() > 0)
+    });
+    let (after, _) = sandbox.install(&[]);
+    assert_eq!(installed(&after), pristine);
 }

@@ -241,12 +241,15 @@ fn build_extract_aborts_before_swap_on_broken_pipe() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let dir = tempfile::tempdir().unwrap();
-    let service = open_service(&WorkerOptions {
-        store_dir: Some(dir.path().join("store")),
-        cacache_dir: Some(dir.path().join("_cacache")),
-        threads: None,
-    })
-    .unwrap();
+    let open = || {
+        open_service(&WorkerOptions {
+            store_dir: Some(dir.path().join("store")),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap()
+    };
+    let service = open();
     let key = json!({
         "integrity": format!("sha512-{}", "A".repeat(86) + "=="),
         "lockfileIntegrity": null,
@@ -295,14 +298,19 @@ fn build_extract_aborts_before_swap_on_broken_pipe() {
 
     let req = json!({"id":2,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
     let deferred = Mutex::new(BTreeMap::new());
+    let later = open();
     let resp = super::handle_line(
-        &service,
+        &later,
         &req.to_string(),
         false,
         &|_| Err(io::Error::from(io::ErrorKind::BrokenPipe)),
         &deferred,
     );
     assert_eq!(resp["ok"], false, "{resp}");
+    assert_eq!(
+        resp["checksEntries"], true,
+        "a worker that did not save the build checks it: {resp}"
+    );
     assert_eq!(identity(&dest), dest_before);
     assert_eq!(
         std::fs::read_to_string(dest.join("node_modules/dep/index.js")).unwrap(),

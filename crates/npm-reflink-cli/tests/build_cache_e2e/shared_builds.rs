@@ -302,24 +302,6 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     );
     assert_eq!(env.log_lines().len(), 6);
 
-    let built = env.built_entries();
-    assert!(empty_stored_file(env.store.path(), "fixture-first", "out/built.txt") >= 1);
-    let out = env.hooked(dir);
-    assert_ok(&out, "hooked npm ci over a damaged Built Store Entry");
-    assert_fast_path(&out, "hooked npm ci over a damaged Built Store Entry");
-    let err = stderr_str(&out);
-    assert!(
-        err.contains("build miss (not-recorded) node_modules/fixture-first"),
-        "{err}"
-    );
-    assert!(
-        err.contains("discarded a damaged Package Store copy of fixture-first@1.0.0"),
-        "{err}"
-    );
-    assert_eq!(env.log_lines()[6..], ["fixture-first"]);
-    env.parity(&vanilla, dir);
-    assert_eq!(env.built_entries(), built);
-
     if active_npm_has_script_policy() {
         let p = dir.join("package.json");
         let mut manifest: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();

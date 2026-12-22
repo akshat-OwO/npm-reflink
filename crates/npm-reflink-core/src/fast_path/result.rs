@@ -20,7 +20,7 @@ use crate::{
     hidden_lockfile::HiddenLockfileError,
     json_format::JsonFormat,
     progress,
-    store::{EntryRepair, StoreError},
+    store::{RepairNotice, StoreError},
 };
 
 #[derive(Debug, Error)]
@@ -189,7 +189,7 @@ pub struct FastPathResult {
     #[serde(skip)]
     pub deferred_trash: Option<DeferredTrash>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repaired: Vec<EntryRepair>,
+    pub repaired: Vec<RepairNotice>,
     #[serde(skip)]
     pub used_entries: Option<UsedEntries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

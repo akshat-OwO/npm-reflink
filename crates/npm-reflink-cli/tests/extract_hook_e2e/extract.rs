@@ -64,19 +64,20 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
             empty_stored_file(&h.store, "@fresh/scoped", "lib/index.js"),
             1
         );
+        let damaged = h.project("damaged", "");
+        let log = stderr_str(&h.hooked(&damaged, INSTALL_ARGS));
+        assert!(
+            log.contains("extract hook: hits=7 misses=0 bypassed=0"),
+            "{log}"
+        );
         let repaired = h.project("repaired", "");
         let log = stderr_str(&h.hooked(&repaired, INSTALL_ARGS));
-        assert!(
-            log.contains("extract hook: hits=6 misses=1 bypassed=0"),
-            "{log}"
+        let warning = format!(
+            "npm warn npm-reflink discarded a damaged Package Store copy of @fresh/scoped@1.0.0: \
+             `lib/index.js` changed size. The last install in {} used it, so run `npm ci` there\n",
+            fs::canonicalize(&damaged).unwrap().display()
         );
-        assert!(
-            log.contains(
-                "npm warn npm-reflink discarded a damaged Package Store copy of \
-                 @fresh/scoped@1.0.0: `lib/index.js` changed size\n"
-            ),
-            "{log}"
-        );
+        assert_eq!(log.matches(&warning).count(), 1, "{log}");
         assert_trees_match_npm(
             &installed,
             &snapshot_tree(&repaired.join("node_modules")),

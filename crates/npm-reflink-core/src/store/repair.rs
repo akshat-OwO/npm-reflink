@@ -3,11 +3,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
-use super::{
-    install_scripts::no_follow,
-    record::{Compared, ContentCheck, Damage, DamageKind, scan_tree},
-    *,
-};
+use super::{install_scripts::no_follow, record::Damage, *};
 use crate::fast_path::{FsIdentity, fs_identity};
 
 pub const REPAIR_LOG_FILE: &str = "repairs";
@@ -20,8 +16,13 @@ pub struct EntryRepair {
     pub package: Option<String>,
     pub integrity: String,
     pub damage: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RepairNotice {
+    #[serde(flatten)]
+    pub repair: EntryRepair,
+    pub project: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -35,7 +36,6 @@ pub type EntryKey = (EntryKind, Integrity);
 
 #[derive(Debug, Default)]
 pub(super) struct Checks {
-    sound: Mutex<BTreeSet<EntryKey>>,
     ingested: Mutex<BTreeSet<EntryKey>>,
     used: Mutex<BTreeSet<EntryKey>>,
     repairs: Mutex<Vec<EntryRepair>>,
@@ -46,22 +46,22 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-enum Health {
-    Sound,
-    Unrecorded,
-    Damaged(Damage),
-}
-
 impl Store {
-    pub fn take_repairs(&self, project: &Path) -> Vec<EntryRepair> {
-        let mut repairs = std::mem::take(&mut *locked(&self.checks.repairs));
-        if !self.checks.notices_read.swap(true, Ordering::Relaxed) {
-            repairs.extend(self.take_repair_notices());
+    pub fn take_repair_notices(&self) -> Vec<RepairNotice> {
+        if self.checks.notices_read.swap(true, Ordering::Relaxed) {
+            return Vec::new();
         }
-        for repair in &mut repairs {
-            repair.project.take_if(|used_by| used_by == project);
+        let claimed = self.root.join(STORE_VERSION_DIR).join(format!(
+            "{STAGING_PREFIX}{REPAIR_NOTICE_FILE}-{}-{}",
+            std::process::id(),
+            STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::rename(self.repair_notice_path(), &claimed).is_err() {
+            return Vec::new();
         }
-        repairs
+        let notices = json_lines(&claimed);
+        let _ = fs::remove_file(&claimed);
+        notices
     }
 
     pub fn take_used(&self) -> BTreeSet<EntryKey> {
@@ -83,53 +83,7 @@ impl Store {
     }
 
     pub(super) fn note_ingested(&self, entry: &StoreEntry) {
-        let key = (entry.kind, entry.integrity);
-        locked(&self.checks.ingested).insert(key);
-        locked(&self.checks.sound).insert(key);
-    }
-
-    pub(super) fn sound(&self, entry: StoreEntry) -> Option<StoreEntry> {
-        let key = (entry.kind, entry.integrity);
-        if locked(&self.checks.sound).contains(&key) {
-            return Some(entry);
-        }
-        let identity = fs_identity(&entry.path);
-        match self.health(&entry).ok()? {
-            Health::Sound => {}
-            Health::Unrecorded => {
-                locked(&self.checks.used).insert(key);
-            }
-            Health::Damaged(damage) => {
-                self.set_aside(&entry, identity, &damage);
-                return None;
-            }
-        }
-        locked(&self.checks.sound).insert(key);
-        Some(entry)
-    }
-
-    fn health(&self, entry: &StoreEntry) -> io::Result<Health> {
-        let record = match self.entry_record(&entry.integrity, entry.kind) {
-            RecordState::Valid(record) => record,
-            RecordState::Absent => return Ok(Health::Unrecorded),
-            RecordState::Unreadable => {
-                return Ok(Health::Damaged(Damage::new(
-                    Path::new(""),
-                    DamageKind::RecordUnreadable,
-                )));
-            }
-        };
-        let found = scan_tree(&entry.path)?;
-        Ok(
-            match record.compare(&entry.path, &found, ContentCheck::WhenStatDiffers)? {
-                Compared::Same => Health::Sound,
-                Compared::SameContents(refreshed) => {
-                    let _ = self.write_entry_record(&refreshed, entry.kind);
-                    Health::Sound
-                }
-                Compared::Damaged(damage) => Health::Damaged(damage),
-            },
-        )
+        locked(&self.checks.ingested).insert((entry.kind, entry.integrity));
     }
 
     pub(super) fn set_aside(
@@ -159,7 +113,6 @@ impl Store {
             package,
             integrity: entry.integrity.to_sri(),
             damage: damage.to_string(),
-            project: None,
         };
         let _ = self.log_repair(&repair);
         locked(&self.checks.repairs).push(repair);
@@ -192,24 +145,13 @@ impl Store {
     }
 
     pub(crate) fn leave_repair_notices(&self, project: &Path) {
-        for mut repair in std::mem::take(&mut *locked(&self.checks.repairs)) {
-            repair.project = Some(project.to_path_buf());
-            let _ = append_line(&self.repair_notice_path(), &repair);
+        for repair in std::mem::take(&mut *locked(&self.checks.repairs)) {
+            let notice = RepairNotice {
+                repair,
+                project: project.to_path_buf(),
+            };
+            let _ = append_line(&self.repair_notice_path(), &notice);
         }
-    }
-
-    fn take_repair_notices(&self) -> Vec<EntryRepair> {
-        let claimed = self.root.join(STORE_VERSION_DIR).join(format!(
-            "{STAGING_PREFIX}{REPAIR_NOTICE_FILE}-{}-{}",
-            std::process::id(),
-            STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        if fs::rename(self.repair_notice_path(), &claimed).is_err() {
-            return Vec::new();
-        }
-        let notices = json_lines(&claimed);
-        let _ = fs::remove_file(&claimed);
-        notices
     }
 }
 

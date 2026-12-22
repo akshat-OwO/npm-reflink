@@ -15,8 +15,8 @@ Every request carries an `id`, which the response echoes. Any failure answers `{
 
 Any response can also carry these fields:
 
-- `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size"}]` lists the damaged Store Entries the worker set aside since its last response. The first response also lists those an Entry Check found after an earlier install, each with the `"project"` that used it. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry.
-- `"checksEntries":true` says the worker used a Store Entry without an Entry Record. The worker checks those entries after stdin closes, so the hook doesn't kill it when npm exits.
+- `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size","project":"/abs"}]`, on the first response only, lists the damaged Store Entries the Entry Checks after earlier installs set aside. `project` is where the install that used the entry ran. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry.
+- `"checksEntries":true` says the worker used Store Entries. It checks them after stdin closes, so the hook doesn't kill it when npm exits.
 
 `umask` is npm's `umask` config (pacote's `opts.umask`): a non-negative integer that defaults to `0` when absent. Only its permission bits (`& 0o777`) count, because pacote applies it as `mode & ~umask`.
 

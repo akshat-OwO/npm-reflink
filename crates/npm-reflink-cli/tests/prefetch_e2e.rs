@@ -342,9 +342,8 @@ fn partial_cache_prefetches_only_missing_packages() {
     let store = f.dir("store");
     f.seed_cache(&cache, &["alpha-pkg", "@demo/tool"]);
     let project = f.project("hooked");
-    let wait_for_check = [("NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK", "1")];
     let out = f
-        .hooked(&project, &cache, &store, CI, &wait_for_check)
+        .hooked(&project, &cache, &store, CI, &[])
         .output()
         .unwrap();
     assert_ok(&out, "hooked npm ci");
@@ -380,10 +379,7 @@ fn partial_cache_prefetches_only_missing_packages() {
         fs::remove_file(beta_blob).unwrap();
     }
     let again = f.project("again");
-    let out = f
-        .hooked(&again, &cache, &store, CI, &wait_for_check)
-        .output()
-        .unwrap();
+    let out = f.hooked(&again, &cache, &store, CI, &[]).output().unwrap();
     assert_ok(&out, "second hooked npm ci");
     let log = stderr_str(&out);
     assert!(log.contains("fast-path status=done"), "{log}");

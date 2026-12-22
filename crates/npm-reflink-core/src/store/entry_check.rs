@@ -1,6 +1,6 @@
 use super::{
     ingest::StagingGuard,
-    record::{Compared, ContentCheck, EntryRecord, scan_tree},
+    record::{Compared, ContentCheck, Damage, DamageKind, EntryRecord, scan_tree},
     *,
 };
 use crate::fast_path::fs_identity;
@@ -18,15 +18,46 @@ impl Store {
         let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
-        if self.entry_record(integrity, kind) == RecordState::Absent {
-            return self.record_unrecorded(&entry, tarball());
-        }
-        if self.sound(entry).is_none()
+        let identity = fs_identity(&entry.path);
+        let damage = match self.entry_record(integrity, kind) {
+            RecordState::Absent => return self.record_unrecorded(&entry, tarball()),
+            RecordState::Unreadable => {
+                Some(Damage::new(Path::new(""), DamageKind::RecordUnreadable))
+            }
+            RecordState::Valid(record) => {
+                self.damage_against(&entry, &record)
+                    .map_err(|source| StoreError::Record {
+                        integrity: *integrity,
+                        path: self.entry_record_path(integrity, kind),
+                        source,
+                    })?
+            }
+        };
+        if let Some(damage) = damage
+            && self.set_aside(&entry, identity, &damage)
             && let Some(unpack) = tarball()
         {
             self.ingest_hashed(integrity, unpack)?;
         }
         Ok(())
+    }
+
+    fn damage_against(
+        &self,
+        entry: &StoreEntry,
+        record: &EntryRecord,
+    ) -> io::Result<Option<Damage>> {
+        let found = scan_tree(&entry.path)?;
+        Ok(
+            match record.compare(&entry.path, &found, ContentCheck::WhenStatDiffers)? {
+                Compared::Same => None,
+                Compared::SameContents(refreshed) => {
+                    self.write_entry_record(&refreshed, entry.kind)?;
+                    None
+                }
+                Compared::Damaged(damage) => Some(damage),
+            },
+        )
     }
 
     fn record_unrecorded(

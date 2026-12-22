@@ -45,7 +45,7 @@ What a Store Entry must contain, kept beside it as `<entry>.record`: every path 
 _Avoid_: manifest, checksum file, entry metadata
 
 **Entry Check**:
-Comparing a Store Entry with its Entry Record by `stat`, and by content hash where `stat` differs. After a Fast-Path Install it runs in a detached process once npm has exited. The Extract Hook does it before it uses the entry.
+Comparing each Store Entry an install used with its Entry Record, by `stat`, and by content hash where `stat` differs. It runs after npm has exited.
 _Avoid_: verification, scan, audit
 
 **Repair**:

@@ -2,7 +2,7 @@
 
 `Store::lookup` accepted any real directory at a Store Entry's path. A file that was emptied, deleted or edited in an entry was installed into every later project, and nothing noticed ([#224](https://github.com/akshat-OwO/npm-reflink/issues/224)). npm checks a tarball's hash each time it reads its cache, so plain npm recovers from the same kind of damage.
 
-Ingestion now writes an Entry Record beside each Store Entry. Entries are checked against it, and a damaged one is set aside and built again.
+Ingestion now writes an Entry Record beside each Store Entry. After an install, the entries it used are checked against it, and a damaged one is set aside and built again.
 
 ## The record
 
@@ -22,17 +22,30 @@ Work that needs to know what an entry must contain can build on this: distrustin
 - Setting aside renames the entry to a staging name and deletes it. If the renamed directory isn't the one that was checked, another process has replaced it, and it is put back.
 - The check doesn't take the Store Lock, so `gc` never reports the store as busy because of it. A concurrent install that loses an entry to it falls back to npm before `node_modules` changes.
 
-## When it runs
+## When it runs: after npm exits
 
-**Fast-Path Install: after npm exits.** Checking before Materialization was measurably slower:
+The first version checked every entry before Materialization. The `Benchmark` workflow timed it (`f689e7f`) against v0.6.0 in run [50976990972](https://github.com/akshat-OwO/npm-reflink/actions/runs/50976990972). Warm `npm ci` in a new worktree, median of the five runs of each job, new build / v0.6.0 in ms:
 
-<!-- numbers -->
+| Filesystem | `t3` | `typescript` | `vscode` | `gutenberg` |
+| --- | --- | --- | --- | --- |
+| APFS | 637/574 | 606/478, 541/428 | 5800/2246, 5415/1866 | not finished |
+| Btrfs | 243/220, 357/323, 239/219 | 182/176, 194/180, 248/226 | 601/567, 639/557, 685/614 | 1867/1722, 1919/1725, 1975/1687 |
+| XFS | 316/274, 323/301, 260/228 | 95/87, 168/140, 109/95 | 227/208, 426/412, 484/371 | 1296/1395, 1536/1488, 1602/1368 |
+| ext4 | 251/222, 247/297, 256/392 | 85/87, 146/143, 157/235 | 467/468, 594/512, 448/422 | 2356/2152, 902/831, 2315/2182 |
 
-So the binary starts `npm-reflink check-entries` in its own process group with the list of entries the install used. It waits for npm to exit, so it takes no CPU from install scripts. Damaged entries are set aside and built again from npm's cache. If the tarball is gone, the next install fetches it through the Fast-Path Prefetch. The next install also prints which package was damaged and which project used it.
+- On APFS `vscode`, the first run of each job was as fast as v0.6.0 (0.8 to 1.5 s). The 16 later runs took 4.3 to 6.8 s, against 1.6 to 2.8 s with v0.6.0. APFS clones each package with one call, so a `stat` per file is new work there. It is probably cheap only while the store's file metadata is still cached, which is not the case for a worktree installed later. The workflow's judge calls these rows "same", because it needs ranges that don't overlap and the fast first run overlaps.
+- The judge confirmed `t3` as slower on Btrfs (`npm ci`, +10.9%), XFS (`npm install`, +16.6%) and ext4 (`update`, +9.5%). Most other Linux jobs lean the same way without being confirmed. Two ext4 jobs lean the other way by more than 30%, which is noise.
+- The debug probe's `cacache` phase, which holds the check, went from 1 to 106 ms with v0.6.0 to 0.8 to 4.1 s on APFS, and from 0.5 to 14 ms to 7 to 320 ms on Linux.
+- The run was cancelled once these samples were in, because it held the macOS runners. Five of the 12 APFS jobs had finished, none of them for `gutenberg`.
 
-**Extract Hook, restored builds and Git dependencies on npm's normal path: before use.** npm's own work dominates there, and the worker checks on its own threads.
+So no path waits for the check:
 
-What this leaves uncovered is listed in [Checking Store Entries](../how-it-works.md#checking-store-entries).
+- **Fast-Path Install.** The binary starts `npm-reflink check-entries` in its own process group with the list of entries the install used. It waits for npm to exit, so it takes no CPU from install scripts.
+- **Extract Hook, and builds restored from the Build Cache.** The worker notes each entry it uses, and checks them once npm closes its stdin.
+
+One check runs at a time, on one thread. Entries the same process ingested are skipped. A damaged entry is set aside and built again from npm's cache. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install finds it missing and fetches, builds or prepares it. That install also prints which package was damaged and which project used it.
+
+**This leaves the first install uncovered.** An install that uses a damaged entry installs the damage, where plain npm would have recovered. Only the installs after its check get a sound copy. [Checking Store Entries](../how-it-works.md#checking-store-entries) lists this and the other gaps.
 
 ## Entries from older builds
 
@@ -40,7 +53,8 @@ They have no record and keep taking the Fast-Path. The check after the first ins
 
 ## Considered options
 
-- **Check during Materialization.** The hardlink walk already reads each directory, so only a `stat` per file and one record read per package are new. That still cost 4 to 6 ms at the median (below), and APFS clones whole directories, so it has no walk to join.
+- **Check during Materialization.** On Linux the hardlink walk already reads each directory, so a prototype added only a `stat` per file and one record read per package. On `typescript` on Btrfs it added 4 to 6 ms at the median to installs of 121 to 153 ms, over 40 interleaved runs whose means did not separate. Rejected because APFS, where the check costs most, clones whole directories and has no walk to join.
+- **Check only in the Extract Hook before use**, because npm's own install takes longer. Rejected: the check costs the same per entry there, and seconds on APFS are not hidden by npm's work.
 - **Hash contents on every install.** Rejected: it reads every file of every package.
 - **One record file for the whole store**, as for `v2/install-scripts`. Rejected: Ingestion runs in several processes at once, and each entry needs its record to appear with it.
 - **Hash in the background after Ingestion.** Rejected: damage between the write and the hash would become the truth.

@@ -3,9 +3,11 @@ const storeRepairs = { seen: new Set(), pending: [], armed: false };
 function storeRepairMessage(repair) {
   const what = repair.package || repair.integrity;
   const message = `discarded a damaged Package Store copy of ${what}: ${repair.damage}`;
-  return typeof repair.project === 'string'
-    ? `${message}. The last install in ${repair.project} used it, so run \`npm ci\` there`
-    : message;
+  const parsed = parseNpmCommand(process.argv.slice(2));
+  const reinstalls = parsed && parsed.command === 'ci' && repair.project === process.cwd();
+  return reinstalls || typeof repair.project !== 'string'
+    ? message
+    : `${message}. The last install in ${repair.project} used it, so run \`npm ci\` there`;
 }
 
 function noteStoreRepairs(answer) {

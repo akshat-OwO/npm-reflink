@@ -218,7 +218,7 @@ mod entry_check;
 
 mod repair;
 use repair::Checks;
-pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, package_id};
+pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, RepairNotice, package_id};
 
 mod trash;
 pub use trash::TrashBatch;

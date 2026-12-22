@@ -7,13 +7,6 @@ impl Store {
             .or_else(|| self.adopt_legacy(integrity))
     }
 
-    pub fn lookup_sound(&self, integrity: &Integrity) -> Option<StoreEntry> {
-        [EntryKind::Writable, EntryKind::ReadOnly]
-            .into_iter()
-            .find_map(|kind| self.sound(self.lookup_kind(integrity, kind)?))
-            .or_else(|| self.sound(self.adopt_legacy(integrity)?))
-    }
-
     pub(super) fn lookup_kind(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
         self.lookup_in(integrity, kind, kind.dir_name())
     }

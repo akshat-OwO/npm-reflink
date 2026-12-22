@@ -93,7 +93,7 @@ pub(crate) fn run_fast_path_inner(
     let store = open_store(opts, materializer.tree_copier())?;
     let bridge = open_cacache_bridge(store.clone(), opts, &ctx.config).ok();
     let mut result = install_from_store(ctx, &store, &required_nm_roots, in_place, session, early)?;
-    result.repaired = store.take_repairs(&opts.cwd);
+    result.repaired = store.take_repair_notices();
     result.used_entries = bridge.and_then(|bridge| bridge.take_used());
     Ok(result)
 }

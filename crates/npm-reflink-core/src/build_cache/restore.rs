@@ -71,14 +71,14 @@ pub fn extract_built(
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let id = key.entry_integrity(&secret);
-    if store.lookup_sound(&id).is_none() {
+    if store.lookup(&id).is_none() {
         return Ok(BuildExtractOutcome::NotRecorded);
     }
     if !is_real_dir(dest) {
         return Ok(BuildExtractOutcome::NoDestination);
     }
     let _store_guard = store.read_guard()?;
-    let Some(entry) = store.lookup_sound(&id) else {
+    let Some(entry) = store.lookup(&id) else {
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let entry = if entry.kind() == EntryKind::ReadOnly {
@@ -87,6 +87,7 @@ pub fn extract_built(
         entry
     };
     let _ = store.touch(&entry);
+    store.note_used([&entry]);
 
     if fs::symlink_metadata(staging).is_ok() {
         return Err(BuildCacheError::Io {

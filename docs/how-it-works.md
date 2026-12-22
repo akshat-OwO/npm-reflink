@@ -159,7 +159,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 
 npm checks a tarball's hash each time it reads its cache. npm-reflink does the same job for unpacked packages with an Entry Record: Ingestion writes down each path of the entry with its type, size, mode, mtime and content hash ([ADR 0012](adr/0012-check-store-entries-against-a-record.md)).
 
-- **When.** After a Fast-Path Install, a detached process checks the entries the install used, once npm has exited. The Extract Hook, restored builds and Git dependencies on npm's normal path are checked before they are used, because there the check is too small to notice.
+- **When.** After npm exits, on every path. Checking first slowed warm installs down, on APFS by seconds. A detached process checks the entries a Fast-Path Install used, and the worker checks those the Extract Hook and restored builds used.
 - **How.** The check lists the entry and compares `stat` results. It reads file contents only where the mtime differs from the record. If the contents still match, as after a cache restore, it updates the record.
 - **Damage.** A damaged entry is set aside and built again from npm's cache. If npm's cache lacks the tarball, the next install downloads it. A Built Store Entry or a prepared Git dependency counts as missing, so its scripts or `prepare` run again. The next install prints a warning that names the package and the project that used it.
 - **Permissions.** Changed modes are put back when no project shares the file. A hardlinked file with changed modes counts as damage, so a project's own `chmod` stays in that project.
@@ -167,7 +167,9 @@ npm checks a tarball's hash each time it reads its cache. npm-reflink does the s
 
 What this leaves uncovered:
 
-- The first Fast-Path Install that uses a damaged entry installs the damage. The one after it doesn't. On a CI runner that is thrown away after one install, the check may never finish, or its repair may be lost.
+- **The first install that uses a damaged entry still gets the damage.** Plain npm would have recovered. The installs after that one's check get a sound copy. An install that starts before the check finishes can get the damage too.
+- On a CI runner that is thrown away after one install, the check may never finish, or its repair may be lost.
+- A store npm-reflink can't write to, such as a read-only one. Nothing in it is repaired or reported.
 - An edit that keeps a file's size and puts its mtime back goes unnoticed.
 - Damage from before this release, in an entry whose tarball npm's cache no longer has. That includes every Built Store Entry.
 
