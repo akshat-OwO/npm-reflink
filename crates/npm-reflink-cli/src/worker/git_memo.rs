@@ -1,6 +1,6 @@
 use npm_reflink_core::{
     extract::{ExtractService, IngestOutcome},
-    git_cache::{GitKeyInputs, GitMemo, GitSource, PreparedGitKey},
+    git_cache::{GitKeyInputs, GitMemo, GitRecord, GitSource, PackWarning, PreparedGitKey},
 };
 use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
@@ -65,21 +65,24 @@ pub(super) fn git_extract(
         }
         Err(err) => return error_response(id.clone(), &format!("Git memo secret: {err}")),
     };
-    let Some(integrity) = memo.get(&prepared.key(&secret)) else {
+    let Some(record) = memo.get(&prepared.key(&secret)) else {
         return json!({ "id": id, "ok": true, "hit": false, "reason": "not-recorded" });
     };
     let private_files = requested_private_files(request);
     let mut response = extract_response(
         service,
         id,
-        &integrity,
+        &record.integrity,
         &dest,
         private_files,
         None,
         npm_umask,
     );
     if response["hit"] == true {
-        response["integrity"] = Value::String(integrity.to_sri());
+        response["integrity"] = Value::String(record.integrity.to_sri());
+        if !record.warnings.is_empty() {
+            response["packWarnings"] = json!(record.warnings);
+        }
     }
     response
 }
@@ -89,12 +92,15 @@ pub(super) fn git_ingest(
     request: &Value,
     id: &Value,
 ) -> Value {
-    let (prepared, integrity) = match (
+    let (prepared, integrity, warnings) = match (
         parse_git_inputs(request).and_then(|inputs| prepare_git_key(&inputs)),
         parse_integrity(request),
+        parse_pack_warnings(request),
     ) {
-        (Ok(prepared), Ok(integrity)) => (prepared, integrity),
-        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+        (Ok(prepared), Ok(integrity), Ok(warnings)) => (prepared, integrity, warnings),
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
     };
     let outcome = match service.ingest_cached(&integrity) {
         Ok(outcome) => outcome,
@@ -110,7 +116,11 @@ pub(super) fn git_ingest(
         Ok(secret) => secret,
         Err(err) => return error_response(id.clone(), &format!("Git memo secret: {err}")),
     };
-    match memo.put(&prepared.key(&secret), &integrity) {
+    let record = GitRecord {
+        integrity,
+        warnings,
+    };
+    match memo.put(&prepared.key(&secret), &record) {
         Ok(()) => json!({
             "id": id, "ok": true, "ingested": outcome.as_str(), "recorded": true,
         }),
@@ -121,6 +131,15 @@ pub(super) fn git_ingest(
 fn parse_git_inputs(request: &Value) -> Result<GitKeyInputs, String> {
     let raw = request.get("key").ok_or("missing `key`")?;
     serde_json::from_value::<GitKeyInputs>(raw.clone()).map_err(|e| format!("invalid `key`: {e}"))
+}
+
+fn parse_pack_warnings(request: &Value) -> Result<Vec<PackWarning>, String> {
+    request.get("packWarnings").map_or_else(
+        || Ok(Vec::new()),
+        |raw| {
+            serde_json::from_value(raw.clone()).map_err(|e| format!("invalid `packWarnings`: {e}"))
+        },
+    )
 }
 
 fn prepare_git_key(inputs: &GitKeyInputs) -> Result<PreparedGitKey, String> {

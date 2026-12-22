@@ -160,14 +160,17 @@ async function withProcessEnv(env, fn) {
 
 async function prepareGitDependency({ getFetcher, Arborist, clonedSpecs }, spec, opts, hosted) {
   const fetcher = getFetcher(spec, { ...opts, Arborist });
-  await fetcher.tarballStream(
-    (stream) =>
-      new Promise((resolve, reject) => {
-        stream.on('error', reject);
-        stream.on('end', resolve);
-        stream.resume();
-      }),
+  const { warnings } = await collectPackWarnings(() =>
+    fetcher.tarballStream(
+      (stream) =>
+        new Promise((resolve, reject) => {
+          stream.on('error', reject);
+          stream.on('end', resolve);
+          stream.resume();
+        }),
+    ),
   );
   const source = !hosted || clonedSpecs.has(fetcher.spec) ? 'clone' : 'tarball';
-  return { integrity: pickSha512(fetcher.integrity && String(fetcher.integrity)), source };
+  const integrity = pickSha512(fetcher.integrity && String(fetcher.integrity));
+  return { integrity, source, warnings };
 }

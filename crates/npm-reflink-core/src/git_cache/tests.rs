@@ -295,3 +295,23 @@ fn secret_is_created_once_and_private() {
         io::ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn records_from_0_6_0_are_reused_and_new_ones_stay_readable_there() {
+    assert!(key(&inputs()).ends_with(r#""v":5}"#));
+    let integrity = Integrity::from_sha512_bytes([9; 64]);
+    let old = GitRecord {
+        integrity,
+        warnings: Vec::new(),
+    };
+    assert_eq!(GitRecord::parse(&integrity.to_sri()), Some(old));
+
+    let warning = ["gitignore-fallback", "No .npmignore file found"].map(str::to_owned);
+    let new = GitRecord {
+        integrity,
+        warnings: vec![warning.to_vec()],
+    };
+    let rendered = new.render().unwrap();
+    assert_eq!(Integrity::parse(&rendered).unwrap(), integrity);
+    assert_eq!(GitRecord::parse(&rendered), Some(new));
+}

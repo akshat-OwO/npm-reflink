@@ -51,7 +51,7 @@ impl GitSessionRun {
 
 #[test]
 fn git_session_continues_one_run_through_keys_and_probe() {
-    use npm_reflink_core::git_cache::{GitKey, GitKeyInputs, GitMemo};
+    use npm_reflink_core::git_cache::{GitKey, GitKeyInputs, GitMemo, GitRecord};
 
     let Some((node, npm_dir)) = detect_active_npm_runtime() else {
         return;
@@ -91,7 +91,12 @@ fn git_session_continues_one_run_through_keys_and_probe() {
     recorded.source = Some(npm_reflink_core::git_cache::GitSource::Tarball);
     let memo = GitMemo::new(&store);
     let secret = memo.secret_or_create().unwrap();
-    memo.put(&GitKey::new(&recorded, &secret).unwrap(), &integrity)
+    let pack_warnings = json!([["gitignore-fallback", "No .npmignore file found"]]);
+    let record = GitRecord {
+        integrity,
+        warnings: serde_json::from_value(pack_warnings.clone()).unwrap(),
+    };
+    memo.put(&GitKey::new(&recorded, &secret).unwrap(), &record)
         .unwrap();
     let keys = |source: Option<&str>| {
         let mut node = json!({ "key": key, "hosted": true });
@@ -175,6 +180,7 @@ fn git_session_continues_one_run_through_keys_and_probe() {
     let done = run.answer();
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(done["added"], 1, "{done}");
+    assert_eq!(done["packWarnings"], pack_warnings, "{done}");
     run.end();
     assert_eq!(
         fs::read_to_string(project.join("node_modules/my-git-pkg/package.json")).unwrap(),
@@ -219,7 +225,7 @@ fn git_session_continues_one_run_through_keys_and_probe() {
     let cold_memo = GitMemo::new(&cold_store);
     let cold_secret = cold_memo.secret_or_create().unwrap();
     cold_memo
-        .put(&GitKey::new(&recorded, &cold_secret).unwrap(), &integrity)
+        .put(&GitKey::new(&recorded, &cold_secret).unwrap(), &record)
         .unwrap();
     run.send(&keys(Some("tarball")));
     let done = run.answer();
@@ -236,7 +242,7 @@ fn git_session_continues_one_run_through_keys_and_probe() {
     let gone_memo = GitMemo::new(&gone_store);
     let gone_secret = gone_memo.secret_or_create().unwrap();
     gone_memo
-        .put(&GitKey::new(&recorded, &gone_secret).unwrap(), &integrity)
+        .put(&GitKey::new(&recorded, &gone_secret).unwrap(), &record)
         .unwrap();
     let mut cmd = fast_path_cli_cmd(
         &project,

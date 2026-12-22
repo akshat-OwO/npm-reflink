@@ -10,6 +10,7 @@ fast-path-install/integrity.cjs
 config/npm-config.cjs
 worker/client.cjs
 store-trees/trees-aside.cjs
+fast-path-prefetch/pack-warnings.cjs
 fast-path-prefetch/download.cjs
 build-cache/key.cjs
 build-cache/extract-hook-build.cjs

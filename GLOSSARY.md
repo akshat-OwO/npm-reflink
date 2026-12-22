@@ -49,7 +49,7 @@ The record in the Package Store of what version selection reads from a packument
 _Avoid_: packument cache, metadata cache, packument digest
 
 **Git Memo**:
-The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
+The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, and of the `gitignore-fallback` warning npm printed while packing it, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
 _Avoid_: git cache, prepared cache, git index
 
 **Built Store Entry**:

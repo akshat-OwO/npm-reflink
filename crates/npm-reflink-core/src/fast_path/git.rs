@@ -17,7 +17,7 @@ use crate::{
         result::{FastPathError, FastPathResult},
         scripts::PlannedScript,
     },
-    git_cache::{GitKeyInputs, GitMemo, GitSource},
+    git_cache::{GitKeyInputs, GitMemo, GitRecord, GitSource, PackWarning},
     lockfile::Lockfile,
     store::{Integrity, Store},
     umask::Umask,
@@ -85,7 +85,7 @@ pub(crate) enum GitResolution {
 
 #[derive(Default)]
 pub(crate) struct GitKeyed {
-    pub(crate) found: Vec<(usize, Integrity)>,
+    pub(crate) found: Vec<(usize, GitRecord)>,
     pub(crate) probes: Vec<GitProbeRequest>,
     pub(crate) candidates: Vec<Integrity>,
     pub(crate) prepare: Vec<usize>,
@@ -171,16 +171,16 @@ pub(crate) fn resolve_git_nodes(
             (true, Some(GitSource::Clone)) => &[GitSource::Clone],
             (true, None) => &GitSource::ALL,
         };
-        let mut recorded: Vec<(GitSource, Integrity)> = Vec::new();
+        let mut recorded: Vec<(GitSource, GitRecord)> = Vec::new();
         for &source in sources {
             let mut inputs = input.key.clone();
             inputs.source = Some(source);
             match inputs.prepare() {
                 Ok(prepared) => {
                     if let Some(secret) = &secret
-                        && let Some(integrity) = memo.get(&prepared.key(secret))
+                        && let Some(record) = memo.get(&prepared.key(secret))
                     {
-                        recorded.push((source, integrity));
+                        recorded.push((source, record));
                     }
                 }
                 Err(err) => return key_reason(&err.to_string()),
@@ -203,16 +203,20 @@ pub(crate) fn resolve_git_nodes(
             });
             keyed
                 .candidates
-                .extend(recorded.into_iter().map(|(_, integrity)| integrity));
-        } else if let Some((_, integrity)) = recorded.into_iter().next() {
-            keyed.found.push((i, integrity));
+                .extend(recorded.into_iter().map(|(_, record)| record.integrity));
+        } else if let Some((_, record)) = recorded.into_iter().next() {
+            keyed.found.push((i, record));
         }
     }
     GitResolution::Keyed(keyed)
 }
 
-pub(crate) fn resolve_found_git_nodes(plan: &mut Plan, found: &[(usize, Integrity)]) {
-    for &(i, integrity) in found {
+pub(crate) fn resolve_found_git_nodes(
+    plan: &mut Plan,
+    found: Vec<(usize, GitRecord)>,
+) -> Vec<PackWarning> {
+    let mut pack_warnings = Vec::new();
+    for (i, record) in found {
         let Some(node) = plan.nodes.get_mut(i) else {
             continue;
         };
@@ -223,15 +227,17 @@ pub(crate) fn resolve_found_git_nodes(plan: &mut Plan, found: &[(usize, Integrit
         } = &node.kind
         {
             node.kind = PlannedNodeKind::Package {
-                integrity: integrity.to_sri(),
+                integrity: record.integrity.to_sri(),
                 resolved: Some(resolved.clone()),
                 derived: Some(DerivedIntegrity {
                     lockfile: lockfile.clone(),
                     sha1: None,
                 }),
             };
+            pack_warnings.extend(record.warnings);
         }
     }
+    pack_warnings
 }
 
 pub(crate) fn unresolved_git_node(path: &str) -> FastPathError {
