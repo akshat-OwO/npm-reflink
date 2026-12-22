@@ -66,7 +66,11 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
       log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,
     });
     const failure = inconclusive(run) ?? sandbox.lowDisk();
-    if (!failure) return run;
+    if (!failure) {
+      // A tree npm was still writing can't serve as the reference, in the first run or the repeat.
+      if (run.exit === 'timeout' && !side.hook) throw new Skip('plain npm timed out');
+      return run;
+    }
     if (attempt === TRIES) {
       throw new Skip(`no result from ${side.hook ? 'npm-reflink' : 'plain npm'}: ${failure}`);
     }
@@ -76,7 +80,6 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
 
 async function compareScenario(sandbox, project, scenario, options) {
   const plain = await install(sandbox, project, scenario, PLAIN, options);
-  if (plain.exit === 'timeout') throw new Skip('plain npm timed out');
   const reflink = await install(sandbox, project, scenario, REFLINK, options);
   const taken = installPath(reflink.stderr);
   const { found, hardlinkReadonly } = compareRuns(plain, reflink, sandbox.workDir);

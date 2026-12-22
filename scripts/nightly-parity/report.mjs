@@ -26,7 +26,7 @@ const LABELS = ['bug', 'needs-triage'];
 const BOT = 'github-actions[bot]';
 const STATE_START = '<!-- nightly-parity-state ';
 // GitHub rejects bodies over 65,536 characters.
-const MAX_BODY = 60_000;
+const MAX_BODY = 65_000;
 const LINES_PER_PROJECT = 5;
 
 /** Reads project files. Entries that aren't a corpus project are ignored. */
@@ -146,6 +146,7 @@ export function renderSummary(results, missing) {
   return `${out.join('\n')}\n`;
 }
 
+const shortSha = (commit) => commit.slice(0, 7);
 const npmMajor = (npm) => npm.split('.')[0];
 const keyOf = ({ id, npm }) => `${id} npm ${npmMajor(npm)}`;
 
@@ -154,7 +155,7 @@ const keyOf = ({ id, npm }) => `${id} npm ${npmMajor(npm)}`;
  * stays open until the same project and npm major match again. A skipped project proves nothing.
  */
 export function mergeState(previous, results, corpus, now) {
-  const commits = new Map(corpus.map(({ id, commit }) => [id, commit]));
+  const commits = new Map(corpus.map(({ id, commit }) => [id, shortSha(commit)]));
   const newest = Math.max(0, ...results.map(({ versions }) => Number(npmMajor(versions.npm))));
   // `latest` has moved past this major, and the rotation doesn't name it.
   const retired = (npm) => Number(npmMajor(npm)) < newest && !ROTATION.includes(npmMajor(npm));
@@ -164,7 +165,7 @@ export function mergeState(previous, results, corpus, now) {
     if (commits.get(entry.id) === entry.commit && !retired(entry.npm)) state.set(keyOf(entry), entry);
   }
   for (const { id, commit, versions, status, scenarios } of results) {
-    const entry = { id, commit, npm: versions.npm };
+    const entry = { id, commit: shortSha(commit), npm: versions.npm };
     if (status === 'identical') {
       state.delete(keyOf(entry));
     } else if (status === 'different') {
@@ -181,14 +182,45 @@ export function mergeState(previous, results, corpus, now) {
   };
 }
 
-/** The issue body: every open difference, and the same data for the next night to read. */
+/**
+ * What the next night reads: every open difference in a compact form, and the lines of the first
+ * `detailed` ones.
+ */
+function encodeState(state, detailed) {
+  const open = {};
+  for (const { npm, id, commit, since, seen } of state) {
+    (open[npm] ??= {})[id] = [commit, since, seen].join(' ').replaceAll('-', '');
+  }
+  const lines = Object.fromEntries(state.slice(0, detailed).map((e) => [keyOf(e), e.lines]));
+  // An HTML comment ends at `-->`, so the JSON must not contain it.
+  return JSON.stringify({ open, lines }).replace(/[<>]/g, (c) =>
+    c === '<' ? '\\u003c' : '\\u003e',
+  );
+}
+
+/** The state an issue body carries. Throws when someone's edit broke it. */
+export function parseState(body) {
+  const start = body.indexOf(STATE_START);
+  const end = body.indexOf(' -->', start);
+  if (start === -1 || end === -1) throw new Error('the issue has no state comment');
+  const { open, lines } = JSON.parse(body.slice(start + STATE_START.length, end));
+  const date = (text) => text.replace(/^(\d{4})(\d\d)(\d\d)$/, '$1-$2-$3');
+  return Object.entries(open).flatMap(([npm, projects]) =>
+    Object.entries(projects).map(([id, text]) => {
+      const [commit, since, seen] = text.split(' ');
+      const entry = { id, commit, npm, since: date(since), seen: date(seen) };
+      return { ...entry, lines: lines[keyOf(entry)] ?? [] };
+    }),
+  );
+}
+
+/**
+ * The issue body. When it gets too long, it drops the lines of the last projects first and then
+ * their rows, but the state always names every open difference.
+ */
 export function renderIssue(state, corpus, runUrl) {
   const projects = new Map(corpus.map((project) => [project.id, project]));
   const render = (listed, detailed) => {
-    const kept = state.slice(0, listed).map((e, i) => (i < detailed ? e : { ...e, lines: [] }));
-    const unlisted = state.length - kept.length;
-    // HTML comments end at `-->`, so the JSON must not contain it.
-    const json = JSON.stringify(kept).replace(/[<>]/g, (c) => (c === '<' ? '\\u003c' : '\\u003e'));
     const out = [
       '`npm ci` or `npm install` with npm-reflink ended differently from plain npm on these public projects. Plain npm gave the same result twice each time.',
       '',
@@ -198,31 +230,32 @@ export function renderIssue(state, corpus, runUrl) {
       '',
       '| Project | npm | Since | Last seen |',
       '| --- | --- | --- | --- |',
-      ...kept.map((e) => `| ${link(projects.get(e.id))} | ${code(e.npm)} | ${e.since} | ${e.seen} |`),
     ];
-    if (unlisted > 0) out.push('', `${unlisted} more didn't fit. See the summary of the last run.`);
-    for (const entry of kept) {
+    for (const { id, npm, since, seen } of state.slice(0, listed)) {
+      out.push(`| ${link(projects.get(id))} | ${code(npm)} | ${since} | ${seen} |`);
+    }
+    if (listed < state.length) {
+      out.push('', `${state.length - listed} more didn't fit. See the summaries of the last runs.`);
+    }
+    for (const entry of state.slice(0, detailed)) {
       if (entry.lines.length === 0) continue;
       out.push('', `### ${entry.id}, npm ${oneLine(entry.npm, 30)}`, '');
       out.push(...fence(entry.lines), '', ...fence([reproduce(entry)]));
     }
-    return `${out.join('\n')}\n\n${STATE_START}${json} -->\n`;
+    return `${out.join('\n')}\n\n${STATE_START}${encodeState(state, detailed)} -->\n`;
   };
-  let listed = state.length;
-  let detailed = state.length;
-  while (listed > 0 && render(listed, detailed).length > MAX_BODY) {
-    if (detailed > 0) detailed -= 1;
-    else listed -= 1;
-  }
+  const most = (fits) => {
+    let [low, high] = [0, state.length];
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits(middle)) low = middle;
+      else high = middle - 1;
+    }
+    return low;
+  };
+  const listed = most((n) => render(n, 0).length <= MAX_BODY);
+  const detailed = most((n) => render(listed, n).length <= MAX_BODY);
   return render(listed, detailed);
-}
-
-/** The state an issue body carries. Throws when someone's edit broke it. */
-export function parseState(body) {
-  const start = body.indexOf(STATE_START);
-  const end = body.indexOf(' -->', start);
-  if (start === -1 || end === -1) throw new Error('the issue has no state comment');
-  return JSON.parse(body.slice(start + STATE_START.length, end));
 }
 
 async function github(method, route, body) {

@@ -162,11 +162,15 @@ export class Sandbox {
     return null;
   }
 
-  /** Deletes paths in the work directory, including read-only Store Entries. */
+  /**
+   * Deletes paths in the work directory. Read-only folders of Store Entries become writable first.
+   * Files keep their modes: a checkout's files can be hardlinks to a store that stays.
+   */
   async remove(...names) {
     const targets = names.map((name) => path.join(this.workDir, name)).filter((p) => fs.existsSync(p));
     if (targets.length === 0) return;
-    await run('chmod', ['-R', 'u+rwX', ...targets], {
+    const writable = ['-type', 'd', '-exec', 'chmod', 'u+rwx', '{}', '+'];
+    await run('find', [...targets, ...writable], {
       cwd: this.workDir,
       env: this.baseEnv(),
       stdout: path.join(this.logs, 'remove.stdout'),

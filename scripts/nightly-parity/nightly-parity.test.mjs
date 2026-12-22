@@ -2,11 +2,15 @@
 // published. Run: node --test scripts/nightly-parity/nightly-parity.test.mjs
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { compareRuns, inconclusive, installPath, normalizeOutput, settle } from './compare.mjs';
 import { readCorpus, shardOf } from './corpus.mjs';
 import { planShards } from './plan.mjs';
 import { mergeState, parseState, renderIssue, renderSummary, updateIssue } from './report.mjs';
+import { Sandbox } from './sandbox.mjs';
 
 const WORK = '/work';
 const HASH = 'a'.repeat(64);
@@ -195,14 +199,42 @@ test('an issue body carries its state and cannot be broken by project text', () 
   assert.equal(body.split('```').length % 2, 1, 'every fence is closed');
   assert.ok(body.includes('node scripts/nightly-parity/run.mjs --npm 10.9.0 --project o/a'));
   for (const text of [body, renderSummary(results, [])]) assert.doesNotMatch(text, /[\u001b‮]/);
+});
 
-  const many = Array.from({ length: 300 }, (_, i) => ({ ...CORPUS[0], id: `o/${i}`, repo: `o/${i}` }));
-  const full = many.map((project) => ({ ...results[0], ...project, scenarios: [{ ...results[0].scenarios[0], differences: [{ kind: 'exit', text: 'y'.repeat(500) }] }] }));
-  const large = mergeState([], full, many, '2026-01-02').state;
-  const long = renderIssue(large, many, 'https://run');
-  assert.ok(long.length <= 65_536);
-  const listed = parseState(long).length;
-  assert.ok(listed > 100 && long.includes(`${300 - listed} more didn't fit`), `${listed} listed`);
+test('an issue that got too long still knows every open difference', () => {
+  const corpus = readCorpus();
+  const failing = ['10.9.11', '11.21.3', '12.2.3'].flatMap((npm) =>
+    corpus.map((project) => ({ ...result(0, 'different', npm, 'y'.repeat(500)), ...project })),
+  );
+  let state = mergeState([], failing, corpus, '2026-01-02').state;
+  const everything = keys({ state });
+  assert.equal(everything.length, corpus.length * 3);
+  for (let night = 0; night < 2; night += 1) {
+    const body = renderIssue(state, corpus, 'https://run');
+    assert.ok(body.length <= 65_536, `${body.length} characters`);
+    assert.match(body, /\d+ more didn't fit/);
+    state = mergeState(parseState(body), [], corpus, '2026-01-03').state;
+    assert.deepEqual(keys({ state }), everything);
+  }
+});
+
+test('deleting a checkout leaves the Package Store files it links to unchanged', async () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-parity-test-'));
+  const sandbox = new Sandbox({ workDir, bin: 'npm-reflink' });
+  try {
+    const stored = path.join(sandbox.workDir, 'store', 'file');
+    const locked = path.join(sandbox.checkout, 'locked');
+    for (const dir of [path.dirname(stored), locked]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(stored, 'x');
+    fs.linkSync(stored, path.join(locked, 'file'));
+    fs.chmodSync(stored, 0o454);
+    fs.chmodSync(locked, 0o555);
+    await sandbox.remove('project');
+    assert.equal(fs.existsSync(sandbox.checkout), false);
+    assert.equal((fs.statSync(stored).mode & 0o777).toString(8), '454');
+  } finally {
+    await sandbox.remove('.');
+  }
 });
 
 test('opens one issue, updates it, and closes it when nothing is left', async () => {
