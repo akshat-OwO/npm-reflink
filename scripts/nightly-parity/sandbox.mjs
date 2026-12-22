@@ -57,22 +57,37 @@ function run(command, args, { cwd, env, stdout, stderr, timeoutMs }) {
   });
 }
 
-/** Mode, owner, size and mtime of every file in the Store Entries of a Package Store. */
+/** `read()`, or `missing` when the path is gone. */
+function unlessGone(read, missing) {
+  try {
+    return read();
+  } catch (error) {
+    if (error.code === 'ENOENT') return missing;
+    throw error;
+  }
+}
+
+/**
+ * Mode, owner, size and mtime of every file in the Store Entries of a Package Store. After npm
+ * exits, npm-reflink can still be writing or deleting an entry it hasn't published.
+ */
 function storeFiles(store) {
   const files = new Map();
   const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of unlessGone(() => fs.readdirSync(dir, { withFileTypes: true }), [])) {
       const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(file);
-      else if (entry.isFile()) {
-        const { mode, uid, gid, size, mtimeMs } = fs.lstatSync(file);
+      if (entry.isDirectory()) {
+        if (!entry.name.startsWith('.tmp-')) walk(file);
+      } else if (entry.isFile()) {
+        const stat = unlessGone(() => fs.lstatSync(file), null);
+        if (!stat) continue;
+        const { mode, uid, gid, size, mtimeMs } = stat;
         files.set(file, [(mode & 0o7777).toString(8), uid, gid, size, mtimeMs].join(' '));
       }
     }
   };
   for (const entries of ['packages', 'writable-packages']) {
-    const dir = path.join(store, 'v2', entries);
-    if (fs.existsSync(dir)) walk(dir);
+    walk(path.join(store, 'v2', entries));
   }
   return files;
 }

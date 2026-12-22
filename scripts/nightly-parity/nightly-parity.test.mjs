@@ -235,6 +235,12 @@ test('deleting a checkout leaves the Package Store files it links to unchanged',
     sandbox.checkStore(store);
     assert.equal(fs.existsSync(sandbox.checkout), false);
     assert.equal((fs.statSync(stored).mode & 0o777).toString(8), '454');
+    const unpublished = path.join(store, 'v2', 'packages', 'aa', '.tmp-1', 'file');
+    fs.mkdirSync(path.dirname(unpublished));
+    fs.writeFileSync(unpublished, 'x');
+    sandbox.recordStore(store);
+    fs.writeFileSync(unpublished, 'longer');
+    sandbox.checkStore(store);
     for (const change of [() => fs.chmodSync(stored, 0o654), () => fs.utimesSync(stored, 1, 1)]) {
       sandbox.recordStore(store);
       change();
