@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt, fs, io,
     path::{Component, Path, PathBuf},
@@ -100,6 +100,7 @@ pub struct Store {
     copier: Arc<dyn TreeCopier>,
     writable_entries: Arc<OnceLock<bool>>,
     git_memo_integrities: Arc<OnceLock<BTreeSet<Integrity>>>,
+    checks: Arc<Checks>,
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
 
@@ -124,6 +125,7 @@ impl Store {
             copier,
             writable_entries: Arc::default(),
             git_memo_integrities: Arc::default(),
+            checks: Arc::default(),
             held_read_lock: Arc::default(),
         }
     }
@@ -203,7 +205,20 @@ mod lookup;
 use lookup::is_real_dir;
 
 mod ingest;
-use ingest::Phase;
+use ingest::{Phase, StagedContents};
+
+mod record;
+use record::Found;
+pub use record::{
+    ContentHash, ContentHashes, Damage, DamageKind, ENTRY_RECORD_EXTENSION, EntryRecord, Mtime,
+    Provenance, RecordState, RecordedNode, RecordedPath,
+};
+
+mod settle;
+
+mod repair;
+use repair::Checks;
+pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, package_id};
 
 mod trash;
 pub use trash::TrashBatch;

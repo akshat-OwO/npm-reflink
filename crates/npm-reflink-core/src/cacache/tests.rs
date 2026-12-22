@@ -649,10 +649,13 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     let ok_integrity = env.put_blob(&ok_tgz);
     let blob_path = env.bridge.content_path(&ok_integrity);
     let file = fs::File::open(&blob_path).unwrap();
-    let entry = env
+    let BridgeOutcome::Bridged(entry) = env
         .bridge
-        .ingest_verified_stream(ok_integrity, file, ok_tgz.len() as u64, &blob_path)
-        .unwrap();
+        .ensure_stream(&ok_integrity, file, &blob_path)
+        .unwrap()
+    else {
+        panic!("a streamed tarball must be ingested");
+    };
     assert_eq!(
         fs::read_to_string(entry.path().join("index.js")).unwrap(),
         "streamed-ok\n"
@@ -662,7 +665,7 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     let file = fs::File::open(&blob_path).unwrap();
     let err = env
         .bridge
-        .ingest_verified_stream(wrong_integrity, file, ok_tgz.len() as u64, &blob_path)
+        .ensure_stream(&wrong_integrity, file, &blob_path)
         .unwrap_err();
     assert!(
         matches!(err, CacacheError::IntegrityMismatch { .. }),

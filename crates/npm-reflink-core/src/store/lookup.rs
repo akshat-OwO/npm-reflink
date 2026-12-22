@@ -8,6 +8,10 @@ impl Store {
     }
 
     pub(super) fn lookup_kind(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
+        self.sound(self.find(integrity, kind)?)
+    }
+
+    pub(super) fn find(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
         self.lookup_in(integrity, kind, kind.dir_name())
     }
 
@@ -74,7 +78,8 @@ impl Store {
                     src: legacy.path.clone(),
                     dst: staging.to_path_buf(),
                     source,
-                })
+                })?;
+            Ok(StagedContents::Unknown)
         })
         .ok()
     }

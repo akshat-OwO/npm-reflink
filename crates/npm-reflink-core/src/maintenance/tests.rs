@@ -249,8 +249,7 @@ fn retire_entry_restores_touched_entry_and_reseals_it() {
         }
 
         let shard = entry.path().parent().unwrap();
-        let shard_entries: Vec<_> = fs::read_dir(shard).unwrap().collect();
-        assert_eq!(shard_entries.len(), 1);
+        assert_eq!(sorted_real_dirs(shard).unwrap().len(), 1);
 
         set_mtime(entry.path(), old_time);
         let tombstone = retire_entry(&info, cutoff).unwrap().unwrap();

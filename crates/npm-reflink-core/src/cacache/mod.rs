@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 use tar::{Archive, EntryType};
 use thiserror::Error;
 
-use crate::store::{Integrity, Store, StoreEntry, StoreError};
+use crate::store::{ContentHash, ContentHashes, Integrity, Store, StoreEntry, StoreError};
 
 pub const NPM_CONFIG_CACHE_ENV: &str = "npm_config_cache";
 
@@ -134,6 +134,12 @@ pub use content::{
     VerifiedContent, hash_blob, read_verified_content, read_verified_content_status,
 };
 use content::{hex_lower, verify_digest_bytes, verify_digest_stream};
+
+mod blob;
+use blob::VerifiedBlob;
+
+mod settle;
+pub use settle::{UnsettledEntries, parse_unsettled};
 
 mod bridge;
 pub use bridge::CacacheBridge;

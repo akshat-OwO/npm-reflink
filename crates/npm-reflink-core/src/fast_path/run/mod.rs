@@ -4,14 +4,16 @@ use crate::{
     eligibility::{InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
+        in_place::InPlace,
         materializer::PackageMaterializer,
         options::{FastPathOptions, PhaseTimings},
         prefetch_session::EarlyStaging,
         result::{FastPathError, FastPathResult, FastPathStatus},
-        store_access::open_store,
+        store_access::{open_cacache_bridge, open_store},
     },
     lockfile::ProjectManifests,
     policy::Policy,
+    store::Store,
 };
 
 mod commit;
@@ -82,13 +84,28 @@ pub(crate) fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
     session: Option<&mut dyn GitSession>,
-    mut early: Option<&mut EarlyStaging<'_>>,
+    early: Option<&mut EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let mut ctx = proceed!(plan::evaluate(opts, materializer, early.as_deref())?);
     let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
-    let mut in_place = proceed!(plan::noop_or_in_place(&mut ctx, &required_nm_roots)?);
+    let in_place = proceed!(plan::noop_or_in_place(&mut ctx, &required_nm_roots)?);
 
     let store = open_store(opts, materializer.tree_copier())?;
+    let bridge = open_cacache_bridge(store.clone(), opts, &ctx.config).ok();
+    let mut result = install_from_store(ctx, &store, &required_nm_roots, in_place, session, early)?;
+    result.repaired = store.take_repairs();
+    result.unsettled = bridge.and_then(|bridge| bridge.take_unsettled());
+    Ok(result)
+}
+
+fn install_from_store(
+    mut ctx: RunCtx<'_>,
+    store: &Store,
+    required_nm_roots: &BTreeSet<String>,
+    mut in_place: Option<InPlace>,
+    session: Option<&mut dyn GitSession>,
+    mut early: Option<&mut EarlyStaging<'_>>,
+) -> Result<FastPathResult, FastPathError> {
     let rounds::Ensured {
         entries,
         git_locations,
@@ -96,8 +113,8 @@ pub(crate) fn run_fast_path_inner(
         bridge,
     } = proceed!(rounds::ensure_store_entries(
         &mut ctx,
-        &store,
-        &required_nm_roots,
+        store,
+        required_nm_roots,
         in_place.is_none(),
         session,
         early.as_deref_mut(),
@@ -108,7 +125,7 @@ pub(crate) fn run_fast_path_inner(
         &mut ctx,
         &mut in_place,
         &entries,
-        &store,
+        store,
         &git_locations,
         bridge.as_ref(),
     )?);
@@ -120,7 +137,7 @@ pub(crate) fn run_fast_path_inner(
             &resolved_scripts,
             &manifest_bins,
             entries,
-            &store,
+            store,
         );
     }
 
@@ -131,7 +148,7 @@ pub(crate) fn run_fast_path_inner(
             .as_ref()
             .is_none_or(|linked| linked.workspaces.is_empty())
     {
-        return stage::publish_empty_plan(&mut ctx, &store, &required_nm_roots);
+        return stage::publish_empty_plan(&mut ctx, store, required_nm_roots);
     }
 
     let stage::Staged {
@@ -142,8 +159,8 @@ pub(crate) fn run_fast_path_inner(
         &mut ctx,
         early,
         entries,
-        &store,
-        &required_nm_roots,
+        store,
+        required_nm_roots,
         &resolved_scripts,
         &manifest_bins,
     )?;
@@ -151,14 +168,14 @@ pub(crate) fn run_fast_path_inner(
     let published = proceed!(commit::commit_publication(
         &mut ctx,
         &mut staging_guard,
-        &store,
-        &required_nm_roots,
+        store,
+        required_nm_roots,
         staged_hidden_path.as_deref(),
     )?);
 
     Ok(commit::finish(
         &mut ctx,
-        &store,
+        store,
         &entries,
         resolved_scripts,
         published,

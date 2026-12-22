@@ -71,65 +71,13 @@ impl CacacheBridge {
         integrity: &Integrity,
         blob_path: &Path,
     ) -> Result<Option<StoreEntry>, CacacheError> {
-        let blob_path = blob_path.to_path_buf();
-        let mut file = match open_content_blob(&blob_path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(source) => {
-                return Err(CacacheError::ReadContent {
-                    integrity: *integrity,
-                    path: blob_path,
-                    source,
-                });
-            }
+        let Some(blob) = VerifiedBlob::open(*integrity, blob_path)? else {
+            return Ok(None);
         };
-
-        let meta = file
-            .metadata()
-            .map_err(|source| CacacheError::ReadContent {
-                integrity: *integrity,
-                path: blob_path.clone(),
-                source,
-            })?;
-
-        if !meta.is_file() {
-            return Err(CacacheError::ReadContent {
-                integrity: *integrity,
-                path: blob_path,
-                source: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "cacache content path is not a regular file",
-                ),
-            });
-        }
-
-        let file_len = meta.len();
-        if file_len <= IN_MEMORY_VERIFY_LIMIT {
-            let mut bytes = Vec::with_capacity(file_len as usize);
-            file.read_to_end(&mut bytes)
-                .map_err(|source| CacacheError::ReadContent {
-                    integrity: *integrity,
-                    path: blob_path.clone(),
-                    source,
-                })?;
-
-            verify_digest_bytes(&bytes, *integrity, &blob_path)?;
-
-            self.ingest_verified_bytes(*integrity, &bytes).map(Some)
-        } else {
-            let compressed_len = verify_digest_stream(&mut file, *integrity, &blob_path)?;
-            file.seek(SeekFrom::Start(0))
-                .map_err(|source| CacacheError::ReadContent {
-                    integrity: *integrity,
-                    path: blob_path.clone(),
-                    source,
-                })?;
-
-            self.ingest_verified_stream(*integrity, file, compressed_len, &blob_path)
-                .map(Some)
-        }
+        self.ingest_unpacked(*integrity, |staging, hashes| {
+            blob.unpack(staging, *integrity, hashes)
+        })
+        .map(Some)
     }
 
     pub fn ensure_all(&self, integrities: &[Integrity]) -> Result<Report, CacacheError> {
@@ -178,8 +126,10 @@ impl CacacheBridge {
         if let Some(entry) = self.store.lookup(integrity) {
             return Ok(BridgeOutcome::Hit(entry));
         }
-        self.ingest_verified_bytes(*integrity, bytes)
-            .map(BridgeOutcome::Bridged)
+        self.ingest_unpacked(*integrity, |staging, hashes| {
+            extract_archive_bytes(bytes, staging, *integrity, hashes)
+        })
+        .map(BridgeOutcome::Bridged)
     }
 
     pub fn ensure_stream<R: Read>(
@@ -191,61 +141,25 @@ impl CacacheBridge {
         if let Some(entry) = self.store.lookup(integrity) {
             return Ok(BridgeOutcome::Hit(entry));
         }
-        let mut extract_err: Option<CacacheError> = None;
-        let res = self.store.ingest_with(integrity, |staging| {
-            match extract_archive_reader(reader, None, staging, *integrity, source) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    extract_err = Some(err);
-                    Err(io::Error::other("tarball extraction failed"))
-                }
-            }
-        });
-        if let Some(err) = extract_err {
-            return Err(err);
-        }
-        res.map(BridgeOutcome::Bridged).map_err(CacacheError::from)
+        self.ingest_unpacked(*integrity, |staging, hashes| {
+            extract_archive_reader(reader, None, staging, *integrity, source, hashes)
+        })
+        .map(BridgeOutcome::Bridged)
     }
 
-    fn ingest_verified_bytes(
+    fn ingest_unpacked(
         &self,
         integrity: Integrity,
-        bytes: &[u8],
+        unpack: impl FnOnce(&Path, &mut ContentHashes) -> Result<(), CacacheError>,
     ) -> Result<StoreEntry, CacacheError> {
-        let mut extract_err: Option<CacacheError> = None;
-        let res = self.store.ingest_with(&integrity, |staging| {
-            match extract_archive_bytes(bytes, staging, integrity) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    extract_err = Some(err);
-                    Err(io::Error::other("cacache extraction failed"))
-                }
-            }
+        let mut unpack_err: Option<CacacheError> = None;
+        let res = self.store.ingest_hashed(&integrity, |staging, hashes| {
+            unpack(staging, hashes).map_err(|err| {
+                unpack_err = Some(err);
+                io::Error::other("tarball extraction failed")
+            })
         });
-        if let Some(err) = extract_err {
-            return Err(err);
-        }
-        res.map_err(CacacheError::from)
-    }
-
-    pub(super) fn ingest_verified_stream(
-        &self,
-        integrity: Integrity,
-        file: fs::File,
-        compressed_len: u64,
-        blob_path: &Path,
-    ) -> Result<StoreEntry, CacacheError> {
-        let mut extract_err: Option<CacacheError> = None;
-        let res = self.store.ingest_with(&integrity, |staging| {
-            match extract_archive_stream(file, compressed_len, staging, integrity, blob_path) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    extract_err = Some(err);
-                    Err(io::Error::other("cacache extraction failed"))
-                }
-            }
-        });
-        if let Some(err) = extract_err {
+        if let Some(err) = unpack_err {
             return Err(err);
         }
         res.map_err(CacacheError::from)

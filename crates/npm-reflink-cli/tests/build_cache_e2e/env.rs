@@ -191,7 +191,7 @@ impl Env {
                 }
                 for entry in fs::read_dir(shard.path()).unwrap() {
                     let rest = entry.unwrap().file_name().into_string().unwrap();
-                    if rest.starts_with('.') {
+                    if rest.contains('.') {
                         continue;
                     }
                     let hex = format!("{prefix}{rest}");

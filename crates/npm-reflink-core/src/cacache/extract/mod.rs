@@ -96,6 +96,7 @@ pub(super) fn extract_archive_bytes(
     bytes: &[u8],
     staging: &Path,
     integrity: Integrity,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
     if bytes.is_empty() {
         return Err(CacacheError::InvalidArchive {
@@ -120,11 +121,11 @@ pub(super) fn extract_archive_bytes(
     if bytes.starts_with(&GZIP_MAGIC) {
         let decoder = MultiGzDecoder::new(bytes);
         let guarded = GuardedReader::new(decoder, compressed_len);
-        let remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_and_verify_non_empty(remaining, integrity)?;
     } else {
         let guarded = GuardedReader::new(bytes, compressed_len);
-        let remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_and_verify_non_empty(remaining, integrity)?;
     }
     Ok(())
@@ -136,8 +137,16 @@ pub(super) fn extract_archive_stream(
     staging: &Path,
     integrity: Integrity,
     blob_path: &Path,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
-    extract_archive_reader(file, Some(compressed_len), staging, integrity, blob_path)
+    extract_archive_reader(
+        file,
+        Some(compressed_len),
+        staging,
+        integrity,
+        blob_path,
+        hashes,
+    )
 }
 
 pub(super) fn extract_archive_reader<R: Read>(
@@ -146,6 +155,7 @@ pub(super) fn extract_archive_reader<R: Read>(
     staging: &Path,
     integrity: Integrity,
     source: &Path,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
     let mut magic = [0u8; 2];
     let mut got = 0;
@@ -173,7 +183,15 @@ pub(super) fn extract_archive_reader<R: Read>(
     let gzip = got == magic.len() && magic == GZIP_MAGIC;
     let head = magic.get(..got).unwrap_or_default().to_vec();
     let whole = BufReader::with_capacity(64 * 1024, io::Cursor::new(head).chain(reader));
-    extract_archive_buffered(whole, gzip, compressed_len, staging, integrity, source)
+    extract_archive_buffered(
+        whole,
+        gzip,
+        compressed_len,
+        staging,
+        integrity,
+        source,
+        hashes,
+    )
 }
 
 fn extract_archive_buffered<R: Read>(
@@ -183,6 +201,7 @@ fn extract_archive_buffered<R: Read>(
     staging: &Path,
     integrity: Integrity,
     source: &Path,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
     fs::create_dir(staging).map_err(|source| CacacheError::ExtractIo {
         integrity,
@@ -204,7 +223,7 @@ fn extract_archive_buffered<R: Read>(
     let hashing = if gzip {
         let decoder = MultiGzDecoder::new(hashing);
         let guarded = GuardedReader::with(decoder, guard);
-        let mut remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let mut remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
             return Err(CacacheError::InvalidArchive {
@@ -225,7 +244,7 @@ fn extract_archive_buffered<R: Read>(
         hashing
     } else {
         let guarded = GuardedReader::with(hashing, guard);
-        let mut remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let mut remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
             return Err(CacacheError::InvalidArchive {

@@ -1,0 +1,96 @@
+use super::{
+    ingest::StagingGuard,
+    record::{Compared, ContentCheck, EntryRecord, scan_tree},
+    *,
+};
+use crate::fast_path::fs_identity;
+
+impl Store {
+    pub(crate) fn settle_entry(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        unpack: Option<impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>>,
+    ) -> Result<(), StoreError> {
+        let Some(entry) = self.find(integrity, kind) else {
+            return Ok(());
+        };
+        if self.entry_record(integrity, kind) != RecordState::Absent {
+            return Ok(());
+        }
+        let record_err = |source| StoreError::Record {
+            integrity: *integrity,
+            path: self.entry_record_path(integrity, kind),
+            source,
+        };
+        if let Some(unpack) = unpack
+            && self.settle_against(&entry, unpack)?
+        {
+            return Ok(());
+        }
+        scan_tree(&entry.path)
+            .and_then(|found| {
+                EntryRecord::of_tree(
+                    *integrity,
+                    Provenance::Adopted,
+                    &entry.path,
+                    found,
+                    &ContentHashes::default(),
+                )
+            })
+            .and_then(|record| self.write_entry_record(&record, kind))
+            .map_err(record_err)
+    }
+
+    fn settle_against(
+        &self,
+        entry: &StoreEntry,
+        unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+    ) -> Result<bool, StoreError> {
+        let StoreEntry {
+            integrity, kind, ..
+        } = *entry;
+        let record_err = |source| StoreError::Record {
+            integrity,
+            path: self.entry_record_path(&integrity, kind),
+            source,
+        };
+        let staging = self.unique_staging_path(&integrity, kind);
+        let mut guard = StagingGuard::new(staging.clone());
+        let mut hashes = ContentHashes::default();
+        if unpack(&staging, &mut hashes).is_err() {
+            return Ok(false);
+        }
+        let expected = self.finalize_staged(&integrity, kind, &staging, |found| {
+            EntryRecord::of_tree(integrity, Provenance::Ingested, &staging, found, &hashes)
+        })?;
+        let identity = fs_identity(&entry.path);
+        let found = scan_tree(&entry.path).map_err(record_err)?;
+        let compared = expected
+            .compare(&entry.path, &found, ContentCheck::Always)
+            .map_err(record_err)?;
+        let damage = match compared {
+            Compared::Same => {
+                self.write_entry_record(&expected, kind)
+                    .map_err(record_err)?;
+                return Ok(true);
+            }
+            Compared::SameContents(record) => {
+                self.write_entry_record(&record, kind).map_err(record_err)?;
+                return Ok(true);
+            }
+            Compared::Damaged(damage) => damage,
+        };
+        self.write_entry_record(&expected, kind)
+            .map_err(record_err)?;
+        if self.set_aside(entry, identity, &damage)
+            && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
+        {
+            guard.disarm();
+            if kind == EntryKind::ReadOnly {
+                ensure_dir_read_only(&entry.path, integrity)?;
+            }
+        }
+        Ok(true)
+    }
+}

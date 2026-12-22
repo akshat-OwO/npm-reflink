@@ -54,6 +54,7 @@ pub fn assert_store_entries_published(store: &Path) -> usize {
                 if entry
                     .file_name()
                     .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                    || entry.extension().is_some_and(|ext| ext == "record")
                 {
                     continue;
                 }
@@ -125,6 +126,7 @@ pub fn store_entry_dirs(store: &Path) -> Vec<PathBuf> {
                     if !ep
                         .file_name()
                         .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                        && ep.extension().is_none_or(|ext| ext != "record")
                     {
                         out.push(ep);
                     }

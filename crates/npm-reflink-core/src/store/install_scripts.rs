@@ -89,13 +89,13 @@ fn encode<'a>(records: impl IntoIterator<Item = (&'a Integrity, bool)>) -> Vec<u
 }
 
 #[cfg(unix)]
-fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+pub(super) fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
     use std::os::unix::fs::OpenOptionsExt as _;
     options.custom_flags(libc::O_NOFOLLOW)
 }
 
 #[cfg(not(unix))]
-fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
+pub(super) fn no_follow(options: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
     options
 }
 

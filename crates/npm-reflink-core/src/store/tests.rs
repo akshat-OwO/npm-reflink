@@ -121,8 +121,10 @@ fn concurrent_ingest_produces_one_entry_and_no_leftover_tmp() {
     assert_eq!(entry_a, entry_b);
 
     let shard_dir = entry_a.path().parent().unwrap();
-    let shard_entries: Vec<_> = fs::read_dir(shard_dir).unwrap().collect();
-    assert_eq!(shard_entries.len(), 1);
+    let entries = fs::read_dir(shard_dir)
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().is_dir());
+    assert_eq!(entries.count(), 1);
 
     assert!(staging_leftovers(&test_store.store).is_empty());
 
