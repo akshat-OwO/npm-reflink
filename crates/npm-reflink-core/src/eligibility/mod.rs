@@ -46,8 +46,8 @@ pub use install_options::{IncludeType, InstallCommand, InstallStrategy, OmitType
 use links::*;
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
-    LockfileGraph, RawEdge, build_lockfile_graph, edge_specs, is_top_node, parent_resolve_dir,
-    resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
+    LockfileGraph, MissingDependency, RawEdge, build_lockfile_graph, edge_specs, is_top_node,
+    parent_resolve_dir, resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{

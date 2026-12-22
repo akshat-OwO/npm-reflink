@@ -57,7 +57,7 @@ pub(super) fn parse_comparator_set(
         if comp.is_null_set() {
             return Some(vec![comp]);
         }
-        if !out.iter().any(|c| c.value() == comp.value()) {
+        if !out.contains(&comp) {
             out.push(comp);
         }
     }

@@ -5,11 +5,22 @@ pub(crate) struct LockfileGraph<'a> {
     pub(super) edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
     pub(super) incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
     pub(crate) raw_edges: Vec<Vec<RawEdge<'a>>>,
+    pub(crate) missing: Vec<MissingDependency<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MissingDependency<'a> {
+    pub from: usize,
+    pub location: &'a str,
+    pub name: &'a str,
+    pub spec: &'a str,
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawEdge<'a> {
     pub name: &'a str,
+    pub spec: &'a str,
     pub to: usize,
     pub dev: bool,
     pub optional: bool,
@@ -27,6 +38,7 @@ pub(crate) fn build_lockfile_graph<'a>(
     let mut ins: Vec<Vec<(&'a str, bool)>> = vec![Vec::new(); locs.len()];
     let mut specs: Vec<Vec<&'a str>> = vec![Vec::new(); locs.len()];
     let mut raw_edges: Vec<Vec<RawEdge<'a>>> = vec![Vec::new(); locs.len()];
+    let mut missing: Vec<MissingDependency<'a>> = Vec::new();
     let mut candidate = String::new();
 
     for (i, (&loc_str, entry)) in locs.iter().zip(&entries).enumerate() {
@@ -36,18 +48,28 @@ pub(crate) fn build_lockfile_graph<'a>(
         let is_top = is_top_node(loc_str, workspace_paths);
 
         for (dep_name, (spec, is_optional)) in edge_specs(entry, is_top, legacy_peer_deps) {
-            let Some(found) = resolve_raw_dep_index(&locs, loc_str, dep_name, &mut candidate)
-            else {
-                continue;
-            };
             let dev = is_top && entry.dev_dependencies.contains_key(dep_name);
             let peer = !legacy_peer_deps
                 && !dev
                 && entry.peer_dependencies.contains_key(dep_name)
                 && !entry.dependencies.contains_key(dep_name)
                 && !entry.optional_dependencies.contains_key(dep_name);
+            let Some(found) = resolve_raw_dep_index(&locs, loc_str, dep_name, &mut candidate)
+            else {
+                if !peer {
+                    missing.push(MissingDependency {
+                        from: i,
+                        location: loc_str,
+                        name: dep_name,
+                        spec,
+                        optional: is_optional,
+                    });
+                }
+                continue;
+            };
             raw_edges[i].push(RawEdge {
                 name: dep_name,
+                spec,
                 to: found,
                 dev,
                 optional: is_optional,
@@ -65,6 +87,7 @@ pub(crate) fn build_lockfile_graph<'a>(
         edges_in: by_location(&locs, ins),
         incoming_specs: by_location(&locs, specs),
         raw_edges,
+        missing,
     }
 }
 

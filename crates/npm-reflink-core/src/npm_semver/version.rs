@@ -61,6 +61,11 @@ impl Version {
         Self::new(major, minor, patch, vec![Identifier::Numeric(0)])
     }
 
+    pub(super) fn is_lowest(&self) -> bool {
+        (self.major, self.minor, self.patch) == (0, 0, 0)
+            && matches!(self.pre.as_slice(), [Identifier::Numeric(0)])
+    }
+
     pub(super) fn format(&self) -> String {
         let mut out = format!("{}.{}.{}", self.major, self.minor, self.patch);
         for (i, id) in self.pre.iter().enumerate() {

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn real_npm_invalid_peer_edges_match_npm() {
+fn real_npm_invalid_and_missing_edges_match_npm() {
     if !assert_npm_available() {
         return;
     }
@@ -30,6 +30,21 @@ fn real_npm_invalid_peer_edges_match_npm() {
             "mid",
             "1.0.0",
             serde_json::json!({ "dependencies": { "peer-host": "1.0.0" } }),
+        ),
+        pkg(
+            "needs-lib",
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "peer-lib": "1.0.0" } }),
+        ),
+        pkg(
+            "needs-newer-lib",
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "peer-lib": "^2.0.0" } }),
+        ),
+        pkg(
+            "wants-lib",
+            "1.0.0",
+            serde_json::json!({ "optionalDependencies": { "peer-lib": "1.0.0" } }),
         ),
     ];
     let reg = LocalTarballRegistry::start_with(|base| {
@@ -64,7 +79,12 @@ fn real_npm_invalid_peer_edges_match_npm() {
             "resolved": reg.url(&format!("/{name}/-/{name}-{ver}.tgz")),
             "integrity": int.to_sri(),
         });
-        for key in ["dependencies", "peerDependencies", "peerDependenciesMeta"] {
+        for key in [
+            "dependencies",
+            "optionalDependencies",
+            "peerDependencies",
+            "peerDependenciesMeta",
+        ] {
             if let Some(v) = manifest.get(key) {
                 e[key] = v.clone();
             }
@@ -94,16 +114,18 @@ fn real_npm_invalid_peer_edges_match_npm() {
             .join("\n")
     };
 
-    let cases: [(&str, serde_json::Value, &[&str], bool, &str); 5] = [
+    let cases = [
         (
             "valid",
+            "ci",
             serde_json::json!({ "peer-host-ok": "1.0.0", "peer-lib": "1.0.0" }),
-            &["peer-host-ok", "peer-lib"],
+            &["peer-host-ok", "peer-lib"][..],
             false,
             "fast-path status=done",
         ),
         (
             "direct-invalid",
+            "ci",
             serde_json::json!({ "peer-host": "1.0.0", "peer-lib": "1.0.0" }),
             &["peer-host", "peer-lib"],
             false,
@@ -111,6 +133,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
         ),
         (
             "direct-invalid",
+            "ci",
             serde_json::json!({ "peer-host": "1.0.0", "peer-lib": "1.0.0" }),
             &["peer-host", "peer-lib"],
             true,
@@ -118,6 +141,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
         ),
         (
             "transitive-invalid",
+            "ci",
             serde_json::json!({ "mid": "1.0.0", "peer-lib": "1.0.0" }),
             &["mid", "peer-host", "peer-lib"],
             false,
@@ -125,13 +149,54 @@ fn real_npm_invalid_peer_edges_match_npm() {
         ),
         (
             "missing-required",
+            "ci",
             serde_json::json!({ "peer-host-ok": "1.0.0" }),
             &["peer-host-ok"],
             false,
             "fast-path",
         ),
+        (
+            "missing-dependency",
+            "ci",
+            serde_json::json!({ "needs-lib": "1.0.0" }),
+            &["needs-lib"],
+            false,
+            "fast-path status=fallback",
+        ),
+        (
+            "missing-dependency",
+            "install",
+            serde_json::json!({ "needs-lib": "1.0.0" }),
+            &["needs-lib"],
+            false,
+            "post-resolve fast-path: status=done",
+        ),
+        (
+            "out-of-range",
+            "ci",
+            serde_json::json!({ "needs-newer-lib": "1.0.0" }),
+            &["needs-newer-lib", "peer-lib"],
+            false,
+            "fast-path status=fallback",
+        ),
+        (
+            "out-of-range",
+            "install",
+            serde_json::json!({ "needs-newer-lib": "1.0.0" }),
+            &["needs-newer-lib", "peer-lib"],
+            false,
+            "post-resolve fast-path: status=done",
+        ),
+        (
+            "missing-optional",
+            "ci",
+            serde_json::json!({ "wants-lib": "1.0.0" }),
+            &["wants-lib"],
+            false,
+            "fast-path",
+        ),
     ];
-    for (label, deps, locked, existing, expect) in &cases {
+    for (label, command, deps, locked, existing, expect) in &cases {
         let mut packages = serde_json::json!({ "": root(deps) });
         for name in *locked {
             packages[format!("node_modules/{name}")] = entry(name, "1.0.0", serde_json::json!({}));
@@ -143,7 +208,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
             "requires": true,
             "packages": packages,
         }));
-        let what = format!("{label} `npm ci` (over node_modules: {existing})");
+        let what = format!("{label} `npm {command}` (over node_modules: {existing})");
         let mut outcome = Vec::new();
         for hooked in [false, true] {
             let dir = TempDir::new().unwrap();
@@ -172,7 +237,7 @@ fn real_npm_invalid_peer_edges_match_npm() {
                 isolated_npm_cmd(proj, scratch.path(), cache.path())
             };
             let out = cmd
-                .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+                .args([command, "--ignore-scripts", "--no-audit", "--no-fund"])
                 .output()
                 .unwrap();
             let tree = nm.exists().then(|| snapshot_tree(&nm));
@@ -228,6 +293,24 @@ fn real_npm_invalid_peer_edges_match_npm() {
                     .count(),
                 1,
                 "{what}: npm's warning once: {h_stderr}"
+            ),
+            "missing-dependency" if *command == "ci" => assert!(
+                npm_text(&v.0.stderr).contains("Missing: peer-lib@1.0.0 from lock file"),
+                "{what}: expected npm to reject the lockfile"
+            ),
+            "out-of-range" if *command == "ci" => assert!(
+                npm_text(&v.0.stderr).contains(
+                    "Invalid: lock file's peer-lib@1.0.0 does not satisfy peer-lib@2.0.0"
+                ),
+                "{what}: expected npm to reject the lockfile"
+            ),
+            "missing-dependency" | "out-of-range" => {
+                assert_ne!(v.2, lock, "{what}: expected npm to repair the lockfile")
+            }
+            "missing-optional" => assert_eq!(
+                h_stderr.contains("fast-path status=done"),
+                v.0.status.success(),
+                "{what}: only a lockfile npm accepts takes the Fast-Path: {h_stderr}"
             ),
             _ => {}
         }
