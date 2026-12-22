@@ -126,6 +126,102 @@ const RULES = [
       return keys;
     },
   },
+  {
+    // `npm ci` refuses a lockfile that misses a transitive dependency. In a lockfile plain npm wrote,
+    // that can only be an optional one it couldn't fetch. The two installs share nothing after that.
+    issue: 263,
+    explains({ found, plain, reflink, path }) {
+      if (plain.exit !== 1 || reflink.exit !== 0 || path.status !== 'done') return [];
+      const missing = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): .*$/gm)].map(([line]) => line);
+      const optional = new Set(
+        Object.entries(lockedPackages(plain))
+          .filter(([location]) => location.includes('node_modules/'))
+          .flatMap(([, entry]) => Object.keys(entry.optionalDependencies ?? {})),
+      );
+      const name = (line) => /^npm error Missing: (.+)@[^@]* from lock file$/.exec(line)?.[1];
+      return missing.length > 0 && missing.every((line) => optional.has(name(line))) ? [...found.keys()] : [];
+    },
+  },
+  {
+    // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
+    // flags. npm writes the ones it also saves in package-lock.json.
+    issue: 265,
+    explains({ found, plain, path }) {
+      if (path.status !== 'noop' || !path.reason) return [];
+      const packages = lockedPackages(plain);
+      return keysOf(
+        entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
+          if (!field || !packages[location]) return false;
+          return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
+        }),
+      );
+    },
+  },
+  {
+    // After npm resolved the tree, the summary counts packages that `--omit` left out.
+    issue: 266,
+    explains({ found, plain, reflink, path, run, workDir }) {
+      if (path.status !== 'done-after-resolve' || !run.some((arg) => arg.startsWith('--omit='))) return [];
+      const summary = ({ stdout }) => {
+        const text = normalizeOutput(stdout, workDir).join('\n');
+        const [audited, funded] = [/\baudited (\d+) /, /^(\d+) packages? (?:is|are) looking for funding$/m].map((count) =>
+          Number(count.exec(text)?.[1] ?? 0),
+        );
+        const rest = text
+          .replace(/(?<=\baudited )\d+ packages?/, '')
+          .replace(/\n\d+ packages? (?:is|are) looking for funding\n {2}run `npm fund` for details\n/, '');
+        return { audited, funded, rest };
+      };
+      const [npm, ours] = [summary(plain), summary(reflink)];
+      const more = ours.audited >= npm.audited && ours.funded >= npm.funded;
+      return more && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
+    },
+  },
+  {
+    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
+    issue: 271,
+    explains({ found, plain, path }) {
+      if (!path.reason) return [];
+      const packages = lockedPackages(plain);
+      return keysOf(
+        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
+          const location = /^\["packages"\]\["([^"]+)"\]\["extraneous"\]$/.exec(at)?.[1];
+          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+        }),
+      );
+    },
+  },
+  {
+    // On npm 10, a skipped optional package keeps its bin names, so npm links nobody's.
+    issue: 272,
+    explains({ found, plain, npmMajor }) {
+      if (npmMajor !== 10) return [];
+      const packages = lockedPackages(plain);
+      const claimed = new Set(
+        [...skippedPackages(plain)].flatMap((location) => {
+          const folder = location.slice(0, location.lastIndexOf('node_modules/') + 'node_modules/'.length);
+          return Object.keys(packages[location].bin ?? {}).map((name) => `${folder}.bin/${name}`);
+        }),
+      );
+      return keysOf(
+        entriesOf(found, 'bin-links').filter(([, { text }]) => claimed.has(/^\+ l (\S+) -> /.exec(text)?.[1])),
+      );
+    },
+  },
+  {
+    // `npm ci` keeps the folder of a workspace's `node_modules` when it has nothing to put there.
+    issue: 273,
+    explains({ found, plain, run }) {
+      if (run[0] !== 'ci') return [];
+      return keysOf(
+        entriesOf(found, 'node_modules').filter(([, { text }]) => {
+          const folder = /^- d (packages\/[^/]+\/node_modules) /.exec(text)?.[1];
+          return folder !== undefined && !plain.tree.includes(` ${folder}/`);
+        }),
+      );
+    },
+  },
 ];
 
 /**

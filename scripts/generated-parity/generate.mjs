@@ -175,7 +175,8 @@ function makePackages(random) {
           if (random.chance(45)) (definition.peerDependenciesMeta ??= {})[other] = { optional: true };
         }
       }
-      if (random.chance(5)) {
+      // Rare, because `npm ci` rejects the whole project for it since npm 11.6.2.
+      if (random.chance(2)) {
         definition.optionalDependencies = { ...definition.optionalDependencies, 'not-published': '^1.0.0' };
       }
       if (random.chance(35)) definition.bin = makeBin(random);

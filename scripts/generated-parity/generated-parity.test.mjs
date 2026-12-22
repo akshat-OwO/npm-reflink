@@ -26,7 +26,7 @@ test('a seed gives the same project and tarballs on every machine', () => {
     const [name] = Object.keys(testCase.packages);
     digest.update(tarball(testCase.packages, name, Object.keys(testCase.packages[name])[0]));
   }
-  assert.equal(digest.digest('hex'), 'PINNED');
+  assert.equal(digest.digest('hex'), '8465e2a4eee510ee5627a45315a01a3bdec41f574a6cf67592210774ba99a6e6');
 });
 
 test('generated projects have everything the generator promises', () => {
@@ -143,22 +143,23 @@ test('a signature names the kind of difference, not the project', () => {
   for (const [a, b, group] of other) assert.notEqual(kind(a, group), kind(b, group), a);
 });
 
-function install({ stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}' } = {}) {
+function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}' } = {}) {
   const locks = { 'package-lock.json': JSON.stringify({ packages }), 'node_modules/.package-lock.json': hidden };
   const digest = createHash('sha256').update(hidden).digest('hex');
-  return { exit: 0, stdout, stderr, locks, tree: `f node_modules/.package-lock.json 0644 1 ${digest} links=1\n${tree}` };
+  return { exit, stdout, stderr, locks, tree: `f node_modules/.package-lock.json 0644 1 ${digest} links=1\n${tree}` };
 }
 
-function known(plain, reflink, { npmMajor = 11, status = 'done', packages = {} } = {}) {
+function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, run = ['ci'], packages = {} } = {}) {
   const { found } = compareRuns(install(plain), install(reflink), WORK);
   assert.ok(found.size > 0, 'the case has a difference');
   const { unknown, issues, diverged } = splitKnown({
     found,
     plain: install(plain),
     reflink: install(reflink),
-    path: { status },
+    path: { status, reason },
     workDir: WORK,
     npmMajor,
+    run,
     testCase: { packages },
   });
   return [issues, unknown.size, diverged];
@@ -195,6 +196,53 @@ test('skips exactly what an open issue explains', () => {
   assert.deepEqual(known(warn('b'), warn('b-alias'), aliased), [[255], 0, false]);
   assert.deepEqual(known(warn('b'), warn('b-alias', 'new'), aliased)[0], []);
   assert.deepEqual(known(warn('b'), {}, aliased)[0], []);
+
+  const rejected = (name, field = 'optionalDependencies') => ({
+    exit: 1,
+    stdout: '',
+    stderr: `npm error code EUSAGE\nnpm error Missing: ${name}@ from lock file\n`,
+    packages: { 'node_modules/a': { [field]: { b: '1' } } },
+  });
+  assert.deepEqual(known(rejected('b'), {}), [[263], 0, true]);
+  assert.deepEqual(known(rejected('c'), {})[0], [], 'nothing optional is missing');
+  assert.deepEqual(known(rejected('b', 'dependencies'), {})[0], [], 'npm would have locked it');
+
+  const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
+  const flagged = (dev, saved) => ({
+    packages: { 'node_modules/a': { dev: saved } },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': { dev } } }),
+  });
+  const [stale, fresh] = [flagged(true), flagged()];
+  assert.deepEqual(known(fresh, stale, resolved), [[265], 0, true]);
+  assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
+  assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
+
+  const counted = (n) => ({ stdout: `\nadded 1 package, and audited ${n} packages in 1s\n\nfound 0 vulnerabilities\n` });
+  const omit = { status: 'done-after-resolve', run: ['install', '--omit=dev'] };
+  assert.deepEqual(known(counted(2), counted(3), omit), [[266], 0, false]);
+  assert.deepEqual(known(counted(3), counted(2), omit)[0], []);
+  assert.deepEqual(known(counted(2), counted(3), { ...omit, run: ['install'] })[0], []);
+  const funded = { stdout: `${counted(3).stdout}${funding}` };
+  assert.deepEqual(known(counted(2), funded, omit), [[266], 0, false]);
+  assert.deepEqual(known({ stdout: `${counted(2).stdout}${funding}` }, counted(3), omit)[0], []);
+
+  const spare = (extraneous, inBundle = true) => ({
+    packages: { 'node_modules/a': { inBundle } },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }),
+  });
+  assert.deepEqual(known(spare(true), spare(), resolved), [[271], 0, true]);
+  assert.deepEqual(known(spare(true, false), spare(undefined, false), resolved)[0], [], 'not bundled');
+
+  const claims = { packages: { 'node_modules/a': { optional: true, os: ['win32'], bin: { tool: 'cli.js' } } } };
+  const linked = (name) => ({ ...claims, tree: `l node_modules/.bin/${name} -> ../b/cli.js\n` });
+  assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [[272], 0, true]);
+  assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
+  assert.deepEqual(known(claims, linked('tool'))[0], [], 'npm 10 only');
+
+  const folder = 'd packages/a/node_modules 0755\n';
+  assert.deepEqual(known({ tree: folder }, {}), [[273], 0, true]);
+  assert.deepEqual(known({ tree: folder }, {}, { run: ['install'] })[0], []);
+  assert.deepEqual(known({ tree: `${folder}d packages/a/node_modules/b 0755\n` }, {})[0], [], 'it was not empty');
 });
 
 const failure = (signature, size) => ({

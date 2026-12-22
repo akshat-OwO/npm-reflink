@@ -80,13 +80,14 @@ export class CaseRunner {
         path: installPath(reflink[index].stderr),
         workDir: sandbox.workDir,
         npmMajor: this.npmMajor,
+        run: testCase.steps[index].run,
         testCase,
       });
     };
     let repeated;
     const steps = [];
     for (const [index, step] of testCase.steps.entries()) {
-      const reason = inconclusive(plain[index]);
+      const reason = inconclusive(plain[index], { plain: true });
       if (reason || plain[index].exit === 'timeout') {
         return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile };
       }
