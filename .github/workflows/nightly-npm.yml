@@ -1,0 +1,160 @@
+name: Nightly npm releases
+
+# Runs the test suite and the parity script against the npm versions users can get today, so a new
+# npm release or prerelease fails here first. scripts/nightly-npm/nightly-npm.mjs picks the versions and
+# keeps one issue per failing version. docs/agents/testing.md describes the behaviour.
+#
+#   plan -> tests (OS x npm) + parity (e2e.yml) -> report
+on:
+  schedule:
+    - cron: "23 2 * * 1-6"
+    # Sundays add the oldest minor of each supported major. `plan` compares this string.
+    - cron: "23 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      npm:
+        description: "Exact npm versions to test, space-separated. Empty picks them as a night does."
+        type: string
+        default: ""
+      oldest:
+        description: "Also test the oldest minor of each supported major, as Sundays do"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-npm-${{ github.ref }}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Reads earlier runs to skip versions that passed at this commit, and the open issues.
+      actions: read
+      issues: read
+    outputs:
+      npm: ${{ steps.plan.outputs.npm }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - id: plan
+        name: Pick npm versions
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ONLY: ${{ inputs.npm }}
+          OLDEST: ${{ inputs.oldest || github.event.schedule == '23 2 * * 0' }}
+        run: node scripts/nightly-npm/nightly-npm.mjs plan
+
+  # `report` reads the job names, the "Run the test suite" step name and the artifact names here
+  # and in e2e.yml.
+  tests:
+    name: tests (${{ matrix.os }}, npm ${{ matrix.npm }})
+    needs: plan
+    if: needs.plan.outputs.npm != '[]'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+        npm: ${{ fromJSON(needs.plan.outputs.npm) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-npm-${{ matrix.os }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Build tests
+        run: cargo test --workspace --no-run
+
+      - name: Install npm ${{ matrix.npm }}
+        env:
+          NPM: ${{ matrix.npm }}
+        run: |
+          set -euo pipefail
+          scripts/e2e/install-npm.sh "$NPM" "$RUNNER_TEMP/npm" >> "$GITHUB_PATH"
+
+      # As in ci.yml: npm 10's dry-run report has no per-package paths, so only later majors
+      # require exact path parity.
+      - name: Run the test suite
+        timeout-minutes: 40
+        env:
+          NPM: ${{ matrix.npm }}
+          # Without it npm-reflink leaves a new npm major alone, and its prereleases would test
+          # nothing. Supported majors ignore it.
+          NPM_REFLINK_UNTESTED_NPM: "1"
+        run: |
+          set -euo pipefail
+          [ "$(npm --version)" = "$NPM" ]
+          case "$NPM" in
+            10.*) ;;
+            *) export NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1 ;;
+          esac
+          export NODE_COMPILE_CACHE="$RUNNER_TEMP/node-compile-$NPM"
+          NPM_REFLINK_TEST_NPM_VERSION="$NPM" cargo nextest run --workspace --no-fail-fast 2>&1 |
+            tee "$RUNNER_TEMP/nextest.log"
+
+      - name: Upload the test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-${{ matrix.os }}-npm-${{ matrix.npm }}
+          path: ${{ runner.temp }}/nextest.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  parity:
+    name: parity
+    needs: plan
+    if: needs.plan.outputs.npm != '[]'
+    uses: ./.github/workflows/e2e.yml
+    with:
+      full: true
+      npm: ${{ needs.plan.outputs.npm }}
+
+  # The only job that may write issues. It runs no code from the jobs above and reads their
+  # artifacts as text.
+  report:
+    name: report
+    needs: [plan, tests, parity]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download logs and parity evidence
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Update issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.plan.outputs.plan }}
+          # A run on another branch prints the issue changes instead of making them.
+          DRY_RUN: ${{ github.ref != 'refs/heads/main' }}
+        run: node scripts/nightly-npm/nightly-npm.mjs report "$RUNNER_TEMP/artifacts"
