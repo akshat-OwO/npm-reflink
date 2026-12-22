@@ -119,8 +119,9 @@ function renderInstallUi(
   }
   if (deprecations.length > 0) {
     lines.push('');
+    const prefix = `${paint(UI_SGR.yellow, 'warn:')} deprecated`;
     for (const { id, message } of deprecations) {
-      lines.push(`${paint(UI_SGR.yellow, 'warn:')} deprecated ${id}: ${message}`);
+      lines.push(prefixLines(prefix, `${id}: ${message}`).join('\n'));
     }
   }
   return lines;
@@ -246,11 +247,9 @@ function installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt
   process.once('exit', () => {
     if (holding && held.length > 0) {
       holding = false;
-      const clean = npmTextCleaner(npmDir);
-      writeDeprecations(
-        held
-          .map(parseDeprecation)
-          .map(({ id, message }) => ({ id: clean(id), message: clean(message) })),
+      writeNpmWarnings(
+        npmDir,
+        held.map((args) => ['deprecated', ...args]),
         process.env.npm_config_color !== 'false',
       );
     }
