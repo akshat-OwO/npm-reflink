@@ -7,7 +7,7 @@ use std::{
 };
 
 use npm_reflink_core::{
-    fast_path::{PackageMaterializer, SwapHandle},
+    fast_path::{PackageMaterializer, Recovery, SwapHandle},
     store::{Store, StoreEntry, StoreError, TreeCopier},
     umask::Umask,
 };
@@ -176,7 +176,17 @@ impl PackageMaterializer for Materializer {
     }
 
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-        swap::sweep_stale_siblings(target)
+        swap::sweep_stale_siblings(target).map_err(FsError::into_io_error)
+    }
+
+    fn recover_interrupted(
+        &self,
+        root_tree: &Path,
+        keep_user_entries: bool,
+        nested_trees: &dyn Fn() -> Option<Vec<PathBuf>>,
+    ) -> io::Result<Recovery> {
+        swap::recover_interrupted(root_tree, self.umask, keep_user_entries, nested_trees)
+            .map_err(FsError::into_io_error)
     }
 
     fn umask(&self) -> Umask {

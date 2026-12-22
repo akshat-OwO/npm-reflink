@@ -1,6 +1,7 @@
 mod dot_entries;
 mod lock;
 mod publish;
+mod recover;
 mod staging;
 #[cfg(test)]
 mod tests;
@@ -12,12 +13,13 @@ use std::{
     sync::atomic::AtomicU64,
 };
 
-use npm_reflink_core::fs_ops::rename_managed;
+use npm_reflink_core::{fault, fs_ops::rename_managed};
 
 use self::{dot_entries::restore_moved_dot_entries, publish::restore_displaced_tree};
 pub use self::{
     lock::{ProjectLock, acquire_project_lock},
     publish::{commit_staging, remove_target_tree, stage_remove, stage_swap},
+    recover::recover_interrupted,
     staging::{abort_staging, create_owned_staging, create_staging, sweep_stale_siblings},
 };
 use crate::{FsError, validate};
@@ -25,6 +27,8 @@ use crate::{FsError, validate};
 pub const SWAP_TMP_MARKER: &str = ".npm-reflink-tmp-";
 
 pub const SWAP_OLD_MARKER: &str = ".npm-reflink-old-";
+
+const ASIDE_IN_TREE: &str = ".npm-reflink-stage";
 
 pub const LOCK_MARKER: &str = ".npm-reflink-lock";
 
@@ -106,6 +110,7 @@ impl StagedSwap {
             StagedSwapKind::Replaced { displaced, .. }
             | StagedSwapKind::DisplacedForRemoval { displaced } => {
                 let _ = validate::remove_tree_force(&displaced);
+                fault::point("old-tree-removed");
                 Ok(())
             }
         }
@@ -114,7 +119,11 @@ impl StagedSwap {
     pub fn rollback(self) -> Result<(), FsError> {
         match self.kind {
             StagedSwapKind::Created { staging } => {
-                if rename_managed(&self.target, &staging).is_ok() {
+                if fault::step("rollback-withdrawn", || {
+                    rename_managed(&self.target, &staging)
+                })
+                .is_ok()
+                {
                     let _ = validate::remove_tree_force(&staging);
                 } else {
                     let _ = validate::remove_tree_force(&self.target);
@@ -127,15 +136,20 @@ impl StagedSwap {
             } => {
                 restore_moved_dot_entries(&self.target, &displaced, &moved_dot_entries);
                 restore_displaced_tree(&displaced, &self.target)?;
-                let _ = validate::remove_tree_force(&displaced);
+                let _ = abort_staging(&displaced);
                 Ok(())
             }
             StagedSwapKind::DisplacedForRemoval { displaced } => {
-                fs::rename(&displaced, &self.target).map_err(|source| FsError::Io {
-                    operation: "rollback_remove",
-                    path: self.target,
-                    source,
-                })
+                fault::step("rollback-put-back", || fs::rename(&displaced, &self.target)).map_err(
+                    |source| {
+                        lock::mark_unfinished(&self.target);
+                        FsError::Io {
+                            operation: "rollback_remove",
+                            path: self.target,
+                            source,
+                        }
+                    },
+                )
             }
         }
     }

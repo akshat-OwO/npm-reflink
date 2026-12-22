@@ -8,7 +8,7 @@ use crate::{
         materializer::PackageMaterializer,
         options::{FastPathOptions, PhaseTimings, debug_log},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, lock_error_fallback},
-        publish::write_hidden_lockfile,
+        publish::replace_hidden_lockfile,
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
             LifecycleEvent, NodeScriptInfo, UnreviewedScript, make_unreviewed_entry,
@@ -322,7 +322,7 @@ pub(crate) fn sync_noop_hidden_lockfile(
         return Ok(false);
     }
     if res.script_plan.is_empty() {
-        write_hidden_lockfile(&hidden_path, &expected, umask)?;
+        replace_hidden_lockfile(cwd, &expected, umask)?;
     } else {
         res.hidden_lockfile_save = Some(expected);
     }

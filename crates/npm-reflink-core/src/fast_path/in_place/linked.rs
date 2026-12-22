@@ -17,13 +17,13 @@ use crate::{
         materializer::{DeferredTrash, PackageMaterializer, SwapHandle, SwapHandleKind},
         options::{FastPathOptions, PhaseTimings, debug_log},
         publish::{
-            begin_publication, create_dir_symlink, in_place_committed_fault,
-            publish_hidden_lockfile_in, relink_bins_in,
-            transaction::{PublishTransaction, StagingGuard},
+            begin_publication, create_dir_symlink, publish_hidden_lockfile_in, relink_bins_in,
+            transaction::{PublishTransaction, StagedRoot, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
         store_access::{touch_file_now, touch_store_entries},
     },
+    fault,
     hidden_lockfile::{HiddenBinMode, format_hidden_lockfile_with_mode, hidden_lockfile_format},
     lockfile::ProjectManifests,
     progress,
@@ -79,7 +79,10 @@ pub(crate) fn publish_linked_in_place(
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
         let staged = create_in_place_staging(materializer, &cwd.join("node_modules"))?;
-        staging_guard.track("root:node_modules".to_owned(), staged.clone());
+        staging_guard.track_root(
+            "root:node_modules".to_owned(),
+            StagedRoot::new(staged.clone()),
+        );
         staged_nm_roots.insert("node_modules".to_owned(), staged);
     }
     let entries = materialize_plan_nodes(
@@ -97,9 +100,10 @@ pub(crate) fn publish_linked_in_place(
     timings.materialize = t_mat.elapsed();
 
     let t_swap = Instant::now();
-    let mut publish_tx = PublishTransaction::new(materializer);
+    let mut publish_tx = PublishTransaction::new(materializer, cwd);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let materialized = delta.materialized();
+    staging_guard.ensure_roots_unchanged()?;
     begin_publication(cwd)?;
     for loc in &materialized {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
@@ -109,7 +113,8 @@ pub(crate) fn publish_linked_in_place(
         };
         created.ensure(parent, umask)?;
         let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
-        fs::rename(&staged, &beside).map_err(io_err("rename", &staged))?;
+        fault::step("in-place-package-beside", || fs::rename(&staged, &beside))
+            .map_err(io_err("rename", &staged))?;
         staging_guard.track((*loc).to_owned(), beside.clone());
         let handle = materializer
             .stage_swap(&beside, &live, false, None)
@@ -158,7 +163,8 @@ pub(crate) fn publish_linked_in_place(
                 return Ok(());
             };
             let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
-            fs::rename(&live, &aside).map_err(io_err("rename", &live))?;
+            fault::step("in-place-removed", || fs::rename(&live, &aside))
+                .map_err(io_err("rename", &live))?;
             publish_tx.push(SwapHandle {
                 target: live,
                 kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
@@ -209,7 +215,7 @@ pub(crate) fn publish_linked_in_place(
     let parked = publish_tx.commit(Some(store), opts.defer_delete);
     created.armed = false;
     drop(staging_guard);
-    in_place_committed_fault();
+    fault::point("in-place-committed");
     for scope in &delta.scopes {
         let _ = fs::remove_dir(cwd.join(scope));
     }

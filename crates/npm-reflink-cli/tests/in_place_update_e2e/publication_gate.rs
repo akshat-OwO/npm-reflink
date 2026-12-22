@@ -46,7 +46,7 @@ fn in_place_update_rolls_back_when_the_hidden_lockfile_fails() {
             "{label}: the tree links commands"
         );
 
-        let failed = fast_path_install(&h, &dir, "in-place-hidden-lockfile");
+        let failed = fast_path_install(&h, &dir, "in-place-hidden-lockfile=ENOSPC");
         let stderr = String::from_utf8_lossy(&failed.stderr);
         assert_eq!(failed.status.code(), Some(1), "{label}:\n{stderr}");
         assert!(
@@ -58,12 +58,86 @@ fn in_place_update_rolls_back_when_the_hidden_lockfile_fails() {
             before,
             "{label}: node_modules must be left as it was"
         );
+
+        let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
+        write_project(&vanilla, &old);
+        h.npm(&vanilla, false, &["ci"]);
+        add_build_output(&vanilla);
+        write_project(&vanilla, &new);
+        h.npm(&vanilla, false, &["install"]);
+        add_build_output(&dir);
+        let step = match strategy {
+            Strategy::Hoisted => "no-exchange,swap-aside@2",
+            Strategy::Linked => "bin-linked@3",
+        };
+        let killed = fast_path_install(&h, &dir, step);
+        assert_eq!(
+            killed.status.code(),
+            Some(86),
+            "{label}: the update is killed at {step}:\n{}",
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        h.npm(&dir, true, &["install"]);
+        assert_projects_match(&vanilla, &dir);
+        assert_eq!(
+            reflink_temps(&dir),
+            Vec::<String>::new(),
+            "{label}: the next install clears what the killed one left"
+        );
+    }
+}
+
+#[test]
+fn killing_npm_itself_leaves_a_tree_the_next_install_completes() {
+    if !assert_npm_available() || !cfg!(debug_assertions) {
+        return;
+    }
+    let h = Harness::new();
+    let files = h.project_files("gen", NEW);
+    let vanilla = h.dir("npm-killed-vanilla");
+    write_project(&vanilla, &files);
+    h.npm(&vanilla, false, &["ci"]);
+    let warm = h.dir("npm-killed-warm");
+    write_project(&warm, &files);
+    h.npm(&warm, true, &["ci"]);
+    for (label, fast_path, fault) in [
+        ("fast-path", "1", "workspaces-published=KILL_NPM"),
+        ("extract-hook", "0", "extract-staged@2=KILL_NPM"),
+        ("extract-hook-and-worker", "0", "extract-staged@2=KILL_BOTH"),
+    ] {
+        let dir = h.dir(&format!("npm-killed-{label}"));
+        write_project(&dir, &files);
+        let killed = h
+            .npm_cmd(&dir, true)
+            .env("NPM_REFLINK_FAST_PATH", fast_path)
+            .env("NPM_REFLINK_TEST_FAULT", fault)
+            .arg("ci")
+            .output()
+            .unwrap();
+        assert!(
+            !killed.status.success() && dir.join("node_modules").is_dir(),
+            "{label}: npm dies with the install under way:\n{}",
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        h.npm(&dir, true, &["install"]);
+        assert_projects_match(&vanilla, &dir);
+        assert_eq!(
+            find_all_leftovers(&dir),
+            Vec::<String>::new(),
+            "{label}: the next install clears what the killed one left"
+        );
     }
 }
 
 const STAGING_TAG: &str = "0123456789abcdef0123456789abcdef";
 
 fn reflink_temps(dir: &Path) -> Vec<String> {
+    let mut out = find_all_leftovers(dir);
+    out.retain(|rel| rel.contains(".npm-reflink-tmp-") || rel.contains(".npm-reflink-old-"));
+    out
+}
+
+fn find_all_leftovers(dir: &Path) -> Vec<String> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -71,7 +145,7 @@ fn reflink_temps(dir: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(".npm-reflink-tmp-") || name.contains(".npm-reflink-old-") {
+            if name.contains(".npm-reflink-") {
                 let rel = path.strip_prefix(root).unwrap();
                 out.push(rel.to_string_lossy().replace('\\', "/"));
             } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -353,7 +427,7 @@ fn post_resolve_never_reifies_over_a_run_that_stopped_publishing() {
     assert_eq!(npm_summary(&fast), npm_summary(&plain), "summary");
     assert_projects_match(&vanilla, &slow);
 
-    let fast = npm_with_fault(&rolled_back, "in-place-hidden-lockfile");
+    let fast = npm_with_fault(&rolled_back, "in-place-hidden-lockfile=ENOSPC");
     let stderr = String::from_utf8_lossy(&fast.stderr);
     assert!(
         fast.status.success()

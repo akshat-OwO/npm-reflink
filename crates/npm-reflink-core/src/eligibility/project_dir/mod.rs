@@ -221,9 +221,15 @@ pub(super) fn install_flags_and_config_supported(
     args: &CommandArgs,
     config: &NpmConfig,
 ) -> bool {
-    if InstallCommand::parse(command) != Some(InstallCommand::Install) {
-        return false;
-    }
+    InstallCommand::parse(command) == Some(InstallCommand::Install)
+        && flags_and_config_supported(InstallCommand::Install, args, config)
+}
+
+fn flags_and_config_supported(
+    command: InstallCommand,
+    args: &CommandArgs,
+    config: &NpmConfig,
+) -> bool {
     let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
     let mut cli = CliArgv {
         args: &argv_refs,
@@ -237,8 +243,59 @@ pub(super) fn install_flags_and_config_supported(
         config.defines_script_policy_keys(),
         config.npm_major,
     )
-    .and_then(|layer| flatten_config_in(&mut FirstReason, config, &layer, InstallCommand::Install))
+    .and_then(|layer| flatten_config_in(&mut FirstReason, config, &layer, command))
     .is_ok()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the inputs evaluate_dir_skipping reads the command, config and manifests from"
+)]
+pub(crate) fn written_workspaces(
+    cwd: &Path,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    platform: Platform,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+    runtime: Option<&NpmRuntime>,
+    owned: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    let runtime = runtime?;
+    let (command, args) = command_and_args(
+        &mut FirstReason,
+        explicit_command,
+        raw_npm_argv,
+        Some(runtime),
+    )
+    .ok()?;
+    let command = InstallCommand::parse(&command)?;
+    let config = NpmConfig::load(cwd, env, home, runtime, platform);
+    if !flags_and_config_supported(command, &args, &config) {
+        return None;
+    }
+    let manifests = ProjectManifests::load_from_dir_skipping(cwd, owned).ok()?;
+    Some(manifests.workspaces.keys().cloned().collect())
+}
+
+fn command_and_args<S: ReasonSink>(
+    sink: &mut S,
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    runtime: Option<&NpmRuntime>,
+) -> Result<(String, CommandArgs), IneligibleReason> {
+    match explicit_command {
+        Some(command) => Ok((
+            command.to_owned(),
+            CommandArgs {
+                args: raw_npm_argv.to_vec(),
+                ..CommandArgs::default()
+            },
+        )),
+        None => split_npm_argv_in(sink, raw_npm_argv, || {
+            runtime.and_then(NpmRuntime::npm_major)
+        }),
+    }
 }
 
 #[allow(

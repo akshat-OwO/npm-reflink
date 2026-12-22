@@ -5,13 +5,15 @@ use std::{
 };
 
 use npm_reflink_core::{
+    fault,
     fs_ops::{assert_dir_writable_for_rename, rename_managed},
     umask::Umask,
 };
 
 use super::{
-    MAX_SWAP_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, StagedSwap, StagedSwapKind,
+    ASIDE_IN_TREE, MAX_SWAP_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, StagedSwap, StagedSwapKind,
     dot_entries::{inspect_dot_entries, preserve_user_dot_entries},
+    lock::mark_unfinished,
     staging::{abort_staging, create_staging, ensure_our_temp_name, validate_target_path},
 };
 use crate::{FsError, sys, validate};
@@ -27,7 +29,7 @@ pub fn stage_swap(
 
     for _attempt in 0..MAX_SWAP_ATTEMPTS {
         assert_dir_writable_for_rename(staging);
-        match sys::rename_noreplace(staging, target) {
+        match fault::step("tree-placed", || sys::rename_noreplace(staging, target)) {
             Ok(()) => {
                 return Ok(StagedSwap {
                     target: target.to_path_buf(),
@@ -46,7 +48,7 @@ pub fn stage_swap(
             }
         }
 
-        match sys::exchange_paths(staging, target) {
+        match exchange("tree-exchanged", staging, target) {
             Ok(()) => {
                 let moved_dot_entries = if preserve_dot_entries {
                     match preserve_user_dot_entries(staging, target, touch_after_preserve) {
@@ -151,7 +153,7 @@ pub fn stage_remove(
     }
 
     let aside = unique_aside_path(parent, &name);
-    match fs::rename(target, &aside) {
+    match fault::step("tree-removed", || fs::rename(target, &aside)) {
         Ok(()) => Ok(Some(StagedSwap {
             target: target.to_path_buf(),
             kind: StagedSwapKind::DisplacedForRemoval { displaced: aside },
@@ -185,7 +187,7 @@ pub(super) fn fallback_three_step_swap(
     touch_after_preserve: Option<&str>,
 ) -> Result<Option<StagedSwap>, FsError> {
     let aside = unique_aside_path(parent, name);
-    match fs::rename(target, &aside) {
+    match fault::step("swap-aside", || fs::rename(target, &aside)) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -198,7 +200,7 @@ pub(super) fn fallback_three_step_swap(
     }
 
     assert_dir_writable_for_rename(staging);
-    match sys::rename_noreplace(staging, target) {
+    match fault::step("swap-placed", || sys::rename_noreplace(staging, target)) {
         Ok(()) => {
             let moved_dot_entries = if preserve_dot_entries {
                 match preserve_user_dot_entries(&aside, target, touch_after_preserve) {
@@ -220,7 +222,11 @@ pub(super) fn fallback_three_step_swap(
                 },
             }))
         }
-        Err(err) if !preserve_dot_entries && is_target_occupied_error(&err) => {
+        Err(err)
+            if !preserve_dot_entries
+                && is_target_occupied_error(&err)
+                && fs::symlink_metadata(target).is_ok() =>
+        {
             let _ = validate::remove_tree_force(&aside);
             Ok(None)
         }
@@ -236,17 +242,28 @@ pub(super) fn fallback_three_step_swap(
 }
 
 pub(super) fn restore_displaced_tree(displaced: &Path, target: &Path) -> Result<(), FsError> {
-    match sys::exchange_paths(displaced, target) {
+    let restored = swap_back(displaced, target);
+    if restored.is_err() {
+        mark_unfinished(target);
+    }
+    restored
+}
+
+fn swap_back(displaced: &Path, target: &Path) -> Result<(), FsError> {
+    match exchange("rollback-exchanged", displaced, target) {
         Ok(()) => Ok(()),
         Err(err) if sys::is_exchange_unsupported_error(&err) => {
             let (parent, name) = validate_target_path(target)?;
             let tmp_new = unique_aside_path(parent, &name);
-            rename_managed(target, &tmp_new).map_err(|source| FsError::Io {
-                operation: "rollback_rename_new",
-                path: target.to_path_buf(),
-                source,
-            })?;
-            if let Err(source) = fs::rename(displaced, target) {
+            fault::step("rollback-aside", || rename_managed(target, &tmp_new)).map_err(
+                |source| FsError::Io {
+                    operation: "rollback_rename_new",
+                    path: target.to_path_buf(),
+                    source,
+                },
+            )?;
+            if let Err(source) = fault::step("rollback-restored", || fs::rename(displaced, target))
+            {
                 let _ = rename_managed(&tmp_new, target);
                 return Err(FsError::Io {
                     operation: "rollback_restore_old",
@@ -265,10 +282,20 @@ pub(super) fn restore_displaced_tree(displaced: &Path, target: &Path) -> Result<
     }
 }
 
+fn exchange(step: &str, a: &Path, b: &Path) -> io::Result<()> {
+    if fault::armed("no-exchange") {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    fault::step(step, || sys::exchange_paths(a, b))
+}
+
 fn unique_aside_path(parent: &Path, name: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!("{name}{SWAP_OLD_MARKER}{pid}-{seq}"))
+    if name == "node_modules" {
+        return parent.join(format!("{name}{SWAP_OLD_MARKER}{pid}-{seq}"));
+    }
+    parent.join(format!("{ASIDE_IN_TREE}{SWAP_OLD_MARKER}{pid}-s{seq}"))
 }
 
 fn is_target_occupied_error(err: &io::Error) -> bool {
