@@ -81,6 +81,25 @@ fn packages_inside<'a>(packages: &'a Packages<'a>, loc: &str) -> impl Iterator<I
         .take_while(move |inside| inside.starts_with(folder.as_str()))
 }
 
+pub(super) fn skipped_bundlers(
+    inputs: &SkipInputs<'_, '_>,
+    skipped: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    if skipped.is_empty() || !inputs.optional_sets.rule().skips_while_unpacking() {
+        return BTreeSet::new();
+    }
+    skipped
+        .iter()
+        .filter(|loc| {
+            inputs
+                .packages
+                .get(**loc)
+                .is_some_and(|entry| !entry.in_bundle && entry.has_bundle_dependencies())
+        })
+        .map(|loc| (*loc).to_owned())
+        .collect()
+}
+
 pub(super) fn skipped_parent_dirs(
     inputs: &SkipInputs<'_, '_>,
     config: &NpmConfig,

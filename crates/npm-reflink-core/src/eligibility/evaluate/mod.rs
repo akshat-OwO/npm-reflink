@@ -320,6 +320,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         ..
     } = builder;
     let skipped_parent_dirs = skipped_parent_dirs(&skip_inputs, config, &inert, &omitted, &nodes);
+    let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
     let funding = if effective.fund && effective.loglevel != "silent" && resolved.is_none() {
         let omit_counts = effective.install_strategy == InstallStrategy::Linked;
         FundingTree {
@@ -390,6 +391,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             integrity_fetches,
             omitted,
             skipped_parent_dirs,
+            skipped_bundlers,
             link_target_bins,
             workspace_link_bins,
         },

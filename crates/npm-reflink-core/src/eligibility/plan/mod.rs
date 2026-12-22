@@ -95,6 +95,8 @@ pub struct Plan {
     #[serde(skip)]
     pub skipped_parent_dirs: BTreeSet<String>,
     #[serde(skip)]
+    pub skipped_bundlers: BTreeSet<String>,
+    #[serde(skip)]
     pub inert: BTreeSet<String>,
     #[serde(skip)]
     pub deprecations: BTreeMap<String, crate::fast_path::Deprecation>,
