@@ -8,7 +8,7 @@ name: Nightly npm releases
 on:
   schedule:
     - cron: "23 2 * * 1-6"
-    # Sundays add the oldest minor of each supported major. `plan` compares this string.
+    # Sundays add the oldest supported version of each major. `plan` compares this string.
     - cron: "23 2 * * 0"
   workflow_dispatch:
     inputs:
@@ -17,7 +17,7 @@ on:
         type: string
         default: ""
       oldest:
-        description: "Also test the oldest minor of each supported major, as Sundays do"
+        description: "Also test the oldest supported version of each major, as Sundays do"
         type: boolean
         default: false
 

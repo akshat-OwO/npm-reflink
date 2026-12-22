@@ -91,8 +91,8 @@ pub(super) fn evaluate<'r>(
     let plan_only = early.is_some_and(EarlyStaging::plan_only);
     let owned = early.map(EarlyStaging::owned_paths).unwrap_or_default();
 
-    if let Some(major) = blocked_npm_major(opts.npm_major, &opts.env) {
-        let reason = IneligibleReason::UntestedNpmMajor { major }.to_string();
+    if let Some(npm) = blocked_npm_major(opts.npm_major, &opts.env) {
+        let reason = IneligibleReason::from(npm).to_string();
         let elapsed = total_start.elapsed();
         if opts.debug {
             timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);

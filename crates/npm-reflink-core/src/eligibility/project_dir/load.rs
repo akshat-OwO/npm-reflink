@@ -36,8 +36,8 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         return ineligible(IneligibleReason::UnknownNpmRuntime);
     };
     let config = NpmConfig::load(cwd, env, home, runtime, platform);
-    if let Some(major) = npm_support::blocked_npm_major(config.npm_major, env)
-        && let Err(stop) = sink.report(IneligibleReason::UntestedNpmMajor { major })
+    if let Some(npm) = npm_support::blocked_npm_version(config.npm_version.as_deref(), env)
+        && let Err(stop) = sink.report(npm.into())
     {
         return ineligible(stop);
     }

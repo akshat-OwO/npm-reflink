@@ -18,7 +18,7 @@ See [How it works](docs/how-it-works.md) for the details.
 
 ## Install
 
-npm-reflink runs on macOS and Linux, on arm64 and x86_64, with npm 10, 11, or 12.
+npm-reflink runs on macOS and Linux, on arm64 and x86_64, with npm 10 (10.8.0 or later), 11, or 12.
 
 1. Install the binary:
 

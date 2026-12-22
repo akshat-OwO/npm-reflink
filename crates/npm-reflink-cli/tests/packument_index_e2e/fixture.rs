@@ -186,7 +186,7 @@ impl Fixture {
                     (
                         "1.2.0",
                         json!({
-                            "dependencies": { "beta": "^1.0.0" },
+                            "dependencies": { "beta": "^1.0.0", "old-dep": "^1.0.0" },
                             "engines": { "node": ">=999.0.0" },
                         }),
                         &[],

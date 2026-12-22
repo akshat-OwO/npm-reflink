@@ -1,4 +1,5 @@
 use super::*;
+use crate::npm_support::UnsupportedNpm;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
@@ -7,6 +8,9 @@ pub enum IneligibleReason {
     UnknownNpmRuntime,
     UntestedNpmMajor {
         major: u32,
+    },
+    NpmTooOld {
+        version: String,
     },
     UnsupportedOverride {
         detail: String,
@@ -154,6 +158,15 @@ pub enum IneligibleReason {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
+}
+
+impl From<UnsupportedNpm> for IneligibleReason {
+    fn from(npm: UnsupportedNpm) -> Self {
+        match npm {
+            UnsupportedNpm::TooOld { version } => Self::NpmTooOld { version },
+            UnsupportedNpm::UntestedMajor { major } => Self::UntestedNpmMajor { major },
+        }
+    }
 }
 
 impl IneligibleReason {

@@ -7,11 +7,24 @@ impl fmt::Display for IneligibleReason {
             Self::UnknownNpmRuntime => {
                 f.write_str("node and npm locations are unknown, so npm's config files are unknown")
             }
-            Self::UntestedNpmMajor { major } => write!(
-                f,
-                "npm {major} is untested, so npm runs unchanged: {}",
-                npm_support::untested_npm_advice(*major)
-            ),
+            Self::UntestedNpmMajor { major } => {
+                let npm = UnsupportedNpm::UntestedMajor { major: *major };
+                write!(
+                    f,
+                    "npm {major} is {npm}, so npm runs unchanged: {}",
+                    npm.advice()
+                )
+            }
+            Self::NpmTooOld { version } => {
+                let npm = UnsupportedNpm::TooOld {
+                    version: version.clone(),
+                };
+                write!(
+                    f,
+                    "npm {version} is {npm}, so npm runs unchanged: {}",
+                    npm.advice()
+                )
+            }
             Self::UnsupportedOverride { detail } => {
                 write!(f, "root `overrides` cannot be verified: {detail}")
             }
