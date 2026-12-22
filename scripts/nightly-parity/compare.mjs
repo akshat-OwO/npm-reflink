@@ -18,6 +18,8 @@ const DEBUG_NOTICE = 'npm-reflink: copy-on-write fallback for devices ';
 const INCONCLUSIVE = [
   /^npm (?:error|ERR!) code (E429|E5\d\d|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|ERR_SOCKET_TIMEOUT|ERR_STREAM_PREMATURE_CLOSE|EIDLETIMEOUT|ECONNECTIONTIMEOUT|ERESPONSETIMEOUT|ETRANSFERTIMEOUT)\b/m,
   /\b(Could not resolve host|The requested URL returned error: (?:429|5\d\d)|RPC failed|early EOF|the remote end hung up unexpectedly|Connection (?:reset|refused|timed out))\b/,
+  // What npm prints for a request that got no response, whatever the error code.
+  /\b(request to \S+ failed), reason: /,
   /\b(Exit handler never called)\b/,
 ];
 

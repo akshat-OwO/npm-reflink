@@ -110,6 +110,7 @@ test('tells failures of the network or npm itself from results', () => {
     [1, 'npm error code E503\n', 'E503'],
     [1, 'npm ERR! code ECONNRESET\n', 'ECONNRESET'],
     [1, 'npm error code 128\nnpm error fatal: Could not resolve host: github.com\n', 'Could not resolve host'],
+    [1, 'npm error code EADDRNOTAVAIL\nnpm error request to https://r/x failed, reason: \n', 'request to https://r/x failed'],
     [1, 'npm error Exit handler never called!\n', 'Exit handler never called'],
     [1, 'npm error code E404\n', null],
     [1, 'npm error code ERESOLVE\n', null],
