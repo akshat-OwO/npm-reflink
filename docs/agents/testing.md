@@ -97,7 +97,8 @@ The hook's source is a set of fragments under `crates/npm-reflink-cli/hook/main/
 
 A full test run leaves the temp directory as it found it, also when tests fail.
 
-- **Use `npm_reflink_testing::TempDir`.** Store Entries are read-only, so `tempfile::TempDir` can't delete a folder that holds a Package Store, and it ignores the error. This one makes folders writable first, waits up to 10 seconds for a background process that is still writing, and then fails the test. Clippy rejects `tempfile::tempdir()` and `tempfile::TempDir::new()`.
+- **Use `npm_reflink_testing::TempDir`.** Store Entries are read-only, so `tempfile::TempDir` can't delete a folder that holds a Package Store, and it ignores the error. This one makes folders writable first, retries for up to 10 seconds if files are still being added, and then fails the test. Clippy rejects `tempfile::tempdir()` and `tempfile::TempDir::new()`.
+- **Wait for a worker that outlives npm.** The worker writes Packument Indexes after npm exits, and would create a deleted store again. With `NPM_REFLINK_DEBUG=1` it inherits npm's stderr, so `Command::output()` returns only when it has exited. Without debug, wait for the index files before the test ends.
 - **Give a Node script its own `TMPDIR`.** If the script calls `mkdtemp` in `os.tmpdir()`, start it with `TMPDIR` set to a `TempDir`, so its folders go even when it throws.
 - **npm's compile cache is in `target/`.** npm writes compiled JavaScript to the temp directory unless `NODE_COMPILE_CACHE` is set. `.cargo/config.toml` sets it for `cargo test`, unless you set it yourself.
 

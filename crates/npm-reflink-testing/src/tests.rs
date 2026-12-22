@@ -45,7 +45,7 @@ fn deletion_never_changes_what_a_symlink_points_to() {
 }
 
 #[test]
-fn a_process_still_writing_is_waited_for() {
+fn deletion_is_retried_while_files_are_still_being_added() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     let (started, wait) = mpsc::channel();
