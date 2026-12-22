@@ -259,7 +259,7 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
         (
             "old-api",
             pkg("old-api", r#","dependencies":{"old-nested":"^1.0.0"}"#),
-            Some("Use new-api instead"),
+            Some("Use new-api instead\n\n(See the migration guide)\r\n  npm i new-api"),
         ),
         (
             "old-nested",
@@ -342,10 +342,10 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
         );
         dir
     };
-    let deprecated_lines = |stderr: &[u8]| {
+    let warning_lines = |stderr: &[u8]| {
         let mut lines: Vec<String> = String::from_utf8_lossy(stderr)
             .lines()
-            .filter(|l| l.starts_with("npm warn deprecated "))
+            .filter(|l| !l.starts_with("[npm-reflink]") && !l.starts_with("npm-reflink: "))
             .map(str::to_owned)
             .collect();
         lines.sort();
@@ -359,25 +359,27 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
             .output()
             .unwrap();
         assert!(vanilla.status.success(), "{}", stderr_str(&vanilla));
-        let expected = deprecated_lines(&vanilla.stderr);
+        let expected = warning_lines(&vanilla.stderr);
+        let old_api = [
+            "npm warn deprecated",
+            "npm warn deprecated   npm i new-api",
+            "npm warn deprecated (See the migration guide)",
+            "npm warn deprecated old-api@1.0.0: Use new-api instead",
+        ];
         assert_eq!(
-            expected.len(),
-            2,
-            "vanilla npm (scripts: {with_scripts}): {expected:?}"
+            expected[..expected.len() - 1],
+            old_api,
+            "vanilla npm (scripts: {with_scripts})"
         );
-        assert_eq!(
-            expected[0],
-            "npm warn deprecated old-api@1.0.0: Use new-api instead"
-        );
+        let old_nested = &expected[old_api.len()];
         assert!(
-            expected[1].starts_with("npm warn deprecated old-nested@1.0.0: old-nested is no longer maintained, see https://user:")
-                && expected[1].ends_with(" ^[[2J"),
-            "vanilla npm escapes the control sequence: {:?}",
-            expected[1]
+            old_nested.starts_with("npm warn deprecated old-nested@1.0.0: old-nested is no longer maintained, see https://user:")
+                && old_nested.ends_with(" ^[[2J"),
+            "vanilla npm escapes the control sequence: {old_nested:?}"
         );
         let ui_lines: Vec<String> = expected
             .iter()
-            .map(|line| line.replacen("npm warn deprecated ", "warn: deprecated ", 1))
+            .map(|line| line.replacen("npm warn deprecated", "\nwarn: deprecated", 1) + "\r\n")
             .collect();
 
         let store = TempDir::new().unwrap();
@@ -400,7 +402,7 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
             "expected the Fast-Path (scripts: {with_scripts}): {stderr}"
         );
         assert_eq!(
-            deprecated_lines(&hooked.stderr),
+            warning_lines(&hooked.stderr),
             expected,
             "scripts: {with_scripts}: {stderr}"
         );
@@ -418,7 +420,7 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
         .unwrap();
         assert!(quiet.status.success());
         assert!(
-            deprecated_lines(&quiet.stderr).is_empty(),
+            warning_lines(&quiet.stderr).is_empty(),
             "--loglevel=error hides warnings (scripts: {with_scripts}): {}",
             stderr_str(&quiet)
         );
