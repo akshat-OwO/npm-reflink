@@ -26,14 +26,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // The Fast-Path's warning names `alias`, npm's names `a`.
-    known: 255,
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': { deprecated: 'a is old' } }, b: { '1.0.0': { dependencies: { alias: 'npm:a@^1.0.0' } } } },
-    files: { 'package.json': manifest({ dependencies: { b: '1.0.0' } }) },
-    steps: [step('ci')],
-  },
-  {
     // npm refuses the lockfile, because `not-published` isn't in it. The Fast-Path installs `a`.
     known: 263,
     npm: [11, 12],

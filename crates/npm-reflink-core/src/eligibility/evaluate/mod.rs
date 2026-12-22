@@ -1,4 +1,5 @@
 use super::*;
+use crate::fast_path::Deprecation;
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -329,11 +330,20 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         lookup,
         bin_dir_step: std::cell::OnceCell::new(),
     };
-    let deprecations: BTreeMap<String, String> = packages
+    let deprecations: BTreeMap<String, Deprecation> = packages
         .iter()
         .filter_map(|(loc, entry)| {
             let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
-            Some((loc.as_ref().to_owned(), message.to_owned()))
+            let id = match &entry.version {
+                Some(version) => {
+                    let name = entry.name.as_deref();
+                    let name = name.unwrap_or_else(|| location_folder_name(loc));
+                    format!("{name}@{version}")
+                }
+                None => "undefined".to_owned(),
+            };
+            let message = message.to_owned();
+            Some((loc.as_ref().to_owned(), Deprecation { id, message }))
         })
         .collect();
 

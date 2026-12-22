@@ -193,12 +193,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
   assert.deepEqual(known(hidden({}), hidden({ dev: true }))[0], []);
 
-  const aliased = { packages: { x: { '1.0.0': { dependencies: { 'b-alias': 'npm:b@^1.0.0' } } } } };
-  const warn = (name, text = 'old') => ({ stderr: `npm warn deprecated ${name}@1.0.0: ${text}\n` });
-  assert.deepEqual(known(warn('b'), warn('b-alias'), aliased), [[255], 0, false]);
-  assert.deepEqual(known(warn('b'), warn('b-alias', 'new'), aliased)[0], []);
-  assert.deepEqual(known(warn('b'), {}, aliased)[0], []);
-
   const rejected = (name, field = 'optionalDependencies') => ({
     exit: 1,
     stdout: '',

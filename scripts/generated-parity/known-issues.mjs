@@ -110,26 +110,6 @@ export const RULES = [
     },
   },
   {
-    // A deprecation warning names the alias, not the package.
-    known: 255,
-    explains({ found, testCase }) {
-      const aliases = new Map();
-      for (const definition of Object.values(testCase.packages).flatMap(Object.values)) {
-        for (const [name, spec] of Object.entries(definition.dependencies ?? {})) {
-          const target = /^npm:(.+)@/.exec(spec)?.[1];
-          if (target) aliases.set(name, target);
-        }
-      }
-      const keys = [];
-      for (const [key] of entriesOf(found, 'stderr')) {
-        const [, name, rest] = /^stderr\0\+npm warn deprecated (.+?)(@\d.*)$/.exec(key) ?? [];
-        const real = `stderr\0-npm warn deprecated ${aliases.get(name)}${rest}`;
-        if (aliases.has(name) && found.has(real)) keys.push(key, real);
-      }
-      return keys;
-    },
-  },
-  {
     // `npm ci` refuses a lockfile that misses a transitive dependency. In a lockfile plain npm wrote,
     // that can only be an optional one it couldn't fetch. The two installs share nothing after that.
     known: 263,

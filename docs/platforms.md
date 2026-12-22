@@ -81,3 +81,16 @@ These send an install to npm's normal path, with the Extract Hook, before `node_
 | A restored built dependency skips what its scripts wrote outside the package, such as the browser Cypress or Puppeteer downloads into `~/.cache`. | Run the package's own install command, or set `NPM_REFLINK_BUILD_CACHE=0`. |
 | A store on another filesystem than your projects means copies, not clones or hardlinks. | Set `NPM_REFLINK_DIR` to a folder on the same filesystem as your projects. |
 | `npm-reflink doctor --benchmark` doesn't run on projects with workspaces or `file:` and `link:` dependencies. | None. |
+
+### Small differences from npm
+
+In these cases a detail of the install differs from npm's. They are rare and none has a known harmful effect, so npm-reflink leaves them as they are.
+
+| npm | Difference |
+| --- | --- |
+| 10 | npm-reflink links a command that npm leaves out. When two packages provide the same command and one is skipped because it is for another platform, npm 10 can create no link. npm-reflink links the installed package's command, as npm 11 and 12 do. |
+| Before 11.6.0 | npm-reflink replaces `${VAR?}` in `.npmrc` with an empty string when `VAR` isn't set, as npm does since 11.6.0. Older npm doesn't know this form and keeps the text, so it can read such a setting differently. |
+| 11.3.0 to 11.6.1 | npm lists the optional packages it skipped in `node_modules/.package-lock.json`, marked `ideallyInert`, and counts them in "added N packages". npm-reflink does neither. |
+| All | When `npm install` only changes whether an installed package is a dev dependency, `node_modules/.package-lock.json` keeps the old `dev` flag. `package-lock.json` gets the new one. |
+| All | When npm resolves the tree first and the install omits a dependency type, the summary also counts the omitted packages as audited and as looking for funding. The vulnerabilities it reports are right. |
+| All | `npm ci` deletes a workspace's `node_modules` folder when nothing belongs in it. npm leaves the empty folder. |
