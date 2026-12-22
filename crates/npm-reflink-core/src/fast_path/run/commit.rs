@@ -89,6 +89,7 @@ pub(super) fn commit_publication(
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
+        staging_guard.ensure_roots_unchanged()?;
         begin_publication(&opts.cwd)?;
 
         for ws_rel in manifests.workspaces.keys() {

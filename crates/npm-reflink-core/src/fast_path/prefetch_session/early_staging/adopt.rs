@@ -47,7 +47,7 @@ impl<'m> EarlyStaging<'m> {
         }
         let state = self.state.take()?;
         Some(Adopted {
-            roots: state.roots,
+            roots: state.created,
             done: state.done.into_keys().collect(),
         })
     }

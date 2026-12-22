@@ -23,7 +23,7 @@ use crate::{
         publish::{
             begin_publication,
             rollback::{ROLLBACK_IDENTITY_SUPPORTED, script_plan_needs_rollback},
-            transaction::{PublishTransaction, StagingGuard},
+            transaction::{PublishTransaction, StagedRoot, StagingGuard},
             write_hidden_lockfile,
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
@@ -269,8 +269,8 @@ pub(super) fn stage_and_materialize<'r>(
         })
     }) {
         for (nm_rel, staged) in adopted.roots {
-            staging_guard.track(nm_rel.clone(), staged.clone());
-            staged_nm_roots.insert(nm_rel, staged);
+            staged_nm_roots.insert(nm_rel.clone(), staged.path.clone());
+            staging_guard.track_root(nm_rel, staged);
         }
         staged_early = adopted.done;
         if opts.debug {
@@ -294,7 +294,7 @@ pub(super) fn stage_and_materialize<'r>(
                     path: target_nm,
                     source,
                 })?;
-        staging_guard.track(nm_rel.clone(), staged.clone());
+        staging_guard.track_root(nm_rel.clone(), StagedRoot::new(staged.clone()));
         staged_nm_roots.insert(nm_rel.clone(), staged);
     }
 

@@ -141,10 +141,13 @@ impl StagedSwap {
             }
             StagedSwapKind::DisplacedForRemoval { displaced } => {
                 fault::step("rollback-put-back", || fs::rename(&displaced, &self.target)).map_err(
-                    |source| FsError::Io {
-                        operation: "rollback_remove",
-                        path: self.target,
-                        source,
+                    |source| {
+                        lock::mark_unfinished(&self.target);
+                        FsError::Io {
+                            operation: "rollback_remove",
+                            path: self.target,
+                            source,
+                        }
                     },
                 )
             }

@@ -467,3 +467,102 @@ fn install_revalidates_tree_published_while_staging() {
         "leftover staging or lock files: {leftovers:?}"
     );
 }
+
+#[test]
+fn a_staging_tree_another_process_took_is_never_published() {
+    use std::sync::Mutex;
+
+    struct TakenStaging {
+        inner: Materializer,
+        staging: Mutex<Option<PathBuf>>,
+    }
+
+    impl Hooks for TakenStaging {
+        fn inner(&self) -> &Materializer {
+            &self.inner
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            let staging = self.inner.create_staging(target)?;
+            *self.staging.lock().unwrap() = Some(staging.clone());
+            Ok(staging)
+        }
+
+        fn materialize_package(
+            &self,
+            entry: &StoreEntry,
+            dst: &Path,
+            mutable: bool,
+            npm_umask: Umask,
+        ) -> io::Result<()> {
+            self.inner
+                .materialize_package(entry, dst, mutable, npm_umask)?;
+            if let Some(staging) = self.staging.lock().unwrap().take() {
+                fs::rename(&staging, staging.with_file_name("taken"))?;
+            }
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let [project, cache] = ["project", "cache"].map(|name| tmp.path().join(name));
+    fs::create_dir_all(&project).unwrap();
+    let mut packages = serde_json::Map::new();
+    let root = serde_json::json!({
+        "name": "taken", "version": "1.0.0", "dependencies": { "outer": "1.0.0" }
+    });
+    packages.insert(String::new(), root.clone());
+    for (location, name, deps) in [
+        (
+            "node_modules/outer",
+            "outer",
+            serde_json::json!({ "inner": "1.0.0" }),
+        ),
+        (
+            "node_modules/outer/node_modules/inner",
+            "inner",
+            serde_json::json!({}),
+        ),
+    ] {
+        let manifest =
+            serde_json::json!({ "name": name, "version": "1.0.0", "dependencies": deps });
+        let (tgz, integrity) =
+            build_tgz(&[("package.json", manifest.to_string().as_bytes(), 0o644)]);
+        write_cacache_blob(&cache, &integrity, &tgz);
+        packages.insert(
+            location.to_owned(),
+            serde_json::json!({
+                "version": "1.0.0",
+                "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+                "integrity": integrity.to_sri(),
+                "dependencies": deps
+            }),
+        );
+    }
+    write_json_file(&project.join("package.json"), &root);
+    write_json_file(
+        &project.join("package-lock.json"),
+        &serde_json::json!({
+            "name": "taken", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": packages
+        }),
+    );
+    let opts = test_fast_path_opts(
+        &project,
+        tmp.path(),
+        &tmp.path().join("install"),
+        &tmp.path().join("store"),
+        &cache,
+        &["ci", "--ignore-scripts"],
+    );
+    let materializer = Hooked(TakenStaging {
+        inner: Materializer::new(),
+        staging: Mutex::default(),
+    });
+    let err = run_fast_path(&opts, &materializer)
+        .expect_err("the run must not publish the folder it recreated");
+    assert!(err.to_string().contains("`publish`"), "{err}");
+    assert!(project.join("taken/outer/package.json").is_file());
+    assert!(fs::symlink_metadata(project.join("node_modules")).is_err());
+    assert_eq!(staged_siblings(&project), Vec::<String>::new());
+}

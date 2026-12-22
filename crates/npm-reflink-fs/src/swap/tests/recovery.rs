@@ -1,6 +1,6 @@
 use std::{os::unix::fs::symlink, path::PathBuf};
 
-use npm_reflink_core::fast_path::{Recovery, RecoveryScope};
+use npm_reflink_core::fast_path::Recovery;
 
 use super::*;
 
@@ -17,13 +17,9 @@ fn write(path: PathBuf) -> PathBuf {
 }
 
 fn recover(project: &Path, nested: &[&str], keep_user_entries: bool) -> Recovery {
-    let scope = || {
-        Some(RecoveryScope {
-            nested_trees: nested.iter().map(|tree| project.join(tree)).collect(),
-            keep_user_entries,
-        })
-    };
-    recover_interrupted(&project.join("node_modules"), TEST_UMASK, &scope).unwrap()
+    let trees = || Some(nested.iter().map(|tree| project.join(tree)).collect());
+    let root = project.join("node_modules");
+    recover_interrupted(&root, TEST_UMASK, keep_user_entries, &trees).unwrap()
 }
 
 #[test]
@@ -125,35 +121,91 @@ fn recovery_leaves_packages_and_live_trees_alone() {
 
 #[test]
 fn recovery_keeps_a_user_entry_that_was_created_again() {
-    for keep in [true, false] {
-        let tmp = TempDir::new().unwrap();
-        let nm = tmp.path().join("node_modules");
-        write(nm.join(".package-lock.json"));
-        let recreated = write(nm.join(".cache/data"));
-        fs::write(&recreated, "new\n").unwrap();
-        let sibling = tmp
-            .path()
-            .join(format!("node_modules.npm-reflink-old-{}-1", dead_pid()));
-        let original = write(sibling.join(".cache/data"));
-        write(sibling.join(".vite/data"));
-        write(sibling.join("pkg/index.js"));
+    let tmp = TempDir::new().unwrap();
+    let nm = tmp.path().join("node_modules");
+    write(nm.join(".package-lock.json"));
+    let recreated = write(nm.join(".cache/data"));
+    fs::write(&recreated, "new\n").unwrap();
+    let workspace = tmp.path().join("packages/ws");
+    let sibling = workspace.join(format!("node_modules.npm-reflink-old-{}-1", dead_pid()));
+    write(workspace.join("node_modules/.cache/data"));
+    write(sibling.join(".cache/data"));
+    write(sibling.join(".vite/data"));
+    write(sibling.join("pkg/index.js"));
+    write(tmp.path().join(format!("node_modules{LOCK_MARKER}")));
 
-        let first = recover(tmp.path(), &[], keep);
-        assert!(first.cleaned);
-        assert_eq!(fs::read_to_string(&recreated).unwrap(), "new\n");
-        assert!(nm.join(".vite/data").exists());
-        assert_eq!(
-            original.exists(),
-            keep,
-            "npm ci drops user entries, npm install doesn't"
-        );
-        if keep {
-            assert_eq!(first.kept, std::slice::from_ref(&sibling));
-            assert!(
-                !sibling.join("pkg").exists(),
-                "only the user's entries stay"
-            );
-            assert!(!recover(tmp.path(), &[], keep).cleaned);
-        }
+    let nested = ["packages/ws/node_modules"];
+    let first = recover(tmp.path(), &nested, true);
+    let [kept] = first.kept.as_slice() else {
+        panic!("{first:?}");
+    };
+    assert_eq!(
+        kept.parent(),
+        Some(tmp.path()),
+        "kept where the next npm ci looks"
+    );
+    assert_eq!(
+        fs::read_to_string(kept.join(".cache/data")).unwrap(),
+        "kept\n"
+    );
+    assert!(!kept.join("pkg").exists(), "only the user's entries stay");
+    assert!(!sibling.exists() && workspace.join("node_modules/.vite/data").exists());
+    assert_eq!(fs::read_to_string(&recreated).unwrap(), "new\n");
+
+    let unused = || panic!("a kept folder must not cost later installs anything");
+    let later = recover_interrupted(&nm, TEST_UMASK, true, &unused).unwrap();
+    assert_eq!(later, Recovery::default());
+    assert!(recover(tmp.path(), &nested, false).cleaned);
+    assert!(!kept.exists(), "npm ci drops user entries");
+}
+
+#[test]
+fn a_tree_that_changed_after_the_install_costs_no_config_load() {
+    let tmp = TempDir::new().unwrap();
+    let nm = tmp.path().join("node_modules");
+    write(nm.join("@scope/pkg/index.js"));
+    let lockfile = write(nm.join(".package-lock.json"));
+    let installed = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let set_modified = |path: &Path| {
+        let file = fs::File::open(path).unwrap();
+        file.set_modified(installed).unwrap();
+    };
+    set_modified(&nm.join("@scope"));
+    set_modified(&lockfile);
+    write(nm.join(".cache/data"));
+    let unused = || panic!("nothing was interrupted");
+    for label in [
+        "newer than the Hidden Lockfile",
+        "without a Hidden Lockfile",
+    ] {
+        let recovery = recover_interrupted(&nm, TEST_UMASK, true, &unused).unwrap();
+        assert_eq!(recovery, Recovery::default(), "{label}");
+        fs::remove_file(&lockfile).ok();
     }
+
+    write(lockfile.clone());
+    set_modified(&lockfile);
+    let stale = write(nm.join(format!(
+        "@scope/.npm-reflink-x-{}-1-pkg/index.js",
+        dead_pid()
+    )));
+    assert!(recover(tmp.path(), &[], true).cleaned);
+    assert!(!stale.exists());
+}
+
+#[test]
+fn a_live_tree_taken_for_a_dead_one_is_never_published() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("node_modules");
+    let staging = tmp
+        .path()
+        .join(format!("node_modules.npm-reflink-tmp-{}", dead_pid()));
+    write(staging.join("pkg/index.js"));
+    assert!(recover(tmp.path(), &[], true).cleaned);
+    let err = stage_swap(&staging, &target, false, None).unwrap_err();
+    assert!(
+        matches!(&err, FsError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound),
+        "{err}"
+    );
+    assert!(!target.exists());
 }

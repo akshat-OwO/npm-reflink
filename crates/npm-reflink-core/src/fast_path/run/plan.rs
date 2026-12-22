@@ -4,7 +4,7 @@ use super::RunCtx;
 use crate::{
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
-        evaluate_dir_skipping, written_project,
+        evaluate_dir_skipping, written_workspaces,
     },
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_INERT_REASON,
@@ -13,7 +13,7 @@ use crate::{
         in_place::{InPlace, plan_in_place},
         isolation::isolate_hardlinked_packages,
         materialize::collect_top_nm_roots,
-        materializer::{PackageMaterializer, RecoveryScope},
+        materializer::PackageMaterializer,
         noop::{
             build_noop_or_fallback, has_existing_tree_to_reconcile, link_noop_bins,
             project_has_any_scripts, root_has_project_scripts, sync_noop_hidden_lockfile,
@@ -39,8 +39,8 @@ fn recover_interrupted(
     materializer: &dyn PackageMaterializer,
     owned: &BTreeSet<String>,
 ) {
-    let scope = || {
-        let written = written_project(
+    let nested_trees = || {
+        let workspaces = written_workspaces(
             &opts.cwd,
             opts.command.as_deref(),
             &opts.npm_argv,
@@ -50,16 +50,20 @@ fn recover_interrupted(
             opts.runtime.as_ref(),
             owned,
         )?;
-        Some(RecoveryScope {
-            nested_trees: written
-                .workspaces
+        Some(
+            workspaces
                 .iter()
                 .map(|workspace| opts.cwd.join(workspace).join("node_modules"))
                 .collect(),
-            keep_user_entries: written.command == InstallCommand::Install,
-        })
+        )
     };
-    let recovered = materializer.recover_interrupted(&opts.cwd.join("node_modules"), &scope);
+    let keep_user_entries =
+        opts.command.as_deref().and_then(InstallCommand::parse) != Some(InstallCommand::Ci);
+    let recovered = materializer.recover_interrupted(
+        &opts.cwd.join("node_modules"),
+        keep_user_entries,
+        &nested_trees,
+    );
     if !opts.debug {
         return;
     }

@@ -18,7 +18,7 @@ use crate::{
             },
             fit::{needs_private_files, parent_of, staged_under, unfit_nodes},
         },
-        publish::{create_dir_symlink, set_dir_mode},
+        publish::{create_dir_symlink, set_dir_mode, transaction::StagedRoot},
         scripts::script_package_for_node,
     },
     policy::Decision,
@@ -110,6 +110,7 @@ impl<'m> EarlyStaging<'m> {
                 _guard: guard,
                 cwd: round.cwd.to_path_buf(),
                 roots: BTreeMap::new(),
+                created: BTreeMap::new(),
                 done: BTreeMap::new(),
                 broken: false,
                 round: next,
@@ -126,6 +127,9 @@ impl<'m> EarlyStaging<'m> {
             }
             match self.materializer.create_staging(&state.cwd.join(rel)) {
                 Ok(staged) => {
+                    state
+                        .created
+                        .insert(rel.clone(), StagedRoot::new(staged.clone()));
                     state.roots.insert(rel.clone(), staged);
                 }
                 Err(_) => {

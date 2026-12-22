@@ -66,7 +66,7 @@ pub use project_dir::{
     evaluate_dir_with_integrity_dirs,
 };
 pub(crate) use project_dir::{
-    evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, written_project,
+    evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, written_workspaces,
 };
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};

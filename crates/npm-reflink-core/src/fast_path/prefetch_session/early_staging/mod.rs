@@ -9,6 +9,7 @@ use crate::{
     fast_path::{
         materialize::root_last,
         materializer::{DeferredTrash, PackageMaterializer},
+        publish::transaction::StagedRoot,
     },
     policy::Policy,
     store::{Integrity, Store, StoreEntry},
@@ -52,6 +53,7 @@ pub(crate) struct Staged {
     _guard: StoreReadGuard,
     cwd: PathBuf,
     roots: BTreeMap<String, PathBuf>,
+    created: BTreeMap<String, StagedRoot>,
     done: BTreeMap<String, StagedNode>,
     broken: bool,
     round: Round,
@@ -147,7 +149,7 @@ pub(crate) enum Parent {
 }
 
 pub(crate) struct Adopted {
-    pub(crate) roots: BTreeMap<String, PathBuf>,
+    pub(crate) roots: BTreeMap<String, StagedRoot>,
     pub(crate) done: BTreeSet<String>,
 }
 

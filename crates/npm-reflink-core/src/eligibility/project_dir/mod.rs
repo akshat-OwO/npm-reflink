@@ -247,16 +247,11 @@ fn flags_and_config_supported(
     .is_ok()
 }
 
-pub(crate) struct WrittenProject {
-    pub(crate) command: InstallCommand,
-    pub(crate) workspaces: Vec<String>,
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "the inputs evaluate_dir_skipping reads the command, config and manifests from"
 )]
-pub(crate) fn written_project(
+pub(crate) fn written_workspaces(
     cwd: &Path,
     explicit_command: Option<&str>,
     raw_npm_argv: &[String],
@@ -265,7 +260,7 @@ pub(crate) fn written_project(
     home: Option<&Path>,
     runtime: Option<&NpmRuntime>,
     owned: &BTreeSet<String>,
-) -> Option<WrittenProject> {
+) -> Option<Vec<String>> {
     let runtime = runtime?;
     let (command, args) = command_and_args(
         &mut FirstReason,
@@ -280,10 +275,7 @@ pub(crate) fn written_project(
         return None;
     }
     let manifests = ProjectManifests::load_from_dir_skipping(cwd, owned).ok()?;
-    Some(WrittenProject {
-        command,
-        workspaces: manifests.workspaces.keys().cloned().collect(),
-    })
+    Some(manifests.workspaces.keys().cloned().collect())
 }
 
 fn command_and_args<S: ReasonSink>(

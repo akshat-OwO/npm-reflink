@@ -13,6 +13,7 @@ use npm_reflink_core::{
 use super::{
     ASIDE_IN_TREE, MAX_SWAP_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, StagedSwap, StagedSwapKind,
     dot_entries::{inspect_dot_entries, preserve_user_dot_entries},
+    lock::mark_unfinished,
     staging::{abort_staging, create_staging, ensure_our_temp_name, validate_target_path},
 };
 use crate::{FsError, sys, validate};
@@ -241,6 +242,14 @@ pub(super) fn fallback_three_step_swap(
 }
 
 pub(super) fn restore_displaced_tree(displaced: &Path, target: &Path) -> Result<(), FsError> {
+    let restored = swap_back(displaced, target);
+    if restored.is_err() {
+        mark_unfinished(target);
+    }
+    restored
+}
+
+fn swap_back(displaced: &Path, target: &Path) -> Result<(), FsError> {
     match exchange("rollback-exchanged", displaced, target) {
         Ok(()) => Ok(()),
         Err(err) if sys::is_exchange_unsupported_error(&err) => {

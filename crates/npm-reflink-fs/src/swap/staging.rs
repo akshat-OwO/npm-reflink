@@ -9,7 +9,8 @@ use npm_reflink_core::{fault, umask::Umask};
 
 use super::{
     MAX_STAGING_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, SWAP_TMP_MARKER,
-    dot_entries::has_user_dot_entries, recover::abandoned_siblings,
+    dot_entries::has_user_dot_entries,
+    recover::{abandoned_siblings, claim},
 };
 use crate::{FsError, validate};
 
@@ -129,11 +130,12 @@ pub(super) fn holds_user_dot_entries(displaced: &Path) -> bool {
 }
 
 pub fn sweep_stale_siblings(target: &Path) -> Result<usize, FsError> {
+    let (_, name) = validate_target_path(target)?;
     Ok(abandoned_siblings(target)?
         .iter()
-        .filter(|sibling| {
-            !holds_user_dot_entries(sibling) && validate::remove_tree_force(sibling).is_ok()
-        })
+        .filter(|sibling| !holds_user_dot_entries(sibling))
+        .filter_map(|sibling| claim(sibling, &name))
+        .filter(|claimed| validate::remove_tree_force(claimed).is_ok())
         .count())
 }
 

@@ -20,7 +20,7 @@ use crate::{
         options::{FastPathOptions, PhaseTimings, debug_log},
         publish::{
             begin_publication, create_dir_symlink, publish_hidden_lockfile_in, relink_bins_in,
-            transaction::{PublishTransaction, StagingGuard},
+            transaction::{PublishTransaction, StagedRoot, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
         store_access::{touch_file_now, touch_store_entries},
@@ -116,7 +116,7 @@ pub(crate) fn publish_in_place(
     if !plan.nodes.is_empty() {
         for nm_rel in collect_top_nm_roots(plan) {
             let staged = create_in_place_staging(materializer, &cwd.join(&nm_rel))?;
-            staging_guard.track(format!("root:{nm_rel}"), staged.clone());
+            staging_guard.track_root(format!("root:{nm_rel}"), StagedRoot::new(staged.clone()));
             staged_nm_roots.insert(nm_rel, staged);
         }
     }
@@ -137,6 +137,7 @@ pub(crate) fn publish_in_place(
     let t_swap = Instant::now();
     let mut publish_tx = PublishTransaction::new(materializer, cwd);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    staging_guard.ensure_roots_unchanged()?;
     begin_publication(cwd)?;
     for link in &delta.retired_bins {
         let path = cwd.join(link);

@@ -18,7 +18,7 @@ use crate::{
         options::{FastPathOptions, PhaseTimings, debug_log},
         publish::{
             begin_publication, create_dir_symlink, publish_hidden_lockfile_in, relink_bins_in,
-            transaction::{PublishTransaction, StagingGuard},
+            transaction::{PublishTransaction, StagedRoot, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
         store_access::{touch_file_now, touch_store_entries},
@@ -79,7 +79,10 @@ pub(crate) fn publish_linked_in_place(
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
         let staged = create_in_place_staging(materializer, &cwd.join("node_modules"))?;
-        staging_guard.track("root:node_modules".to_owned(), staged.clone());
+        staging_guard.track_root(
+            "root:node_modules".to_owned(),
+            StagedRoot::new(staged.clone()),
+        );
         staged_nm_roots.insert("node_modules".to_owned(), staged);
     }
     let entries = materialize_plan_nodes(
@@ -100,6 +103,7 @@ pub(crate) fn publish_linked_in_place(
     let mut publish_tx = PublishTransaction::new(materializer, cwd);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let materialized = delta.materialized();
+    staging_guard.ensure_roots_unchanged()?;
     begin_publication(cwd)?;
     for loc in &materialized {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;

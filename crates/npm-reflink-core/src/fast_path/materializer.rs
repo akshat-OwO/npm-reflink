@@ -46,12 +46,6 @@ pub enum SwapHandleKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryScope {
-    pub nested_trees: Vec<PathBuf>,
-    pub keep_user_entries: bool,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Recovery {
     pub cleaned: bool,
@@ -120,9 +114,10 @@ pub trait PackageMaterializer: Send + Sync {
     fn recover_interrupted(
         &self,
         root_tree: &Path,
-        scope: &dyn Fn() -> Option<RecoveryScope>,
+        keep_user_entries: bool,
+        nested_trees: &dyn Fn() -> Option<Vec<PathBuf>>,
     ) -> io::Result<Recovery> {
-        let _ = (root_tree, scope);
+        let _ = (root_tree, keep_user_entries, nested_trees);
         Ok(Recovery::default())
     }
 

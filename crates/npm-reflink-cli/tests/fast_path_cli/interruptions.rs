@@ -549,3 +549,40 @@ fn recovery_waits_for_an_install_that_writes_the_tree() {
     run(&dir, &["--command", "install"]);
     assert_eq!(leftovers(&dir), Vec::<String>::new(), "missing lockfile");
 }
+
+#[test]
+fn a_recovery_killed_at_any_step_is_finished_by_the_next_install() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let f = Fixture::new();
+    let expected = expected_trees(&f);
+    let scenario = SCENARIOS
+        .iter()
+        .find(|scenario| scenario.label == "install without exchange")
+        .unwrap();
+    let interrupted = |name: &str| {
+        let dir = f.tmp.path().join(name);
+        prepare(&f, &dir, scenario);
+        let out = f.run(&dir, "install", "no-exchange,swap-placed@2");
+        assert_eq!(out.status.code(), Some(KILLED), "{name}");
+        dir
+    };
+    let out = f.run(&interrupted("trace"), "install", "trace");
+    let stderr = stderr_str(&out);
+    let steps: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("[npm-reflink] test fault: done "))
+        .collect();
+    assert!(
+        steps.contains(&"recovery-claimed@1") && steps.contains(&"dot-entry-moved@1"),
+        "{steps:?}"
+    );
+    for (index, step) in steps.iter().enumerate() {
+        let dir = interrupted(&format!("recovery-{index}"));
+        let out = f.run(&dir, "install", step);
+        assert_eq!(out.status.code(), Some(KILLED), "{step}");
+        let problems = check_next_install(&f, &dir, scenario, &expected);
+        assert!(problems.is_empty(), "recovery killed at {step}: {problems}");
+    }
+}

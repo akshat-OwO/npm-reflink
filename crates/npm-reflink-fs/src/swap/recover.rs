@@ -2,21 +2,20 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
+    sync::atomic::Ordering,
     time::{Duration, SystemTime},
 };
 
 use npm_reflink_core::{
-    fast_path::{Recovery, RecoveryScope},
-    hidden_lockfile::HIDDEN_LOCKFILE_NAME,
-    umask::Umask,
+    fast_path::Recovery, fault, hidden_lockfile::HIDDEN_LOCKFILE_NAME, umask::Umask,
 };
 
 use super::{
-    SWAP_OLD_MARKER, SWAP_TMP_MARKER,
+    ASIDE_IN_TREE, SWAP_OLD_MARKER, SWAP_SEQ, SWAP_TMP_MARKER,
     dot_entries::{
         has_user_dot_entries, preserve_user_dot_entries, remove_all_but_user_dot_entries,
     },
-    lock::{project_lock_path, try_acquire_project_lock},
+    lock::{mark_unfinished, project_lock_path, try_acquire_project_lock},
     staging::{parse_leading_pid, validate_target_path},
 };
 use crate::{FsError, sys, validate};
@@ -30,44 +29,125 @@ const OWNED_PREFIXES: [&str; 6] = [
     ".npm-reflink-interrupted-",
 ];
 
-const MTIME_JITTER: Duration = Duration::from_millis(10);
+const KEPT_MARKER: &str = ".npm-reflink-kept-";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Suspicion {
-    None,
-    TopLevel,
-    WholeTree,
-}
+const MTIME_JITTER: Duration = Duration::from_millis(10);
 
 pub fn recover_interrupted(
     root_tree: &Path,
     umask: Umask,
-    scope: &dyn Fn() -> Option<RecoveryScope>,
+    keep_user_entries: bool,
+    nested_trees: &dyn Fn() -> Option<Vec<PathBuf>>,
 ) -> Result<Recovery, FsError> {
     let mut recovery = Recovery::default();
-    let suspicion = suspect(root_tree)?;
-    if suspicion == Suspicion::None && abandoned_siblings(root_tree)?.is_empty() {
+    let Some(project) = root_tree.parent() else {
+        return Ok(recovery);
+    };
+    let kept = if keep_user_entries {
+        Vec::new()
+    } else {
+        siblings_of(root_tree, &[KEPT_MARKER], |_, _| true)?
+    };
+    if kept.is_empty() && !was_interrupted(root_tree)? {
         return Ok(recovery);
     }
-    let (Some(project), Some(scope)) = (root_tree.parent(), scope()) else {
+    let Some(nested_trees) = nested_trees() else {
         return Ok(recovery);
     };
     let Some(_lock) = try_acquire_project_lock(root_tree)? else {
         return Ok(recovery);
     };
-    let trees = scope.nested_trees.iter().map(PathBuf::as_path);
-    for tree in trees.chain([root_tree]) {
+    for path in &kept {
+        recovery.cleaned |= validate::remove_tree_force(path).is_ok();
+    }
+    for tree in nested_trees.iter().map(PathBuf::as_path).chain([root_tree]) {
         if !is_confined(project, tree) {
             continue;
         }
-        recover_siblings(tree, umask, scope.keep_user_entries, &mut recovery)?;
-        recovery.cleaned |= match suspicion {
-            Suspicion::None => false,
-            Suspicion::TopLevel => is_real_dir(tree) && sweep_level(tree, &mut |_, _| false),
-            Suspicion::WholeTree => sweep_tree(tree),
-        };
+        if let Err(err) = recover_siblings(root_tree, tree, umask, keep_user_entries, &mut recovery)
+        {
+            mark_unfinished(tree);
+            return Err(err);
+        }
+        recovery.cleaned |= sweep_tree(tree);
     }
     Ok(recovery)
+}
+
+fn was_interrupted(root_tree: &Path) -> Result<bool, FsError> {
+    if fs::symlink_metadata(project_lock_path(root_tree)?).is_ok()
+        || !abandoned_siblings(root_tree)?.is_empty()
+    {
+        return Ok(true);
+    }
+    let modified = |meta: fs::Metadata| meta.modified().ok();
+    let tree = fs::symlink_metadata(root_tree)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .and_then(modified);
+    let Some(tree) = tree else {
+        return Ok(false);
+    };
+    let lockfile = fs::symlink_metadata(root_tree.join(HIDDEN_LOCKFILE_NAME))
+        .ok()
+        .and_then(modified);
+    let search = match lockfile {
+        Some(lockfile) if tree <= lockfile + MTIME_JITTER => return Ok(false),
+        Some(lockfile) => Search {
+            changed_after: Some(lockfile + MTIME_JITTER),
+            first_only: true,
+        },
+        None => Search {
+            changed_after: None,
+            first_only: true,
+        },
+    };
+    let mut found = Vec::new();
+    search.level(root_tree, &mut found);
+    Ok(!found.is_empty())
+}
+
+struct Search {
+    changed_after: Option<SystemTime>,
+    first_only: bool,
+}
+
+impl Search {
+    fn level(&self, dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if self.first_only && !found.is_empty() {
+                return;
+            }
+            let name = entry.file_name();
+            if is_abandoned_inside(&name) {
+                found.push(entry.path());
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = name.as_encoded_bytes();
+            if name == b".bin" || name == b".store" || name.starts_with(b"@") {
+                if self.may_hold(&entry) {
+                    self.level(&entry.path(), found);
+                }
+            } else if self.changed_after.is_none() && !name.starts_with(b".") {
+                let nested = entry.path().join("node_modules");
+                if is_real_dir(&nested) {
+                    self.level(&nested, found);
+                }
+            }
+        }
+    }
+
+    fn may_hold(&self, entry: &fs::DirEntry) -> bool {
+        self.changed_after.is_none_or(|time| {
+            entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified > time)
+        })
+    }
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -91,25 +171,6 @@ fn is_confined(project: &Path, tree: &Path) -> bool {
     }
 }
 
-fn suspect(root_tree: &Path) -> Result<Suspicion, FsError> {
-    if fs::symlink_metadata(project_lock_path(root_tree)?).is_ok() {
-        return Ok(Suspicion::WholeTree);
-    }
-    let modified = |path: &Path| fs::symlink_metadata(path).and_then(|meta| meta.modified());
-    let tree = fs::symlink_metadata(root_tree)
-        .ok()
-        .filter(fs::Metadata::is_dir)
-        .and_then(|meta| meta.modified().ok());
-    let Some(tree) = tree else {
-        return Ok(Suspicion::None);
-    };
-    Ok(match modified(&root_tree.join(HIDDEN_LOCKFILE_NAME)) {
-        Ok(SystemTime::UNIX_EPOCH) | Err(_) => Suspicion::WholeTree,
-        Ok(lockfile) if tree > lockfile + MTIME_JITTER => Suspicion::TopLevel,
-        Ok(_) => Suspicion::None,
-    })
-}
-
 fn is_abandoned(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .and_then(parse_leading_pid)
@@ -125,6 +186,14 @@ fn is_abandoned_inside(name: &OsStr) -> bool {
 }
 
 pub(super) fn abandoned_siblings(tree: &Path) -> Result<Vec<PathBuf>, FsError> {
+    siblings_of(tree, &[SWAP_TMP_MARKER, SWAP_OLD_MARKER], is_abandoned)
+}
+
+fn siblings_of(
+    tree: &Path,
+    markers: &[&str],
+    matches: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<PathBuf>, FsError> {
     let (parent, name) = validate_target_path(tree)?;
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
@@ -137,20 +206,36 @@ pub(super) fn abandoned_siblings(tree: &Path) -> Result<Vec<PathBuf>, FsError> {
             });
         }
     };
-    let prefixes = [SWAP_TMP_MARKER, SWAP_OLD_MARKER].map(|marker| format!("{name}{marker}"));
+    let prefixes: Vec<String> = markers
+        .iter()
+        .map(|marker| format!("{name}{marker}"))
+        .collect();
     Ok(entries
         .flatten()
         .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| prefixes.iter().any(|prefix| is_abandoned(name, prefix)))
+            entry.file_name().to_str().is_some_and(|name| {
+                prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix) && matches(name, prefix))
+            })
         })
         .map(|entry| entry.path())
         .collect())
 }
 
+pub(super) fn claim(path: &Path, target_name: &str) -> Option<PathBuf> {
+    let claimed = own_path(path.parent()?, &format!("{target_name}{SWAP_OLD_MARKER}"));
+    fault::step("recovery-claimed", || fs::rename(path, &claimed)).ok()?;
+    Some(claimed)
+}
+
+fn own_path(parent: &Path, prefix: &str) -> PathBuf {
+    let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!("{prefix}{}-r{seq}", std::process::id()))
+}
+
 fn recover_siblings(
+    root_tree: &Path,
     tree: &Path,
     umask: Umask,
     keep_user_entries: bool,
@@ -161,23 +246,37 @@ fn recover_siblings(
         return Ok(());
     };
     keep_mtime(parent, || {
-        for sibling in siblings {
-            if has_user_dot_entries(&sibling) {
+        for sibling in &siblings {
+            let Some(claimed) = claim(sibling, "node_modules") else {
+                continue;
+            };
+            recovery.cleaned = true;
+            if has_user_dot_entries(&claimed) {
                 if fs::symlink_metadata(tree).is_err() && fs::create_dir(tree).is_ok() {
                     validate::apply_dir_permissions(tree, umask)?;
                 }
-                let moved = keep_mtime(tree, || preserve_user_dot_entries(&sibling, tree, None))?;
-                recovery.cleaned |= !moved.is_empty();
-                if keep_user_entries && has_user_dot_entries(&sibling) {
-                    recovery.cleaned |= remove_all_but_user_dot_entries(&sibling);
-                    recovery.kept.push(sibling);
+                keep_mtime(tree, || preserve_user_dot_entries(&claimed, tree, None))?;
+                if keep_user_entries && has_user_dot_entries(&claimed) {
+                    remove_all_but_user_dot_entries(&claimed);
+                    recovery.kept.push(set_apart(root_tree, claimed));
                     continue;
                 }
             }
-            recovery.cleaned |= validate::remove_tree_force(&sibling).is_ok();
+            let _ = validate::remove_tree_force(&claimed);
         }
         Ok(())
     })
+}
+
+fn set_apart(root_tree: &Path, claimed: PathBuf) -> PathBuf {
+    let Some(project) = root_tree.parent() else {
+        return claimed;
+    };
+    let kept = own_path(project, &format!("node_modules{KEPT_MARKER}"));
+    match fs::rename(&claimed, &kept) {
+        Ok(()) => kept,
+        Err(_) => claimed,
+    }
 }
 
 fn keep_mtime<T>(dir: &Path, change: impl FnOnce() -> T) -> T {
@@ -189,57 +288,32 @@ fn keep_mtime<T>(dir: &Path, change: impl FnOnce() -> T) -> T {
     done
 }
 
-fn sweep_level(dir: &Path, visit: &mut dyn FnMut(&str, &Path) -> bool) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    let mut abandoned = Vec::new();
-    let mut swept = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if is_abandoned_inside(&name) {
-            abandoned.push(entry.path());
-        } else if entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && let Some(name) = name.to_str()
-        {
-            swept |= if name == ".bin" || name.starts_with('@') {
-                sweep_level(&entry.path(), visit)
-            } else {
-                visit(name, &entry.path())
-            };
-        }
-    }
-    if !abandoned.is_empty() {
-        keep_mtime(dir, || {
-            for path in &abandoned {
-                let _ = validate::remove_tree_force(path);
-            }
-        });
-        swept = true;
-    }
-    swept
-}
-
 fn sweep_tree(tree: &Path) -> bool {
     if !is_real_dir(tree) {
         return false;
     }
+    let mut found = Vec::new();
+    let search = Search {
+        changed_after: None,
+        first_only: false,
+    };
+    search.level(tree, &mut found);
+    for path in &found {
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        keep_mtime(parent, || {
+            if let Some(claimed) = claim(path, ASIDE_IN_TREE) {
+                let _ = validate::remove_tree_force(&claimed);
+            }
+        });
+    }
     let store = tree.join(".store");
-    let linked = is_real_dir(&store);
-    let swept = sweep_level(tree, &mut |name, dir| {
-        if name == ".store" {
-            sweep_level(dir, &mut |_, entry| sweep_tree(&entry.join("node_modules")))
-        } else if name.starts_with('.') {
-            false
-        } else {
-            sweep_tree(&dir.join("node_modules"))
-        }
-    });
-    if linked {
+    if is_real_dir(&store) {
         remove_empty_scopes(tree);
         remove_empty_scopes(&store);
     }
-    swept
+    !found.is_empty()
 }
 
 fn remove_empty_scopes(dir: &Path) {

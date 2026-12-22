@@ -8,7 +8,7 @@ pub enum InstallCommand {
 }
 
 impl InstallCommand {
-    pub(super) fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         match raw {
             "ci" | "clean-install" => Some(Self::Ci),
             "install" | "i" | "add" => Some(Self::Install),

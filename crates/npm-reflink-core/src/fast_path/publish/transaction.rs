@@ -12,7 +12,10 @@ use crate::{
         in_place::{IN_PLACE_OLD_MARKER, in_place_temp},
         materialize::root_last,
         materializer::{PackageMaterializer, SwapHandle, SwapHandleKind},
-        publish::{PUBLICATION, PUBLICATION_INCOMPLETE},
+        publish::{
+            PUBLICATION, PUBLICATION_INCOMPLETE,
+            rollback::{FsIdentity, fs_identity},
+        },
         result::FastPathError,
         store_access::distrust_hidden_lockfile,
     },
@@ -24,6 +27,7 @@ use crate::{
 pub(crate) struct StagingGuard<'a> {
     materializer: &'a dyn PackageMaterializer,
     active: BTreeMap<String, PathBuf>,
+    created: BTreeMap<PathBuf, Option<FsIdentity>>,
 }
 
 impl<'a> StagingGuard<'a> {
@@ -31,6 +35,7 @@ impl<'a> StagingGuard<'a> {
         Self {
             materializer,
             active: BTreeMap::new(),
+            created: BTreeMap::new(),
         }
     }
 
@@ -38,8 +43,44 @@ impl<'a> StagingGuard<'a> {
         self.active.insert(key, path);
     }
 
+    pub(crate) fn track_root(&mut self, key: String, root: StagedRoot) {
+        self.created.insert(root.path.clone(), root.identity);
+        self.track(key, root.path);
+    }
+
+    pub(crate) fn ensure_roots_unchanged(&self) -> Result<(), FastPathError> {
+        match self
+            .created
+            .iter()
+            .find(|(path, identity)| fs_identity(path) != **identity)
+        {
+            None => Ok(()),
+            Some((path, _)) => Err(FastPathError::Io {
+                operation: "publish",
+                path: path.clone(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "another process took the staging tree",
+                ),
+            }),
+        }
+    }
+
     pub(crate) fn take(&mut self, key: &str) -> Option<PathBuf> {
         self.active.remove(key)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedRoot {
+    pub(crate) path: PathBuf,
+    identity: Option<FsIdentity>,
+}
+
+impl StagedRoot {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        let identity = fs_identity(&path);
+        Self { path, identity }
     }
 }
 

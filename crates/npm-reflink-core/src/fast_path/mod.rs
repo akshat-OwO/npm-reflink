@@ -28,9 +28,7 @@ pub use git::{
     GitSessionError,
 };
 pub use isolation::{isolate_hardlinked_package_in_cwd, isolate_hardlinked_tree_in_cwd};
-pub use materializer::{
-    DeferredTrash, PackageMaterializer, Recovery, RecoveryScope, SwapHandle, SwapHandleKind,
-};
+pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle, SwapHandleKind};
 pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
 pub use prefetch::PrefetchRequest;
 pub use prefetch_session::{

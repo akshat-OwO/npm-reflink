@@ -7,6 +7,7 @@ use std::{
 
 use npm_reflink_core::fault;
 
+use super::lock::mark_unfinished;
 use crate::{FsError, validate};
 
 fn is_preserved_user_dot_name(name: &str) -> bool {
@@ -71,9 +72,12 @@ pub(super) fn remove_all_but_user_dot_entries(dir: &Path) -> bool {
 
 pub(super) fn restore_moved_dot_entries(from_dir: &Path, to_dir: &Path, moved: &[OsString]) {
     for name in moved.iter().rev() {
-        let _ = fault::step("dot-entry-restored", || {
+        let restored = fault::step("dot-entry-restored", || {
             fs::rename(from_dir.join(name), to_dir.join(name))
         });
+        if restored.is_err() {
+            mark_unfinished(from_dir);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use super::{LOCK_MARKER, staging::validate_target_path};
@@ -15,6 +16,26 @@ pub struct ProjectLock {
     _file: fs::File,
 }
 
+static UNFINISHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(super) fn mark_unfinished(target: &Path) {
+    UNFINISHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(target.to_path_buf());
+}
+
+#[cfg(unix)]
+fn take_unfinished(lock_path: &Path) -> bool {
+    let Some(project) = lock_path.parent() else {
+        return false;
+    };
+    let mut unfinished = UNFINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = unfinished.len();
+    unfinished.retain(|target| !target.starts_with(project));
+    unfinished.len() < before
+}
+
 impl Drop for ProjectLock {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -22,6 +43,7 @@ impl Drop for ProjectLock {
             use std::os::unix::fs::MetadataExt as _;
             if let Ok(meta) = fs::symlink_metadata(&self.path)
                 && (meta.dev(), meta.ino()) == self.inode
+                && !take_unfinished(&self.path)
             {
                 let _ = fs::remove_file(&self.path);
             }
