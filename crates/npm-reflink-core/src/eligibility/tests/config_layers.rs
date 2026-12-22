@@ -51,6 +51,26 @@ fn config_precedence_cli_over_env_over_project_over_user_over_global() {
 }
 
 #[test]
+fn fund_values_count_as_on_or_off_the_way_npm_reads_them() {
+    let env = BTreeMap::from([("NO".to_owned(), "false".to_owned())]);
+    for (rc, on) in [
+        ("fund", true),
+        ("fund=", true),
+        ("fund=0", true),
+        ("fund=${NO}", true),
+        ("fund[]=true", true),
+        ("fund=false", false),
+        ("fund=null", false),
+        ("fund=undefined", false),
+        ("fund=${UNSET?}", false),
+    ] {
+        let cfg = NpmConfig::from_sources(None, None, Some(rc), &env, test_platform());
+        let eff = flatten_config(&cfg, &ConfigLayer::default(), InstallCommand::Ci).unwrap();
+        assert_eq!(eff.fund, on, "{rc}");
+    }
+}
+
+#[test]
 fn invalid_tree_config_value_is_ineligible_not_default() {
     let env = BTreeMap::new();
     let cfg = NpmConfig::from_sources(
