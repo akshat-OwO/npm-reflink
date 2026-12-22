@@ -110,12 +110,12 @@ fn real_npm_invalid_and_missing_edges_match_npm() {
             .join("\n")
     };
 
-    let cases: [(&str, &str, serde_json::Value, &[&str], bool, &str); 8] = [
+    let cases = [
         (
             "valid",
             "ci",
             serde_json::json!({ "peer-host-ok": "1.0.0", "peer-lib": "1.0.0" }),
-            &["peer-host-ok", "peer-lib"],
+            &["peer-host-ok", "peer-lib"][..],
             false,
             "fast-path status=done",
         ),
