@@ -6,7 +6,7 @@ use std::{
 };
 
 use npm_reflink_core::{
-    cacache::{CheckWait, InstallUse, UsedEntries, check_pending},
+    cacache::{CheckWait, InstallUse, NpmProcess, UsedEntries, check_pending},
     store::Store,
 };
 use npm_reflink_fs::Materializer;
@@ -48,7 +48,7 @@ pub(crate) fn spawn_entry_check(
     used: &UsedEntries,
     project: &Path,
     started: SystemTime,
-    npm: Option<u32>,
+    npm: Option<&NpmProcess>,
 ) -> io::Result<()> {
     let waits_for_check = cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some();
     used.owe_check(&InstallUse {
@@ -64,26 +64,36 @@ pub(crate) fn spawn_entry_check(
 }
 
 #[cfg(unix)]
-pub(crate) fn npm_pid() -> Option<u32> {
-    Some(std::os::unix::process::parent_id())
+pub(crate) fn npm_process() -> Option<NpmProcess> {
+    Some(NpmProcess {
+        pid: std::os::unix::process::parent_id(),
+        namespace: pid_namespace(),
+    })
 }
 
 #[cfg(not(unix))]
-pub(crate) fn npm_pid() -> Option<u32> {
+pub(crate) fn npm_process() -> Option<NpmProcess> {
     None
 }
 
 #[cfg(unix)]
-fn is_running(pid: u32) -> bool {
+fn pid_namespace() -> Option<String> {
+    let namespace = std::fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(namespace.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+fn is_running(npm: &NpmProcess) -> bool {
     use rustix::process::{Pid, test_kill_process};
 
-    i32::try_from(pid)
-        .ok()
-        .and_then(Pid::from_raw)
-        .is_some_and(|pid| test_kill_process(pid).is_ok())
+    npm.namespace == pid_namespace()
+        && i32::try_from(npm.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| test_kill_process(pid).is_ok())
 }
 
 #[cfg(not(unix))]
-fn is_running(_pid: u32) -> bool {
+fn is_running(_npm: &NpmProcess) -> bool {
     false
 }

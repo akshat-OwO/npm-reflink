@@ -139,7 +139,7 @@ mod blob;
 use blob::VerifiedBlob;
 
 mod pending;
-pub use pending::{InstallUse, PENDING_CHECKS_DIR};
+pub use pending::{InstallUse, NpmProcess, PENDING_CHECKS_DIR};
 
 mod quiet;
 

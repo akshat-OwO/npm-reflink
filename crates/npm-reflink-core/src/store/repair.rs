@@ -51,6 +51,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Store {
+    pub(crate) fn begin_check(&self) {
+        self.checks.builds_dropped.store(false, Ordering::Relaxed);
+    }
+
     pub fn take_repair_notices(&self) -> Vec<RepairNotice> {
         if self.checks.notices_read.swap(true, Ordering::Relaxed) {
             return Vec::new();

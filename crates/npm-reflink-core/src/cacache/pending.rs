@@ -1,63 +1,159 @@
 use std::{
     io::{BufRead as _, Write as _},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use super::*;
-use crate::store::{STAGING_PREFIX, STORE_VERSION_DIR};
+use crate::{
+    integrity_lookup::Sha1Digest,
+    store::{EntryKey, EntryKind, STAGING_PREFIX, STORE_VERSION_DIR},
+};
 
 pub const PENDING_CHECKS_DIR: &str = "pending-checks";
 
-const CLAIMED_SUFFIX: &str = ".checking";
+const MERGED: &str = "merged";
+const CHECKING: &str = "checking";
+const MOST_LISTS: usize = 100;
 const ABANDONED_WRITE: Duration = Duration::from_secs(60 * 60);
 const LONGEST_INSTALL: Duration = Duration::from_secs(60 * 60);
 
-static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NpmProcess {
+    pub pid: u32,
+    pub namespace: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct InstallUse<'a> {
     pub project: &'a Path,
     pub started: SystemTime,
-    pub npm: Option<u32>,
+    pub npm: Option<&'a NpmProcess>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct OwedCheck {
+pub(super) struct OwingInstall {
     pub(super) since: SystemTime,
     pub(super) started: SystemTime,
     pub(super) finished: SystemTime,
-    npm: Option<u32>,
+    npm: Option<NpmProcess>,
     pub(super) project: OsString,
     pub(super) cacache_dir: OsString,
 }
 
-impl OwedCheck {
-    pub(super) fn npm_is_running(&self, now: SystemTime, is_running: fn(u32) -> bool) -> bool {
+impl OwingInstall {
+    pub(super) fn npm_is_running(
+        &self,
+        now: SystemTime,
+        is_running: fn(&NpmProcess) -> bool,
+    ) -> bool {
         let could_be_installing = now
             .duration_since(self.finished)
             .is_ok_and(|age| age < LONGEST_INSTALL);
-        could_be_installing && self.npm.is_some_and(is_running)
-    }
-
-    fn read_header(path: &Path) -> Option<Self> {
-        let mut header = String::new();
-        BufReader::new(fs::File::open(path).ok()?)
-            .read_line(&mut header)
-            .ok()?;
-        serde_json::from_str(&header).ok()
+        could_be_installing && self.npm.as_ref().is_some_and(is_running)
     }
 }
 
-pub(super) struct ClaimedCheck {
-    path: PathBuf,
-    pub(super) owed: OwedCheck,
-    pub(super) entries: String,
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OwedEntry {
+    pub(super) install: usize,
+    pub(super) sha1: Option<Sha1Digest>,
 }
 
-impl ClaimedCheck {
-    pub(super) fn settle(self) -> io::Result<()> {
-        fs::remove_file(self.path)
+#[derive(Debug, Default, Clone)]
+pub(super) struct OwedList {
+    pub(super) installs: Vec<OwingInstall>,
+    pub(super) entries: BTreeMap<EntryKey, OwedEntry>,
+}
+
+impl OwedList {
+    pub(super) fn render(&self) -> io::Result<String> {
+        let mut out = serde_json::to_string(&self.installs)?;
+        out.reserve(self.entries.len() * 128);
+        out.push('\n');
+        for ((kind, integrity), OwedEntry { install, sha1 }) in &self.entries {
+            out.push_str(&install.to_string());
+            out.push(' ');
+            out.push_str(kind.dir_name());
+            out.push(' ');
+            out.push_str(&integrity.to_sri());
+            if let Some(sha1) = sha1 {
+                out.push(' ');
+                out.push_str(&sha1.to_sri());
+            }
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let (header, lines) = text.split_once('\n')?;
+        let installs: Vec<OwingInstall> = serde_json::from_str(header).ok()?;
+        let entries = lines
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let install = fields.next()?.parse().ok()?;
+                installs.get(install)?;
+                let dir = fields.next()?;
+                let kind = [EntryKind::ReadOnly, EntryKind::Writable]
+                    .into_iter()
+                    .find(|kind| kind.dir_name() == dir)?;
+                let integrity = Integrity::parse(fields.next()?).ok()?;
+                let sha1 = fields.next().and_then(Sha1Digest::parse_sri_only);
+                Some(((kind, integrity), OwedEntry { install, sha1 }))
+            })
+            .collect();
+        Some(Self { installs, entries })
+    }
+
+    fn absorb(&mut self, other: Self) {
+        let offset = self.installs.len();
+        self.installs.extend(other.installs);
+        for (key, mut owed) in other.entries {
+            owed.install += offset;
+            let Some(known) = self.entries.get_mut(&key) else {
+                self.entries.insert(key, owed);
+                continue;
+            };
+            let finished = |owed: &OwedEntry| self.installs.get(owed.install).map(|i| i.finished);
+            let (latest, earlier) = if finished(&owed) >= finished(known) {
+                (owed, *known)
+            } else {
+                (*known, owed)
+            };
+            *known = OwedEntry {
+                install: latest.install,
+                sha1: latest.sha1.or(earlier.sha1),
+            };
+            let Some((since, started)) = self
+                .installs
+                .get(earlier.install)
+                .map(|install| (install.since, install.started))
+            else {
+                continue;
+            };
+            if let Some(install) = self.installs.get_mut(latest.install) {
+                install.since = install.since.min(since);
+                install.started = install.started.min(started);
+            }
+        }
+    }
+
+    fn drop_idle_installs(&mut self, still_matters: impl Fn(&OwingInstall) -> bool) {
+        let owing: BTreeSet<usize> = self.entries.values().map(|owed| owed.install).collect();
+        let mut moved = BTreeMap::new();
+        let installs = std::mem::take(&mut self.installs);
+        for (at, install) in installs.into_iter().enumerate() {
+            if owing.contains(&at) || still_matters(&install) {
+                moved.insert(at, self.installs.len());
+                self.installs.push(install);
+            }
+        }
+        for owed in self.entries.values_mut() {
+            if let Some(at) = moved.get(&owed.install) {
+                owed.install = *at;
+            }
+        }
     }
 }
 
@@ -72,143 +168,191 @@ impl PendingChecks {
         }
     }
 
-    fn paths(&self) -> Vec<PathBuf> {
+    fn files(&self) -> Vec<(OsString, PathBuf)> {
         fs::read_dir(&self.dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| {
-                !entry
-                    .file_name()
-                    .as_encoded_bytes()
-                    .starts_with(STAGING_PREFIX.as_bytes())
-            })
-            .map(|entry| entry.path())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_dir()))
+            .map(|entry| (entry.file_name(), entry.path()))
             .collect()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.paths().is_empty()
-    }
-
-    pub(super) fn owed(&self) -> Vec<OwedCheck> {
-        self.paths()
-            .iter()
-            .filter_map(|path| OwedCheck::read_header(path))
-            .collect()
-    }
-
-    pub(super) fn claim_oldest(&self) -> io::Result<Option<ClaimedCheck>> {
-        let mut paths: Vec<(Option<SystemTime>, PathBuf)> = self
-            .paths()
+    fn lists(&self) -> Vec<PathBuf> {
+        self.files()
             .into_iter()
-            .map(|path| (OwedCheck::read_header(&path).map(|owed| owed.since), path))
-            .collect();
-        paths.sort();
-        for (since, path) in paths {
-            if since.is_none() {
-                fs::remove_file(&path)?;
-                continue;
-            }
-            let claimed = claimed_path(&path);
-            if claimed != path {
-                fs::rename(&path, &claimed)?;
-            }
-            let text = fs::read_to_string(&claimed)?;
-            let Some((header, entries)) = text.split_once('\n') else {
-                fs::remove_file(&claimed)?;
-                continue;
-            };
-            return Ok(Some(ClaimedCheck {
-                path: claimed,
-                owed: serde_json::from_str(header)?,
-                entries: entries.to_owned(),
-            }));
-        }
-        Ok(None)
+            .filter(|(name, _)| !is_unfinished_write(name))
+            .map(|(_, path)| path)
+            .collect()
     }
 
-    pub(super) fn remove_abandoned_writes(&self) {
-        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let is_write = entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(STAGING_PREFIX.as_bytes());
+    pub(super) fn len(&self) -> usize {
+        self.lists().len()
+    }
+
+    pub(super) fn installs(&self) -> Vec<OwingInstall> {
+        let read = |path: PathBuf| -> Option<Vec<OwingInstall>> {
+            let mut header = String::new();
+            BufReader::new(fs::File::open(path).ok()?)
+                .read_line(&mut header)
+                .ok()?;
+            serde_json::from_str(&header).ok()
+        };
+        self.lists()
+            .into_iter()
+            .filter_map(read)
+            .flatten()
+            .collect()
+    }
+
+    pub(super) fn resume(&self) {
+        let _ = fs::rename(
+            self.dir.join(CHECKING),
+            self.dir.join(format!("{CHECKING}-{}", unique_name())),
+        );
+        for (name, path) in self.files() {
             let is_abandoned = || {
-                entry
-                    .metadata()
+                fs::symlink_metadata(&path)
                     .and_then(|meta| meta.modified())
                     .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > ABANDONED_WRITE))
             };
-            if is_write && is_abandoned() {
-                let _ = fs::remove_file(entry.path());
+            if is_unfinished_write(&name) && is_abandoned() {
+                let _ = fs::remove_file(&path);
             }
         }
     }
-}
 
-fn claimed_path(path: &Path) -> PathBuf {
-    if path
-        .as_os_str()
-        .as_encoded_bytes()
-        .ends_with(CLAIMED_SUFFIX.as_bytes())
-    {
-        return path.to_path_buf();
+    pub(super) fn merge(
+        &self,
+        is_stored: impl Fn(&EntryKey) -> bool,
+        is_running: fn(&NpmProcess) -> bool,
+    ) -> io::Result<()> {
+        let mut merged = OwedList::default();
+        let mut sources = Vec::new();
+        for path in self.lists() {
+            if path.file_name() == Some(OsStr::new(CHECKING)) {
+                continue;
+            }
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    if let Some(list) = std::str::from_utf8(&bytes).ok().and_then(OwedList::parse) {
+                        merged.absorb(list);
+                    }
+                    sources.push(path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => sources.push(path),
+            }
+        }
+        merged.entries.retain(|key, _| is_stored(key));
+        let now = SystemTime::now();
+        merged.drop_idle_installs(|install| install.npm_is_running(now, is_running));
+        let target = self.dir.join(MERGED);
+        if !merged.installs.is_empty() {
+            self.write(MERGED, &merged)?;
+            sources.retain(|source| *source != target);
+        }
+        for source in sources {
+            match fs::remove_file(source) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+        Ok(())
     }
-    let mut claimed = path.as_os_str().to_owned();
-    claimed.push(CLAIMED_SUFFIX);
-    claimed.into()
-}
 
-impl UsedEntries {
-    pub fn owe_check(&self, install: &InstallUse<'_>) -> io::Result<()> {
-        let PendingChecks { dir } = PendingChecks::of(&self.store_root);
-        match fs::create_dir(&dir) {
-            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
-            _ => {}
+    pub(super) fn claim_merged(&self) -> io::Result<Option<OwedList>> {
+        let claimed = self.dir.join(CHECKING);
+        match fs::rename(self.dir.join(MERGED), &claimed) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
         }
-        let project = install.project.as_os_str();
-        let cacache_dir = std::path::absolute(&self.cacache_dir)?.into_os_string();
-        let entries = self.render();
+        Ok(OwedList::parse(&fs::read_to_string(&claimed)?))
+    }
 
-        let mut name = blake3::Hasher::new();
-        for part in [
-            project.as_encoded_bytes(),
-            cacache_dir.as_encoded_bytes(),
-            entries.as_bytes(),
-        ] {
-            name.update(part).update(&[0]);
-        }
-        let path = dir.join(name.finalize().to_hex().as_str());
-        let finished = SystemTime::now();
-        let since = [claimed_path(&path), path.clone()]
-            .iter()
-            .filter_map(|earlier| OwedCheck::read_header(earlier))
-            .map(|earlier| earlier.since)
-            .fold(finished, SystemTime::min);
-        let header = serde_json::to_string(&OwedCheck {
-            since,
-            started: install.started,
-            finished,
-            npm: install.npm,
-            project: project.to_owned(),
-            cacache_dir,
-        })?;
+    pub(super) fn settle(&self) -> io::Result<()> {
+        fs::remove_file(self.dir.join(CHECKING))
+    }
 
-        let staged = dir.join(format!(
-            "{STAGING_PREFIX}{}-{}",
-            std::process::id(),
-            WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+    fn write(&self, name: &str, list: &OwedList) -> io::Result<()> {
+        let staged = self.dir.join(format!("{STAGING_PREFIX}{}", unique_name()));
+        let text = list.render()?;
         let written = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)
-            .and_then(|mut file| file.write_all(format!("{header}\n{entries}").as_bytes()))
-            .and_then(|()| fs::rename(&staged, &path));
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .and_then(|()| fs::rename(&staged, self.dir.join(name)));
         if written.is_err() {
             let _ = fs::remove_file(&staged);
         }
         written
+    }
+
+    fn make_room(&self) {
+        let mut files = self.files();
+        if files.len() < MOST_LISTS {
+            return;
+        }
+        files.retain(|(name, _)| name != MERGED && name != CHECKING);
+        let mut by_age: Vec<(Option<SystemTime>, PathBuf)> = files
+            .into_iter()
+            .map(|(_, path)| {
+                let written = fs::symlink_metadata(&path).and_then(|meta| meta.modified());
+                (written.ok(), path)
+            })
+            .collect();
+        by_age.sort();
+        let spare = by_age.len().saturating_sub(MOST_LISTS / 2);
+        for (_, path) in by_age.into_iter().take(spare) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn is_unfinished_write(name: &OsStr) -> bool {
+    name.as_encoded_bytes()
+        .starts_with(STAGING_PREFIX.as_bytes())
+}
+
+fn unique_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{nanos:x}-{}", std::process::id())
+}
+
+impl UsedEntries {
+    pub fn owe_check(&self, install: &InstallUse<'_>) -> io::Result<()> {
+        let pending = PendingChecks::of(&self.store_root);
+        match fs::create_dir(&pending.dir) {
+            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        pending.make_room();
+        let finished = SystemTime::now();
+        let list = OwedList {
+            installs: vec![OwingInstall {
+                since: finished,
+                started: install.started,
+                finished,
+                npm: install.npm.cloned(),
+                project: install.project.as_os_str().to_owned(),
+                cacache_dir: std::path::absolute(&self.cacache_dir)?.into_os_string(),
+            }],
+            entries: self
+                .entries
+                .iter()
+                .map(|(key, sha1)| {
+                    let owed = OwedEntry {
+                        install: 0,
+                        sha1: *sha1,
+                    };
+                    (*key, owed)
+                })
+                .collect(),
+        };
+        pending.write(&unique_name(), &list)
     }
 }

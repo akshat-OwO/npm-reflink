@@ -15,6 +15,16 @@ pub(crate) struct Use<'a> {
 pub(crate) type UnpackTarball<'a> = &'a dyn Fn(&Path, &mut ContentHashes) -> io::Result<bool>;
 
 impl Store {
+    pub(crate) fn has_entry(&self, (kind, integrity): &EntryKey) -> bool {
+        self.lookup_kind(integrity, *kind).is_some()
+    }
+
+    pub(crate) fn last_checked(&self, (kind, integrity): &EntryKey) -> Option<SystemTime> {
+        fs::metadata(self.entry_record_path(integrity, *kind))
+            .and_then(|meta| meta.modified())
+            .ok()
+    }
+
     pub(crate) fn check_entry(
         &self,
         integrity: &Integrity,
@@ -27,9 +37,9 @@ impl Store {
         };
         let started = SystemTime::now();
         let record_path = self.entry_record_path(integrity, kind);
-        let checked_since_use = fs::metadata(&record_path)
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|checked| checked >= used.before && checked <= started);
+        let checked_since_use = self
+            .last_checked(&(kind, *integrity))
+            .is_some_and(|checked| checked >= used.before && checked <= started);
         if checked_since_use {
             return Ok(());
         }

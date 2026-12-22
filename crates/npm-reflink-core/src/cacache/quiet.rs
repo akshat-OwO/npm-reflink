@@ -10,12 +10,16 @@ const POLL: Duration = Duration::from_millis(100);
 const LONGEST_SLEEP: Duration = Duration::from_secs(1);
 const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(5);
 const OVERDUE: Duration = Duration::from_secs(10 * 60);
+const OVERDUE_SLICE: Duration = Duration::from_millis(50);
+const MERGE_FROM: usize = 16;
 
 pub(super) struct QuietStore {
     store: Store,
     wait: CheckWait,
     last_use: Option<SystemTime>,
     looked: Instant,
+    slice_ends: Option<Instant>,
+    sliced_after: Option<SystemTime>,
 }
 
 impl QuietStore {
@@ -25,6 +29,8 @@ impl QuietStore {
             wait,
             last_use: None,
             looked: Instant::now(),
+            slice_ends: None,
+            sliced_after: None,
         }
     }
 
@@ -33,7 +39,8 @@ impl QuietStore {
             return Ok(());
         }
         self.looked = Instant::now();
-        if self.store.last_use() == self.last_use {
+        let slice_is_over = self.slice_ends.is_some_and(|ends| ends <= self.looked);
+        if !slice_is_over && self.store.last_use() == self.last_use {
             return Ok(());
         }
         self.wait()
@@ -49,43 +56,48 @@ impl QuietStore {
             if !self.store.has_check_lock() {
                 return Err(io::ErrorKind::NotFound.into());
             }
+            if pending.len() >= MERGE_FROM {
+                pending.merge(|key| self.store.has_entry(key), self.wait.is_running)?;
+            }
             self.last_use = self.store.last_use();
             let now = SystemTime::now();
-            let owed = pending.owed();
-            if owed
+            let owing = pending.installs();
+            if owing
                 .iter()
-                .any(|owed| owed.npm_is_running(now, self.wait.is_running))
+                .any(|install| install.npm_is_running(now, self.wait.is_running))
             {
                 busy = Some(now);
                 thread::sleep(POLL);
                 continue;
             }
-            let busy_at = owed
+            let quiet_for = owing
                 .iter()
-                .map(|owed| owed.finished)
+                .map(|install| install.finished)
                 .chain(self.last_use)
                 .filter(|at| *at <= now)
                 .chain(busy)
-                .max();
-            let overdue = owed.iter().any(|owed| {
-                now.duration_since(owed.since)
+                .max()
+                .and_then(|at| now.duration_since(at).ok())
+                .unwrap_or(Duration::MAX);
+            let overdue = owing.iter().any(|install| {
+                now.duration_since(install.since)
                     .is_ok_and(|age| age >= OVERDUE)
             });
-            let idle = if overdue {
-                self.wait.idle.min(POLL)
-            } else {
-                self.wait.idle
-            };
-            let left = busy_at
-                .and_then(|at| now.duration_since(at).ok())
-                .map_or(Duration::ZERO, |quiet| idle.saturating_sub(quiet));
-            if !left.is_zero() {
-                thread::sleep(left.min(LONGEST_SLEEP));
+            let is_quiet = quiet_for >= self.wait.idle;
+            let may_slice = overdue
+                && quiet_for >= POLL
+                && self.last_use.is_none_or(|at| self.sliced_after != Some(at));
+            if !is_quiet && !may_slice {
+                let left = self.wait.idle.saturating_sub(quiet_for);
+                let longest = if overdue { POLL } else { LONGEST_SLEEP };
+                thread::sleep(left.min(longest));
             } else if matches!(self.store.try_evict_guard(), Ok(EvictLock::Busy)) {
                 busy = Some(now);
                 thread::sleep(POLL);
             } else {
                 self.looked = Instant::now();
+                self.slice_ends = (!is_quiet).then(|| self.looked + OVERDUE_SLICE);
+                self.sliced_after = self.last_use;
                 return Ok(());
             }
         }

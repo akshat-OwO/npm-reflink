@@ -27,7 +27,7 @@ use self::{
 };
 use crate::{
     cli::FastPathArgs,
-    entry_check::{npm_pid, spawn_entry_check},
+    entry_check::{npm_process, spawn_entry_check},
     hook, progress,
     runtime_env::resolve_runtime_env,
     stdio::{errln, print_out},
@@ -35,7 +35,7 @@ use crate::{
 };
 
 pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
-    let npm = npm_pid();
+    let npm = npm_process();
     let started = SystemTime::now();
     if let Some(fd) = args.progress_fd {
         npm_reflink_fs::keep_from_children(fd);
@@ -194,7 +194,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
                 spawn_or_reap_trash(trash);
             }
             if let Some(used) = &result.used_entries {
-                let _ = spawn_entry_check(used, &opts.cwd, started, npm);
+                let _ = spawn_entry_check(used, &opts.cwd, started, npm.as_ref());
             }
             match serde_json::to_string(&result) {
                 Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
@@ -207,7 +207,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         Err(err) => {
             errln!("npm-reflink fast-path internal error: {err}");
             if let Some(used) = take_entries_a_failed_run_used() {
-                let _ = spawn_entry_check(&used, &opts.cwd, started, npm);
+                let _ = spawn_entry_check(&used, &opts.cwd, started, npm.as_ref());
             }
             if post_resolve {
                 match publication_outcome() {

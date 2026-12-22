@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::{
-    pending::{OwedCheck, PendingChecks},
+    pending::{NpmProcess, OwedList, PendingChecks},
     quiet::QuietStore,
     tests::{TestEnv, append_raw_tar_entry, finish_tar_gz, make_writable_recursive},
     *,
@@ -67,7 +67,7 @@ impl Installed {
         fs::read_to_string(&self.file).is_ok_and(|contents| contents == CONTENTS)
     }
 
-    fn owe(&self, project: &str, npm: Option<u32>) {
+    fn owe(&self, project: &str, npm: Option<&NpmProcess>) {
         self.used
             .owe_check(&InstallUse {
                 project: Path::new(project),
@@ -81,27 +81,34 @@ impl Installed {
         PendingChecks::of(self.env.store.root())
     }
 
-    fn pending_files(&self) -> Vec<PathBuf> {
-        fs::read_dir(
-            self.env
-                .store
-                .root()
-                .join(STORE_VERSION_DIR)
-                .join(PENDING_CHECKS_DIR),
-        )
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect()
+    fn pending_dir(&self) -> PathBuf {
+        self.env
+            .store
+            .root()
+            .join(STORE_VERSION_DIR)
+            .join(PENDING_CHECKS_DIR)
     }
 
-    fn age_owed_check(&self, age: Duration) {
+    fn pending_files(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.pending_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    fn merge(&self) {
+        self.pending()
+            .merge(|key| self.env.store.has_entry(key), |_| false)
+            .unwrap();
+    }
+
+    fn age_owed_checks(&self, age: Duration) {
         for path in self.pending_files() {
-            let text = fs::read_to_string(&path).unwrap();
-            let (header, entries) = text.split_once('\n').unwrap();
-            let mut owed: OwedCheck = serde_json::from_str(header).unwrap();
-            owed.since = SystemTime::now() - age;
-            let header = serde_json::to_string(&owed).unwrap();
-            fs::write(&path, format!("{header}\n{entries}")).unwrap();
+            let mut list = OwedList::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+            for install in &mut list.installs {
+                install.since = SystemTime::now() - age;
+            }
+            fs::write(&path, list.render().unwrap()).unwrap();
         }
     }
 }
@@ -119,43 +126,81 @@ fn a_check_that_was_killed_is_finished_by_the_next_one() {
     let installed = Installed::new();
     installed.damage();
     installed.owe("/app", None);
-    let claimed = installed.pending().claim_oldest().unwrap().unwrap();
-    drop(claimed);
+    installed.merge();
+    assert!(installed.pending().claim_merged().unwrap().is_some());
 
     check_pending(&installed.env.store, once_idle_for(Duration::ZERO)).unwrap();
     assert!(installed.is_sound());
-    assert!(installed.pending().is_empty());
+    assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn an_unreadable_owed_check_does_not_keep_the_others_from_running() {
+fn unreadable_lists_are_deleted_and_do_not_stop_the_others() {
     let installed = Installed::new();
     installed.damage();
     installed.owe("/app", None);
-    let garbage = installed.pending_files()[0].with_file_name("garbage");
-    fs::write(garbage, "not a check").unwrap();
+    for (name, contents) in [
+        ("empty", &b""[..]),
+        ("text", b"not a list\nat all\n"),
+        ("binary", b"\xff\xfe\x00\n"),
+        ("no-entries", b"[]\n"),
+    ] {
+        fs::write(installed.pending_dir().join(name), contents).unwrap();
+    }
+    installed.owe("/app", None);
 
     check_pending(&installed.env.store, once_idle_for(Duration::ZERO)).unwrap();
     assert!(installed.is_sound());
-    assert!(installed.pending().is_empty());
+    assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn repeating_an_install_keeps_one_owed_check_that_is_as_old_as_the_first() {
+fn owed_checks_merge_into_one_list_without_repeats_or_removed_entries() {
     let installed = Installed::new();
-    installed.owe("/app", None);
-    installed.age_owed_check(LONG_AGO);
-    drop(installed.pending().claim_oldest().unwrap().unwrap());
+    installed.owe("/first", None);
+    installed.age_owed_checks(LONG_AGO);
+    installed.owe("/last", None);
+    let mut removed = installed.used.clone();
+    removed.entries = BTreeMap::from([(
+        (
+            crate::store::EntryKind::ReadOnly,
+            Integrity::from_sha512_bytes([9; 64]),
+        ),
+        None,
+    )]);
+    removed
+        .owe_check(&InstallUse {
+            project: Path::new("/removed"),
+            started: SystemTime::now(),
+            npm: None,
+        })
+        .unwrap();
+    assert_eq!(installed.pending_files().len(), 3);
 
-    installed.owe("/app", None);
-    let owed = installed.pending().owed();
-    assert_eq!(owed.len(), 2, "the claimed one and the new one");
+    installed.merge();
+    assert_eq!(installed.pending_files().len(), 1);
+    let list = installed.pending().claim_merged().unwrap().unwrap();
+    assert_eq!(list.entries.len(), 1);
+    let [install] = &list.installs[..] else {
+        panic!("one install still owes a check: {:?}", list.installs);
+    };
+    assert_eq!(install.project, "/last");
     assert!(
-        owed.iter()
-            .all(|owed| owed.since.elapsed().unwrap() >= LONG_AGO)
+        install.since.elapsed().unwrap() >= LONG_AGO,
+        "the entry was owed since the first install"
     );
-    drop(installed.pending().claim_oldest().unwrap().unwrap());
-    assert_eq!(installed.pending().owed().len(), 1);
+}
+
+#[test]
+fn lists_do_not_pile_up_where_no_check_ever_runs() {
+    let installed = Installed::new();
+    for at in 0..250 {
+        installed.owe(&format!("/app-{at}"), None);
+        assert!(installed.pending_files().len() <= 100);
+    }
+    installed.merge();
+    let list = installed.pending().claim_merged().unwrap().unwrap();
+    assert_eq!(list.installs[0].project, "/app-249", "the newest is kept");
 }
 
 #[test]
@@ -178,7 +223,7 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
         done.recv_timeout(DEADLINE).unwrap();
     });
     assert!(installed.is_sound());
-    assert!(installed.pending().is_empty());
+    assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -207,7 +252,11 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     let installed = Installed::new();
     let store = &installed.env.store;
     installed.damage();
-    installed.owe("/app", Some(1));
+    let npm = NpmProcess {
+        pid: 1,
+        namespace: None,
+    };
+    installed.owe("/app", Some(&npm));
     drop(store.try_evict_guard().unwrap());
     let install = Store::new(store.root());
     let guard = install.read_guard().unwrap();
@@ -250,7 +299,7 @@ fn a_check_that_is_long_overdue_does_not_wait_for_a_quiet_store() {
     let store = &installed.env.store;
     installed.damage();
     installed.owe("/app", None);
-    installed.age_owed_check(LONG_AGO);
+    installed.age_owed_checks(LONG_AGO);
     std::thread::scope(|scope| {
         let (send, done) = mpsc::channel();
         scope.spawn(move || {
@@ -260,6 +309,79 @@ fn a_check_that_is_long_overdue_does_not_wait_for_a_quiet_store() {
         done.recv_timeout(DEADLINE).unwrap().unwrap();
     });
     assert!(installed.is_sound());
+}
+
+#[test]
+fn an_overdue_check_does_one_short_slice_between_two_installs() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    drop(store.read_guard().unwrap());
+    installed.owe("/app", None);
+    installed.age_owed_checks(LONG_AGO);
+    std::thread::scope(|scope| {
+        let (send, resumed) = mpsc::channel();
+        scope.spawn(move || {
+            let mut quiet = QuietStore::new(store, once_idle_for(NEVER_IDLE));
+            quiet.wait().unwrap();
+            for _ in 0..2 {
+                let slice = Instant::now();
+                while slice.elapsed() < Duration::from_millis(60) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                send.send(()).unwrap();
+                quiet.give_way().unwrap();
+            }
+            send.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            resumed.recv_timeout(DEADLINE).unwrap();
+            assert!(
+                resumed.recv_timeout(Duration::from_millis(500)).is_err(),
+                "a second slice without another install"
+            );
+            drop(Store::new(store.root()).read_guard().unwrap());
+        }
+        resumed.recv_timeout(DEADLINE).unwrap();
+    });
+}
+
+#[test]
+fn entries_checked_longest_ago_are_checked_first() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let mut tar = Vec::new();
+    append_raw_tar_entry(
+        &mut tar,
+        "package/other.js",
+        EntryType::Regular,
+        0o644,
+        None,
+        b"",
+    );
+    let other = installed.env.put_blob(&finish_tar_gz(tar));
+    installed.env.bridge.ensure(&other).unwrap();
+    let kind = store.lookup(&other).unwrap().kind();
+    let first = *installed.used.entries.keys().next().unwrap();
+    let mut used = installed.used.clone();
+    used.entries.insert((kind, other), None);
+    for (key, others) in [(first, (kind, other)), ((kind, other), first)] {
+        for (key, age) in [(key, LONG_AGO * 2), (others, LONG_AGO)] {
+            fs::File::options()
+                .write(true)
+                .open(store.entry_record_path(&key.1, key.0))
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        }
+        used.owe_check(&InstallUse {
+            project: Path::new("/app"),
+            started: SystemTime::now(),
+            npm: None,
+        })
+        .unwrap();
+        check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+        assert!(store.last_checked(&key) <= store.last_checked(&others));
+    }
 }
 
 #[test]

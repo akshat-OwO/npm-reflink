@@ -1,17 +1,14 @@
-use std::{
-    cell::RefCell,
-    time::{Duration, SystemTime},
-};
+use std::{cell::RefCell, time::Duration};
 
 use super::{
-    pending::{ClaimedCheck, PendingChecks},
+    pending::{NpmProcess, OwedList, PendingChecks},
     quiet::QuietStore,
     *,
 };
 use crate::{
     integrity_lookup::Sha1Digest,
     pause,
-    store::{EntryKey, EntryKind, STORE_VERSION_DIR, Use},
+    store::{EntryKey, STORE_VERSION_DIR, Use},
 };
 
 const CHECK_LOCK_FILE: &str = "check.lock";
@@ -23,91 +20,101 @@ pub struct UsedEntries {
     pub entries: BTreeMap<EntryKey, Option<Sha1Digest>>,
 }
 
-impl UsedEntries {
-    pub(super) fn render(&self) -> String {
-        let mut out = String::with_capacity(self.entries.len() * 128);
-        for ((kind, integrity), sha1) in &self.entries {
-            out.push_str(kind.dir_name());
-            out.push(' ');
-            out.push_str(&integrity.to_sri());
-            if let Some(sha1) = sha1 {
-                out.push(' ');
-                out.push_str(&sha1.to_sri());
-            }
-            out.push('\n');
-        }
-        out
-    }
-}
-
-fn parse_used_entries(text: &str) -> BTreeMap<EntryKey, Option<Sha1Digest>> {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            let dir = fields.next()?;
-            let kind = [EntryKind::ReadOnly, EntryKind::Writable]
-                .into_iter()
-                .find(|kind| kind.dir_name() == dir)?;
-            let integrity = Integrity::parse(fields.next()?).ok()?;
-            let sha1 = fields.next().and_then(Sha1Digest::parse_sri_only);
-            Some(((kind, integrity), sha1))
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct CheckWait {
     pub idle: Duration,
-    pub is_running: fn(u32) -> bool,
+    pub is_running: fn(&NpmProcess) -> bool,
 }
 
 pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError> {
     let pending = PendingChecks::of(store.root());
     let mut failure = None;
-    while !pending.is_empty() {
+    while !pending.installs().is_empty() {
         let Some(lock) = store.try_check_lock() else {
             break;
         };
-        let checked = check_claimed(store, &pending, wait, &mut failure);
+        let checked = work_off(store, &pending, wait, &mut failure);
         drop(lock);
         if !store.has_check_lock() {
             return Ok(());
         }
-        checked?;
+        checked.map_err(|source| StoreError::Lock {
+            path: store.check_lock_path(),
+            source,
+        })?;
     }
-    failure.map_or(Ok(()), Err)
+    failure.map_or(Ok(()), |err: StoreError| Err(err.into()))
 }
 
-fn check_claimed(
+fn work_off(
     store: &Store,
     pending: &PendingChecks,
     wait: CheckWait,
-    failure: &mut Option<CacacheError>,
-) -> Result<(), CacacheError> {
-    let stopped = |source| {
-        CacacheError::from(StoreError::Lock {
-            path: store.check_lock_path(),
-            source,
-        })
-    };
-    pending.remove_abandoned_writes();
+    failure: &mut Option<StoreError>,
+) -> io::Result<()> {
+    let merge = || pending.merge(|key| store.has_entry(key), wait.is_running);
+    pending.resume();
+    merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
     loop {
-        quiet.borrow_mut().wait().map_err(stopped)?;
-        let Some(claimed) = pending.claim_oldest().map_err(stopped)? else {
+        quiet.borrow_mut().wait()?;
+        merge()?;
+        let Some(list) = pending.claim_merged()? else {
             return Ok(());
         };
         let giving_way = Rc::clone(&quiet);
         let pausing = pause::at_points(move || giving_way.borrow_mut().give_way());
-        let checked = CacacheBridge::new(store.clone(), &claimed.owed.cacache_dir).check(&claimed);
+        check_list(store, &list, failure);
         drop(pausing);
         if !store.has_check_lock() {
             return Ok(());
         }
-        claimed.settle().map_err(stopped)?;
+        pending.settle()?;
+    }
+}
+
+fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) {
+    store.begin_check();
+    let bridges: Vec<CacacheBridge> = list
+        .installs
+        .iter()
+        .map(|install| CacacheBridge::new(store.clone(), &install.cacache_dir))
+        .collect();
+    let mut least_recent_first: Vec<_> = list
+        .entries
+        .iter()
+        .map(|(key, owed)| (store.last_checked(key), key, owed))
+        .collect();
+    least_recent_first.sort_by_key(|(checked, key, _)| (*checked, **key));
+    for (_, (kind, integrity), owed) in least_recent_first {
+        let (Some(install), Some(bridge)) =
+            (list.installs.get(owed.install), bridges.get(owed.install))
+        else {
+            continue;
+        };
+        let used = Use {
+            project: Path::new(&install.project),
+            before: install.finished,
+        };
+        let checked = store.check_entry(integrity, *kind, &used, &|staging, hashes| {
+            bridge
+                .unpack_cached(*integrity, owed.sha1, staging, hashes)
+                .map_err(io::Error::other)
+        });
+        if !store.has_check_lock() {
+            return;
+        }
         if let Err(err) = checked {
             failure.get_or_insert(err);
         }
+    }
+    for (at, install) in list.installs.iter().enumerate() {
+        let used = list
+            .entries
+            .iter()
+            .filter(|(_, owed)| owed.install == at)
+            .map(|(key, _)| key);
+        store.drop_builds_if_used_entry_was_repaired(used, install.started);
     }
 }
 
@@ -142,30 +149,6 @@ impl CacacheBridge {
             cacache_dir: self.cacache_dir().to_path_buf(),
             entries,
         })
-    }
-
-    fn check(&self, claimed: &ClaimedCheck) -> Result<(), CacacheError> {
-        let store = self.store();
-        let entries = parse_used_entries(&claimed.entries);
-        let used = Use {
-            project: Path::new(&claimed.owed.project),
-            before: claimed.owed.finished,
-        };
-        let mut failure = None;
-        for ((kind, integrity), sha1) in &entries {
-            let checked = store.check_entry(integrity, *kind, &used, &|staging, hashes| {
-                self.unpack_cached(*integrity, *sha1, staging, hashes)
-                    .map_err(io::Error::other)
-            });
-            if let Err(err) = checked {
-                failure.get_or_insert(err);
-            }
-            if !store.has_check_lock() {
-                return Ok(());
-            }
-        }
-        store.drop_builds_if_used_entry_was_repaired(entries.keys(), claimed.owed.started);
-        failure.map_or(Ok(()), |err| Err(err.into()))
     }
 
     fn unpack_cached(
