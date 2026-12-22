@@ -113,6 +113,19 @@ impl Installed {
     }
 }
 
+fn in_background<T: Send + 'static>(
+    work: impl FnOnce(&mpsc::Sender<T>) + Send + 'static,
+) -> mpsc::Receiver<T> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || work(&send));
+    receive
+}
+
+fn check_in_background(store: &Store, wait: CheckWait) -> mpsc::Receiver<bool> {
+    let store = store.clone();
+    in_background(move |done| done.send(check_pending(&store, wait).is_ok()).unwrap())
+}
+
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -208,20 +221,15 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
     let installed = Installed::new();
     let store = &installed.env.store;
     installed.owe("/first", None);
-    std::thread::scope(|scope| {
-        let (send, done) = mpsc::channel();
-        scope.spawn(move || {
-            check_pending(store, once_idle_for(Duration::from_secs(2))).unwrap();
-            send.send(()).unwrap();
-        });
-        wait_until("the first check to wait", || store.has_check_lock());
-        installed.damage();
-        installed.owe("/second", None);
+    let first = check_in_background(store, once_idle_for(Duration::from_secs(2)));
+    wait_until("the first check to wait", || store.has_check_lock());
+    installed.damage();
+    installed.owe("/second", None);
 
-        check_pending(store, once_idle_for(NEVER_IDLE)).unwrap();
-        assert!(done.try_recv().is_err(), "the first check still waits");
-        done.recv_timeout(DEADLINE).unwrap();
-    });
+    let second = check_in_background(store, once_idle_for(NEVER_IDLE));
+    assert!(second.recv_timeout(DEADLINE).unwrap());
+    assert!(first.try_recv().is_err(), "the first check still waits");
+    assert!(first.recv_timeout(DEADLINE).unwrap());
     assert!(installed.is_sound());
     assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
 }
@@ -231,17 +239,11 @@ fn a_waiting_check_ends_when_the_store_is_deleted() {
     let installed = Installed::new();
     let store = &installed.env.store;
     installed.owe("/app", None);
-    std::thread::scope(|scope| {
-        let (send, done) = mpsc::channel();
-        scope.spawn(move || {
-            send.send(check_pending(store, once_idle_for(NEVER_IDLE)))
-                .unwrap();
-        });
-        wait_until("the check to wait", || store.has_check_lock());
-        make_writable_recursive(store.root()).unwrap();
-        fs::remove_dir_all(store.root()).unwrap();
-        done.recv_timeout(DEADLINE).unwrap().unwrap();
-    });
+    let check = check_in_background(store, once_idle_for(NEVER_IDLE));
+    wait_until("the check to wait", || store.has_check_lock());
+    make_writable_recursive(store.root()).unwrap();
+    fs::remove_dir_all(store.root()).unwrap();
+    assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(!store.root().exists(), "the check made the store again");
 }
 
@@ -261,24 +263,19 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     let install = Store::new(store.root());
     let guard = install.read_guard().unwrap();
 
-    std::thread::scope(|scope| {
-        let (send, done) = mpsc::channel();
-        scope.spawn(move || {
-            let wait = CheckWait {
-                idle: IDLE,
-                is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
-            };
-            send.send(check_pending(store, wait)).unwrap();
-        });
-        drop(guard);
-        assert!(done.recv_timeout(IDLE * 3).is_err(), "npm still runs");
-        let guard = install.read_guard().unwrap();
-        NPM_RUNS.store(false, Ordering::Relaxed);
-        assert!(done.recv_timeout(IDLE * 3).is_err(), "the store is in use");
-        assert!(!installed.is_sound());
-        drop(guard);
-        done.recv_timeout(DEADLINE).unwrap().unwrap();
-    });
+    let wait = CheckWait {
+        idle: IDLE,
+        is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
+    };
+    let check = check_in_background(store, wait);
+    drop(guard);
+    assert!(check.recv_timeout(IDLE * 3).is_err(), "npm still runs");
+    let guard = install.read_guard().unwrap();
+    NPM_RUNS.store(false, Ordering::Relaxed);
+    assert!(check.recv_timeout(IDLE * 3).is_err(), "the store is in use");
+    assert!(!installed.is_sound());
+    drop(guard);
+    assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(installed.is_sound());
 
     let mut quiet = QuietStore::new(store, once_idle_for(IDLE));
@@ -296,18 +293,11 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
 #[test]
 fn a_check_that_is_long_overdue_does_not_wait_for_a_quiet_store() {
     let installed = Installed::new();
-    let store = &installed.env.store;
     installed.damage();
     installed.owe("/app", None);
     installed.age_owed_checks(LONG_AGO);
-    std::thread::scope(|scope| {
-        let (send, done) = mpsc::channel();
-        scope.spawn(move || {
-            send.send(check_pending(store, once_idle_for(NEVER_IDLE)))
-                .unwrap();
-        });
-        done.recv_timeout(DEADLINE).unwrap().unwrap();
-    });
+    let check = check_in_background(&installed.env.store, once_idle_for(NEVER_IDLE));
+    assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(installed.is_sound());
 }
 
@@ -318,31 +308,29 @@ fn an_overdue_check_does_one_short_slice_between_two_installs() {
     drop(store.read_guard().unwrap());
     installed.owe("/app", None);
     installed.age_owed_checks(LONG_AGO);
-    std::thread::scope(|scope| {
-        let (send, resumed) = mpsc::channel();
-        scope.spawn(move || {
-            let mut quiet = QuietStore::new(store, once_idle_for(NEVER_IDLE));
-            quiet.wait().unwrap();
-            for _ in 0..2 {
-                let slice = Instant::now();
-                while slice.elapsed() < Duration::from_millis(60) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                send.send(()).unwrap();
-                quiet.give_way().unwrap();
+    let _lock = store.try_check_lock().unwrap();
+    let checked = store.clone();
+    let slices = in_background(move |sliced| {
+        let mut quiet = QuietStore::new(&checked, once_idle_for(NEVER_IDLE));
+        quiet.wait().unwrap();
+        loop {
+            std::thread::sleep(Duration::from_millis(60));
+            if sliced.send(()).is_err() {
+                return;
             }
-            send.send(()).unwrap();
-        });
-        for _ in 0..2 {
-            resumed.recv_timeout(DEADLINE).unwrap();
-            assert!(
-                resumed.recv_timeout(Duration::from_millis(500)).is_err(),
-                "a second slice without another install"
-            );
-            drop(Store::new(store.root()).read_guard().unwrap());
+            if quiet.give_way().is_err() {
+                return;
+            }
         }
-        resumed.recv_timeout(DEADLINE).unwrap();
     });
+    for _ in 0..3 {
+        slices.recv_timeout(DEADLINE).unwrap();
+        assert!(
+            slices.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a second slice without another install"
+        );
+        drop(Store::new(store.root()).read_guard().unwrap());
+    }
 }
 
 #[test]

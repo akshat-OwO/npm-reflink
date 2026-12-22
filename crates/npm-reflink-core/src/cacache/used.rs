@@ -56,7 +56,7 @@ fn work_off(
     pending.resume();
     merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
-    loop {
+    while !pending.installs().is_empty() {
         quiet.borrow_mut().wait()?;
         merge()?;
         let Some(list) = pending.claim_merged()? else {
@@ -71,6 +71,7 @@ fn work_off(
         }
         pending.settle()?;
     }
+    Ok(())
 }
 
 fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) {
@@ -127,7 +128,7 @@ impl Store {
         self.check_lock_path().is_file()
     }
 
-    fn try_check_lock(&self) -> Option<fs::File> {
+    pub(super) fn try_check_lock(&self) -> Option<fs::File> {
         let lock = fs::OpenOptions::new()
             .write(true)
             .create(true)
