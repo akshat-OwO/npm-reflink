@@ -340,6 +340,19 @@ fn an_audit_the_user_asked_for_falls_back_with_npm_precedence() {
             );
         }
     }
+    for (lower, upper, asked) in [
+        ("false", "true", true),
+        ("true", "false", true),
+        ("false", "false", false),
+    ] {
+        let cfg = cfg_env(&[("npm_config_audit", lower), ("NPM_CONFIG_AUDIT", upper)]);
+        let decision = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
+        assert_eq!(
+            decision.is_eligible(),
+            !asked,
+            "{lower} {upper}: {decision:?}"
+        );
+    }
 }
 
 #[test]

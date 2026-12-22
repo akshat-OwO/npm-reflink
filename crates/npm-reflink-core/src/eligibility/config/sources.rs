@@ -67,7 +67,7 @@ const OBJECT_AS_TRUE_KEYS: [&str; 31] = [
     "workspaces",
 ];
 
-const ENV_ALIAS_SENSITIVE_KEYS: [&str; 2] = ["legacy-peer-deps", "strict-npmrc"];
+const ENV_ALIAS_SENSITIVE_KEYS: [&str; 3] = ["audit", "legacy-peer-deps", "strict-npmrc"];
 
 const STRICT_NPMRC_ENV_WINNER: &str = "npm-reflink=strict-npmrc";
 
@@ -166,6 +166,7 @@ pub(super) fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
             },
         };
         match key {
+            "audit" => layer.audit = Some(!matches!(value, ConfigValue::Valid(false))),
             "legacy-peer-deps" => layer.legacy_peer_deps = Some(value),
             "strict-npmrc" => layer.strict_npmrc = Some(value),
             _ => {}
