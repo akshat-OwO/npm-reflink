@@ -96,6 +96,8 @@ fn verdicts_match_the_script_ci_compares_trees_with() {
     write(&reflink.join("packages/extra"), "x", 0o644);
     symlink("../a/one", npm.join("node_modules/.bin/a")).unwrap();
     symlink("../a/two", reflink.join("node_modules/.bin/a")).unwrap();
+    symlink("../a/same", npm.join("node_modules/.bin/slash")).unwrap();
+    symlink("../a/same/", reflink.join("node_modules/.bin/slash")).unwrap();
     fs::set_permissions(reflink.join("packages"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(npm.join("packages"), fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -106,6 +108,10 @@ fn verdicts_match_the_script_ci_compares_trees_with() {
             (
                 Kind::BinLinks,
                 "node_modules/.bin/a: symlink target: npm ../a/one, npm-reflink ../a/two"
+            ),
+            (
+                Kind::BinLinks,
+                "node_modules/.bin/slash: symlink target: npm ../a/same, npm-reflink ../a/same/"
             ),
             (
                 Kind::NodeModules,

@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -23,7 +24,7 @@ pub(super) enum Entry {
         links: u64,
     },
     Symlink {
-        target: PathBuf,
+        target: OsString,
     },
     Other {
         mode: u32,
@@ -80,7 +81,7 @@ fn read_entry(path: &Path, meta: &fs::Metadata) -> io::Result<Entry> {
     let (mode, links) = mode_and_links(meta);
     Ok(if meta.is_symlink() {
         Entry::Symlink {
-            target: fs::read_link(path)?,
+            target: fs::read_link(path)?.into_os_string(),
         }
     } else if meta.is_dir() {
         Entry::Dir { mode }
