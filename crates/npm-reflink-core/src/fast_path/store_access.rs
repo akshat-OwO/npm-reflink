@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub(crate) fn touch_store_entries(store: &Store, entries: &BTreeMap<Integrity, StoreEntry>) {
+    store.note_used(entries.values());
     entries.par_iter().for_each(|(_, entry)| {
         let _ = store.touch(entry);
     });

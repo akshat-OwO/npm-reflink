@@ -92,12 +92,6 @@ pub(super) fn hash_file(path: &Path) -> io::Result<ContentHash> {
     }
 }
 
-#[cfg(not(unix))]
-pub(in crate::store) const READ_ONLY_FILE_MODE: u32 = 0o444;
-
-#[cfg(not(unix))]
-pub(in crate::store) const WRITABLE_FILE_MODE: u32 = 0o644;
-
 #[cfg(unix)]
 fn recorded_mode(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
@@ -107,17 +101,15 @@ fn recorded_mode(meta: &fs::Metadata) -> u32 {
 
 #[cfg(not(unix))]
 fn recorded_mode(meta: &fs::Metadata) -> u32 {
-    if meta.is_dir() {
-        return if meta.permissions().readonly() {
-            0o555
-        } else {
-            0o755
-        };
-    }
-    if meta.permissions().readonly() {
-        READ_ONLY_FILE_MODE
+    let kind = if meta.permissions().readonly() {
+        EntryKind::ReadOnly
     } else {
-        WRITABLE_FILE_MODE
+        EntryKind::Writable
+    };
+    if meta.is_dir() {
+        entry_dir_mode(kind)
+    } else {
+        entry_file_mode(0, kind)
     }
 }
 

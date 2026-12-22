@@ -193,7 +193,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         return;
       }
       noteStoreRepairs(res);
-      if (res && res.settles) {
+      if (res && res.checksEntries) {
         hasDeferredWork = true;
       }
       const entry = res && pending.get(res.id);

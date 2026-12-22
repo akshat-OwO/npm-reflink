@@ -5,6 +5,20 @@ use super::{
 
 const READ_ONLY_DIR_MODE: u32 = 0o555;
 
+pub(super) fn entry_dir_mode(kind: EntryKind) -> u32 {
+    match kind {
+        EntryKind::ReadOnly => READ_ONLY_DIR_MODE,
+        EntryKind::Writable => WRITABLE_ENTRY_UMASK.dir_mode(),
+    }
+}
+
+pub(super) fn entry_file_mode(mode: u32, kind: EntryKind) -> u32 {
+    match kind {
+        EntryKind::ReadOnly => 0o444 | (mode & 0o111),
+        EntryKind::Writable => WRITABLE_ENTRY_UMASK.file_mode(mode),
+    }
+}
+
 pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
     let mut depth: usize = rel_dir
         .components()
@@ -110,10 +124,7 @@ fn finalize_staged_dir(
             found.push(Found {
                 path: rel_path.clone(),
                 node: FoundNode::Dir {
-                    mode: match modes {
-                        EntryKind::ReadOnly => READ_ONLY_DIR_MODE,
-                        EntryKind::Writable => WRITABLE_ENTRY_UMASK.dir_mode(),
-                    },
+                    mode: entry_dir_mode(modes),
                 },
             });
             finalize_staged_dir(
@@ -178,10 +189,7 @@ fn set_entry_file_mode(
     };
     let meta = fs::symlink_metadata(path).map_err(set_permissions_err)?;
     let current = meta.permissions().mode() & 0o7777;
-    let mode = match modes {
-        EntryKind::ReadOnly => 0o444 | (current & 0o111),
-        EntryKind::Writable => WRITABLE_ENTRY_UMASK.file_mode(current),
-    };
+    let mode = entry_file_mode(current, modes);
     if current != mode {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(set_permissions_err)?;
     }
@@ -206,12 +214,7 @@ fn set_entry_file_mode(
         perms.set_readonly(read_only);
         fs::set_permissions(path, perms).map_err(set_permissions_err)?;
     }
-    let mode = if read_only {
-        record::READ_ONLY_FILE_MODE
-    } else {
-        record::WRITABLE_FILE_MODE
-    };
-    FoundNode::file(&meta, mode).map_err(set_permissions_err)
+    FoundNode::file(&meta, entry_file_mode(0, modes)).map_err(set_permissions_err)
 }
 
 pub(super) fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {

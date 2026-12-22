@@ -138,8 +138,8 @@ use content::{hex_lower, verify_digest_bytes, verify_digest_stream};
 mod blob;
 use blob::VerifiedBlob;
 
-mod settle;
-pub use settle::{UnsettledEntries, parse_unsettled};
+mod used;
+pub use used::{UsedEntries, parse_used_entries};
 
 mod bridge;
 pub use bridge::CacacheBridge;

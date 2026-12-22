@@ -5,41 +5,49 @@ use std::{
 };
 
 use npm_reflink_core::{
-    cacache::{CacacheBridge, UnsettledEntries, parse_unsettled},
+    cacache::{CacacheBridge, UsedEntries, parse_used_entries},
     store::Store,
 };
 use npm_reflink_fs::Materializer;
 
-use crate::{cli::SettleStoreArgs, detached::detached_command, stdio::errln};
+use crate::{cli::CheckEntriesArgs, detached::detached_command, stdio::errln};
 
-pub(crate) fn run_settle_store_cmd(args: SettleStoreArgs) -> ExitCode {
+const TEST_WAIT_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
+
+pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     let mut listed = String::new();
     if let Err(err) = io::stdin().read_to_string(&mut listed) {
-        errln!("npm-reflink settle-store: cannot read the entries: {err}");
+        errln!("npm-reflink check-entries: cannot read the entries: {err}");
         return ExitCode::FAILURE;
     }
     if let Some(pid) = args.after_pid {
         wait_for_exit(pid);
     }
     let store = Store::with_copier(&args.store_dir, Materializer::new());
-    match CacacheBridge::new(store, &args.cacache_dir).settle(&parse_unsettled(&listed)) {
+    let bridge = CacacheBridge::new(store, &args.cacache_dir);
+    match bridge.check_used(&parse_used_entries(&listed), &args.project) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            errln!("npm-reflink settle-store: {err}");
+            errln!("npm-reflink check-entries: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-pub(crate) fn spawn_settle(unsettled: &UnsettledEntries) -> io::Result<()> {
+pub(crate) fn spawn_entry_check(used: &UsedEntries, project: &Path) -> io::Result<()> {
     let mut listed = tempfile::tempfile()?;
-    listed.write_all(unsettled.render().as_bytes())?;
+    listed.write_all(used.render().as_bytes())?;
     listed.rewind()?;
-    let cacache_dir = std::path::absolute(&unsettled.cacache_dir)?;
-    let mut cmd = detached_command("settle-store", Path::new(&unsettled.store_root))?;
+    let cacache_dir = std::path::absolute(&used.cacache_dir)?;
+    let mut cmd = detached_command("check-entries", Path::new(&used.store_root))?;
     cmd.arg("--cacache-dir")
         .arg(cacache_dir)
+        .arg("--project")
+        .arg(project)
         .stdin(Stdio::from(listed));
+    if cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some() {
+        return cmd.status().map(drop);
+    }
     #[cfg(unix)]
     cmd.arg("--after-pid")
         .arg(std::os::unix::process::parent_id().to_string());

@@ -82,7 +82,7 @@ impl Store {
                     "staging callback did not create a directory",
                 )));
             }
-            Ok(StagedContents::Known(Provenance::Ingested, hashes))
+            Ok(StagedContents::Unpacked(hashes))
         })
     }
 
@@ -104,9 +104,7 @@ impl Store {
                     source,
                 })?;
             Ok(match self.entry_record(&integrity, entry.kind) {
-                RecordState::Valid(record) => {
-                    StagedContents::Known(record.provenance, ContentHashes::of_record(record))
-                }
+                RecordState::Valid(record) => StagedContents::Copied(record),
                 RecordState::Absent | RecordState::Unreadable => StagedContents::Unknown,
             })
         })
@@ -168,17 +166,19 @@ impl Store {
         let contents = stage(&staging_path)?;
         fault_point(phase, FaultStep::Staged);
 
-        let record = match contents {
-            StagedContents::Unknown => {
-                self.finalize_staged(integrity, kind, &staging_path, |_| Ok(None))?
-            }
-            StagedContents::Known(provenance, hashes) => {
-                self.finalize_staged(integrity, kind, &staging_path, |found| {
-                    EntryRecord::of_tree(*integrity, provenance, &staging_path, found, &hashes)
-                        .map(Some)
-                })?
-            }
-        };
+        let record = self.finalize_staged(integrity, kind, &staging_path, |found| {
+            Ok(match contents {
+                StagedContents::Unpacked(hashes) => Some(EntryRecord::of_tree(
+                    *integrity,
+                    Provenance::Ingested,
+                    &staging_path,
+                    found,
+                    &hashes,
+                )?),
+                StagedContents::Copied(record) => Some(record.with_modes_of(kind)),
+                StagedContents::Unknown => None,
+            })
+        })?;
         if let Some(record) = &record {
             self.write_entry_record(record, kind)
                 .map_err(|source| StoreError::Record {
@@ -201,7 +201,9 @@ impl Store {
                     kind,
                     last_used: None,
                 };
-                self.note_usable(&entry, record.is_some());
+                if phase == Phase::Ingest {
+                    self.note_ingested(&entry);
+                }
                 Ok(entry)
             }
             Err(err) if is_rename_race_error(&err) => {
@@ -269,7 +271,8 @@ impl Store {
 
 #[derive(Debug)]
 pub(super) enum StagedContents {
-    Known(Provenance, ContentHashes),
+    Unpacked(ContentHashes),
+    Copied(EntryRecord),
     Unknown,
 }
 

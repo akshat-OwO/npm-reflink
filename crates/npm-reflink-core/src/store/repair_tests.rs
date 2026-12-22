@@ -97,7 +97,7 @@ fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not(
             .unwrap();
 
         let store = open(&dir, kind);
-        assert!(store.lookup(&INTEGRITY).is_some(), "{case}");
+        assert!(store.lookup_sound(&INTEGRITY).is_some(), "{case}");
         assert!(store.take_repairs().is_empty(), "{case}");
         let refreshed = lib_mtime(&store, kind);
         assert_ne!(refreshed, recorded, "{case}");
@@ -113,7 +113,7 @@ fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not(
         make_writable(&file);
         fs::write(&file, "module.exports = 2;\n").unwrap();
         let store = open(&dir, kind);
-        assert!(store.lookup(&INTEGRITY).is_none(), "{case}");
+        assert!(store.lookup_sound(&INTEGRITY).is_none(), "{case}");
         let repairs = store.take_repairs();
         assert_eq!(repairs.len(), 1, "{case}");
         assert_eq!(repairs[0].package.as_deref(), Some("demo@1.0.0"), "{case}");
@@ -147,14 +147,20 @@ fn changed_permissions_are_put_back_unless_a_project_shares_the_file() {
         let mode = || fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         let published = mode();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open(&dir, kind).lookup(&INTEGRITY).is_some(), "{case}");
+        assert!(
+            open(&dir, kind).lookup_sound(&INTEGRITY).is_some(),
+            "{case}"
+        );
         assert_eq!(mode(), published, "{case}");
 
         let project = tempfile::tempdir().unwrap();
         let linked = project.path().join("index.js");
         fs::hard_link(&file, &linked).unwrap();
         fs::set_permissions(&linked, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open(&dir, kind).lookup(&INTEGRITY).is_none(), "{case}");
+        assert!(
+            open(&dir, kind).lookup_sound(&INTEGRITY).is_none(),
+            "{case}"
+        );
         assert_eq!(
             fs::metadata(&linked).unwrap().permissions().mode() & 0o777,
             0o755,
@@ -170,10 +176,13 @@ fn an_entry_whose_record_is_torn_is_not_trusted() {
         store.ingest_with(&INTEGRITY, fill).unwrap();
         fs::write(store.entry_record_path(&INTEGRITY, kind), "").unwrap();
         let store = open(&dir, kind);
-        assert!(store.lookup(&INTEGRITY).is_none(), "{case}");
+        assert!(store.lookup_sound(&INTEGRITY).is_none(), "{case}");
         assert_eq!(store.take_repairs().len(), 1, "{case}");
         assert!(store.ingest_with(&INTEGRITY, fill).is_ok(), "{case}");
-        assert!(open(&dir, kind).lookup(&INTEGRITY).is_some(), "{case}");
+        assert!(
+            open(&dir, kind).lookup_sound(&INTEGRITY).is_some(),
+            "{case}"
+        );
     }
 }
 
@@ -204,23 +213,21 @@ fn settling_records_a_sound_entry_and_replaces_one_the_tarball_proves_wrong() {
             }
 
             let store = open(&dir, kind);
-            assert!(store.lookup(&INTEGRITY).is_some(), "{case}");
+            assert!(store.lookup_sound(&INTEGRITY).is_some(), "{case}");
             assert_eq!(
-                store.take_unrecorded(),
+                store.take_used(),
                 BTreeSet::from([(kind, INTEGRITY)]),
                 "{case}"
             );
             store
-                .settle_entry(
-                    &INTEGRITY,
-                    kind,
-                    (tarball == Tarball::Cached).then_some(unpack),
-                )
+                .check_entry(&INTEGRITY, kind, || {
+                    (tarball == Tarball::Cached).then_some(unpack)
+                })
                 .unwrap();
 
             let store = open(&dir, kind);
-            assert!(store.lookup(&INTEGRITY).is_some(), "{case}");
-            assert!(store.take_unrecorded().is_empty(), "{case}");
+            assert!(store.lookup_sound(&INTEGRITY).is_some(), "{case}");
+            assert!(store.take_used().is_empty(), "{case}");
             assert!(store.take_repairs().is_empty(), "{case}");
             let RecordState::Valid(record) = store.entry_record(&INTEGRITY, kind) else {
                 panic!("{case}: settling writes a record");
@@ -248,7 +255,7 @@ fn migrating_an_entry_carries_its_record_over() {
         .ingest_with(&INTEGRITY, fill)
         .unwrap();
     let store = open(&dir, EntryKind::Writable);
-    let entry = store.lookup(&INTEGRITY).unwrap();
+    let entry = store.lookup_sound(&INTEGRITY).unwrap();
     assert_eq!(entry.kind(), EntryKind::ReadOnly);
     assert_eq!(store.migrate(&entry).unwrap().kind(), EntryKind::Writable);
 
@@ -260,9 +267,29 @@ fn migrating_an_entry_carries_its_record_over() {
     );
     let store = open(&dir, EntryKind::Writable);
     assert_eq!(
-        store.lookup(&INTEGRITY).unwrap().kind(),
+        store.lookup_sound(&INTEGRITY).unwrap().kind(),
         EntryKind::ReadOnly,
         "the damaged writable copy is set aside and the read-only one serves"
     );
     assert_eq!(store.take_repairs().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn migrating_a_damaged_entry_does_not_launder_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = open(&dir, EntryKind::ReadOnly)
+        .ingest_with(&INTEGRITY, fill)
+        .unwrap();
+    make_writable(&entry.path().join("lib"));
+    edit(&entry.path().join("lib/index.js"), "");
+
+    let store = open(&dir, EntryKind::Writable);
+    let entry = store.lookup(&INTEGRITY).unwrap();
+    assert_eq!(store.migrate(&entry).unwrap().kind(), EntryKind::Writable);
+    assert!(
+        open(&dir, EntryKind::Writable)
+            .lookup_sound(&INTEGRITY)
+            .is_none()
+    );
 }

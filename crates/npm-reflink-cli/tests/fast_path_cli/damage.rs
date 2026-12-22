@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use super::*;
 
 const VICTIM_FILES: &[(&str, &[u8], u32)] = &[
@@ -74,7 +72,7 @@ impl Sandbox {
         let fake_npm = self.scratch.path().join("lib/node_modules/npm");
         let mut args = extra.to_vec();
         args.extend(["--command", "ci", "--", "--no-audit"]);
-        let out = run_fast_path_cli(
+        let out = fast_path_cli_cmd(
             project.path(),
             self.store.path(),
             self.cache.path(),
@@ -82,7 +80,10 @@ impl Sandbox {
             Some((&fake_node, &fake_npm)),
             &args,
             false,
-        );
+        )
+        .env("NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK", "1")
+        .output()
+        .unwrap();
         assert_ok(&out, "fast-path run");
         let answer = parse_single_json_stdout(&out);
         (project, answer)
@@ -101,9 +102,9 @@ fn unlock(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200)).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
-fn a_damaged_store_entry_is_rebuilt_from_npms_cache_before_it_is_installed() {
+fn the_install_after_one_that_used_a_damaged_store_entry_gets_a_sound_one() {
     type Damage = fn(&Path);
     let cases: &[(&str, Damage)] = &[
         ("emptied file", |entry| {
@@ -150,21 +151,28 @@ fn a_damaged_store_entry_is_rebuilt_from_npms_cache_before_it_is_installed() {
 
         let (second, answer) = sandbox.install(&[]);
         assert_eq!(answer["status"], "done", "{case}: {answer}");
-        assert_eq!(installed(&second), pristine, "{case}");
-        assert_eq!(
-            answer["repaired"][0]["package"], "victim@1.0.0",
-            "{case}: {answer}"
-        );
+        assert_eq!(answer.get("repaired"), None, "{case}: {answer}");
+
         let (third, answer) = sandbox.install(&[]);
         assert_eq!(answer["status"], "done", "{case}: {answer}");
         assert_eq!(installed(&third), pristine, "{case}");
+        let repaired = &answer["repaired"][0];
+        assert_eq!(repaired["package"], "victim@1.0.0", "{case}: {answer}");
+        assert_eq!(
+            repaired["project"].as_str().map(Path::new),
+            Some(second.path()),
+            "{case}: {answer}"
+        );
+
+        let (fourth, answer) = sandbox.install(&[]);
+        assert_eq!(installed(&fourth), pristine, "{case}");
         assert_eq!(answer.get("repaired"), None, "{case}: {answer}");
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
-fn an_edit_through_one_projects_node_modules_stays_in_that_project() {
+fn an_edit_through_one_projects_node_modules_reaches_at_most_one_more_install() {
     let sandbox = Sandbox::new();
     let (editor, _) = sandbox.install(&[]);
     let pristine = installed(&editor);
@@ -172,6 +180,7 @@ fn an_edit_through_one_projects_node_modules_stays_in_that_project() {
     unlock(&edited);
     fs::write(&edited, "module.exports = 'edited';\n").unwrap();
 
+    sandbox.install(&[]);
     let (next, answer) = sandbox.install(&[]);
     assert_eq!(answer["status"], "done", "{answer}");
     assert_eq!(installed(&next), pristine);
@@ -181,7 +190,7 @@ fn an_edit_through_one_projects_node_modules_stays_in_that_project() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn a_damaged_store_entry_npms_cache_lacks_is_asked_for_again() {
     let sandbox = Sandbox::new();
@@ -189,62 +198,44 @@ fn a_damaged_store_entry_npms_cache_lacks_is_asked_for_again() {
     unlock(&sandbox.entry().join("index.js"));
     fs::write(sandbox.entry().join("index.js"), "").unwrap();
     fs::remove_dir_all(sandbox.cache.path().join("_cacache")).unwrap();
+    sandbox.install(&[]);
+    assert_eq!(
+        store_entry_dirs(sandbox.store.path()),
+        Vec::<PathBuf>::new()
+    );
 
     let (project, answer) = sandbox.install(&["--prefetch"]);
     assert_eq!(answer["status"], "prefetch", "{answer}");
     assert_eq!(answer["repaired"][0]["package"], "victim@1.0.0", "{answer}");
     assert!(!project.path().join("node_modules").exists());
-    assert_eq!(
-        store_entry_dirs(sandbox.store.path()),
-        Vec::<PathBuf>::new()
-    );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
-fn a_store_without_records_keeps_the_fast_path_and_settles_afterwards() {
-    use std::process::Stdio;
+fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache() {
+    for damaged in [false, true] {
+        let sandbox = Sandbox::new();
+        let (first, _) = sandbox.install(&[]);
+        let pristine = installed(&first);
+        let entry = sandbox.entry();
+        let record = entry.with_extension("record");
+        fs::remove_file(&record).unwrap();
+        if damaged {
+            unlock(&entry.join("index.js"));
+            fs::write(entry.join("index.js"), "").unwrap();
+        }
 
-    let sandbox = Sandbox::new();
-    let (first, _) = sandbox.install(&[]);
-    let pristine = installed(&first);
-    let entry = sandbox.entry();
-    let record = entry.with_extension("record");
-    fs::remove_file(&record).unwrap();
-    unlock(&entry.join("index.js"));
-    fs::write(entry.join("index.js"), "").unwrap();
+        let (_, answer) = sandbox.install(&[]);
+        assert_eq!(answer["status"], "done", "damaged={damaged}: {answer}");
+        assert!(record.is_file(), "damaged={damaged}");
 
-    let (_, answer) = sandbox.install(&[]);
-    assert_eq!(answer["status"], "done", "{answer}");
-    assert_eq!(answer.get("repaired"), None, "{answer}");
-    assert!(!record.exists(), "npm has not exited yet");
-
-    let mut settle = Command::new(bin_path())
-        .args(["settle-store", "--store-dir"])
-        .arg(sandbox.store.path())
-        .arg("--cacache-dir")
-        .arg(sandbox.cache.path().join("_cacache"))
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let kind = entry
-        .ancestors()
-        .nth(2)
-        .and_then(Path::file_name)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    writeln!(
-        settle.stdin.take().unwrap(),
-        "{kind} {}",
-        sandbox.integrity.to_sri()
-    )
-    .unwrap();
-    assert!(settle.wait().unwrap().success());
-    assert!(record.exists());
-
-    let (after, answer) = sandbox.install(&[]);
-    assert_eq!(answer["status"], "done", "{answer}");
-    assert_eq!(answer.get("repaired"), None, "{answer}");
-    assert_eq!(installed(&after), pristine);
+        let (after, answer) = sandbox.install(&[]);
+        assert_eq!(answer["status"], "done", "damaged={damaged}: {answer}");
+        assert_eq!(installed(&after), pristine, "damaged={damaged}");
+        assert_eq!(
+            answer.get("repaired").is_some(),
+            damaged,
+            "damaged={damaged}: {answer}"
+        );
+    }
 }

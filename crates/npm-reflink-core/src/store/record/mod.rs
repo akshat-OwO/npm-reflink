@@ -1,4 +1,8 @@
-use super::{integrity::SHA512_DIGEST_LEN, *};
+use super::{
+    integrity::SHA512_DIGEST_LEN,
+    modes::{entry_dir_mode, entry_file_mode},
+    *,
+};
 
 mod check;
 mod format;
@@ -7,8 +11,6 @@ mod tree;
 pub(super) use check::{Compared, ContentCheck};
 pub use check::{Damage, DamageKind};
 pub(super) use tree::{Found, FoundNode, scan_tree};
-#[cfg(not(unix))]
-pub(super) use tree::{READ_ONLY_FILE_MODE, WRITABLE_FILE_MODE};
 
 pub const ENTRY_RECORD_EXTENSION: &str = "record";
 
@@ -93,19 +95,6 @@ impl ContentHashes {
     pub(crate) fn insert(&mut self, path: PathBuf, hash: ContentHash) {
         self.known.insert(path, hash);
     }
-
-    pub(super) fn of_record(record: EntryRecord) -> Self {
-        Self {
-            known: record
-                .paths
-                .into_iter()
-                .filter_map(|recorded| match recorded.node {
-                    RecordedNode::File { hash, .. } => Some((recorded.path, hash)),
-                    RecordedNode::Dir { .. } | RecordedNode::Symlink { .. } => None,
-                })
-                .collect(),
-        }
-    }
 }
 
 impl EntryRecord {
@@ -146,6 +135,17 @@ impl EntryRecord {
             provenance,
             paths,
         })
+    }
+
+    pub(super) fn with_modes_of(mut self, kind: EntryKind) -> Self {
+        for recorded in &mut self.paths {
+            match &mut recorded.node {
+                RecordedNode::Dir { mode } => *mode = entry_dir_mode(kind),
+                RecordedNode::File { mode, .. } => *mode = entry_file_mode(*mode, kind),
+                RecordedNode::Symlink { .. } => {}
+            }
+        }
+        self
     }
 }
 

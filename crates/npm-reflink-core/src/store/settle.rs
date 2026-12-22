@@ -6,32 +6,51 @@ use super::{
 use crate::fast_path::fs_identity;
 
 impl Store {
-    pub(crate) fn settle_entry(
+    pub(crate) fn check_entry<U>(
         &self,
         integrity: &Integrity,
         kind: EntryKind,
-        unpack: Option<impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>>,
-    ) -> Result<(), StoreError> {
-        let Some(entry) = self.find(integrity, kind) else {
+        tarball: impl FnOnce() -> Option<U>,
+    ) -> Result<(), StoreError>
+    where
+        U: FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+    {
+        let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
-        if self.entry_record(integrity, kind) != RecordState::Absent {
-            return Ok(());
+        if self.entry_record(integrity, kind) == RecordState::Absent {
+            return self.settle_entry(&entry, tarball());
         }
+        if self.sound(entry).is_none()
+            && let Some(unpack) = tarball()
+        {
+            self.ingest_hashed(integrity, unpack)?;
+        }
+        Ok(())
+    }
+
+    fn settle_entry(
+        &self,
+        entry: &StoreEntry,
+        unpack: Option<impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>>,
+    ) -> Result<(), StoreError> {
+        let StoreEntry {
+            integrity, kind, ..
+        } = *entry;
         let record_err = |source| StoreError::Record {
-            integrity: *integrity,
-            path: self.entry_record_path(integrity, kind),
+            integrity,
+            path: self.entry_record_path(&integrity, kind),
             source,
         };
         if let Some(unpack) = unpack
-            && self.settle_against(&entry, unpack)?
+            && self.settle_against(entry, unpack)?
         {
             return Ok(());
         }
         scan_tree(&entry.path)
             .and_then(|found| {
                 EntryRecord::of_tree(
-                    *integrity,
+                    integrity,
                     Provenance::Adopted,
                     &entry.path,
                     found,

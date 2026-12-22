@@ -94,7 +94,10 @@ pub(crate) fn run_fast_path_inner(
     let bridge = open_cacache_bridge(store.clone(), opts, &ctx.config).ok();
     let mut result = install_from_store(ctx, &store, &required_nm_roots, in_place, session, early)?;
     result.repaired = store.take_repairs();
-    result.unsettled = bridge.and_then(|bridge| bridge.take_unsettled());
+    for repair in &mut result.repaired {
+        repair.project.take_if(|project| *project == opts.cwd);
+    }
+    result.used_entries = bridge.and_then(|bridge| bridge.take_used());
     Ok(result)
 }
 

@@ -225,7 +225,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
         &self,
         integrity: &Integrity,
     ) -> Result<(StoreEntry, EntrySource), MissReason> {
-        if let Some(entry) = self.bridge.store().lookup(integrity) {
+        if let Some(entry) = self.bridge.store().lookup_sound(integrity) {
             let entry = if entry.kind() == EntryKind::ReadOnly {
                 self.bridge.store().migrate(&entry).unwrap_or(entry)
             } else {

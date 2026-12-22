@@ -2,7 +2,10 @@ const storeRepairs = { seen: new Set(), pending: [], armed: false };
 
 function storeRepairMessage(repair) {
   const what = repair.package || repair.integrity;
-  return `discarded a damaged Package Store copy of ${what}: ${repair.damage}`;
+  const message = `discarded a damaged Package Store copy of ${what}: ${repair.damage}`;
+  return typeof repair.project === 'string'
+    ? `${message}. The last install in ${repair.project} used it, so run \`npm ci\` there`
+    : message;
 }
 
 function noteStoreRepairs(answer) {

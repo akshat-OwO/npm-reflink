@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
     bin_links::BinLinksError,
     build_cache::BuildCandidate,
-    cacache::{CacacheError, UnsettledEntries},
+    cacache::{CacacheError, UsedEntries},
     eligibility::{LockfileSave, Plan, PlannedNodeKind, group_reasons},
     fast_path::{
         git::{GitNodeRequest, GitPrepareRequest, GitProbeRequest},
@@ -191,7 +191,7 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repaired: Vec<EntryRepair>,
     #[serde(skip)]
-    pub unsettled: Option<UnsettledEntries>,
+    pub used_entries: Option<UsedEntries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_save: Option<LockfileSave>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,7 +264,7 @@ impl FastPathResult {
             early_staging: false,
             deferred_trash: None,
             repaired: Vec::new(),
-            unsettled: None,
+            used_entries: None,
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
@@ -315,7 +315,7 @@ impl FastPathResult {
             early_staging: false,
             deferred_trash: None,
             repaired: Vec::new(),
-            unsettled: None,
+            used_entries: None,
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
@@ -360,7 +360,7 @@ impl FastPathResult {
             early_staging: false,
             deferred_trash: None,
             repaired: Vec::new(),
-            unsettled: None,
+            used_entries: None,
             lockfile_save: None,
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,

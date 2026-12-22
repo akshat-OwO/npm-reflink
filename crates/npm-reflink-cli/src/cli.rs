@@ -84,19 +84,22 @@ pub(crate) enum Command {
 
     #[command(
         hide = true,
-        about = "Record the contents of the Store Entries listed on stdin that have no Entry \
-                 Record, after comparing them with npm's cache"
+        about = "Compare the Store Entries listed on stdin with their Entry Records and set \
+                 damaged ones aside"
     )]
-    SettleStore(SettleStoreArgs),
+    CheckEntries(CheckEntriesArgs),
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct SettleStoreArgs {
+pub(crate) struct CheckEntriesArgs {
     #[arg(long, help = "Package Store root")]
     pub(crate) store_dir: PathBuf,
 
     #[arg(long, help = "npm `_cacache` directory holding the entries' tarballs")]
     pub(crate) cacache_dir: PathBuf,
+
+    #[arg(long, help = "Project whose install used the entries")]
+    pub(crate) project: PathBuf,
 
     #[arg(long, help = "Start once this process has exited")]
     pub(crate) after_pid: Option<u32>,

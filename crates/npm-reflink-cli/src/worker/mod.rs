@@ -112,11 +112,13 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
     if !deferred.is_empty() {
         run_deferred_packument_indexes(&service, deferred, threads, debug);
     }
-    if let Some(unsettled) = service.bridge().take_unsettled()
-        && let Err(err) = service.bridge().settle(&unsettled.entries)
-        && debug
-    {
-        errln!("[npm-reflink] worker could not settle the Package Store: {err}");
+    if let Some(used) = service.bridge().take_used() {
+        let project = std::env::current_dir().unwrap_or_default();
+        if let Err(err) = service.bridge().check_used(&used.entries, &project)
+            && debug
+        {
+            errln!("[npm-reflink] worker could not check the Package Store: {err}");
+        }
     }
 
     ExitCode::SUCCESS
@@ -184,8 +186,8 @@ fn note_store_checks(store: &Store, response: &mut Value) {
     if !repaired.is_empty() {
         response["repaired"] = json!(repaired);
     }
-    if store.has_unrecorded() {
-        response["settles"] = Value::Bool(true);
+    if store.has_used() {
+        response["checksEntries"] = Value::Bool(true);
     }
 }
 

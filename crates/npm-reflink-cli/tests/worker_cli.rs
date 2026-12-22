@@ -250,10 +250,10 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
         &json!({"id": 1, "op": "extract", "integrity": plain.to_sri(), "dest": nm.join("late")}),
     );
     assert_eq!(resp["hit"], true, "{resp}");
-    assert_eq!(resp["settles"], true, "{resp}");
+    assert_eq!(resp["checksEntries"], true, "{resp}");
     worker.finish();
     let written = records.iter().filter(|record| record.is_file()).count();
-    assert_eq!(written, 1, "only the entry the install used is settled");
+    assert_eq!(written, 1, "only the entry the install used gets a record");
 }
 
 #[test]
