@@ -618,10 +618,17 @@ fn a_disk_that_fills_at_any_step_keeps_the_old_tree_and_the_store_whole() {
         let out = f.run(
             &dir,
             scenario.command,
-            &format!("{},{at}=ENOSPC", scenario.given),
+            &format!("trace,{},{at}=ENOSPC", scenario.given),
         );
         let label = format!("{} with a full disk at {at}", scenario.label);
         let mut problems = Vec::new();
+        let stderr = stderr_str(&out);
+        if !stderr.contains(&format!("test fault: injected {at}\n")) {
+            problems.push("the injected fault never fired".to_owned());
+        }
+        if stderr.contains("os error 28") {
+            problems.push(format!("the real disk is full:\n{stderr}"));
+        }
         let failed_twice = scenario.given.contains("=ENOSPC");
         if !failed_twice {
             let after = installed(&dir);
