@@ -340,17 +340,27 @@ fn an_audit_the_user_asked_for_falls_back_with_npm_precedence() {
             );
         }
     }
-    for (lower, upper, asked) in [
-        ("false", "true", true),
-        ("true", "false", true),
-        ("false", "false", false),
+    let (lower, upper) = ("npm_config_audit", "NPM_CONFIG_AUDIT");
+    for (first, last, asked) in [
+        ((lower, "false"), (upper, "true"), true),
+        ((lower, "true"), (upper, "false"), false),
+        ((upper, "false"), (lower, "true"), true),
+        ((upper, "true"), (lower, "false"), false),
+        ((upper, "false"), (lower, "false"), false),
     ] {
-        let cfg = cfg_env(&[("npm_config_audit", lower), ("NPM_CONFIG_AUDIT", upper)]);
+        let vars = [first, last].map(|(key, value)| (key.to_owned(), value.to_owned()));
+        let cfg = NpmConfig::from_sources(
+            None,
+            None,
+            None,
+            &npm_reflink_core::eligibility::collect_env(vars),
+            darwin(),
+        );
         let decision = Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests);
         assert_eq!(
             decision.is_eligible(),
             !asked,
-            "{lower} {upper}: {decision:?}"
+            "{first:?} {last:?}: {decision:?}"
         );
     }
 }

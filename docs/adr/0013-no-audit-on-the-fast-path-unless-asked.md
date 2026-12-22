@@ -5,7 +5,7 @@ With npm's default config, `npm ci` and `npm install` send the package list to t
 ## Decisions
 
 - **Nobody asked: no audit.** npm's `audit` setting is on by default, and the default alone doesn't count as asking. The user docs state the difference and how to get the audit.
-- **The user asked: npm installs.** `--audit`, or `audit=true` in an `.npmrc` file or as `npm_config_audit`, falls back to npm. Skipping a check that someone turned on is worse than a slower install. npm's own precedence decides which value counts. As in npm, only the literal `false` turns the audit off, so `audit=0` and `audit=null` ask for it. When `npm_config_audit` and `NPM_CONFIG_AUDIT` disagree, npm uses the last one in the environment. npm-reflink doesn't keep that order, so it lets npm install.
+- **The user asked: npm installs.** `--audit`, or `audit=true` in an `.npmrc` file or as `npm_config_audit`, falls back to npm. Skipping a check that someone turned on is worse than a slower install. npm's own precedence decides which value counts. As in npm, only the literal `false` turns the audit off, so `audit=0` and `audit=null` ask for it. When `npm_config_audit` and `NPM_CONFIG_AUDIT` disagree, the last one in the environment counts, as in npm.
 - **No audited count without an audit.** The Fast-Path never prints "audited N packages" or "found 0 vulnerabilities".
 - **Installs npm resolves still audit.** When npm resolves the tree first, the hook runs npm's audit while the Fast-Path installs. `audit=true` doesn't make these installs fall back, so it is checked only after every other reason.
 
