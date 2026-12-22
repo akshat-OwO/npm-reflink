@@ -713,7 +713,7 @@ fn handles_zero_padded_and_multi_member_gzip_and_rejects_trailing_garbage() {
 
     let mut full_tar = make_tar("package/index.js", b"multi\n");
     full_tar.extend(std::iter::repeat_n(0u8, 1024));
-    let split = full_tar.len() / 2;
+    let split = 512;
     let mut multi = gzip_part(&full_tar[..split]);
     multi.extend(gzip_part(&full_tar[split..]));
     let multi_id = env.put_blob(&multi);
@@ -764,10 +764,37 @@ fn handles_zero_padded_and_multi_member_gzip_and_rejects_trailing_garbage() {
         env.bridge.ensure(&late_id),
         Err(CacacheError::InvalidArchive { .. })
     ));
+    let stream_late_id = Integrity::from_sha512_bytes(Sha512::digest(&non_zero_late).into());
+    assert!(matches!(
+        stream_env.bridge.ensure_stream(
+            &stream_late_id,
+            non_zero_late.as_slice(),
+            Path::new("<test>")
+        ),
+        Err(CacacheError::InvalidArchive { .. })
+    ));
+    assert!(stream_env.store.lookup(&stream_late_id).is_none());
     let large_id = env.put_blob(&large_padded);
     assert!(matches!(
         env.bridge.ensure(&large_id),
         Ok(BridgeOutcome::Bridged(_))
     ));
+    let stream_large_id = Integrity::from_sha512_bytes(Sha512::digest(&large_padded).into());
+    let BridgeOutcome::Bridged(stream_large_entry) = stream_env
+        .bridge
+        .ensure_stream(
+            &stream_large_id,
+            large_padded.as_slice(),
+            Path::new("<test>"),
+        )
+        .unwrap()
+    else {
+        panic!("expected large zero-padded gzip stream to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(stream_large_entry.path().join("index.js")).unwrap(),
+        "bigpad\n"
+    );
     assert!(staging_leftovers(&env.store).is_empty());
+    assert!(staging_leftovers(&stream_env.store).is_empty());
 }
