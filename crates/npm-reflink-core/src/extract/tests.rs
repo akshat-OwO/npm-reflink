@@ -14,7 +14,7 @@ fn write(path: &Path, contents: &str) {
 fn prepare_bin_targets_marks_manifest_bins_executable_without_touching_the_store() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let store_file = dir.path().join("store-cli.js");
     write(&store_file, "#!/usr/bin/env node\n");
     fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
@@ -52,7 +52,7 @@ fn prepare_bin_targets_marks_manifest_bins_executable_without_touching_the_store
 fn detach_hardlinked_bin_skips_colliding_sibling_without_overwriting() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let store_file = dir.path().join("store-cli.js");
     write(&store_file, "#!/usr/bin/env node\nconsole.log('bin');\n");
     fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();

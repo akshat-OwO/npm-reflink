@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io::Write as _};
 
 use flate2::{Compression, write::GzEncoder};
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::*;
 use crate::store::STAGING_PREFIX;

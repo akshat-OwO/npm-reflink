@@ -32,7 +32,7 @@ fn unterminated_block_is_an_error() {
 fn disable_deletes_only_profiles_enable_created_and_never_symlinks() {
     use std::{collections::BTreeMap, fs};
 
-    use tempfile::TempDir;
+    use npm_reflink_testing::TempDir;
 
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();

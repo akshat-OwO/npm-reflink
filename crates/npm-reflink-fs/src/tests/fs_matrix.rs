@@ -61,7 +61,7 @@ fn fs_matrix_file_specific_reflink_failure_keeps_reflinks() {
 fn hiding_mask_clones_privately_then_moves_into_place() {
     use std::os::unix::fs::PermissionsExt;
 
-    let sandbox = ForceCleanDir::new();
+    let sandbox = TempDir::new().unwrap();
     let store_root = sandbox.path().join("store");
     fs::create_dir_all(&store_root).unwrap();
     let (_store, entry) = ingest_sample_entry(&store_root, "private-pkg", 0x33);
@@ -194,7 +194,7 @@ fn fs_matrix_btrfs_cross_subvolume_nocow_probe_keeps_reflinks() {
     impl Drop for SubvolCleanup {
         fn drop(&mut self) {
             for p in [&self.0, &self.1] {
-                let _ = remove_tree_force(p);
+                let _ = npm_reflink_testing::remove_tree(p);
                 let _ = std::process::Command::new("btrfs")
                     .args(["subvolume", "delete"])
                     .arg(p)
@@ -267,7 +267,7 @@ fn fs_matrix_expected_backend() {
     let root_path = match env::var(TEST_ROOT_ENV) {
         Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
         _ => {
-            root_holder = ForceCleanDir::new();
+            root_holder = TempDir::new().unwrap();
             root_holder.path().to_path_buf()
         }
     };
@@ -291,13 +291,13 @@ fn fs_matrix_cross_device_exdev_falls_back_to_copy() {
     let src_base = match env::var(TEST_ROOT_ENV) {
         Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
         _ => {
-            src_holder = ForceCleanDir::new();
+            src_holder = TempDir::new().unwrap();
             src_holder.path().to_path_buf()
         }
     };
 
-    let src_sandbox = ForceCleanDir::new_in(&src_base);
-    let dst_sandbox = ForceCleanDir::new_in(&xdev_root);
+    let src_sandbox = TempDir::new_in(&src_base).unwrap();
+    let dst_sandbox = TempDir::new_in(&xdev_root).unwrap();
 
     let src_dev = sys::device_id(&fs::metadata(src_sandbox.path()).unwrap());
     let dst_dev = sys::device_id(&fs::metadata(dst_sandbox.path()).unwrap());
@@ -384,12 +384,12 @@ fn macos_apfs_clonefile_shares_extents_and_cow_on_mutable_write() {
     let root_path = match env::var(TEST_ROOT_ENV) {
         Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
         _ => {
-            root_holder = ForceCleanDir::new();
+            root_holder = TempDir::new().unwrap();
             root_holder.path().to_path_buf()
         }
     };
 
-    let sandbox = ForceCleanDir::new_in(&root_path);
+    let sandbox = TempDir::new_in(&root_path).unwrap();
     let store_root = sandbox.path().join("store");
     fs::create_dir_all(&store_root).unwrap();
     let (_store, entry) = ingest_sample_entry(&store_root, "apfs-cow-pkg", 0x99);

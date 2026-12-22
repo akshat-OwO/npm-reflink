@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{EvictLock, StoreEvictGuard};
 use crate::store::Store;

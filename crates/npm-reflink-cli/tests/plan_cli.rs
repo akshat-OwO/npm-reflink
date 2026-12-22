@@ -8,7 +8,7 @@ use std::{
 };
 
 use common::{bin_path, fast_path_cli_cmd, fixtures_dir, parse_single_json_stdout};
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 #[test]
 fn plan_subcommand_outputs_deterministic_json_for_fixtures() {

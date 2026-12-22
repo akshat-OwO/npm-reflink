@@ -371,6 +371,7 @@ dependencies = [
  "miette",
  "npm-reflink-core",
  "npm-reflink-fs",
+ "npm-reflink-testing",
  "rayon",
  "rustix",
  "serde_json",
@@ -378,7 +379,6 @@ dependencies = [
  "sha2",
  "signal-hook",
  "tar",
- "tempfile",
  "thiserror",
 ]
 
@@ -392,6 +392,7 @@ dependencies = [
  "getrandom",
  "libc",
  "memchr",
+ "npm-reflink-testing",
  "rayon",
  "serde",
  "serde_json",
@@ -399,7 +400,6 @@ dependencies = [
  "sha2",
  "sha3",
  "tar",
- "tempfile",
  "thiserror",
 ]
 
@@ -409,6 +409,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "npm-reflink-core",
+ "npm-reflink-testing",
  "rustix",
  "tempfile",
  "thiserror",
@@ -417,6 +418,13 @@ dependencies = [
 [[package]]
 name = "npm-reflink-lint"
 version = "0.0.0"
+
+[[package]]
+name = "npm-reflink-testing"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "once_cell"
