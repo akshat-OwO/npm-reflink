@@ -16,6 +16,9 @@ pub enum AdminError {
     #[error("could not read the current directory")]
     Cwd(#[source] io::Error),
 
+    #[error("could not listen for Ctrl-C, so nothing was started")]
+    Signals(#[source] io::Error),
+
     #[error("failed to write the hook to `{path}`")]
     #[diagnostic(help("check that `{}` is writable", path.parent().map_or(path.display(), Path::display)))]
     WriteHook {

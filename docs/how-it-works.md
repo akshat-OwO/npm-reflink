@@ -179,7 +179,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 
 | Directory | What it holds |
 | --- | --- |
-| `crates/npm-reflink-cli/src/` | The `npm-reflink` binary. `cli.rs` defines the commands. `fast_path/` runs a Fast-Path Install for the hook. `worker/` is the stdio worker of the Extract Hook; [the worker protocol](worker-protocol.md) defines its requests. `admin/` holds `enable`, `disable`, `status`, `gc`, `doctor` and the shell profile. `hook/` renders the hook files and writes them. `progress.rs` draws the progress display during `fast-path`. |
+| `crates/npm-reflink-cli/src/` | The `npm-reflink` binary. `cli.rs` defines the commands. `fast_path/` runs a Fast-Path Install for the hook. `worker/` is the stdio worker of the Extract Hook; [the worker protocol](worker-protocol.md) defines its requests. `admin/` holds `enable`, `disable`, `status`, `gc`, `doctor` and the shell profile. `admin/scratch/` copies a project and installs the copy for `doctor --benchmark` and `doctor --parity`, and `admin/parity/` compares the two installs. `hook/` renders the hook files and writes them. `progress.rs` draws the progress display during `fast-path`. |
 | `crates/npm-reflink-cli/hook/` | The hook's JavaScript, bundled by `crates/npm-reflink-cli/build.rs`. See [The hook bundle](#the-hook-bundle). |
 | `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
 | `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree and swaps it into `node_modules` under the project lock. `sys/` holds the platform syscalls. |
