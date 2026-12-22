@@ -22,6 +22,7 @@ use crate::{
         scripts::ResolvedPlanScripts,
         store_access::{touch_file_now, touch_store_entries},
     },
+    fault,
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, hidden_lockfile_format},
     progress,
     store::{Integrity, Store, StoreEntry},
@@ -87,7 +88,7 @@ pub(super) fn commit_publication(
                 lockfile: None,
             })
             .collect();
-        let mut publish_tx = PublishTransaction::new(materializer);
+        let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
         begin_publication(&opts.cwd)?;
 
         for ws_rel in manifests.workspaces.keys() {
@@ -132,6 +133,7 @@ pub(super) fn commit_publication(
             }
         }
 
+        fault::point("workspaces-published");
         if let Some(hidden_path) = staged_hidden_path {
             touch_file_now(hidden_path)?;
         }
@@ -155,7 +157,9 @@ pub(super) fn commit_publication(
             }
         }
 
+        fault::point("tree-published");
         let parked = publish_tx.commit(Some(store), opts.defer_delete);
+        fault::point("old-trees-discarded");
         deferred_trash = if parked.is_empty() {
             None
         } else {

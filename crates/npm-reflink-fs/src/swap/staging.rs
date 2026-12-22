@@ -5,10 +5,13 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use npm_reflink_core::umask::Umask;
+use npm_reflink_core::{fault, umask::Umask};
 
-use super::{MAX_STAGING_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, SWAP_TMP_MARKER};
-use crate::{FsError, sys, validate};
+use super::{
+    MAX_STAGING_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, SWAP_TMP_MARKER,
+    dot_entries::has_user_dot_entries, recover::abandoned_siblings,
+};
+use crate::{FsError, validate};
 
 pub fn create_staging(target: &Path, umask: Umask) -> Result<PathBuf, FsError> {
     let (parent, name) = validate_target_path(target)?;
@@ -22,7 +25,7 @@ pub fn create_staging(target: &Path, umask: Umask) -> Result<PathBuf, FsError> {
             format!("{name}{SWAP_TMP_MARKER}{pid}-{seq}")
         };
         let candidate = parent.join(candidate_name);
-        match fs::create_dir(&candidate) {
+        match fault::step("staging-created", || fs::create_dir(&candidate)) {
             Ok(()) => {
                 validate::apply_dir_permissions(&candidate, umask)?;
                 return Ok(candidate);
@@ -77,7 +80,7 @@ pub fn create_owned_staging(
             path: candidate.clone(),
             source,
         })?;
-        match fs::create_dir(&candidate) {
+        match fault::step("staging-created", || fs::create_dir(&candidate)) {
             Ok(()) => {
                 validate::apply_dir_permissions(&candidate, umask)?;
                 return Ok(candidate);
@@ -107,6 +110,9 @@ pub fn create_owned_staging(
 
 pub fn abort_staging(staging: &Path) -> Result<(), FsError> {
     ensure_our_temp_name(staging)?;
+    if holds_user_dot_entries(staging) {
+        return Ok(());
+    }
     validate::remove_tree_force(staging).map_err(|source| FsError::Io {
         operation: "remove_tree_force",
         path: staging.to_path_buf(),
@@ -114,49 +120,21 @@ pub fn abort_staging(staging: &Path) -> Result<(), FsError> {
     })
 }
 
-pub fn sweep_stale_siblings(target: &Path) -> io::Result<usize> {
-    let Some(parent) = target.parent() else {
-        return Ok(0);
-    };
-    let Some(target_name) = target.file_name().and_then(OsStr::to_str) else {
-        return Ok(0);
-    };
-    let tmp_prefix = format!("{target_name}{SWAP_TMP_MARKER}");
-    let old_prefix = format!("{target_name}{SWAP_OLD_MARKER}");
+pub(super) fn holds_user_dot_entries(displaced: &Path) -> bool {
+    displaced
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with("node_modules."))
+        && has_user_dot_entries(displaced)
+}
 
-    let mut removed = 0usize;
-    let entries = match fs::read_dir(parent) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let os_name = entry.file_name();
-        let Some(name) = os_name.to_str() else {
-            continue;
-        };
-        let pid_part = name
-            .strip_prefix(&tmp_prefix)
-            .or_else(|| name.strip_prefix(&old_prefix));
-        let Some(rest) = pid_part else {
-            continue;
-        };
-        let Some(pid) = parse_leading_pid(rest) else {
-            continue;
-        };
-        if pid == std::process::id() || !sys::is_pid_dead(pid) {
-            continue;
-        }
-        if validate::remove_tree_force(&entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-
-    Ok(removed)
+pub fn sweep_stale_siblings(target: &Path) -> Result<usize, FsError> {
+    Ok(abandoned_siblings(target)?
+        .iter()
+        .filter(|sibling| {
+            !holds_user_dot_entries(sibling) && validate::remove_tree_force(sibling).is_ok()
+        })
+        .count())
 }
 
 pub(super) fn validate_target_path(target: &Path) -> Result<(&Path, String), FsError> {

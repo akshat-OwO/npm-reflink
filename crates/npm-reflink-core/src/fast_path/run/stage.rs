@@ -14,7 +14,7 @@ use crate::{
         bundled::synthesize_omitted_bundles_into_plan,
         in_place::{InPlace, hoisted::publish_in_place},
         manifest_bins::registry_manifest_bins,
-        materialize::materialize_plan_nodes,
+        materialize::{materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -192,7 +192,7 @@ pub(super) fn publish_empty_plan(
     )? {
         return Ok(res);
     }
-    let mut publish_tx = PublishTransaction::new(materializer);
+    let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
     begin_publication(&opts.cwd)?;
     for ws_rel in ctx.manifests.workspaces.keys() {
         let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
@@ -281,7 +281,7 @@ pub(super) fn stage_and_materialize<'r>(
         }
     }
 
-    for nm_rel in required_nm_roots {
+    for nm_rel in root_first(required_nm_roots) {
         if staged_nm_roots.contains_key(nm_rel) {
             continue;
         }

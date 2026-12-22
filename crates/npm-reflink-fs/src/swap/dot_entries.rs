@@ -5,6 +5,8 @@ use std::{
     time::SystemTime,
 };
 
+use npm_reflink_core::fault;
+
 use crate::FsError;
 
 fn is_preserved_user_dot_name(name: &str) -> bool {
@@ -52,9 +54,16 @@ pub(super) fn inspect_dot_entries(dir: &Path) -> Result<(bool, bool), FsError> {
     Ok((has_preserved, has_non_preserved))
 }
 
+pub(super) fn has_user_dot_entries(tree: &Path) -> bool {
+    fs::symlink_metadata(tree).is_ok_and(|meta| meta.is_dir())
+        && inspect_dot_entries(tree).map_or(true, |(has_preserved, _)| has_preserved)
+}
+
 pub(super) fn restore_moved_dot_entries(from_dir: &Path, to_dir: &Path, moved: &[OsString]) {
     for name in moved.iter().rev() {
-        let _ = fs::rename(from_dir.join(name), to_dir.join(name));
+        let _ = fault::step("dot-entry-restored", || {
+            fs::rename(from_dir.join(name), to_dir.join(name))
+        });
     }
 }
 
@@ -109,7 +118,7 @@ pub(super) fn preserve_user_dot_entries(
             }
         }
         let src = entry.path();
-        if let Err(source) = fs::rename(&src, &dst) {
+        if let Err(source) = fault::step("dot-entry-moved", || fs::rename(&src, &dst)) {
             restore_moved_dot_entries(new_dir, old_dir, &moved);
             return Err(FsError::Io {
                 operation: "preserve_dot_entry",

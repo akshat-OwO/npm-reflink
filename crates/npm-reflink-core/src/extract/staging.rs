@@ -51,6 +51,7 @@ pub(super) enum Placement {
 }
 
 pub(super) fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, ExtractError> {
+    crate::fault::point("extract-staged");
     let rename_err = match crate::fs_ops::rename_managed(staging, dest) {
         Ok(()) => return Ok(Placement::Placed),
         Err(err) => err,
@@ -71,19 +72,24 @@ pub(super) fn place_staged(staging: &Path, dest: &Path) -> Result<Placement, Ext
         path: staging.to_path_buf(),
         source,
     })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| ExtractError::Io {
+    let mut names = entries
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|source| ExtractError::Io {
             action: "read",
             path: staging.to_path_buf(),
             source,
         })?;
-        let target = dest.join(entry.file_name());
-        crate::fs_ops::rename_managed(&entry.path(), &target).map_err(|source| {
-            ExtractError::Io {
-                action: "move staged entry to",
-                path: target,
-                source,
-            }
+    names.sort_by_key(|name| name == "package.json");
+    for name in names {
+        let target = dest.join(&name);
+        crate::fault::step("extract-entry-moved", || {
+            crate::fs_ops::rename_managed(&staging.join(&name), &target)
+        })
+        .map_err(|source| ExtractError::Io {
+            action: "move staged entry to",
+            path: target,
+            source,
         })?;
     }
     fs::remove_dir(staging).map_err(|source| ExtractError::Io {

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
+use std::{collections::BTreeSet, io, ops::ControlFlow, path::PathBuf, time::Instant};
 
 use super::RunCtx;
 use crate::{
@@ -28,11 +28,42 @@ use crate::{
         store_access::resolve_store_root_for_opts,
     },
     hidden_lockfile::noop_tree_state,
+    lockfile::ProjectManifests,
     npm_support::blocked_npm_major,
     policy::ScriptPolicy,
     progress,
     store::Store,
 };
+
+fn recover_interrupted(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    manifests: Option<&ProjectManifests<'_>>,
+) -> bool {
+    let nested: Vec<PathBuf> = manifests
+        .into_iter()
+        .flat_map(|manifests| manifests.workspaces.keys())
+        .map(|workspace| opts.cwd.join(workspace).join("node_modules"))
+        .collect();
+    match materializer.recover_interrupted(&opts.cwd.join("node_modules"), &nested) {
+        Ok(recovered) => {
+            if recovered && opts.debug {
+                debug_log(format_args!(
+                    "[npm-reflink] removed what an interrupted install left behind"
+                ));
+            }
+            recovered
+        }
+        Err(err) => {
+            if opts.debug {
+                debug_log(format_args!(
+                    "[npm-reflink] could not clean up after an interrupted install: {err}"
+                ));
+            }
+            false
+        }
+    }
+}
 
 pub(super) fn evaluate<'r>(
     opts: &'r FastPathOptions,
@@ -56,17 +87,24 @@ pub(super) fn evaluate<'r>(
     }
 
     let t_plan = Instant::now();
-    let evaluated = evaluate_dir_skipping(
-        &opts.cwd,
-        opts.command.as_deref(),
-        &opts.npm_argv,
-        opts.platform.clone(),
-        &opts.env,
-        opts.home.as_deref(),
-        opts.runtime.as_ref(),
-        &opts.integrity_dirs(),
-        &owned,
-    );
+    let evaluate_dir = || {
+        evaluate_dir_skipping(
+            &opts.cwd,
+            opts.command.as_deref(),
+            &opts.npm_argv,
+            opts.platform.clone(),
+            &opts.env,
+            opts.home.as_deref(),
+            opts.runtime.as_ref(),
+            &opts.integrity_dirs(),
+            &owned,
+        )
+    };
+    let mut evaluated = evaluate_dir();
+    if !opts.post_resolve() && recover_interrupted(opts, materializer, evaluated.manifests.as_ref())
+    {
+        evaluated = evaluate_dir();
+    }
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
     let resolvable = evaluated.resolvable;

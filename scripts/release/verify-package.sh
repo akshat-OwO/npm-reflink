@@ -97,6 +97,10 @@ esac
 # The launcher is a `#!/usr/bin/env node` script; the native binary is Mach-O or ELF.
 [ "$(head -c 2 "$recorded")" != "#!" ] || die "recorded binary ${recorded} is a script"
 [ "$("$recorded" --version)" = "npm-reflink ${version}" ] || die "recorded binary reports another version"
+# Fault points and test delays exist only in debug builds (docs/worker-protocol.md, "Test hooks").
+if grep -aq "NPM_REFLINK_TEST_" "$recorded"; then
+  die "recorded binary reads NPM_REFLINK_TEST_* variables, so a test hook reached a release build"
+fi
 
 step "npm-reflink doctor (after enable)"
 doctor="$("$bin" doctor)" || { printf '%s\n' "$doctor"; die "doctor reported a problem"; }

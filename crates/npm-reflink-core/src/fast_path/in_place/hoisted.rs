@@ -19,13 +19,13 @@ use crate::{
         materializer::{DeferredTrash, PackageMaterializer, SwapHandle, SwapHandleKind},
         options::{FastPathOptions, PhaseTimings, debug_log},
         publish::{
-            begin_publication, create_dir_symlink, in_place_committed_fault,
-            publish_hidden_lockfile_in, relink_bins_in,
+            begin_publication, create_dir_symlink, publish_hidden_lockfile_in, relink_bins_in,
             transaction::{PublishTransaction, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
         store_access::{touch_file_now, touch_store_entries},
     },
+    fault,
     hidden_lockfile::{HiddenBinMode, format_hidden_lockfile_with_mode, hidden_lockfile_format},
     lockfile::ProjectManifests,
     progress,
@@ -135,9 +135,30 @@ pub(crate) fn publish_in_place(
     timings.materialize = t_mat.elapsed();
 
     let t_swap = Instant::now();
-    let mut publish_tx = PublishTransaction::new(materializer);
+    let mut publish_tx = PublishTransaction::new(materializer, cwd);
     let mut touched_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     begin_publication(cwd)?;
+    for link in &delta.retired_bins {
+        let path = cwd.join(link);
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
+        match fault::step("in-place-bin-retired", || fs::rename(&path, &aside)) {
+            Ok(()) => publish_tx.push(SwapHandle {
+                target: path,
+                kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FastPathError::Io {
+                    operation: "rename",
+                    path,
+                    source,
+                });
+            }
+        }
+    }
     for loc in delta.top_materialized() {
         let staged = resolve_planned_in_staged(cwd, &staged_nm_roots, loc)?;
         let live = cwd.join(loc);
@@ -150,7 +171,8 @@ pub(crate) fn publish_in_place(
         };
         created.ensure(parent, umask)?;
         let beside = in_place_temp(parent, IN_PLACE_TMP_MARKER);
-        fs::rename(&staged, &beside).map_err(io_err("rename", &staged))?;
+        fault::step("in-place-package-beside", || fs::rename(&staged, &beside))
+            .map_err(io_err("rename", &staged))?;
         staging_guard.track(loc.to_owned(), beside.clone());
         let handle = materializer
             .stage_swap(&beside, &live, false, None)
@@ -192,7 +214,8 @@ pub(crate) fn publish_in_place(
             continue;
         };
         let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
-        fs::rename(&live, &aside).map_err(io_err("rename", &live))?;
+        fault::step("in-place-removed", || fs::rename(&live, &aside))
+            .map_err(io_err("rename", &live))?;
         publish_tx.push(SwapHandle {
             target: live,
             kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
@@ -202,27 +225,6 @@ pub(crate) fn publish_in_place(
     timings.swap = t_swap.elapsed();
 
     let t_bins = Instant::now();
-    for link in &delta.retired_bins {
-        let path = cwd.join(link);
-        let Some(parent) = path.parent().map(Path::to_path_buf) else {
-            continue;
-        };
-        let aside = in_place_temp(&parent, IN_PLACE_OLD_MARKER);
-        match fs::rename(&path, &aside) {
-            Ok(()) => publish_tx.push(SwapHandle {
-                target: path,
-                kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
-            }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(FastPathError::Io {
-                    operation: "rename",
-                    path,
-                    source,
-                });
-            }
-        }
-    }
     let materialized = delta.materialized();
     let rebuilt_bins = crate::bin_links::plan_rebuild_bins(&full, &materialized)?;
     relink_bins_in(cwd, &rebuilt_bins, umask, &mut created, &mut publish_tx)?;
@@ -253,7 +255,7 @@ pub(crate) fn publish_in_place(
     let parked = publish_tx.commit(Some(store), opts.defer_delete);
     created.armed = false;
     drop(staging_guard);
-    in_place_committed_fault();
+    fault::point("in-place-committed");
     for dir in &touched_dirs {
         let _ = materializer.sweep_stale_siblings(&dir.join(IN_PLACE_STAGE));
     }

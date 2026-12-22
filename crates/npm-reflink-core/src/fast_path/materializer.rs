@@ -105,6 +105,11 @@ pub trait PackageMaterializer: Send + Sync {
 
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize>;
 
+    fn recover_interrupted(&self, root_tree: &Path, nested_trees: &[PathBuf]) -> io::Result<bool> {
+        let _ = (root_tree, nested_trees);
+        Ok(false)
+    }
+
     fn umask(&self) -> Umask;
 
     fn directory_entry_workers(&self, dir: &Path) -> usize {

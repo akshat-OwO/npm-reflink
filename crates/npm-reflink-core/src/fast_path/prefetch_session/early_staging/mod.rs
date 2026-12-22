@@ -6,7 +6,10 @@ use std::{
 
 use crate::{
     eligibility::Plan,
-    fast_path::materializer::{DeferredTrash, PackageMaterializer},
+    fast_path::{
+        materialize::root_last,
+        materializer::{DeferredTrash, PackageMaterializer},
+    },
     policy::Policy,
     store::{Integrity, Store, StoreEntry},
     store_lock::StoreReadGuard,
@@ -220,7 +223,7 @@ impl<'m> EarlyStaging<'m> {
 impl Drop for EarlyStaging<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            for staged in state.roots.into_values() {
+            for staged in root_last(state.roots) {
                 let _ = self.materializer.abort_staging(&staged);
             }
         }

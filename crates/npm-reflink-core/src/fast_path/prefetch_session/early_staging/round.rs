@@ -10,7 +10,7 @@ use crate::{
     bin_links::relative_posix_path,
     eligibility::{PlannedNode, PlannedNodeKind, node_modules_depth},
     fast_path::{
-        materialize::resolve_planned_in_staged,
+        materialize::{resolve_planned_in_staged, root_first},
         prefetch_session::{
             early_staging::{
                 Create, Created, EarlyStaging, Parent, Ready, Round, RoundPlan, Staged, StagedNode,
@@ -120,7 +120,7 @@ impl<'m> EarlyStaging<'m> {
         let Some(state) = &mut self.state else {
             return;
         };
-        for rel in round.required_nm_roots {
+        for rel in root_first(round.required_nm_roots) {
             if state.roots.contains_key(rel) {
                 continue;
             }

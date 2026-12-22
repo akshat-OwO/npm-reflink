@@ -56,6 +56,8 @@ The Fast-Path Install builds `node_modules` straight from `package-lock.json`, b
 - **Scripts.** Lifecycle scripts run through npm's own lifecycle code. The Script Policy of your npm version decides which dependency scripts run. As in npm's Arborist, dependency scripts run one phase at a time (`preinstall`, then `.bin` links, `install` and `postinstall`, then the same for workspaces and linked folders, with `prepare` before their `.bin` links), and the scripts of one phase run at once, up to npm's limit: one less than the CPU count (all CPUs on npm 10.0 to 10.3), or one with `--foreground-scripts`. A failed optional script removes its package, and its later scripts don't start. A failed required script lets the running scripts finish and starts no new one, then rolls the new tree back. Builds restored from the Build Cache take no slot.
 - **Output.** On a terminal, npm-reflink prints its own install summary in place of npm's. Piped output gets npm's usual summary line.
 - **Progress.** Where npm shows its spinner (a terminal, not CI, `progress` on, `loglevel` not `silent`), npm-reflink shows what the install is doing instead. Each finished step gets a line, and the running step gets a live line, with a bar when its total is known. Nothing appears in the first 200 ms, and the display is cleared before the summary prints, so your scrollback keeps only the summary. When npm installs, the display follows npm's steps: resolving, adding packages, running scripts.
+- **A killed install.** An install that dies without a chance to clean up, as after `kill -9` or a power cut, can leave a staging tree, an old tree or a lock file behind. A tree that mixes old and new packages never has a Hidden Lockfile that npm trusts. The next `npm install` or `npm ci` removes what the dead process left before it installs, and `npm install` first moves your own dot entries, such as `node_modules/.cache`, back into `node_modules`. It checks for leftovers by listing the project folder once. It looks inside `node_modules` only when the lock file is still there, when the Hidden Lockfile is missing, or when `node_modules` changed after it.
+- **A full disk.** An install that runs out of space before it finishes puts the old tree back, and npm then installs and reports the error.
 - **Ctrl-C.** An interrupt during downloads leaves `node_modules` unchanged. An interrupt during dependency scripts rolls the new tree back, as npm does.
 
 ### Fast-Path Prefetch
@@ -182,7 +184,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `crates/npm-reflink-cli/src/` | The `npm-reflink` binary. `cli.rs` defines the commands. `fast_path/` runs a Fast-Path Install for the hook. `worker/` is the stdio worker of the Extract Hook; [the worker protocol](worker-protocol.md) defines its requests. `admin/` holds `enable`, `disable`, `status`, `gc`, `doctor` and the shell profile. `hook/` renders the hook files and writes them. `progress.rs` draws the progress display during `fast-path`. |
 | `crates/npm-reflink-cli/hook/` | The hook's JavaScript, bundled by `crates/npm-reflink-cli/build.rs`. See [The hook bundle](#the-hook-bundle). |
 | `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
-| `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree and swaps it into `node_modules` under the project lock. `sys/` holds the platform syscalls. |
+| `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree, swaps it into `node_modules` under the project lock, and clears what an interrupted install left (`recover.rs`). `sys/` holds the platform syscalls. |
 | `crates/npm-reflink-lint/` | `cargo repo-lint`, which enforces file size, the comment ban and module layout ([rules](agents/rust.md#module-layout-and-the-repo-linter)). |
 
 | `npm-reflink-core` module | What it does |
@@ -192,6 +194,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
 | `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, trash, the Store Lock and `gc`. `store/sys/` holds the ownership and ACL syscalls. |
+| `fault/` | Fault points for tests, compiled out of release builds ([Fault points](worker-protocol.md#fault-points)). |
 | `cacache/`, `extract/` | The Cacache Bridge and tarball extraction. |
 | `bin_links/` | `.bin` links. |
 | `integrity_lookup/` | The Integrity Memo. |

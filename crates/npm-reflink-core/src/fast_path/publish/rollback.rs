@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     eligibility::InstallCommand,
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
+    fault,
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
 };
 
@@ -89,7 +90,10 @@ pub fn rollback_publication(
         return Ok(skipped("superseded"));
     }
 
-    fs::remove_file(&hidden_lockfile).map_err(|source| FastPathError::Io {
+    fault::step("rollback-lockfile-removed", || {
+        fs::remove_file(&hidden_lockfile)
+    })
+    .map_err(|source| FastPathError::Io {
         operation: "remove_hidden_lockfile",
         path: hidden_lockfile.clone(),
         source,

@@ -335,7 +335,7 @@ fn rollback_restores_bin_targets_outside_swapped_trees() {
             dirs: Vec::new(),
             armed: true,
         };
-        let mut tx = PublishTransaction::new(&m);
+        let mut tx = PublishTransaction::new(&m, tmp.path());
         tx.push(SwapHandle {
             target: nm.join("fresh"),
             kind: SwapHandleKind::Created {
@@ -395,18 +395,20 @@ fn rollback_restores_bin_targets_outside_swapped_trees() {
 
     let tmp = tempfile::TempDir::new().unwrap();
     let ws = tmp.path().join("packages/ws");
+    let nm = tmp.path().join("node_modules");
     fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&nm).unwrap();
     let cli = ws.join("cli.js");
     fs::write(&cli, CRLF).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o644)).unwrap();
     let cli_ino = fs::metadata(&cli).unwrap().ino();
     let m = Renames { fail: true };
-    let mut tx = PublishTransaction::new(&m);
+    let mut tx = PublishTransaction::new(&m, tmp.path());
     tx.guard_bin_target(&cli, &BTreeSet::new(), umask).unwrap();
-    assert_eq!(leftovers(&ws).len(), 1, "backup hardlink was created");
+    assert_eq!(leftovers(&nm).len(), 1, "backup hardlink was created");
     drop(tx);
     assert_eq!(
-        leftovers(&ws),
+        leftovers(&nm),
         Vec::<String>::new(),
         "same-inode backup must be removed on rollback"
     );

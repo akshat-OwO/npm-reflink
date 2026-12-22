@@ -176,7 +176,12 @@ impl PackageMaterializer for Materializer {
     }
 
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize> {
-        swap::sweep_stale_siblings(target)
+        swap::sweep_stale_siblings(target).map_err(FsError::into_io_error)
+    }
+
+    fn recover_interrupted(&self, root_tree: &Path, nested_trees: &[PathBuf]) -> io::Result<bool> {
+        swap::recover_interrupted(root_tree, nested_trees, self.umask)
+            .map_err(FsError::into_io_error)
     }
 
     fn umask(&self) -> Umask {
