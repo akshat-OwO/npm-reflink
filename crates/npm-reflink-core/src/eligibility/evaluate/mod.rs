@@ -391,7 +391,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
-    assemble(
+    let audit_requested = effective.audit_requested;
+    let plan = assemble(
         sink,
         Assembly {
             cmd,
@@ -425,7 +426,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         effective,
         bins,
         &mut engine_eval,
-    )
+    )?;
+    if audit_requested && !resolved_by_npm {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
+            key: "audit".to_owned(),
+            value: "true".to_owned(),
+            detail: "npm has to install to run the audit this setting asks for".to_owned(),
+            path: None,
+        })?;
+    }
+    Ok(plan)
 }
 
 mod bundles;
