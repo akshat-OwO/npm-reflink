@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead as _, Write as _},
+    io::Write as _,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 

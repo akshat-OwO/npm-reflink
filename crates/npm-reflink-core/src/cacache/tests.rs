@@ -1,14 +1,10 @@
-use std::{
-    collections::BTreeMap,
-    io::Write as _,
-    time::{Duration, SystemTime},
-};
+use std::{collections::BTreeMap, io::Write as _};
 
 use flate2::{Compression, write::GzEncoder};
 use npm_reflink_testing::TempDir;
 
 use super::*;
-use crate::{integrity_lookup::Sha1Digest, store::STAGING_PREFIX};
+use crate::store::STAGING_PREFIX;
 
 pub(super) struct TestEnv {
     store_temp: TempDir,
@@ -185,32 +181,7 @@ fn index_bucket_paths_match_npm_and_sha1_blobs_bridge_by_sha512() {
         .ensure_all_with_aliases(&[integrity], &aliases)
         .unwrap();
     assert_eq!(report.bridged, vec![integrity]);
-    let entry = fx.store.lookup(&integrity).unwrap();
-
-    make_writable_recursive(entry.path()).unwrap();
-    fs::write(entry.path().join("package.json"), "").unwrap();
-    fs::remove_file(fx.store.entry_record_path(&integrity, entry.kind())).unwrap();
-    let used = UsedEntries {
-        store_root: fx.store.root().to_path_buf(),
-        cacache_dir: fx.bridge.cacache_dir().to_path_buf(),
-        entries: BTreeMap::from([((entry.kind(), integrity), Some(Sha1Digest(sha1)))]),
-    };
-    used.owe_check(&InstallUse {
-        project: Path::new("/app"),
-        started: SystemTime::now(),
-        npm: None,
-    })
-    .unwrap();
-    let at_once = CheckWait {
-        idle: Duration::ZERO,
-        is_running: |_| false,
-    };
-    check_pending(&fx.store, at_once).unwrap();
-    assert_eq!(
-        fs::read_to_string(entry.path().join("package.json")).unwrap(),
-        r#"{"name":"a"}"#,
-        "the tarball npm keeps under its SHA-1 proves the entry wrong"
-    );
+    assert!(fx.store.lookup(&integrity).is_some());
 
     let other = Integrity::from_sha512_bytes([3; 64]);
     assert_eq!(
@@ -678,13 +649,10 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     let ok_integrity = env.put_blob(&ok_tgz);
     let blob_path = env.bridge.content_path(&ok_integrity);
     let file = fs::File::open(&blob_path).unwrap();
-    let BridgeOutcome::Bridged(entry) = env
-        .bridge
+    env.bridge
         .ensure_stream(&ok_integrity, file, &blob_path)
-        .unwrap()
-    else {
-        panic!("a streamed tarball must be ingested");
-    };
+        .unwrap();
+    let entry = env.store.lookup(&ok_integrity).unwrap();
     assert_eq!(
         fs::read_to_string(entry.path().join("index.js")).unwrap(),
         "streamed-ok\n"
@@ -702,4 +670,131 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     );
     assert!(env.store.lookup(&wrong_integrity).is_none());
     assert!(staging_leftovers(&env.store).is_empty());
+}
+
+#[test]
+fn handles_zero_padded_and_multi_member_gzip_and_rejects_trailing_garbage() {
+    let env = TestEnv::new();
+    let make_tar = |name: &str, body: &[u8]| {
+        let mut tar_buf = Vec::new();
+        append_raw_tar_entry(&mut tar_buf, name, EntryType::Regular, 0o644, None, body);
+        tar_buf
+    };
+    let gzip_part = |data: &[u8]| {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let mut padded = finish_tar_gz(make_tar("package/index.js", b"padded\n"));
+    padded.extend(std::iter::repeat_n(0u8, 1152));
+    let padded_id = env.put_blob(&padded);
+    let BridgeOutcome::Bridged(entry) = env.bridge.ensure(&padded_id).unwrap() else {
+        panic!("expected zero-padded gzip tarball to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(entry.path().join("index.js")).unwrap(),
+        "padded\n"
+    );
+
+    let stream_padded_id = Integrity::from_sha512_bytes(Sha512::digest(&padded).into());
+    let stream_env = TestEnv::new();
+    let BridgeOutcome::Bridged(stream_entry) = stream_env
+        .bridge
+        .ensure_stream(&stream_padded_id, padded.as_slice(), Path::new("<test>"))
+        .unwrap()
+    else {
+        panic!("expected zero-padded gzip stream to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(stream_entry.path().join("index.js")).unwrap(),
+        "padded\n"
+    );
+
+    let mut full_tar = make_tar("package/index.js", b"multi\n");
+    full_tar.extend(std::iter::repeat_n(0u8, 1024));
+    let split = 512;
+    let mut multi = gzip_part(&full_tar[..split]);
+    multi.extend(gzip_part(&full_tar[split..]));
+    let multi_id = env.put_blob(&multi);
+    let BridgeOutcome::Bridged(multi_entry) = env.bridge.ensure(&multi_id).unwrap() else {
+        panic!("expected multi-member gzip tarball to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(multi_entry.path().join("index.js")).unwrap(),
+        "multi\n"
+    );
+
+    let base = finish_tar_gz(make_tar("package/index.js", b"bad\n"));
+    for (case, suffix) in [
+        ("non-zero byte", vec![0x01u8]),
+        ("zero then non-zero", vec![0x00u8, 0x01u8]),
+        ("truncated second header", vec![0x1f, 0x8b, 0x08]),
+    ] {
+        let mut blob = base.clone();
+        blob.extend(suffix);
+        let id = env.put_blob(&blob);
+        let err = env.bridge.ensure(&id).unwrap_err();
+        assert!(
+            matches!(err, CacacheError::InvalidArchive { .. }),
+            "case `{case}`: expected InvalidArchive, got {err}"
+        );
+        assert!(env.store.lookup(&id).is_none(), "case `{case}`");
+        let stream_id = Integrity::from_sha512_bytes(Sha512::digest(&blob).into());
+        let stream_err = stream_env
+            .bridge
+            .ensure_stream(&stream_id, blob.as_slice(), Path::new("<test>"))
+            .unwrap_err();
+        assert!(
+            matches!(stream_err, CacacheError::InvalidArchive { .. }),
+            "stream case `{case}`: expected InvalidArchive, got {stream_err}"
+        );
+        assert!(
+            stream_env.store.lookup(&stream_id).is_none(),
+            "stream case `{case}`"
+        );
+    }
+
+    let mut large_padded = finish_tar_gz(make_tar("package/index.js", b"bigpad\n"));
+    large_padded.extend(std::iter::repeat_n(0u8, 70 * 1024));
+    let mut non_zero_late = large_padded.clone();
+    non_zero_late.push(0x01);
+    let late_id = env.put_blob(&non_zero_late);
+    assert!(matches!(
+        env.bridge.ensure(&late_id),
+        Err(CacacheError::InvalidArchive { .. })
+    ));
+    let stream_late_id = Integrity::from_sha512_bytes(Sha512::digest(&non_zero_late).into());
+    assert!(matches!(
+        stream_env.bridge.ensure_stream(
+            &stream_late_id,
+            non_zero_late.as_slice(),
+            Path::new("<test>")
+        ),
+        Err(CacacheError::InvalidArchive { .. })
+    ));
+    assert!(stream_env.store.lookup(&stream_late_id).is_none());
+    let large_id = env.put_blob(&large_padded);
+    assert!(matches!(
+        env.bridge.ensure(&large_id),
+        Ok(BridgeOutcome::Bridged(_))
+    ));
+    let stream_large_id = Integrity::from_sha512_bytes(Sha512::digest(&large_padded).into());
+    let BridgeOutcome::Bridged(stream_large_entry) = stream_env
+        .bridge
+        .ensure_stream(
+            &stream_large_id,
+            large_padded.as_slice(),
+            Path::new("<test>"),
+        )
+        .unwrap()
+    else {
+        panic!("expected large zero-padded gzip stream to bridge");
+    };
+    assert_eq!(
+        fs::read_to_string(stream_large_entry.path().join("index.js")).unwrap(),
+        "bigpad\n"
+    );
+    assert!(staging_leftovers(&env.store).is_empty());
+    assert!(staging_leftovers(&stream_env.store).is_empty());
 }

@@ -13,7 +13,7 @@ use super::{
     tests::{TestEnv, append_raw_tar_entry, finish_tar_gz, make_writable_recursive},
     *,
 };
-use crate::{pause, store::STORE_VERSION_DIR};
+use crate::{integrity_lookup::Sha1Digest, pause, store::STORE_VERSION_DIR};
 
 const IDLE: Duration = Duration::from_millis(200);
 const NEVER_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -145,6 +145,26 @@ fn a_check_that_was_killed_is_finished_by_the_next_one() {
     check_pending(&installed.env.store, once_idle_for(Duration::ZERO)).unwrap();
     assert!(installed.is_sound());
     assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_tarball_npm_keeps_under_its_sha1_proves_an_entry_wrong() {
+    let mut installed = Installed::new();
+    let (&(kind, integrity), _) = installed.used.entries.first_key_value().unwrap();
+    let cacache = installed.env.bridge.cacache_dir();
+    let blob = content_path(cacache, &integrity);
+    let sha1: [u8; 20] = Sha1::digest(fs::read(&blob).unwrap()).into();
+    let alias = sha1_content_path(cacache, &sha1);
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::rename(&blob, &alias).unwrap();
+    fs::remove_file(installed.env.store.entry_record_path(&integrity, kind)).unwrap();
+    installed.damage();
+    installed.used.entries = BTreeMap::from([((kind, integrity), Some(Sha1Digest(sha1)))]);
+    installed.owe("/app", None);
+
+    check_pending(&installed.env.store, once_idle_for(Duration::ZERO)).unwrap();
+
+    assert!(installed.is_sound());
 }
 
 #[test]

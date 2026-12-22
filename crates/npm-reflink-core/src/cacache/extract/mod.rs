@@ -94,6 +94,117 @@ impl<R: Read> Read for GuardedReader<R> {
     }
 }
 
+enum GzipMemberState<R> {
+    Reading(Box<GzDecoder<R>>),
+    Done(R),
+    Transitioning,
+}
+
+struct GzipMemberReader<R> {
+    state: GzipMemberState<R>,
+}
+
+impl<R: BufRead> GzipMemberReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            state: GzipMemberState::Reading(Box::new(GzDecoder::new(inner))),
+        }
+    }
+
+    fn try_into_inner(self, integrity: Integrity) -> Result<R, CacacheError> {
+        match self.state {
+            GzipMemberState::Reading(decoder) => Ok(decoder.into_inner()),
+            GzipMemberState::Done(inner) => Ok(inner),
+            GzipMemberState::Transitioning => Err(CacacheError::InvalidArchive {
+                integrity,
+                message: "gzip reader ended in an invalid state".to_owned(),
+                source: None,
+            }),
+        }
+    }
+}
+
+impl<R: BufRead> Read for GzipMemberReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match &mut self.state {
+                GzipMemberState::Done(_) => return Ok(0),
+                GzipMemberState::Transitioning => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "gzip reader ended in an invalid state",
+                    ));
+                }
+                GzipMemberState::Reading(decoder) => {
+                    let n = decoder.read(buf)?;
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                }
+            }
+            let GzipMemberState::Reading(decoder) =
+                std::mem::replace(&mut self.state, GzipMemberState::Transitioning)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "gzip reader ended in an invalid state",
+                ));
+            };
+            let mut inner = decoder.into_inner();
+            let first = match peek_first_byte(&mut inner) {
+                Ok(byte) => byte,
+                Err(err) => {
+                    self.state = GzipMemberState::Done(inner);
+                    return Err(err);
+                }
+            };
+            match first {
+                None => {
+                    self.state = GzipMemberState::Done(inner);
+                    return Ok(0);
+                }
+                Some(0) => {
+                    let res = verify_trailing_zeros(&mut inner);
+                    self.state = GzipMemberState::Done(inner);
+                    res?;
+                    return Ok(0);
+                }
+                Some(_) => {
+                    self.state = GzipMemberState::Reading(Box::new(GzDecoder::new(inner)));
+                }
+            }
+        }
+    }
+}
+
+fn peek_first_byte<R: BufRead>(reader: &mut R) -> io::Result<Option<u8>> {
+    loop {
+        match reader.fill_buf() {
+            Ok(buf) => return Ok(buf.first().copied()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn verify_trailing_zeros<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let len = match reader.fill_buf() {
+            Ok([]) => return Ok(()),
+            Ok(buf) if buf.iter().any(|&b| b != 0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid gzip header",
+                ));
+            }
+            Ok(buf) => buf.len(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        reader.consume(len);
+    }
+}
+
 pub(super) fn extract_archive_bytes(
     bytes: &[u8],
     staging: &Path,
@@ -121,7 +232,7 @@ pub(super) fn extract_archive_bytes(
 
     let compressed_len = bytes.len() as u64;
     if bytes.starts_with(&GZIP_MAGIC) {
-        let decoder = MultiGzDecoder::new(bytes);
+        let decoder = GzipMemberReader::new(bytes);
         let guarded = GuardedReader::new(decoder, compressed_len);
         let remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_and_verify_non_empty(remaining, integrity)?;
@@ -184,7 +295,8 @@ pub(super) fn extract_archive_reader<R: Read>(
     }
     let gzip = got == magic.len() && magic == GZIP_MAGIC;
     let head = magic.get(..got).unwrap_or_default().to_vec();
-    let whole = BufReader::with_capacity(64 * 1024, io::Cursor::new(head).chain(reader));
+    let hashing = HashingReader::new(io::Cursor::new(head).chain(reader));
+    let whole = BufReader::with_capacity(64 * 1024, hashing);
     extract_archive_buffered(
         whole,
         gzip,
@@ -197,7 +309,7 @@ pub(super) fn extract_archive_reader<R: Read>(
 }
 
 fn extract_archive_buffered<R: Read>(
-    buffered: BufReader<R>,
+    buffered: BufReader<HashingReader<R>>,
     gzip: bool,
     compressed_len: Option<u64>,
     staging: &Path,
@@ -216,14 +328,12 @@ fn extract_archive_buffered<R: Read>(
         source,
     })?;
 
-    let hashing = HashingReader::new(buffered);
-    let compressed = || match compressed_len {
+    let guard = match compressed_len {
         Some(len) => CompressedLen::Known(len),
-        None => CompressedLen::SoFar(Rc::clone(&hashing.read)),
+        None => CompressedLen::SoFar(Rc::clone(&buffered.get_ref().read)),
     };
-    let guard = compressed();
-    let hashing = if gzip {
-        let decoder = MultiGzDecoder::new(hashing);
+    let mut buffered = if gzip {
+        let decoder = GzipMemberReader::new(buffered);
         let guarded = GuardedReader::with(decoder, guard);
         let mut remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_stream(&mut remaining, integrity)?;
@@ -234,18 +344,9 @@ fn extract_archive_buffered<R: Read>(
                 source: None,
             });
         }
-        let decoder = remaining.into_inner();
-        let mut hashing = decoder.into_inner();
-        io::copy(&mut hashing, &mut io::sink()).map_err(|source_err| {
-            CacacheError::ReadContent {
-                integrity,
-                path: source.to_path_buf(),
-                source: source_err,
-            }
-        })?;
-        hashing
+        remaining.into_inner().try_into_inner(integrity)?
     } else {
-        let guarded = GuardedReader::with(hashing, guard);
+        let guarded = GuardedReader::with(buffered, guard);
         let mut remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
@@ -257,8 +358,13 @@ fn extract_archive_buffered<R: Read>(
         }
         remaining.into_inner()
     };
+    io::copy(&mut buffered, &mut io::sink()).map_err(|source_err| CacacheError::ReadContent {
+        integrity,
+        path: source.to_path_buf(),
+        source: source_err,
+    })?;
 
-    let actual = hashing.finish();
+    let actual = buffered.into_inner().finish();
     if actual != integrity {
         return Err(CacacheError::IntegrityMismatch {
             expected: Box::new(integrity),
