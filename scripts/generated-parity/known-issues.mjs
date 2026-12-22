@@ -60,6 +60,21 @@ function skippedPackages(run) {
 
 const COUNTS = /^[-+] (?:(?:added|removed|changed|up to date)\b.*|\d+ packages? (?:is|are) looking for funding| {2}run `npm fund` for details|)$/;
 
+const outputOf = ({ stdout }, workDir) => normalizeOutput(stdout, workDir).join('\n');
+
+/** npm's output as the Fast-Path prints it, without the audit. */
+const withoutAudit = (text) =>
+  text.replace(/,(?: and)? audited \d+ packages? in /, ' in ').replace(/\nfound 0 vulnerabilities\n/, '');
+
+const ADDED = /(?<=^added )(\d+) packages?/m;
+
+/** How many more packages npm-reflink says it added, or 0 when anything else differs. */
+function moreAdded(npm, ours) {
+  if (npm.replace(ADDED, '') !== ours.replace(ADDED, '')) return 0;
+  const [before, after] = [npm, ours].map((text) => Number(ADDED.exec(text)?.[1] ?? 0));
+  return after - before;
+}
+
 export const RULES = [
   {
     // An install straight from the lockfile runs no audit and prints npm's summary line without it.
@@ -67,13 +82,8 @@ export const RULES = [
     docs: 'docs/platforms.md, "Other limitations"',
     explains({ found, plain, reflink, path, workDir }) {
       if (!['done', 'noop'].includes(path.status)) return [];
-      const text = (run) => normalizeOutput(run.stdout, workDir).join('\n');
-      const withoutAudit = text(plain)
-        .replace(/, and audited \d+ packages? in /, ' in ')
-        .replace(/, audited \d+ packages? in /, ' in ')
-        .replace(/\nfound 0 vulnerabilities\n/, '');
       const stdout = entriesOf(found, 'stdout');
-      if (withoutAudit === text(reflink)) return keysOf(stdout);
+      if (withoutAudit(outputOf(plain, workDir)) === outputOf(reflink, workDir)) return keysOf(stdout);
       // Something else changes the summary line too. That is for another rule.
       return keysOf(stdout.filter(([, { text: line }]) => line === '- found 0 vulnerabilities'));
     },
@@ -106,7 +116,7 @@ export const RULES = [
       return keysOf(
         entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at }]) => {
           const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(\w+)"\]$/.exec(at) ?? [];
-          return ['dev', 'optional', 'peer'].includes(field) && packages[location]?.inBundle === true;
+          return ['dev', 'optional', 'devOptional', 'peer'].includes(field) && packages[location]?.inBundle === true;
         }),
       );
     },
@@ -292,11 +302,59 @@ export const RULES = [
     known: 'added count with linked',
     explains({ found, plain, reflink, path, workDir, testCase }) {
       if (path.status !== 'done-after-resolve' || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
-      const text = (side) => normalizeOutput(side.stdout, workDir).join('\n');
-      const added = /(?<=^added )(\d+) packages?/m;
-      const [npm, ours] = [plain, reflink].map((side) => Number(added.exec(text(side))?.[1]));
-      if (!(npm > ours)) return [];
-      return text(plain).replace(added, '') === text(reflink).replace(added, '') ? keysOf(entriesOf(found, 'stdout')) : [];
+      return moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir)) < 0 ? keysOf(entriesOf(found, 'stdout')) : [];
+    },
+  },
+  {
+    // npm 10.8 leaves the packages in a workspace's own `node_modules` out of the count when `npm ci`
+    // replaces an earlier install.
+    known: 'added count of a second npm ci on npm 10',
+    explains({ found, plain, reflink, npmMajor, path, run, workDir }) {
+      if (npmMajor !== 10 || path.status !== 'done' || run[0] !== 'ci') return [];
+      const nested = Object.keys(lockedPackages(plain)).filter((at) => /^packages\/[^/]+\/node_modules\//.test(at));
+      const more = moreAdded(withoutAudit(outputOf(plain, workDir)), outputOf(reflink, workDir));
+      return more > 0 && more <= nested.length ? keysOf(entriesOf(found, 'stdout')) : [];
+    },
+  },
+  {
+    // A package bundles its own dependent, whose dependency is in the tarball too. npm counts that
+    // one as added. npm-reflink says `inBundle` in the Hidden Lockfile, as `npm ci` does.
+    known: 'bundled package counted as added',
+    explains({ found, plain, reflink, path, workDir }) {
+      if (path.status !== 'done-after-resolve') return [];
+      const packages = lockedPackages(plain);
+      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
+        return packages[location] && text.endsWith(': (absent) -> true');
+      });
+      const fewer = -moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
+      if (fewer <= 0 || fewer > flags.length) return keysOf(flags);
+      return keysOf([...flags, ...entriesOf(found, 'stdout')]);
+    },
+  },
+  {
+    // npm 10 downloads what a skipped optional package depends on, so it warns about it too.
+    known: 'deprecated package below a skipped one on npm 10',
+    explains({ found, plain, npmMajor }) {
+      if (npmMajor !== 10) return [];
+      const packages = lockedPackages(plain);
+      const warnings = [...skippedPackages(plain)]
+        .filter((location) => packages[location].deprecated)
+        .map((location) => {
+          const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
+          return `- npm warn deprecated ${name}@${packages[location].version}: ${packages[location].deprecated}`;
+        });
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text)));
+    },
+  },
+  {
+    // With `linked`, npm 10.8 can't read the package.json of a workspace that an earlier install added.
+    // Both sides fail, and what is left in `.store` depends on how far npm got.
+    known: 'links left by a failed install with linked',
+    explains({ found, plain, reflink, npmMajor, path, testCase }) {
+      if (npmMajor !== 10 || path.status !== 'fallback' || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
+      if (!(plain.exit > 0 && plain.exit === reflink.exit && plain.stderr.includes('npm error code ENOENT'))) return [];
+      return keysOf(entriesOf(found, 'bin-links').filter(([, { text }]) => /^[-+] l node_modules\/\.store\//.test(text)));
     },
   },
 ];

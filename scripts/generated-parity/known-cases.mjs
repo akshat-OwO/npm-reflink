@@ -2,7 +2,8 @@
 // reports each one that no longer differs, so that `known-issues.mjs` can't keep a rule nobody needs.
 //
 // `known` is the name of its rule. `npm` lists the majors whose newest version has the difference, and
-// `versions` the first and last version, where we know them. Delete the case together with the rule.
+// `versions` the first and last version, where we know them. With `timing`, a case may also not differ.
+// Delete the case together with the rule.
 
 const manifest = (fields) => ({ name: 'project', version: '1.0.0', ...fields });
 const step = (command, ...edits) => ({ edits, run: command.split(' ') });
@@ -125,6 +126,7 @@ const CASES = [
     // npm prints "tarball data for ws-d seems to be corrupted" before it says that `@one/kappa` is
     // deprecated, and npm-reflink after it. This is about timing, so it needs these exact packages.
     known: 'order of tarball warnings',
+    timing: true,
     npm: [10],
     versions: ['10.8.0', '10.8.0'],
     npmrc: { 'install-strategy': 'linked' },
@@ -182,6 +184,70 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { c: '^1.0.0' } }) },
     steps: [step('install', set('dependencies', 'a', '^2.0.0'))],
+  },
+  {
+    // npm says "added 2 packages" the second time. The Fast-Path says 3 each time.
+    known: 'added count of a second npm ci on npm 10',
+    npm: [10],
+    versions: ['10.8.0', '10.8.0'],
+    packages: { b: { '1.0.0': {}, '2.0.0': {} } },
+    files: {
+      'package.json': manifest({ dependencies: { b: '1.0.0' }, workspaces: ['packages/*'] }),
+      'packages/a/package.json': { name: 'a', version: '1.0.0', dependencies: { b: '2.0.0' } },
+    },
+    steps: [step('ci'), step('ci')],
+  },
+  {
+    // npm says "added 2 packages", and npm-reflink "added 1 package". Only npm-reflink writes
+    // `"inBundle": true` on `c`.
+    known: 'bundled package counted as added',
+    npm: [10, 11, 12],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0', c: '1.0.0' } } },
+      b: { '1.0.0': { dependencies: { a: '1.0.0', c: '1.0.0' } } },
+      c: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({}) },
+    steps: [step('install', set('dependencies', 'a', '1.0.0'))],
+  },
+  {
+    // npm 10 warns that `b` 2.0.0 is deprecated, though it doesn't stay in `node_modules`.
+    known: 'deprecated package below a skipped one on npm 10',
+    npm: [10],
+    packages: { a: { '1.0.0': { dependencies: { b: '2.0.0' }, os: ['win32'] } }, b: { '1.0.0': {}, '2.0.0': { deprecated: 'b 2.0.0 is old' } } },
+    files: { 'package.json': manifest({ dependencies: { b: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
+    steps: [step('ci')],
+  },
+  {
+    // Plain npm deletes the link `tool` below `zeta-js` before it fails. With npm-reflink, npm doesn't
+    // get there. This is about timing, so it needs these exact packages.
+    known: 'links left by a failed install with linked',
+    timing: true,
+    npm: [10],
+    versions: ['10.8.0', '10.8.0'],
+    npmrc: { 'install-strategy': 'linked' },
+    packages: {
+      beta: { '2.0.0': { dependencies: { epsilon: '2.x' } } },
+      delta: { '1.0.0': {} },
+      mu_1: { '0.3.0': {} },
+      'zeta-js': { '2.1.0': { dependencies: { epsilon: '2.0.0' }, bin: { tool: 'bin/tool.js' } } },
+      epsilon: { '2.0.0': { peerDependencies: { 'zeta-js': '2.1.0' }, bin: { tool: 'bin/tool.js' } } },
+    },
+    files: { 'package.json': manifest({ workspaces: ['packages/*'] }) },
+    steps: [
+      step('install', {
+        file: 'packages/d/package.json',
+        key: [],
+        value: {
+          name: 'ws-d',
+          version: '1.0.0',
+          dependencies: { delta: '^1.0.0', mu_1: '0.3.0' },
+          devDependencies: { beta: '>=0.3.1' },
+          bin: { alpha: 'bin/alpha.js', tool: 'bin/tool.js' },
+        },
+      }),
+      step('install'),
+    ],
   },
 ];
 

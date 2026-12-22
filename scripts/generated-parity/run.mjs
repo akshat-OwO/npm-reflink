@@ -28,7 +28,7 @@ const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
   --minutes <n>       Start no new project after this time, and stop shrinking.
   --npm <version>     npm version or dist-tag to install and test. Repeatable: the seeds take turns.
                       Default: npm on PATH.
-  --npm-bin <dir>     Folder of an installed npm to test. Repeatable, like --npm.
+  --npm-bin <dir>     Folder with the npm command to test. Repeatable, like --npm.
   --bin <path>        npm-reflink binary. Default: target/release/npm-reflink.
   --jobs <n>          Projects at a time, each with one npm process. Default: 2.
   --out <dir>         results.json, and a folder per failure. Default: target/generated-parity.
@@ -67,6 +67,9 @@ function options() {
     if (values[name] !== undefined && !(Number(values[name]) > 0)) {
       throw new Error(`--${name} '${values[name]}' is not a positive number`);
     }
+  }
+  for (const dir of values['npm-bin']) {
+    if (!fs.existsSync(path.join(dir, 'npm'))) throw new Error(`no npm in --npm-bin '${dir}'`);
   }
   if (!fs.existsSync(values.bin)) {
     throw new Error(`no npm-reflink binary at '${values.bin}'; build one or pass --bin`);
@@ -196,7 +199,7 @@ async function main() {
         console.log(`\n${text}\n`);
       } else {
         const names = [...new Set(entry.steps.flatMap((step) => step.known))];
-        if (known !== undefined && !names.includes(known) && !values.control) {
+        if (known !== undefined && !testCase.timing && !names.includes(known) && !values.control) {
           entry.status = 'stopped';
           entry.failure = {
             stopped: known,
