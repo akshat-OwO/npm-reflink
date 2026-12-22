@@ -4,8 +4,11 @@ mod doctor;
 mod error;
 mod format;
 mod gc;
+mod interrupts;
 pub(crate) mod node_options;
+mod parity;
 mod profile;
+mod scratch;
 mod status;
 
 use std::{
@@ -21,6 +24,7 @@ use clap::Args;
 use miette::Diagnostic;
 use npm_reflink_core::store::{STORE_DIR_ENV, resolve_store_root};
 
+use self::interrupts::Interrupts;
 pub use self::{error::AdminError, gc::Age, profile::Shell};
 use crate::stdio::{errln, print_out, write_err};
 
@@ -71,6 +75,15 @@ pub struct DoctorArgs {
 
     #[arg(
         long,
+        conflicts_with = "benchmark",
+        help = "Also run `npm ci` with and without npm-reflink in a copy of this project and \
+                compare the results, using this machine's npm cache and Package Store. Runs with \
+                `--ignore-scripts`. Exits 1 on a difference, or when it can't compare"
+    )]
+    parity: bool,
+
+    #[arg(
+        long,
         default_value_t = 3,
         requires = "benchmark",
         value_parser = clap::value_parser!(u32).range(1..=50),
@@ -116,7 +129,7 @@ pub fn run_gc(args: GcArgs) -> ExitCode {
 }
 
 pub fn run_doctor(args: DoctorArgs) -> ExitCode {
-    report(AdminEnv::from_process().map(|env| {
+    report(AdminEnv::from_process().and_then(|env| {
         let exe = current_exe();
         let checks = doctor::checks(&doctor::DoctorInputs {
             env: &env,
@@ -124,35 +137,73 @@ pub fn run_doctor(args: DoctorArgs) -> ExitCode {
             bin_path: exe.as_deref(),
             probe: &npm_reflink_fs::probe,
         });
-        let bench = args.benchmark.then(|| {
-            benchmark::run(&env, args.runs, &mut |line| {
-                errln!("npm-reflink doctor --benchmark: {line}");
-            })
-        });
+        let trial = if args.parity || args.benchmark {
+            let interrupts = Interrupts::listen().map_err(AdminError::Signals)?;
+            let trial = Trial::run(&env, &args, &interrupts);
+            if let Some(signal) = interrupts.received() {
+                return Ok(Interrupts::end_process(signal));
+            }
+            Some(trial)
+        } else {
+            None
+        };
         let text = if args.json {
             let mut out = serde_json::json!({ "checks": doctor::to_json(&checks) });
-            if let Some(bench) = &bench {
-                out["benchmark"] = benchmark::to_json(bench, args.runs);
+            if let Some(trial) = &trial {
+                out[trial.name] = trial.json.clone();
             }
             let json = serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string());
             format!("{json}\n")
         } else {
-            let mut text = doctor::render(&checks);
-            if let Some(bench) = &bench {
-                let summary_at = text.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
-                text.insert_str(summary_at, &benchmark::render(&env, bench, args.runs));
-            }
-            text
+            let section = trial
+                .as_ref()
+                .map(|trial| (trial.level, trial.text.as_str()));
+            doctor::render(&checks, section)
         };
-        let code = if checks.iter().any(|c| c.level == doctor::Level::Fail)
-            || bench.as_ref().is_some_and(benchmark::Benchmark::failed)
-        {
+        let levels = checks.iter().map(|check| check.level);
+        let failed = levels
+            .chain(trial.map(|trial| trial.level))
+            .any(|level| level == doctor::Level::Fail);
+        let code = if failed {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
         };
-        print_out(&text, code)
+        Ok(print_out(&text, code))
     }))
+}
+
+struct Trial {
+    name: &'static str,
+    level: doctor::Level,
+    text: String,
+    json: serde_json::Value,
+}
+
+impl Trial {
+    fn run(env: &AdminEnv, args: &DoctorArgs, interrupts: &Interrupts) -> Self {
+        if args.parity {
+            let parity = parity::run(env, interrupts, &mut |line| {
+                errln!("npm-reflink doctor --parity: {line}");
+            });
+            Self {
+                name: "parity",
+                level: parity.level(),
+                text: parity::render(env, &parity),
+                json: parity::to_json(&parity),
+            }
+        } else {
+            let bench = benchmark::run(env, args.runs, interrupts, &mut |line| {
+                errln!("npm-reflink doctor --benchmark: {line}");
+            });
+            Self {
+                name: "benchmark",
+                level: bench.level(),
+                text: benchmark::render(env, &bench, args.runs),
+                json: benchmark::to_json(&bench, args.runs),
+            }
+        }
+    }
 }
 
 fn report(result: Result<ExitCode, AdminError>) -> ExitCode {

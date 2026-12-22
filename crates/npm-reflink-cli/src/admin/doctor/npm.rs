@@ -7,15 +7,13 @@ use std::{
 
 use npm_reflink_core::{
     eligibility::{NpmConfig, NpmRuntime, Platform},
-    npm_support::{
-        UNTESTED_NPM_ENV, is_supported_npm_major, opts_in_to_untested_npm, untested_npm_advice,
-    },
+    npm_support::{UNTESTED_NPM_ENV, UnsupportedNpm, opts_in_to_untested_npm},
 };
 
 use super::{Check, Level};
 use crate::admin::AdminEnv;
 
-pub(super) struct NpmInstall {
+pub struct NpmInstall {
     node: Option<PathBuf>,
     dir: Option<PathBuf>,
     location: PathBuf,
@@ -23,13 +21,16 @@ pub(super) struct NpmInstall {
 }
 
 impl NpmInstall {
-    fn untested_major(&self) -> Option<u32> {
-        let major = self.version.as_deref()?.split('.').next()?.parse().ok()?;
-        (!is_supported_npm_major(major)).then_some(major)
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn unsupported(&self) -> Option<UnsupportedNpm> {
+        UnsupportedNpm::of_version(self.version()?)
     }
 }
 
-pub(super) fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
+pub fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
     let path_var = env.vars.get("PATH").map(OsString::from);
     let bin = crate::runtime_env::find_on_path(path_var.as_ref(), "npm")?;
     if let Some(dir) = crate::runtime_env::npm_dir_of(&bin) {
@@ -79,23 +80,25 @@ pub(super) fn npm_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
         npm.version.as_deref().unwrap_or("unknown version"),
         env.display(&npm.location)
     );
-    match npm.untested_major() {
+    match npm.unsupported() {
         None => Check::new(Level::Ok, "npm", found),
-        Some(_) if opts_in_to_untested_npm(&env.vars) => Check::new(
+        Some(unsupported) if opts_in_to_untested_npm(&env.vars) => Check::new(
             Level::Warn,
             "npm",
-            format!("{found} is untested, and {UNTESTED_NPM_ENV}=1 turns npm-reflink on for it"),
+            format!(
+                "{found} is {unsupported}, and {UNTESTED_NPM_ENV}=1 turns npm-reflink on for it"
+            ),
         ),
-        Some(major) => Check::new(
+        Some(unsupported) => Check::new(
             Level::Warn,
             "npm",
-            format!("{found} is untested, so npm-reflink leaves it unchanged"),
+            format!("{found} is {unsupported}, so npm-reflink leaves it unchanged"),
         )
-        .help(untested_npm_advice(major)),
+        .help(unsupported.advice()),
     }
 }
 
-pub(super) fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
+pub fn npm_cache_dir(env: &AdminEnv, npm: Option<&NpmInstall>) -> PathBuf {
     let platform = Platform::detect_best_effort();
     let home = Some(env.home.as_path());
     let runtime = npm.and_then(|npm| {
@@ -119,9 +122,13 @@ pub(super) fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check
             )
         }
     };
-    let cache = config
+    config
         .cache_dir(&env.cwd, home)
-        .unwrap_or_else(|| default_npm_cache(env));
+        .unwrap_or_else(|| default_npm_cache(env))
+}
+
+pub(super) fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
+    let cache = npm_cache_dir(env, npm);
     let cacache = cache.join("_cacache");
     let detail = if cacache.is_dir() {
         format!("{} (_cacache present)", env.display(&cache))

@@ -14,14 +14,15 @@ Windows and other operating systems are not supported. The npm package and the i
 
 | Tool | Versions |
 | --- | --- |
-| npm | 10, 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. On any other major version, older or newer, npm-reflink leaves npm unchanged. |
+| npm | 10 (10.8.0 or later), 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. On any other version, older or newer, npm-reflink leaves npm unchanged. |
 | Node.js | 18 or later for the `npm-reflink` npm package. The hook runs on the Node that runs npm. |
 
-A new npm major can change the tree, the lockfile or which scripts run, so npm-reflink waits until it is tested with that major. New minor and patch versions of a supported major work as before.
+A new npm major can change the tree, the lockfile or which scripts run, so npm-reflink waits until it is tested with that major. New minor and patch versions of a supported major work as before. npm 10 releases before 10.8.0 lack files npm-reflink needs to run install scripts, so npm runs unchanged there too.
 
-- `npm-reflink doctor` warns when your npm is untested. `NPM_REFLINK_DEBUG=1` prints the reason on each install.
-- A newer npm-reflink may support your npm. Update npm-reflink, then run `npm-reflink enable`: the old hook leaves npm unchanged, so an install can't replace it with the new one.
-- To try npm-reflink on an untested major anyway, such as an npm prerelease, set `NPM_REFLINK_UNTESTED_NPM=1`. The install may then differ from npm's.
+- `npm-reflink doctor` warns when your npm is untested or too old. `NPM_REFLINK_DEBUG=1` prints the reason on each install.
+- If your npm is too old, update it, for example with `npm install -g npm@10`.
+- If your npm is newer than the supported ones, a newer npm-reflink may support it. Update npm-reflink, then run `npm-reflink enable`: the old hook leaves npm unchanged, so an install can't replace it with the new one.
+- To try npm-reflink on an unsupported npm anyway, such as a prerelease of a new major, set `NPM_REFLINK_UNTESTED_NPM=1`. The install may then differ from npm's.
 
 ## Materialization by filesystem
 

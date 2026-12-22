@@ -15,7 +15,9 @@ clap.workspace = true
 miette.workspace = true
 npm-reflink-core.workspace = true
 npm-reflink-fs.workspace = true
+rayon.workspace = true
 serde_json.workspace = true
+signal-hook.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 

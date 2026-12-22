@@ -1,3 +1,28 @@
+function isBelowMinimumNpm(version) {
+  const parts = version.split('.').map((part) => Number.parseInt(part, 10));
+  const at = MINIMUM_NPM_VERSION.findIndex((minimum, i) => parts[i] !== minimum);
+  return at !== -1 && parts[at] < MINIMUM_NPM_VERSION[at];
+}
+
+function unsupportedNpmSkip(version, major) {
+  const optIn = 'To use this one anyway, set NPM_REFLINK_UNTESTED_NPM=1';
+  if (isBelowMinimumNpm(version)) {
+    return (
+      `skip: npm ${version} is too old for npm-reflink ${HOOK_VERSION}, which needs npm` +
+      ` ${MINIMUM_NPM_VERSION.join('.')} or later; npm runs unchanged. Update npm, for example` +
+      ` with \`npm install -g npm@${MINIMUM_NPM_VERSION[0]}\`. ${optIn}`
+    );
+  }
+  if (SUPPORTED_NPM_MAJORS.includes(major)) {
+    return null;
+  }
+  return (
+    `skip: npm ${version} is untested with npm-reflink ${HOOK_VERSION}, which supports` +
+    ` npm ${SUPPORTED_NPM_MAJORS.join(', ')}; npm runs unchanged. A newer npm-reflink may` +
+    ` support npm ${major}: update it, then run \`npm-reflink enable\`. ${optIn}`
+  );
+}
+
 function hookContext() {
   if (process.env.NPM_REFLINK === '0') {
     return;
@@ -53,17 +78,10 @@ function hookContext() {
   if (npmMajor === null) {
     return;
   }
-  if (
-    !SUPPORTED_NPM_MAJORS.includes(npmMajor) &&
-    process.env.NPM_REFLINK_UNTESTED_NPM !== '1'
-  ) {
+  const unsupported = unsupportedNpmSkip(npmVersion, npmMajor);
+  if (unsupported && process.env.NPM_REFLINK_UNTESTED_NPM !== '1') {
     module.npmReflinkServed = true;
-    debugLog(
-      `skip: npm ${npmVersion} is untested with npm-reflink ${HOOK_VERSION}, which supports` +
-        ` npm ${SUPPORTED_NPM_MAJORS.join(', ')}; npm runs unchanged. A newer npm-reflink may` +
-        ` support npm ${npmMajor}: update it, then run \`npm-reflink enable\`. To use this one` +
-        ' anyway, set NPM_REFLINK_UNTESTED_NPM=1',
-    );
+    debugLog(unsupported);
     return;
   }
 
