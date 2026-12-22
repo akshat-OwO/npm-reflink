@@ -189,7 +189,6 @@ const main = async () => {
       expected,
       `case concurrency: ${label}`,
     );
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 };
 main().catch((err) => {
@@ -200,9 +199,11 @@ main().catch((err) => {
 
 #[test]
 fn hook_runs_dependency_scripts_per_phase_like_arborist() {
+    let tmp = TempDir::new().unwrap();
     let out = Command::new("node")
         .args(["-e", SCRIPT])
         .arg(hook_bundle_path())
+        .env("TMPDIR", tmp.path())
         .env_remove("NODE_OPTIONS")
         .output()
         .expect("run node");

@@ -162,7 +162,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         (1, BinPhaseSlots { deps: 1, links: 1 })
     );
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let cwd = tmp.path();
     fs::create_dir_all(cwd.join("packages/ws")).unwrap();
     fs::write(cwd.join("packages/ws/cli.js"), "#!/usr/bin/env node\n").unwrap();
@@ -312,7 +312,7 @@ fn rollback_restores_bin_targets_outside_swapped_trees() {
     };
 
     for commit in [false, true] {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let cwd = tmp.path();
         let nm = cwd.join("node_modules");
         let ws = cwd.join("packages/ws");
@@ -394,7 +394,7 @@ fn rollback_restores_bin_targets_outside_swapped_trees() {
         }
     }
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let ws = tmp.path().join("packages/ws");
     fs::create_dir_all(&ws).unwrap();
     let cli = ws.join("cli.js");

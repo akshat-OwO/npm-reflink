@@ -83,7 +83,7 @@ fn request<'a>(resolved: Option<&'a str>, sha1: Option<Sha1Digest>) -> Integrity
 
 #[test]
 fn memo_round_trips_every_key_kind_and_rejects_foreign_or_corrupt_records() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let memo = IntegrityMemo::new(dir.path());
     let found = FoundIntegrity {
         sha512: sha512_of(b"a"),
@@ -149,7 +149,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn packument_lookup_hits_misses_and_takes_the_newest_entry() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let cacache = dir.path();
     let key = format!("{REQUEST_CACHE_KEY_PREFIX}{URL}");
     let tgz = sha512_of(b"tgz");
@@ -246,7 +246,7 @@ fn tarball_key_lookup_uses_only_records_npm_would_reuse() {
     let sha512 = sha512_of(tarball);
     let found = Ok(FoundIntegrity { sha512, sha1: None });
     let reuse = |metadata: serde_json::Value| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = npm_reflink_testing::TempDir::new().unwrap();
         put_cacache(dir.path(), &key, tarball);
         append_record(dir.path(), &key, Some(&sha512.to_sri()), metadata);
         read_tarball_integrity(dir.path(), TARBALL)
@@ -304,7 +304,7 @@ fn tarball_key_lookup_uses_only_records_npm_would_reuse() {
     uncompressed["options"]["compress"] = json!(false);
     assert_eq!(reuse(uncompressed), request_dependent);
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     put_cacache(dir.path(), &key, tarball);
     let mut broken = npm_record(None, json!({}));
     broken["resHeaders"]["content-encoding"] = serde_json::Value::Null;
@@ -325,7 +325,7 @@ fn tarball_key_lookup_uses_only_records_npm_would_reuse() {
 
 #[test]
 fn npm_cache_records_for_a_resolved_url_overrule_the_memo_and_the_packument() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let store = dir.path().join("store");
     let cacache = dir.path().join("_cacache");
     let key = format!("{REQUEST_CACHE_KEY_PREFIX}{TARBALL}");

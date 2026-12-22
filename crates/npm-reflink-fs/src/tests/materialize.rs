@@ -6,13 +6,13 @@ use crate::materializer::{Masks, Source, WalkStrategy};
 
 #[test]
 fn materialize_local_default_tempdir() {
-    let temp = ForceCleanDir::new();
+    let temp = TempDir::new().unwrap();
     verify_materialization_suite(temp.path(), None);
 }
 
 #[test]
 fn materialize_rejects_missing_src_and_existing_dst_without_deleting_dst() {
-    let temp = ForceCleanDir::new();
+    let temp = TempDir::new().unwrap();
     let mat = Materializer::new();
 
     let missing = temp.path().join("does-not-exist");
@@ -50,7 +50,7 @@ fn materialize_rejects_missing_src_and_existing_dst_without_deleting_dst() {
 #[cfg(unix)]
 #[test]
 fn materialize_rejects_escaping_chained_and_dangling_symlinks_without_leftovers() {
-    let temp = ForceCleanDir::new();
+    let temp = TempDir::new().unwrap();
     let mat = Materializer::new();
 
     let bad_rel = temp.path().join("bad-rel");
@@ -101,7 +101,7 @@ fn materialize_rejects_escaping_chained_and_dangling_symlinks_without_leftovers(
 
 #[test]
 fn materialize_rejects_destination_inside_source() {
-    let temp = tempfile::TempDir::new().unwrap();
+    let temp = TempDir::new().unwrap();
     let src = temp.path().join("pkg");
     create_sample_package(&src, "self-nesting");
     let mat = Materializer::new();
@@ -151,7 +151,7 @@ fn sample_modes(dir: &Path) -> [u32; 5] {
 fn clone_skips_the_walk_only_for_writable_entries_under_umask_022() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let temp = ForceCleanDir::new();
+    let temp = TempDir::new().unwrap();
     let store_root = temp.path().join("store");
     fs::create_dir_all(&store_root).unwrap();
     let writable = ingest_writable_sample_entry(&store_root, "writable", 0x63);
@@ -242,7 +242,7 @@ fn clone_skips_the_walk_only_for_writable_entries_under_umask_022() {
 fn raw_path_materialize_always_normalizes_modes_and_validates_symlinks() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let temp = ForceCleanDir::new();
+    let temp = TempDir::new().unwrap();
     let src = temp.path().join("raw-pkg");
     fs::create_dir_all(src.join("lib")).unwrap();
     fs::write(
@@ -293,7 +293,7 @@ fn raw_path_materialize_always_normalizes_modes_and_validates_symlinks() {
 fn walk_never_hardlinks_a_writable_entry() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let temp = ForceCleanDir::new();
+    let temp = TempDir::new().unwrap();
     let store_root = temp.path().join("store");
     fs::create_dir_all(&store_root).unwrap();
     let writable = ingest_writable_sample_entry(&store_root, "writable", 0x65);

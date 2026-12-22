@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{Halt, HookPath, Purpose, copy::ProjectFiles, folder::remove_tree, npm_run::Exit};
 use crate::admin::{AdminEnv, interrupts::Interrupts, scratch::NpmRun};

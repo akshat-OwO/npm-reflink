@@ -21,9 +21,9 @@ use npm_reflink_core::{
     lockfile::{Lockfile, Manifest, ProjectManifests},
     store::Integrity,
 };
+use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
 use support::*;
-use tempfile::TempDir;
 
 #[cfg(test)]
 mod cli_and_config;

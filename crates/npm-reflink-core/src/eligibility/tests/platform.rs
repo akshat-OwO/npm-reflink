@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn top_bin_dir_probe_reads_the_loader_before_the_version() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let runtime = NpmRuntime {
         node_exec_path: PathBuf::new(),
         npm_dir: dir.path().to_path_buf(),

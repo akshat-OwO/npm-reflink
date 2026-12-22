@@ -172,7 +172,7 @@ some-unknown-key=2\n\
 
 #[test]
 fn npm_runtime_config_definitions_probe_reads_definitions_and_detects_unmodeled() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let npm_dir = dir.path();
     let config_lib = npm_dir.join("node_modules/@npmcli/config/lib");
     fs::create_dir_all(config_lib.join("definitions")).unwrap();

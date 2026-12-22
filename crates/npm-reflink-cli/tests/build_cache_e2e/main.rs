@@ -18,10 +18,10 @@ use std::{
 use common::*;
 use env::*;
 use npm_reflink_core::store::Integrity;
+use npm_reflink_testing::TempDir;
 use packages::*;
 use serde_json::{Value, json};
 use shared_builds::*;
-use tempfile::TempDir;
 
 #[cfg(test)]
 mod config_keys;

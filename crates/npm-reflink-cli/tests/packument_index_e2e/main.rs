@@ -20,10 +20,10 @@ use npm_reflink_core::{
     packument_index::{PACKUMENT_INDEX_DIR, build_from_bytes},
     store::{Integrity, STORE_VERSION_DIR},
 };
+use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha512};
 use support::*;
-use tempfile::TempDir;
 
 #[cfg(test)]
 mod cold_ingest;
