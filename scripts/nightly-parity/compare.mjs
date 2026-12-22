@@ -44,19 +44,32 @@ export function inconclusive(run, { plain = false } = {}) {
   return null;
 }
 
-// npm prints these while it extracts packages concurrently, so their order depends on timing: npm 10
-// changed it in one of eight identical warm installs. Only the order within a block is ignored.
-function sortDeprecations(lines) {
-  const isDeprecation = (line) => /^npm warn deprecated(?: |$)/.test(line ?? '');
-  for (let start = 0; start < lines.length; start += 1) {
-    let end = start;
-    while (isDeprecation(lines[end])) end += 1;
-    if (end > start) {
-      lines.splice(start, end - start, ...lines.slice(start, end).sort());
-      start = end;
+// Warnings whose order depends on timing. npm prints deprecations while it extracts packages
+// concurrently: npm 10 changed their order in one of eight identical warm installs. It checks engines
+// in the order concurrent reads added the workspaces: npm 10 and 12 printed 10 workspaces in 7 and 8
+// orders in 20 identical installs. Only the order of neighbouring warnings is ignored.
+const UNORDERED = [
+  { line: /^npm warn deprecated(?: |$)/, first: /^/ },
+  { line: /^npm warn EBADENGINE /, first: /^npm warn EBADENGINE Unsupported engine/ },
+];
+
+function sortUnordered(lines) {
+  const out = [];
+  for (let start = 0; start < lines.length; ) {
+    const kind = UNORDERED.find(({ line }) => line.test(lines[start]));
+    if (!kind) {
+      out.push(lines[start]);
+      start += 1;
+      continue;
     }
+    const warnings = [];
+    for (; start < lines.length && kind.line.test(lines[start]); start += 1) {
+      if (warnings.length === 0 || kind.first.test(lines[start])) warnings.push([]);
+      warnings.at(-1).push(lines[start]);
+    }
+    out.push(...warnings.map((warning) => warning.join('\n')).sort().flatMap((text) => text.split('\n')));
   }
-  return lines;
+  return out;
 }
 
 /** npm's own output lines, without the hook's debug lines and what differs between any two runs. */
@@ -73,7 +86,7 @@ export function normalizeOutput(text, workDir) {
         .replace(/_cacache\/tmp\/[\w.-]+/g, '_cacache/tmp/<tmp>')
         .replace(/ in \d+(?:\.\d+)?(?:ms|s|m|h)$/, ' in <time>'),
     );
-  return sortDeprecations(lines);
+  return sortUnordered(lines);
 }
 
 // The hook gave up and left the install to npm: before npm started, or after npm resolved the tree.

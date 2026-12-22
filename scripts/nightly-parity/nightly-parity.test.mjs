@@ -79,7 +79,7 @@ test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
   ]);
 });
 
-test('ignores the order of deprecations only', () => {
+test('ignores the order of deprecations and engine warnings only', () => {
   const lines = (...names) => run({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated b', 'deprecated a')), []);
   // The lines of one message, one of them empty.
@@ -87,6 +87,12 @@ test('ignores the order of deprecations only', () => {
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated a')), [
     'stderr: - npm warn deprecated b',
   ]);
+  const engine = (name, node = '1.x') =>
+    ['Unsupported engine {', `  package: '${name}',`, `  required: { node: '${node}' }`, '}'].map((line) => `EBADENGINE ${line}`);
+  assert.deepEqual(kinds(lines(...engine('a'), ...engine('b')), lines(...engine('b'), ...engine('a'))), []);
+  // The same lines, but each package with the other one's range.
+  const swapped = kinds(lines(...engine('a', '1.x'), ...engine('b', '2.x')), lines(...engine('a', '2.x'), ...engine('b', '1.x')));
+  assert.match(swapped.join(), /^stderr: same lines, other order/);
   const [moved] = kinds(lines('ERESOLVE a', 'EBADENGINE b'), lines('EBADENGINE b', 'ERESOLVE a'));
   assert.match(moved, /^stderr: same lines, other order from line 1/);
 });
