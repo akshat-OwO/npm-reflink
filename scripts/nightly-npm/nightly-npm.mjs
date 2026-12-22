@@ -126,22 +126,26 @@ export function failingParitySteps(tsv) {
     .map((c) => `${c[0]}/${c[1]} (${c[2]}): ${c.at(-1)}`);
 }
 
-// Artifacts are named `tests-<os>-npm-<version>` and `parity-<platform>-npm-<version>-umask-<n>`.
+// Every failure once, with the jobs it happened in. Artifacts are named
+// `tests-<os>-npm-<version>` and `parity-<platform>-npm-<version>-umask-<n>`.
 export function collectFailures(dir, jobs, version) {
-  const failures = [];
+  const failures = new Map();
   const artifacts = existsSync(dir) ? readdirSync(dir).sort() : [];
   for (const name of artifacts) {
     const m = /^(tests|parity)-(.+?)-npm-(.+?)(?:-umask-(\d+))?$/.exec(name);
     if (!m || m[3] !== version) continue;
     const [file, read, where] =
       m[1] === "tests"
-        ? ["nextest.log", failingTests, `tests, ${m[2]}`]
-        : ["results.tsv", failingParitySteps, `parity, ${m[2]}, umask ${m[4]}`];
+        ? ["nextest.log", failingTests, m[2]]
+        : ["results.tsv", failingParitySteps, `${m[2]} umask ${m[4]}`];
     const path = join(dir, name, file);
     if (!existsSync(path)) continue;
-    failures.push(...read(readFileSync(path, "utf8")).map((f) => `[${where}] ${f}`));
+    for (const failure of read(readFileSync(path, "utf8"))) {
+      const key = `${m[1]}: ${failure}`;
+      failures.set(key, [...(failures.get(key) ?? []), where]);
+    }
   }
-  if (failures.length) return failures;
+  if (failures.size) return [...failures].map(([f, where]) => `${f} [${where.join(", ")}]`).sort();
   return jobsFor(jobs, version)
     .filter((j) => j.conclusion !== "success")
     .map((j) => `${j.name}: ${j.conclusion}, no failing test named; see the log`);

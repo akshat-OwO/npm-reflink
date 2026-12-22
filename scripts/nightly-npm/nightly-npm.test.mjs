@@ -232,7 +232,7 @@ test("one issue follows an npm version from its first failure until it passes", 
   const [issue] = state.issues;
   assert.equal(issue.title, "npm 12.2.3 fails the nightly run");
   assert.deepEqual(issue.labels, ["bug", "needs-triage"]);
-  assert.match(issue.body, /\[tests, ubuntu-latest\] npm-reflink-cli::hook_e2e scripts::strict_mode/);
+  assert.match(issue.body, /^tests: npm-reflink-cli::hook_e2e scripts::strict_mode \[ubuntu-latest\]$/m);
   assert.match(issue.body, /https:\/\/run\/1/);
 
   await night(2, failing);
@@ -323,6 +323,19 @@ test("test names cannot break out of the issue's code block", async () => {
   await night(1, failing);
   assert.equal(state.issues[0].body.match(/```/g).length, 4);
   assert.doesNotMatch(state.issues[0].body, /@someone/);
+});
+
+test("a failure in several jobs is listed once", () => {
+  for (const umask of ["0002", "022"]) {
+    const dir = join(artifacts, `parity-linux-ext4-npm-12.2.3-umask-${umask}`);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "results.tsv"), TSV);
+  }
+  putLog("12.2.30", LOG);
+  assert.deepEqual(collectFailures(artifacts, [], "12.2.3"), [
+    "parity: linked/ci-cold (hook): tree-differs,ls-differs [linux-ext4 umask 0002, linux-ext4 umask 022]",
+    "parity: nested/ci (vanilla): failed [linux-ext4 umask 0002, linux-ext4 umask 022]",
+  ]);
 });
 
 test("a failed suite that names no test points at its job", () => {
