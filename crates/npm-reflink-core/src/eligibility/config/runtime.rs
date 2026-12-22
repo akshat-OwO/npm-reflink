@@ -7,7 +7,7 @@ pub struct NpmRuntime {
     pub node_version: Option<String>,
 }
 
-pub(super) fn parse_npm_semver_str(version: &str) -> Option<(u32, u32, u32)> {
+pub(crate) fn parse_npm_semver_str(version: &str) -> Option<(u32, u32, u32)> {
     let core = version.split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok().filter(|&m| m > 0)?;

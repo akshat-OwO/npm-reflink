@@ -494,14 +494,22 @@ fn all_reasons_reports_every_independent_blocker_in_order() {
         vec![IneligibleReason::UnknownNpmRuntime]
     );
 
-    let (_install, untested) = npm_runtime_with_version("99.0.0");
-    for (vars, expected) in [
+    let opt_in = &[("NPM_REFLINK_UNTESTED_NPM", "1")][..];
+    let too_old = IneligibleReason::NpmTooOld {
+        version: "10.7.0".to_owned(),
+    };
+    for (version, vars, expected) in [
         (
+            "99.0.0",
             &[][..],
             vec![IneligibleReason::UntestedNpmMajor { major: 99 }],
         ),
-        (&[("NPM_REFLINK_UNTESTED_NPM", "1")][..], vec![]),
+        ("99.0.0", opt_in, vec![]),
+        ("10.7.0", &[][..], vec![too_old]),
+        ("10.7.0", opt_in, vec![]),
+        ("10.8.0", &[][..], vec![]),
     ] {
+        let (_install, runtime) = npm_runtime_with_version(version);
         let (reasons, _) = evaluate_dir_all_reasons(
             &ts,
             None,
@@ -509,9 +517,9 @@ fn all_reasons_reports_every_independent_blocker_in_order() {
             darwin(),
             &env_map(vars),
             None,
-            Some(&untested),
+            Some(&runtime),
         );
-        assert_eq!(reasons, expected, "{vars:?}");
+        assert_eq!(reasons, expected, "npm {version}, {vars:?}");
     }
 }
 

@@ -7,9 +7,7 @@ use std::{
 
 use npm_reflink_core::{
     eligibility::{NpmConfig, NpmRuntime, Platform},
-    npm_support::{
-        UNTESTED_NPM_ENV, is_supported_npm_major, opts_in_to_untested_npm, untested_npm_advice,
-    },
+    npm_support::{UNTESTED_NPM_ENV, UnsupportedNpm, opts_in_to_untested_npm},
 };
 
 use super::{Check, Level};
@@ -20,13 +18,6 @@ pub(super) struct NpmInstall {
     dir: Option<PathBuf>,
     location: PathBuf,
     version: Option<String>,
-}
-
-impl NpmInstall {
-    fn untested_major(&self) -> Option<u32> {
-        let major = self.version.as_deref()?.split('.').next()?.parse().ok()?;
-        (!is_supported_npm_major(major)).then_some(major)
-    }
 }
 
 pub(super) fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
@@ -79,19 +70,21 @@ pub(super) fn npm_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
         npm.version.as_deref().unwrap_or("unknown version"),
         env.display(&npm.location)
     );
-    match npm.untested_major() {
+    match npm.version.as_deref().and_then(UnsupportedNpm::of_version) {
         None => Check::new(Level::Ok, "npm", found),
-        Some(_) if opts_in_to_untested_npm(&env.vars) => Check::new(
+        Some(unsupported) if opts_in_to_untested_npm(&env.vars) => Check::new(
             Level::Warn,
             "npm",
-            format!("{found} is untested, and {UNTESTED_NPM_ENV}=1 turns npm-reflink on for it"),
+            format!(
+                "{found} is {unsupported}, and {UNTESTED_NPM_ENV}=1 turns npm-reflink on for it"
+            ),
         ),
-        Some(major) => Check::new(
+        Some(unsupported) => Check::new(
             Level::Warn,
             "npm",
-            format!("{found} is untested, so npm-reflink leaves it unchanged"),
+            format!("{found} is {unsupported}, so npm-reflink leaves it unchanged"),
         )
-        .help(untested_npm_advice(major)),
+        .help(unsupported.advice()),
     }
 }
 
