@@ -37,6 +37,11 @@ fn real_npm_invalid_and_missing_edges_match_npm() {
             serde_json::json!({ "dependencies": { "peer-lib": "1.0.0" } }),
         ),
         pkg(
+            "needs-newer-lib",
+            "1.0.0",
+            serde_json::json!({ "dependencies": { "peer-lib": "^2.0.0" } }),
+        ),
+        pkg(
             "wants-lib",
             "1.0.0",
             serde_json::json!({ "optionalDependencies": { "peer-lib": "1.0.0" } }),
@@ -168,6 +173,22 @@ fn real_npm_invalid_and_missing_edges_match_npm() {
             "post-resolve fast-path: status=done",
         ),
         (
+            "out-of-range",
+            "ci",
+            serde_json::json!({ "needs-newer-lib": "1.0.0" }),
+            &["needs-newer-lib", "peer-lib"],
+            false,
+            "fast-path status=fallback",
+        ),
+        (
+            "out-of-range",
+            "install",
+            serde_json::json!({ "needs-newer-lib": "1.0.0" }),
+            &["needs-newer-lib", "peer-lib"],
+            false,
+            "post-resolve fast-path: status=done",
+        ),
+        (
             "missing-optional",
             "ci",
             serde_json::json!({ "wants-lib": "1.0.0" }),
@@ -278,7 +299,15 @@ fn real_npm_invalid_and_missing_edges_match_npm() {
                 npm_text(&v.0.stderr).contains("Missing: peer-lib@1.0.0 from lock file"),
                 "{what}: expected npm to reject the lockfile"
             ),
-            "missing-dependency" => assert_ne!(v.2, lock, "{what}: expected npm to add the entry"),
+            "out-of-range" if *command == "ci" => assert!(
+                npm_text(&v.0.stderr).contains(
+                    "Invalid: lock file's peer-lib@1.0.0 does not satisfy peer-lib@2.0.0"
+                ),
+                "{what}: expected npm to reject the lockfile"
+            ),
+            "missing-dependency" | "out-of-range" => {
+                assert_ne!(v.2, lock, "{what}: expected npm to repair the lockfile")
+            }
             "missing-optional" => assert_eq!(
                 h_stderr.contains("fast-path status=done"),
                 v.0.status.success(),
