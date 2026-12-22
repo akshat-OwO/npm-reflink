@@ -105,26 +105,6 @@ export const RULES = [
     },
   },
   {
-    // npm 10 installs what a skipped optional package depends on, and leaves empty folders behind.
-    known: 250,
-    explains({ found, plain, npmMajor }) {
-      if (npmMajor !== 10) return [];
-      const skipped = [...skippedPackages(plain)];
-      const inside = (path) => skipped.some((location) => path === location || path.startsWith(`${location}/`));
-      const above = (path) => skipped.some((location) => location.startsWith(`${path}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, entry]) => {
-        const { kind, path, at, text } = entry;
-        const target = /^[-+] l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
-        if (kind === 'bin-links' && target) return text.startsWith('-') && inside(`node_modules/${target}`);
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        if (locked) return inside(locked) && /: \(absent\) -> | -> \(absent\)$/.test(text);
-        return /^[-+] /.test(text) && (inside(path) || (/^[-+] d /.test(text) && above(path)));
-      });
-      if (files.length === 0) return [];
-      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
-    },
-  },
-  {
     // The lockfiles get other flags than npm's on bundled packages, and `libc`, which npm 10 leaves out.
     known: 254,
     explains({ found, plain, npmMajor }) {

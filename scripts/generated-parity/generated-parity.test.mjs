@@ -175,23 +175,7 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {}).slice(0, 2), [['no audit on the Fast-Path'], 3], 'another count');
   assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
 
-  const packages = {
-    'node_modules/a': { optional: true, os: ['win32'], dependencies: { '@s/b': '1' } },
-    'node_modules/@s/b': { optional: true },
-    'node_modules/c': {},
-  };
   const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
-  const c = file('node_modules/c');
-  const below = { packages, tree: `d node_modules/@s 0755\n${file('node_modules/@s/b')}${c}` };
-  assert.deepEqual(known(below, { packages, tree: c }, { npmMajor: 10 }), [[250], 0, true]);
-  assert.deepEqual(known(below, { packages, tree: c }, { npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known(below, { packages }, { npmMajor: 10 }).slice(0, 2), [[250], 2], 'c has another cause');
-
-  const edited = below.tree.replace(`@s/b/package.json 0644 1 ${HASH}`, `@s/b/package.json 0644 2 ${'1'.repeat(64)}`);
-  assert.notEqual(edited, below.tree);
-  assert.deepEqual(known(below, { packages, tree: edited }, { npmMajor: 10 })[0], [], 'on both sides, with other content');
-  const needed = { ...packages, 'node_modules/@s/b': {} };
-  assert.deepEqual(known({ ...below, packages: needed }, { packages: needed, tree: c }, { npmMajor: 10 })[0], [], 'not only optional');
 
   const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);

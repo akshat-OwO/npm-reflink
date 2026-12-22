@@ -19,14 +19,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 creates the folder `@s` for what the skipped `a` needs, and leaves it empty.
-    known: 250,
-    npm: [10],
-    packages: { a: { '1.0.0': { os: ['win32'], dependencies: { '@s/b': '1.0.0' } } }, '@s/b': { '1.0.0': {} }, c: { '1.0.0': {} } },
-    files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
-    steps: [step('ci')],
-  },
-  {
     // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
     // and `c`. npm-reflink also puts it on `d`, which `c` bundles, in package-lock.json.
     known: 254,
