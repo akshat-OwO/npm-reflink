@@ -1,9 +1,14 @@
-use std::{collections::BTreeMap, os::unix::process::ExitStatusExt as _, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead as _, BufReader},
+    os::unix::process::ExitStatusExt as _,
+    time::Instant,
+};
 
 use super::{
     common::{
         LocalTarballRegistry, TreeEntry, active_npm_has_lifecycle_api, assert_npm_available,
-        build_tgz, isolated_npm_cmd, snapshot_tree, write_json_file,
+        build_tgz, detect_active_npm_runtime, isolated_npm_cmd, snapshot_tree, write_json_file,
     },
     *,
 };
@@ -208,20 +213,35 @@ fn signal(name: &str, pid: &str) -> bool {
         .success()
 }
 
+const NPM_THAT_IGNORES_SIGNALS: &str = r#"
+trap '' INT TERM
+sleep 300 &
+echo $! > "$FAKE_STATE/pid"
+mv "$FAKE_STATE/pid" "$FAKE_STATE/started"
+wait
+"#;
+
 #[test]
-fn interrupted_parity_stops_npm_and_removes_its_scratch_folder() {
+fn interrupted_twice_parity_still_stops_npm_and_removes_its_scratch_folder() {
     for (name, number) in [("-INT", 2), ("-TERM", 15)] {
         let fake = Fake::new();
         let started = fake.state.join("started");
-        let child = fake
-            .command("sleep 300 & echo $! > \"$FAKE_STATE/pid\"; mv \"$FAKE_STATE/pid\" \"$FAKE_STATE/started\"; wait")
+        let mut child = fake
+            .command(NPM_THAT_IGNORES_SIGNALS)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let pid = child.id().to_string();
         wait_until("npm to start", || started.exists());
         assert_ne!(snapshot_tree(&fake.project), fake.before, "{name}");
-        assert!(signal(name, &child.id().to_string()), "{name}");
+        assert!(signal(name, &pid), "{name}");
+        let said = BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(Result::unwrap)
+            .any(|line| line.contains("interrupted; stopping npm"));
+        assert!(said, "{name}");
+        assert!(signal(name, &pid), "{name}");
 
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.signal(), Some(number), "{name}: {out:?}");
@@ -232,6 +252,27 @@ fn interrupted_parity_stops_npm_and_removes_its_scratch_folder() {
     }
 }
 
+struct DeletableStore(PathBuf);
+
+impl Drop for DeletableStore {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+fn path_without_shims(bin: &Path) -> Option<std::ffi::OsString> {
+    let (node, npm_dir) = detect_active_npm_runtime()?;
+    fs::create_dir_all(bin).unwrap();
+    std::os::unix::fs::symlink(node, bin.join("node")).unwrap();
+    std::os::unix::fs::symlink(npm_dir.join("bin/npm-cli.js"), bin.join("npm")).unwrap();
+    let inherited = std::env::var_os("PATH")?;
+    let dirs = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited));
+    std::env::join_paths(dirs).ok()
+}
+
 #[test]
 fn parity_of_a_workspace_with_real_npm_is_identical() {
     if !assert_npm_available() {
@@ -239,6 +280,8 @@ fn parity_of_a_workspace_with_real_npm_is_identical() {
     }
     let sandbox = Sandbox::new();
     let home = &sandbox.home;
+    let store = DeletableStore(home.join("store"));
+    let path_var = path_without_shims(&home.join("bin")).unwrap();
     sandbox.ok(&["hook", "path"], &[]);
     let (tgz, integrity) = build_tgz(&[
         (
@@ -309,7 +352,8 @@ fn parity_of_a_workspace_with_real_npm_is_identical() {
     let out = cmd
         .env_remove("npm_config_cache")
         .env("HOME", home)
-        .env("NPM_REFLINK_DIR", home.join("store"))
+        .env("PATH", path_var)
+        .env("NPM_REFLINK_DIR", &store.0)
         .output()
         .unwrap();
     let parity = parity_of(&out);

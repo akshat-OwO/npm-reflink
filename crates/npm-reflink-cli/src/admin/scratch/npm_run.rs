@@ -9,16 +9,20 @@ use std::{
 };
 
 use super::Halt;
-use crate::admin::{
-    AdminEnv,
-    interrupts::Interrupts,
-    node_options::{HookState, require_fragment},
+use crate::{
+    admin::{
+        AdminEnv,
+        interrupts::Interrupts,
+        node_options::{HookState, require_fragment},
+    },
+    stdio::errln,
 };
 
 pub const NPM_ARGS: [&str; 4] = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
 
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
-const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_GRACE: Duration = Duration::from_secs(1);
+const KILL_WAIT: Duration = Duration::from_secs(5);
 const ERROR_LINES: usize = 5;
 const HOOK_PREFIX: &str = "[npm-reflink] ";
 
@@ -201,6 +205,9 @@ pub(super) fn run(mut cmd: Command, interrupts: &Interrupts) -> Result<NpmRun, H
                 });
             }
             Err(RecvTimeoutError::Timeout) if interrupts.received().is_some() => {
+                errln!(
+                    "npm-reflink doctor: interrupted; stopping npm and deleting the scratch folder"
+                );
                 stop(id, &ended);
                 return Err(Halt::Interrupted);
             }
@@ -230,10 +237,10 @@ fn stop(id: u32, ended: &Receiver<std::io::Result<Output>>) {
     let _ = kill_process_group(group, Signal::INT);
     let _ = ended.recv_timeout(STOP_GRACE);
     let _ = kill_process_group(group, Signal::KILL);
-    let _ = ended.recv_timeout(STOP_GRACE);
+    let _ = ended.recv_timeout(KILL_WAIT);
 }
 
 #[cfg(not(unix))]
 fn stop(_id: u32, ended: &Receiver<std::io::Result<Output>>) {
-    let _ = ended.recv_timeout(STOP_GRACE);
+    let _ = ended.recv_timeout(STOP_GRACE + KILL_WAIT);
 }

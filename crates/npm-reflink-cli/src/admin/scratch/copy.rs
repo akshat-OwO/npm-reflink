@@ -14,6 +14,7 @@ const LOCKFILES: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
 pub(super) struct ProjectFiles {
     root: PathBuf,
     local_packages: BTreeSet<PathBuf>,
+    has_workspaces: bool,
     packages: usize,
 }
 
@@ -33,6 +34,7 @@ impl ProjectFiles {
         let mut files = Self {
             root,
             local_packages: BTreeSet::new(),
+            has_workspaces: manifest.get("workspaces").is_some(),
             packages: 0,
         };
         let mut found = false;
@@ -53,8 +55,7 @@ impl ProjectFiles {
                 Some("run `npm install` once to create it"),
             ));
         }
-        let has_local = manifest.get("workspaces").is_some() || !files.local_packages.is_empty();
-        if purpose == Purpose::Benchmark && has_local {
+        if purpose == Purpose::Benchmark && files.has_local_packages() {
             return Err(Halt::refused(
                 "projects with workspaces or local `file:` and linked dependencies are not \
                  supported",
@@ -66,6 +67,10 @@ impl ProjectFiles {
 
     pub(super) fn packages(&self) -> usize {
         self.packages
+    }
+
+    fn has_local_packages(&self) -> bool {
+        self.has_workspaces || !self.local_packages.is_empty()
     }
 
     fn add_local_packages(&mut self, packages: &Map<String, Value>) -> Result<(), Halt> {
@@ -131,7 +136,7 @@ impl ProjectFiles {
                 copy_file(&from, &dest.join(name))?;
             }
         }
-        if self.local_packages.is_empty() {
+        if !self.has_local_packages() {
             return Ok(Vec::new());
         }
         let mut copy = LocalCopy {

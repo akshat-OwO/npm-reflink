@@ -114,6 +114,8 @@ Delete both prefixes when you are done.
 
 The `npm` on `PATH` may be a toolchain shim (corepack, volta, a version manager) that adds `npm_config_*` variables to the environment. A test that checks which environment a script sees, or how npm orders environment variables, can then behave differently than under a plain npm. Check with a prefix from `install-npm.sh` before concluding the code is wrong.
 
+`npm-reflink doctor --parity` applies the rules of `scripts/e2e/compare-trees.cjs` in Rust (`admin/parity/compare.rs`). Change both together: `verdicts_match_the_script_ci_compares_trees_with` compares their verdicts.
+
 ## The nightly run against npm releases
 
 `.github/workflows/nightly-npm.yml` runs the workspace tests and `scripts/e2e/parity.sh` on Linux and macOS every night, so a new npm release fails there before a user finds it. `scripts/nightly-npm/nightly-npm.mjs` picks the versions and reports the result.

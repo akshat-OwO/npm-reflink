@@ -46,10 +46,41 @@ In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment setting
 | `npm-reflink doctor` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support, and npm. Prints a fix for each problem. |
 | `npm-reflink doctor --json` | Prints the same report as JSON. |
 | `npm-reflink doctor --benchmark [--runs N]` | Times `npm ci` on this project with and without npm-reflink. See [Benchmark your project](#benchmark-your-project). |
+| `npm-reflink doctor --parity` | Runs `npm ci` on this project with and without npm-reflink and compares the results. See [Compare npm-reflink with npm on your project](#compare-npm-reflink-with-npm-on-your-project). |
 | `npm-reflink gc [--older-than 30d] [--dry-run]` | Deletes Store Entries no install used within `--older-than`. See [How `gc` measures last use](#how-gc-measures-last-use). |
 | `npm-reflink plan --all-reasons -- <npm command>` | Lists every reason a project falls back to npm. See [Find out why an install falls back](#find-out-why-an-install-falls-back). |
 | `npm-reflink hook path` | Updates `~/.npm-reflink/hook.cjs` and the hook module it loads, and prints the path of `hook.cjs`. |
 | `npm-reflink --version` | Prints the version. |
+
+### Compare npm-reflink with npm on your project
+
+Run `npm-reflink doctor --parity` in a project with a `package.json` and a `package-lock.json` (version 2 or later).
+
+- It copies what npm reads into `.npm-reflink-parity-<pid>` inside the project: those files, `.npmrc`, and the workspace and `file:` packages in the lockfile. Your own files and `node_modules` stay as they are.
+- It runs `npm ci --ignore-scripts --no-audit --no-fund` there with plain npm, then on a fresh copy with npm-reflink. Both use this machine's npm cache and Package Store, as any install does.
+- It compares every path, file contents, modes, symlinks, `.bin` links, both lockfiles (`package-lock.json` and `node_modules/.package-lock.json`) and the exit code. It doesn't compare npm's output.
+- If something differs, it runs plain npm again and ignores the differences npm also has with itself.
+- It says whether the Fast-Path Install ran. If npm-reflink fell back to npm, the result says less about npm-reflink.
+- It deletes the scratch folder at the end, on failure and on Ctrl-C. Only a forced kill (`kill -9`) leaves it behind.
+
+Install scripts don't run, so what they write isn't compared. npm 10 still runs the `prepare` script of a Git dependency, as `npm ci --ignore-scripts` always does there.
+
+| Result | Exit code |
+| --- | --- |
+| `identical`. Files that are read-only because they are [hardlinks](platforms.md#other-limitations) are counted separately. | 0, unless another `doctor` check fails |
+| Differences: the first 10, the total, and what to put in a bug report. | 1 |
+| `could not compare`, with the reason. | 1 |
+
+With `--json`, the `parity` object has `status` (`identical`, `different` or `not-compared`), `differenceCount`, the first 100 `differences`, `hookPath` and `fallbackReason`.
+
+It can't compare a project when:
+
+- the lockfile uses a local package outside the project or behind a symlink
+- the registry or the network fails
+- npm-reflink doesn't support this npm version and [leaves it unchanged](platforms.md), so it would compare npm with itself
+- a `workspaces` pattern matches hidden folders, so npm would install into your project instead of the copy
+
+A report can contain private package names, paths and registry URLs. Read it before you post it.
 
 ### Benchmark your project
 
@@ -59,7 +90,7 @@ Run `npm-reflink doctor --benchmark` in a project with a `package.json` and a `p
 - It installs once with and once without npm-reflink to warm npm's cache and the Package Store.
 - It then runs `npm ci --ignore-scripts --no-audit --no-fund` `--runs` times each way, in alternating order. The default is 3, the maximum 50.
 - It reports the median of each, and whether npm-reflink took the Fast-Path Install.
-- It deletes the scratch folder at the end. Your own `node_modules` stays as it is.
+- It deletes the scratch folder at the end, on failure and on Ctrl-C. Your own `node_modules` stays as it is.
 
 It refuses projects with workspaces or `file:` and `link:` dependencies, because the copy would install a different tree.
 

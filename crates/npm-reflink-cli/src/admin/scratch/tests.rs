@@ -113,6 +113,21 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
 }
 
 #[test]
+fn copy_keeps_workspaces_the_lockfile_misses() {
+    let tmp = TempDir::new().unwrap();
+    let env = project(tmp.path(), r#"{"":{}}"#);
+    write(
+        &tmp.path().join("package.json"),
+        r#"{"workspaces":["packages/*"]}"#,
+    );
+    write(&tmp.path().join("packages/new/package.json"), "{}");
+    let files = ProjectFiles::inspect(&env, Purpose::Parity).unwrap();
+    let copy = tmp.path().join(".npm-reflink-copy");
+    files.copy_to(&copy, &Interrupts::none()).unwrap();
+    assert!(copy.join("packages/new/package.json").is_file());
+}
+
+#[test]
 fn projects_a_copy_cannot_reproduce_are_refused() {
     for (case, packages, purpose, expected) in [
         (

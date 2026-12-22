@@ -48,6 +48,7 @@ Run `npm ci` and `npm install` as usual. Nothing goes in your project, and there
 | To | Run |
 | --- | --- |
 | Skip npm-reflink for one command | `NPM_REFLINK=0 npm ci` |
+| Check that your project installs the same as with npm | `npm-reflink doctor --parity` |
 | See why an install fell back to npm | `npm-reflink plan --all-reasons -- ci` |
 | Show store size and hook status | `npm-reflink status` |
 | Delete packages unused for 30 days | `npm-reflink gc` |
