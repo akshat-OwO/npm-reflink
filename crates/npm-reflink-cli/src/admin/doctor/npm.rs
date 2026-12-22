@@ -13,14 +13,24 @@ use npm_reflink_core::{
 use super::{Check, Level};
 use crate::admin::AdminEnv;
 
-pub(super) struct NpmInstall {
+pub struct NpmInstall {
     node: Option<PathBuf>,
     dir: Option<PathBuf>,
     location: PathBuf,
     version: Option<String>,
 }
 
-pub(super) fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
+impl NpmInstall {
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    pub fn unsupported(&self) -> Option<UnsupportedNpm> {
+        UnsupportedNpm::of_version(self.version()?)
+    }
+}
+
+pub fn find_npm(env: &AdminEnv) -> Option<NpmInstall> {
     let path_var = env.vars.get("PATH").map(OsString::from);
     let bin = crate::runtime_env::find_on_path(path_var.as_ref(), "npm")?;
     if let Some(dir) = crate::runtime_env::npm_dir_of(&bin) {
@@ -70,7 +80,7 @@ pub(super) fn npm_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
         npm.version.as_deref().unwrap_or("unknown version"),
         env.display(&npm.location)
     );
-    match npm.version.as_deref().and_then(UnsupportedNpm::of_version) {
+    match npm.unsupported() {
         None => Check::new(Level::Ok, "npm", found),
         Some(unsupported) if opts_in_to_untested_npm(&env.vars) => Check::new(
             Level::Warn,
@@ -88,7 +98,7 @@ pub(super) fn npm_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
     }
 }
 
-pub(super) fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
+pub fn npm_cache_dir(env: &AdminEnv, npm: Option<&NpmInstall>) -> PathBuf {
     let platform = Platform::detect_best_effort();
     let home = Some(env.home.as_path());
     let runtime = npm.and_then(|npm| {
@@ -112,9 +122,13 @@ pub(super) fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check
             )
         }
     };
-    let cache = config
+    config
         .cache_dir(&env.cwd, home)
-        .unwrap_or_else(|| default_npm_cache(env));
+        .unwrap_or_else(|| default_npm_cache(env))
+}
+
+pub(super) fn npm_cache_check(env: &AdminEnv, npm: Option<&NpmInstall>) -> Check {
+    let cache = npm_cache_dir(env, npm);
     let cacache = cache.join("_cacache");
     let detail = if cacache.is_dir() {
         format!("{} (_cacache present)", env.display(&cache))
