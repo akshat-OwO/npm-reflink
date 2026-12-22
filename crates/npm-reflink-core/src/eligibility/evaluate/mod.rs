@@ -6,14 +6,11 @@ pub(super) struct PlanContext<'a> {
     pub(super) cmd: InstallCommand,
     pub(super) effective: &'a EffectiveConfig,
     pub(super) config: &'a NpmConfig,
-    pub(super) platform: &'a Platform,
+    pub(super) host_checks: HostChecks<'a>,
     pub(super) packages: &'a Packages<'a>,
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) graph: &'a LockfileGraph<'a>,
     pub(super) optional_sets: &'a OptionalSets<'a>,
-    pub(super) host_libc: Option<&'a str>,
-    pub(super) check_required_engines: bool,
-    pub(super) skips_omitted_engines: bool,
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
     pub(super) manifests: &'a ProjectManifests<'a>,
@@ -240,45 +237,19 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     };
     let inert = skipped_packages(sink, &skip_inputs, &mut engine_eval)?;
 
-    let check_required_engines = effective.engine_strict || effective.engine_strict_configured;
-    let skips_omitted_engines = if check_required_engines && !effective.omit.is_empty() {
-        config.skips_omitted_engine_checks()
-    } else {
-        true
+    let host_checks = HostChecks {
+        platform,
+        libc: host_libc,
+        engines: effective.engine_strict || effective.engine_strict_configured,
     };
-    if check_required_engines {
-        if !(supports_dev_engines && manifests.root.dev_engines.is_some()) {
-            match engine_eval.check(manifests.root.engines.as_ref()) {
-                EngineCheck::Pass => {}
-                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
-                    sink.report(IneligibleReason::IncompatibleEngine {
-                        path: String::new(),
-                        detail,
-                    })?;
-                }
-            }
-        }
-        for ws_rel in &workspace_paths {
-            let ws_engines = manifests
-                .workspaces
-                .get(ws_rel)
-                .map(|m| m.engines.as_ref())
-                .unwrap_or_else(|| {
-                    packages
-                        .get(ws_rel.as_str())
-                        .and_then(|e| e.engines.as_ref())
-                });
-            match engine_eval.check(ws_engines) {
-                EngineCheck::Pass => {}
-                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
-                    sink.report(IneligibleReason::IncompatibleEngine {
-                        path: ws_rel.clone(),
-                        detail,
-                    })?;
-                }
-            }
-        }
-    }
+    host_checks.report_rejected_projects(
+        sink,
+        packages,
+        manifests,
+        &workspace_paths,
+        supports_dev_engines,
+        &mut engine_eval,
+    )?;
 
     let bundles = index_bundles(
         sink,
@@ -293,14 +264,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         cmd,
         effective: &effective,
         config,
-        platform,
+        host_checks,
         packages,
         workspace_paths: &workspace_paths,
         graph: &graph,
         optional_sets: &optional_sets,
-        host_libc,
-        check_required_engines,
-        skips_omitted_engines,
         bundles,
         inert: &inert,
         manifests,
@@ -442,6 +410,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
 mod bundles;
 use bundles::*;
+
+mod rejected;
+pub(super) use rejected::HostChecks;
 
 mod skipped;
 use skipped::*;

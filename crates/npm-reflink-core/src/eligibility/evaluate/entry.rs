@@ -1,6 +1,25 @@
 use super::*;
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
+    fn report_rejections_of_absent(
+        &mut self,
+        ctx: &PlanContext<'a>,
+        loc: &str,
+        entry: &LockfilePackage<'_>,
+        engine_eval: &mut EngineEvaluator<'_>,
+    ) -> Result<(), IneligibleReason> {
+        let rejections = ctx.host_checks.rejections(loc, entry, engine_eval);
+        if rejections.is_empty()
+            || (should_omit(entry, &ctx.effective.omit) && ctx.config.skips_omitted_engine_checks())
+        {
+            return Ok(());
+        }
+        for reason in rejections {
+            self.sink.report(reason)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn plan_entries(
         &mut self,
         ctx: &PlanContext<'a>,
@@ -12,10 +31,6 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             workspace_paths,
             inert,
             effective,
-            platform,
-            host_libc,
-            check_required_engines,
-            skips_omitted_engines,
             cwd,
             manifests,
             config,
@@ -38,6 +53,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
 
             if inert.contains(loc_str) {
+                self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
                 continue;
             }
 
@@ -49,21 +65,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     self.sink.report(reason)?;
                     continue;
                 }
-                if check_required_engines
-                    && !skips_omitted_engines
-                    && !omit_entry.optional
-                    && !entry.link
-                {
-                    match engine_eval.check(entry.engines.as_ref()) {
-                        EngineCheck::Pass => {}
-                        EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
-                            self.sink.report(IneligibleReason::IncompatibleEngine {
-                                path: loc_str.to_owned(),
-                                detail,
-                            })?;
-                        }
-                    }
-                }
+                self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
                 self.omitted.insert(loc_str.to_owned());
                 continue;
             }
@@ -211,29 +213,9 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 blocked = true;
             }
 
-            if !entry.optional
-                && !check_platform_entry(entry, &platform.os, &platform.cpu, host_libc)
-            {
-                self.sink.report(IneligibleReason::IncompatiblePlatform {
-                path: loc_str.to_owned(),
-                detail: format!(
-                    "host (os={}, cpu={}, libc={:?}) does not satisfy package constraints (os={:?}, cpu={:?}, libc={:?})",
-                    platform.os, platform.cpu, host_libc, entry.os, entry.cpu, entry.libc
-                ),
-            })?;
+            for reason in ctx.host_checks.rejections(loc_str, entry, engine_eval) {
+                self.sink.report(reason)?;
                 blocked = true;
-            }
-            if check_required_engines && !entry.optional {
-                match engine_eval.check(entry.engines.as_ref()) {
-                    EngineCheck::Pass => {}
-                    EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
-                        self.sink.report(IneligibleReason::IncompatibleEngine {
-                            path: loc_str.to_owned(),
-                            detail,
-                        })?;
-                        blocked = true;
-                    }
-                }
             }
 
             let folder_name = name_from_folder(loc_str).unwrap_or_default();
