@@ -12,8 +12,9 @@ import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-// The npm majors docs/platforms.md lists as supported. The test compares the two.
+// The npm versions docs/platforms.md lists as supported. The test compares the two.
 export const SUPPORTED_MAJORS = [10, 11, 12];
+export const MINIMUM_VERSION = "10.8.0";
 const WORKFLOW = "nightly-npm.yml";
 const BOT = "github-actions[bot]";
 const LABELS = ["bug", "needs-triage"];
@@ -47,13 +48,16 @@ export function compareVersions(a, b) {
   return 0;
 }
 
+// npm-reflink leaves these versions unchanged, so their failures are not bugs.
+const isBelowMinimum = (version) => compareVersions(version, MINIMUM_VERSION) < 0;
+
 // Also true for a stable version that npm has published under `next-*` but not yet made `latest`.
 export const isPrerelease = (version, latest) =>
   parse(version).pre.length > 0 || compareVersions(version, latest) > 0;
 
 // The versions a night tests: `latest`, the newest release of every other supported major, each
-// `next-*` tag that isn't behind its major's newest release and, with `oldest`, the newest patch
-// of each major's first minor.
+// `next-*` tag that isn't behind its major's newest release and, with `oldest`, the minimum version
+// and the newest patch of each later major's first minor.
 export function selectVersions({ versions, distTags, oldest }) {
   const latest = distTags.latest;
   const stable = versions
@@ -65,7 +69,9 @@ export function selectVersions({ versions, distTags, oldest }) {
   const picked = new Set([latest]);
   for (const m of SUPPORTED_MAJORS) {
     picked.add(newestOf(m));
-    if (oldest) {
+    if (oldest && m === major(MINIMUM_VERSION)) {
+      picked.add(MINIMUM_VERSION);
+    } else if (oldest) {
       const ofMajor = stable.filter((v) => major(v) === m);
       const firstMinor = ofMajor.length && parse(ofMajor[0]).nums[1];
       picked.add(ofMajor.findLast((v) => parse(v).nums[1] === firstMinor));
@@ -199,9 +205,10 @@ export function issueText({ version, prerelease, failures, runUrl, sha }) {
 }
 
 // The GitHub writes for one night, as data, so a dry run can print them.
-export function planActions({ results, superseded, tracked, runUrl, sha }) {
+export function planActions({ results, superseded, unsupported, tracked, runUrl, sha }) {
   const actions = [];
   for (const { version, prerelease, verdict, failures } of results) {
+    if (isBelowMinimum(version)) continue;
     const issue = tracked.get(version);
     if (verdict === "failed") {
       const text = issueText({ version, prerelease, failures, runUrl, sha });
@@ -220,13 +227,17 @@ export function planActions({ results, superseded, tracked, runUrl, sha }) {
       actions.push({ type: "close", number: issue.number, reason: "completed" });
     }
   }
-  for (const version of superseded) {
-    const issue = tracked.get(version);
-    if (!issue) continue;
-    const body = `npm replaced or unpublished ${version}, so the nightly run no longer tests it.`;
-    actions.push({ type: "comment", number: issue.number, body });
-    actions.push({ type: "close", number: issue.number, reason: "not_planned" });
-  }
+  const drop = (versions, why) => {
+    for (const version of versions) {
+      const issue = tracked.get(version);
+      if (!issue) continue;
+      const body = `${why(version)}, so the nightly run no longer tests it.`;
+      actions.push({ type: "comment", number: issue.number, body });
+      actions.push({ type: "close", number: issue.number, reason: "not_planned" });
+    }
+  };
+  drop(superseded, (version) => `npm replaced or unpublished ${version}`);
+  drop(unsupported, (v) => `npm-reflink needs npm ${MINIMUM_VERSION} or later and leaves npm ${v} unchanged`);
   return actions;
 }
 
@@ -304,11 +315,16 @@ export async function plan({ gh, registry, sha, runId, only, oldest }) {
   const describe = (version) => ({ version, prerelease: isPrerelease(version, distTags.latest) });
   const unknown = only.filter((v) => !versions.includes(v));
   if (unknown.length) throw new Error(`not published npm versions: ${unknown.join(", ")}`);
-  if (only.length) return { test: [...new Set(only)].map(describe), passed: [], superseded: [] };
+  if (only.length) {
+    return { test: [...new Set(only)].map(describe), passed: [], superseded: [], unsupported: [] };
+  }
 
-  // A version with an open issue is tested until it passes, even after npm moves on. Only a
-  // replaced prerelease and an unpublished version are dropped, because nobody gets them any more.
-  const open = [...trackedIssues(await gh.openIssues()).keys()];
+  // A version with an open issue is tested until it passes, even after npm moves on. Only a version
+  // below the minimum, a replaced prerelease and an unpublished version are dropped: npm-reflink
+  // does nothing on the first, and nobody gets the other two any more.
+  const tracked = [...trackedIssues(await gh.openIssues()).keys()];
+  const unsupported = tracked.filter(isBelowMinimum);
+  const open = tracked.filter((v) => !isBelowMinimum(v));
   const superseded = open.filter(
     (v) => !versions.includes(v) || (isPrerelease(v, distTags.latest) && !current.includes(v)),
   );
@@ -322,7 +338,7 @@ export async function plan({ gh, registry, sha, runId, only, oldest }) {
     (v) => !open.includes(v) && earlier.some((jobs) => verdict(jobs, v) === "passed"),
   );
   const test = [...wanted].filter((v) => !passed.includes(v)).sort(compareVersions);
-  return { test: test.map(describe), passed, superseded };
+  return { test: test.map(describe), passed, superseded, unsupported };
 }
 
 export async function report({ gh, plan, artifacts, runId, runUrl, sha, dryRun }) {
@@ -333,7 +349,8 @@ export async function report({ gh, plan, artifacts, runId, runUrl, sha, dryRun }
     return { version, prerelease, verdict: result, failures };
   });
   const tracked = trackedIssues(await gh.openIssues());
-  const actions = planActions({ results, superseded: plan.superseded, tracked, runUrl, sha });
+  const { superseded, unsupported } = plan;
+  const actions = planActions({ results, superseded, unsupported, tracked, runUrl, sha });
   if (!dryRun) {
     for (const action of actions) await gh.apply(action);
   }

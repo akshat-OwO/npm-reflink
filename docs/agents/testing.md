@@ -143,11 +143,12 @@ To add a project, append its repository, full commit SHA, path and traits to `co
 | `npm@latest`, and the newest release of the other supported majors | Every night |
 | npm's `next-<major>` tags, when they are ahead of that major's newest release | Every night |
 | Versions with an open issue from this workflow | Every night, until they pass |
-| The newest patch of each supported major's first minor, such as 11.0.0 | Sundays |
+| The oldest supported npm: the minimum version, 10.8.0, and the newest patch of each later major's first minor, such as 11.0.0 | Sundays |
 
 - **Skipped versions.** A version that already passed at the same commit is skipped, unless it has an open issue.
 - **Issues.** Each failing version has one open issue with the failing tests, the run and the commands to reproduce it. Later failures rewrite its description and add a comment only when the failing tests change. When the version passes, the workflow comments and closes the issue.
 - **Prereleases.** A version ahead of `latest` has "(prerelease)" in the title and a note in the description. Its issue closes when npm replaces the prerelease.
+- **Versions below the minimum.** npm-reflink leaves npm unchanged there, so a night never tests them, and the workflow closes their open issues. A run you start for one never opens an issue.
 - **Inconclusive results.** When a job stops before the suites, for example because a build or a download failed, the run is red but no issue changes.
 - **Permissions.** Only the `report` job can write issues. It runs nothing the test jobs produced.
 
@@ -158,11 +159,11 @@ gh workflow run nightly-npm.yml -f npm="11.1.0 12.0.0"
 gh workflow run nightly-npm.yml -f oldest=true
 ```
 
-On a branch other than `main` (`--ref <branch>`), the run prints the issue changes in its summary and makes none. `node --test scripts/nightly-npm/nightly-npm.test.mjs` tests the script against a local server. When npm-reflink supports a new major, add it to `SUPPORTED_MAJORS` in the script.
+On a branch other than `main` (`--ref <branch>`), the run prints the issue changes in its summary and makes none. `node --test scripts/nightly-npm/nightly-npm.test.mjs` tests the script against a local server. When npm-reflink supports a new major, add it to `SUPPORTED_MAJORS` in the script. When the minimum changes, update `MINIMUM_VERSION` there.
 
 ## Write tests that hold on every npm and every run
 
-- Gate a test on the npm capability it needs, not on a major version number: npm 10.0 and 10.9 differ. Use or add a probe in `tests/common/`, such as `active_npm_has_lifecycle_api()`.
+- Gate a test on the npm capability it needs, not on a major version number: npm 10.8 and 10.9 differ. Use or add a probe in `tests/common/`, such as `active_npm_has_lifecycle_api()`.
 - Take expected counts and trees from a plain npm run with the same inputs, not from numbers written into the test. A hooked run must not set its own expectations.
 - Assert outcomes, never durations or retry counts. npm retries a varying number of times after an integrity error, and script and worker timings vary under CI load, so a test that asserts either one flakes.
 
