@@ -1,3 +1,4 @@
+use npm_reflink_testing::remove_tree;
 use serde_json::{Value, json};
 
 use super::*;
@@ -54,30 +55,9 @@ pub(super) struct Fixture {
     pub(super) integrities: BTreeMap<(&'static str, &'static str), String>,
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        discard(self.tmp.path());
-    }
-}
-
-pub(super) fn discard(dir: &Path) {
-    fn make_writable(dir: &Path) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                make_writable(&entry.path());
-            }
-        }
-    }
-    make_writable(dir);
-    let _ = fs::remove_dir_all(dir);
-}
-
 pub(super) fn discard_project(dir: &Path) {
-    discard(dir);
-    discard(&dir.with_extension("store"));
+    let _ = remove_tree(dir);
+    let _ = remove_tree(&dir.with_extension("store"));
 }
 
 impl Fixture {
