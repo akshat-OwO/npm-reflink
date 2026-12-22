@@ -20,7 +20,7 @@ Windows and other operating systems are not supported. The npm package and the i
 A new npm major can change the tree, the lockfile or which scripts run, so npm-reflink waits until it is tested with that major. New minor and patch versions of a supported major work as before.
 
 - `npm-reflink doctor` warns when your npm is untested. `NPM_REFLINK_DEBUG=1` prints the reason on each install.
-- A newer npm-reflink may support your npm, so update npm-reflink first.
+- A newer npm-reflink may support your npm. Update npm-reflink, then run `npm-reflink enable`: the old hook leaves npm unchanged, so an install can't replace it with the new one.
 - To try npm-reflink on an untested major anyway, such as an npm prerelease, set `NPM_REFLINK_UNTESTED_NPM=1`. The install may then differ from npm's.
 
 ## Materialization by filesystem

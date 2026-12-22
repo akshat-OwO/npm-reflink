@@ -76,6 +76,7 @@ fn untested_npm_major_installs_as_plain_npm_until_opted_in() {
     for part in [
         "npm 99.0.0",
         "newer npm-reflink",
+        "npm-reflink enable",
         "NPM_REFLINK_UNTESTED_NPM=1",
     ] {
         assert!(skip.contains(part), "missing `{part}`: {skip}");

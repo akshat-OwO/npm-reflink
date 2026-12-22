@@ -61,7 +61,8 @@ function hookContext() {
     debugLog(
       `skip: npm ${npmVersion} is untested with npm-reflink ${HOOK_VERSION}, which supports` +
         ` npm ${SUPPORTED_NPM_MAJORS.join(', ')}; npm runs unchanged. A newer npm-reflink may` +
-        ` support npm ${npmMajor}. To use this one anyway, set NPM_REFLINK_UNTESTED_NPM=1`,
+        ` support npm ${npmMajor}: update it, then run \`npm-reflink enable\`. To use this one` +
+        ' anyway, set NPM_REFLINK_UNTESTED_NPM=1',
     );
     return;
   }
