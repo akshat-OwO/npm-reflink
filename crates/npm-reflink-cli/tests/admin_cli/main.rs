@@ -1,5 +1,10 @@
 #[cfg(test)]
+#[path = "../common/mod.rs"]
 mod common;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod parity;
 
 use std::{
     fs,
