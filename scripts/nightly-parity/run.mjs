@@ -60,7 +60,10 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
     if (scenario.cold) await sandbox.remove(dir);
     const lowDisk = sandbox.lowDisk();
     if (lowDisk) throw new Skip(lowDisk);
-    const run = await sandbox.npm({ ...side, dir, debug: !again }, project, {
+    // npm reuses metadata for five minutes. A version published between the two sides would look like
+    // a difference if plain npm's repeat didn't see it either.
+    const revalidate = again && !side.hook;
+    const run = await sandbox.npm({ ...side, dir, debug: !again, revalidate }, project, {
       ...scenario,
       timeoutMs,
       log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,
