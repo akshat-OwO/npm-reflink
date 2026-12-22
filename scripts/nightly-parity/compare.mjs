@@ -10,7 +10,8 @@ import { createRequire } from 'node:module';
 const { compareTrees } = createRequire(import.meta.url)('../e2e/compare-trees.cjs');
 
 const HOOK_PREFIX = '[npm-reflink]';
-// NPM_REFLINK_DEBUG, which the harness sets to learn the path, also prints this one.
+// Debug mode prints this on every filesystem without copy-on-write clones. `settle` would discard it
+// too, but only after running both sides again.
 const DEBUG_NOTICE = 'npm-reflink: copy-on-write fallback for devices ';
 
 // npm ended without a verdict on the project: the network or the registry failed, or npm crashed.
@@ -78,10 +79,12 @@ export function installPath(stderr) {
       statuses.push(status[1]);
       reason ??= /status=fallback reason="((?:[^"\\]|\\.)*)"/.exec(line)?.[1] ?? null;
     }
+    if (line.includes('hook fallback: fast-path exited with status')) statuses.push('error');
     const counts = /extract hook: hits=(\d+).*? misses=(\d+)/.exec(line);
     if (counts) extract = { hits: Number(counts[1]), misses: Number(counts[2]) };
   }
   const last = statuses.at(-1) ?? 'none';
+  if (last === 'error') reason = /fast-path internal error: (.*)/.exec(stderr)?.[1] ?? reason;
   // `npm install` that npm resolved first: a fallback, then the Fast-Path installs npm's tree.
   const status = last === 'done' && statuses.includes('fallback') ? 'done-after-resolve' : last;
   return { status, reason, extract };
@@ -187,12 +190,16 @@ export function compareRuns(a, b, workDir) {
  * A difference is noise when plain npm doesn't agree with itself about the same thing when it
  * runs again. What remains is real. It is `intermittent` when the repeated npm-reflink run matched
  * npm there: the hook does something different only some of the time.
+ *
+ * The first npm-reflink run is in debug mode, to learn the path, and the repeat is not. A line from
+ * npm-reflink that only debug mode prints is noise too.
  */
 export function settle(found, plainRepeat, reflinkRepeat) {
   const differences = [];
   let discarded = 0;
   for (const [key, difference] of found) {
-    if (plainRepeat.has(key)) {
+    const debugOnly = !reflinkRepeat.has(key) && difference.text.startsWith('+ npm-reflink');
+    if (plainRepeat.has(key) || debugOnly) {
       discarded += 1;
     } else {
       differences.push({ ...difference, intermittent: !reflinkRepeat.has(key) });

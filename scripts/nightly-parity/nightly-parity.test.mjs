@@ -101,6 +101,9 @@ test('discards only what plain npm does not reproduce', () => {
     differences: [{ kind: 'exit', text: 'exit 0 -> 1', intermittent: false }],
     discarded: 1,
   });
+  const debug = found({ stderr: 'npm-reflink fast-path internal error: x\n' });
+  assert.deepEqual(settle(debug, found({}), found({})), { differences: [], discarded: 1 }, 'debug only');
+  assert.equal(settle(debug, found({}), debug).differences.length, 1, 'users see it too');
   const [difference] = settle(found({ exit: 1 }), found({}), found({})).differences;
   assert.equal(difference.intermittent, true);
 });
@@ -130,6 +133,10 @@ test('names the path an install took', () => {
     [
       fallback + line('hook extract hook: hits=3 (2 prefetched) misses=1 bypassed=0'),
       { status: 'fallback', reason: 'missing \\"x\\" lockfile', extract: { hits: 3, misses: 1 } },
+    ],
+    [
+      line('fast-path status=prefetch') + 'npm-reflink fast-path internal error: bad gzip\n' + line('hook fallback: fast-path exited with status 1'),
+      { status: 'error', reason: 'bad gzip', extract: null },
     ],
     [fallback + line('fast-path status=done'), { status: 'done-after-resolve', reason: 'missing \\"x\\" lockfile', extract: null }],
   ];

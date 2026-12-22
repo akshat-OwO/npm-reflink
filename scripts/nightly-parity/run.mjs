@@ -50,7 +50,7 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
   const dir = again && scenario.cold ? `${side.dir}-again` : side.dir;
   for (let attempt = 1; ; attempt += 1) {
     if (scenario.cold) await sandbox.remove(dir);
-    const run = await sandbox.npm({ ...side, dir }, project, {
+    const run = await sandbox.npm({ ...side, dir, debug: !again }, project, {
       ...scenario,
       timeoutMs,
       log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,

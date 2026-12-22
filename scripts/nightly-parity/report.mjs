@@ -76,7 +76,10 @@ function tally(values) {
 
 /** Fallback reasons without the parts that name one project, so equal causes add up. */
 function reasonGroup(reason) {
-  return reason.replace(/`[^`]*`/g, '`...`').replace(/\d+/g, 'N').replace(/:.*$/, '');
+  return reason
+    .replace(/`[^`]*`/g, '`...`')
+    .replace(/\d+/g, 'N')
+    .replace(/:.*$/, '');
 }
 
 function differenceLines(scenarios) {
@@ -115,7 +118,7 @@ export function renderSummary(results, missing) {
     const [scenario, status] = key.split('\0');
     out.push(`| ${code(scenario)} | ${code(status)} | ${n} |`);
   }
-  const fallbacks = compared.filter((s) => s.path.status === 'fallback');
+  const fallbacks = compared.filter((s) => ['fallback', 'error'].includes(s.path.status));
   if (fallbacks.length > 0) {
     out.push('', '### Fallback reasons', '', '| Reason | Installs | Example |', '| --- | ---: | --- |');
     for (const [reason, n] of tally(fallbacks.map((s) => reasonGroup(s.path.reason ?? 'none')))) {
