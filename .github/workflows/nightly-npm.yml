@@ -6,6 +6,8 @@ name: Nightly npm releases
 #
 #   plan -> tests (OS x npm) + parity (e2e.yml) -> report
 on:
+  push:
+    branches: [t3/nightly-npm-releases]
   schedule:
     - cron: "23 2 * * 1-6"
     # Sundays add the oldest minor of each supported major. `plan` compares this string.
@@ -48,7 +50,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ONLY: ${{ inputs.npm }}
-          OLDEST: ${{ inputs.oldest || github.event.schedule == '23 2 * * 0' }}
+          OLDEST: ${{ github.event_name == 'push' || inputs.oldest || github.event.schedule == '23 2 * * 0' }}
         run: node scripts/nightly-npm/nightly-npm.mjs plan
 
   # `report` reads the job names, the "Run the test suite" step name and the artifact names here
