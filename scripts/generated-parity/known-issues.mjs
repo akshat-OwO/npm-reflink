@@ -39,15 +39,9 @@ function resolveFrom(packages, location, name) {
   }
 }
 
-/** Optional packages for another platform that npm left out, and everything they depend on. */
-function skippedPackages(run) {
-  const packages = lockedPackages(run);
-  const installed = (location) => run.tree.includes(`f ${location}/package.json `);
-  const reached = new Set(
-    Object.entries(packages)
-      .filter(([location, { optional, os, cpu, libc }]) => optional && (os || cpu || libc) && !installed(location))
-      .map(([location]) => location),
-  );
+/** `locations`, and every package they depend on. */
+function withDependencies(packages, locations) {
+  const reached = new Set(locations);
   for (const location of reached) {
     const { dependencies, optionalDependencies, peerDependencies } = packages[location];
     for (const name of Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies })) {
@@ -57,6 +51,24 @@ function skippedPackages(run) {
   }
   return reached;
 }
+
+/** Locked packages that aren't in `node_modules`. */
+function absentPackages(run) {
+  const packages = lockedPackages(run);
+  return Object.keys(packages).filter((at) => at && !packages[at].link && !run.tree.includes(`f ${at}/package.json `));
+}
+
+/** Optional packages for another platform that npm left out, and everything they depend on. */
+function skippedPackages(run) {
+  const packages = lockedPackages(run);
+  const skipped = absentPackages(run).filter((at) => {
+    const { optional, os, cpu, libc } = packages[at];
+    return optional && (os || cpu || libc);
+  });
+  return withDependencies(packages, skipped);
+}
+
+const omitted = (run, type) => run.includes(`--omit=${type}`);
 
 const COUNTS = /^[-+] (?:(?:added|removed|changed|up to date)\b.*|\d+ packages? (?:is|are) looking for funding| {2}run `npm fund` for details|)$/;
 
@@ -156,9 +168,9 @@ export const RULES = [
         return { audited, funded, rest };
       };
       const [npm, ours] = [summary(plain), summary(reflink)];
-      const omitted = Object.keys(lockedPackages(plain)).filter((at) => at && !plain.tree.includes(`f ${at}/package.json `));
+      const absent = absentPackages(plain);
       const more = ['audited', 'funded'].map((count) => ours[count] - npm[count]);
-      const explained = more.every((n) => n >= 0 && n <= omitted.length);
+      const explained = more.every((n) => n >= 0 && n <= absent.length);
       return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
     },
   },
@@ -177,14 +189,16 @@ export const RULES = [
     },
   },
   {
-    // On npm 10, a skipped optional package keeps its bin names, so npm links nobody's.
+    // On npm 10, a package that was skipped or left out by `--omit` keeps its bin names, so npm links
+    // nobody's.
     known: 'bin of a skipped package on npm 10',
     docs: ACCEPTED,
-    explains({ found, plain, npmMajor }) {
+    explains({ found, plain, npmMajor, run }) {
       if (npmMajor !== 10) return [];
       const packages = lockedPackages(plain);
+      const left = absentPackages(plain).filter((at) => ['dev', 'optional', 'peer'].some((type) => packages[at][type] && omitted(run, type)));
       const claimed = new Set(
-        [...skippedPackages(plain)].flatMap((location) => {
+        [...skippedPackages(plain), ...left].flatMap((location) => {
           const folder = location.slice(0, location.lastIndexOf('node_modules/') + 'node_modules/'.length);
           return Object.keys(packages[location].bin ?? {}).map((name) => `${folder}.bin/${name}`);
         }),
@@ -250,12 +264,17 @@ export const RULES = [
     },
   },
   {
-    // On npm 10, `npm install` removes an optional peer that doesn't support this Node. npm keeps it.
+    // On npm 10, `npm install` removes packages that became optional, such as an optional peer, when one
+    // of them doesn't support this Node. npm keeps them.
     known: 275,
     explains({ found, plain, npmMajor, path }) {
       if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
       const packages = lockedPackages(plain);
-      const kept = Object.keys(packages).filter((at) => packages[at].peer && packages[at].optional && packages[at].engines);
+      const optional = (at) => packages[at].optional;
+      const unsupported = Object.keys(packages).filter(
+        (at) => optional(at) && [...withDependencies(packages, [at])].some((needed) => packages[needed].engines),
+      );
+      const kept = [...withDependencies(packages, unsupported)].filter(optional);
       const inside = (path) => kept.some((at) => path === at || path.startsWith(`${at}/`));
       const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
         const target = /^- l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
@@ -306,14 +325,19 @@ export const RULES = [
     },
   },
   {
-    // npm 10.8 leaves the packages in a workspace's own `node_modules` out of the count when `npm ci`
-    // replaces an earlier install.
-    known: 'added count of a second npm ci on npm 10',
+    // When `npm ci` replaces an earlier install, npm 10.8 leaves the packages in a workspace's own
+    // `node_modules` out of the count, and calls the ones they bundle extraneous.
+    known: 'second npm ci over a workspace on npm 10',
     explains({ found, plain, reflink, npmMajor, path, run, workDir }) {
       if (npmMajor !== 10 || path.status !== 'done' || run[0] !== 'ci') return [];
-      const nested = Object.keys(lockedPackages(plain)).filter((at) => /^packages\/[^/]+\/node_modules\//.test(at));
+      const packages = lockedPackages(plain);
+      const nested = Object.keys(packages).filter((at) => /^packages\/[^/]+\/node_modules\//.test(at));
+      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const location = /^\["packages"\]\["([^"]+)"\]\["extraneous"\]$/.exec(at)?.[1];
+        return nested.includes(location) && packages[location].inBundle && text.endsWith(': true -> (absent)');
+      });
       const more = moreAdded(withoutAudit(outputOf(plain, workDir)), outputOf(reflink, workDir));
-      return more > 0 && more <= nested.length ? keysOf(entriesOf(found, 'stdout')) : [];
+      return keysOf([...flags, ...(more > 0 && more <= nested.length ? entriesOf(found, 'stdout') : [])]);
     },
   },
   {
@@ -330,6 +354,33 @@ export const RULES = [
       const fewer = -moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
       if (fewer <= 0 || fewer > flags.length) return keysOf(flags);
       return keysOf([...flags, ...entriesOf(found, 'stdout')]);
+    },
+  },
+  {
+    // The lockfile has an extraneous entry where an optional peer resolves to. npm-reflink skips it,
+    // finds the root's dev package of that name and takes it for more than a dev package.
+    known: 284,
+    explains({ found, plain, npmMajor, path, run }) {
+      if (npmMajor === 10 || path.status !== 'done') return [];
+      const packages = lockedPackages(plain);
+      const names = Object.keys(packages)
+        .filter((at) => packages[at].extraneous)
+        .map((at) => at.slice(at.lastIndexOf('node_modules/')));
+      const dev = [...withDependencies(packages, names.filter((at) => packages[at]?.dev))].filter((at) => packages[at].dev);
+      if (dev.length === 0) return [];
+      const inside = (path) => dev.some((at) => path === at || path.startsWith(`${at}/`));
+      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|devOptional)"\]$/.exec(at) ?? [];
+        return dev.includes(location) && text.endsWith(field === 'dev' ? ': true -> (absent)' : ': (absent) -> true');
+      });
+      if (!omitted(run, 'dev')) return keysOf(flags);
+      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
+        const target = /^\+ l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
+        if (kind === 'bin-links') return target !== undefined && inside(`node_modules/${target}`);
+        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+        return locked ? dev.includes(locked) && text.includes(': (absent) -> ') : text.startsWith('+ ') && inside(file);
+      });
+      return keysOf([...flags, ...files, ...(files.length > 0 ? entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text)) : [])]);
     },
   },
   {

@@ -187,7 +187,7 @@ const CASES = [
   },
   {
     // npm says "added 2 packages" the second time. The Fast-Path says 3 each time.
-    known: 'added count of a second npm ci on npm 10',
+    known: 'second npm ci over a workspace on npm 10',
     npm: [10],
     versions: ['10.8.0', '10.8.0'],
     packages: { b: { '1.0.0': {}, '2.0.0': {} } },
@@ -209,6 +209,20 @@ const CASES = [
     },
     files: { 'package.json': manifest({}) },
     steps: [step('install', set('dependencies', 'a', '1.0.0'))],
+  },
+  {
+    // npm's lockfile has an extraneous `d` below `c`, where `b`'s optional peer resolves to it. With
+    // `--omit=dev`, npm leaves the root's `d` out and npm-reflink installs it.
+    known: 284,
+    npm: [11, 12],
+    packages: {
+      a: { '1.0.0': { dependencies: { d: '^1.0.0' } } },
+      b: { '1.0.0': { peerDependencies: { d: '>=1.0.0' }, peerDependenciesMeta: { d: { optional: true } } } },
+      c: { '1.0.0': { dependencies: { b: '1.0.0' } } },
+      d: { '1.0.0': { peerDependencies: { c: '>=1.0.0' } }, '3.0.0-beta.1': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, devDependencies: { d: '3.0.0-beta.1' } }) },
+    steps: [step('ci --omit=dev')],
   },
   {
     // npm 10 warns that `b` 2.0.0 is deprecated, though it doesn't stay in `node_modules`.
