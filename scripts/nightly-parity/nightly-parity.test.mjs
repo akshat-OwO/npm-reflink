@@ -108,7 +108,7 @@ test('discards only what plain npm does not reproduce', () => {
   assert.equal(difference.intermittent, true);
 });
 
-test('tells failures of the network or npm itself from results', () => {
+test('tells failures of the network, the disk or npm itself from results', () => {
   const cases = [
     [1, 'npm error code E503\n', 'E503'],
     [1, 'npm ERR! code ECONNRESET\n', 'ECONNRESET'],
@@ -119,6 +119,8 @@ test('tells failures of the network or npm itself from results', () => {
     [1, 'npm error code ERESOLVE\n', null],
     [1, 'npm error code EINTEGRITY\n', null],
     [0, 'npm warn code E503\n', null],
+    [1, 'npm error code ENOSPC\n', 'ENOSPC'],
+    [0, 'npm-reflink fast-path internal error: write: No space left on device (os error 28)\n', 'No space left on device'],
   ];
   for (const [exit, stderr, expected] of cases) assert.equal(inconclusive({ exit, stderr }), expected, stderr);
 });

@@ -24,8 +24,14 @@ const INCONCLUSIVE = [
   /\b(Exit handler never called)\b/,
 ];
 
-/** Why a failed run says nothing about the project, or null when it does. */
+// npm can still exit 0 after this one: it drops an optional package it couldn't write, and
+// npm-reflink falls back.
+export const DISK_FULL = /\b(ENOSPC|EDQUOT|No space left on device|Disk quota exceeded)\b/i;
+
+/** Why a run says nothing about the project, or null when it does. */
 export function inconclusive(run) {
+  const full = DISK_FULL.exec(run.stderr);
+  if (full) return full[1];
   if (run.exit === 0) return null;
   for (const pattern of INCONCLUSIVE) {
     const match = pattern.exec(run.stderr);

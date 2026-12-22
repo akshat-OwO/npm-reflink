@@ -3,11 +3,10 @@
 // docs/agents/testing.md ("Nightly project parity") describes the method; `--help` the options.
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { compareRuns, inconclusive, installPath, settle } from './compare.mjs';
+import { compareRuns, DISK_FULL, inconclusive, installPath, settle } from './compare.mjs';
 import { CORPUS_FILE, readCorpus, selectProjects, shardOf } from './corpus.mjs';
 import { Sandbox } from './sandbox.mjs';
 
@@ -20,7 +19,7 @@ const HELP = `Usage: node scripts/nightly-parity/run.mjs [options]
   --bin <path>          npm-reflink binary. Default: target/release/npm-reflink.
   --shard <i>/<n>       Only shard i of n, counted from 1.
   --out <dir>           Results: one JSON file per project, and the full differences and output of
-                        installs that differ. Default: nightly-parity-results in the temp directory.
+                        installs that differ. Default: target/nightly-parity.
   --work-dir <dir>      New scratch directory on the filesystem to test. Deleted at the end.
                         Default: a directory next to --out.
   --corpus <file>       Default: scripts/nightly-parity/corpus.json.
@@ -44,18 +43,29 @@ const KEPT_DIFFERENCES = 25;
 
 class Skip extends Error {}
 
+/** The reason to skip, when `error` is one. A disk that fills up can fail any step in between. */
+function skipReason(error, sandbox) {
+  if (error instanceof Skip) return error.message;
+  const lowDisk = sandbox.lowDisk();
+  if (lowDisk) return lowDisk;
+  if (DISK_FULL.test(`${error.code} ${error.message}`)) return 'the disk is full';
+  throw error;
+}
+
 /** Runs one scenario on one side, again when npm ended without a verdict. */
 async function install(sandbox, project, scenario, side, { again = false, timeoutMs }) {
   // A repeated cold run gets its own empty cache and store, so later scenarios stay warm.
   const dir = again && scenario.cold ? `${side.dir}-again` : side.dir;
   for (let attempt = 1; ; attempt += 1) {
     if (scenario.cold) await sandbox.remove(dir);
+    const lowDisk = sandbox.lowDisk();
+    if (lowDisk) throw new Skip(lowDisk);
     const run = await sandbox.npm({ ...side, dir, debug: !again }, project, {
       ...scenario,
       timeoutMs,
       log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,
     });
-    const failure = inconclusive(run);
+    const failure = inconclusive(run) ?? sandbox.lowDisk();
     if (!failure) return run;
     if (attempt === TRIES) {
       throw new Skip(`no result from ${side.hook ? 'npm-reflink' : 'plain npm'}: ${failure}`);
@@ -132,8 +142,8 @@ async function compareProject(sandbox, project, { evidence, timeoutMs }) {
       throw new Skip('no package-lock.json at the pinned commit');
     }
   } catch (error) {
-    if (!(error instanceof Skip)) throw error;
-    return SCENARIOS.map(({ name }) => ({ scenario: name, status: 'skipped', reason: error.message }));
+    const reason = skipReason(error, sandbox);
+    return SCENARIOS.map(({ name }) => ({ scenario: name, status: 'skipped', reason }));
   }
   for (const scenario of SCENARIOS) {
     try {
@@ -141,8 +151,7 @@ async function compareProject(sandbox, project, { evidence, timeoutMs }) {
       if (differences.length > 0) saveEvidence(sandbox, evidence, scenario.name, differences);
       scenarios.push(result);
     } catch (error) {
-      if (!(error instanceof Skip)) throw error;
-      scenarios.push({ scenario: scenario.name, status: 'skipped', reason: error.message });
+      scenarios.push({ scenario: scenario.name, status: 'skipped', reason: skipReason(error, sandbox) });
     }
   }
   return scenarios;
@@ -171,7 +180,7 @@ async function main() {
       npm: { type: 'string' },
       bin: { type: 'string', default: path.join(REPO_ROOT, 'target', 'release', 'npm-reflink') },
       shard: { type: 'string', default: '1/1' },
-      out: { type: 'string', default: path.join(os.tmpdir(), 'nightly-parity-results') },
+      out: { type: 'string', default: path.join(REPO_ROOT, 'target', 'nightly-parity') },
       'work-dir': { type: 'string' },
       corpus: { type: 'string', default: CORPUS_FILE },
       timeout: { type: 'string', default: '600' },

@@ -16,6 +16,9 @@ import { fileURLToPath } from 'node:url';
 const E2E_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'e2e');
 const MANIFEST = path.join(E2E_DIR, 'tree-manifest.cjs');
 const INSTALL_NPM = path.join(E2E_DIR, 'install-npm.sh');
+// More than one install of the largest corpus project writes.
+const MIN_FREE_BYTES = 2 * 1024 ** 3;
+const MIN_FREE_INODES = 100_000;
 
 // Process groups that are running. They are detached, so a Ctrl-C doesn't reach them by itself.
 const running = new Set();
@@ -145,6 +148,18 @@ export class Sandbox {
       node: process.version,
       reflink: (await this.tool(this.bin, ['--version'])).trim(),
     };
+  }
+
+  /**
+   * Why the disk has too little room for an install, or null. npm's output doesn't always tell: on
+   * a full disk its error message can't be written either.
+   */
+  lowDisk() {
+    const { bavail, bsize, files, ffree } = fs.statfsSync(this.workDir);
+    if (bavail * bsize < MIN_FREE_BYTES) return 'less than 2 GiB of free disk space';
+    // Btrfs has no inode limit and reports 0 of 0.
+    if (files > 0 && ffree < MIN_FREE_INODES) return `less than ${MIN_FREE_INODES} free inodes`;
+    return null;
   }
 
   /** Deletes paths in the work directory, including read-only Store Entries. */
