@@ -68,6 +68,8 @@ fn recovery_never_follows_a_symlink_out_of_the_project() {
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(&outside, &link).unwrap();
         write(project.join(format!("node_modules{LOCK_MARKER}")));
+        let aside = project.join(format!("node_modules.npm-reflink-old-{pid}-2"));
+        let cache = write(aside.join(".cache/data"));
         let before = fs::metadata(&external).unwrap().modified().unwrap();
 
         recover(&project, &nested, true);
@@ -76,6 +78,15 @@ fn recovery_never_follows_a_symlink_out_of_the_project() {
             assert!(entry.exists(), "{label}: {} is gone", entry.display());
         }
         assert!(outside.join("@empty").exists(), "{label}");
+        assert!(
+            !outside.join(".cache").exists(),
+            "{label}: the user's entries left the project"
+        );
+        let restored = project.join("node_modules/.cache/data");
+        assert!(
+            cache.exists() || (label != "root" && restored.exists()),
+            "{label}: the user's entries are gone"
+        );
         assert_eq!(
             fs::metadata(&external).unwrap().modified().unwrap(),
             before,
