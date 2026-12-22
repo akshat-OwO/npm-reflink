@@ -252,6 +252,118 @@ fn an_invalid_transitive_peer_goes_to_npm_resolver() {
 }
 
 #[test]
+fn an_unsupported_override_is_not_also_reported_as_an_invalid_dependency() {
+    let dir = TempDir::new().unwrap();
+    let deps = json!({"mid": "1.0.0"});
+    write_json(
+        &dir.path().join("package.json"),
+        &json!({"name": "root", "version": "1.0.0", "dependencies": deps, "overrides": {"leaf": "github:owner/leaf"}}),
+    );
+    write_json(
+        &dir.path().join("package-lock.json"),
+        &json!({
+            "lockfileVersion": 3, "name": "root", "requires": true, "version": "1.0.0",
+            "packages": {
+                "": {"name": "root", "version": "1.0.0", "dependencies": deps},
+                "node_modules/leaf": reg_entry("leaf", "2.0.0"),
+                "node_modules/mid": reg_entry_extra("mid", "1.0.0", j(r#"{"dependencies":{"leaf":"^1.0.0"}}"#)),
+            }
+        }),
+    );
+    let (_install, rt) = npm_runtime_with_version("12.2.3");
+    let reasons = eval_all(dir.path(), &["ci"], Some(&rt));
+    assert!(
+        matches!(&reasons[..], [IneligibleReason::UnsupportedOverride { .. }]),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn a_missing_dependency_goes_to_npm_when_the_running_npm_adds_it() {
+    let checks_valid_edges = "if (!edge.valid) {";
+    let checks_targets = "if ((!edge.to && edge.type !== 'peerOptional') || !edge.valid) {";
+    let missing = [
+        ("dependencies", json!({"dependencies": {"leaf": "1.0.0"}})),
+        (
+            "optionalDependencies",
+            json!({"optionalDependencies": {"leaf": "1.0.0"}}),
+        ),
+        (
+            "optional peerDependencies",
+            json!({"peerDependencies": {"leaf": "1.0.0"}, "peerDependenciesMeta": {"leaf": {"optional": true}}}),
+        ),
+    ];
+    for (npm, init_tree, adds_optional) in [
+        ("10.8.0", None, false),
+        ("11.6.1", None, false),
+        ("11.6.2", None, true),
+        ("12.2.3", None, true),
+        ("11.6.1", Some(checks_targets), true),
+        ("12.2.3", Some(checks_valid_edges), false),
+    ] {
+        let (_install, rt) = npm_runtime_with_version(npm);
+        if let Some(condition) = init_tree {
+            let arborist = rt
+                .npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist");
+            fs::create_dir_all(&arborist).unwrap();
+            fs::write(
+                arborist.join("build-ideal-tree.js"),
+                format!(
+                    "  async #initTree () {{\n    {condition}\n    }}\n  }}\n\n  \
+                     #problemEdges (node) {{\n    if (!edge.to) {{\n    }}\n  }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        for (kind, fields) in &missing {
+            let dir = TempDir::new().unwrap();
+            let root =
+                json!({"name": "root", "version": "1.0.0", "dependencies": {"mid": "1.0.0"}});
+            write_json(&dir.path().join("package.json"), &root);
+            write_json(
+                &dir.path().join("package-lock.json"),
+                &json!({
+                    "lockfileVersion": 3, "name": "root", "requires": true, "version": "1.0.0",
+                    "packages": {
+                        "": root,
+                        "node_modules/host": reg_entry_extra("host", "1.0.0", fields.clone()),
+                        "node_modules/mid": reg_entry_extra("mid", "1.0.0", j(r#"{"dependencies":{"host":"1.0.0"}}"#)),
+                    }
+                }),
+            );
+            let adds = match *kind {
+                "dependencies" => true,
+                "optionalDependencies" => adds_optional,
+                _ => false,
+            };
+            for argv in [
+                &["ci"][..],
+                &["install"],
+                &["ci", "--omit=optional"],
+                &["ci", "--legacy-peer-deps"],
+            ] {
+                let decision =
+                    eval_dir_rt(dir.path(), argv, linux_glibc(), &empty_env(), Some(&rt));
+                let case = format!("npm {npm} {init_tree:?}, {kind}, {argv:?}: {decision:?}");
+                if adds {
+                    assert!(
+                        matches!(
+                            &decision,
+                            Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { path, .. })
+                                if path == "node_modules/host"
+                        ),
+                        "{case}"
+                    );
+                } else {
+                    assert!(decision.is_eligible(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_invalid_optional_peer_of_the_root_is_a_problem_unless_npm_ci_skips_it() {
     let root = j(
         r#"{"name":"root","version":"1.0.0","dependencies":{"kind-of":"6.0.3"},"peerDependencies":{"is-number":"^6.0.0"},"peerDependenciesMeta":{"is-number":{"optional":true}}}"#,

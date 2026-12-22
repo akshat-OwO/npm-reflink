@@ -1,6 +1,7 @@
 mod flags;
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
 };
 
@@ -8,12 +9,16 @@ pub(crate) use flags::{DepFlags, calc_dep_flags};
 
 use crate::{
     eligibility::{
-        RawEdge, edge_specs, is_top_node, normalize_relpath, parent_resolve_dir,
-        resolve_link_target, resolve_raw_dep_location,
+        LockfileGraph, MissingDependency, RawEdge, edge_specs, is_top_node, normalize_relpath,
+        parent_resolve_dir, resolve_link_target, resolve_raw_dep_location,
     },
     extraneous::PeerOptionalRule,
     lockfile::{BundleDependencies, LockfilePackage},
+    npm_semver::plainly_satisfies,
+    overrides::registry_spec_valid,
 };
+
+const UNRESOLVED: &str = "no lockfile entry resolves it";
 
 type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 
@@ -59,10 +64,7 @@ fn edge_problem<'a>(
 ) -> (Option<String>, Option<&'a str>) {
     let peer_optional = peer == Some(true);
     let Some(raw_target) = resolve_raw_dep_location(packages, from, name) else {
-        return (
-            (!peer_optional).then(|| "no lockfile entry resolves it".to_owned()),
-            None,
-        );
+        return ((!peer_optional).then(|| UNRESOLVED.to_owned()), None);
     };
     let Some(raw_entry) = packages.get(raw_target) else {
         return (None, None);
@@ -84,7 +86,7 @@ fn edge_problem<'a>(
     let verdict = if overrides {
         Some(true)
     } else {
-        crate::overrides::registry_spec_valid(target, target_entry, spec)
+        registry_spec_valid(target, target_entry, spec)
     };
     let valid = !peer_local && verdict.unwrap_or(peer.is_none());
     if valid || (peer_optional && trusts_peer_optional()) {
@@ -109,12 +111,15 @@ fn edge_problem<'a>(
 
 pub(crate) fn first_problem_edge(
     packages: &Packages<'_>,
-    raw_edges: &[Vec<RawEdge<'_>>],
+    graph: &LockfileGraph<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
-    overridden: &crate::overrides::OverriddenEdges,
+    verified_overrides: Option<&crate::overrides::OverriddenEdges>,
     trusts_peer_optional: &mut dyn FnMut() -> bool,
+    adds_missing_optional: &dyn Fn() -> bool,
 ) -> Option<ProblemEdge> {
+    let unverified = crate::overrides::OverriddenEdges::new();
+    let overridden = verified_overrides.unwrap_or(&unverified);
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     visited.insert("");
     for path in workspace_paths {
@@ -171,11 +176,35 @@ pub(crate) fn first_problem_edge(
             }
         }
     }
+
+    let mut reached: Option<Vec<bool>> = None;
+    if verified_overrides.is_some()
+        && let Some(edge) =
+            first_invalid_dependency(packages, graph, &visited, overridden, &mut reached)
+    {
+        keep(&mut found, edge);
+    }
+    if let Some(dependency) = first_missing_dependency(
+        packages,
+        graph,
+        &visited,
+        adds_missing_optional,
+        &mut reached,
+    ) {
+        keep(
+            &mut found,
+            ProblemEdge {
+                from: dependency.location.to_owned(),
+                name: dependency.name.to_owned(),
+                spec: dependency.spec.to_owned(),
+                detail: UNRESOLVED.to_owned(),
+            },
+        );
+    }
     if legacy_peer_deps {
         return found;
     }
 
-    let mut reached: Option<Vec<bool>> = None;
     for (i, (loc, entry)) in packages.iter().enumerate() {
         let loc = loc.as_ref();
         if entry.link || entry.peer_dependencies.is_empty() || visited.contains(loc) {
@@ -205,8 +234,7 @@ pub(crate) fn first_problem_edge(
             ) else {
                 continue;
             };
-            let reached = reached.get_or_insert_with(|| init_tree_walk(packages, raw_edges));
-            if !reached.get(i).copied().unwrap_or(false) {
+            if !npm_reaches(packages, graph, i, &mut reached) {
                 break;
             }
             keep(
@@ -222,6 +250,86 @@ pub(crate) fn first_problem_edge(
         }
     }
     found
+}
+
+fn first_missing_dependency<'g>(
+    packages: &Packages<'_>,
+    graph: &'g LockfileGraph<'_>,
+    checked: &BTreeSet<&str>,
+    adds_missing_optional: &dyn Fn() -> bool,
+    reached: &mut Option<Vec<bool>>,
+) -> Option<&'g MissingDependency<'g>> {
+    let adds_optional = OnceCell::new();
+    graph.missing.iter().find(|dependency| {
+        !checked.contains(dependency.location)
+            && (!dependency.optional || *adds_optional.get_or_init(adds_missing_optional))
+            && !packages
+                .get(dependency.location)
+                .is_some_and(|entry| bundles(entry, dependency.name))
+            && npm_reaches(packages, graph, dependency.from, reached)
+    })
+}
+
+fn first_invalid_dependency(
+    packages: &Packages<'_>,
+    graph: &LockfileGraph<'_>,
+    checked: &BTreeSet<&str>,
+    overridden: &crate::overrides::OverriddenEdges,
+    reached: &mut Option<Vec<bool>>,
+) -> Option<ProblemEdge> {
+    let entries: Vec<&LockfilePackage<'_>> = packages.values().collect();
+    let locations: Vec<&str> = packages.keys().map(AsRef::as_ref).collect();
+    for ((from, &location), edges) in locations.iter().enumerate().zip(&graph.raw_edges) {
+        for edge in edges.iter().filter(|edge| !edge.peer) {
+            let target = entries[edge.to];
+            let in_range = target
+                .version
+                .as_deref()
+                .is_some_and(|version| plainly_satisfies(version, edge.spec));
+            if in_range || checked.contains(location) || bundles(entries[from], edge.name) {
+                continue;
+            }
+            let in_range = !target.link
+                && registry_spec_valid(locations[edge.to], target, edge.spec) != Some(false);
+            if in_range {
+                continue;
+            }
+            let (Some(detail), _) = edge_problem(
+                packages,
+                location,
+                false,
+                edge.name,
+                edge.spec,
+                None,
+                overridden,
+                &mut || false,
+            ) else {
+                continue;
+            };
+            if !npm_reaches(packages, graph, from, reached) {
+                break;
+            }
+            return Some(ProblemEdge {
+                from: location.to_owned(),
+                name: edge.name.to_owned(),
+                spec: edge.spec.to_owned(),
+                detail,
+            });
+        }
+    }
+    None
+}
+
+fn npm_reaches(
+    packages: &Packages<'_>,
+    graph: &LockfileGraph<'_>,
+    from: usize,
+    reached: &mut Option<Vec<bool>>,
+) -> bool {
+    reached
+        .get_or_insert_with(|| init_tree_walk(packages, &graph.raw_edges))
+        .get(from)
+        .is_some_and(|&reached| reached)
 }
 
 fn keep(found: &mut Option<ProblemEdge>, edge: ProblemEdge) {

@@ -216,6 +216,17 @@ impl NpmConfig {
             .map(|version| version >= (11, 11, 1))
     }
 
+    pub(crate) fn adds_missing_optional(&self) -> Option<bool> {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.adds_missing_optional(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(adds_missing_optional_since),
+        }
+    }
+
     pub(crate) fn node_constructor_normalizes_bin(&self) -> Option<bool> {
         if let Some(runtime) = self.runtime_probe() {
             return runtime.node_constructor_normalizes_bin();
