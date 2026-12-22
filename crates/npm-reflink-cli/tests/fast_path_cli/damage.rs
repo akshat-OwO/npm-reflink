@@ -370,9 +370,13 @@ fn an_entry_too_damaged_to_install_is_repaired_after_the_failed_run() {
     std::os::unix::fs::symlink("nowhere", entry.join("dangling")).unwrap();
 
     let project = sandbox.project();
+    let clones_whole_folders = entry.starts_with(sandbox.store.path().join("v2/writable-packages"));
     let failed = sandbox.fast_path(&project, &[]).output().unwrap();
-    assert!(!failed.status.success());
-    assert!(!project.path().join("node_modules").exists());
+    assert_eq!(failed.status.success(), clones_whole_folders);
+    assert_eq!(
+        project.path().join("node_modules").exists(),
+        clones_whole_folders
+    );
 
     let (after, answer) = sandbox.install(&[]);
     assert_eq!(answer["status"], "done", "{answer}");
