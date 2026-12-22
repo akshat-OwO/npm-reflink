@@ -17,8 +17,23 @@ Open a new shell after either command.
 
 - By default, `enable` edits your login shell's profile and every other shell profile that already exists.
 - `--shell zsh|bash|fish` picks the shells. Repeat it for more than one.
-- `--print` prints the snippet and writes nothing. Use it to set `NODE_OPTIONS` for an IDE or CI.
+- The block `enable` adds loads the hook only if `~/.npm-reflink/hook.cjs` exists. After an upgrade from 0.6.0 or earlier, run `enable` again to add this check to your profiles.
+- `--print` prints the block and writes nothing, not even the hook file. To set up [an IDE or CI](#ides-and-ci), use `npm-reflink hook path`.
 - `enable` records the binary's path in the hook. Run it again after you move or reinstall the binary.
+
+If Node stops with `Cannot find module '…/.npm-reflink/hook.cjs'`, run `unset NODE_OPTIONS` in that shell. [Install](install.md#node-stops-with-cannot-find-module) has the full fix, and the steps to [uninstall](install.md#uninstall).
+
+### IDEs and CI
+
+An IDE or CI job that doesn't read your shell profile needs `NODE_OPTIONS` set in its own settings. `npm-reflink hook path` writes the hook and prints its path. In GitHub Actions, for example:
+
+```sh
+echo "NODE_OPTIONS=--require $(npm-reflink hook path)" >> "$GITHUB_ENV"
+```
+
+If the path contains a space, put double quotes around it inside the value: `--require "/home/my user/.npm-reflink/hook.cjs"`.
+
+A fixed value can't check that the file exists. If the hook is missing, every Node process there stops with `Cannot find module`. In CI, run `npm-reflink hook path` in each job before you set the variable. In an IDE, remove the variable before you delete `~/.npm-reflink`.
 
 ## Commands
 

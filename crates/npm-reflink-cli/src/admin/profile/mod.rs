@@ -67,23 +67,27 @@ fn block(shell: Shell, hook: &Path, created: bool) -> String {
     };
     match shell {
         Shell::Zsh | Shell::Bash => {
+            let file = sh_quote(&hook.to_string_lossy());
             let pattern = sh_quote(&format!(" {fragment} "));
             let value = sh_quote(&fragment);
             format!(
                 "{BLOCK_START}\n{BLOCK_NOTE}\n{created}\
-                 case \" ${{NODE_OPTIONS-}} \" in\n  \
-                 *{pattern}*) ;;\n  \
-                 *) export NODE_OPTIONS=\"${{NODE_OPTIONS:+$NODE_OPTIONS }}\"{value} ;;\n\
-                 esac\n{BLOCK_END}\n"
+                 if [ -f {file} ]; then\n  \
+                 case \" ${{NODE_OPTIONS-}} \" in\n    \
+                 *{pattern}*) ;;\n    \
+                 *) export NODE_OPTIONS=\"${{NODE_OPTIONS:+$NODE_OPTIONS }}\"{value} ;;\n  \
+                 esac\n\
+                 fi\n{BLOCK_END}\n"
             )
         }
         Shell::Fish => {
+            let file = fish_quote(&hook.to_string_lossy());
             let needle = fish_quote(&format!(" {fragment} "));
             let suffix = fish_quote(&format!(" {fragment}"));
             let value = fish_quote(&fragment);
             format!(
                 "{BLOCK_START}\n{BLOCK_NOTE}\n{created}\
-                 if not string replace -q -- {needle} '' \" $NODE_OPTIONS \"\n    \
+                 if test -f {file}; and not string replace -q -- {needle} '' \" $NODE_OPTIONS \"\n    \
                  if test -n \"$NODE_OPTIONS\"\n        \
                  set -gx NODE_OPTIONS \"$NODE_OPTIONS\"{suffix}\n    \
                  else\n        \
