@@ -69,6 +69,19 @@ pub(super) fn parse_bool_value(
     }
 }
 
+pub(super) fn is_truthy_in_npm(val: &IniValue, env: &BTreeMap<String, String>) -> bool {
+    match val {
+        IniValue::Bool(b) => *b,
+        IniValue::Null => false,
+        IniValue::String(s) => match s.trim() {
+            "" => true,
+            "false" | "null" | "undefined" => false,
+            raw => !env_replace(raw, env).is_empty(),
+        },
+        IniValue::Object | IniValue::Array(_) | IniValue::IrregularArray => true,
+    }
+}
+
 pub(super) fn parse_nullable_bool_value(
     val: &IniValue,
     env: &BTreeMap<String, String>,

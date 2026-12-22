@@ -100,17 +100,8 @@ pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
             ) && !node.in_bundle
         })
         .filter_map(|node| {
-            let message = plan
-                .deprecations
-                .get(plan.source_lockfile_path(&node.path))?;
-            let id = match &node.version {
-                Some(version) => format!("{}@{version}", node.name),
-                None => "undefined".to_owned(),
-            };
-            Some(Deprecation {
-                id,
-                message: message.clone(),
-            })
+            let entry = plan.source_lockfile_path(&node.path);
+            plan.deprecations.get(entry).cloned()
         })
         .collect()
 }

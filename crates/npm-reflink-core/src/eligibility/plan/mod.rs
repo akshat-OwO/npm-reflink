@@ -95,7 +95,7 @@ pub struct Plan {
     #[serde(skip)]
     pub inert: BTreeSet<String>,
     #[serde(skip)]
-    pub deprecations: BTreeMap<String, String>,
+    pub deprecations: BTreeMap<String, crate::fast_path::Deprecation>,
     #[serde(skip)]
     pub funding: FundingCount,
     #[serde(skip)]

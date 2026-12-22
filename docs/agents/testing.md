@@ -129,6 +129,27 @@ The `npm` on `PATH` may be a toolchain shim (corepack, volta, a version manager)
 
 `npm-reflink doctor --parity` applies the rules of `scripts/e2e/compare-trees.cjs` in Rust (`admin/parity/compare.rs`). Change both together: `verdicts_match_the_script_ci_compares_trees_with` compares their verdicts.
 
+## Nightly project parity
+
+`.github/workflows/nightly-parity.yml` installs about 300 public projects with plain npm and with npm-reflink every night and compares the results. `scripts/nightly-parity/corpus.json` pins each project to a commit and names the traits it is there for, such as `git-dependencies` or `peer-conflicts`. Reproduce a difference, or check a change against one project or one trait, with:
+
+```bash
+cargo build --release -p npm-reflink-cli
+node scripts/nightly-parity/run.mjs --npm 10.9.11 --project markedjs/marked
+```
+
+- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile. Each install starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
+- **What it compares:** the whole checkout with contents, modes and links, both lockfiles, the exit code, and npm's output without times, cache paths and the hook's debug lines. It ignores the order of neighbouring deprecation warnings and of neighbouring `EBADENGINE` warnings, which plain npm changes from run to run.
+- **What counts as a difference:** when something differs, both sides run again. A difference plain npm doesn't reproduce itself is discarded. Its repeat asks the registry for fresh metadata, so a version published during the run is discarded too. One the second npm-reflink run doesn't show is reported as intermittent, since a race in the hook is a bug too. The first npm-reflink run sets `NPM_REFLINK_DEBUG` to learn the path, and the second doesn't, so debug output is never reported.
+- **What is skipped:** a project it can't fetch, and an install that still ends in a registry failure, a network failure, a full disk or an npm crash after three tries. Skipped is never counted as passed.
+- **Third-party code never runs.** `--ignore-scripts` isn't enough: npm 10 still runs a Git dependency's `prepare` script. The harness also points `script-shell` at a shell that does nothing and builds every process's environment from nothing. Keep both when you change `sandbox.mjs`.
+- **The harness must not change stored files.** Checkouts hold hardlinks to the Package Store, so a recursive `chmod` on one changes what later installs start from. That once made a correct install look wrong. The run stops when a stored file's mode, owner, size or mtime changes between two installs.
+- **It passes `--no-audit --no-fund`,** so it can't see differences in npm's audit and funding summary.
+
+The run's summary shows which path every install took and why any fell back. A full run on `main` keeps one issue up to date with every open difference and closes it when none is left. A difference leaves the list only when the same project matches again on the same npm major. File each cause as its own issue, reduced to a minimal reproduction.
+
+To add a project, append its repository, full commit SHA, path and traits to `corpus.json`. Pick one with something the corpus lacks.
+
 ## The nightly run against npm releases
 
 `.github/workflows/nightly-npm.yml` runs the workspace tests and `scripts/e2e/parity.sh` on Linux and macOS every night, so a new npm release fails there before a user finds it. `scripts/nightly-npm/nightly-npm.mjs` picks the versions and reports the result.

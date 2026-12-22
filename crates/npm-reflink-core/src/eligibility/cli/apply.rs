@@ -129,6 +129,7 @@ fn apply_cli_flag_body<'a>(
         }
         "--no-audit" => {
             reject_eq_val(flag, eq_val)?;
+            state.layer.audit = Some(false);
         }
         "--audit" => {
             let val = parse_cli_bool(flag, eq_val, true)?;
@@ -137,6 +138,7 @@ fn apply_cli_flag_body<'a>(
                     flag: arg.to_owned(),
                 });
             }
+            state.layer.audit = Some(false);
         }
         "--no-fund" => {
             reject_eq_val(flag, eq_val)?;

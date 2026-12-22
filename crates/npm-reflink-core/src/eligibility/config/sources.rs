@@ -33,9 +33,10 @@ pub(in crate::eligibility) fn parse_npmrc_layer(
     layer
 }
 
-const OBJECT_AS_TRUE_KEYS: [&str; 30] = [
+const OBJECT_AS_TRUE_KEYS: [&str; 31] = [
     "allow-scripts-pending",
     "allow-scripts-pin",
+    "audit",
     "bin-links",
     "color",
     "dangerously-allow-all-scripts",
@@ -66,28 +67,39 @@ const OBJECT_AS_TRUE_KEYS: [&str; 30] = [
     "workspaces",
 ];
 
-const ENV_ALIAS_SENSITIVE_KEYS: [&str; 2] = ["legacy-peer-deps", "strict-npmrc"];
+const ENV_ALIAS_SENSITIVE_KEYS: [&str; 3] = ["audit", "legacy-peer-deps", "strict-npmrc"];
 
-const STRICT_NPMRC_ENV_WINNER: &str = "npm-reflink=strict-npmrc";
+const LAST_ENV_ALIAS_MARKERS: [(&str, &str); 2] = [
+    ("audit", "npm-reflink=audit"),
+    ("strict-npmrc", "npm-reflink=strict-npmrc"),
+];
+
+fn last_env_alias_marker(key: &str) -> Option<&'static str> {
+    LAST_ENV_ALIAS_MARKERS
+        .iter()
+        .find(|(ordered, _)| *ordered == key)
+        .map(|(_, marker)| *marker)
+}
 
 pub fn collect_env(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    let mut strict_npmrc: Option<String> = None;
-    let mut conflict = false;
+    let mut last_aliases: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut conflicts: BTreeSet<&'static str> = BTreeSet::new();
     for (key, value) in vars {
         if !value.is_empty()
             && let Some(rest) = strip_prefix_ignore_ascii_case(&key, "npm_config_")
-            && env_config_key(rest) == "strict-npmrc"
+            && let Some(marker) = last_env_alias_marker(&env_config_key(rest))
+            && let Some(previous) = last_aliases.insert(marker, value.clone())
+            && previous.trim() != value.trim()
         {
-            conflict |= strict_npmrc
-                .as_deref()
-                .is_some_and(|prev| prev.trim() != value.trim());
-            strict_npmrc = Some(value.clone());
+            conflicts.insert(marker);
         }
         env.insert(key, value);
     }
-    if conflict && let Some(value) = strict_npmrc {
-        env.insert(STRICT_NPMRC_ENV_WINNER.to_owned(), value);
+    for (marker, value) in last_aliases {
+        if conflicts.contains(marker) {
+            env.insert(marker.to_owned(), value);
+        }
     }
     env
 }
@@ -149,9 +161,9 @@ pub(super) fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
         let Some((first, rest)) = values.split_first() else {
             continue;
         };
-        let winner = (key == "strict-npmrc" && !expanded_alias)
-            .then(|| env.get(STRICT_NPMRC_ENV_WINNER))
-            .flatten();
+        let winner = last_env_alias_marker(key)
+            .filter(|_| !expanded_alias)
+            .and_then(|marker| env.get(marker));
         let value = match winner {
             _ if rest.iter().all(|v| v.trim() == first.trim()) => {
                 parse_bool_value(&IniValue::String(first.clone()), env)
@@ -165,6 +177,7 @@ pub(super) fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
             },
         };
         match key {
+            "audit" => layer.audit = Some(!matches!(value, ConfigValue::Valid(false))),
             "legacy-peer-deps" => layer.legacy_peer_deps = Some(value),
             "strict-npmrc" => layer.strict_npmrc = Some(value),
             _ => {}
