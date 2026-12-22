@@ -182,7 +182,7 @@ fn handle_line(
 }
 
 fn note_store_checks(store: &Store, response: &mut Value) {
-    let repaired = store.take_repairs();
+    let repaired = store.take_repairs(&std::env::current_dir().unwrap_or_default());
     if !repaired.is_empty() {
         response["repaired"] = json!(repaired);
     }

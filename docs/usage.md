@@ -54,16 +54,17 @@ It refuses projects with workspaces or `file:` and `link:` dependencies, because
 
 ## Damaged packages in the store
 
-An install checks each package it takes from the Package Store. If a file is missing, extra, truncated or edited, npm-reflink throws that copy away and builds the package again from npm's cache, or downloads it. Nothing for you to do. The install prints a warning, like npm does for a corrupted tarball in its own cache:
+npm-reflink checks the packages an install took from the Package Store after npm exits. If a file is missing, extra, truncated or edited, it throws that copy away and builds the package again from npm's cache, or the next install downloads it. The next install says so, as npm does for a corrupted tarball in its own cache:
 
 ```text
-npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `index.js` changed size
+npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `index.js` changed size. The last install in /home/me/app used it, so run `npm ci` there
 ```
 
+- Run `npm ci` in the project the warning names. Its `node_modules` has the damaged file.
+- Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
 - `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
-- Where packages are hardlinked, a `node_modules` installed before the repair still holds the damaged file. Run `npm ci` in those projects.
 
-[How the check works](how-it-works.md#checking-store-entries) says what it doesn't cover.
+[Checking Store Entries](how-it-works.md#checking-store-entries) says what the check doesn't cover.
 
 ## Find out why an install falls back
 

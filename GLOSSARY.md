@@ -41,16 +41,16 @@ An unpacked package directory inside the Package Store, uniquely identified by i
 _Avoid_: cached package, store folder, package blob
 
 **Entry Record**:
-What a Store Entry must contain, kept beside it as `<entry>.record`: every path with its type, size, mode, mtime and content hash ([ADR 0012](docs/adr/0012-check-store-entries-against-a-record.md)). An install compares the entry with it before it uses the entry.
+What a Store Entry must contain, kept beside it as `<entry>.record`: every path with its type, size, mode, mtime and content hash ([ADR 0012](docs/adr/0012-check-store-entries-against-a-record.md)).
 _Avoid_: manifest, checksum file, entry metadata
 
-**Repair**:
-Setting a damaged Store Entry aside so that this install, or the next one that needs it, builds it again from npm's cache, the registry, or the dependency's own scripts.
-_Avoid_: heal, restore, fix-up
+**Entry Check**:
+Comparing a Store Entry with its Entry Record by `stat`, and by content hash where `stat` differs. After a Fast-Path Install it runs in a detached process once npm has exited. The Extract Hook does it before it uses the entry.
+_Avoid_: verification, scan, audit
 
-**Settling**:
-Giving a Store Entry that has no Entry Record one after npm exits, by comparing the entry with its tarball in npm's cache.
-_Avoid_: backfill, adoption, reindexing
+**Repair**:
+Setting a damaged Store Entry aside, so that it is built again from npm's cache, the registry, or the dependency's own scripts.
+_Avoid_: heal, restore, fix-up
 
 **Integrity Memo**:
 The record in the Package Store (`<store>/v2/integrity`) of SHA-512 integrities that npm verified for lockfile entries that have no `integrity` or only a `sha1-` one, keyed by the tarball URL npm fetches, the packument URL and version, or the SHA-1.

@@ -239,3 +239,41 @@ fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache()
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_entry_check_waits_for_npm_to_exit() {
+    use std::{io::Write as _, process::Stdio};
+
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    let entry = sandbox.entry();
+    unlock(&entry.join("index.js"));
+    fs::write(entry.join("index.js"), "").unwrap();
+
+    let mut npm = Command::new("sleep").arg("600").spawn().unwrap();
+    let mut check = Command::new(bin_path())
+        .args(["check-entries", "--project", "/app", "--store-dir"])
+        .arg(sandbox.store.path())
+        .arg("--cacache-dir")
+        .arg(sandbox.scratch.path().join("no-cache"))
+        .args(["--after-pid", &npm.id().to_string()])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let kind = entry.ancestors().nth(2).unwrap().file_name().unwrap();
+    writeln!(
+        check.stdin.take().unwrap(),
+        "{} {}",
+        kind.to_str().unwrap(),
+        sandbox.integrity.to_sri()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let waited = entry.exists() && check.try_wait().unwrap().is_none();
+    npm.kill().unwrap();
+    npm.wait().unwrap();
+    assert!(check.wait().unwrap().success());
+    assert!(waited, "the check ran while npm was still running");
+    assert!(!entry.exists());
+}

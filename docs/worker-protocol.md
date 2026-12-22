@@ -15,8 +15,8 @@ Every request carries an `id`, which the response echoes. Any failure answers `{
 
 Any response can also carry these fields:
 
-- `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size"}]` lists the damaged Store Entries the worker set aside since its last response. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry.
-- `"settles":true` says the worker used a Store Entry without an Entry Record. The worker settles those entries after stdin closes, so the hook doesn't kill it when npm exits.
+- `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size"}]` lists the damaged Store Entries the worker set aside since its last response. The first response also lists those an Entry Check found after an earlier install, each with the `"project"` that used it. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry.
+- `"checksEntries":true` says the worker used a Store Entry without an Entry Record. The worker checks those entries after stdin closes, so the hook doesn't kill it when npm exits.
 
 `umask` is npm's `umask` config (pacote's `opts.umask`): a non-negative integer that defaults to `0` when absent. Only its permission bits (`& 0o777`) count, because pacote applies it as `mode & ~umask`.
 
@@ -140,9 +140,11 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 
 `npm-reflink ingest-stream --integrity <sri> [--store-dir <dir>]` is a one-shot command, not a worker op. The hook pipes pacote's download into its stdin. It unpacks the tarball into the Package Store while it downloads and prints one JSON line: `{"ok":true,"ingested":"streamed"|"present"}` or `{"ok":false,"error":"…"}`. Nothing is published unless the whole tarball's SHA-512 matches.
 
-## `settle-store`
+## `check-entries`
 
-`npm-reflink settle-store --store-dir <dir> --cacache-dir <dir> [--after-pid <pid>]` is a one-shot command, not a worker op. A Fast-Path Install that used Store Entries without an Entry Record starts it in its own process group and lists the entries on its stdin, one `<directory under v2> <sri>` per line. It waits until the process `--after-pid` names (npm) has exited, for up to an hour, and then settles each entry. It takes `<store>/v2/settle.lock` first, and does nothing while another process holds it.
+`npm-reflink check-entries --store-dir <dir> --cacache-dir <dir> --project <dir> [--after-pid <pid>]` is a one-shot command, not a worker op. A Fast-Path Install starts it in its own process group and lists the Store Entries it used on its stdin, one `<directory under v2> <sri>` per line. It waits until the process `--after-pid` names (npm) has exited, for up to an hour. Then it takes `<store>/v2/check.lock`, so one check runs at a time, and checks each entry.
+
+What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notices` with the project. The next install that opens the store takes the notices and prints them. Both files hold one JSON object per line.
 
 ## Fast-Path session lines
 
@@ -165,5 +167,6 @@ These environment variables exist for tests. Only debug builds read them. Releas
 | `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS` | `fast-path --prefetch-session`, `fast-path --resolved-lockfile-stdin` | Once the hook let the run publish, sleeps before its first swap. |
 | `NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS` | `fast-path --resolved-lockfile-stdin` | Once the run staged its packages, sleeps before it asks the hook to publish. |
 | `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` | `worker` (`build-extract`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped`. When the restore reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
+| `NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK` | `fast-path` | When set, the run waits for its `check-entries` process, which then doesn't wait for npm. |
 
 The `fast-path` delays let a test hold a session at one step past the hook's timeout. Each delay that applies is logged on stderr as `[npm-reflink] test delay: <var>=<ms>`, so a test can check that it held the session.

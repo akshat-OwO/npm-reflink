@@ -19,7 +19,7 @@ impl Store {
             return Ok(());
         };
         if self.entry_record(integrity, kind) == RecordState::Absent {
-            return self.settle_entry(&entry, tarball());
+            return self.record_unrecorded(&entry, tarball());
         }
         if self.sound(entry).is_none()
             && let Some(unpack) = tarball()
@@ -29,7 +29,7 @@ impl Store {
         Ok(())
     }
 
-    fn settle_entry(
+    fn record_unrecorded(
         &self,
         entry: &StoreEntry,
         unpack: Option<impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>>,
@@ -43,7 +43,7 @@ impl Store {
             source,
         };
         if let Some(unpack) = unpack
-            && self.settle_against(entry, unpack)?
+            && self.compare_with_tarball(entry, unpack)?
         {
             return Ok(());
         }
@@ -61,7 +61,7 @@ impl Store {
             .map_err(record_err)
     }
 
-    fn settle_against(
+    fn compare_with_tarball(
         &self,
         entry: &StoreEntry,
         unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,

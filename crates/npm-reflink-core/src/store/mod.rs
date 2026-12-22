@@ -214,7 +214,7 @@ pub use record::{
     Provenance, RecordState, RecordedNode, RecordedPath,
 };
 
-mod settle;
+mod entry_check;
 
 mod repair;
 use repair::Checks;

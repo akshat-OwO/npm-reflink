@@ -98,7 +98,7 @@ fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not(
 
         let store = open(&dir, kind);
         assert!(store.lookup_sound(&INTEGRITY).is_some(), "{case}");
-        assert!(store.take_repairs().is_empty(), "{case}");
+        assert!(store.take_repairs(Path::new("/app")).is_empty(), "{case}");
         let refreshed = lib_mtime(&store, kind);
         assert_ne!(refreshed, recorded, "{case}");
         assert_eq!(
@@ -114,7 +114,7 @@ fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not(
         fs::write(&file, "module.exports = 2;\n").unwrap();
         let store = open(&dir, kind);
         assert!(store.lookup_sound(&INTEGRITY).is_none(), "{case}");
-        let repairs = store.take_repairs();
+        let repairs = store.take_repairs(Path::new("/app"));
         assert_eq!(repairs.len(), 1, "{case}");
         assert_eq!(repairs[0].package.as_deref(), Some("demo@1.0.0"), "{case}");
         assert_eq!(
@@ -177,7 +177,7 @@ fn an_entry_whose_record_is_torn_is_not_trusted() {
         fs::write(store.entry_record_path(&INTEGRITY, kind), "").unwrap();
         let store = open(&dir, kind);
         assert!(store.lookup_sound(&INTEGRITY).is_none(), "{case}");
-        assert_eq!(store.take_repairs().len(), 1, "{case}");
+        assert_eq!(store.take_repairs(Path::new("/app")).len(), 1, "{case}");
         assert!(store.ingest_with(&INTEGRITY, fill).is_ok(), "{case}");
         assert!(
             open(&dir, kind).lookup_sound(&INTEGRITY).is_some(),
@@ -188,7 +188,7 @@ fn an_entry_whose_record_is_torn_is_not_trusted() {
 
 #[cfg(unix)]
 #[test]
-fn settling_records_a_sound_entry_and_replaces_one_the_tarball_proves_wrong() {
+fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_wrong() {
     #[derive(Clone, Copy, PartialEq)]
     enum Tarball {
         Cached,
@@ -228,9 +228,9 @@ fn settling_records_a_sound_entry_and_replaces_one_the_tarball_proves_wrong() {
             let store = open(&dir, kind);
             assert!(store.lookup_sound(&INTEGRITY).is_some(), "{case}");
             assert!(store.take_used().is_empty(), "{case}");
-            assert!(store.take_repairs().is_empty(), "{case}");
+            assert!(store.take_repairs(Path::new("/app")).is_empty(), "{case}");
             let RecordState::Valid(record) = store.entry_record(&INTEGRITY, kind) else {
-                panic!("{case}: settling writes a record");
+                panic!("{case}: the check writes a record");
             };
             let (provenance, contents) = match tarball {
                 Tarball::Cached => (Provenance::Ingested, "module.exports = 1;\n"),
@@ -271,7 +271,7 @@ fn migrating_an_entry_carries_its_record_over() {
         EntryKind::ReadOnly,
         "the damaged writable copy is set aside and the read-only one serves"
     );
-    assert_eq!(store.take_repairs().len(), 1);
+    assert_eq!(store.take_repairs(Path::new("/app")).len(), 1);
 }
 
 #[cfg(unix)]

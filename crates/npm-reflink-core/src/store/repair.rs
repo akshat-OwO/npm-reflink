@@ -53,10 +53,13 @@ enum Health {
 }
 
 impl Store {
-    pub fn take_repairs(&self) -> Vec<EntryRepair> {
+    pub fn take_repairs(&self, project: &Path) -> Vec<EntryRepair> {
         let mut repairs = std::mem::take(&mut *locked(&self.checks.repairs));
         if !self.checks.notices_read.swap(true, Ordering::Relaxed) {
             repairs.extend(self.take_repair_notices());
+        }
+        for repair in &mut repairs {
+            repair.project.take_if(|used_by| used_by == project);
         }
         repairs
     }
