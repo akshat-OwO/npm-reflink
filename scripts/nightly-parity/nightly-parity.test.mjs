@@ -92,12 +92,12 @@ test('hides the paths that name a cache, a log or a temporary clone', () => {
 test('discards only what plain npm does not reproduce', () => {
   const found = (changes) => compareRuns(run(), run(changes), WORK).found;
   const both = { exit: 1, stderr: 'npm warn x\n' };
-  const settled = settle(found(both), [found({ stderr: 'npm warn x\n' })], found(both));
+  const settled = settle(found(both), found({ stderr: 'npm warn x\n' }), found(both));
   assert.deepEqual(settled, {
     differences: [{ kind: 'exit', text: 'exit 0 -> 1', intermittent: false }],
     discarded: 1,
   });
-  const [difference] = settle(found({ exit: 1 }), [found({})], found({})).differences;
+  const [difference] = settle(found({ exit: 1 }), found({}), found({})).differences;
   assert.equal(difference.intermittent, true);
 });
 

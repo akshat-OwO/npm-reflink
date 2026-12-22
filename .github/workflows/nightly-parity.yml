@@ -88,6 +88,8 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
+      # GitHub runs a limited number of jobs at a time. Leave some to pull requests.
+      max-parallel: 8
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:

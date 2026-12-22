@@ -179,15 +179,15 @@ export function compareRuns(a, b, workDir) {
 /**
  * Splits the differences between plain npm and npm-reflink into real ones and noise.
  *
- * A difference is noise when plain npm doesn't agree with itself about the same thing in any of
- * its repeat runs. What remains is real. It is `intermittent` when the repeated npm-reflink run
- * matched npm there: the hook does something different only some of the time.
+ * A difference is noise when plain npm doesn't agree with itself about the same thing when it
+ * runs again. What remains is real. It is `intermittent` when the repeated npm-reflink run matched
+ * npm there: the hook does something different only some of the time.
  */
-export function settle(found, plainRepeats, reflinkRepeat) {
+export function settle(found, plainRepeat, reflinkRepeat) {
   const differences = [];
   let discarded = 0;
   for (const [key, difference] of found) {
-    if (plainRepeats.some((repeat) => repeat.has(key))) {
+    if (plainRepeat.has(key)) {
       discarded += 1;
     } else {
       differences.push({ ...difference, intermittent: !reflinkRepeat.has(key) });

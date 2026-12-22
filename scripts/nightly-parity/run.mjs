@@ -76,9 +76,9 @@ async function compareScenario(sandbox, project, scenario, options) {
   if (found.size > 0) {
     const again = { ...options, again: true };
     const diff = (run) => compareRuns(plain, run, sandbox.workDir).found;
-    const repeats = [diff(await install(sandbox, project, scenario, PLAIN, again))];
+    const plainRepeat = diff(await install(sandbox, project, scenario, PLAIN, again));
     const reflinkRepeat = diff(await install(sandbox, project, scenario, REFLINK, again));
-    ({ differences, discarded } = settle(found, repeats, reflinkRepeat));
+    ({ differences, discarded } = settle(found, plainRepeat, reflinkRepeat));
   }
   if (taken.status === 'not-loaded') {
     differences.unshift({ kind: 'hook', text: 'the hook did not load', intermittent: false });
