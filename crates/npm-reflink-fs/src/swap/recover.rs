@@ -96,10 +96,11 @@ fn suspect(root_tree: &Path) -> Result<Suspicion, FsError> {
         return Ok(Suspicion::WholeTree);
     }
     let modified = |path: &Path| fs::symlink_metadata(path).and_then(|meta| meta.modified());
-    if !is_real_dir(root_tree) {
-        return Ok(Suspicion::None);
-    }
-    let Ok(tree) = modified(root_tree) else {
+    let tree = fs::symlink_metadata(root_tree)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .and_then(|meta| meta.modified().ok());
+    let Some(tree) = tree else {
         return Ok(Suspicion::None);
     };
     Ok(match modified(&root_tree.join(HIDDEN_LOCKFILE_NAME)) {
