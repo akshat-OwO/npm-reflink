@@ -222,16 +222,24 @@ test('deleting a checkout leaves the Package Store files it links to unchanged',
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-parity-test-'));
   const sandbox = new Sandbox({ workDir, bin: 'npm-reflink' });
   try {
-    const stored = path.join(sandbox.workDir, 'store', 'file');
+    const store = path.join(sandbox.workDir, 'store');
+    const stored = path.join(store, 'v2', 'packages', 'aa', 'file');
     const locked = path.join(sandbox.checkout, 'locked');
     for (const dir of [path.dirname(stored), locked]) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(stored, 'x');
     fs.linkSync(stored, path.join(locked, 'file'));
     fs.chmodSync(stored, 0o454);
     fs.chmodSync(locked, 0o555);
+    sandbox.recordStore(store);
     await sandbox.remove('project');
+    sandbox.checkStore(store);
     assert.equal(fs.existsSync(sandbox.checkout), false);
     assert.equal((fs.statSync(stored).mode & 0o777).toString(8), '454');
+    for (const change of [() => fs.chmodSync(stored, 0o654), () => fs.utimesSync(stored, 1, 1)]) {
+      sandbox.recordStore(store);
+      change();
+      assert.throws(() => sandbox.checkStore(store), /the harness changed the stored file/);
+    }
   } finally {
     await sandbox.remove('.');
   }

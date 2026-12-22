@@ -57,7 +57,30 @@ function run(command, args, { cwd, env, stdout, stderr, timeoutMs }) {
   });
 }
 
+/** Mode, owner, size and mtime of every file in the Store Entries of a Package Store. */
+function storeFiles(store) {
+  const files = new Map();
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(file);
+      else if (entry.isFile()) {
+        const { mode, uid, gid, size, mtimeMs } = fs.lstatSync(file);
+        files.set(file, [(mode & 0o7777).toString(8), uid, gid, size, mtimeMs].join(' '));
+      }
+    }
+  };
+  for (const entries of ['packages', 'writable-packages']) {
+    const dir = path.join(store, 'v2', entries);
+    if (fs.existsSync(dir)) walk(dir);
+  }
+  return files;
+}
+
 export class Sandbox {
+  // Package Store -> its files when the last install that used it ended.
+  #stores = new Map();
+
   constructor({ workDir, bin, npmBinDir }) {
     fs.mkdirSync(workDir, { recursive: true });
     // npm mishandles a cache reached through a symlink, such as macOS's /tmp.
@@ -187,6 +210,27 @@ export class Sandbox {
     fs.rmSync(this.workDir, { recursive: true, force: true, maxRetries: 5 });
   }
 
+  /**
+   * Throws when a stored file changed since the last install that used the store ended. Checkouts
+   * hold hardlinks to it, so a careless step here could change what the next install starts from
+   * and hide a difference or invent one.
+   */
+  checkStore(store) {
+    const before = this.#stores.get(store);
+    if (!before || !fs.existsSync(store)) return;
+    const after = storeFiles(store);
+    for (const [file, stat] of before) {
+      const now = after.get(file);
+      if (now !== undefined && now !== stat) {
+        throw new Error(`the harness changed the stored file ${file}: ${stat} -> ${now}`);
+      }
+    }
+  }
+
+  recordStore(store) {
+    this.#stores.set(store, storeFiles(store));
+  }
+
   /** Checks the pinned commit out into `source`, without its history. */
   async fetch({ repo, commit }) {
     await this.remove('source');
@@ -210,10 +254,13 @@ export class Sandbox {
     const cwd = path.join(this.checkout, project.path);
     if (removeLockfile) fs.rmSync(path.join(cwd, 'package-lock.json'));
 
+    const store = side.hook ? path.join(this.workDir, side.dir, 'store') : null;
+    if (store) this.checkStore(store);
     const [stdout, stderr] = ['stdout', 'stderr'].map((name) => path.join(this.logs, `${log}.${name}`));
     const started = Date.now();
     const exit = await run('npm', args, { cwd, env: this.npmEnv(side), stdout, stderr, timeoutMs });
     const ms = Date.now() - started;
+    if (store) this.recordStore(store);
 
     const locks = {};
     for (const name of ['package-lock.json', 'node_modules/.package-lock.json']) {
