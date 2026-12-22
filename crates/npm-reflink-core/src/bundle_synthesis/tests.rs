@@ -131,6 +131,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,
@@ -179,7 +180,7 @@ fn assert_fallback(out: Synthesis, needle: &str) {
 
 #[test]
 fn bundles_are_synthesized_only_where_the_lockfile_stays_or_arborist_saves_it() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
     let raw = lockfile(&json!({}));
     let dirs = BTreeMap::from([(BUNDLER, entry.as_path())]);
@@ -215,7 +216,7 @@ fn bundles_are_synthesized_only_where_the_lockfile_stays_or_arborist_saves_it() 
 
 #[test]
 fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
 
     let mut shared: Value = serde_json::from_str(&lockfile(&json!({
@@ -262,7 +263,7 @@ fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
 
 #[test]
 fn bundled_paths_colliding_with_locked_entries_fall_back() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
 
     let same = lockfile(&json!({
@@ -289,7 +290,7 @@ fn bundled_paths_colliding_with_locked_entries_fall_back() {
 
 #[test]
 fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
     write_pkg(
         &entry,
@@ -314,7 +315,7 @@ fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
         "changes the dependency flags of `node_modules/leaf`",
     );
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
     write_pkg(
         &entry,
@@ -326,7 +327,7 @@ fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
         "`node_modules/host/node_modules/stray` is extraneous",
     );
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
     write_pkg(
         &entry,

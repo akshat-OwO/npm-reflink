@@ -86,6 +86,9 @@ function attachGitExtract(x) {
           stats.gitHit += 1;
           recordStoreDest(dest);
           debugLog(`git hit (${res.source}${res.mutable ? ', mutable' : ''}, ${source}) ${dest}`);
+          for (const args of packWarningsOf(res)) {
+            process.emit('log', 'warn', ...args);
+          }
           return {
             resolved: fetcher.resolved,
             integrity: res.integrity,
@@ -97,13 +100,18 @@ function attachGitExtract(x) {
       stats.gitMiss += 1;
       debugLog(`git miss (${reason}) ${dest}`);
       clonedSpecs.delete(fetcher.spec);
-      const result = await fetcher.extract(dest);
+      const { value: result, warnings } = await collectPackWarnings(() => fetcher.extract(dest));
       const produced = clonedSpecs.has(fetcher.spec) || !hosted ? 'clone' : 'tarball';
       const integrity = pickSha512(result && result.integrity);
       if (answered && integrity && !worker.dead) {
         worker
           .request(
-            { op: 'git-ingest', key: { ...key, source: produced }, integrity },
+            {
+              op: 'git-ingest',
+              key: { ...key, source: produced },
+              integrity,
+              packWarnings: warnings,
+            },
             { background: true },
           )
           .then((ingested) => {

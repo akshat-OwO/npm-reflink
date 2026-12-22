@@ -14,10 +14,10 @@ use std::{
 };
 
 use harness::*;
+use npm_reflink_testing::TempDir;
 use post_resolve::*;
 use registry::*;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use updates::*;
 
 use crate::common::*;

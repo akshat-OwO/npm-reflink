@@ -133,7 +133,7 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         }
     }
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let cwd = tmp.path().join("project");
     let nm = cwd.join("node_modules");
     fs::create_dir_all(&nm).unwrap();
@@ -317,6 +317,7 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,

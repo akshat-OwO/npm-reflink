@@ -137,7 +137,7 @@ fn assert_store_published(store: &Path) {
 
 #[test]
 fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = tmp.path().join("store");
     let cache = tmp.path().join("cache");
     let nm = tmp.path().join("project/node_modules");
@@ -242,7 +242,7 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
 
 #[test]
 fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = tmp.path().join("store");
     let cache = tmp.path().join("cache");
     let (tgz, bridged) = pkg_tgz("bridged", "", &[("index.js", b"1\n", 0o644)]);
@@ -333,7 +333,7 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
 fn worker_serves_a_read_only_store() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = tmp.path().join("store");
     let cache = tmp.path().join("cache");
     let (tgz, integrity) = pkg_tgz("readonly", "", &[("index.js", b"1\n", 0o644)]);
@@ -367,7 +367,7 @@ fn worker_serves_a_read_only_store() {
 
 #[test]
 fn worker_answers_bad_requests_with_errors_and_serves_concurrent_load() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = tmp.path().join("store");
     let cache = tmp.path().join("cache");
     let (tgz, integrity) = pkg_tgz("many", "", &[("index.js", b"1\n", 0o644)]);
@@ -442,7 +442,7 @@ fn worker_builds_packument_index_sync_and_deferred() {
     use npm_reflink_core::{cacache::content_path, packument_index::PackumentIndexStore};
     use sha2::{Digest as _, Sha512};
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = tmp.path().join("store");
     let cacache = tmp.path().join("_cacache");
 

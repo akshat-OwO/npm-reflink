@@ -12,6 +12,15 @@ pub(crate) struct WorkspacePatterns {
     pub negated: Vec<String>,
 }
 
+impl WorkspacePatterns {
+    pub(crate) fn first_match(&self, rel_path: &str) -> usize {
+        self.patterns
+            .iter()
+            .position(|pattern| glob_matches(pattern, rel_path))
+            .unwrap_or(self.patterns.len())
+    }
+}
+
 pub(crate) fn parse_workspace_patterns(raw_patterns: &[&str]) -> WorkspacePatterns {
     let mut patterns: Vec<String> = Vec::new();
     let mut negated: Vec<String> = Vec::new();

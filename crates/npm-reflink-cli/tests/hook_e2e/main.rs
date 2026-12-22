@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::*;
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 #[cfg(test)]
 mod support;

@@ -15,7 +15,9 @@ use crate::{
         materializer::{PackageMaterializer, SwapHandle, SwapHandleKind},
         publish::transaction::PublishTransaction,
         result::FastPathError,
+        store_access::touch_file_now,
     },
+    fault,
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, join_posix},
     umask::Umask,
 };
@@ -28,10 +30,12 @@ pub(crate) fn write_hidden_lockfile(
     content: &str,
     umask: Umask,
 ) -> Result<(), FastPathError> {
-    fs::write(path, content).map_err(|source| FastPathError::Io {
-        operation: "write",
-        path: path.to_path_buf(),
-        source,
+    fault::step("hidden-lockfile-written", || fs::write(path, content)).map_err(|source| {
+        FastPathError::Io {
+            operation: "write",
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     #[cfg(not(unix))]
     let _ = umask;
@@ -48,6 +52,30 @@ pub(crate) fn write_hidden_lockfile(
         })?;
     }
     Ok(())
+}
+
+pub(crate) fn replace_hidden_lockfile(
+    cwd: &Path,
+    content: &str,
+    umask: Umask,
+) -> Result<(), FastPathError> {
+    let root_nm = cwd.join("node_modules");
+    let path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let staged = in_place_temp(&root_nm, IN_PLACE_TMP_MARKER);
+    let replaced = write_hidden_lockfile(&staged, content, umask).and_then(|()| {
+        fault::step("hidden-lockfile-replaced", || fs::rename(&staged, &path)).map_err(|source| {
+            FastPathError::Io {
+                operation: "rename",
+                path: path.clone(),
+                source,
+            }
+        })
+    });
+    if replaced.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    replaced?;
+    touch_file_now(&path)
 }
 
 #[cfg(unix)]
@@ -139,29 +167,6 @@ pub(crate) fn begin_publication(cwd: &Path) -> Result<(), FastPathError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InPlaceFault {
-    HiddenLockfile,
-    Committed,
-}
-
-fn in_place_fault(fault: InPlaceFault) -> bool {
-    if !cfg!(debug_assertions) {
-        return false;
-    }
-    let name = match fault {
-        InPlaceFault::HiddenLockfile => "in-place-hidden-lockfile",
-        InPlaceFault::Committed => "in-place-committed",
-    };
-    std::env::var_os("NPM_REFLINK_TEST_FAULT").is_some_and(|raw| raw == name)
-}
-
-pub(crate) fn in_place_committed_fault() {
-    if in_place_fault(InPlaceFault::Committed) {
-        std::process::exit(86);
-    }
-}
-
 pub(crate) fn publish_hidden_lockfile_in(
     materializer: &dyn PackageMaterializer,
     publish_tx: &mut PublishTransaction<'_>,
@@ -172,20 +177,14 @@ pub(crate) fn publish_hidden_lockfile_in(
     let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
     let tmp_hidden = in_place_temp(root_nm, IN_PLACE_TMP_MARKER);
     let staged = write_hidden_lockfile(&tmp_hidden, content, umask).and_then(|()| {
-        if in_place_fault(InPlaceFault::HiddenLockfile) {
-            return Err(FastPathError::Io {
-                operation: "stage_swap",
-                path: hidden_path.clone(),
-                source: io::Error::other("injected fault (NPM_REFLINK_TEST_FAULT)"),
-            });
-        }
-        materializer
-            .stage_swap(&tmp_hidden, &hidden_path, false, None)
-            .map_err(|source| FastPathError::Io {
-                operation: "stage_swap",
-                path: hidden_path.clone(),
-                source,
-            })
+        fault::step("in-place-hidden-lockfile", || {
+            materializer.stage_swap(&tmp_hidden, &hidden_path, false, None)
+        })
+        .map_err(|source| FastPathError::Io {
+            operation: "stage_swap",
+            path: hidden_path.clone(),
+            source,
+        })
     });
     match staged {
         Ok(handle) => {
@@ -206,6 +205,9 @@ pub(crate) fn relink_bins_in(
     created: &mut CreatedDirs,
     publish_tx: &mut PublishTransaction<'_>,
 ) -> Result<BTreeSet<PathBuf>, FastPathError> {
+    let mut bins = bins.to_vec();
+    bins.sort_by_key(|bin| bin.store_target.is_some());
+    let bins = bins.as_slice();
     let mut links: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut asides = BTreeSet::new();
     let pending = crate::bin_links::bins_to_relink(cwd, bins)?;
@@ -236,11 +238,13 @@ pub(crate) fn relink_bins_in(
         match fs::symlink_metadata(&link) {
             Ok(_) => {
                 let aside = in_place_temp(&bin_dir, IN_PLACE_OLD_MARKER);
-                fs::rename(&link, &aside).map_err(|source| FastPathError::Io {
-                    operation: "rename",
-                    path: link.clone(),
-                    source,
-                })?;
+                fault::step("in-place-bin-aside", || fs::rename(&link, &aside)).map_err(
+                    |source| FastPathError::Io {
+                        operation: "rename",
+                        path: link.clone(),
+                        source,
+                    },
+                )?;
                 publish_tx.push(SwapHandle {
                     target: link.clone(),
                     kind: SwapHandleKind::DisplacedForRemoval {
@@ -272,5 +276,6 @@ pub(crate) fn relink_bins_in(
         }
     }
     relinked?;
+    fault::point("in-place-bins-linked");
     Ok(asides)
 }

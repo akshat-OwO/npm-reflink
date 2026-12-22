@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::*;
 use crate::eligibility::{InstallCommand, InstallStrategy, Platform};
@@ -33,6 +33,7 @@ fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,

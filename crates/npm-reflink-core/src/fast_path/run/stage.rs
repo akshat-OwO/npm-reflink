@@ -14,7 +14,7 @@ use crate::{
         bundled::synthesize_omitted_bundles_into_plan,
         in_place::{InPlace, hoisted::publish_in_place},
         manifest_bins::registry_manifest_bins,
-        materialize::{create_skipped_parent_dirs, materialize_plan_nodes},
+        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -23,7 +23,7 @@ use crate::{
         publish::{
             begin_publication,
             rollback::{ROLLBACK_IDENTITY_SUPPORTED, script_plan_needs_rollback},
-            transaction::{PublishTransaction, StagingGuard},
+            transaction::{PublishTransaction, StagedRoot, StagingGuard},
             write_hidden_lockfile,
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
@@ -192,7 +192,7 @@ pub(super) fn publish_empty_plan(
     )? {
         return Ok(res);
     }
-    let mut publish_tx = PublishTransaction::new(materializer);
+    let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
     begin_publication(&opts.cwd)?;
     for ws_rel in ctx.manifests.workspaces.keys() {
         let ws_nm = opts.cwd.join(ws_rel).join("node_modules");
@@ -269,8 +269,8 @@ pub(super) fn stage_and_materialize<'r>(
         })
     }) {
         for (nm_rel, staged) in adopted.roots {
-            staging_guard.track(nm_rel.clone(), staged.clone());
-            staged_nm_roots.insert(nm_rel, staged);
+            staged_nm_roots.insert(nm_rel.clone(), staged.path.clone());
+            staging_guard.track_root(nm_rel, staged);
         }
         staged_early = adopted.done;
         if opts.debug {
@@ -281,7 +281,7 @@ pub(super) fn stage_and_materialize<'r>(
         }
     }
 
-    for nm_rel in required_nm_roots {
+    for nm_rel in root_first(required_nm_roots) {
         if staged_nm_roots.contains_key(nm_rel) {
             continue;
         }
@@ -294,7 +294,7 @@ pub(super) fn stage_and_materialize<'r>(
                     path: target_nm,
                     source,
                 })?;
-        staging_guard.track(nm_rel.clone(), staged.clone());
+        staging_guard.track_root(nm_rel.clone(), StagedRoot::new(staged.clone()));
         staged_nm_roots.insert(nm_rel.clone(), staged);
     }
 

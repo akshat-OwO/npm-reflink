@@ -4,7 +4,7 @@ use super::RunCtx;
 use crate::{
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
-        evaluate_dir_skipping,
+        evaluate_dir_skipping, written_workspaces,
     },
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
@@ -34,6 +34,57 @@ use crate::{
     store::Store,
 };
 
+fn recover_interrupted(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    owned: &BTreeSet<String>,
+) {
+    let nested_trees = || {
+        let workspaces = written_workspaces(
+            &opts.cwd,
+            opts.command.as_deref(),
+            &opts.npm_argv,
+            opts.platform.clone(),
+            &opts.env,
+            opts.home.as_deref(),
+            opts.runtime.as_ref(),
+            owned,
+        )?;
+        Some(
+            workspaces
+                .iter()
+                .map(|workspace| opts.cwd.join(workspace).join("node_modules"))
+                .collect(),
+        )
+    };
+    let keep_user_entries =
+        opts.command.as_deref().and_then(InstallCommand::parse) != Some(InstallCommand::Ci);
+    let recovered = materializer.recover_interrupted(
+        &opts.cwd.join("node_modules"),
+        keep_user_entries,
+        &nested_trees,
+    );
+    if !opts.debug {
+        return;
+    }
+    match recovered {
+        Ok(recovery) => {
+            if recovery.cleaned {
+                debug_log(format_args!(
+                    "[npm-reflink] recovery: removed what an interrupted install left behind"
+                ));
+            }
+            for kept in &recovery.kept {
+                debug_log(format_args!(
+                    "[npm-reflink] recovery: kept {}, whose dot entries exist in node_modules too",
+                    kept.display()
+                ));
+            }
+        }
+        Err(err) => debug_log(format_args!("[npm-reflink] recovery failed: {err}")),
+    }
+}
+
 pub(super) fn evaluate<'r>(
     opts: &'r FastPathOptions,
     materializer: &'r dyn PackageMaterializer,
@@ -56,6 +107,9 @@ pub(super) fn evaluate<'r>(
     }
 
     let t_plan = Instant::now();
+    if !opts.post_resolve() {
+        recover_interrupted(opts, materializer, &owned);
+    }
     let evaluated = evaluate_dir_skipping(
         &opts.cwd,
         opts.command.as_deref(),

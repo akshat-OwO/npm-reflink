@@ -15,7 +15,7 @@ use std::{
 };
 
 use common::{bin_path, fixtures_dir};
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 struct Sandbox {
     _tmp: TempDir,

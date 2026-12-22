@@ -12,9 +12,9 @@ use std::{
 
 use common::*;
 use npm_reflink_core::{integrity_lookup::Sha1Digest, store::Integrity};
+use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
-use tempfile::TempDir;
 
 #[cfg(test)]
 const BUILD_JS: &str = "require('node:fs').appendFileSync(process.env.FIXTURE_LOG, \

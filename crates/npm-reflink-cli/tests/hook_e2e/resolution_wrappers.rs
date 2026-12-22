@@ -233,9 +233,6 @@ for (const variant of ['timed', 'unparseable', 'untimed', 'inherited', 'partial'
   assert.equal(Object.hasOwn(meta, 'toString'), false);
   await saveLockfileText(meta, options, null);
   assert.equal(lockOf(reused), lockOf(plain).replaceAll(plain, reused), 'no text: save serializes');
-  for (const dir of [plain, reused]) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -253,10 +250,12 @@ for (const variant of ['timed', 'unparseable', 'untimed', 'inherited', 'partial'
         return;
     };
     let hook = hook_bundle_path();
+    let tmp = TempDir::new().unwrap();
     let out = Command::new("node")
         .args(["-e", SCRIPT])
         .arg(hook)
         .arg(&npm_dir)
+        .env("TMPDIR", tmp.path())
         .output()
         .expect("run node");
     assert!(

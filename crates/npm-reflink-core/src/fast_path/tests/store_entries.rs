@@ -16,7 +16,7 @@ use crate::{
 
 #[test]
 fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = Store::new(tmp.path().join("store"));
     let integrity = Integrity::from_sha512_bytes([0x11; 64]);
     let entry = store
@@ -119,6 +119,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,
@@ -194,7 +195,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         eligibility::{InstallCommand, InstallStrategy, Platform, RegistryManifest},
     };
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let store = Store::new(tmp.path().join("store"));
     let cacache = tmp.path().join("cacache");
     let url = "https://registry.example.test/demo";
@@ -274,6 +275,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,

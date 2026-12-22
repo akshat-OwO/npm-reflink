@@ -10,7 +10,7 @@ use crate::{
     bin_links::relative_posix_path,
     eligibility::{PlannedNode, PlannedNodeKind, node_modules_depth},
     fast_path::{
-        materialize::resolve_planned_in_staged,
+        materialize::{resolve_planned_in_staged, root_first},
         prefetch_session::{
             early_staging::{
                 Create, Created, EarlyStaging, Parent, Ready, Round, RoundPlan, Staged, StagedNode,
@@ -18,7 +18,7 @@ use crate::{
             },
             fit::{needs_private_files, parent_of, staged_under, unfit_nodes},
         },
-        publish::{create_dir_symlink, set_dir_mode},
+        publish::{create_dir_symlink, set_dir_mode, transaction::StagedRoot},
         scripts::script_package_for_node,
     },
     policy::Decision,
@@ -110,6 +110,7 @@ impl<'m> EarlyStaging<'m> {
                 _guard: guard,
                 cwd: round.cwd.to_path_buf(),
                 roots: BTreeMap::new(),
+                created: BTreeMap::new(),
                 done: BTreeMap::new(),
                 broken: false,
                 round: next,
@@ -120,12 +121,15 @@ impl<'m> EarlyStaging<'m> {
         let Some(state) = &mut self.state else {
             return;
         };
-        for rel in round.required_nm_roots {
+        for rel in root_first(round.required_nm_roots) {
             if state.roots.contains_key(rel) {
                 continue;
             }
             match self.materializer.create_staging(&state.cwd.join(rel)) {
                 Ok(staged) => {
+                    state
+                        .created
+                        .insert(rel.clone(), StagedRoot::new(staged.clone()));
                     state.roots.insert(rel.clone(), staged);
                 }
                 Err(_) => {

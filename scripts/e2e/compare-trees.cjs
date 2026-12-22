@@ -14,12 +14,14 @@
 // final `summary:` line. Exits 0 when the trees match, 1 when they differ, 2 on bad input.
 //
 // Usage: node scripts/e2e/compare-trees.cjs <vanilla.tree> <hook.tree>
+//
+// `require` it for `compareTrees(<vanilla text>, <hook text>)`, which returns the same differences
+// with the path each one is about.
 
 const fs = require('node:fs');
 
-function parse(file) {
+function parse(text) {
   const entries = new Map();
-  const text = fs.readFileSync(file, 'utf8');
   for (const line of text.split('\n')) {
     if (line === '') continue;
     const type = line[0];
@@ -46,38 +48,32 @@ function parse(file) {
   return entries;
 }
 
-function main() {
-  const [expectedFile, actualFile] = process.argv.slice(2);
-  if (!expectedFile || !actualFile) {
-    process.stderr.write('usage: compare-trees.cjs <vanilla.tree> <hook.tree>\n');
-    process.exit(2);
-  }
-  const expected = parse(expectedFile);
-  const actual = parse(actualFile);
+function compareTrees(expectedText, actualText) {
+  const expected = parse(expectedText);
+  const actual = parse(actualText);
   const paths = [...new Set([...expected.keys(), ...actual.keys()])].sort();
-  const out = [];
-  let differences = 0;
+  const differences = [];
   let hardlinkReadonly = 0;
 
   for (const p of paths) {
     const a = expected.get(p);
     const b = actual.get(p);
     if (!a || !b || a.type !== b.type) {
-      if (a) out.push(`- ${a.line}`);
-      if (b) out.push(`+ ${b.line}`);
-      differences += 1;
+      const lines = [];
+      if (a) lines.push(`- ${a.line}`);
+      if (b) lines.push(`+ ${b.line}`);
+      differences.push({ path: p, lines });
       continue;
     }
     if (a.type === 'l') {
       if (a.target !== b.target) {
-        out.push(`~ ${p}: symlink target ${a.target} -> ${b.target}`);
-        differences += 1;
+        differences.push({ path: p, lines: [`~ ${p}: symlink target ${a.target} -> ${b.target}`] });
       }
       continue;
     }
     if (a.type === 'f' && (a.size !== b.size || a.hash !== b.hash)) {
-      out.push(`~ ${p}: contents differ (${a.size} ${a.hash} -> ${b.size} ${b.hash})`);
-      differences += 1;
+      const line = `~ ${p}: contents differ (${a.size} ${a.hash} -> ${b.size} ${b.hash})`;
+      differences.push({ path: p, lines: [line] });
     }
     if (a.mode !== b.mode) {
       const am = Number.parseInt(a.mode, 8);
@@ -85,17 +81,33 @@ function main() {
       if (a.type === 'f' && b.links > 1 && bm === (am & ~0o222)) {
         hardlinkReadonly += 1;
       } else {
-        out.push(`~ ${p}: mode ${a.mode} -> ${b.mode}`);
-        differences += 1;
+        differences.push({ path: p, lines: [`~ ${p}: mode ${a.mode} -> ${b.mode}`] });
       }
     }
   }
-
-  out.push(
-    `summary: entries=${paths.length} differences=${differences} hardlink-readonly=${hardlinkReadonly}`,
-  );
-  process.stdout.write(`${out.join('\n')}\n`);
-  process.exit(differences === 0 ? 0 : 1);
+  return { entries: paths.length, differences, hardlinkReadonly };
 }
 
-main();
+function main() {
+  const [expectedFile, actualFile] = process.argv.slice(2);
+  if (!expectedFile || !actualFile) {
+    process.stderr.write('usage: compare-trees.cjs <vanilla.tree> <hook.tree>\n');
+    process.exit(2);
+  }
+  const { entries, differences, hardlinkReadonly } = compareTrees(
+    fs.readFileSync(expectedFile, 'utf8'),
+    fs.readFileSync(actualFile, 'utf8'),
+  );
+  const out = differences.flatMap((d) => d.lines);
+  out.push(
+    `summary: entries=${entries} differences=${differences.length} hardlink-readonly=${hardlinkReadonly}`,
+  );
+  process.stdout.write(`${out.join('\n')}\n`);
+  process.exit(differences.length === 0 ? 0 : 1);
+}
+
+module.exports = { compareTrees };
+
+if (require.main === module) {
+  main();
+}

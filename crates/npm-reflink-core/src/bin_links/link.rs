@@ -119,6 +119,7 @@ pub fn relink_bins(
         let seq = BIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = bin_dir.join(format!(".npm-reflink-bin-{}-{seq}", std::process::id()));
         create_file_symlink(Path::new(&bin.symlink_target), &tmp)?;
+        crate::fault::point("bin-link-staged");
         if let Err(err) = fs::rename(&tmp, &link_abs) {
             let replaced = fs::remove_dir_all(&link_abs).and_then(|()| fs::rename(&tmp, &link_abs));
             if replaced.is_err() {
@@ -196,10 +197,12 @@ fn set_dir_mode(_path: &Path, _umask: Umask) -> Result<(), BinLinksError> {
 
 #[cfg(unix)]
 fn create_file_symlink(target: &Path, dst: &Path) -> Result<(), BinLinksError> {
-    std::os::unix::fs::symlink(target, dst).map_err(|source| BinLinksError::Io {
-        operation: "symlink",
-        path: dst.to_path_buf(),
-        source,
+    crate::fault::step("bin-linked", || std::os::unix::fs::symlink(target, dst)).map_err(|source| {
+        BinLinksError::Io {
+            operation: "symlink",
+            path: dst.to_path_buf(),
+            source,
+        }
     })
 }
 

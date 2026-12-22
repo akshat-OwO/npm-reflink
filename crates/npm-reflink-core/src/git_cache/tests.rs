@@ -264,7 +264,7 @@ fn credentials_are_dropped_from_resolved() {
 
 #[test]
 fn secret_is_created_once_and_private() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let memo = GitMemo::new(dir.path());
     assert_eq!(memo.secret().unwrap(), None);
     let created = memo.secret_or_create().unwrap();
@@ -285,7 +285,8 @@ fn secret_is_created_once_and_private() {
         .collect();
     assert_eq!(leftovers, [SECRET_FILE_NAME]);
 
-    let other = GitMemo::new(tempfile::tempdir().unwrap().path());
+    let other_dir = npm_reflink_testing::TempDir::new().unwrap();
+    let other = GitMemo::new(other_dir.path());
     assert_ne!(other.secret_or_create().unwrap(), created);
 
     fs::write(&path, b"short").unwrap();
@@ -293,4 +294,24 @@ fn secret_is_created_once_and_private() {
         memo.secret().unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn records_from_0_6_0_are_reused_and_new_ones_stay_readable_there() {
+    assert!(key(&inputs()).ends_with(r#""v":5}"#));
+    let integrity = Integrity::from_sha512_bytes([9; 64]);
+    let old = GitRecord {
+        integrity,
+        warnings: Vec::new(),
+    };
+    assert_eq!(GitRecord::parse(&integrity.to_sri()), Some(old));
+
+    let warning = ["gitignore-fallback", "No .npmignore file found"].map(str::to_owned);
+    let new = GitRecord {
+        integrity,
+        warnings: vec![warning.to_vec()],
+    };
+    let rendered = new.render().unwrap();
+    assert_eq!(Integrity::parse(&rendered).unwrap(), integrity);
+    assert_eq!(GitRecord::parse(&rendered), Some(new));
 }

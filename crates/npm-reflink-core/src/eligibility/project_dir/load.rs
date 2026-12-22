@@ -27,20 +27,9 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         unresolvable_because: None,
     };
 
-    let (command, args) = match explicit_command {
-        Some(cmd) => (
-            cmd.to_owned(),
-            CommandArgs {
-                args: raw_npm_argv.to_vec(),
-                ..CommandArgs::default()
-            },
-        ),
-        None => match split_npm_argv_in(sink, raw_npm_argv, || {
-            runtime.and_then(NpmRuntime::npm_major)
-        }) {
-            Ok(parts) => parts,
-            Err(reason) => return ineligible(reason),
-        },
+    let (command, args) = match command_and_args(sink, explicit_command, raw_npm_argv, runtime) {
+        Ok(parts) => parts,
+        Err(reason) => return ineligible(reason),
     };
 
     let Some(runtime) = runtime else {

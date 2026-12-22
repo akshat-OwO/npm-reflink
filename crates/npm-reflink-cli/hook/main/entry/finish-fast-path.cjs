@@ -15,6 +15,7 @@ async function finishFastPath(h, f, api, served = null) {
   const {
     engineWarnings,
     gitWarnings,
+    packWarnings,
     result,
     buildCandidates,
     serveBuildCache,
@@ -23,6 +24,7 @@ async function finishFastPath(h, f, api, served = null) {
     publishedTrees,
     scriptPlan,
     added,
+    plannedFunding,
     saveLockfile,
     needsRootLifecycle,
     writeSummary,
@@ -78,6 +80,9 @@ async function finishFastPath(h, f, api, served = null) {
         for (const { id, message } of resultDeprecations(result)) {
           log.warn('deprecated', `${id}: ${message}`);
         }
+      }
+      for (const args of packWarnings) {
+        log.warn(...args);
       }
       const where = npm.prefix || cwd;
       f.rollbackWhere = where;
@@ -201,6 +206,7 @@ async function finishFastPath(h, f, api, served = null) {
       }
 
       let effectiveAdded = added;
+      let funding = plannedFunding;
       if (trashedLocations.size > 0) {
         pruneTrashedOptionalDeps(
           fs,
@@ -217,6 +223,15 @@ async function finishFastPath(h, f, api, served = null) {
           }
         }
         effectiveAdded = Math.max(0, effectiveAdded - trashedCounted);
+        if (funding > 0) {
+          funding = await countInstalledFunding(
+            path,
+            h.npmDir,
+            where,
+            npm.flatOptions,
+            funding,
+          );
+        }
       } else if (scriptPlan.length > 0) {
         const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
         try {
@@ -246,6 +261,7 @@ async function finishFastPath(h, f, api, served = null) {
         silentNow: Boolean(npm.silent),
         colorNow: npmColor,
         warnedByNpm: true,
+        funding,
         write: (line) => output.standard(line),
       });
       if (!npm.silent) {

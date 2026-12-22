@@ -284,6 +284,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         skipped_parent_dirs: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,
@@ -314,8 +315,8 @@ fn packages(
                     .collect()
             };
             let pkg = LockfilePackage {
-                dependencies: range(deps),
-                peer_dependencies: range(peers),
+                dependencies: range(deps).into(),
+                peer_dependencies: range(peers).into(),
                 ..LockfilePackage::default()
             };
             (Cow::Owned((*path).to_owned()), pkg)
@@ -463,7 +464,7 @@ fn only_a_folder_a_hit_reproduces_is_saved() {
     use super::ingest::check_built_folder;
 
     let umask = Umask::new(0o022);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let pkg = dir.path().join("pkg");
     let set_mode = |path: &Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -529,7 +530,7 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
         ("node_modules/bundler/node_modules/inner", &[], &[]),
         ("node_modules/consumer", &["bundler"], &[]),
     ]);
-    let root = tempfile::tempdir().unwrap();
+    let root = npm_reflink_testing::TempDir::new().unwrap();
     let scripts = vec![
         script("node_modules/bundler"),
         script("node_modules/bundler/node_modules/inner"),
@@ -612,7 +613,7 @@ fn dev_optional_is_normalized_when_dev_or_optional_is_set() {
         script("node_modules/opt-pkg"),
         script("node_modules/dev-opt-pkg"),
     ];
-    let root = tempfile::tempdir().unwrap();
+    let root = npm_reflink_testing::TempDir::new().unwrap();
     let candidates = plan_build_candidates(&p, &pkgs, &scripts, &[], root.path());
     let by_loc: BTreeMap<&str, &BuildCandidate> = candidates
         .iter()

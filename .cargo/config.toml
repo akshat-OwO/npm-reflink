@@ -1,3 +1,7 @@
 [alias]
 lint = "clippy --workspace --all-targets -- -D warnings"
 repo-lint = "run --quiet --locked -p npm-reflink-lint --"
+
+# npm keeps compiled JavaScript in the temp directory unless this names another one.
+[env]
+NODE_COMPILE_CACHE = { value = "target/node-compile-cache", relative = true }

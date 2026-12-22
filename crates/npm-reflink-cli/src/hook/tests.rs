@@ -7,7 +7,7 @@ use std::{
     thread,
 };
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::ensure_hook_file;
 

@@ -264,6 +264,24 @@ function resolveBinary(fs, path) {
   return 'npm-reflink';
 }
 
+function isWebUrl(url) {
+  try {
+    const { protocol, host } = new URL(url);
+    return (protocol === 'https:' || protocol === 'http:') && Boolean(host);
+  } catch {
+    return false;
+  }
+}
+
+function plannedFundingCount({ count = 0, unchecked = [] } = {}) {
+  return count + unchecked.filter((urls) => urls.every(isWebUrl)).length;
+}
+
+function formatFunding(count) {
+  const are = count === 1 ? 'package is' : 'packages are';
+  return `\n${count} ${are} looking for funding\n  run \`npm fund\` for details`;
+}
+
 function formatSummaryLine(added, startedAt, removed = 0, changed = 0) {
   const dur = formatDuration(Math.max(0, Date.now() - startedAt));
   if (added === 0 && removed === 0 && changed === 0) {

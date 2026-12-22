@@ -13,7 +13,7 @@ use npm_reflink_core::{
     umask::Umask,
 };
 use npm_reflink_fs::Materializer;
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 #[cfg(test)]
 #[path = "../common/mod.rs"]
@@ -41,5 +41,13 @@ mod trash;
 
 #[cfg(test)]
 mod skipped_optionals;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod interrupted_project;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod interruptions;
 
 use support::*;

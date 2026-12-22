@@ -138,7 +138,8 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                         "resolved": reg.url("/good-dep/-/good-dep-1.0.0.tgz"),
                         "integrity": good_int.to_sri(),
                         "hasInstallScript": true,
-                        "license": "MIT"
+                        "license": "MIT",
+                        "funding": { "url": "https://example.com/good" }
                     },
                     "node_modules/pair-dep": {
                         "version": "1.0.0",
@@ -162,7 +163,8 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                         "resolved": reg.url("/optional-child/-/optional-child-1.0.0.tgz"),
                         "integrity": opt_child_int.to_sri(),
                         "optional": true,
-                        "license": "MIT"
+                        "license": "MIT",
+                        "funding": { "url": "https://example.com/child" }
                     }
                 }
             }),
@@ -177,7 +179,7 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
         setup_opt_proj(h_opt.path());
 
         let v_out = isolated_npm_cmd(v_opt.path(), scratch.path(), cache.path())
-            .args(["ci", "--no-audit", "--no-fund"])
+            .args(["ci", "--no-audit", "--fund"])
             .output()
             .unwrap();
         assert!(
@@ -187,7 +189,7 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
         );
 
         let h_out = hook_cmd(h_opt.path())
-            .args(["ci", "--no-audit", "--no-fund"])
+            .args(["ci", "--no-audit", "--fund"])
             .output()
             .unwrap();
         assert!(
@@ -200,6 +202,18 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
             "expected Fast-Path done: {}",
             stderr_str(&h_out)
         );
+        let summary = |out: &std::process::Output| {
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let (counts, rest) = stdout.split_once(" in ").unwrap();
+            let (_, after_time) = rest.split_once('\n').unwrap();
+            format!("{counts}\n{after_time}")
+        };
+        assert_eq!(
+            summary(&v_out),
+            "\nadded 2 packages\n\n1 package is looking for funding\n  run `npm fund` for details\n",
+            "npm counts the packages left after the optional failure"
+        );
+        assert_eq!(summary(&h_out), summary(&v_out));
         for name in ["good-dep", "pair-dep"] {
             let rel = format!("node_modules/{name}/meet.txt");
             let vanilla_meet = fs::read_to_string(v_opt.path().join(&rel)).unwrap();

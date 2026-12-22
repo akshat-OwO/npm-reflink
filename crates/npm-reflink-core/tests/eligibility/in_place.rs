@@ -2,52 +2,54 @@ use super::*;
 
 #[test]
 fn resolvable_install_and_resolved_lockfile() {
-    let eval = |dir: &Path, argv: &[&str], resolved: Option<&str>| {
-        evaluate_dir_with_integrity_dirs(
-            dir,
-            None,
-            &owned_args(argv),
-            darwin(),
-            &empty_env(),
-            None,
-            Some(&no_npm_runtime()),
-            &IntegrityDirs {
-                resolved_lockfile: resolved.map(Arc::from),
-                ..IntegrityDirs::default()
-            },
-        )
-    };
-    let oos = fixtures_dir().join("out-of-sync");
-    let ev = eval(&oos, &["install"], None);
-    assert!(
-        matches!(
-            ev.decision,
-            Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
-        ) && ev.resolvable
-    );
-    assert!(
-        !eval(&oos, &["ci"], None).resolvable
-            && !eval(&oos, &["install", "--force"], None).resolvable
-            && !eval(&oos, &["install", "lodash@4"], None).resolvable
-    );
+    for env in [empty_env(), env_map(&[("npm_config_audit", "true")])] {
+        let eval = |dir: &Path, argv: &[&str], resolved: Option<&str>| {
+            evaluate_dir_with_integrity_dirs(
+                dir,
+                None,
+                &owned_args(argv),
+                darwin(),
+                &env,
+                None,
+                Some(&no_npm_runtime()),
+                &IntegrityDirs {
+                    resolved_lockfile: resolved.map(Arc::from),
+                    ..IntegrityDirs::default()
+                },
+            )
+        };
+        let oos = fixtures_dir().join("out-of-sync");
+        let ev = eval(&oos, &["install"], None);
+        assert!(
+            matches!(
+                ev.decision,
+                Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+            ) && ev.resolvable
+        );
+        assert!(
+            !eval(&oos, &["ci"], None).resolvable
+                && !eval(&oos, &["install", "--force"], None).resolvable
+                && !eval(&oos, &["install", "lodash@4"], None).resolvable
+        );
 
-    let tmp = typescript_copy();
-    let lp = tmp.path().join("package-lock.json");
-    let lock_raw = fs::read_to_string(&lp).unwrap();
-    fs::remove_file(&lp).unwrap();
-    let missing = eval(tmp.path(), &["install"], None);
-    assert!(
-        matches!(
-            missing.decision,
-            Eligibility::Ineligible(IneligibleReason::MissingLockfile { .. })
-        ) && missing.resolvable
-    );
-    let resolved = eval(tmp.path(), &["install"], Some(&lock_raw));
-    assert!(resolved.decision.is_eligible() && !resolved.resolvable && !lp.exists());
+        let tmp = typescript_copy();
+        let lp = tmp.path().join("package-lock.json");
+        let lock_raw = fs::read_to_string(&lp).unwrap();
+        fs::remove_file(&lp).unwrap();
+        let missing = eval(tmp.path(), &["install"], None);
+        assert!(
+            matches!(
+                missing.decision,
+                Eligibility::Ineligible(IneligibleReason::MissingLockfile { .. })
+            ) && missing.resolvable
+        );
+        let resolved = eval(tmp.path(), &["install"], Some(&lock_raw));
+        assert!(resolved.decision.is_eligible() && !resolved.resolvable && !lp.exists());
 
-    let stale = fs::read_to_string(oos.join("package-lock.json")).unwrap();
-    let again = eval(&oos, &["install"], Some(&stale));
-    assert!(!again.decision.is_eligible() && !again.resolvable);
+        let stale = fs::read_to_string(oos.join("package-lock.json")).unwrap();
+        let again = eval(&oos, &["install"], Some(&stale));
+        assert!(!again.decision.is_eligible() && !again.resolvable);
+    }
 }
 
 #[test]

@@ -297,17 +297,6 @@ fn interrupted_twice_parity_still_stops_npm_and_removes_its_scratch_folder() {
     }
 }
 
-struct DeletableStore(PathBuf);
-
-impl Drop for DeletableStore {
-    fn drop(&mut self) {
-        let _ = Command::new("chmod")
-            .args(["-R", "u+w"])
-            .arg(&self.0)
-            .status();
-    }
-}
-
 fn path_without_shims(bin: &Path) -> Option<std::ffi::OsString> {
     let (node, npm_dir) = detect_active_npm_runtime()?;
     fs::create_dir_all(bin).unwrap();
@@ -325,7 +314,7 @@ fn parity_of_a_workspace_with_real_npm_is_identical() {
     }
     let sandbox = Sandbox::new();
     let home = &sandbox.home;
-    let store = DeletableStore(home.join("store"));
+    let store = home.join("store");
     let path_var = path_without_shims(&home.join("bin")).unwrap();
     sandbox.ok(&["hook", "path"], &[]);
     let (tgz, integrity) = build_tgz(&[
@@ -398,7 +387,7 @@ fn parity_of_a_workspace_with_real_npm_is_identical() {
         .env_remove("npm_config_cache")
         .env("HOME", home)
         .env("PATH", path_var)
-        .env("NPM_REFLINK_DIR", &store.0)
+        .env("NPM_REFLINK_DIR", &store)
         .output()
         .unwrap();
     let parity = parity_of(&out);
