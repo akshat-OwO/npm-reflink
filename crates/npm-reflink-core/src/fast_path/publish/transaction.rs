@@ -3,7 +3,8 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::SystemTime,
 };
 
 use crate::{
@@ -27,7 +28,7 @@ use crate::{
 pub(crate) struct StagingGuard<'a> {
     materializer: &'a dyn PackageMaterializer,
     active: BTreeMap<String, PathBuf>,
-    created: BTreeMap<PathBuf, Option<FsIdentity>>,
+    created: Vec<StagedRoot>,
 }
 
 impl<'a> StagingGuard<'a> {
@@ -35,7 +36,7 @@ impl<'a> StagingGuard<'a> {
         Self {
             materializer,
             active: BTreeMap::new(),
-            created: BTreeMap::new(),
+            created: Vec::new(),
         }
     }
 
@@ -44,20 +45,16 @@ impl<'a> StagingGuard<'a> {
     }
 
     pub(crate) fn track_root(&mut self, key: String, root: StagedRoot) {
-        self.created.insert(root.path.clone(), root.identity);
-        self.track(key, root.path);
+        self.track(key, root.path.clone());
+        self.created.push(root);
     }
 
     pub(crate) fn ensure_roots_unchanged(&self) -> Result<(), FastPathError> {
-        match self
-            .created
-            .iter()
-            .find(|(path, identity)| fs_identity(path) != **identity)
-        {
+        match self.created.iter().find(|root| !root.is_unchanged()) {
             None => Ok(()),
-            Some((path, _)) => Err(FastPathError::Io {
+            Some(root) => Err(FastPathError::Io {
                 operation: "publish",
-                path: path.clone(),
+                path: root.path.clone(),
                 source: io::Error::new(
                     io::ErrorKind::NotFound,
                     "another process took the staging tree",
@@ -71,16 +68,36 @@ impl<'a> StagingGuard<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const MAX_ROOTS_HELD_OPEN: usize = 64;
+
+static ROOTS_HELD_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
 pub(crate) struct StagedRoot {
     pub(crate) path: PathBuf,
-    identity: Option<FsIdentity>,
+    identity: (Option<FsIdentity>, Option<SystemTime>),
+    _held_open_so_its_inode_is_not_reused: Option<fs::File>,
 }
 
 impl StagedRoot {
     pub(crate) fn new(path: PathBuf) -> Self {
-        let identity = fs_identity(&path);
-        Self { path, identity }
+        let held = (ROOTS_HELD_OPEN.fetch_add(1, Ordering::Relaxed) < MAX_ROOTS_HELD_OPEN)
+            .then(|| fs::File::open(&path).ok())
+            .flatten();
+        Self {
+            identity: Self::identity_of(&path),
+            path,
+            _held_open_so_its_inode_is_not_reused: held,
+        }
+    }
+
+    fn is_unchanged(&self) -> bool {
+        Self::identity_of(&self.path) == self.identity
+    }
+
+    fn identity_of(path: &Path) -> (Option<FsIdentity>, Option<SystemTime>) {
+        let created = fs::symlink_metadata(path).and_then(|meta| meta.created());
+        (fs_identity(path), created.ok())
     }
 }
 

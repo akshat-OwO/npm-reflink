@@ -498,7 +498,9 @@ fn a_staging_tree_another_process_took_is_never_published() {
             self.inner
                 .materialize_package(entry, dst, mutable, npm_umask)?;
             if let Some(staging) = self.staging.lock().unwrap().take() {
-                fs::rename(&staging, staging.with_file_name("taken"))?;
+                let taken = staging.with_file_name("taken");
+                fs::rename(&staging, &taken)?;
+                fs::remove_dir_all(&taken)?;
             }
             Ok(())
         }
@@ -562,7 +564,6 @@ fn a_staging_tree_another_process_took_is_never_published() {
     let err = run_fast_path(&opts, &materializer)
         .expect_err("the run must not publish the folder it recreated");
     assert!(err.to_string().contains("`publish`"), "{err}");
-    assert!(project.join("taken/outer/package.json").is_file());
     assert!(fs::symlink_metadata(project.join("node_modules")).is_err());
     assert_eq!(staged_siblings(&project), Vec::<String>::new());
 }

@@ -155,8 +155,19 @@ fn recovery_keeps_a_user_entry_that_was_created_again() {
     let unused = || panic!("a kept folder must not cost later installs anything");
     let later = recover_interrupted(&nm, TEST_UMASK, true, &unused).unwrap();
     assert_eq!(later, Recovery::default());
+    let lookalikes = [
+        write(tmp.path().join("node_modules.npm-reflink-kept-notes")),
+        write(tmp.path().join("node_modules.npm-reflink-kept-1-r1")),
+        write(
+            tmp.path()
+                .join("node_modules.npm-reflink-kept-1-release/file"),
+        ),
+    ];
     assert!(recover(tmp.path(), &nested, false).cleaned);
     assert!(!kept.exists(), "npm ci drops user entries");
+    for path in lookalikes {
+        assert!(path.exists(), "{}", path.display());
+    }
 }
 
 #[test]

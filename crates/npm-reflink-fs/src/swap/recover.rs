@@ -43,12 +43,11 @@ pub fn recover_interrupted(
     let Some(project) = root_tree.parent() else {
         return Ok(recovery);
     };
-    let kept = if keep_user_entries {
-        Vec::new()
-    } else {
-        siblings_of(root_tree, &[KEPT_MARKER], |_, _| true)?
-    };
-    if kept.is_empty() && !was_interrupted(root_tree)? {
+    let mut siblings = Siblings::of(root_tree)?;
+    if keep_user_entries {
+        siblings.kept.clear();
+    }
+    if siblings.kept.is_empty() && siblings.abandoned.is_empty() && !was_interrupted(root_tree)? {
         return Ok(recovery);
     }
     let Some(nested_trees) = nested_trees() else {
@@ -57,7 +56,7 @@ pub fn recover_interrupted(
     let Some(_lock) = try_acquire_project_lock(root_tree)? else {
         return Ok(recovery);
     };
-    for path in &kept {
+    for path in &siblings.kept {
         recovery.cleaned |= validate::remove_tree_force(path).is_ok();
     }
     for tree in nested_trees.iter().map(PathBuf::as_path).chain([root_tree]) {
@@ -75,9 +74,7 @@ pub fn recover_interrupted(
 }
 
 fn was_interrupted(root_tree: &Path) -> Result<bool, FsError> {
-    if fs::symlink_metadata(project_lock_path(root_tree)?).is_ok()
-        || !abandoned_siblings(root_tree)?.is_empty()
-    {
+    if fs::symlink_metadata(project_lock_path(root_tree)?).is_ok() {
         return Ok(true);
     }
     let modified = |meta: fs::Metadata| meta.modified().ok();
@@ -185,42 +182,53 @@ fn is_abandoned_inside(name: &OsStr) -> bool {
     })
 }
 
-pub(super) fn abandoned_siblings(tree: &Path) -> Result<Vec<PathBuf>, FsError> {
-    siblings_of(tree, &[SWAP_TMP_MARKER, SWAP_OLD_MARKER], is_abandoned)
+fn is_kept(name: &str, prefix: &str) -> bool {
+    let all_digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.split_once("-r"))
+        .is_some_and(|(pid, seq)| all_digits(pid) && all_digits(seq))
 }
 
-fn siblings_of(
-    tree: &Path,
-    markers: &[&str],
-    matches: impl Fn(&str, &str) -> bool,
-) -> Result<Vec<PathBuf>, FsError> {
-    let (parent, name) = validate_target_path(tree)?;
-    let entries = match fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(FsError::Io {
-                operation: "read_dir",
-                path: parent.to_path_buf(),
-                source,
-            });
+#[derive(Default)]
+struct Siblings {
+    abandoned: Vec<PathBuf>,
+    kept: Vec<PathBuf>,
+}
+
+impl Siblings {
+    fn of(tree: &Path) -> Result<Self, FsError> {
+        let (parent, name) = validate_target_path(tree)?;
+        let mut siblings = Self::default();
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(siblings),
+            Err(source) => {
+                return Err(FsError::Io {
+                    operation: "read_dir",
+                    path: parent.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let [tmp, old, kept] =
+            [SWAP_TMP_MARKER, SWAP_OLD_MARKER, KEPT_MARKER].map(|marker| format!("{name}{marker}"));
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if is_abandoned(file_name, &tmp) || is_abandoned(file_name, &old) {
+                siblings.abandoned.push(entry.path());
+            } else if is_kept(file_name, &kept) && is_real_dir(&entry.path()) {
+                siblings.kept.push(entry.path());
+            }
         }
-    };
-    let prefixes: Vec<String> = markers
-        .iter()
-        .map(|marker| format!("{name}{marker}"))
-        .collect();
-    Ok(entries
-        .flatten()
-        .filter(|entry| {
-            entry.file_name().to_str().is_some_and(|name| {
-                prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix) && matches(name, prefix))
-            })
-        })
-        .map(|entry| entry.path())
-        .collect())
+        Ok(siblings)
+    }
+}
+
+pub(super) fn abandoned_siblings(tree: &Path) -> Result<Vec<PathBuf>, FsError> {
+    Siblings::of(tree).map(|siblings| siblings.abandoned)
 }
 
 pub(super) fn claim(path: &Path, target_name: &str) -> Option<PathBuf> {
