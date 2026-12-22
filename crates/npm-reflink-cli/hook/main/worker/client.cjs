@@ -34,7 +34,7 @@ function recoverBuildExtract(fs, path, dest, claim, pid, id) {
     }
     const displaced = [];
     try {
-      const aside = `${base}.npm-reflink-old-${pid}-`;
+      const aside = `.npm-reflink-stage.npm-reflink-old-${pid}-`;
       for (const name of fs.readdirSync(parent)) {
         const p = path.join(parent, name);
         if (name.startsWith(aside) && dirIdentity(fs, p) === claim.dest) {

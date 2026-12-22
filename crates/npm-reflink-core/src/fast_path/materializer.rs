@@ -46,6 +46,18 @@ pub enum SwapHandleKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryScope {
+    pub nested_trees: Vec<PathBuf>,
+    pub keep_user_entries: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    pub cleaned: bool,
+    pub kept: Vec<PathBuf>,
+}
+
 pub trait PackageMaterializer: Send + Sync {
     fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
         let _ = (src_dir, dst_dir, needs_clone);
@@ -105,9 +117,13 @@ pub trait PackageMaterializer: Send + Sync {
 
     fn sweep_stale_siblings(&self, target: &Path) -> io::Result<usize>;
 
-    fn recover_interrupted(&self, root_tree: &Path, nested_trees: &[PathBuf]) -> io::Result<bool> {
-        let _ = (root_tree, nested_trees);
-        Ok(false)
+    fn recover_interrupted(
+        &self,
+        root_tree: &Path,
+        scope: &dyn Fn() -> Option<RecoveryScope>,
+    ) -> io::Result<Recovery> {
+        let _ = (root_tree, scope);
+        Ok(Recovery::default())
     }
 
     fn umask(&self) -> Umask;

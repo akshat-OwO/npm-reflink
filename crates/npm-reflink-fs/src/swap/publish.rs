@@ -11,7 +11,7 @@ use npm_reflink_core::{
 };
 
 use super::{
-    MAX_SWAP_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, StagedSwap, StagedSwapKind,
+    ASIDE_IN_TREE, MAX_SWAP_ATTEMPTS, SWAP_OLD_MARKER, SWAP_SEQ, StagedSwap, StagedSwapKind,
     dot_entries::{inspect_dot_entries, preserve_user_dot_entries},
     staging::{abort_staging, create_staging, ensure_our_temp_name, validate_target_path},
 };
@@ -283,7 +283,10 @@ fn exchange(step: &str, a: &Path, b: &Path) -> io::Result<()> {
 fn unique_aside_path(parent: &Path, name: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!("{name}{SWAP_OLD_MARKER}{pid}-{seq}"))
+    if name == "node_modules" {
+        return parent.join(format!("{name}{SWAP_OLD_MARKER}{pid}-{seq}"));
+    }
+    parent.join(format!("{ASIDE_IN_TREE}{SWAP_OLD_MARKER}{pid}-s{seq}"))
 }
 
 fn is_target_occupied_error(err: &io::Error) -> bool {

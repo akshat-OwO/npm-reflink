@@ -1,10 +1,10 @@
-use std::{collections::BTreeSet, io, ops::ControlFlow, path::PathBuf, time::Instant};
+use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
 use super::RunCtx;
 use crate::{
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
-        evaluate_dir_skipping,
+        evaluate_dir_skipping, written_project,
     },
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_INERT_REASON,
@@ -13,7 +13,7 @@ use crate::{
         in_place::{InPlace, plan_in_place},
         isolation::isolate_hardlinked_packages,
         materialize::collect_top_nm_roots,
-        materializer::PackageMaterializer,
+        materializer::{PackageMaterializer, RecoveryScope},
         noop::{
             build_noop_or_fallback, has_existing_tree_to_reconcile, link_noop_bins,
             project_has_any_scripts, root_has_project_scripts, sync_noop_hidden_lockfile,
@@ -28,7 +28,6 @@ use crate::{
         store_access::resolve_store_root_for_opts,
     },
     hidden_lockfile::noop_tree_state,
-    lockfile::ProjectManifests,
     npm_support::blocked_npm_major,
     policy::ScriptPolicy,
     progress,
@@ -38,30 +37,47 @@ use crate::{
 fn recover_interrupted(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
-    manifests: Option<&ProjectManifests<'_>>,
-) -> bool {
-    let nested: Vec<PathBuf> = manifests
-        .into_iter()
-        .flat_map(|manifests| manifests.workspaces.keys())
-        .map(|workspace| opts.cwd.join(workspace).join("node_modules"))
-        .collect();
-    match materializer.recover_interrupted(&opts.cwd.join("node_modules"), &nested) {
-        Ok(recovered) => {
-            if recovered && opts.debug {
+    owned: &BTreeSet<String>,
+) {
+    let scope = || {
+        let written = written_project(
+            &opts.cwd,
+            opts.command.as_deref(),
+            &opts.npm_argv,
+            opts.platform.clone(),
+            &opts.env,
+            opts.home.as_deref(),
+            opts.runtime.as_ref(),
+            owned,
+        )?;
+        Some(RecoveryScope {
+            nested_trees: written
+                .workspaces
+                .iter()
+                .map(|workspace| opts.cwd.join(workspace).join("node_modules"))
+                .collect(),
+            keep_user_entries: written.command == InstallCommand::Install,
+        })
+    };
+    let recovered = materializer.recover_interrupted(&opts.cwd.join("node_modules"), &scope);
+    if !opts.debug {
+        return;
+    }
+    match recovered {
+        Ok(recovery) => {
+            if recovery.cleaned {
                 debug_log(format_args!(
-                    "[npm-reflink] removed what an interrupted install left behind"
+                    "[npm-reflink] recovery: removed what an interrupted install left behind"
                 ));
             }
-            recovered
-        }
-        Err(err) => {
-            if opts.debug {
+            for kept in &recovery.kept {
                 debug_log(format_args!(
-                    "[npm-reflink] could not clean up after an interrupted install: {err}"
+                    "[npm-reflink] recovery: kept {}, whose dot entries exist in node_modules too",
+                    kept.display()
                 ));
             }
-            false
         }
+        Err(err) => debug_log(format_args!("[npm-reflink] recovery failed: {err}")),
     }
 }
 
@@ -87,24 +103,20 @@ pub(super) fn evaluate<'r>(
     }
 
     let t_plan = Instant::now();
-    let evaluate_dir = || {
-        evaluate_dir_skipping(
-            &opts.cwd,
-            opts.command.as_deref(),
-            &opts.npm_argv,
-            opts.platform.clone(),
-            &opts.env,
-            opts.home.as_deref(),
-            opts.runtime.as_ref(),
-            &opts.integrity_dirs(),
-            &owned,
-        )
-    };
-    let mut evaluated = evaluate_dir();
-    if !opts.post_resolve() && recover_interrupted(opts, materializer, evaluated.manifests.as_ref())
-    {
-        evaluated = evaluate_dir();
+    if !opts.post_resolve() {
+        recover_interrupted(opts, materializer, &owned);
     }
+    let evaluated = evaluate_dir_skipping(
+        &opts.cwd,
+        opts.command.as_deref(),
+        &opts.npm_argv,
+        opts.platform.clone(),
+        &opts.env,
+        opts.home.as_deref(),
+        opts.runtime.as_ref(),
+        &opts.integrity_dirs(),
+        &owned,
+    );
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
     let resolvable = evaluated.resolvable;

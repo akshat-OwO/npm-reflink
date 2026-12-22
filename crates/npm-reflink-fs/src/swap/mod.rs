@@ -28,6 +28,8 @@ pub const SWAP_TMP_MARKER: &str = ".npm-reflink-tmp-";
 
 pub const SWAP_OLD_MARKER: &str = ".npm-reflink-old-";
 
+const ASIDE_IN_TREE: &str = ".npm-reflink-stage";
+
 pub const LOCK_MARKER: &str = ".npm-reflink-lock";
 
 const MAX_SWAP_ATTEMPTS: usize = 16;

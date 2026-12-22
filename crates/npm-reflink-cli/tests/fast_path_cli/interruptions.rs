@@ -1,277 +1,10 @@
 use std::{collections::BTreeSet, sync::Mutex};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::*;
+use super::{interrupted_project::*, *};
 
 const KILLED: i32 = 86;
-
-struct Pkg {
-    name: &'static str,
-    version: &'static str,
-    bin: Option<&'static str>,
-}
-
-const fn pkg(name: &'static str, version: &'static str, bin: Option<&'static str>) -> Pkg {
-    Pkg { name, version, bin }
-}
-
-struct Generation {
-    root: &'static [(&'static str, Pkg)],
-    workspace: &'static str,
-}
-
-const OLD: Generation = Generation {
-    root: &[
-        ("node_modules/@gone/pkg", pkg("@gone/pkg", "1.0.0", None)),
-        (
-            "node_modules/changer",
-            pkg("changer", "1.0.0", Some("changer")),
-        ),
-        ("node_modules/gone", pkg("gone", "1.0.0", Some("gone"))),
-        ("node_modules/keep", pkg("keep", "1.0.0", Some("keep"))),
-        ("node_modules/nested", pkg("nested", "3.0.0", None)),
-    ],
-    workspace: "1.0.0",
-};
-
-const NEW: Generation = Generation {
-    root: &[
-        ("node_modules/@added/pkg", pkg("@added/pkg", "1.0.0", None)),
-        (
-            "node_modules/changer",
-            pkg("changer", "2.0.0", Some("changer")),
-        ),
-        ("node_modules/keep", pkg("keep", "1.0.0", Some("keep"))),
-        ("node_modules/nested", pkg("nested", "3.0.0", None)),
-        ("node_modules/zeta", pkg("zeta", "1.0.0", Some("keep"))),
-    ],
-    workspace: "2.0.0",
-};
-
-struct Fixture {
-    tmp: TempDir,
-    integrities: BTreeMap<(&'static str, &'static str), String>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        discard(self.tmp.path());
-    }
-}
-
-fn discard(dir: &Path) {
-    fn make_writable(dir: &Path) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                make_writable(&entry.path());
-            }
-        }
-    }
-    make_writable(dir);
-    let _ = fs::remove_dir_all(dir);
-}
-
-fn discard_project(dir: &Path) {
-    discard(dir);
-    discard(&dir.with_extension("store"));
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let mut integrities = BTreeMap::new();
-        let nested = [pkg("nested", "1.0.0", None), pkg("nested", "2.0.0", None)];
-        for package in OLD
-            .root
-            .iter()
-            .chain(NEW.root)
-            .map(|(_, p)| p)
-            .chain(&nested)
-        {
-            let mut manifest = json!({ "name": package.name, "version": package.version });
-            if let Some(bin) = package.bin {
-                manifest["bin"] = json!({ bin: "cli.js" });
-            }
-            let index = format!("module.exports = '{}@{}';\n", package.name, package.version);
-            let (tgz, integrity) = build_tgz(&[
-                ("package.json", manifest.to_string().as_bytes(), 0o644),
-                ("index.js", index.as_bytes(), 0o644),
-                ("cli.js", b"#!/usr/bin/env node\n", 0o644),
-            ]);
-            write_cacache_blob(&tmp.path().join("cache"), &integrity, &tgz);
-            integrities.insert((package.name, package.version), integrity.to_sri());
-        }
-        Self { tmp, integrities }
-    }
-
-    fn write_generation(&self, dir: &Path, generation: &Generation) {
-        let locked = |package: &Pkg| {
-            let base = package.name.rsplit('/').next().unwrap();
-            let mut entry = json!({
-                "version": package.version,
-                "resolved": format!(
-                    "https://registry.npmjs.org/{}/-/{base}-{}.tgz",
-                    package.name, package.version
-                ),
-                "integrity": self.integrities[&(package.name, package.version)],
-            });
-            if let Some(bin) = package.bin {
-                entry["bin"] = json!({ bin: "cli.js" });
-            }
-            entry
-        };
-        let deps: BTreeMap<&str, &str> = generation
-            .root
-            .iter()
-            .map(|(_, package)| (package.name, package.version))
-            .collect();
-        let root = json!({
-            "name": "interrupted",
-            "version": "1.0.0",
-            "workspaces": ["packages/*"],
-            "dependencies": deps,
-        });
-        let workspace = json!({
-            "name": "ws",
-            "version": "1.0.0",
-            "dependencies": { "nested": generation.workspace },
-        });
-        let mut packages = serde_json::Map::new();
-        packages.insert(String::new(), root.clone());
-        for (location, package) in generation.root {
-            packages.insert((*location).to_owned(), locked(package));
-        }
-        packages.insert(
-            "node_modules/ws".to_owned(),
-            json!({ "resolved": "packages/ws", "link": true }),
-        );
-        packages.insert("packages/ws".to_owned(), workspace.clone());
-        packages.insert(
-            "packages/ws/node_modules/nested".to_owned(),
-            locked(&pkg("nested", generation.workspace, None)),
-        );
-        write_json_file(&dir.join("package.json"), &root);
-        write_json_file(&dir.join("packages/ws/package.json"), &workspace);
-        write_json_file(
-            &dir.join("package-lock.json"),
-            &json!({
-                "name": "interrupted",
-                "version": "1.0.0",
-                "lockfileVersion": 3,
-                "requires": true,
-                "packages": packages,
-            }),
-        );
-    }
-
-    fn command(&self, dir: &Path, store: &Path, args: &[&str], fault: &str) -> Command {
-        let mut cmd = fast_path_cli_cmd(
-            dir,
-            store,
-            &self.tmp.path().join("cache"),
-            self.tmp.path(),
-            Some((
-                &self.tmp.path().join("bin/node"),
-                &self.tmp.path().join("lib/node_modules/npm"),
-            )),
-            args,
-            true,
-        );
-        cmd.env("HOME", self.tmp.path())
-            .env("NPM_REFLINK_TEST_FAULT", fault);
-        cmd
-    }
-
-    fn run(&self, dir: &Path, command: &str, fault: &str) -> std::process::Output {
-        let store = dir.with_extension("store");
-        self.command(dir, &store, &["--command", command], fault)
-            .output()
-            .unwrap()
-    }
-
-    fn install(&self, dir: &Path, command: &str) -> Value {
-        let out = self.run(dir, command, "");
-        assert_ok(&out, command);
-        parse_single_json_stdout(&out)
-    }
-}
-
-const TREES: [&str; 2] = ["node_modules", "packages/ws/node_modules"];
-
-const DOT_FILES: [&str; 3] = [
-    "node_modules/.cache/data",
-    "node_modules/.vite/data",
-    "packages/ws/node_modules/.cache/data",
-];
-
-type Trees = Vec<BTreeMap<String, TreeEntry>>;
-
-fn installed(dir: &Path) -> Trees {
-    TREES
-        .iter()
-        .map(|tree| {
-            let mut entries = snapshot_tree(&dir.join(tree));
-            entries.retain(|rel, _| !rel.starts_with(".cache") && !rel.starts_with(".vite"));
-            entries
-        })
-        .collect()
-}
-
-fn leftovers(dir: &Path) -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .contains(".npm-reflink-")
-            {
-                out.push(rel.to_string_lossy().into_owned());
-            } else if entry.file_type().unwrap().is_dir() {
-                walk(root, &entry.path(), out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out);
-    out.sort();
-    out
-}
-
-fn partial_store_entries(store: &Path) -> Vec<String> {
-    let mut staged = Vec::new();
-    for shard in fs::read_dir(store.join("v2/packages"))
-        .into_iter()
-        .flatten()
-    {
-        for entry in fs::read_dir(shard.unwrap().path()).unwrap() {
-            let path = entry.unwrap().path();
-            if path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(".tmp-")
-            {
-                staged.push(path.display().to_string());
-            }
-        }
-    }
-    store_entry_dirs(store)
-        .iter()
-        .filter(|entry| {
-            ["package.json", "index.js", "cli.js"]
-                .iter()
-                .any(|file| !entry.join(file).is_file())
-        })
-        .map(|entry| entry.display().to_string())
-        .chain(staged)
-        .collect()
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Start {
@@ -777,4 +510,42 @@ fn a_worker_killed_while_it_places_a_package_leaves_nothing_npm_trusts() {
         assert_ok(&f.run(&dir, "install", ""), step);
         assert_eq!(leftovers(&dir), Vec::<String>::new(), "{step}");
     }
+}
+
+#[test]
+fn recovery_waits_for_an_install_that_writes_the_tree() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let f = Fixture::new();
+    let killed = |name: &str| {
+        let dir = f.tmp.path().join(name);
+        prepare(&f, &dir, &SCENARIOS[1]);
+        let out = f.run(&dir, "ci", "tree-published");
+        assert_eq!(out.status.code(), Some(KILLED), "{name}");
+        dir
+    };
+    let run = |dir: &Path, args: &[&str]| {
+        let store = dir.with_extension("store");
+        let out = f.command(dir, &store, args, "").output().unwrap();
+        assert_ok(&out, &format!("{args:?}"));
+    };
+    let dir = killed("read-only");
+    let left = leftovers(&dir);
+    assert_eq!(left.len(), 3, "{left:?}");
+    for flag in ["--dry-run", "--package-lock-only"] {
+        for command in ["install", "ci"] {
+            run(&dir, &["--command", command, "--", flag]);
+            assert_eq!(leftovers(&dir), left, "{command} {flag}");
+        }
+    }
+    let manifest = fs::read_to_string(dir.join("package.json")).unwrap();
+    fs::write(dir.join("package.json"), "{").unwrap();
+    run(&dir, &["--command", "install"]);
+    assert_eq!(leftovers(&dir), left, "workspaces unknown");
+
+    fs::write(dir.join("package.json"), manifest).unwrap();
+    fs::remove_file(dir.join("package-lock.json")).unwrap();
+    run(&dir, &["--command", "install"]);
+    assert_eq!(leftovers(&dir), Vec::<String>::new(), "missing lockfile");
 }

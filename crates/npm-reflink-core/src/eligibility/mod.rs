@@ -65,7 +65,9 @@ pub use project_dir::{
     EvaluatedDir, IntegrityDirs, evaluate_dir, evaluate_dir_all_reasons, evaluate_dir_with_context,
     evaluate_dir_with_integrity_dirs,
 };
-pub(crate) use project_dir::{evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw};
+pub(crate) use project_dir::{
+    evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, written_project,
+};
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};
 pub(crate) use registry::dist_tarball_fetch_url;

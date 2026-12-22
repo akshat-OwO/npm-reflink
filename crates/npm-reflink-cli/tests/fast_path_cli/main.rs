@@ -41,6 +41,10 @@ mod trash;
 
 #[cfg(unix)]
 #[cfg(test)]
+mod interrupted_project;
+
+#[cfg(unix)]
+#[cfg(test)]
 mod interruptions;
 
 use support::*;
