@@ -1,5 +1,7 @@
+use std::time::SystemTime;
+
 use super::*;
-use crate::store::{EntryKey, EntryKind, STORE_VERSION_DIR};
+use crate::store::{EntryKey, EntryKind, STORE_VERSION_DIR, Use};
 
 const CHECK_LOCK_FILE: &str = "check.lock";
 
@@ -49,6 +51,7 @@ impl CacacheBridge {
         &self,
         entries: &BTreeSet<EntryKey>,
         project: &Path,
+        before: SystemTime,
     ) -> Result<(), CacacheError> {
         let store = self.store();
         let Ok(lock) = fs::OpenOptions::new()
@@ -60,9 +63,10 @@ impl CacacheBridge {
             return Ok(());
         };
         let _ = lock.lock();
+        let used = Use { project, before };
         let mut failure = None;
         for (kind, integrity) in entries {
-            let checked = store.check_entry(integrity, *kind, || {
+            let checked = store.check_entry(integrity, *kind, &used, || {
                 let blob = VerifiedBlob::open(*integrity, &self.content_path(integrity))
                     .ok()
                     .flatten()?;
@@ -75,7 +79,6 @@ impl CacacheBridge {
                 failure.get_or_insert(err);
             }
         }
-        store.leave_repair_notices(project);
         failure.map_or(Ok(()), |err| Err(err.into()))
     }
 }

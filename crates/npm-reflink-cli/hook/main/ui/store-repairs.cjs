@@ -1,4 +1,4 @@
-const storeRepairs = { seen: new Set(), pending: [], armed: false };
+const storeRepairs = { seen: new Set(), pending: [], awaitingNpm: false };
 
 function storeRepairMessage(repair) {
   const what = repair.package || repair.integrity;
@@ -29,19 +29,20 @@ function noteStoreRepairs(answer) {
   if (storeRepairs.pending.length === 0) {
     return;
   }
-  if (process.listenerCount('log') > 0) {
+  const toNpm = () => {
     flushStoreRepairs((message) => process.emit('log', 'warn', 'npm-reflink', message));
-    return;
-  }
-  if (!storeRepairs.armed) {
-    storeRepairs.armed = true;
-    process.once('exit', () => {
-      if (showsWarnings(process.env.npm_config_loglevel || 'notice')) {
-        flushStoreRepairs((message) => {
-          process.stderr.write(`${warnPrefix('npm-reflink', false).join(' ')} ${message}\n`);
-        });
+  };
+  if (process.listenerCount('log') > 0) {
+    toNpm();
+  } else if (!storeRepairs.awaitingNpm) {
+    storeRepairs.awaitingNpm = true;
+    const onListener = (event) => {
+      if (event === 'log') {
+        process.removeListener('newListener', onListener);
+        setImmediate(toNpm);
       }
-    });
+    };
+    process.on('newListener', onListener);
   }
 }
 

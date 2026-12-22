@@ -56,10 +56,17 @@ fn open(dir: &tempfile::TempDir, kind: EntryKind) -> Store {
     }
 }
 
+fn used_now() -> Use<'static> {
+    Use {
+        project: Path::new("/app"),
+        before: SystemTime::now(),
+    }
+}
+
 fn after_check(dir: &tempfile::TempDir, kind: EntryKind) -> Option<EntryKind> {
     let store = open(dir, kind);
     store
-        .check_entry(&INTEGRITY, kind, || {
+        .check_entry(&INTEGRITY, kind, &used_now(), || {
             None::<fn(&Path, &mut ContentHashes) -> _>
         })
         .unwrap();
@@ -203,7 +210,7 @@ fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_w
 
             let store = open(&dir, kind);
             store
-                .check_entry(&INTEGRITY, kind, || {
+                .check_entry(&INTEGRITY, kind, &used_now(), || {
                     (tarball == Tarball::Cached).then_some(unpack)
                 })
                 .unwrap();
@@ -255,4 +262,50 @@ fn migrating_an_entry_carries_its_record_over_damage_included() {
              finds the original"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_reads_no_contents_when_an_archive_cut_mtimes_to_whole_seconds() {
+    for (case, dir, kind) in stores() {
+        let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+        let file = entry.path().join("lib/index.js");
+        let recorded = lib_mtime(&open(&dir, kind), kind);
+        make_writable(&file);
+        fs::write(&file, "module.exports = 2;\n").unwrap();
+        fs::File::open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(recorded.secs.try_into().unwrap()))
+            .unwrap();
+        assert_eq!(
+            after_check(&dir, kind),
+            Some(kind),
+            "{case}: only reading the file could have shown the edit"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = EntryKind::ReadOnly;
+    let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+    let earlier = used_now();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(after_check(&dir, kind), Some(kind));
+    make_writable(&entry.path().join("lib"));
+    edit(&entry.path().join("lib/index.js"), "");
+
+    let store = open(&dir, kind);
+    let no_tarball = || None::<fn(&Path, &mut ContentHashes) -> _>;
+    store
+        .check_entry(&INTEGRITY, kind, &earlier, no_tarball)
+        .unwrap();
+    assert!(store.lookup(&INTEGRITY).is_some());
+    std::thread::sleep(Duration::from_millis(20));
+    store
+        .check_entry(&INTEGRITY, kind, &used_now(), no_tarball)
+        .unwrap();
+    assert!(store.lookup(&INTEGRITY).is_none());
 }

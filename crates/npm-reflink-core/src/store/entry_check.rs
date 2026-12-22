@@ -1,15 +1,23 @@
 use super::{
+    entry::open_for_set_times,
     ingest::StagingGuard,
     record::{Compared, ContentCheck, Damage, DamageKind, EntryRecord, scan_tree},
     *,
 };
 use crate::fast_path::fs_identity;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Use<'a> {
+    pub(crate) project: &'a Path,
+    pub(crate) before: SystemTime,
+}
+
 impl Store {
     pub(crate) fn check_entry<U>(
         &self,
         integrity: &Integrity,
         kind: EntryKind,
+        used: &Use<'_>,
         tarball: impl FnOnce() -> Option<U>,
     ) -> Result<(), StoreError>
     where
@@ -18,9 +26,17 @@ impl Store {
         let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
+        let started = SystemTime::now();
+        let record_path = self.entry_record_path(integrity, kind);
+        let checked_since_use = fs::metadata(&record_path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|checked| checked >= used.before && checked <= started);
+        if checked_since_use {
+            return Ok(());
+        }
         let identity = fs_identity(&entry.path);
         let damage = match self.entry_record(integrity, kind) {
-            RecordState::Absent => return self.record_unrecorded(&entry, tarball()),
+            RecordState::Absent => return self.record_unrecorded(&entry, used, tarball()),
             RecordState::Unreadable => {
                 Some(Damage::new(Path::new(""), DamageKind::RecordUnreadable))
             }
@@ -28,16 +44,23 @@ impl Store {
                 self.damage_against(&entry, &record)
                     .map_err(|source| StoreError::Record {
                         integrity: *integrity,
-                        path: self.entry_record_path(integrity, kind),
+                        path: record_path.clone(),
                         source,
                     })?
             }
         };
-        if let Some(damage) = damage
-            && self.set_aside(&entry, identity, &damage)
-            && let Some(unpack) = tarball()
-        {
-            self.ingest_hashed(integrity, unpack)?;
+        match damage {
+            None => {
+                let _ = open_for_set_times(&record_path)
+                    .and_then(|record| record.set_modified(started));
+            }
+            Some(damage) => {
+                if self.set_aside(&entry, identity, &damage, used.project)
+                    && let Some(unpack) = tarball()
+                {
+                    self.ingest_hashed(integrity, unpack)?;
+                }
+            }
         }
         Ok(())
     }
@@ -63,6 +86,7 @@ impl Store {
     fn record_unrecorded(
         &self,
         entry: &StoreEntry,
+        used: &Use<'_>,
         unpack: Option<impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>>,
     ) -> Result<(), StoreError> {
         let StoreEntry {
@@ -74,7 +98,7 @@ impl Store {
             source,
         };
         if let Some(unpack) = unpack
-            && self.compare_with_tarball(entry, unpack)?
+            && self.compare_with_tarball(entry, used, unpack)?
         {
             return Ok(());
         }
@@ -95,6 +119,7 @@ impl Store {
     fn compare_with_tarball(
         &self,
         entry: &StoreEntry,
+        used: &Use<'_>,
         unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<bool, StoreError> {
         let StoreEntry {
@@ -133,7 +158,7 @@ impl Store {
         };
         self.write_entry_record(&expected, kind)
             .map_err(record_err)?;
-        if self.set_aside(entry, identity, &damage)
+        if self.set_aside(entry, identity, &damage, used.project)
             && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
         {
             guard.disarm();

@@ -3,7 +3,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
-use super::{install_scripts::no_follow, record::Damage, *};
+use super::{ingest::set_aside_fault_point, install_scripts::no_follow, record::Damage, *};
 use crate::fast_path::{FsIdentity, fs_identity};
 
 pub const REPAIR_LOG_FILE: &str = "repairs";
@@ -38,7 +38,6 @@ pub type EntryKey = (EntryKind, Integrity);
 pub(super) struct Checks {
     ingested: Mutex<BTreeSet<EntryKey>>,
     used: Mutex<BTreeSet<EntryKey>>,
-    repairs: Mutex<Vec<EntryRepair>>,
     notices_read: AtomicBool,
 }
 
@@ -91,6 +90,7 @@ impl Store {
         entry: &StoreEntry,
         checked: Option<FsIdentity>,
         damage: &Damage,
+        project: &Path,
     ) -> bool {
         let package = package_id(&entry.path);
         let aside = self.unique_staging_path(&entry.integrity, entry.kind);
@@ -108,14 +108,21 @@ impl Store {
             }
             return false;
         }
-        let _ = remove_tree_force(&aside);
         let repair = EntryRepair {
             package,
             integrity: entry.integrity.to_sri(),
             damage: damage.to_string(),
         };
         let _ = self.log_repair(&repair);
-        locked(&self.checks.repairs).push(repair);
+        let _ = append_line(
+            &self.repair_notice_path(),
+            &RepairNotice {
+                repair,
+                project: project.to_path_buf(),
+            },
+        );
+        set_aside_fault_point();
+        let _ = remove_tree_force(&aside);
         true
     }
 
@@ -142,16 +149,6 @@ impl Store {
 
     fn repair_notice_path(&self) -> PathBuf {
         self.root.join(STORE_VERSION_DIR).join(REPAIR_NOTICE_FILE)
-    }
-
-    pub(crate) fn leave_repair_notices(&self, project: &Path) {
-        for repair in std::mem::take(&mut *locked(&self.checks.repairs)) {
-            let notice = RepairNotice {
-                repair,
-                project: project.to_path_buf(),
-            };
-            let _ = append_line(&self.repair_notice_path(), &notice);
-        }
     }
 }
 

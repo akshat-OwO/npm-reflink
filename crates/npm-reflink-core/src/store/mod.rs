@@ -215,6 +215,7 @@ pub use record::{
 };
 
 mod entry_check;
+pub(crate) use entry_check::Use;
 
 mod repair;
 use repair::Checks;

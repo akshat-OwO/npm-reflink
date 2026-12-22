@@ -26,7 +26,7 @@ use self::{
 };
 use crate::{
     cli::FastPathArgs,
-    entry_check::spawn_entry_check,
+    entry_check::{npm_pid, spawn_entry_check},
     hook, progress,
     runtime_env::resolve_runtime_env,
     stdio::{errln, print_out},
@@ -34,6 +34,10 @@ use crate::{
 };
 
 pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
+    let npm = npm_pid();
+    if let Some(fd) = args.progress_fd {
+        npm_reflink_fs::keep_from_children(fd);
+    }
     let git = if args.git_keys_stdin {
         let mut raw = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut raw) {
@@ -188,7 +192,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
                 spawn_or_reap_trash(trash);
             }
             if let Some(used) = &result.used_entries {
-                let _ = spawn_entry_check(used, &opts.cwd);
+                let _ = spawn_entry_check(used, &opts.cwd, npm);
             }
             match serde_json::to_string(&result) {
                 Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),

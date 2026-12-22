@@ -1,0 +1,145 @@
+use std::{
+    os::unix::process::CommandExt as _,
+    path::PathBuf,
+    process::Stdio,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use super::*;
+
+struct Setup {
+    scratch: TempDir,
+    store: TempDir,
+    cache: TempDir,
+    project: TempDir,
+    hook: PathBuf,
+    _registry: LocalTarballRegistry,
+}
+
+impl Setup {
+    fn new() -> Self {
+        let scratch = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let hook = write_isolated_hook(scratch.path());
+        let registry = create_warm_fixture(project.path(), cache.path(), serde_json::Value::Null);
+        Self {
+            scratch,
+            store: TempDir::new().unwrap(),
+            cache,
+            project,
+            hook,
+            _registry: registry,
+        }
+    }
+
+    fn ci(&self, args: &[&str]) -> Command {
+        let mut cmd = hooked_npm_cmd(
+            self.project.path(),
+            self.scratch.path(),
+            self.cache.path(),
+            self.store.path(),
+            &self.hook,
+            false,
+        );
+        cmd.args(["ci", "--no-audit", "--no-fund"]).args(args);
+        cmd
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn nothing_that_waits_for_npm_waits_for_its_entry_check() {
+    if !assert_npm_available() {
+        return;
+    }
+    let setup = Setup::new();
+    assert_ok(&setup.ci(&[]).output().unwrap(), "first npm ci");
+
+    let lock = fs::File::create(setup.store.path().join("v2/check.lock")).unwrap();
+    lock.lock().unwrap();
+    for fast_path in ["1", "0"] {
+        let child = setup
+            .ci(&[])
+            .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+            .env("NPM_REFLINK_FAST_PATH", fast_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = format!("-{}", child.id());
+        let (send, output) = mpsc::channel();
+        std::thread::spawn(move || send.send(child.wait_with_output()));
+        let out = output
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("fast_path={fast_path}: the check holds npm's output open"));
+        assert_ok(&out.unwrap(), "npm ci while a check is held up");
+        wait_until("npm's process group to end", || {
+            !Command::new("kill")
+                .args(["-0", "--", &group])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        });
+    }
+}
+
+#[test]
+fn a_repair_warning_follows_npms_loglevel_and_never_reaches_stdout() {
+    if !assert_npm_available() {
+        return;
+    }
+    let setup = Setup::new();
+    assert_ok(&setup.ci(&[]).output().unwrap(), "first npm ci");
+    let cases: [(&[&str], &str, bool); 6] = [
+        (&[], "1", true),
+        (&["--loglevel=error"], "1", false),
+        (&["--silent"], "0", false),
+        (&["--loglevel=error"], "0", false),
+        (&["--json"], "1", true),
+        (&["--json", "--silent"], "1", false),
+    ];
+    for (args, fast_path, warns) in cases {
+        let case = format!("{args:?}, fast path {fast_path}");
+        fs::write(
+            setup.store.path().join("v2/repair-notices"),
+            "{\"package\":\"alpha-pkg@1.0.0\",\"integrity\":\"sha512-x\",\
+             \"damage\":\"`index.js` is missing\",\"project\":\"/app\"}\n",
+        )
+        .unwrap();
+        let out = setup
+            .ci(args)
+            .env("NPM_REFLINK_FAST_PATH", fast_path)
+            .output()
+            .unwrap();
+        assert_ok(&out, &case);
+        let stderr = stderr_str(&out);
+        let warnings = stderr
+            .matches(
+                "npm warn npm-reflink discarded a damaged Package Store copy of alpha-pkg@1.0.0",
+            )
+            .count();
+        assert_eq!(warnings, usize::from(warns), "{case}: {stderr}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains("damaged"), "{case}: {stdout}");
+        if args.contains(&"--json") {
+            serde_json::from_str::<serde_json::Value>(&stdout)
+                .unwrap_or_else(|err| panic!("{case}: {err}: {stdout}"));
+        }
+        assert!(
+            !setup.store.path().join("v2/repair-notices").exists(),
+            "{case}: the notice was taken"
+        );
+    }
+}

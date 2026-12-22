@@ -38,4 +38,12 @@ pub fn process_umask() -> Umask {
     *PROCESS_UMASK.get_or_init(|| Umask::new(sys::read_umask()))
 }
 
+pub fn run_in_background() {
+    sys::process::lower_priority();
+}
+
+pub fn keep_from_children(fd: u32) {
+    sys::process::close_on_exec(fd);
+}
+
 const INGESTION_UMASK: Umask = Umask::new(0o066);

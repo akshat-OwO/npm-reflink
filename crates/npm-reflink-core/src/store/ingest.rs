@@ -280,12 +280,18 @@ pub(super) enum StagedContents {
 pub(super) enum Phase {
     Ingest,
     Migrate,
+    Check,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FaultStep {
     Staged,
     Finalized,
+    SetAside,
+}
+
+pub(super) fn set_aside_fault_point() {
+    fault_point(Phase::Check, FaultStep::SetAside);
 }
 
 #[cfg(debug_assertions)]
@@ -296,10 +302,12 @@ fn fault_point(phase: Phase, step: FaultStep) {
     let phase = match phase {
         Phase::Ingest => "ingest",
         Phase::Migrate => "migrate",
+        Phase::Check => "check",
     };
     let step = match step {
         FaultStep::Staged => "staged",
         FaultStep::Finalized => "finalized",
+        FaultStep::SetAside => "set-aside",
     };
     if raw.to_str() == Some(&format!("{phase}-{step}")) {
         std::process::exit(86);

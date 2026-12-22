@@ -296,3 +296,65 @@ fn the_entry_check_runs_once_npm_has_exited() {
     let (after, _) = sandbox.install(&[]);
     assert_eq!(installed(&after), pristine);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_entry_check_does_not_inherit_the_terminal_progress_is_drawn_on() {
+    use std::{process::Stdio, sync::mpsc};
+
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    let lock = fs::File::create(sandbox.store.path().join("v2/check.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let project = sandbox.project();
+    let fast_path = sandbox.fast_path(&project, &["--progress-fd", "3"]);
+    let mut npm = Command::new("sh");
+    npm.args(["-c", "\"$@\" 3>&1 >/dev/null", "sh"])
+        .arg(fast_path.get_program())
+        .args(fast_path.get_args())
+        .stdout(Stdio::piped());
+    for (name, value) in fast_path.get_envs() {
+        match value {
+            Some(value) => npm.env(name, value),
+            None => npm.env_remove(name),
+        };
+    }
+    let npm = npm.env_remove(WAIT_FOR_ENTRY_CHECK_ENV).spawn().unwrap();
+    let (send, output) = mpsc::channel();
+    std::thread::spawn(move || send.send(npm.wait_with_output()));
+    let out = output
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the check holds the progress descriptor open");
+    assert_ok(&out.unwrap(), "fast-path with a progress descriptor");
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_check_killed_at_any_step_leaves_a_store_the_next_install_can_use() {
+    for step in ["check-set-aside", "ingest-staged", "ingest-finalized"] {
+        let sandbox = Sandbox::new();
+        let (first, _) = sandbox.install(&[]);
+        let pristine = installed(&first);
+        let entry = sandbox.entry();
+        unlock(&entry.join("index.js"));
+        fs::write(entry.join("index.js"), "").unwrap();
+
+        let project = sandbox.project();
+        let out = sandbox
+            .fast_path(&project, &[])
+            .env("NPM_REFLINK_TEST_FAULT", step)
+            .output()
+            .unwrap();
+        assert_ok(&out, step);
+        assert!(!entry.exists(), "{step}: the check died before its repair");
+
+        let (after, answer) = sandbox.install(&[]);
+        assert_eq!(answer["status"], "done", "{step}: {answer}");
+        assert_eq!(installed(&after), pristine, "{step}");
+        assert_eq!(
+            answer["repaired"][0]["package"], "victim@1.0.0",
+            "{step}: the notice survives: {answer}"
+        );
+    }
+}

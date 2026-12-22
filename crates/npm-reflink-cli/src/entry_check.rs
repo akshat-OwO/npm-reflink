@@ -2,6 +2,7 @@ use std::{
     io::{self, Read as _, Seek as _, Write as _},
     path::Path,
     process::{ExitCode, Stdio},
+    time::SystemTime,
 };
 
 use npm_reflink_core::{
@@ -15,6 +16,8 @@ use crate::{cli::CheckEntriesArgs, detached::detached_command, stdio::errln};
 const TEST_WAIT_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
 
 pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
+    let used_before = SystemTime::now();
+    npm_reflink_fs::run_in_background();
     let mut listed = String::new();
     if let Err(err) = io::stdin().read_to_string(&mut listed) {
         errln!("npm-reflink check-entries: cannot read the entries: {err}");
@@ -25,7 +28,7 @@ pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     }
     let store = Store::with_copier(&args.store_dir, Materializer::new());
     let bridge = CacacheBridge::new(store, &args.cacache_dir);
-    match bridge.check_used(&parse_used_entries(&listed), &args.project) {
+    match bridge.check_used(&parse_used_entries(&listed), &args.project, used_before) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             errln!("npm-reflink check-entries: {err}");
@@ -34,7 +37,11 @@ pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     }
 }
 
-pub(crate) fn spawn_entry_check(used: &UsedEntries, project: &Path) -> io::Result<()> {
+pub(crate) fn spawn_entry_check(
+    used: &UsedEntries,
+    project: &Path,
+    after_pid: Option<u32>,
+) -> io::Result<()> {
     let mut listed = tempfile::tempfile()?;
     listed.write_all(used.render().as_bytes())?;
     listed.rewind()?;
@@ -48,10 +55,20 @@ pub(crate) fn spawn_entry_check(used: &UsedEntries, project: &Path) -> io::Resul
     if cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some() {
         return cmd.status().map(drop);
     }
-    #[cfg(unix)]
-    cmd.arg("--after-pid")
-        .arg(std::os::unix::process::parent_id().to_string());
+    if let Some(pid) = after_pid {
+        cmd.arg("--after-pid").arg(pid.to_string());
+    }
     cmd.spawn().map(drop)
+}
+
+#[cfg(unix)]
+pub(crate) fn npm_pid() -> Option<u32> {
+    Some(std::os::unix::process::parent_id())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn npm_pid() -> Option<u32> {
+    None
 }
 
 #[cfg(unix)]
