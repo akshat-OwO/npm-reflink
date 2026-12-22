@@ -138,8 +138,13 @@ use content::{hex_lower, verify_digest_bytes, verify_digest_stream};
 mod blob;
 use blob::VerifiedBlob;
 
+mod pending;
+pub use pending::{InstallUse, PENDING_CHECKS_DIR};
+
+mod quiet;
+
 mod used;
-pub use used::{InstallUse, UsedEntries, parse_used_entries};
+pub use used::{CheckWait, UsedEntries, check_pending};
 
 mod bridge;
 pub use bridge::CacacheBridge;
@@ -147,5 +152,7 @@ pub use bridge::CacacheBridge;
 mod extract;
 use extract::{extract_archive_bytes, extract_archive_reader, extract_archive_stream};
 
+#[cfg(test)]
+mod pending_tests;
 #[cfg(test)]
 mod tests;

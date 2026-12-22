@@ -84,8 +84,8 @@ pub(crate) enum Command {
 
     #[command(
         hide = true,
-        about = "Compare the Store Entries listed on stdin with their Entry Records and set \
-                 damaged ones aside"
+        about = "Once no install uses the store, compare the Store Entries that installs used \
+                 with their Entry Records and replace damaged ones"
     )]
     CheckEntries(CheckEntriesArgs),
 }
@@ -94,21 +94,6 @@ pub(crate) enum Command {
 pub(crate) struct CheckEntriesArgs {
     #[arg(long, help = "Package Store root")]
     pub(crate) store_dir: PathBuf,
-
-    #[arg(long, help = "npm `_cacache` directory holding the entries' tarballs")]
-    pub(crate) cacache_dir: PathBuf,
-
-    #[arg(long, help = "Project whose install used the entries")]
-    pub(crate) project: PathBuf,
-
-    #[arg(
-        long,
-        help = "When that install started, in seconds since the Unix epoch"
-    )]
-    pub(crate) started: u64,
-
-    #[arg(long, help = "Start once this process has exited")]
-    pub(crate) after_pid: Option<u32>,
 }
 
 #[derive(Debug, Args)]

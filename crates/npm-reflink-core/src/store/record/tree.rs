@@ -1,6 +1,7 @@
 use std::io::Read as _;
 
 use super::*;
+use crate::pause;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::store) struct Found {
@@ -50,6 +51,7 @@ fn scan_dir(dir: &Path, rel: &Path, found: &mut Vec<Found>) -> io::Result<()> {
     }
     entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     for (name, entry) in entries {
+        pause::point()?;
         let path = rel.join(name);
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
@@ -81,6 +83,7 @@ pub(super) fn hash_file(path: &Path) -> io::Result<ContentHash> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        pause::point()?;
         match file.read(&mut buf) {
             Ok(0) => return Ok(*hasher.finalize().as_bytes()),
             Ok(n) => {

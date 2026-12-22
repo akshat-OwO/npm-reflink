@@ -23,9 +23,11 @@ Work that needs to know what an entry must contain can build on this: distrustin
 - Finding damage also drops every Built Store Entry, because a build made from the damaged files has a sound record of its own and the build key can't tell. A check drops them too when `v2/repairs` shows that another check repaired an entry its install used while that install ran. The scripts then run once more: a miss beats a wrong hit.
 - When a damaged writable entry was migrated from a read-only one, both are checked, or the next install would copy the damage again.
 - An error while reading or unpacking the tarball in npm's cache leaves an entry without a record as it is. Only a missing or corrupt tarball makes the entry `Adopted`. The tarball is also looked up under the lockfile's SHA-1.
-- The check doesn't take the Store Lock, so `gc` never reports the store as busy because of it. A concurrent install that loses an entry to it falls back to npm before `node_modules` changes.
+- The check doesn't hold the Store Lock, so it blocks neither `gc` nor an install. It takes the lock for an instant to see whether an install holds it, so a `gc` that starts in that instant can report the store as busy. A concurrent install that loses an entry to it falls back to npm before `node_modules` changes.
 
-## When it runs: after npm exits
+## When it runs: once no install uses the store
+
+### Not before Materialization
 
 The first version checked every entry before Materialization. The `Benchmark` workflow timed it (`f689e7f`) against v0.6.0 in run [50976990972](https://github.com/akshat-OwO/npm-reflink/actions/runs/50976990972). Warm `npm ci` in a new worktree, median of the five runs of each job, new build / v0.6.0 in ms:
 
@@ -43,11 +45,42 @@ The first version checked every entry before Materialization. The `Benchmark` wo
 
 So no path waits for the check:
 
-- A Fast-Path Install starts `npm-reflink check-entries` with the list of entries it used, also when the run falls back or fails. The Extract Hook's worker does the same once npm closes its stdin.
-- The process has its own process group and no descriptor of npm's, so nothing that waits for npm's group, output or terminal waits for the check. It waits for npm to exit and lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
-- One check runs at a time, on one thread. A sound entry's record gets the time its check began as its mtime, and a check skips entries that another check covered after its own install used them, so checks of quick successive installs don't add up.
+- A Fast-Path Install writes the list of entries it used to `v2/pending-checks/`, also when the run falls back or fails, and starts `npm-reflink check-entries`. The Extract Hook's worker does the same once npm closes its stdin.
+- The process has its own process group and no descriptor of npm's, so nothing that waits for npm's group, output or terminal waits for the check. Its working directory is the store. It lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
+- A sound entry's record gets the time its check began as its mtime, and a check skips entries that another check covered after its own install used them, so checks of quick successive installs don't add up.
 - Entries the same process ingested are skipped.
 - Saved builds are dropped before the first damaged entry is touched, so a check killed in between still finds the damage next time. A damaged entry is renamed aside, then logged and noted for the next install, then deleted and built again from npm's cache. A check killed at any of these steps leaves the entry missing, not damaged, and the notice in place. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install fetches, builds or prepares it.
+
+### Not right after npm exits
+
+The second version started the check as soon as npm had exited. Run [51046053480](https://github.com/akshat-OwO/npm-reflink/actions/runs/51046053480) timed it (`cfae209`) on Btrfs with five warm `vscode` installs in a row, each in a new worktree. Medians in ms, over six rounds, or four for the store 0.6.0 made:
+
+| Case | Install | v0.6.0 | main | check right after npm |
+| --- | --- | --- | --- | --- |
+| Caches warm | 1st | 554 | 555 | 560 |
+| | 2nd | 568 | 542 | 618 |
+| | 3rd to 5th | 563 | 553 | 614 |
+| Caches dropped before the 1st | 1st | 772 | 759 | 797 |
+| | 2nd | 564 | 555 | 651 |
+| | 3rd to 5th | 554 | 551 | 615 |
+| Store made by 0.6.0, caches dropped | 1st | 820 | not measured | 822 |
+| | 2nd | 568 | not measured | 768 |
+| | 3rd to 5th | 560 | not measured | 747 |
+
+The check itself took 0.25 to 0.3 s, and 15 s after the first install on a store 0.6.0 made, where it unpacks every tarball. An install that overlapped it was 9 to 17% slower, and about 35% slower during the 15 s, despite the check's low priority. Which resource they compete for wasn't isolated. Reading every file of `node_modules` right after an install took the same time with all builds.
+
+So the check stays out of the way of installs:
+
+- **It waits for a quiet store.** It starts once every npm that owes a check has exited, nothing holds the Store Lock, and no install has used the store for 5 s. The 5 s are chosen, not measured: long enough for a script that runs `npm ci` in one folder after another.
+- **It gives way.** An install that takes the Store Lock sets the mtime of `store.lock`, at most once a second. That write is best effort, so a read-only store installs as before. A running check looks at the mtime at least every 5 ms of work: between files, and between chunks of a file it hashes or unpacks. When it changed, the check stops where it is until the store is quiet again. It doesn't stop while it replaces a damaged entry, because an install would find that entry missing.
+- **One process waits.** It holds `v2/check.lock`. A process that finds the lock taken exits, and the holder works off every file in `v2/pending-checks/`, oldest first. It exits when the store is deleted.
+- **Nothing owed is forgotten.** A pending file is removed only after its last entry was checked. If the machine shuts down or a container ends first, the next install that uses a Store Entry starts a check that finishes it, and entries already checked are skipped. Repeating an install replaces its pending file, so the files don't pile up.
+- **A store that is never quiet is checked too.** Once a check has been owed for 10 minutes, it runs whenever no install holds the store, for example between two installs in a row. It still gives way, but the install that starts at that moment overlaps it until it takes the Store Lock. That is the one case where checking eventually can cost an install time.
+
+What this costs:
+
+- A container or CI job that ends with its install, or within 5 s of it, is not checked. If its store is kept, the next install owes the check. If npm's exit also ends the container, the Extract Hook's worker may be killed before it writes its list, and nothing is owed.
+- More installs can use a damaged entry before it is replaced: every install until the store has been quiet for 5 s, or for 10 minutes in a row of installs without a pause.
 
 **This leaves the first install uncovered.** An install that uses a damaged entry installs the damage, where plain npm would have recovered. Only the installs after its check get a sound copy. [Checking Store Entries](../how-it-works.md#checking-store-entries) lists this and the other gaps.
 

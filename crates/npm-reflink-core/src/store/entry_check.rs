@@ -4,7 +4,7 @@ use super::{
     record::{Compared, ContentCheck, Damage, DamageKind, EntryRecord, scan_tree},
     *,
 };
-use crate::fast_path::fs_identity;
+use crate::{fast_path::fs_identity, pause};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Use<'a> {
@@ -53,10 +53,15 @@ impl Store {
                 open_for_set_times(&record_path).and_then(|record| record.set_modified(started));
             return Ok(());
         };
-        if !self.set_aside(&entry, identity, &damage, used.project) {
+        let set_aside = pause::without(|| {
+            if !self.set_aside(&entry, identity, &damage, used.project) {
+                return Ok(false);
+            }
+            self.rebuild(integrity, kind, unpack).map(|()| true)
+        })?;
+        if !set_aside {
             return Ok(());
         }
-        self.rebuild(integrity, kind, unpack)?;
         if kind == EntryKind::Writable {
             self.check_entry(integrity, EntryKind::ReadOnly, used, unpack)?;
         }
@@ -242,9 +247,11 @@ impl Store {
         };
         self.write_entry_record(&expected, kind)
             .map_err(record_err)?;
-        if self.set_aside(entry, identity, &damage, used.project)
-            && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
-        {
+        let replaced = pause::without(|| {
+            self.set_aside(entry, identity, &damage, used.project)
+                && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
+        });
+        if replaced {
             guard.disarm();
             if kind == EntryKind::ReadOnly {
                 ensure_dir_read_only(&entry.path, integrity)?;

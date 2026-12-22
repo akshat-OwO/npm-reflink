@@ -103,7 +103,7 @@ It refuses projects with workspaces or `file:` and `link:` dependencies, because
 
 ## Damaged packages in the store
 
-npm-reflink checks the packages an install took from the Package Store after npm exits. If a file is missing, extra, truncated or edited, it throws that copy away and builds the package again from npm's cache, or the next install downloads it. The next install says so, as npm does for a corrupted tarball in its own cache:
+npm-reflink checks the packages an install took from the Package Store in the background, once no install has used the store for 5 seconds. If a file is missing, extra, truncated or edited, it throws that copy away and builds the package again from npm's cache, or the next install downloads it. The next install says so, as npm does for a corrupted tarball in its own cache:
 
 ```text
 npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `index.js` changed size. The last install in /home/me/app used it, so run `npm ci` there
@@ -112,6 +112,11 @@ npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `
 - Run `npm ci` in the project the warning names. Its `node_modules` has the damaged file.
 - Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
 - `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
+
+Until the check has run, installs can use a damaged copy:
+
+- Several installs in a row can all get the damaged file, because the check waits until they are done.
+- A container or CI job that ends within 5 seconds of its install isn't checked. If it keeps the store, a later install's check makes up for it.
 
 [Checking Store Entries](how-it-works.md#checking-store-entries) says what the check doesn't cover.
 

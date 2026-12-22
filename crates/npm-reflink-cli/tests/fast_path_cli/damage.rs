@@ -278,7 +278,11 @@ fn the_entry_check_runs_once_npm_has_exited() {
             None => npm.env_remove(name),
         };
     }
-    let mut npm = npm.env_remove(WAIT_FOR_ENTRY_CHECK_ENV).spawn().unwrap();
+    let mut npm = npm
+        .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+        .env(ENTRY_CHECK_IDLE_ENV, "1")
+        .spawn()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let wait_for = |what: &str, done: &dyn Fn() -> bool| {
         while !done() {
@@ -310,8 +314,6 @@ fn an_entry_check_does_not_inherit_the_terminal_progress_is_drawn_on() {
 
     let sandbox = Sandbox::new();
     sandbox.install(&[]);
-    let lock = fs::File::create(sandbox.store.path().join("v2/check.lock")).unwrap();
-    lock.lock().unwrap();
 
     let project = sandbox.project();
     let fast_path = sandbox.fast_path(&project, &["--progress-fd", "3"]);
@@ -326,7 +328,11 @@ fn an_entry_check_does_not_inherit_the_terminal_progress_is_drawn_on() {
             None => npm.env_remove(name),
         };
     }
-    let npm = npm.env_remove(WAIT_FOR_ENTRY_CHECK_ENV).spawn().unwrap();
+    let npm = npm
+        .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+        .env(ENTRY_CHECK_IDLE_ENV, "600000")
+        .spawn()
+        .unwrap();
     let (send, output) = mpsc::channel();
     std::thread::spawn(move || send.send(npm.wait_with_output()));
     let out = output

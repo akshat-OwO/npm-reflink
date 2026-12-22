@@ -45,7 +45,7 @@ What a Store Entry must contain, kept beside it as `<entry>.record`: every path 
 _Avoid_: manifest, checksum file, entry metadata
 
 **Entry Check**:
-Comparing each Store Entry an install used with its Entry Record, by `stat`, and by content hash where `stat` differs. It runs after npm has exited.
+Comparing each Store Entry an install used with its Entry Record, by `stat`, and by content hash where `stat` differs. It runs once npm has exited and no install uses the store. Until then it is owed, and listed in `v2/pending-checks`.
 _Avoid_: verification, scan, audit
 
 **Repair**:

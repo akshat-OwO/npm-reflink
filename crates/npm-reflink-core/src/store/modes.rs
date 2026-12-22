@@ -2,6 +2,7 @@ use super::{
     record::{Found, FoundNode},
     *,
 };
+use crate::pause;
 
 const READ_ONLY_DIR_MODE: u32 = 0o555;
 
@@ -89,6 +90,7 @@ fn finalize_staged_dir(
     entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     for (name, entry) in entries {
         let path = entry.path();
+        pause::point().map_err(|e| io_err(&path, e))?;
         let rel_path = rel_dir.join(name);
         let file_type = entry.file_type().map_err(|e| io_err(&path, e))?;
 
@@ -319,6 +321,7 @@ pub(crate) fn remove_tree_force(path: &Path) -> io::Result<()> {
 
     make_entry_removable(path, true)?;
     for entry_res in fs::read_dir(path)? {
+        pause::point()?;
         let entry = entry_res?;
         let child_path = entry.path();
         let file_type = entry.file_type()?;

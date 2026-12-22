@@ -18,6 +18,7 @@ pub fn fixtures_dir() -> PathBuf {
 }
 
 pub const WAIT_FOR_ENTRY_CHECK_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
+pub const ENTRY_CHECK_IDLE_ENV: &str = "NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS";
 
 pub fn isolated_npm_cmd(cwd: &Path, scratch: &Path, cache_dir: &Path) -> Command {
     let mut cmd = Command::new("npm");

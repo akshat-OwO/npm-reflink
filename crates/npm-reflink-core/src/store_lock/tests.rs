@@ -92,3 +92,28 @@ fn readers_of_restricted_stores_still_exclude_the_evictor() {
     chmod(store.root(), 0o755);
     assert!(result.is_err(), "{result:?}");
 }
+
+#[test]
+fn an_install_marks_the_store_as_used_once_a_second() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::new(tmp.path().join("store"));
+    let set_last_use = |at| {
+        std::fs::File::options()
+            .write(true)
+            .open(store.lock_path())
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    drop(store.read_guard().unwrap());
+    set_last_use(long_ago);
+    let install = Store::new(store.root());
+    drop(install.read_guard().unwrap());
+    assert!(store.last_use().unwrap().elapsed().unwrap() < Duration::from_secs(1800));
+
+    *install.marked_in_use.lock().unwrap() = Some(Instant::now() + Duration::from_secs(3600));
+    set_last_use(long_ago);
+    drop(install.read_guard().unwrap());
+    assert_eq!(store.last_use(), Some(long_ago), "marked twice in a second");
+}

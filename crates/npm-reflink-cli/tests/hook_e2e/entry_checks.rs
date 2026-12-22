@@ -62,42 +62,88 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+fn waiting_checks(store: &Path) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()
+        .unwrap();
+    let store = store.canonicalize().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(" check-entries "))
+        .filter(|line| line.contains(store.to_str().unwrap()))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn files_held_outside(store: &Path, pid: &str) -> Vec<PathBuf> {
+    let store = store.canonicalize().unwrap();
+    let process = Path::new("/proc").join(pid);
+    let open = fs::read_dir(process.join("fd"))
+        .unwrap()
+        .map(|fd| fd.unwrap().path());
+    std::iter::once(process.join("cwd"))
+        .chain(open)
+        .filter_map(|link| fs::read_link(link).ok())
+        .filter(|held| held != Path::new("/dev/null") && !held.starts_with(&store))
+        .collect()
+}
+
 #[test]
-fn nothing_that_waits_for_npm_waits_for_its_entry_check() {
+fn one_check_waits_after_many_installs_and_holds_nothing_of_npms() {
     if !assert_npm_available() {
         return;
     }
-    let setup = Setup::new();
-    assert_ok(&setup.ci(&[]).output().unwrap(), "first npm ci");
-
-    let lock = fs::File::create(setup.store.path().join("v2/check.lock")).unwrap();
-    lock.lock().unwrap();
     for fast_path in ["1", "0"] {
-        let child = setup
-            .ci(&[])
-            .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
-            .env("NPM_REFLINK_FAST_PATH", fast_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let group = format!("-{}", child.id());
-        let (send, output) = mpsc::channel();
-        std::thread::spawn(move || send.send(child.wait_with_output()));
-        let out = output
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap_or_else(|_| panic!("fast_path={fast_path}: the check holds npm's output open"));
-        assert_ok(&out.unwrap(), "npm ci while a check is held up");
-        wait_until("npm's process group to end", || {
-            !Command::new("kill")
-                .args(["-0", "--", &group])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+        let setup = Setup::new();
+        let store = setup.store.path().to_path_buf();
+        assert_ok(&setup.ci(&[]).output().unwrap(), "first npm ci");
+        for _ in 0..3 {
+            let child = setup
+                .ci(&[])
+                .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+                .env(ENTRY_CHECK_IDLE_ENV, "600000")
+                .env("NPM_REFLINK_FAST_PATH", fast_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let group = format!("-{}", child.id());
+            let (send, output) = mpsc::channel();
+            std::thread::spawn(move || send.send(child.wait_with_output()));
+            let out = output
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap_or_else(|_| {
+                    panic!("fast_path={fast_path}: the check holds npm's output open")
+                });
+            assert_ok(&out.unwrap(), "npm ci while a check waits");
+            wait_until("npm's process group to end", || {
+                !Command::new("kill")
+                    .args(["-0", "--", &group])
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            });
+        }
+        wait_until("one check to be left waiting", || {
+            waiting_checks(&store).len() == 1
         });
+        #[cfg(target_os = "linux")]
+        for pid in waiting_checks(&store) {
+            let held = files_held_outside(&store, &pid);
+            assert!(held.is_empty(), "fast_path={fast_path}: {held:?}");
+        }
+        make_store_removable(&store);
+        fs::remove_dir_all(&store).unwrap();
+        fs::create_dir(&store).unwrap();
+        wait_until("the check to end with its store", || {
+            waiting_checks(&store).is_empty()
+        });
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0, "store made again");
     }
 }
 

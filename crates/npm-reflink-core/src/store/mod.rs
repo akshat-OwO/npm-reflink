@@ -101,6 +101,7 @@ pub struct Store {
     writable_entries: Arc<OnceLock<bool>>,
     git_memo_integrities: Arc<OnceLock<BTreeSet<Integrity>>>,
     checks: Arc<Checks>,
+    pub(crate) marked_in_use: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
 
@@ -126,6 +127,7 @@ impl Store {
             writable_entries: Arc::default(),
             git_memo_integrities: Arc::default(),
             checks: Arc::default(),
+            marked_in_use: Arc::default(),
             held_read_lock: Arc::default(),
         }
     }

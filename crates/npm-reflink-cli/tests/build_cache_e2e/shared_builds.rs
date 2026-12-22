@@ -362,7 +362,9 @@ fn a_build_made_from_a_damaged_store_entry_is_not_reused() {
     );
 
     let mut damaged = env.hooked_cmd(dir);
-    damaged.env_remove(WAIT_FOR_ENTRY_CHECK_ENV);
+    damaged
+        .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+        .env(ENTRY_CHECK_IDLE_ENV, "1");
     let out = damaged.output().unwrap();
     assert_ok(&out, "npm ci that builds from the damaged entry");
     let log = stderr_str(&out);

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, io::Write as _};
+use std::{
+    collections::BTreeMap,
+    io::Write as _,
+    time::{Duration, SystemTime},
+};
 
 use flate2::{Compression, write::GzEncoder};
 use tempfile::TempDir;
@@ -6,15 +10,15 @@ use tempfile::TempDir;
 use super::*;
 use crate::{integrity_lookup::Sha1Digest, store::STAGING_PREFIX};
 
-struct TestEnv {
+pub(super) struct TestEnv {
     store_temp: TempDir,
     _cache_temp: TempDir,
-    store: Store,
-    bridge: CacacheBridge,
+    pub(super) store: Store,
+    pub(super) bridge: CacacheBridge,
 }
 
 impl TestEnv {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let store_temp = TempDir::new().unwrap();
         let _cache_temp = TempDir::new().unwrap();
         let store = Store::new(store_temp.path());
@@ -27,7 +31,7 @@ impl TestEnv {
         }
     }
 
-    fn put_blob(&self, bytes: &[u8]) -> Integrity {
+    pub(super) fn put_blob(&self, bytes: &[u8]) -> Integrity {
         let digest: [u8; 64] = Sha512::digest(bytes).into();
         let integrity = Integrity::from_sha512_bytes(digest);
         self.put_blob_at(&integrity, bytes);
@@ -47,7 +51,7 @@ impl Drop for TestEnv {
     }
 }
 
-fn make_writable_recursive(path: &Path) -> io::Result<()> {
+pub(super) fn make_writable_recursive(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return Ok(()),
@@ -86,7 +90,7 @@ fn staging_leftovers(store: &Store) -> Vec<PathBuf> {
         .collect()
 }
 
-fn append_raw_tar_entry(
+pub(super) fn append_raw_tar_entry(
     tar_buf: &mut Vec<u8>,
     path: &str,
     entry_type: EntryType,
@@ -126,7 +130,7 @@ fn append_raw_tar_entry(
     tar_buf.extend(std::iter::repeat_n(0u8, pad));
 }
 
-fn finish_tar_gz(mut tar_buf: Vec<u8>) -> Vec<u8> {
+pub(super) fn finish_tar_gz(mut tar_buf: Vec<u8>) -> Vec<u8> {
     tar_buf.extend(std::iter::repeat_n(0u8, 1024));
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
     enc.write_all(&tar_buf).unwrap();
@@ -191,15 +195,17 @@ fn index_bucket_paths_match_npm_and_sha1_blobs_bridge_by_sha512() {
         cacache_dir: fx.bridge.cacache_dir().to_path_buf(),
         entries: BTreeMap::from([((entry.kind(), integrity), Some(Sha1Digest(sha1)))]),
     };
-    let listed = parse_used_entries(&used.render());
-    assert_eq!(listed, used.entries);
-    let now = std::time::SystemTime::now();
-    let install = InstallUse {
+    used.owe_check(&InstallUse {
         project: Path::new("/app"),
-        started: now,
-        finished: now,
+        started: SystemTime::now(),
+        npm: None,
+    })
+    .unwrap();
+    let at_once = CheckWait {
+        idle: Duration::ZERO,
+        is_running: |_| false,
     };
-    fx.bridge.check_used(&listed, &install).unwrap();
+    check_pending(&fx.store, at_once).unwrap();
     assert_eq!(
         fs::read_to_string(entry.path().join("package.json")).unwrap(),
         r#"{"name":"a"}"#,

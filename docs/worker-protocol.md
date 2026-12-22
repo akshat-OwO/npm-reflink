@@ -142,7 +142,11 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 
 ## `check-entries`
 
-`npm-reflink check-entries --store-dir <dir> --cacache-dir <dir> --project <dir> --started <unix seconds> [--after-pid <pid>]` is a one-shot command, not a worker op. A Fast-Path Install and the worker start it in its own process group and list the Store Entries they used on its stdin, one `<directory under v2> <sha512 sri> [<sha1 sri>]` per line. The SHA-1 is the lockfile's, under which npm's cache may hold the tarball. It waits until the process `--after-pid` names (npm) has exited, for up to an hour. Then it takes `<store>/v2/check.lock`, so one check runs at a time, and checks each entry. `--started` is when the install began: if one of its entries was repaired since then, the check drops every Built Store Entry.
+`npm-reflink check-entries --store-dir <dir>` is a one-shot command, not a worker op. A Fast-Path Install and the worker each write a file to `<store>/v2/pending-checks/` and then start the command in its own process group.
+
+- The file's first line is a JSON object: the project, npm's `_cacache` directory, npm's process id, when the install started and finished, and since when the check is owed. The other lines list the Store Entries the install used, one `<directory under v2> <sha512 sri> [<sha1 sri>]` each. The SHA-1 is the lockfile's, under which npm's cache may hold the tarball.
+- The command takes `<store>/v2/check.lock`, or exits if another process holds it. The holder waits until each listed npm has exited, for up to an hour, and the store is quiet. It works off the oldest file first, renames it to `<name>.checking` while it does, and deletes it afterwards.
+- If one of the install's entries was repaired since the install started, the check drops every Built Store Entry.
 
 What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notices` with the project. The next install that opens the store takes the notices and prints them. Both files hold one JSON object per line.
 
@@ -167,6 +171,7 @@ These environment variables exist for tests. Only debug builds read them. Releas
 | `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS` | `fast-path --prefetch-session`, `fast-path --resolved-lockfile-stdin` | Once the hook let the run publish, sleeps before its first swap. |
 | `NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS` | `fast-path --resolved-lockfile-stdin` | Once the run staged its packages, sleeps before it asks the hook to publish. |
 | `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` | `worker` (`build-extract`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped`. When the restore reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
-| `NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK` | `fast-path`, `worker` | When set, the process waits for its `check-entries` process, which then doesn't wait for npm. |
+| `NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK` | `fast-path`, `worker` | When set, the process waits for its `check-entries` process, which then waits neither for npm nor for a quiet store. |
+| `NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS` | `check-entries` | How long the store must have been unused before the check starts, instead of 5,000 ms. With `0` it doesn't wait for npm either. |
 
 The `fast-path` delays let a test hold a session at one step past the hook's timeout. Each delay that applies is logged on stderr as `[npm-reflink] test delay: <var>=<ms>`, so a test can check that it held the session.

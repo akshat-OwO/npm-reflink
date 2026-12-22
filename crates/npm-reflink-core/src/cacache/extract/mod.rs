@@ -2,6 +2,7 @@ mod tar;
 use tar::{extract_tar_stream, set_dir_mode};
 
 use super::*;
+use crate::pause;
 
 struct HashingReader<R> {
     inner: R,
@@ -70,6 +71,7 @@ impl<R> GuardedReader<R> {
 
 impl<R: Read> Read for GuardedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        pause::point()?;
         let n = self.inner.read(buf)?;
         self.bytes_read = self.bytes_read.saturating_add(n as u64);
         let compressed_len = match &self.compressed {
