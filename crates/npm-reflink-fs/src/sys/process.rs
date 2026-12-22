@@ -16,20 +16,7 @@ pub(crate) fn lower_priority() {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn lower_priority() {}
 
-#[cfg(target_os = "linux")]
-pub(crate) fn close_on_exec(fd: u32) {
-    use std::os::fd::BorrowedFd;
-
-    let Ok(fd) = i32::try_from(fd) else {
-        return;
-    };
-    // SAFETY: `fd` is not negative, and the borrow ends with this call. `fcntl(2)` only sets a
-    // flag, and fails with `EBADF` when the descriptor is not open.
-    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn close_on_exec(fd: u32) {
     let Ok(fd) = i32::try_from(fd) else {
         return;

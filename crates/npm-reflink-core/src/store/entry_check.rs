@@ -112,34 +112,29 @@ impl Store {
     }
 
     pub(super) fn drop_builds_except(&self, kept: Option<&Integrity>) {
-        for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
-            for record in self.records_of(kind) {
-                if record.provenance == Provenance::Built && Some(&record.integrity) != kept {
-                    self.retire_build(&record.integrity, kind);
-                }
-            }
-        }
-    }
-
-    fn records_of(&self, kind: EntryKind) -> Vec<EntryRecord> {
-        let read_dirs = |dir: &Path| {
+        let paths_in = |dir: &Path| {
             fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|entry| entry.path())
-                .collect::<Vec<_>>()
         };
-        read_dirs(&self.entries_dir_of(kind))
-            .iter()
-            .filter(|shard| is_real_dir(shard))
-            .flat_map(|shard| read_dirs(shard))
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == ENTRY_RECORD_EXTENSION)
-            })
-            .filter_map(|path| EntryRecord::read(&path))
-            .collect()
+        for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
+            for shard in paths_in(&self.entries_dir_of(kind)).filter(|shard| is_real_dir(shard)) {
+                for path in paths_in(&shard) {
+                    let is_record = path
+                        .extension()
+                        .is_some_and(|extension| extension == ENTRY_RECORD_EXTENSION);
+                    if is_record
+                        && let Some(record) = EntryRecord::read(&path)
+                        && record.provenance == Provenance::Built
+                        && Some(&record.integrity) != kept
+                    {
+                        self.retire_build(&record.integrity, kind);
+                    }
+                }
+            }
+        }
     }
 
     fn retire_build(&self, integrity: &Integrity, kind: EntryKind) {
