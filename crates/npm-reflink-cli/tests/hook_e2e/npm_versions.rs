@@ -129,23 +129,7 @@ process.exit(0);
     fs::create_dir_all(npm.join("bin")).unwrap();
     fs::write(&cli, NPM_CLI).unwrap();
 
-    let majors = npm_reflink_core::npm_support::SUPPORTED_NPM_MAJORS;
-    let older = majors[0] - 1;
-    let newer = majors[majors.len() - 1] + 1;
-    let mut cases = vec![
-        (format!("{older}.9.9"), None, "ci", false),
-        (format!("{newer}.0.0"), None, "ci", false),
-        (format!("{newer}.0.0"), None, "install", false),
-        (format!("{newer}.0.0"), None, "update", false),
-        (format!("{newer}.0.0"), None, "rebuild", false),
-        (format!("{newer}.0.0-pre.1"), None, "ci", false),
-        (format!("{newer}.0.0"), Some("0"), "ci", false),
-        (format!("{newer}.0.0-pre.1"), Some("1"), "ci", true),
-        (format!("{older}.9.9"), Some("1"), "ci", true),
-    ];
-    cases.extend(majors.map(|major| (format!("{major}.99.99"), None, "ci", true)));
-    for (version, opt_in, command, acts) in cases {
-        let case = format!("npm {version} {command}, opt-in {opt_in:?}");
+    let run = |version: &str, opt_in: Option<&str>, command: &str, debug: bool| {
         write_json_file(
             &npm.join("package.json"),
             &serde_json::json!({ "name": "npm", "version": version }),
@@ -168,14 +152,56 @@ process.exit(0);
         if let Some(value) = opt_in {
             cmd.env("NPM_REFLINK_UNTESTED_NPM", value);
         }
+        if debug {
+            cmd.env("NPM_REFLINK_DEBUG", "1");
+        }
         let out = cmd.output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{case}: {}", stderr_str(&out));
-        assert_eq!(stderr_str(&out), "", "{case}");
+        let stderr = stderr_str(&out);
+        assert!(out.status.success(), "npm {version} {command}: {stderr}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), stderr)
+    };
+
+    let majors = npm_reflink_core::npm_support::SUPPORTED_NPM_MAJORS;
+    let [major, minor, patch] = npm_reflink_core::npm_support::MINIMUM_NPM_VERSION;
+    let minimum = format!("{major}.{minor}.{patch}");
+    let below_minimum = format!("{major}.{}.99", minor - 1);
+    let older = majors[0] - 1;
+    let newer = majors[majors.len() - 1] + 1;
+    let mut cases = vec![
+        (format!("{older}.9.9"), None, "ci", false),
+        (format!("{newer}.0.0"), None, "ci", false),
+        (format!("{newer}.0.0"), None, "install", false),
+        (format!("{newer}.0.0"), None, "update", false),
+        (format!("{newer}.0.0"), None, "rebuild", false),
+        (format!("{newer}.0.0-pre.1"), None, "ci", false),
+        (format!("{newer}.0.0"), Some("0"), "ci", false),
+        (format!("{newer}.0.0-pre.1"), Some("1"), "ci", true),
+        (format!("{older}.9.9"), Some("1"), "ci", true),
+        (below_minimum.clone(), None, "ci", false),
+        (below_minimum.clone(), Some("1"), "ci", true),
+        (minimum.clone(), None, "ci", true),
+        (format!("{}.0.0-pre.1", major + 1), None, "ci", true),
+    ];
+    cases.extend(majors.map(|major| (format!("{major}.99.99"), None, "ci", true)));
+    for (version, opt_in, command, acts) in cases {
+        let case = format!("npm {version} {command}, opt-in {opt_in:?}");
+        let (stdout, stderr) = run(&version, opt_in, command, false);
+        assert_eq!(stderr, "", "{case}");
         if acts {
             assert!(stdout.starts_with("changed "), "{case}: {stdout}");
         } else {
             assert_eq!(stdout, "unchanged", "{case}");
         }
+    }
+
+    let (stdout, stderr) = run(&below_minimum, None, "ci", true);
+    assert_eq!(stdout, "unchanged");
+    for part in [
+        format!("npm {below_minimum} is too old"),
+        format!("needs npm {minimum} or later"),
+        format!("npm install -g npm@{major}"),
+        "NPM_REFLINK_UNTESTED_NPM=1".to_owned(),
+    ] {
+        assert!(stderr.contains(&part), "missing `{part}`: {stderr}");
     }
 }

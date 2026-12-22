@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import {
+  MINIMUM_VERSION,
   SUPPORTED_MAJORS,
   collectFailures,
   compareVersions,
@@ -23,7 +24,7 @@ import {
 } from "./nightly-npm.mjs";
 
 const VERSIONS = [
-  "9.9.4", "10.0.0-pre.0", "10.0.0", "10.1.0", "10.9.11", "11.0.0", "11.1.0", "11.9.0", "11.21.3",
+  "9.9.4", "10.0.0-pre.0", "10.0.0", "10.1.0", "10.8.0", "10.8.3", "10.9.11", "11.0.0", "11.1.0", "11.9.0", "11.21.3",
   "12.0.0-pre.1", "12.0.0", "12.0.2", "12.2.3",
 ];
 const TAGS = {
@@ -45,8 +46,8 @@ test("a night tests the newest of each major and the tags ahead of it", () => {
   const cases = [
     ["next-* tags level with the releases", {}, [], false, ["10.9.11", "11.21.3", "12.2.3"]],
     [
-      "the oldest minor of each major", {}, [], true,
-      ["10.0.0", "10.9.11", "11.0.0", "11.21.3", "12.0.2", "12.2.3"],
+      "the oldest supported version of each major", {}, [], true,
+      ["10.8.0", "10.9.11", "11.0.0", "11.21.3", "12.0.2", "12.2.3"],
     ],
     [
       "a prerelease of the current and of a new major",
@@ -76,10 +77,12 @@ test("a night tests the newest of each major and the tags ahead of it", () => {
   }
 });
 
-test("the majors tested are the ones the docs support", () => {
+test("the versions tested are the ones the docs support", () => {
   const docs = readFileSync(new URL("../../docs/platforms.md", import.meta.url), "utf8");
-  const [, majors] = /^\| npm \| ([\d, and]+)\./m.exec(docs);
-  assert.deepEqual(majors.match(/\d+/g).map(Number), SUPPORTED_MAJORS);
+  const [, first, minimum, later] =
+    /^\| npm \| (\d+) \((\d+\.\d+\.\d+) or later\), ([\d, and]+)\./m.exec(docs);
+  assert.equal(minimum, MINIMUM_VERSION);
+  assert.deepEqual([first, ...later.match(/\d+/g)].map(Number), SUPPORTED_MAJORS);
 });
 
 test("a version ahead of latest counts as a prerelease", () => {
@@ -285,6 +288,30 @@ test("a prerelease issue says so and closes when npm replaces the prerelease", a
     assert.equal(issue.state_reason, "not_planned", first);
     assert.equal(state.issues.length, 1, first);
   }
+});
+
+test("npm versions below the minimum are not retested and get no issue", async () => {
+  putLog("12.2.3", LOG);
+  await night(1, failing);
+  const [issue] = state.issues;
+  issue.body = issue.body.replace("version=12.2.3", "version=10.0.0");
+  const made = await planned();
+  assert.deepEqual(made.unsupported, ["10.0.0"]);
+  assert.ok(!testVersions(made).includes("10.0.0"));
+  state.runs = [];
+  await night(2, [...others, ...jobsOf("12.2.3")]);
+  assert.equal(issue.state, "closed");
+  assert.equal(issue.state_reason, "not_planned");
+  assert.match(issue.comments.at(-1), /needs npm 10\.8\.0 or later and leaves npm 10\.0\.0 unchanged/);
+
+  putLog("10.1.0", LOG);
+  const requested = await planned({ only: ["10.1.0"] });
+  state.runs.push({ id: 3, head_sha: "abc", jobs: jobsOf("10.1.0", { failedStep: "Run the test suite" }) });
+  const { results, actions } = await report({
+    gh, plan: requested, artifacts, runId: 3, runUrl: "https://run/3", sha: "abc", dryRun: false,
+  });
+  assert.deepEqual(results.map((r) => r.verdict), ["failed"], "a requested version is still tested");
+  assert.deepEqual(actions, []);
 });
 
 test("a dry run reports what it would do and writes nothing", async () => {

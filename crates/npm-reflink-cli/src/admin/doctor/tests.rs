@@ -33,14 +33,21 @@ fn npm_behind_a_shim_reports_its_own_version_and_support() {
     fs::create_dir_all(&cwd).unwrap();
     let bin = home.join("shims");
     for (version, opt_in, level, detail, helps) in [
-        ("11.2.0", false, Level::Ok, "11.2.0 (~/shims/npm)", false),
-        ("11.99.0", false, Level::Ok, "11.99.0 (~/shims/npm)", false),
+        ("11.2.0", false, Level::Ok, "11.2.0 (~/shims/npm)", None),
+        ("11.99.0", false, Level::Ok, "11.99.0 (~/shims/npm)", None),
+        (
+            "10.7.0",
+            false,
+            Level::Warn,
+            "10.7.0 (~/shims/npm) is too old, so npm-reflink leaves it unchanged",
+            Some("Update npm, for example with `npm install -g npm@10`"),
+        ),
         (
             "99.0.0-pre.1",
             false,
             Level::Warn,
             "99.0.0-pre.1 (~/shims/npm) is untested, so npm-reflink leaves it unchanged",
-            true,
+            Some("A newer npm-reflink may support npm 99"),
         ),
         (
             "99.0.0",
@@ -48,7 +55,7 @@ fn npm_behind_a_shim_reports_its_own_version_and_support() {
             Level::Warn,
             "99.0.0 (~/shims/npm) is untested, and NPM_REFLINK_UNTESTED_NPM=1 turns npm-reflink \
              on for it",
-            false,
+            None,
         ),
     ] {
         write_exec(
@@ -70,12 +77,17 @@ fn npm_behind_a_shim_reports_its_own_version_and_support() {
         });
         let npm = &checks[4];
         assert_eq!((npm.level, npm.detail.as_str()), (level, detail));
-        let help = npm.help.as_deref().unwrap_or_default();
         assert_eq!(
-            help.contains("A newer npm-reflink may support npm 99")
-                && help.contains("NPM_REFLINK_UNTESTED_NPM=1"),
-            helps,
-            "{version}: {help}"
+            npm.help.is_some(),
+            helps.is_some(),
+            "{version}: {:?}",
+            npm.help
         );
+        if let (Some(help), Some(update)) = (&npm.help, helps) {
+            assert!(
+                help.contains(update) && help.contains("NPM_REFLINK_UNTESTED_NPM=1"),
+                "{version}: {help}"
+            );
+        }
     }
 }
