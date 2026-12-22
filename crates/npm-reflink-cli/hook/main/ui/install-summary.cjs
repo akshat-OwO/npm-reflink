@@ -121,7 +121,7 @@ function renderInstallUi(
     lines.push('');
     const prefix = `${paint(UI_SGR.yellow, 'warn:')} deprecated`;
     for (const { id, message } of deprecations) {
-      lines.push(...prefixLines(prefix, `${id}: ${message}`));
+      lines.push(prefixLines(prefix, `${id}: ${message}`).join('\n'));
     }
   }
   return lines;
