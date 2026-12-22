@@ -57,14 +57,6 @@ const CASES = [
     steps: [step('ci'), step('install', set('dependencies', 'b', '^1.0.0'))],
   },
   {
-    // npm audits 2 packages. npm-reflink says 3, and that the omitted `b` is looking for funding.
-    known: 'omitted packages in the summary',
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': {} }, b: { '1.0.0': { funding: 'https://example.com/b' } } },
-    files: { 'package.json': manifest({ devDependencies: { b: '1.0.0' } }) },
-    steps: [step('install --omit=dev', set('dependencies', 'a', '1.0.0'))],
-  },
-  {
     // npm marks the bundled `b` as extraneous in both lockfiles. npm-reflink doesn't.
     known: 271,
     npm: [10, 11, 12],

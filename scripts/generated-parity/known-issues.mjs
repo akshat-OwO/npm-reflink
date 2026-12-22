@@ -176,30 +176,6 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree, the summary counts packages that `--omit` left out.
-    known: 'omitted packages in the summary',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, path, run, workDir }) {
-      if (!path.reason || !['done-after-resolve', 'noop'].includes(path.status)) return [];
-      if (!run.some((arg) => arg.startsWith('--omit='))) return [];
-      const summary = ({ stdout }) => {
-        const text = normalizeOutput(stdout, workDir).join('\n');
-        const [audited, funded] = [/\baudited (\d+) /, /^(\d+) packages? (?:is|are) looking for funding$/m].map((count) =>
-          Number(count.exec(text)?.[1] ?? 0),
-        );
-        const rest = text
-          .replace(/(?<=\baudited )\d+ packages?/, '')
-          .replace(/\n\d+ packages? (?:is|are) looking for funding\n {2}run `npm fund` for details\n/, '');
-        return { audited, funded, rest };
-      };
-      const [npm, ours] = [summary(plain), summary(reflink)];
-      const absent = absentPackages(plain);
-      const more = ['audited', 'funded'].map((count) => ours[count] - npm[count]);
-      const explained = more.every((n) => n >= 0 && n <= absent.length);
-      return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
-    },
-  },
-  {
     // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
     known: 271,
     explains({ found, plain, path }) {

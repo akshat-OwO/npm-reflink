@@ -209,17 +209,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
   assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
 
-  const omitted = { 'node_modules/b': { dev: true } };
-  const counted = (n) => ({ packages: omitted, stdout: `\nadded 1 package, and audited ${n} packages in 1s\n\nfound 0 vulnerabilities\n` });
-  const omit = { status: 'done-after-resolve', reason: 'out of sync', run: ['install', '--omit=dev'] };
-  assert.deepEqual(known(counted(2), counted(3), omit), [['omitted packages in the summary'], 0, false]);
-  assert.deepEqual(known(counted(2), counted(4), omit)[0], [], 'more than were omitted');
-  assert.deepEqual(known(counted(3), counted(2), omit)[0], []);
-  assert.deepEqual(known(counted(2), counted(3), { ...omit, run: ['install'] })[0], []);
-  const funded = { packages: omitted, stdout: `${counted(3).stdout}${funding}` };
-  assert.deepEqual(known(counted(2), funded, omit), [['omitted packages in the summary'], 0, false]);
-  assert.deepEqual(known({ packages: omitted, stdout: `${counted(2).stdout}${funding}` }, counted(3), omit)[0], []);
-
   const spare = (extraneous, inBundle = true) => ({
     packages: { 'node_modules/a': { inBundle } },
     hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }),

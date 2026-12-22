@@ -94,5 +94,4 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | 11.3.0 to 11.6.1 | npm lists the optional packages it skipped in `node_modules/.package-lock.json`, marked `ideallyInert`, and counts them in "added N packages". npm-reflink does neither. |
 | 11 and later | npm warns `gitignore-fallback` when it packs a Git dependency that has a `.gitignore` and no `.npmignore`. When npm-reflink 0.6.0 stored the dependency, a newer version reuses it without that warning until the dependency is prepared again, such as for a new commit or npm version. |
 | All | When `npm install` only changes whether an installed package is a dev dependency, `node_modules/.package-lock.json` keeps the old `dev` flag. `package-lock.json` gets the new one. |
-| All | When npm resolves the tree first and the install omits a dependency type, the summary also counts the omitted packages as audited and as looking for funding. The vulnerabilities it reports are right. |
 | All | `npm ci` deletes a workspace's `node_modules` folder when nothing belongs in it. npm leaves the empty folder. |
