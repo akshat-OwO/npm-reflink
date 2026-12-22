@@ -17,6 +17,12 @@ struct Setup {
     _registry: LocalTarballRegistry,
 }
 
+impl Drop for Setup {
+    fn drop(&mut self) {
+        make_store_removable(self.store.path());
+    }
+}
+
 impl Setup {
     fn new() -> Self {
         let scratch = TempDir::new().unwrap();

@@ -18,6 +18,12 @@ struct Sandbox {
     integrity: Integrity,
 }
 
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        make_store_removable(self.store.path());
+    }
+}
+
 impl Sandbox {
     fn new() -> Self {
         let cache = TempDir::new().unwrap();
