@@ -58,15 +58,19 @@ function absentPackages(run) {
   return Object.keys(packages).filter((at) => at && !packages[at].link && !run.tree.includes(`f ${at}/package.json `));
 }
 
-/** Optional packages for another platform that npm left out, and everything they depend on. */
+/** Optional packages for another platform that npm left out, and what only optional packages need. */
 function skippedPackages(run) {
   const packages = lockedPackages(run);
   const skipped = absentPackages(run).filter((at) => {
     const { optional, os, cpu, libc } = packages[at];
     return optional && (os || cpu || libc);
   });
-  return withDependencies(packages, skipped);
+  return new Set([...withDependencies(packages, skipped)].filter((at) => packages[at].optional || packages[at].devOptional));
 }
+
+/** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
+const excludesNode = ({ engines }) =>
+  Number(/^>=(\d+)$/.exec(engines?.node)?.[1] ?? 0) > Number(process.versions.node.split('.')[0]);
 
 const omitted = (run, type) => run.includes(`--omit=${type}`);
 
@@ -113,21 +117,22 @@ export const RULES = [
         const target = /^[-+] l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
         if (kind === 'bin-links' && target) return text.startsWith('-') && inside(`node_modules/${target}`);
         const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        if (locked) return inside(locked);
-        return at === '' && (inside(path) || (/^[-+] d /.test(text) && above(path)));
+        if (locked) return inside(locked) && /: \(absent\) -> | -> \(absent\)$/.test(text);
+        return /^[-+] /.test(text) && (inside(path) || (/^[-+] d /.test(text) && above(path)));
       });
       if (files.length === 0) return [];
       return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
     },
   },
   {
-    // The lockfiles get other flags than npm's on bundled packages.
+    // The lockfiles get other flags than npm's on bundled packages, and `libc`, which npm 10 leaves out.
     known: 254,
-    explains({ found, plain }) {
+    explains({ found, plain, npmMajor }) {
       const packages = lockedPackages(plain);
       return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at }]) => {
+        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
           const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(\w+)"\]$/.exec(at) ?? [];
+          if (field === 'libc') return npmMajor === 10 && text.includes(': (absent) -> ');
           return ['dev', 'optional', 'devOptional', 'peer'].includes(field) && packages[location]?.inBundle === true;
         }),
       );
@@ -272,7 +277,7 @@ export const RULES = [
       const packages = lockedPackages(plain);
       const optional = (at) => packages[at].optional;
       const unsupported = Object.keys(packages).filter(
-        (at) => optional(at) && [...withDependencies(packages, [at])].some((needed) => packages[needed].engines),
+        (at) => optional(at) && [...withDependencies(packages, [at])].some((needed) => excludesNode(packages[needed])),
       );
       const kept = [...withDependencies(packages, unsupported)].filter(optional);
       const inside = (path) => kept.some((at) => path === at || path.startsWith(`${at}/`));
@@ -363,10 +368,12 @@ export const RULES = [
     explains({ found, plain, npmMajor, path, run }) {
       if (npmMajor === 10 || path.status !== 'done') return [];
       const packages = lockedPackages(plain);
-      const names = Object.keys(packages)
-        .filter((at) => packages[at].extraneous)
-        .map((at) => at.slice(at.lastIndexOf('node_modules/')));
-      const dev = [...withDependencies(packages, names.filter((at) => packages[at]?.dev))].filter((at) => packages[at].dev);
+      const hidden = Object.keys(packages).flatMap((from) =>
+        Object.entries(packages[from].peerDependenciesMeta ?? {})
+          .filter(([name, { optional }]) => optional && packages[resolveFrom(packages, from, name)]?.extraneous)
+          .map(([name]) => `node_modules/${name}`),
+      );
+      const dev = [...withDependencies(packages, hidden.filter((at) => packages[at]?.dev))].filter((at) => packages[at].dev);
       if (dev.length === 0) return [];
       const inside = (path) => dev.some((at) => path === at || path.startsWith(`${at}/`));
       const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {

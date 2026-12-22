@@ -31,6 +31,12 @@ export function signatureOf({ steps }) {
   return [...new Set(differences.map((difference) => `${run[0]} ${path.status}: ${classOf(difference)}`))].sort();
 }
 
+/** Whether `outcome` fails, and only in ways that `result` does. */
+export function failsLike(result, outcome) {
+  const signature = new Set(signatureOf(result));
+  return outcome.status === 'different' && signatureOf(outcome).every((name) => signature.has(name));
+}
+
 function withoutPackage(testCase, name) {
   const next = structuredClone(testCase);
   delete next.packages[name];
@@ -159,13 +165,10 @@ function* candidates(testCase) {
  * original also had. `run(testCase)` returns a CaseRunner result.
  */
 export async function shrink(testCase, result, { run, deadline }) {
-  const signature = new Set(signatureOf(result));
   let tries = 0;
   const fails = async (candidate) => {
     tries += 1;
-    const outcome = await run(candidate, { repeat: false });
-    if (outcome.status !== 'different') return null;
-    return signatureOf(outcome).every((name) => signature.has(name)) ? outcome : null;
+    return failsLike(result, await run(candidate, { repeat: false }));
   };
 
   let best = { ...testCase, steps: testCase.steps.slice(0, result.steps.length) };

@@ -273,6 +273,10 @@ export const KNOWN_CASES = CASES.map(({ known, ...testCase }) => ({
   ...testCase,
 }));
 
+/** Whether a finished run of a known case no longer had its difference. */
+export const hasStopped = ({ known, timing }, { status, steps }) =>
+  known !== undefined && !timing && status === 'identical' && !steps.some((step) => step.known.includes(known));
+
 const order = (a, b) => a.localeCompare(b, 'en', { numeric: true });
 
 /** Whether `version` of npm has the difference of a known case. */

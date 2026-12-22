@@ -8,12 +8,12 @@ import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { compareRuns } from '../nightly-parity/compare.mjs';
 import { editManifest, generateCase } from './generate.mjs';
-import { appliesTo, KNOWN_CASES } from './known-cases.mjs';
+import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { RULES, splitKnown } from './known-issues.mjs';
 import { describeCase } from './project.mjs';
 import { Registry, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
-import { shrink, signatureOf } from './shrink.mjs';
+import { failsLike, shrink, signatureOf } from './shrink.mjs';
 import { renderSummary } from './summary.mjs';
 
 const WORK = '/work';
@@ -187,9 +187,17 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(below, { packages, tree: c }, { npmMajor: 11 })[0], [], 'npm 10 only');
   assert.deepEqual(known(below, { packages }, { npmMajor: 10 }).slice(0, 2), [[250], 2], 'c has another cause');
 
+  const edited = below.tree.replace(`@s/b/package.json 0644 1 ${HASH}`, `@s/b/package.json 0644 2 ${'1'.repeat(64)}`);
+  assert.notEqual(edited, below.tree);
+  assert.deepEqual(known(below, { packages, tree: edited }, { npmMajor: 10 })[0], [], 'on both sides, with other content');
+  const needed = { ...packages, 'node_modules/@s/b': {} };
+  assert.deepEqual(known({ ...below, packages: needed }, { packages: needed, tree: c }, { npmMajor: 10 })[0], [], 'not only optional');
+
   const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
   assert.deepEqual(known(hidden({}), hidden({ version: '2' }))[0], []);
+  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }), { npmMajor: 10 }), [[254], 0, true]);
+  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }))[0], [], 'npm 10 only');
 
   const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
   const flagged = (dev, saved) => ({
@@ -239,6 +247,7 @@ test('skips exactly what a known difference explains', () => {
   const removes = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
   assert.deepEqual(known(present, peer('>=99'), removes), [[275], 0, true]);
   assert.deepEqual(known(present, peer('>=99'), { ...removes, npmMajor: 11 })[0], [], 'npm 10 only');
+  assert.deepEqual(known({ ...present, ...peer('>=10') }, peer('>=10'), removes)[0], [], 'it supports this Node');
 });
 
 test('every rule has a project that shows it, and names its docs section', () => {
@@ -251,6 +260,27 @@ test('every rule has a project that shows it, and names its docs section', () =>
   const inert = KNOWN_CASES.find(({ known: name }) => name === 'ideallyInert packages');
   const applies = ['10.9.0', '11.2.9', '11.3.0', '11.6.1', '11.6.2', '11.10.0'].map((version) => appliesTo(inert, version));
   assert.deepEqual(applies, [false, false, true, true, false, false]);
+});
+
+test('a known difference stops only when the comparison finished without it', () => {
+  const ran = (status, ...names) => ({ status, steps: [{ known: names }] });
+  assert.equal(hasStopped({ known: 254 }, ran('identical')), true);
+  assert.equal(hasStopped({ known: 254 }, ran('identical', 254)), false);
+  assert.equal(hasStopped({ known: 254 }, ran('skipped')), false);
+  assert.equal(hasStopped({ known: 254, timing: true }, ran('identical')), false);
+  assert.equal(hasStopped({}, ran('identical')), false);
+});
+
+test('a replay counts only when it fails like the original', () => {
+  const ran = (status, ...kinds) => ({
+    status,
+    steps: [{ run: ['ci'], path: { status: 'done' }, differences: kinds.map((kind) => ({ kind, text: 'exit 1 -> 0' })) }],
+  });
+  const original = ran('different', 'exit', 'stdout');
+  assert.equal(failsLike(original, ran('different', 'exit')), true);
+  assert.equal(failsLike(original, ran('different', 'stderr')), false);
+  assert.equal(failsLike(original, ran('different', 'exit', 'stderr')), false);
+  assert.equal(failsLike(original, ran('identical')), false);
 });
 
 const failure = (signature, size) => ({

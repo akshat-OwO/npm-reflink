@@ -10,9 +10,9 @@ import { Sandbox } from '../nightly-parity/sandbox.mjs';
 import { CaseRunner } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
 import { describeCase } from './project.mjs';
-import { appliesTo, KNOWN_CASES } from './known-cases.mjs';
+import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
-import { shrink, signatureOf } from './shrink.mjs';
+import { failsLike, shrink, signatureOf } from './shrink.mjs';
 import { failures, nameOf, renderSummary } from './summary.mjs';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -182,7 +182,7 @@ async function main() {
           const until = Math.min(deadline, Date.now() + SHRINK_MINUTES * 60_000);
           const shrunk = await shrink(testCase, result, { run: (c, o) => runner.run(c, o), deadline: until });
           const again = await runner.run(shrunk.testCase);
-          if (again.status === 'different') [small, result] = [shrunk.testCase, again];
+          if (failsLike(result, again)) [small, result] = [shrunk.testCase, again];
         }
         const last = result.steps.at(-1);
         entry.failure = {
@@ -199,7 +199,7 @@ async function main() {
         console.log(`\n${text}\n`);
       } else {
         const names = [...new Set(entry.steps.flatMap((step) => step.known))];
-        if (known !== undefined && !testCase.timing && !names.includes(known) && !values.control) {
+        if (hasStopped(testCase, result) && !values.control) {
           entry.status = 'stopped';
           entry.failure = {
             stopped: known,
