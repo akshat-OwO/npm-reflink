@@ -8,8 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BinField, BundleDependencies, DependencyMap, EnginesField, LockfileError, OrderedJson,
-    PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, normalize_bin_field,
+    BinField, BundleDependencies, DependencyMap, EnginesField, FundingSources, LockfileError,
+    OrderedJson, PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, normalize_bin_field,
     workspaces::discover_workspace_dirs,
 };
 use crate::json_format::JsonFormat;
