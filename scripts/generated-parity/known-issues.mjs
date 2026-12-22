@@ -3,8 +3,8 @@
 // or a short name when nobody plans to fix it. `docs` is the section that tells users about it. Keep each
 // rule narrow, give it a case in known-cases.mjs, and delete both when the difference is gone.
 //
-// Four open issues need no rule, because no generated project has what they need: #249 (a workspace
-// bin that is a symlink), #252 (an uncompressed tarball), #253 (yarn.lock) and #256 (a Git dependency).
+// Three open issues need no rule, because no generated project has what they need: #249 (a workspace
+// bin that is a symlink), #252 (an uncompressed tarball) and #253 (yarn.lock).
 
 import { normalizeOutput } from '../nightly-parity/compare.mjs';
 
@@ -106,25 +106,9 @@ export const RULES = [
       return keysOf(
         entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at }]) => {
           const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(\w+)"\]$/.exec(at) ?? [];
-          return ['optional', 'peer'].includes(field) && packages[location]?.inBundle === true;
+          return ['dev', 'optional', 'peer'].includes(field) && packages[location]?.inBundle === true;
         }),
       );
-    },
-  },
-  {
-    // `npm ci` refuses a lockfile where a transitive dependency is missing or outside its range. npm
-    // writes one itself for an optional package it couldn't fetch, and for a package that bundles a
-    // version its own `dependencies` don't allow. The two installs share nothing after that.
-    known: 263,
-    explains({ found, plain, reflink, path }) {
-      if (plain.exit !== 1 || reflink.exit !== 0 || path.status !== 'done') return [];
-      const locked = Object.entries(lockedPackages(plain)).filter(([location]) => location.includes('node_modules/'));
-      const expected = new Set([
-        ...locked.flatMap(([, entry]) => Object.keys(entry.optionalDependencies ?? {})),
-        ...locked.filter(([, entry]) => entry.inBundle).map(([location]) => location.split('node_modules/').at(-1)),
-      ]);
-      const refused = [...plain.stderr.matchAll(/^npm error (?:Missing: |Invalid: lock file's )(.+?)@\S* .*$/gm)];
-      return refused.length > 0 && refused.every(([, name]) => expected.has(name)) ? [...found.keys()] : [];
     },
   },
   {
@@ -287,6 +271,20 @@ export const RULES = [
       const moved = npm.changed - ours.changed;
       const explained = moved > 0 && moved === ours.removed - npm.removed && moved <= skippedPackages(plain).size;
       return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
+    },
+  },
+  {
+    // npm prints both kinds of warning while it extracts packages, and the Extract Hook is faster.
+    known: 'order of tarball warnings',
+    explains({ found, plain, reflink, npmMajor, workDir }) {
+      if (npmMajor !== 10) return [];
+      const [npm, ours] = [plain, reflink].map(({ stderr }) => {
+        const lines = normalizeOutput(stderr, workDir);
+        const tarball = lines.filter((line) => line.startsWith('npm warn tarball '));
+        const rest = lines.filter((line) => !line.startsWith('npm warn tarball '));
+        return { tarball: tarball.length, text: [...tarball, ...rest].join('\n') };
+      });
+      return npm.tarball > 0 && npm.text === ours.text ? keysOf(entriesOf(found, 'stderr')) : [];
     },
   },
   {

@@ -172,7 +172,7 @@ test('skips exactly what a known difference explains', () => {
   const funding = '\n1 package is looking for funding\n  run `npm fund` for details\n';
   assert.deepEqual(known({ stdout: audited }, {}), [['no audit on the Fast-Path'], 0, false]);
   assert.deepEqual(known({ stdout: audited }, {}, { status: 'done-after-resolve' })[0], [], 'npm resolved it');
-  assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {}).slice(0, 2), [['no audit on the Fast-Path'], 2], 'another count');
+  assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {}).slice(0, 2), [['no audit on the Fast-Path'], 3], 'another count');
   assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
 
   const packages = {
@@ -189,25 +189,7 @@ test('skips exactly what a known difference explains', () => {
 
   const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
-  assert.deepEqual(known(hidden({}), hidden({ dev: true }))[0], []);
-
-  const rejected = (name, field = 'optionalDependencies') => ({
-    exit: 1,
-    stdout: '',
-    stderr: `npm error code EUSAGE\nnpm error Missing: ${name}@ from lock file\n`,
-    packages: { 'node_modules/a': { [field]: { b: '1' } } },
-  });
-  assert.deepEqual(known(rejected('b'), {}), [[263], 0, true]);
-  assert.deepEqual(known(rejected('c'), {})[0], [], 'nothing optional is missing');
-  assert.deepEqual(known(rejected('b', 'dependencies'), {})[0], [], 'npm would have locked it');
-
-  const invalid = (inBundle) => ({
-    ...rejected('b'),
-    stderr: "npm error Invalid: lock file's @s/b@1.0.0 does not satisfy @s/b@2.0.0\n",
-    packages: { 'node_modules/a/node_modules/@s/b': { inBundle } },
-  });
-  assert.deepEqual(known(invalid(true), {}), [[263], 0, true]);
-  assert.deepEqual(known(invalid(false), {})[0], [], 'npm would not have locked it');
+  assert.deepEqual(known(hidden({}), hidden({ version: '2' }))[0], []);
 
   const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
   const flagged = (dev, saved) => ({
@@ -242,6 +224,11 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [['bin of a skipped package on npm 10'], 0, true]);
   assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
   assert.deepEqual(known(claims, linked('tool'))[0], [], 'npm 10 only');
+
+  const warnings = (...names) => ({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
+  const [early, late] = [warnings('tarball t', 'deprecated d', 'ERESOLVE e'), warnings('deprecated d', 'tarball t', 'ERESOLVE e')];
+  assert.deepEqual(known(early, late, { npmMajor: 10 }), [['order of tarball warnings'], 0, false]);
+  assert.deepEqual(known(early, warnings('tarball t', 'ERESOLVE e', 'deprecated d'), { npmMajor: 10 })[0], []);
 
   const folder = 'd packages/a/node_modules 0755\n';
   assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);

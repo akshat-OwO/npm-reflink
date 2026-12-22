@@ -40,15 +40,6 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'b', null))],
   },
   {
-    // npm refuses the lockfile, because `not-published` isn't in it. The Fast-Path installs `a`.
-    known: 263,
-    npm: [11, 12],
-    versions: ['11.6.2', '99.0.0'],
-    packages: { a: { '1.0.0': { optionalDependencies: { 'not-published': '^1.0.0' } } } },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
-    steps: [step('ci')],
-  },
-  {
     // `b` is no longer only a dev dependency. The Hidden Lockfile keeps `"dev": true` on it.
     known: 'old flags in the Hidden Lockfile',
     npm: [10, 11, 12],
@@ -129,6 +120,37 @@ const CASES = [
     packages: { a: { '1.0.0': {}, '2.0.0': { os: ['win32'] } } },
     files: { 'package.json': manifest({ optionalDependencies: { a: '1.0.0' } }) },
     steps: [step('ci'), step('install', set('optionalDependencies', 'a', '2.0.0'))],
+  },
+  {
+    // npm prints "tarball data for ws-d seems to be corrupted" before it says that `@one/kappa` is
+    // deprecated, and npm-reflink after it. This is about timing, so it needs these exact packages.
+    known: 'order of tarball warnings',
+    npm: [10],
+    versions: ['10.8.0', '10.8.0'],
+    npmrc: { 'install-strategy': 'linked' },
+    packages: {
+      '@one/kappa': { '1.2.3': {}, '2.0.0': { peerDependencies: { alpha: '>=0.3.0' }, deprecated: '@one/kappa 2.0.0 is old' } },
+      alpha: { '1.2.3': { optionalDependencies: { 'lambda.js': '^1.2.3' } } },
+      'lambda.js': { '1.2.3': { peerDependencies: { '@one/kappa': '>=0.3.0' } } },
+      'zeta-js': { '0.3.0': {} },
+    },
+    files: {
+      'package.json': manifest({ optionalDependencies: { 'lambda.js': '>=1.2.3' }, workspaces: ['packages/*'] }),
+      'packages/a/package.json': { name: 'ws-a', version: '1.0.0' },
+    },
+    steps: [
+      step('install', {
+        file: 'packages/d/package.json',
+        key: [],
+        value: {
+          name: 'ws-d',
+          version: '1.0.0',
+          dependencies: { '@one/kappa': '>=2.0.0', 'ws-a': '*' },
+          devDependencies: { 'zeta-js': '^0.3.0' },
+        },
+      }),
+      step('install', { file: 'package.json', key: ['overrides'], value: { '@one/kappa': '1.2.3' } }),
+    ],
   },
   {
     // `a` bundles `c`, which has a peer dependency on `a`, and the workspace has a `c` of its own. The
