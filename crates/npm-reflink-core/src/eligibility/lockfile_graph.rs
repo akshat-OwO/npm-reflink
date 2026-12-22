@@ -20,6 +20,7 @@ pub(crate) struct MissingDependency<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawEdge<'a> {
     pub name: &'a str,
+    pub spec: &'a str,
     pub to: usize,
     pub dev: bool,
     pub optional: bool,
@@ -68,6 +69,7 @@ pub(crate) fn build_lockfile_graph<'a>(
             };
             raw_edges[i].push(RawEdge {
                 name: dep_name,
+                spec,
                 to: found,
                 dev,
                 optional: is_optional,

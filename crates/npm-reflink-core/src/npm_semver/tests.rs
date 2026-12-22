@@ -234,3 +234,57 @@ fn rejects_syntax_outside_the_supported_subset() {
         Some("1.2.3".into())
     );
 }
+
+#[test]
+fn plain_specs_are_satisfied_only_when_the_full_range_is() {
+    let versions = [
+        "0.0.0",
+        "0.0.3",
+        "0.0.4",
+        "0.2.3",
+        "0.2.4",
+        "0.3.0",
+        "1.0.0",
+        "1.2.2",
+        "1.2.3",
+        "1.2.10",
+        "1.3.0",
+        "2.0.0",
+        "1.2.3-0",
+        "1.2.3+b",
+        "01.2.3",
+        "1.2",
+        "1.2.3.4",
+        "",
+        "v1.2.3",
+        "4294967296.0.0",
+        "123456789.0.0",
+    ];
+    for spec_version in versions {
+        for operator in ["", "^", "~", "=", ">=", "^^", "^ "] {
+            let spec = format!("{operator}{spec_version}");
+            for version in versions {
+                let full = Range::parse(&spec)
+                    .zip(Version::parse(version))
+                    .is_some_and(|(range, version)| range.test(&version));
+                let is_plain = |text: &str| {
+                    text.split('.').count() == 3
+                        && text.split('.').all(|part| {
+                            (1..10).contains(&part.len())
+                                && part.bytes().all(|b| b.is_ascii_digit())
+                                && (part == "0" || !part.starts_with('0'))
+                        })
+                };
+                let plain = matches!(operator, "" | "^" | "~")
+                    && is_plain(spec_version)
+                    && is_plain(version);
+                let satisfied = plainly_satisfies(version, &spec);
+                if plain {
+                    assert_eq!(satisfied, full, "{version} for `{spec}`");
+                } else if spec_version != "01.2.3" && version != "01.2.3" {
+                    assert!(!satisfied, "{version} for `{spec}`");
+                }
+            }
+        }
+    }
+}

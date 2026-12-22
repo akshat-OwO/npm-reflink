@@ -13,6 +13,47 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_LENGTH: usize = 256;
 const MAX_IDENTIFIER_LENGTH: usize = MAX_LENGTH - 6;
 
+pub(crate) fn plainly_satisfies(version: &str, spec: &str) -> bool {
+    let (operator, floor) = match spec.as_bytes().first() {
+        Some(operator @ (b'^' | b'~')) => (Some(operator), &spec[1..]),
+        _ => (None, spec),
+    };
+    let Some(locked @ (major, minor, patch)) = plain_version(version) else {
+        return false;
+    };
+    let Some(floor @ (floor_major, floor_minor, floor_patch)) = plain_version(floor) else {
+        return false;
+    };
+    match operator {
+        Some(b'^') if floor_major > 0 => {
+            major == floor_major && (minor, patch) >= (floor_minor, floor_patch)
+        }
+        Some(b'^') if floor_minor == 0 => locked == floor,
+        Some(_) => (major, minor) == (floor_major, floor_minor) && patch >= floor_patch,
+        None => locked == floor,
+    }
+}
+
+fn plain_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = [0_u32; 3];
+    let mut part = 0;
+    let mut digits = 0;
+    for byte in text.bytes() {
+        match byte {
+            b'0'..=b'9' if digits < 9 => {
+                parts[part] = parts[part] * 10 + u32::from(byte - b'0');
+                digits += 1;
+            }
+            b'.' if digits > 0 && part < 2 => {
+                part += 1;
+                digits = 0;
+            }
+            _ => return None,
+        }
+    }
+    (part == 2 && digits > 0).then_some((parts[0], parts[1], parts[2]))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Range {
     set: Vec<Vec<Comparator>>,

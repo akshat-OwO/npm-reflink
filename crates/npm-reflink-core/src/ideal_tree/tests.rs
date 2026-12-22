@@ -163,7 +163,7 @@ fn peer_specs_npm_reflink_cannot_check_go_to_npm() {
 }
 
 #[test]
-fn missing_dependencies_count_only_where_npm_resolves_them() {
+fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
     let lock = |root: serde_json::Value, reaches: &str, host: serde_json::Value| {
         let mut packages = serde_json::json!({
             "": { "workspaces": ["packages/a"], "dependencies": root },
@@ -192,6 +192,58 @@ fn missing_dependencies_count_only_where_npm_resolves_them() {
             "the root reaches it",
             lock(none.clone(), root, host(needs())),
             from_host("lib"),
+        ),
+        (
+            "a nested entry is missing, so the wrong version resolves",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "dependencies": { "mid": "~1.0.0", "other": "^2.0.0" } })),
+            ),
+            from_host("other"),
+        ),
+        (
+            "an optional dependency resolves to the wrong version",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "optionalDependencies": { "other": "2.x || 3.x" } })),
+            ),
+            from_host("other"),
+        ),
+        (
+            "every version is in range",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "mid": "^1.0.0", "other": "1.x || 3.x" },
+                    "optionalDependencies": { "a": "1.0.0" }
+                })),
+            ),
+            None,
+        ),
+        (
+            "npm-reflink can't check the spec",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "mid": "latest", "other": "github:owner/other" }
+                })),
+            ),
+            None,
+        ),
+        (
+            "the bundled package has another version",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "dependencies": { "other": "^2.0.0" }, "bundleDependencies": ["other"]
+                })),
+            ),
+            None,
         ),
         (
             "npm skips it on this platform",
@@ -242,4 +294,11 @@ fn missing_dependencies_count_only_where_npm_resolves_them() {
     ] {
         assert_eq!(found_at(problem(&lock, &[], false)), expected, "{case}");
     }
+    let wrong = lock(
+        none,
+        root,
+        host(serde_json::json!({ "dependencies": { "other": "^2.0.0" } })),
+    );
+    let overridden = [("node_modules/host", "other")];
+    assert_eq!(problem(&wrong, &overridden, false), None, "overridden");
 }
