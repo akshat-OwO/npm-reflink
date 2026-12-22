@@ -4,6 +4,7 @@ mod dep_flags;
 mod dev_engines;
 mod engines;
 mod evaluate;
+mod funding;
 mod git;
 mod install_options;
 mod links;
@@ -35,6 +36,8 @@ use dep_flags::*;
 use dev_engines::*;
 use engines::*;
 use evaluate::*;
+pub use funding::FundingCount;
+use funding::*;
 use git::*;
 pub(crate) use install_options::should_omit;
 use install_options::*;
@@ -81,9 +84,10 @@ use crate::{
         Sha1Digest, TarballRewrite,
     },
     lockfile::{
-        BinField, BinNormalization, EnginesField, Lockfile, LockfilePackage, Manifest,
-        ProjectManifests, StringOrList, matches_workspace_patterns, name_from_folder,
-        parse_workspace_patterns, workspace_pattern_supported,
+        BinField, BinNormalization, DependencyMap, EnginesField, Lockfile, LockfilePackage,
+        Manifest, PeerDependencyMeta, ProjectManifests, StringOrList, location_folder_name,
+        matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
+        workspace_pattern_supported,
     },
     nopt, npm_semver, npm_support,
     store::Integrity,

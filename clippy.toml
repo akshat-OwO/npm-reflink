@@ -1,3 +1,9 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 disallowed-types = ["std::collections::hash_map::DefaultHasher"]
+disallowed-methods = [
+  { path = "tempfile::tempdir", reason = "it leaves a Package Store behind; use npm_reflink_testing::TempDir" },
+  { path = "tempfile::tempdir_in", reason = "it leaves a Package Store behind; use npm_reflink_testing::TempDir" },
+  { path = "tempfile::TempDir::new", reason = "it leaves a Package Store behind; use npm_reflink_testing::TempDir" },
+  { path = "tempfile::TempDir::new_in", reason = "it leaves a Package Store behind; use npm_reflink_testing::TempDir" },
+]

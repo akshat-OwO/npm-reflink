@@ -1,5 +1,5 @@
 use flate2::{Compression, write::GzEncoder};
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::*;
 

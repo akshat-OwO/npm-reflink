@@ -6,7 +6,7 @@ use std::{
 };
 
 use npm_reflink_core::umask::Umask;
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 #[cfg(unix)]
 use super::publish::fallback_three_step_swap;

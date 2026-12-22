@@ -258,7 +258,10 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
     let packages = [
         (
             "old-api",
-            pkg("old-api", r#","dependencies":{"old-nested":"^1.0.0"}"#),
+            pkg(
+                "old-api",
+                r#","dependencies":{"nested-alias":"npm:old-nested@^1.0.0"}"#,
+            ),
             Some("Use new-api instead\n\n(See the migration guide)\r\n  npm i new-api"),
         ),
         (
@@ -297,7 +300,8 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
                 "license": "MIT"
             });
             if *name == "old-api" {
-                entry["dependencies"] = serde_json::json!({ "old-nested": "^1.0.0" });
+                entry["dependencies"] =
+                    serde_json::json!({ "nested-alias": "npm:old-nested@^1.0.0" });
             }
             if *name == "builder" {
                 entry["hasInstallScript"] = serde_json::json!(true);
@@ -305,7 +309,13 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
             if let Some(message) = deprecated {
                 entry["deprecated"] = serde_json::json!(message);
             }
-            entries.insert(format!("node_modules/{name}"), entry);
+            let folder = if *name == "old-nested" {
+                entry["name"] = serde_json::json!(name);
+                "nested-alias"
+            } else {
+                name
+            };
+            entries.insert(format!("node_modules/{folder}"), entry);
         }
         if with_scripts {
             deps["builder"] = serde_json::json!("^1.0.0");

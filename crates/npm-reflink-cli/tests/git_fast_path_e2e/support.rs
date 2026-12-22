@@ -32,23 +32,6 @@ pub(super) fn assert_project_matches(vanilla: &Path, actual: &Path) {
     }
 }
 
-pub(super) fn make_removable(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return;
-    };
-    if !meta.is_dir() {
-        return;
-    }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            make_removable(&entry.path());
-        }
-    }
-}
-
 pub(super) fn remove_store_entries_named(store: &Path, name: &str) -> usize {
     let mut removed = 0;
     for dir_rel in ["v2/packages", "v2/writable-packages"] {
@@ -65,8 +48,7 @@ pub(super) fn remove_store_entries_named(store: &Path, name: &str) -> usize {
                 let named = serde_json::from_str::<serde_json::Value>(&manifest)
                     .is_ok_and(|m| m["name"] == name);
                 if named {
-                    make_removable(&shard.path());
-                    fs::remove_dir_all(entry.path()).unwrap();
+                    npm_reflink_testing::remove_tree(&entry.path()).unwrap();
                     removed += 1;
                 }
             }

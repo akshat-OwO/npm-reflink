@@ -13,7 +13,7 @@ use npm_reflink_core::{
     umask::Umask,
 };
 use npm_reflink_fs::Materializer;
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 #[cfg(test)]
 #[path = "../common/mod.rs"]

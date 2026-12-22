@@ -1,4 +1,5 @@
 use super::*;
+use crate::fast_path::Deprecation;
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -329,11 +330,20 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         lookup,
         bin_dir_step: std::cell::OnceCell::new(),
     };
-    let deprecations: BTreeMap<String, String> = packages
+    let deprecations: BTreeMap<String, Deprecation> = packages
         .iter()
         .filter_map(|(loc, entry)| {
             let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
-            Some((loc.as_ref().to_owned(), message.to_owned()))
+            let id = match &entry.version {
+                Some(version) => {
+                    let name = entry.name.as_deref();
+                    let name = name.unwrap_or_else(|| location_folder_name(loc));
+                    format!("{name}@{version}")
+                }
+                None => "undefined".to_owned(),
+            };
+            let message = message.to_owned();
+            Some((loc.as_ref().to_owned(), Deprecation { id, message }))
         })
         .collect();
 
@@ -351,6 +361,19 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
+    let funding = if effective.fund && effective.loglevel != "silent" && !resolved_by_npm {
+        let omit_counts = effective.install_strategy == InstallStrategy::Linked;
+        FundingTree {
+            packages,
+            workspace_paths: &workspace_paths,
+            manifests,
+            raw_edges: &graph.raw_edges,
+            legacy_peer_deps: effective.legacy_peer_deps,
+        }
+        .count(|location| inert.contains(location) || (!omit_counts && omitted.contains(location)))
+    } else {
+        FundingCount::default()
+    };
     if !integrity_fetches.is_empty()
         && nodes
             .iter()
@@ -378,7 +401,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
-    assemble(
+    let audit_requested = effective.audit_requested;
+    let plan = assemble(
         sink,
         Assembly {
             cmd,
@@ -398,6 +422,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             recomputed_flags,
             inert,
             deprecations,
+            funding,
             supports_dev_engines,
             bin_dir_step,
             nodes,
@@ -411,7 +436,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         effective,
         bins,
         &mut engine_eval,
-    )
+    )?;
+    if audit_requested && !resolved_by_npm {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
+            key: "audit".to_owned(),
+            value: "true".to_owned(),
+            detail: "npm has to install to run the audit this setting asks for".to_owned(),
+            path: None,
+        })?;
+    }
+    Ok(plan)
 }
 
 mod bundles;
