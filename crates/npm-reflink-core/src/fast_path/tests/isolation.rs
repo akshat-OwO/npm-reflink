@@ -133,7 +133,7 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         }
     }
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let cwd = tmp.path().join("project");
     let nm = cwd.join("node_modules");
     fs::create_dir_all(&nm).unwrap();

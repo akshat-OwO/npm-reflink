@@ -20,7 +20,7 @@ Count the processes a change starts, including probes, warm-ups, both sides of a
 
 For a new or expanded end-to-end case, report the extra npm launches and why a cheaper check misses the regression. Compare affected tests before and after with the same npm and runner. Use `cargo nextest run --workspace --no-fail-fast` for the CI workload. Record slow cases separately from elapsed time because tests overlap. Never assert a speed threshold in a test.
 
-When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage without `NODE_COMPILE_CACHE` so cached code cannot distort the report.
+When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage with `NODE_DISABLE_COMPILE_CACHE=1` so cached code cannot distort the report.
 
 ## Keep the suite lean
 
@@ -92,6 +92,18 @@ The hook's source is a set of fragments under `crates/npm-reflink-cli/hook/main/
 - Capture independent writers separately when order is unspecified. Keep exact bytes and ordering where users rely on them. Sorting all stderr or discarding warnings can hide a real regression.
 - Give each test its own temporary paths and let the OS allocate ports. Reap children and release listeners on failure as well as success.
 - Repeat a suspected flake alone and under normal parallel load on the affected runner and npm version. Record the failing observation and the cause. A green retry, a longer sleep or a weaker assertion does not fix a race.
+
+## Leave nothing behind
+
+A full test run leaves the temp directory as it found it, also when tests fail.
+
+- **Use `npm_reflink_testing::TempDir`.** Store Entries are read-only, so `tempfile::TempDir` can't delete a folder that holds a Package Store, and it ignores the error. This one makes folders writable first, waits up to 10 seconds for a background process that is still writing, and then fails the test. Clippy rejects `tempfile::tempdir()` and `tempfile::TempDir::new()`.
+- **Give a Node script its own `TMPDIR`.** If the script calls `mkdtemp` in `os.tmpdir()`, start it with `TMPDIR` set to a `TempDir`, so its folders go even when it throws.
+- **npm's compile cache is in `target/`.** npm writes compiled JavaScript to the temp directory unless `NODE_COMPILE_CACHE` is set. `.cargo/config.toml` sets it for `cargo test`, unless you set it yourself.
+
+- **Keep the `TempDir` alive.** In `Store::new(TempDir::new().unwrap().path())` the folder is deleted at the end of the statement, and the code under test creates it again. Bind the `TempDir` to a variable first.
+
+CI runs the suite with `TMPDIR` set to an empty folder and fails if anything is left in it. To check a change yourself, do the same and list the folder afterwards.
 
 ## Testing against real npm
 

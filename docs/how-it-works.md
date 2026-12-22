@@ -184,6 +184,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
 | `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree and swaps it into `node_modules` under the project lock. `sys/` holds the platform syscalls. |
 | `crates/npm-reflink-lint/` | `cargo repo-lint`, which enforces file size, the comment ban and module layout ([rules](agents/rust.md#module-layout-and-the-repo-linter)). |
+| `crates/npm-reflink-testing/` | The temp folder every crate's tests use ([why](agents/testing.md#leave-nothing-behind)). |
 
 | `npm-reflink-core` module | What it does |
 | --- | --- |

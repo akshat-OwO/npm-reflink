@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::*;
 use crate::eligibility::{InstallCommand, InstallStrategy, Platform};

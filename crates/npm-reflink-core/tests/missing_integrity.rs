@@ -16,9 +16,9 @@ use npm_reflink_core::{
     integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
     store::Integrity,
 };
+use npm_reflink_testing::TempDir;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha512};
-use tempfile::TempDir;
 
 const SCOPED_REGISTRY: &str = "https://npm.example.com/private/";
 

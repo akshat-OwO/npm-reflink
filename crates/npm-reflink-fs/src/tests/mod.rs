@@ -12,42 +12,13 @@ use npm_reflink_core::{
     store::{EntryKind, Integrity, Store, StoreEntry, TreeCopier},
     umask::Umask,
 };
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::*;
-use crate::validate::remove_tree_force;
 
 const TEST_ROOT_ENV: &str = "NPM_REFLINK_TEST_ROOT";
 const TEST_EXPECT_ENV: &str = "NPM_REFLINK_TEST_EXPECT";
 const TEST_XDEV_ROOT_ENV: &str = "NPM_REFLINK_TEST_XDEV_ROOT";
-
-struct ForceCleanDir {
-    temp: TempDir,
-}
-
-impl ForceCleanDir {
-    fn new() -> Self {
-        Self {
-            temp: TempDir::new().unwrap(),
-        }
-    }
-
-    fn new_in(parent: &Path) -> Self {
-        Self {
-            temp: TempDir::new_in(parent).unwrap(),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.temp.path()
-    }
-}
-
-impl Drop for ForceCleanDir {
-    fn drop(&mut self) {
-        let _ = remove_tree_force(self.temp.path());
-    }
-}
 
 fn sample_integrity(seed: u8) -> Integrity {
     let mut bytes = [0u8; 64];
@@ -114,7 +85,7 @@ fn ingest_writable_sample_entry(store_root: &Path, name: &str, seed: u8) -> Stor
 }
 
 fn ingest_sample_entry_into(store: Store, name: &str, seed: u8) -> (Store, StoreEntry) {
-    let src_holder = ForceCleanDir::new_in(store.root().parent().unwrap());
+    let src_holder = TempDir::new_in(store.root().parent().unwrap()).unwrap();
     let src_dir = src_holder.path().join("pkg");
     create_sample_package(&src_dir, name);
     let integrity = sample_integrity(seed);
@@ -174,7 +145,7 @@ fn mode_bits(path: &Path) -> u32 {
 }
 
 fn verify_materialization_suite(work_root: &Path, expected_fs: Option<Backend>) {
-    let sandbox = ForceCleanDir::new_in(work_root);
+    let sandbox = TempDir::new_in(work_root).unwrap();
     let store_root = sandbox.path().join("store");
     let work_dir = sandbox.path().join("project");
     fs::create_dir_all(&store_root).unwrap();

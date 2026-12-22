@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant, SystemTime};
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{gc::retire_entry, *};
 use crate::{

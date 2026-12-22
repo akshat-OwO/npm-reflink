@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{integrity::SHA512_DIGEST_LEN, *};
 
@@ -25,12 +25,6 @@ impl TestStore {
         let temp = TempDir::new().unwrap();
         let store = Store::with_copier(temp.path(), copier);
         Self { _temp: temp, store }
-    }
-}
-
-impl Drop for TestStore {
-    fn drop(&mut self) {
-        let _ = remove_tree_force(self._temp.path());
     }
 }
 
@@ -533,7 +527,6 @@ fn concurrent_migrations_publish_one_writable_entry() {
     assert!(results.iter().all(|entry| *entry == published));
     assert!(staging_leftovers(&store).is_empty());
     assert!(read_only.path().is_dir());
-    let _ = remove_tree_force(temp.path());
 }
 
 #[test]

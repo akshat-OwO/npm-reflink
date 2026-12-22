@@ -149,7 +149,7 @@ fn classify_bin_field_covers_normalized_stripped_rewritten_and_unmodeled() {
 
 #[test]
 fn workspace_discovery_skips_only_owned_staging_trees() {
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let cwd = tmp.path();
     let write = |rel: &str, name: &str| {
         let dir = cwd.join(rel);

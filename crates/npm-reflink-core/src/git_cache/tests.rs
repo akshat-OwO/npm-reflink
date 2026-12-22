@@ -264,7 +264,7 @@ fn credentials_are_dropped_from_resolved() {
 
 #[test]
 fn secret_is_created_once_and_private() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
     let memo = GitMemo::new(dir.path());
     assert_eq!(memo.secret().unwrap(), None);
     let created = memo.secret_or_create().unwrap();
@@ -285,7 +285,8 @@ fn secret_is_created_once_and_private() {
         .collect();
     assert_eq!(leftovers, [SECRET_FILE_NAME]);
 
-    let other = GitMemo::new(tempfile::tempdir().unwrap().path());
+    let other_dir = npm_reflink_testing::TempDir::new().unwrap();
+    let other = GitMemo::new(other_dir.path());
     assert_ne!(other.secret_or_create().unwrap(), created);
 
     fs::write(&path, b"short").unwrap();

@@ -64,7 +64,7 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
         panic!("expected eligible");
     };
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let nm = tmp.path().join("node_modules");
     for dir in ["a/node_modules/b", "b", "ms", ".bin"] {
         fs::create_dir_all(nm.join(dir)).unwrap();
@@ -164,7 +164,7 @@ fn hoisted_hidden_lockfile_uses_the_root_package_json_format() {
         "same JSON, with tabs and CRLF"
     );
 
-    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let nm = tmp.path().join("node_modules");
     fs::create_dir_all(nm.join("ms")).unwrap();
     fs::write(

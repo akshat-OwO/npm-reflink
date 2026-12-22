@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) struct LinkedHarness {
-    pub(super) tmp: tempfile::TempDir,
+    pub(super) tmp: npm_reflink_testing::TempDir,
     registry: LocalTarballRegistry,
     pub(super) hook: PathBuf,
     pub(super) store: PathBuf,
@@ -9,7 +9,7 @@ pub(super) struct LinkedHarness {
 
 impl LinkedHarness {
     pub(super) fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let registry = start_linked_registry();
         let hook = write_isolated_hook(&tmp.path().join("home"));
         let store = tmp.path().join("store");

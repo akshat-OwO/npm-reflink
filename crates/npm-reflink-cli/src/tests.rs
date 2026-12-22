@@ -42,7 +42,7 @@ fn find_on_path_skips_non_executable_decoys() {
         process::Command as StdCommand,
     };
 
-    let root = tempfile::tempdir().unwrap();
+    let root = npm_reflink_testing::TempDir::new().unwrap();
     let write = |rel: &str, mode: u32| {
         let path = root.path().join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

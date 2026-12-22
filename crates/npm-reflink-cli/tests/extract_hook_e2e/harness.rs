@@ -191,7 +191,7 @@ fn start_packument_registry() -> LocalTarballRegistry {
 
 #[cfg(test)]
 pub(super) struct Harness {
-    pub(super) tmp: tempfile::TempDir,
+    pub(super) tmp: npm_reflink_testing::TempDir,
     registry: LocalTarballRegistry,
     pub(super) hook: PathBuf,
     pub(super) store: PathBuf,
@@ -200,7 +200,7 @@ pub(super) struct Harness {
 #[cfg(test)]
 impl Harness {
     pub(super) fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let registry = start_packument_registry();
         let hook = write_isolated_hook(&tmp.path().join("home"));
         let store = tmp.path().join("store");

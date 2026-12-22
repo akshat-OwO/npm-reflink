@@ -1,6 +1,6 @@
 use std::{fs, os::unix::fs::PermissionsExt as _};
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{resolve_symlinks, write_atomic, write_atomic_inspect};
 

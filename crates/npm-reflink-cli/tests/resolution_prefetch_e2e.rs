@@ -10,8 +10,8 @@ use std::{
 };
 
 use common::*;
+use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 #[cfg(test)]
 struct Version {

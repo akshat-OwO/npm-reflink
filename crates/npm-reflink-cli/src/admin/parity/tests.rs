@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{
     compare::{Comparison, Install, Kind, compare},

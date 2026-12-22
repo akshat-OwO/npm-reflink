@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::Path};
 
 use npm_reflink_fs::{Backend, Capabilities, FsError};
-use tempfile::TempDir;
+use npm_reflink_testing::TempDir;
 
 use super::{DoctorInputs, Level, checks};
 use crate::admin::AdminEnv;

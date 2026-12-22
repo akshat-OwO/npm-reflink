@@ -56,7 +56,7 @@ fn git_session_continues_one_run_through_keys_and_probe() {
     let Some((node, npm_dir)) = detect_active_npm_runtime() else {
         return;
     };
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let project = tmp.path().join("project");
     copy_dir_recursive(&fixtures_dir().join("git-dep"), &project);
     if npm_major_version().unwrap_or(0) >= 12 {

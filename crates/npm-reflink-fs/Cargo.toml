@@ -16,5 +16,8 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
+[dev-dependencies]
+npm-reflink-testing.workspace = true
+
 [lints]
 workspace = true
