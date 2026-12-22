@@ -15,6 +15,7 @@ use crate::{
     extraneous::PeerOptionalRule,
     lockfile::{BundleDependencies, LockfilePackage},
     npm_semver::plainly_satisfies,
+    overrides::registry_spec_valid,
 };
 
 const UNRESOLVED: &str = "no lockfile entry resolves it";
@@ -85,7 +86,7 @@ fn edge_problem<'a>(
     let verdict = if overrides {
         Some(true)
     } else {
-        crate::overrides::registry_spec_valid(target, target_entry, spec)
+        registry_spec_valid(target, target_entry, spec)
     };
     let valid = !peer_local && verdict.unwrap_or(peer.is_none());
     if valid || (peer_optional && trusts_peer_optional()) {
@@ -274,14 +275,20 @@ fn first_invalid_dependency(
     reached: &mut Option<Vec<bool>>,
 ) -> Option<ProblemEdge> {
     let entries: Vec<&LockfilePackage<'_>> = packages.values().collect();
-    let locations = packages.keys().map(AsRef::as_ref);
-    for ((from, location), edges) in locations.enumerate().zip(&graph.raw_edges) {
+    let locations: Vec<&str> = packages.keys().map(AsRef::as_ref).collect();
+    for ((from, &location), edges) in locations.iter().enumerate().zip(&graph.raw_edges) {
         for edge in edges.iter().filter(|edge| !edge.peer) {
-            let in_range = entries[edge.to]
+            let target = entries[edge.to];
+            let in_range = target
                 .version
                 .as_deref()
                 .is_some_and(|version| plainly_satisfies(version, edge.spec));
             if in_range || checked.contains(location) || bundles(entries[from], edge.name) {
+                continue;
+            }
+            let in_range = !target.link
+                && registry_spec_valid(locations[edge.to], target, edge.spec) != Some(false);
+            if in_range {
                 continue;
             }
             let (Some(detail), _) = edge_problem(
