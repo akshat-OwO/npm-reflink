@@ -6,6 +6,7 @@ mod restore;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -14,7 +15,7 @@ pub use candidates::plan_build_candidates;
 pub use ingest::{BuildIngestOutcome, ingest_built};
 pub use key::{BuildCandidate, BuildKeyInputs, BuildPackageKey, PreparedBuildKey};
 pub use restore::{
-    BUILD_STAGING_MARKER, BuildExtractOutcome, BuildRestoreClaim, BuildRestoreStep,
+    BUILD_STAGING_PREFIX, BuildExtractOutcome, BuildRestoreClaim, BuildRestoreStep,
     build_staging_path, extract_built,
 };
 use serde::{Deserialize, Serialize};

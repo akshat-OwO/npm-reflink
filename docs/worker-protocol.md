@@ -87,7 +87,7 @@ It adds the tarball npm packed and extracted for a Git dependency to the Package
 
 It replaces the package folder `dest` with the Built Store Entry for `key`, keeping `dest/node_modules`. `key` is a `BuildKeyInputs` (`npm_reflink_core::build_cache`, camelCase fields).
 
-- It stages in `<dest>.npm-reflink-tmp-<pid>-b<id>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
+- It stages beside `dest`, in `.npm-reflink-stage.npm-reflink-tmp-<pid>-b<id>-<name of dest>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. If npm dies too, the next install removes the folder. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
 - Before it renames anything, it writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`: the identities of `dest` and of the staging directory. Only then does it write the final response. A rename keeps a directory's identity, so after the swap `dest` has the staging identity. That is how the hook tells this request's restore apart from another install's tree at `dest`.
 - If writing the `staged` line fails, the request fails before it changes `dest`.
 - On a platform without stable identities, it touches nothing and answers `"reason":"no-identity"`.
@@ -155,6 +155,24 @@ These environment variables exist for tests. Only debug builds read them. Releas
 | `NPM_REFLINK_TEST_SESSION_FETCHED_DELAY_MS` | `fast-path --prefetch-session` | Once the session staged the packages of a round the hook reported fetched, sleeps before it plans again. |
 | `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS` | `fast-path --prefetch-session`, `fast-path --resolved-lockfile-stdin` | Once the hook let the run publish, sleeps before its first swap. |
 | `NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS` | `fast-path --resolved-lockfile-stdin` | Once the run staged its packages, sleeps before it asks the hook to publish. |
+| `NPM_REFLINK_TEST_FAULT` | every command | Injects faults at named steps. See [Fault points](#fault-points). |
 | `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` | `worker` (`build-extract`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped`. When the restore reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
 
 The `fast-path` delays let a test hold a session at one step past the hook's timeout. Each delay that applies is logged on stderr as `[npm-reflink] test delay: <var>=<ms>`, so a test can check that it held the session.
+
+### Fault points
+
+`npm_reflink_core::fault` marks each step that changes the project or the Package Store. `fault::step` wraps an operation, and `fault::point` marks a place between two. A release build compiles both to nothing, and `scripts/release/verify-package.sh` fails when a packed binary contains `NPM_REFLINK_TEST_`.
+
+`NPM_REFLINK_TEST_FAULT` holds a comma-separated list. Each item is `<step>[@<n>][=<action>]`, where `@<n>` picks the nth time the run reaches the step:
+
+| Item | Effect |
+|---|---|
+| `<step>` | Exits with status 86 right after the step, without running any cleanup. |
+| `<step>=ENOSPC` | Fails the step with a full-disk error instead of running it. Points ignore it. |
+| `<step>=KILL_NPM` | Kills the parent process, npm, right after the step. The binary goes on. |
+| `<step>=KILL_BOTH` | Kills npm, then exits with status 86. |
+| `no-exchange` | Reports that the filesystem can't exchange two paths, so swaps take the fallback with three renames. |
+| `trace` | Logs each step on stderr as `[npm-reflink] test fault: <outcome> <step>@<n>`, where the outcome is `done`, `failed`, `passed` (a point) or `injected`. |
+
+`crates/npm-reflink-cli/tests/fast_path_cli/interruptions.rs` traces an install and repeats it once per traced step with a fault there, so a new step in a traced path is covered when it is added to `STEPS`.

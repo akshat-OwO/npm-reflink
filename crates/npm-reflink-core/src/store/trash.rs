@@ -11,7 +11,9 @@ impl TrashBatch {
     pub fn park(&mut self, displaced: &Path) -> io::Result<()> {
         ensure_displaced_dir(displaced)?;
         let _ = ensure_dir_owner_writable(displaced);
-        fs::rename(displaced, self.dir.join(self.parked.to_string()))?;
+        crate::fault::step("old-tree-parked", || {
+            fs::rename(displaced, self.dir.join(self.parked.to_string()))
+        })?;
         self.parked += 1;
         Ok(())
     }

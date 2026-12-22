@@ -18,7 +18,7 @@ use crate::{
         publish::{create_dir_symlink, set_dir_mode},
         result::FastPathError,
     },
-    progress,
+    fault, progress,
     store::{EntryKind, Integrity, Store, StoreEntry},
     umask::Umask,
 };
@@ -35,6 +35,18 @@ pub(crate) fn collect_top_nm_roots(plan: &Plan) -> BTreeSet<String> {
         }
     }
     roots
+}
+
+pub(crate) fn root_first(nm_roots: &BTreeSet<String>) -> impl Iterator<Item = &String> {
+    let (root, nested): (Vec<_>, Vec<_>) = nm_roots
+        .iter()
+        .partition(|nm_rel| *nm_rel == "node_modules");
+    root.into_iter().chain(nested)
+}
+
+pub(crate) fn root_last(mut staged: BTreeMap<String, PathBuf>) -> impl Iterator<Item = PathBuf> {
+    let root = staged.remove("node_modules");
+    staged.into_values().chain(root)
 }
 
 fn has_node_modules_component(rel_path: &str) -> bool {
@@ -195,14 +207,20 @@ pub(crate) fn materialize_plan_nodes(
                     None => *entry,
                 };
                 let mutable = all_mutable || mutable_paths.contains(&node.path);
-                materializer
-                    .materialize_package(entry, dst, mutable, Umask::new(plan.npm_umask))
-                    .map_err(|source| FastPathError::Materialize {
-                        package: node.path.clone(),
-                        src: entry.path().to_path_buf(),
-                        dst: dst.clone(),
-                        source,
-                    })?;
+                fault::step("package-materialized", || {
+                    materializer.materialize_package(
+                        entry,
+                        dst,
+                        mutable,
+                        Umask::new(plan.npm_umask),
+                    )
+                })
+                .map_err(|source| FastPathError::Materialize {
+                    package: node.path.clone(),
+                    src: entry.path().to_path_buf(),
+                    dst: dst.clone(),
+                    source,
+                })?;
                 progress::advance(1);
                 Ok(())
             })?;

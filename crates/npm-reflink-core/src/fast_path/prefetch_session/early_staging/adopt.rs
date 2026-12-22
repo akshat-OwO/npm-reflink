@@ -6,7 +6,7 @@ use std::{
 use crate::{
     eligibility::{Plan, PlannedNode},
     fast_path::{
-        materialize::resolve_planned_in_staged,
+        materialize::{resolve_planned_in_staged, root_last},
         options::debug_log,
         prefetch_session::{
             early_staging::{Adopted, EarlyStaging, StagedNode},
@@ -47,7 +47,7 @@ impl<'m> EarlyStaging<'m> {
         }
         let state = self.state.take()?;
         Some(Adopted {
-            roots: state.roots,
+            roots: state.created,
             done: state.done.into_keys().collect(),
         })
     }
@@ -120,7 +120,7 @@ impl<'m> EarlyStaging<'m> {
                 state.done.len()
             ));
         }
-        for staged in state.roots.into_values() {
+        for staged in root_last(state.roots) {
             if self.defer_delete
                 && let Ok(name) = state.store.park_for_deletion(&staged)
             {
