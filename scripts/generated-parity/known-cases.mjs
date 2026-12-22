@@ -1,8 +1,8 @@
 // The smallest project we have for each known difference. A run with `--known` installs them and
 // reports each one that no longer differs, so that `known-issues.mjs` can't keep a rule nobody needs.
 //
-// `known` is the name of its rule. `npm` lists the majors that have the difference, and `versions` the
-// first and last version when only some of a major do. Delete the case together with the rule.
+// `known` is the name of its rule. `npm` lists the majors whose newest version has the difference, and
+// `versions` the first and last version, where we know them. Delete the case together with the rule.
 
 const manifest = (fields) => ({ name: 'project', version: '1.0.0', ...fields });
 const step = (command, ...edits) => ({ edits, run: command.split(' ') });
@@ -11,7 +11,7 @@ const set = (section, name, value, file = 'package.json') => ({ file, key: [sect
 const CASES = [
   {
     // npm prints "and audited 2 packages" and "found 0 vulnerabilities". The Fast-Path doesn't.
-    known: 237,
+    known: 'no audit on the Fast-Path',
     npm: [10, 11, 12],
     packages: { a: { '1.0.0': {} } },
     files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
@@ -43,6 +43,7 @@ const CASES = [
     // npm refuses the lockfile, because `not-published` isn't in it. The Fast-Path installs `a`.
     known: 263,
     npm: [11, 12],
+    versions: ['11.6.2', '99.0.0'],
     packages: { a: { '1.0.0': { optionalDependencies: { 'not-published': '^1.0.0' } } } },
     files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
     steps: [step('ci')],

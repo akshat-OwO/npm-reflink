@@ -170,9 +170,9 @@ function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, 
 test('skips exactly what a known difference explains', () => {
   const audited = '\nadded 1 package, and audited 2 packages in 1s\n\nfound 0 vulnerabilities\n';
   const funding = '\n1 package is looking for funding\n  run `npm fund` for details\n';
-  assert.deepEqual(known({ stdout: audited }, {}), [[237], 0, false]);
+  assert.deepEqual(known({ stdout: audited }, {}), [['no audit on the Fast-Path'], 0, false]);
   assert.deepEqual(known({ stdout: audited }, {}, { status: 'done-after-resolve' })[0], [], 'npm resolved it');
-  assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {})[0], [], 'another count');
+  assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {}).slice(0, 2), [['no audit on the Fast-Path'], 2], 'another count');
   assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
 
   const packages = {
@@ -261,7 +261,7 @@ test('every rule has a project that shows it, and names its docs section', () =>
   for (const { known: name, docs } of RULES) {
     if (docs) assert.ok(platforms.includes(`### ${/"(.+)"/.exec(docs)[1]}\n`), `${name}: ${docs}`);
   }
-  const inert = KNOWN_CASES.find(({ versions }) => versions);
+  const inert = KNOWN_CASES.find(({ known: name }) => name === 'ideallyInert packages');
   const applies = ['10.9.0', '11.2.9', '11.3.0', '11.6.1', '11.6.2', '11.10.0'].map((version) => appliesTo(inert, version));
   assert.deepEqual(applies, [false, false, true, true, false, false]);
 });
@@ -291,6 +291,22 @@ test('the summary counts Fast-Path installs by npm and step, and shows each kind
   assert.match(text, /--npm 11\.1\.0 --seed s-3/);
   assert.match(text, /Same kind of difference: s-2\./);
   assert.doesNotMatch(text, /seed s-2, npm/);
+
+  const fell = (reason, publicTarballs) => ({
+    seed: 's-4', npm: '11.1.0', status: 'identical', publicTarballs,
+    steps: [{ ...step('fallback'), path: { status: 'fallback', reason } }],
+  });
+  const stopped = { stopped: 254, signature: ['#254 no longer differs'], size: 1, description: 'registry:' };
+  const more = renderSummary([
+    fell('cache-miss', true), fell('cache-miss', false), fell('existing-tree', false),
+    { seed: 'known-254', npm: '11.1.0', known: 254, status: 'stopped', steps: [step('done')], failure: stopped },
+  ]);
+  assert.match(more, /\| cache-miss \| yes \| 1 \|/);
+  assert.match(more, /\| cache-miss \| \*\*no\*\* \| 1 \|/);
+  assert.match(more, /\| existing-tree \| yes \| 1 \|/);
+  assert.match(more, /did 0 of the 3 installs/, 'a known case does not count for the share');
+  assert.match(more, /Of these, 1 check a known difference\. \*\*1\*\* no longer differ\./);
+  assert.match(more, /known-254, npm 11\.1\.0: #254 no longer differs/);
 });
 
 test('one issue collects what the nights find', async () => {

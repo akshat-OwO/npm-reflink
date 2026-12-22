@@ -11,6 +11,8 @@ const DOCUMENTED = [
   /^unsupported (?:install-strategy|config) /,
   /^manifest .* is out of sync with lockfile/,
   /^missing lockfile /,
+  /^workspaces are out of sync with lockfile/,
+  /^non-workspace link /,
   /^missing integrity for /,
   /^root `overrides` cannot be verified/,
   // Without prefetch from a mirror whose metadata names another host.

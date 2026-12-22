@@ -62,8 +62,9 @@ const COUNTS = /^[-+] (?:(?:added|removed|changed|up to date)\b.*|\d+ packages? 
 
 export const RULES = [
   {
-    // An install straight from the lockfile prints npm's summary line without the audit.
-    known: 237,
+    // An install straight from the lockfile runs no audit and prints npm's summary line without it.
+    known: 'no audit on the Fast-Path',
+    docs: 'docs/platforms.md, "Other limitations"',
     explains({ found, plain, reflink, path, workDir }) {
       if (!['done', 'noop'].includes(path.status)) return [];
       const text = (run) => normalizeOutput(run.stdout, workDir).join('\n');
@@ -71,7 +72,10 @@ export const RULES = [
         .replace(/, and audited \d+ packages? in /, ' in ')
         .replace(/, audited \d+ packages? in /, ' in ')
         .replace(/\nfound 0 vulnerabilities\n/, '');
-      return withoutAudit === text(reflink) ? keysOf(entriesOf(found, 'stdout')) : [];
+      const stdout = entriesOf(found, 'stdout');
+      if (withoutAudit === text(reflink)) return keysOf(stdout);
+      // Something else changes the summary line too. That is for another rule.
+      return keysOf(stdout.filter(([, { text: line }]) => line === '- found 0 vulnerabilities'));
     },
   },
   {
