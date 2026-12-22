@@ -46,6 +46,24 @@ fn fast_path_falls_back_on_unknown_runtime_overrides_and_cache_miss() {
     assert_eq!(json["status"], "fallback");
     assert!(json["reason"].as_str().unwrap().contains("overrides"));
 
+    let out = fast_path_cli_cmd(
+        &fixtures_dir().join("workspace-monorepo"),
+        store.path(),
+        cache.path(),
+        scratch.path(),
+        fake_rt,
+        &["--npm-major", "99", "--command", "ci"],
+        false,
+    )
+    .env_remove("NPM_REFLINK_UNTESTED_NPM")
+    .output()
+    .unwrap();
+    assert!(out.status.success());
+    let json = parse_single_json_stdout(&out);
+    assert_eq!(json["status"], "fallback");
+    let reason = json["reason"].as_str().unwrap();
+    assert!(reason.starts_with("npm 99 is untested"), "{reason}");
+
     let out = run_fast_path_cli(
         &fixtures_dir().join("workspace-monorepo"),
         store.path(),

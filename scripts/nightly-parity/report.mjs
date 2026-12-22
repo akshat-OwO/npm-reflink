@@ -21,7 +21,7 @@ import { parseArgs } from 'node:util';
 import { readCorpus, selectProjects } from './corpus.mjs';
 import { ROTATION } from './plan.mjs';
 
-export const ISSUE_TITLE = 'Nightly project parity: npm-reflink differs from plain npm';
+const ISSUE_TITLE = 'Nightly project parity: npm-reflink differs from plain npm';
 const LABELS = ['bug', 'needs-triage'];
 const BOT = 'github-actions[bot]';
 const STATE_START = '<!-- nightly-parity-state ';
@@ -242,12 +242,14 @@ async function github(method, route, body) {
 
 /** Opens, updates or closes the one issue. Returns what it did. */
 export async function updateIssue(results, corpus, runUrl, now, api = github) {
-  // Only an issue the workflow wrote itself: anyone can open one with the same title.
+  // Anyone can paste the state comment, so the author decides.
   const open = await api(
     'GET',
     `/issues?state=open&per_page=100&creator=${encodeURIComponent(BOT)}`,
   );
-  const issue = open.find(({ title, pull_request: pr }) => title === ISSUE_TITLE && !pr);
+  const issue = open.find(
+    ({ body, user, pull_request: pr }) => !pr && user?.login === BOT && body?.includes(STATE_START),
+  );
   const { state, added, gone } = mergeState(issue ? parseState(issue.body) : [], results, corpus, now);
   if (!issue) {
     if (state.length === 0) return 'no differences and no open issue';

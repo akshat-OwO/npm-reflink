@@ -17,8 +17,26 @@ Open a new shell after either command.
 
 - By default, `enable` edits your login shell's profile and every other shell profile that already exists.
 - `--shell zsh|bash|fish` picks the shells. Repeat it for more than one.
-- `--print` prints the snippet and writes nothing. Use it to set `NODE_OPTIONS` for an IDE or CI.
+- The block `enable` adds loads the hook only if `~/.npm-reflink/hook.cjs` exists. After an upgrade from 0.6.0 or earlier, run `enable` again to add this check to your profiles.
+- `--print` prints the block and writes nothing, not even the hook file. To set up [an IDE or CI](#ides-and-ci), use `npm-reflink hook path`.
 - `enable` records the binary's path in the hook. Run it again after you move or reinstall the binary.
+
+If Node stops with `Cannot find module '…/.npm-reflink/hook.cjs'`, run `unset NODE_OPTIONS` in that shell. [Install](install.md#node-stops-with-cannot-find-module) has the full fix, and the steps to [uninstall](install.md#uninstall).
+
+### IDEs and CI
+
+An IDE or CI job that doesn't read your shell profile needs `NODE_OPTIONS` set separately. `npm-reflink hook path` writes the hook and prints its path.
+
+In CI, set the variable on the npm command, in the same step:
+
+```sh
+hook="$(npm-reflink hook path)"
+NODE_OPTIONS="--require \"$hook\"" npm ci
+```
+
+GitHub Actions doesn't let a step set `NODE_OPTIONS` through `GITHUB_ENV`, so repeat these lines in each step that installs.
+
+In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment settings. This fixed value can't check that the file exists. If the hook is missing, every Node process the IDE starts stops with `Cannot find module`, so remove the variable before you delete `~/.npm-reflink`.
 
 ## Commands
 
@@ -85,6 +103,7 @@ Set these for one command, as in `NPM_REFLINK=0 npm ci`, or in your shell profil
 | Variable | Effect |
 | --- | --- |
 | `NPM_REFLINK=0` | Turns the hook off. npm runs unchanged. |
+| `NPM_REFLINK_UNTESTED_NPM=1` | Turns npm-reflink on for an npm major version it [wasn't tested with](platforms.md#npm-and-nodejs-versions), for testing npm prereleases. Without it, npm runs unchanged there. |
 | `NPM_REFLINK_DIR` | Package Store location. The default is `~/.npm-reflink`. |
 | `NPM_REFLINK_DEBUG=1` | Prints the hook's decisions and timings to stderr, for example `fast-path status=fallback reason="cache-miss"`. |
 | `NPM_REFLINK_FAST_PATH=0` | Skips the Fast-Path Install. npm installs with the [Extract Hook](how-it-works.md#extract-hook). |

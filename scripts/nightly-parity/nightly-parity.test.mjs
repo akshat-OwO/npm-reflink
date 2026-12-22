@@ -33,6 +33,8 @@ test('reports each part of an install that differs, and nothing else', () => {
   const cases = [
     ['same install', {}, []],
     ['time and debug lines', { stdout: '\nadded 1 package in 340ms\n', stderr: '[npm-reflink] hook x\n' }, []],
+    ['debug-only notice', { stderr: 'npm-reflink: copy-on-write fallback for devices (1, 1): x\n' }, []],
+    ['internal error', { stderr: 'npm-reflink fast-path internal error: x\n' }, ['stderr: + npm-reflink fast-path internal error: x']],
     ['exit code', { exit: 1 }, ['exit: exit 0 -> 1']],
     ['hang', { exit: 'timeout' }, ['exit: exit 0 -> timeout']],
     ['lost warning', { stderr: 'npm warn x\n' }, ['stderr: + npm warn x']],
@@ -76,6 +78,8 @@ test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
 test('ignores the order of deprecations only', () => {
   const lines = (...names) => run({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated b', 'deprecated a')), []);
+  // The lines of one message, one of them empty.
+  assert.deepEqual(kinds(lines('deprecated b', 'deprecated', 'deprecated a'), lines('deprecated a', 'deprecated b', 'deprecated')), []);
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated a')), [
     'stderr: - npm warn deprecated b',
   ]);
@@ -83,9 +87,9 @@ test('ignores the order of deprecations only', () => {
   assert.match(moved, /^stderr: same lines, other order from line 1/);
 });
 
-test('hides the paths that name a cache, a log or a temporary clone', () => {
+test('hides times and the paths that name a cache, a log or a temporary clone', () => {
   const line = (side, id) =>
-    `npm error in ${WORK}/${side}/cache/_logs/2026-12-22T00_00_0${id}Z-debug-0.log and ${WORK}/${side}/cache/_cacache/tmp/git-clone${id}/x`;
+    `npm error in ${WORK}/${side}/cache/_logs/2026-12-22T00_00_0${id}Z-debug-0.log and ${WORK}/${side}/cache/_logs/2026-12-22T00_00_0${id}Z-eresolve-report.txt and ${WORK}/${side}/cache/_cacache/tmp/git-clone${id}/x with a date before 1/${id}/2026, 1:00:00 AM.`;
   assert.deepEqual(normalizeOutput(line('npm', 1), WORK), normalizeOutput(line('reflink-again', 2), WORK));
 });
 
@@ -192,12 +196,12 @@ test('an issue body carries its state and cannot be broken by project text', () 
 });
 
 test('opens one issue, updates it, and closes it when nothing is left', async () => {
-  const issues = [{ number: 1, title: 'Nightly project parity: npm-reflink differs from plain npm', pull_request: {} }];
+  const issues = [{ number: 1, body: '<!-- nightly-parity-state [] -->', user: { login: 'someone' } }];
   const calls = [];
   const api = async (method, route, body) => {
     calls.push(`${method} ${route.split('?')[0]}`);
     if (method === 'GET') return issues.filter((issue) => issue.state !== 'closed');
-    if (route === '/issues') issues.push({ number: 2, ...body });
+    if (route === '/issues') issues.push({ number: 2, user: { login: 'github-actions[bot]' }, ...body });
     else if (method === 'PATCH') Object.assign(issues[1], body);
     return issues[1];
   };

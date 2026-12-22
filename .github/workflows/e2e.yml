@@ -1,6 +1,7 @@
 name: E2E parity
 
-# Called from ci.yml so `ci-ok` covers it; `workflow_dispatch` allows manual runs.
+# Called from ci.yml so `ci-ok` covers it, and from nightly-npm.yml with exact npm versions;
+# `workflow_dispatch` allows manual runs.
 on:
   workflow_call:
     inputs:
@@ -8,6 +9,10 @@ on:
         description: "Run every platform, npm, and umask cell instead of the pull request subset"
         type: boolean
         default: true
+      npm:
+        description: "JSON array of npm versions or tags"
+        type: string
+        default: '["10", "11", "latest"]'
   workflow_dispatch:
     inputs:
       full:
@@ -30,10 +35,8 @@ jobs:
           - macos-apfs
           - linux-ext4
           - linux-btrfs
-        npm:
-          - "10"
-          - "11"
-          - latest
+        # Empty in a workflow_dispatch, which has no `npm` input.
+        npm: ${{ fromJSON(inputs.npm || '["10", "11", "latest"]') }}
         # npm and Materialization both apply the umask: 022 is the runner default, 0002 is
         # Ubuntu's default user umask.
         umask:
@@ -102,6 +105,10 @@ jobs:
           echo "PARITY_ROOT=$RUNNER_TEMP/parity" >> "$GITHUB_ENV"
 
       - name: Run vanilla-vs-hook parity (umask ${{ matrix.umask }})
+        env:
+          # Without it npm-reflink leaves a new npm major alone, and nightly-npm.yml would test
+          # nothing on its prereleases. Supported majors ignore it.
+          NPM_REFLINK_UNTESTED_NPM: "1"
         run: |
           set -euo pipefail
           umask "${{ matrix.umask }}"

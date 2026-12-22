@@ -14,8 +14,14 @@ Windows and other operating systems are not supported. The npm package and the i
 
 | Tool | Versions |
 | --- | --- |
-| npm | 10, 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. Other versions are untested. |
+| npm | 10, 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. On any other major version, older or newer, npm-reflink leaves npm unchanged. |
 | Node.js | 18 or later for the `npm-reflink` npm package. The hook runs on the Node that runs npm. |
+
+A new npm major can change the tree, the lockfile or which scripts run, so npm-reflink waits until it is tested with that major. New minor and patch versions of a supported major work as before.
+
+- `npm-reflink doctor` warns when your npm is untested. `NPM_REFLINK_DEBUG=1` prints the reason on each install.
+- A newer npm-reflink may support your npm. Update npm-reflink, then run `npm-reflink enable`: the old hook leaves npm unchanged, so an install can't replace it with the new one.
+- To try npm-reflink on an untested major anyway, such as an npm prerelease, set `NPM_REFLINK_UNTESTED_NPM=1`. The install may then differ from npm's.
 
 ## Materialization by filesystem
 
@@ -65,7 +71,7 @@ These send an install to npm's normal path, with the Extract Hook, before `node_
 
 | Limitation | What to do |
 | --- | --- |
-| npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there as `npm-reflink enable --print` shows. |
+| npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there. See [IDEs and CI](usage.md#ides-and-ci). |
 | Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. So can a package's install script run outside npm after an install that skipped it, such as `node node_modules/esbuild/install.js`. | Set `NPM_REFLINK_HARDLINKS=0`, or run the script with `npm rebuild <package>`. |
 | With `--prefer-online`, npm-reflink reuses local tarballs even if the registry would now reject the request. | Run plain npm without the hook to check registry access. |
 | With `--timing`, the timing file and stderr cover only the steps npm runs. | Run plain npm without the hook to measure phases the Fast-Path replaces. |

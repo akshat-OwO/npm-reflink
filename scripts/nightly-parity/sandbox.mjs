@@ -110,6 +110,8 @@ export class Sandbox {
     if (hook) {
       env.NPM_REFLINK_DIR = path.join(this.workDir, dir, 'store');
       env.NPM_REFLINK_DEBUG = '1';
+      // Without it the hook leaves a new npm major alone, and the night would compare npm with npm.
+      env.NPM_REFLINK_UNTESTED_NPM = '1';
       env.NODE_OPTIONS = `--require ${this.hook}`;
     }
     return env;

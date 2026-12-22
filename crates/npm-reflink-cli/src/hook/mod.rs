@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use npm_reflink_core::store::DEFAULT_STORE_DIR_NAME;
+use npm_reflink_core::{npm_support::SUPPORTED_NPM_MAJORS, store::DEFAULT_STORE_DIR_NAME};
 
 const LOADER_TEMPLATE: &str = include_str!("../../hook/loader.cjs");
 const MAIN_TEMPLATE: &str = include_str!(concat!(env!("OUT_DIR"), "/hook.bundle.cjs"));
@@ -31,11 +31,13 @@ pub fn render_hook(recorded_bin: Option<&Path>) -> Result<RenderedHook, serde_js
     let bin_str = recorded_bin.and_then(|p| p.to_str()).unwrap_or("");
     let version_json = serde_json::to_string(HOOK_VERSION)?;
     let bin_json = serde_json::to_string(bin_str)?;
+    let npm_majors_json = serde_json::to_string(&SUPPORTED_NPM_MAJORS)?;
 
     let main = MAIN_TEMPLATE
         .replace("__NPM_REFLINK_VERSION_COMMENT__", HOOK_VERSION)
         .replace("'__NPM_REFLINK_VERSION__'", &version_json)
-        .replace("'__NPM_REFLINK_BIN__'", &bin_json);
+        .replace("'__NPM_REFLINK_BIN__'", &bin_json)
+        .replace("'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'", &npm_majors_json);
     let digest = blake3::hash(main.as_bytes());
     let mut main_file_name = String::from(MAIN_PREFIX);
     for byte in digest.as_bytes().iter().take(MAIN_DIGEST_LEN / 2) {

@@ -83,7 +83,7 @@ use crate::{
         ProjectManifests, StringOrList, matches_workspace_patterns, name_from_folder,
         parse_workspace_patterns, workspace_pattern_supported,
     },
-    nopt, npm_semver,
+    nopt, npm_semver, npm_support,
     store::Integrity,
     umask::{Umask, parse_npm_umask},
 };

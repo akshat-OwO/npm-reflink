@@ -9,7 +9,9 @@ import { createRequire } from 'node:module';
 
 const { compareTrees } = createRequire(import.meta.url)('../e2e/compare-trees.cjs');
 
-export const HOOK_PREFIX = '[npm-reflink]';
+const HOOK_PREFIX = '[npm-reflink]';
+// NPM_REFLINK_DEBUG, which the harness sets to learn the path, also prints this one.
+const DEBUG_NOTICE = 'npm-reflink: copy-on-write fallback for devices ';
 
 // npm ended without a verdict on the project: the network or the registry failed, or npm crashed.
 // Anything else npm rejects, such as ERESOLVE or E404, is a result to compare.
@@ -32,7 +34,7 @@ export function inconclusive(run) {
 // npm prints these while it extracts packages concurrently, so their order depends on timing: npm 10
 // changed it in one of eight identical warm installs. Only the order within a block is ignored.
 function sortDeprecations(lines) {
-  const isDeprecation = (line) => line?.startsWith('npm warn deprecated ');
+  const isDeprecation = (line) => /^npm warn deprecated(?: |$)/.test(line ?? '');
   for (let start = 0; start < lines.length; start += 1) {
     let end = start;
     while (isDeprecation(lines[end])) end += 1;
@@ -48,12 +50,13 @@ function sortDeprecations(lines) {
 export function normalizeOutput(text, workDir) {
   const lines = text
     .split('\n')
-    .filter((line) => !line.startsWith(HOOK_PREFIX))
+    .filter((line) => !line.startsWith(HOOK_PREFIX) && !line.startsWith(DEBUG_NOTICE))
     .map((line) =>
       line
         .replaceAll(workDir, '<work>')
         .replace(/<work>\/(?:npm|reflink)(?:-again)?\/cache/g, '<cache>')
-        .replace(/_logs\/[\w.-]+-debug-\d+\.log/g, '_logs/<log>')
+        .replace(/_logs\/[\w.-]+-(debug-\d+\.log|eresolve-report\.txt)/g, '_logs/<time>-$1')
+        .replace(/ with a date before .+$/, ' with a date before <time>')
         .replace(/_cacache\/tmp\/[\w.-]+/g, '_cacache/tmp/<tmp>')
         .replace(/ in \d+(?:\.\d+)?(?:ms|s|m|h)$/, ' in <time>'),
     );
