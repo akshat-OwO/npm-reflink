@@ -240,7 +240,8 @@ fn a_waiting_check_ends_when_the_store_is_deleted() {
     let store = &installed.env.store;
     installed.owe("/app", None);
     let check = check_in_background(store, once_idle_for(NEVER_IDLE));
-    wait_until("the check to wait", || store.has_check_lock());
+    let merged = [installed.pending_dir().join("merged")];
+    wait_until("the check to wait", || installed.pending_files() == merged);
     make_writable_recursive(store.root()).unwrap();
     fs::remove_dir_all(store.root()).unwrap();
     assert!(check.recv_timeout(DEADLINE).unwrap());
