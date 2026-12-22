@@ -78,7 +78,8 @@ impl ProjectFiles {
     fn add_local_packages(&mut self, packages: &Map<String, Value>) -> Result<(), Halt> {
         for (key, entry) in packages {
             let in_node_modules = key.split('/').any(|part| part == "node_modules");
-            if !key.is_empty() && !in_node_modules {
+            let climbs_out = contained(Path::new(key)).is_none();
+            if climbs_out || (!key.is_empty() && !in_node_modules) {
                 self.add_local_package(key)?;
             }
             let Some(resolved) = entry.get("resolved").and_then(Value::as_str) else {
@@ -167,8 +168,18 @@ struct LocalCopy<'a> {
 
 enum LinkTarget {
     Inside(PathBuf),
-    Escapes,
+    MayEscape,
     NotInCopy,
+}
+
+impl LinkTarget {
+    fn beyond_copy(left: &[Step]) -> Self {
+        if left.iter().all(|step| matches!(step, Step::Down(_))) {
+            Self::NotInCopy
+        } else {
+            Self::MayEscape
+        }
+    }
 }
 
 impl LocalCopy<'_> {
@@ -237,7 +248,7 @@ impl LocalCopy<'_> {
             next += 1;
             match self.resolve(&link)? {
                 LinkTarget::NotInCopy => {}
-                LinkTarget::Escapes => {
+                LinkTarget::MayEscape => {
                     let copied = self.dest.join(&link);
                     fs::remove_file(&copied).map_err(|err| copy_error(&copied, &err))?;
                     self.left_out.push(link);
@@ -260,16 +271,17 @@ impl LocalCopy<'_> {
         let mut links = 1;
         while let Some(step) = left.pop() {
             match step {
-                Step::Root => return Ok(LinkTarget::Escapes),
-                Step::Up if !at.pop() => return Ok(LinkTarget::Escapes),
+                Step::Root => return Ok(LinkTarget::MayEscape),
+                Step::Up if !at.pop() => return Ok(LinkTarget::MayEscape),
                 Step::Up => {}
                 Step::Down(name) => {
                     at.push(&name);
                     let Ok(meta) = fs::symlink_metadata(self.files.root.join(&at)) else {
-                        return Ok(LinkTarget::NotInCopy);
+                        return Ok(LinkTarget::beyond_copy(&left));
                     };
-                    if is_excluded(&name.to_string_lossy()) || links > MAX_LINKS {
-                        return Ok(LinkTarget::NotInCopy);
+                    let name = name.to_string_lossy().to_ascii_lowercase();
+                    if is_excluded(&name) || links > MAX_LINKS {
+                        return Ok(LinkTarget::beyond_copy(&left));
                     }
                     if meta.is_symlink() {
                         links += 1;
@@ -277,7 +289,7 @@ impl LocalCopy<'_> {
                         left.extend(self.link_steps(&at)?);
                         at.pop();
                     } else if !meta.is_dir() && !(meta.is_file() && left.is_empty()) {
-                        return Ok(LinkTarget::NotInCopy);
+                        return Ok(LinkTarget::beyond_copy(&left));
                     }
                 }
             }

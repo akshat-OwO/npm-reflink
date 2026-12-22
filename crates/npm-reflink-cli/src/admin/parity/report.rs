@@ -109,7 +109,7 @@ fn render_compared(env: &AdminEnv, level: Level, compared: &Compared) -> String 
     if !compared.left_out.is_empty() {
         let links: Vec<String> = compared.left_out.iter().map(|p| shown(p)).collect();
         out.add(&format!(
-            "left out of the copy, because they point outside it: {}",
+            "left out of the copy, because they could point outside it: {}",
             links.join(", ")
         ));
     }

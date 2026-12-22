@@ -92,6 +92,9 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
         ("loop", "loop"),
         ("through-sibling", "../../shared/secret.js"),
         ("through-dependency", "../../dependency/package.json"),
+        ("up-from-installed", "../../node_modules/../../LICENSE"),
+        ("up-from-dependency", "../../dependency/../../../LICENSE"),
+        ("up-from-missing", "../../missing/../../LICENSE"),
     ] {
         symlink(target, package.join(name)).unwrap();
     }
@@ -136,6 +139,9 @@ fn copy_holds_what_npm_reads_and_no_link_out_of_it() {
             "packages/a/around",
             "packages/a/climb",
             "packages/a/through-sibling",
+            "packages/a/up-from-dependency",
+            "packages/a/up-from-installed",
+            "packages/a/up-from-missing",
             "shared",
         ]
         .map(PathBuf::from)
@@ -169,6 +175,12 @@ fn projects_a_copy_cannot_reproduce_are_refused() {
         (
             "workspace outside",
             r#"{"packages/../../x":{}}"#,
+            Purpose::Parity,
+            "outside this folder",
+        ),
+        (
+            "dependency outside",
+            r#"{"node_modules/../../x":{}}"#,
             Purpose::Parity,
             "outside this folder",
         ),

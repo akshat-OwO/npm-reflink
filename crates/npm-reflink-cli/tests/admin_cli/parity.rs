@@ -210,7 +210,12 @@ fn parity_refuses_before_it_installs() {
         (
             "FAKE_VERSION",
             Some("99.0.0"),
-            "npm 99 is untested, so npm-reflink leaves it unchanged",
+            "npm 99.0.0 is untested, so npm-reflink leaves it unchanged",
+        ),
+        (
+            "FAKE_VERSION",
+            Some("10.7.0"),
+            "npm 10.7.0 is too old, so npm-reflink leaves it unchanged",
         ),
     ] {
         let fake = Fake::new();
