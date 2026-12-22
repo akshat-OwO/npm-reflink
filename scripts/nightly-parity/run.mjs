@@ -68,7 +68,7 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
       timeoutMs,
       log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,
     });
-    const failure = inconclusive(run) ?? sandbox.lowDisk();
+    const failure = inconclusive(run, { plain: !side.hook }) ?? sandbox.lowDisk();
     if (!failure) {
       // A tree npm was still writing can't serve as the reference, in the first run or the repeat.
       if (run.exit === 'timeout' && !side.hook) throw new Skip('plain npm timed out');

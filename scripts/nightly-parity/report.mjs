@@ -78,6 +78,7 @@ function tally(values) {
 function reasonGroup(reason) {
   return reason
     .replace(/`[^`]*`/g, '`...`')
+    .replace(/\bnode_modules\/\S+/g, '...')
     .replace(/\d+/g, 'N')
     .replace(/:.*$/, '');
 }
@@ -118,7 +119,7 @@ export function renderSummary(results, missing) {
     const [scenario, status] = key.split('\0');
     out.push(`| ${code(scenario)} | ${code(status)} | ${n} |`);
   }
-  const fallbacks = compared.filter((s) => ['fallback', 'error'].includes(s.path.status));
+  const fallbacks = compared.filter((s) => ['fallback', 'fallback-after-resolve', 'error'].includes(s.path.status));
   if (fallbacks.length > 0) {
     out.push('', '### Fallback reasons', '', '| Reason | Installs | Example |', '| --- | ---: | --- |');
     for (const [reason, n] of tally(fallbacks.map((s) => reasonGroup(s.path.reason ?? 'none')))) {
@@ -200,7 +201,8 @@ function encodeState(state, detailed) {
 
 /** The state an issue body carries. Throws when someone's edit broke it. */
 export function parseState(body) {
-  const start = body.indexOf(STATE_START);
+  // The last one: a project's output above it can hold the same text. The JSON escapes `<`.
+  const start = body.lastIndexOf(STATE_START);
   const end = body.indexOf(' -->', start);
   if (start === -1 || end === -1) throw new Error('the issue has no state comment');
   const { open, lines } = JSON.parse(body.slice(start + STATE_START.length, end));

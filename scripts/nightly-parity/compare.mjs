@@ -28,8 +28,11 @@ const INCONCLUSIVE = [
 // npm-reflink falls back.
 export const DISK_FULL = /\b(ENOSPC|EDQUOT|No space left on device|Disk quota exceeded)\b/i;
 
-/** Why a run says nothing about the project, or null when it does. */
-export function inconclusive(run) {
+/**
+ * Why a run says nothing about the project, or null when it does. `plain` is for the runs that serve
+ * as the reference: one that was killed left half a tree. A killed npm-reflink run is a finding.
+ */
+export function inconclusive(run, { plain = false } = {}) {
   const full = DISK_FULL.exec(run.stderr);
   if (full) return full[1];
   if (run.exit === 0) return null;
@@ -37,6 +40,7 @@ export function inconclusive(run) {
     const match = pattern.exec(run.stderr);
     if (match) return match[1];
   }
+  if (plain && typeof run.exit === 'string' && run.exit !== 'timeout') return `killed by ${run.exit}`;
   return null;
 }
 
@@ -72,27 +76,42 @@ export function normalizeOutput(text, workDir) {
   return sortDeprecations(lines);
 }
 
+// The hook gave up and left the install to npm: before npm started, or after npm resolved the tree.
+// The lines that list further reasons are not another attempt.
+const GAVE_UP = / hook (post-resolve fast-path: )?fallback: (?! {2}- |\d+ reasons in all )(.*)$/;
+const CRASHED = /^(?:fast-path exited with status|terminated by signal) /;
+
 /** What the hook did, from its NPM_REFLINK_DEBUG lines. */
 export function installPath(stderr) {
   const lines = stderr.split('\n').filter((line) => line.startsWith(HOOK_PREFIX));
   if (lines.length === 0) return { status: 'not-loaded' };
-  const statuses = [];
+  let status = 'none';
+  let resolvedByNpm = false;
   let reason = null;
   let extract = null;
   for (const line of lines) {
-    const status = /fast-path status=([a-z_-]+)/.exec(line);
-    if (status) {
-      statuses.push(status[1]);
+    const answer = /fast-path status=([a-z_-]+)/.exec(line);
+    if (answer) {
+      status = answer[1];
+      resolvedByNpm ||= status === 'fallback';
       reason ??= /status=fallback reason="((?:[^"\\]|\\.)*)"/.exec(line)?.[1] ?? null;
     }
-    if (line.includes('hook fallback: fast-path exited with status')) statuses.push('error');
+    const gaveUp = GAVE_UP.exec(line);
+    if (gaveUp) {
+      const [, afterResolve, text] = gaveUp;
+      const why = text.replace(/^status=fallback reason=/, '');
+      status = afterResolve ? 'fallback-after-resolve' : 'fallback';
+      if (CRASHED.test(why)) status = 'error';
+      resolvedByNpm = true;
+      // Why npm had to resolve the tree says nothing about why the second attempt failed.
+      reason = afterResolve ? why : (reason ?? why);
+    }
     const counts = /extract hook: hits=(\d+).*? misses=(\d+)/.exec(line);
     if (counts) extract = { hits: Number(counts[1]), misses: Number(counts[2]) };
   }
-  const last = statuses.at(-1) ?? 'none';
-  if (last === 'error') reason = /fast-path internal error: (.*)/.exec(stderr)?.[1] ?? reason;
+  if (status === 'error') reason = /fast-path internal error: (.*)/.exec(stderr)?.[1] ?? reason;
   // `npm install` that npm resolved first: a fallback, then the Fast-Path installs npm's tree.
-  const status = last === 'done' && statuses.includes('fallback') ? 'done-after-resolve' : last;
+  if (status === 'done' && resolvedByNpm) status = 'done-after-resolve';
   return { status, reason, extract };
 }
 
