@@ -52,8 +52,8 @@ export const isPrerelease = (version, latest) =>
   parse(version).pre.length > 0 || compareVersions(version, latest) > 0;
 
 // The versions a night tests: `latest`, the newest release of every other supported major, each
-// `next-*` tag that is ahead of its major's newest release and, with `oldest`, the newest patch of
-// each major's first minor.
+// `next-*` tag that isn't behind its major's newest release and, with `oldest`, the newest patch
+// of each major's first minor.
 export function selectVersions({ versions, distTags, oldest }) {
   const latest = distTags.latest;
   const stable = versions
@@ -75,7 +75,7 @@ export function selectVersions({ versions, distTags, oldest }) {
     const m = /^next-(\d+)$/.exec(tag);
     if (!m || !parse(version) || major(version) < SUPPORTED_MAJORS[0]) continue;
     const newest = newestOf(major(version));
-    if (!newest || compareVersions(version, newest) > 0) picked.add(version);
+    if (!newest || compareVersions(version, newest) >= 0) picked.add(version);
   }
   picked.delete(undefined);
   return [...picked].sort(compareVersions);
@@ -304,13 +304,13 @@ export async function plan({ gh, registry, sha, runId, only, oldest }) {
   const describe = (version) => ({ version, prerelease: isPrerelease(version, distTags.latest) });
   const unknown = only.filter((v) => !versions.includes(v));
   if (unknown.length) throw new Error(`not published npm versions: ${unknown.join(", ")}`);
-  if (only.length) return { test: only.map(describe), passed: [], superseded: [] };
+  if (only.length) return { test: [...new Set(only)].map(describe), passed: [], superseded: [] };
 
   // A version with an open issue is tested until it passes, even after npm moves on. Only a
   // replaced prerelease and an unpublished version are dropped, because nobody gets them any more.
   const open = [...trackedIssues(await gh.openIssues()).keys()];
   const superseded = open.filter(
-    (v) => !versions.includes(v) || (parse(v).pre.length && !current.includes(v)),
+    (v) => !versions.includes(v) || (isPrerelease(v, distTags.latest) && !current.includes(v)),
   );
   const wanted = new Set([...current, ...open.filter((v) => !superseded.includes(v))]);
 

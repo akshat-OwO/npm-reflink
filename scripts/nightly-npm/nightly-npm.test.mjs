@@ -58,6 +58,10 @@ test("a night tests the newest of each major and the tags ahead of it", () => {
       ["10.9.11", "11.21.3", "12.2.3", "12.3.0"],
     ],
     [
+      "a new major without a prerelease suffix", { "next-13": "13.0.0" }, ["13.0.0"], false,
+      ["10.9.11", "11.21.3", "12.2.3", "13.0.0"],
+    ],
+    [
       "a tag npm left behind a release", { "next-11": "11.21.0-pre.0" }, ["11.21.0-pre.0"], false,
       ["10.9.11", "11.21.3", "12.2.3"],
     ],
@@ -258,24 +262,29 @@ test("one issue follows an npm version from its first failure until it passes", 
 });
 
 test("a prerelease issue says so and closes when npm replaces the prerelease", async () => {
-  state.versions.push("13.0.0-pre.1");
-  state.tags["next-13"] = "13.0.0-pre.1";
-  putLog("13.0.0-pre.1", LOG);
-  const failed = jobsOf("13.0.0-pre.1", { failedStep: "Run the test suite" });
-  await night(1, [...others, ...jobsOf("12.2.3"), ...failed]);
-  const [issue] = state.issues;
-  assert.equal(issue.title, "npm 13.0.0-pre.1 (prerelease) fails the nightly run");
-  assert.match(issue.body, /\*\*Prerelease\.\*\*/);
+  const cases = [
+    ["next-13", "13.0.0-pre.1", "13.0.0-pre.2"],
+    ["next-12", "12.3.0", "12.4.0"],
+  ];
+  for (const [tag, first, second] of cases) {
+    Object.assign(state, { issues: [], runs: [], versions: [...VERSIONS, first], tags: { ...TAGS, [tag]: first } });
+    putLog(first, LOG);
+    const failed = jobsOf(first, { failedStep: "Run the test suite" });
+    await night(1, [...others, ...jobsOf("12.2.3"), ...failed]);
+    const [issue] = state.issues;
+    assert.equal(issue.title, `npm ${first} (prerelease) fails the nightly run`);
+    assert.match(issue.body, /\*\*Prerelease\.\*\*/, first);
 
-  state.versions.push("13.0.0-pre.2");
-  state.tags["next-13"] = "13.0.0-pre.2";
-  const made = await planned();
-  assert.deepEqual(made.superseded, ["13.0.0-pre.1"]);
-  assert.deepEqual(testVersions(made), ["13.0.0-pre.2"]);
-  await night(2, jobsOf("13.0.0-pre.2"));
-  assert.equal(issue.state, "closed");
-  assert.equal(issue.state_reason, "not_planned");
-  assert.equal(state.issues.length, 1);
+    state.versions.push(second);
+    state.tags[tag] = second;
+    const made = await planned();
+    assert.deepEqual(made.superseded, [first]);
+    assert.deepEqual(testVersions(made), [second]);
+    await night(2, jobsOf(second));
+    assert.equal(issue.state, "closed", first);
+    assert.equal(issue.state_reason, "not_planned", first);
+    assert.equal(state.issues.length, 1, first);
+  }
 });
 
 test("a dry run reports what it would do and writes nothing", async () => {
@@ -292,7 +301,8 @@ test("a version is skipped only after it passed at the same commit", async () =>
   assert.deepEqual(made.passed, ["10.9.11", "11.21.3"]);
   assert.deepEqual(testVersions(made), ["12.2.3"]);
   assert.deepEqual(testVersions(await planned({ sha: "new" })), ["10.9.11", "11.21.3", "12.2.3"]);
-  assert.deepEqual(testVersions(await planned({ only: ["10.9.11"] })), ["10.9.11"], "a requested version always runs");
+  const only = ["10.9.11", "10.9.11"];
+  assert.deepEqual(testVersions(await planned({ only })), ["10.9.11"], "a requested version always runs, once");
   await assert.rejects(planned({ only: ["12.2.4"] }), /not published npm versions: 12\.2\.4/);
 });
 
