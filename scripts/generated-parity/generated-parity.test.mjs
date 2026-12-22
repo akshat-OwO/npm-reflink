@@ -188,8 +188,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(below, { packages }, { npmMajor: 10 }).slice(0, 2), [[250], 2], 'c has another cause');
 
   const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
-  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }), { npmMajor: 10 }), [[254], 0, true]);
-  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }), { npmMajor: 12 })[0], []);
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
   assert.deepEqual(known(hidden({}), hidden({ dev: true }))[0], []);
 
@@ -203,19 +201,27 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(rejected('c'), {})[0], [], 'nothing optional is missing');
   assert.deepEqual(known(rejected('b', 'dependencies'), {})[0], [], 'npm would have locked it');
 
+  const invalid = (inBundle) => ({
+    ...rejected('b'),
+    stderr: "npm error Invalid: lock file's @s/b@1.0.0 does not satisfy @s/b@2.0.0\n",
+    packages: { 'node_modules/a/node_modules/@s/b': { inBundle } },
+  });
+  assert.deepEqual(known(invalid(true), {}), [[263], 0, true]);
+  assert.deepEqual(known(invalid(false), {})[0], [], 'npm would not have locked it');
+
   const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
   const flagged = (dev, saved) => ({
     packages: { 'node_modules/a': { dev: saved } },
     hidden: JSON.stringify({ packages: { 'node_modules/a': { dev } } }),
   });
   const [stale, fresh] = [flagged(true), flagged()];
-  assert.deepEqual(known(fresh, stale, resolved), [['old dev flags in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(fresh, stale, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
   assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
   assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
 
   const omitted = { 'node_modules/b': { dev: true } };
   const counted = (n) => ({ packages: omitted, stdout: `\nadded 1 package, and audited ${n} packages in 1s\n\nfound 0 vulnerabilities\n` });
-  const omit = { status: 'done-after-resolve', run: ['install', '--omit=dev'] };
+  const omit = { status: 'done-after-resolve', reason: 'out of sync', run: ['install', '--omit=dev'] };
   assert.deepEqual(known(counted(2), counted(3), omit), [['omitted packages in the summary'], 0, false]);
   assert.deepEqual(known(counted(2), counted(4), omit)[0], [], 'more than were omitted');
   assert.deepEqual(known(counted(3), counted(2), omit)[0], []);
@@ -239,12 +245,17 @@ test('skips exactly what a known difference explains', () => {
 
   const folder = 'd packages/a/node_modules 0755\n';
   assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
-  assert.deepEqual(known({ tree: folder }, {}, { run: ['install'] })[0], []);
   assert.deepEqual(known({ tree: `${folder}d packages/a/node_modules/b 0755\n` }, {})[0], [], 'it was not empty');
+
+  const peer = (version) => ({ packages: { 'node_modules/b': { peer: true, optional: true, engines: { node: version } } } });
+  const present = { ...peer('>=99'), tree: file('node_modules/b') };
+  const removes = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(present, peer('>=99'), removes), [[275], 0, true]);
+  assert.deepEqual(known(present, peer('>=99'), { ...removes, npmMajor: 11 })[0], [], 'npm 10 only');
 });
 
 test('every rule has a project that shows it, and names its docs section', () => {
-  const rules = RULES.map(({ known: name }) => name).filter((name) => name !== 254);
+  const rules = RULES.map(({ known: name }) => name);
   assert.deepEqual(KNOWN_CASES.map(({ known: name }) => name).sort(), rules.sort());
   const platforms = fs.readFileSync(new URL('../../docs/platforms.md', import.meta.url), 'utf8');
   for (const { known: name, docs } of RULES) {

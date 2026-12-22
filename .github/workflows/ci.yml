@@ -394,6 +394,13 @@ jobs:
           "$GITHUB_WORKSPACE/scripts/release/verify-package.sh" \
             --tarball "npm-dist/npm-reflink-${version}.tgz" --version "$version" --archives archives
 
+      # Four fixed projects, so that a pull request can't break the nightly run unnoticed. They take
+      # every main install path, hoisted and linked. docs/agents/testing.md says how they were picked.
+      - name: Compare four generated projects
+        run: >-
+          node scripts/generated-parity/run.mjs --npm 11.21.3 --out "$RUNNER_TEMP/generated-parity"
+          --seed g-58 --seed h-154 --seed h-2 --seed g-10
+
   # Builds the website and checks its Cloudflare deploy without credentials or uploads.
   site:
     name: site

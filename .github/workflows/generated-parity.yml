@@ -71,7 +71,7 @@ jobs:
           if [ -n "$SEED" ]; then
             args+=(--seed "$SEED")
           else
-            args+=(--base "$BASE" --minutes "$MINUTES")
+            args+=(--known --base "$BASE" --minutes "$MINUTES")
           fi
           status=0
           node scripts/generated-parity/run.mjs "${args[@]}" || status=$?

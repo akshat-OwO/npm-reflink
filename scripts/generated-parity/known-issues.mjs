@@ -95,47 +95,45 @@ export const RULES = [
     },
   },
   {
-    // The Fast-Path keeps lockfile fields that npm drops or recomputes: `libc` on npm 10, and the
-    // flags of bundled packages.
+    // The lockfiles get other flags than npm's on bundled packages.
     known: 254,
-    explains({ found, plain, npmMajor }) {
+    explains({ found, plain }) {
       const packages = lockedPackages(plain);
       return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
+        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at }]) => {
           const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(\w+)"\]$/.exec(at) ?? [];
-          if (field === 'libc') return npmMajor === 10 && text.includes(': (absent) -> ');
           return ['optional', 'peer'].includes(field) && packages[location]?.inBundle === true;
         }),
       );
     },
   },
   {
-    // `npm ci` refuses a lockfile that misses a transitive dependency. In a lockfile plain npm wrote,
-    // that can only be an optional one it couldn't fetch. The two installs share nothing after that.
+    // `npm ci` refuses a lockfile where a transitive dependency is missing or outside its range. npm
+    // writes one itself for an optional package it couldn't fetch, and for a package that bundles a
+    // version its own `dependencies` don't allow. The two installs share nothing after that.
     known: 263,
     explains({ found, plain, reflink, path }) {
       if (plain.exit !== 1 || reflink.exit !== 0 || path.status !== 'done') return [];
-      const missing = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): .*$/gm)].map(([line]) => line);
-      const optional = new Set(
-        Object.entries(lockedPackages(plain))
-          .filter(([location]) => location.includes('node_modules/'))
-          .flatMap(([, entry]) => Object.keys(entry.optionalDependencies ?? {})),
-      );
-      const name = (line) => /^npm error Missing: (.+)@[^@]* from lock file$/.exec(line)?.[1];
-      return missing.length > 0 && missing.every((line) => optional.has(name(line))) ? [...found.keys()] : [];
+      const locked = Object.entries(lockedPackages(plain)).filter(([location]) => location.includes('node_modules/'));
+      const expected = new Set([
+        ...locked.flatMap(([, entry]) => Object.keys(entry.optionalDependencies ?? {})),
+        ...locked.filter(([, entry]) => entry.inBundle).map(([location]) => location.split('node_modules/').at(-1)),
+      ]);
+      const refused = [...plain.stderr.matchAll(/^npm error (?:Missing: |Invalid: lock file's )(.+?)@\S* .*$/gm)];
+      return refused.length > 0 && refused.every(([, name]) => expected.has(name)) ? [...found.keys()] : [];
     },
   },
   {
     // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
-    // `dev` flags. npm writes the ones it also saves in package-lock.json.
-    known: 'old dev flags in the Hidden Lockfile',
+    // flags. npm writes the ones it also saves in package-lock.json.
+    known: 'old flags in the Hidden Lockfile',
     docs: ACCEPTED,
     explains({ found, plain, path }) {
       if (path.status !== 'noop' || !path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|devOptional)"\]$/.exec(at) ?? [];
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
           if (!field || !packages[location]) return false;
           return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
         }),
@@ -147,7 +145,8 @@ export const RULES = [
     known: 'omitted packages in the summary',
     docs: ACCEPTED,
     explains({ found, plain, reflink, path, run, workDir }) {
-      if (path.status !== 'done-after-resolve' || !run.some((arg) => arg.startsWith('--omit='))) return [];
+      if (!path.reason || !['done-after-resolve', 'noop'].includes(path.status)) return [];
+      if (!run.some((arg) => arg.startsWith('--omit='))) return [];
       const summary = ({ stdout }) => {
         const text = normalizeOutput(stdout, workDir).join('\n');
         const [audited, funded] = [/\baudited (\d+) /, /^(\d+) packages? (?:is|are) looking for funding$/m].map((count) =>
@@ -198,16 +197,28 @@ export const RULES = [
     },
   },
   {
-    // `npm ci` keeps the folder of a workspace's `node_modules` when it has nothing to put there.
+    // npm keeps the folder of a workspace's `node_modules` when it has nothing to put there.
     known: 'empty node_modules of a workspace',
     docs: ACCEPTED,
-    explains({ found, plain, run }) {
-      if (run[0] !== 'ci') return [];
+    explains({ found, plain }) {
       return keysOf(
         entriesOf(found, 'node_modules').filter(([, { text }]) => {
           const folder = /^- d (packages\/[^/]+\/node_modules) /.exec(text)?.[1];
           return folder !== undefined && !plain.tree.includes(` ${folder}/`);
         }),
+      );
+    },
+  },
+  {
+    // An install without a single package leaves `node_modules` with an empty Hidden Lockfile, if the
+    // folder was there. The Fast-Path leaves neither.
+    known: 'node_modules of an empty install',
+    explains({ found, plain }) {
+      const hidden = 'node_modules/.package-lock.json';
+      const entries = plain.tree.split('\n').filter((line) => / node_modules[/ ]/.test(line));
+      if (entries.length !== 2 || Object.keys(lockedPackages(plain, hidden)).length > 0) return [];
+      return keysOf(
+        entriesOf(found, 'node_modules', 'hidden-lockfile').filter(([, { text }]) => text.startsWith('- d node_modules ') || text.startsWith(`- f ${hidden} `)),
       );
     },
   },
@@ -226,7 +237,8 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree, a package loses `inBundle` when its bundler doesn't list it.
+    // npm's two lockfiles disagree about a package whose bundler doesn't list it: only the Hidden
+    // Lockfile has `inBundle`. After npm resolved the tree, npm-reflink's has it in neither.
     known: 'inBundle flag in the Hidden Lockfile',
     explains({ found, plain, path }) {
       if (path.status !== 'done-after-resolve') return [];
@@ -234,9 +246,43 @@ export const RULES = [
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
           const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
-          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+          return packages[location] && !packages[location].inBundle && text.endsWith(': true -> (absent)');
         }),
       );
+    },
+  },
+  {
+    // On npm 10, `npm install` removes an optional peer that doesn't support this Node. npm keeps it.
+    known: 275,
+    explains({ found, plain, npmMajor, path }) {
+      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
+      const packages = lockedPackages(plain);
+      const kept = Object.keys(packages).filter((at) => packages[at].peer && packages[at].optional && packages[at].engines);
+      const inside = (path) => kept.some((at) => path === at || path.startsWith(`${at}/`));
+      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
+        const target = /^- l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
+        if (kind === 'bin-links') return target !== undefined && inside(`node_modules/${target}`);
+        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+        return locked ? inside(locked) && text.endsWith(' -> (absent)') : text.startsWith('- ') && inside(file);
+      });
+      if (files.length === 0) return [];
+      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
+    },
+  },
+  {
+    // On npm 10, an update to a version that npm skips says "changed". npm-reflink says "removed".
+    known: 'summary of an update npm 10 skips',
+    explains({ found, plain, reflink, npmMajor, path, workDir }) {
+      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
+      const summary = ({ stdout }) => {
+        const text = normalizeOutput(stdout, workDir).join('\n');
+        const [removed, changed] = ['removed', 'changed'].map((word) => Number(new RegExp(`\\b${word} (\\d+) `).exec(text)?.[1] ?? 0));
+        return { removed, changed, rest: text.replace(/(?:, |\b)(?:removed|changed) \d+ packages?(?:, and|,)?/g, '') };
+      };
+      const [npm, ours] = [summary(plain), summary(reflink)];
+      const moved = npm.changed - ours.changed;
+      const explained = moved > 0 && moved === ours.removed - npm.removed && moved <= skippedPackages(plain).size;
+      return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
     },
   },
   {

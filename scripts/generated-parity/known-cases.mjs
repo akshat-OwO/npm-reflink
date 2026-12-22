@@ -26,6 +26,20 @@ const CASES = [
     steps: [step('ci')],
   },
   {
+    // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
+    // and `c`. npm-reflink also puts it on `d`, which `c` bundles, in package-lock.json.
+    known: 254,
+    npm: [10, 11, 12],
+    packages: {
+      a: { '1.0.0': { peerDependencies: { b: '^1.0.0' } } },
+      b: { '1.0.0': { dependencies: { c: '1.0.0' } } },
+      c: { '1.0.0': { dependencies: { d: '1.0.0' }, bundleDependencies: ['d'], $bundled: { d: '1.0.0' } } },
+      d: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
+    steps: [step('install'), step('install', set('dependencies', 'b', null))],
+  },
+  {
     // npm refuses the lockfile, because `not-published` isn't in it. The Fast-Path installs `a`.
     known: 263,
     npm: [11, 12],
@@ -35,7 +49,7 @@ const CASES = [
   },
   {
     // `b` is no longer only a dev dependency. The Hidden Lockfile keeps `"dev": true` on it.
-    known: 'old dev flags in the Hidden Lockfile',
+    known: 'old flags in the Hidden Lockfile',
     npm: [10, 11, 12],
     packages: { a: { '1.0.0': { dependencies: { b: '1.0.0' } } }, b: { '1.0.0': {} } },
     files: { 'package.json': manifest({ devDependencies: { a: '1.0.0' } }) },
@@ -80,6 +94,14 @@ const CASES = [
     steps: [step('ci'), step('install', set('dependencies', 'b', '1.0.0')), step('ci')],
   },
   {
+    // npm leaves `node_modules/.package-lock.json`. The Fast-Path deletes `node_modules`.
+    known: 'node_modules of an empty install',
+    npm: [10, 11, 12],
+    packages: { a: { '1.0.0': {} } },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
+    steps: [step('install'), step('install', set('dependencies', 'a', null)), step('ci')],
+  },
+  {
     // npm lists the skipped `a` in the Hidden Lockfile. The nightly run has newer versions of npm 11.
     known: 'ideallyInert packages',
     npm: [11],
@@ -87,6 +109,25 @@ const CASES = [
     packages: { a: { '1.0.0': { os: ['win32'] } }, b: { '1.0.0': {} } },
     files: { 'package.json': manifest({ dependencies: { b: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
     steps: [step('ci')],
+  },
+  {
+    // npm 10 keeps `b`, an optional peer of `a`. npm-reflink removes it.
+    known: 275,
+    npm: [10],
+    packages: {
+      a: { '1.0.0': { peerDependencies: { b: '*' }, peerDependenciesMeta: { b: { optional: true } } } },
+      b: { '1.0.0': { engines: { node: '>=99' } } },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
+    steps: [step('install'), step('install', set('dependencies', 'b', null))],
+  },
+  {
+    // `a` 2.0.0 is for another platform. npm 10 says "changed 1 package", npm-reflink "removed 1".
+    known: 'summary of an update npm 10 skips',
+    npm: [10],
+    packages: { a: { '1.0.0': {}, '2.0.0': { os: ['win32'] } } },
+    files: { 'package.json': manifest({ optionalDependencies: { a: '1.0.0' } }) },
+    steps: [step('ci'), step('install', set('optionalDependencies', 'a', '2.0.0'))],
   },
   {
     // `a` bundles `c`, which has a peer dependency on `a`, and the workspace has a `c` of its own. The
