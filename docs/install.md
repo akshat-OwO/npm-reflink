@@ -64,4 +64,30 @@ When `install.sh` upgrades npm-reflink, it also rewrites the hook. Other upgrade
    ```
 
 2. Remove the binary with the tool you installed it with, for example `npm uninstall --global npm-reflink`.
-3. To free the disk the store uses, delete `~/.npm-reflink`, or your `NPM_REFLINK_DIR`.
+3. Close every shell and app that was open before step 1. They still load the hook from `~/.npm-reflink`.
+4. To free the disk the store uses, delete `~/.npm-reflink`, and your `NPM_REFLINK_DIR` if you set one.
+
+If you delete `~/.npm-reflink` first, see [Node stops with `Cannot find module`](#node-stops-with-cannot-find-module).
+
+## Node stops with `Cannot find module`
+
+If `~/.npm-reflink` is deleted while `NODE_OPTIONS` still loads the hook, every Node process stops with this error, including `npm` and an `npm-reflink` installed through npm:
+
+```text
+Error: Cannot find module '/home/you/.npm-reflink/hook.cjs'
+```
+
+1. Clear the variable in the broken shell:
+
+   ```sh
+   unset NODE_OPTIONS        # zsh, bash
+   set --erase NODE_OPTIONS  # fish
+   ```
+
+2. Run `npm-reflink enable` to write the hook again, or `npm-reflink disable` to remove it from your shell profiles.
+3. Open a new shell.
+
+The profile block loads the hook only if its file exists, so a new shell works even without step 2. Two cases still break:
+
+- A block from npm-reflink 0.6.0 or earlier has no such check. Run `npm-reflink enable` once to update it.
+- A shell started from a broken one, such as a new tmux pane, inherits its `NODE_OPTIONS`. Clear the variable there too, or restart the app that opens the shell.
