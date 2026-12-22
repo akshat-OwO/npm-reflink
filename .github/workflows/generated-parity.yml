@@ -1,0 +1,126 @@
+name: Generated project parity
+
+# Builds small random projects from fresh seeds, runs the same steps with plain npm and with
+# npm-reflink, and compares every step. docs/agents/testing.md ("Parity on generated projects")
+# describes the method. The packages come from a registry in the job, never from the network.
+#
+#   compare -> report
+on:
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Start no new project after this many minutes"
+        type: string
+        default: "40"
+      npm:
+        description: "npm versions or dist-tags that take turns, space-separated"
+        type: string
+        default: "10 11 latest"
+      seed:
+        description: "Only the project of this seed, on every npm. Empty uses fresh seeds."
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  compare:
+    name: compare
+    if: github.repository == 'akshat-OwO/npm-reflink' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Build release binary
+        run: cargo build --release --locked -p npm-reflink-cli
+
+      # The base of the seeds is the run's ID, so a run's log is enough to repeat it.
+      - name: Compare generated projects
+        env:
+          MINUTES: ${{ inputs.minutes || '40' }}
+          NPM: ${{ inputs.npm || '10 11 latest' }}
+          SEED: ${{ inputs.seed }}
+          BASE: ${{ github.run_id }}.${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          args=(--out "$RUNNER_TEMP/results" --jobs 4)
+          read -ra versions <<< "$NPM"
+          for version in "${versions[@]}"; do args+=(--npm "$version"); done
+          if [ -n "$SEED" ]; then
+            args+=(--seed "$SEED")
+          else
+            args+=(--known --base "$BASE" --minutes "$MINUTES")
+          fi
+          status=0
+          node scripts/generated-parity/run.mjs "${args[@]}" || status=$?
+          if [ -f "$RUNNER_TEMP/results/summary.md" ]; then
+            cat "$RUNNER_TEMP/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # Only this job can write issues, and it runs nothing the other one produced.
+  report:
+    name: report
+    needs: compare
+    if: ${{ !cancelled() && needs.compare.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          name: results
+          path: ${{ runner.temp }}/results
+
+      - name: Update the issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.ref == 'refs/heads/main' && inputs.seed == '' && 'update' || 'print' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$RUNNER_TEMP/results/results.json" ]; then
+            echo "The run ended before it had results. See the compare job."
+            exit 0
+          fi
+          node scripts/generated-parity/report.mjs --results "$RUNNER_TEMP/results/results.json" \
+            --run-url "$RUN_URL" --issue "$ISSUE" >> "$GITHUB_STEP_SUMMARY"
