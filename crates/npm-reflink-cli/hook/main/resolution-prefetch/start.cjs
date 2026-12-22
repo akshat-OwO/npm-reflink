@@ -7,6 +7,7 @@ function startResolutionPrefetch(ctx, arb, options) {
   attachPrefetchTarballs(p);
   const {
     opts,
+    ci,
     fs,
     path,
     root,
@@ -97,21 +98,25 @@ function startResolutionPrefetch(ctx, arb, options) {
     .finally(() => lockSeeded());
 
   function queueBelowSkipped(tree) {
-    if (!tree || !tree.inventory || typeof tree.inert === 'boolean') {
+    if (!tarballs || !tree || !tree.inventory) {
       return;
     }
-    const installedVersion = (node) => {
+    const alreadyInstalled = (node) => {
+      if (ci) {
+        return false;
+      }
       try {
-        return JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8')).version;
+        const manifest = fs.readFileSync(path.join(node.path, 'package.json'), 'utf8');
+        return JSON.parse(manifest).version === node.version;
       } catch {
-        return null;
+        return false;
       }
     };
     try {
       const { arboristLib } = ctx;
       const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
-      for (const node of installedBelowSkipped(skipped, opts)) {
-        if (/^https?:/.test(node.resolved || '') && installedVersion(node) !== node.version) {
+      for (const node of installedOnlyBelowSkipped(skipped, opts)) {
+        if (/^https?:/.test(node.resolved || '') && !alreadyInstalled(node)) {
           queueTarball(
             node.packageName,
             node.resolved,

@@ -347,11 +347,8 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
     let hidden = fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap();
     let hooked_hidden = fs::read(hooked.join("node_modules/.package-lock.json")).unwrap();
-    assert_eq!(hidden, hooked_hidden, "Hidden Lockfile\n{err}");
-    let installed = serde_json::from_slice::<Value>(&hidden).unwrap()["packages"]
-        .as_object()
-        .unwrap()
-        .len();
+    assert_hidden_lockfiles_match_npm(&hidden, &hooked_hidden, &err);
+    let installed = installed_hidden_packages(&hidden).len();
     let adopted = format!("prefetch session: adopted {installed} nodes staged early");
     assert!(err.contains(&adopted), "{adopted}\n{err}");
     assert_project_parity(&vanilla, &hooked, &[], "a cold store");

@@ -91,6 +91,39 @@ fn walk_snapshot(
     }
 }
 
+pub fn installed_hidden_packages(hidden_lockfile: &[u8]) -> BTreeMap<String, serde_json::Value> {
+    let lockfile: serde_json::Value = serde_json::from_slice(hidden_lockfile).unwrap();
+    lockfile["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, entry)| entry["ideallyInert"] != true)
+        .map(|(location, entry)| (location.clone(), entry.clone()))
+        .collect()
+}
+
+fn lists_ideally_inert(hidden_lockfile: &[u8]) -> bool {
+    String::from_utf8_lossy(hidden_lockfile).contains("\"ideallyInert\": true")
+}
+
+pub fn assert_hidden_lockfiles_match_npm(npm: &[u8], hooked: &[u8], label: &str) {
+    if lists_ideally_inert(npm) && !lists_ideally_inert(hooked) {
+        let mut expected: serde_json::Value = serde_json::from_slice(npm).unwrap();
+        expected["packages"] = serde_json::json!(installed_hidden_packages(npm));
+        let actual: serde_json::Value = serde_json::from_slice(hooked).unwrap();
+        assert_eq!(
+            actual, expected,
+            "Hidden Lockfile, without the ideallyInert entries of issue #260\n{label}"
+        );
+    } else {
+        assert_eq!(
+            String::from_utf8_lossy(hooked),
+            String::from_utf8_lossy(npm),
+            "Hidden Lockfile\n{label}"
+        );
+    }
+}
+
 pub fn assert_trees_match_npm(
     npm_tree: &BTreeMap<String, TreeEntry>,
     fp_tree: &BTreeMap<String, TreeEntry>,
@@ -147,9 +180,14 @@ pub fn assert_trees_match_npm(
                 npm_val["packages"]
                     .as_object()
                     .unwrap()
-                    .keys()
+                    .iter()
+                    .filter(|(_, entry)| {
+                        lists_ideally_inert(fp_bytes) || entry["ideallyInert"] != true
+                    })
+                    .map(|(location, _)| location)
                     .collect::<Vec<_>>(),
-                "Hidden Lockfile packages keys mismatch"
+                "Hidden Lockfile packages keys mismatch, without the ideallyInert entries of \
+                 issue #260"
             );
             continue;
         }

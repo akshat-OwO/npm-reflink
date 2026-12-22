@@ -46,19 +46,28 @@ function skippedPackages(tree, { arboristLib, options, path }) {
   return skipped;
 }
 
-function installedBelowSkipped(skipped, options) {
+function installedOnlyBelowSkipped(skipped, options) {
   const kept = new Set();
-  for (const from of [...skipped]) {
+  const keepDependencies = (from) => {
     for (const edge of from.edgesOut.values()) {
       if (edge.to && !skipped.has(edge.to)) {
         kept.add(edge.to);
       }
     }
-  }
-  for (const from of kept) {
-    for (const edge of from.edgesOut.values()) {
-      if (edge.to && !skipped.has(edge.to)) {
-        kept.add(edge.to);
+  };
+  skipped.forEach(keepDependencies);
+  kept.forEach(keepDependencies);
+  const installs = (edge) => edge.type !== 'peerOptional';
+  const neededElsewhere = [...kept].filter((node) =>
+    [...node.edgesIn].some(
+      (edge) => installs(edge) && !skipped.has(edge.from) && !kept.has(edge.from),
+    ),
+  );
+  for (const node of neededElsewhere) {
+    kept.delete(node);
+    for (const edge of node.edgesOut.values()) {
+      if (installs(edge) && kept.delete(edge.to)) {
+        neededElsewhere.push(edge.to);
       }
     }
   }
