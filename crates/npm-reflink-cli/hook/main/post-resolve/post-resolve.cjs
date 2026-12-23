@@ -123,6 +123,27 @@ function postResolveRecorded(node) {
   return JSON.stringify([node.resolved || null, node.integrity || null, written]);
 }
 
+function postResolveSetFlags(node, flags) {
+  for (const flag of POST_RESOLVE_FLAGS) {
+    node[flag] = Boolean(flags[flag]);
+  }
+  node.devOptional ||= node.dev || node.optional;
+}
+
+function postResolveFlagsOutsideBundles(result, tree) {
+  let changed = false;
+  for (const [location, flags] of Object.entries((result && result.bundleFlags) || {})) {
+    const node = tree.inventory.get(location);
+    if (!node || node.inBundle) {
+      continue;
+    }
+    const before = postResolveRecorded(node);
+    postResolveSetFlags(node, flags);
+    changed ||= postResolveRecorded(node) !== before;
+  }
+  return changed;
+}
+
 function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDepFlags }) {
   const placed = postResolvePlaced(result);
   const computed = (result && result.bundleFlags) || {};
@@ -150,11 +171,7 @@ function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDep
         }
         node.resolved = entry.resolved || null;
         node.integrity = entry.integrity || null;
-        const flags = computed[postResolveLocation(node)] || entry;
-        for (const flag of POST_RESOLVE_FLAGS) {
-          node[flag] = Boolean(flags[flag]);
-        }
-        node.devOptional ||= node.dev || node.optional;
+        postResolveSetFlags(node, computed[postResolveLocation(node)] || entry);
       }
     }
     changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);

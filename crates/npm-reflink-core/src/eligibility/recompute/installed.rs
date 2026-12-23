@@ -170,7 +170,8 @@ impl Plan {
             build_lockfile_graph(&packages, workspace_paths, self.legacy_peer_deps).raw_edges;
         let names_in_order = |loc, entry| edge_names.of(loc, entry);
         let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
-        let mut flags = graph.recorded(walk);
+        let recorded = graph.recorded(walk);
+        let mut flags = recorded.clone();
         let mut bundlers: Vec<&String> = self.skipped_bundlers.iter().collect();
         bundlers.sort_by_key(|loc| node_modules_depth(loc));
         for bundler in bundlers {
@@ -178,9 +179,12 @@ impl Plan {
                 graph.calc_loaded(bundler, &[], &mut flags, walk);
             }
         }
-        for (loc, bundled) in &mut bundled {
-            if let Some(at) = graph.index_of(loc) {
-                *bundled = flags[at];
+        for loc in packages.keys().filter(|loc| is_inside_node_modules(loc)) {
+            let Some(at) = graph.index_of(loc) else {
+                continue;
+            };
+            if bundled.contains_key(loc.as_ref()) || !flags[at].saves_like(recorded[at]) {
+                bundled.insert(loc.to_string(), flags[at]);
             }
         }
         bundled
