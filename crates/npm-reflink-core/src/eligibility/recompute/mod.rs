@@ -32,6 +32,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) forgets_skipped: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
+    pub(crate) changed_outside_bundles: BTreeMap<String, DepFlags>,
     pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
 }
 
