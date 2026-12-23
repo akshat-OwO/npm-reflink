@@ -58,7 +58,7 @@ fn write_package(dir: &Path) {
 fn write_dependency(dir: &Path) {
     write_file(
         &dir.join("package.json"),
-        r#"{"name":"dep","bin":"NOTICE"}"#,
+        r#"{"name":"dep","bin":{"dep":"NOTICE","unlinked":"LICENSE"}}"#,
         0o644,
     );
     write_file(&dir.join("NOTICE"), "a bin without the execute bit", 0o644);
@@ -163,6 +163,7 @@ impl Fixture {
                 "name": "dep",
                 "dir": project.dependency,
                 "integrity": sri(DEPENDENCY).to_sri(),
+                "bins": ["NOTICE"],
             }]);
             if self.layout == Layout::Bundled {
                 request["dependencies"][0]["bundlePath"] = json!("node_modules/dep");
