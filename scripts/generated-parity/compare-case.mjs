@@ -13,8 +13,8 @@ const changesFiles = ({ kind }) => !['stdout', 'stderr'].includes(kind);
 
 export class CaseRunner {
   /** `control` runs plain npm on both sides, to show what the harness itself makes different. */
-  constructor({ sandbox, registry, npmMajor, timeoutMs = 120_000, control = false }) {
-    Object.assign(this, { sandbox, registry, npmMajor, timeoutMs });
+  constructor({ sandbox, registry, npmVersion, npmMajor, timeoutMs = 120_000, control = false }) {
+    Object.assign(this, { sandbox, registry, npmVersion, npmMajor, timeoutMs });
     this.other = control ? { ...REFLINK, hook: false } : REFLINK;
     this.control = control;
   }
@@ -79,6 +79,7 @@ export class CaseRunner {
         // The repeated run isn't in debug mode and doesn't say which path it took.
         path: installPath(reflink[index].stderr),
         workDir: sandbox.workDir,
+        npmVersion: this.npmVersion,
         npmMajor: this.npmMajor,
         run: testCase.steps[index].run,
         testCase,

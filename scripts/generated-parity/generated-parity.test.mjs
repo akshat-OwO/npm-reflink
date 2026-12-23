@@ -147,11 +147,11 @@ test('a signature names the kind of difference, not the project', () => {
 
 function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}' } = {}) {
   const locks = { 'package-lock.json': JSON.stringify({ packages }), 'node_modules/.package-lock.json': hidden };
-  const digest = createHash('sha256').update(hidden).digest('hex');
-  return { exit, stdout, stderr, locks, tree: `f node_modules/.package-lock.json 0644 1 ${digest} links=1\n${tree}` };
+  const files = Object.entries(locks).map(([file, text]) => `f ${file} 0644 1 ${createHash('sha256').update(text).digest('hex')} links=1\n`);
+  return { exit, stdout, stderr, locks, tree: files.join('') + tree };
 }
 
-function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, run = ['ci'], packages = {} } = {}) {
+function known(plain, reflink, { npmMajor = 11, npmVersion = `${npmMajor}.99.0`, status = 'done', reason = null, run = ['ci'], packages = {}, testCase = {} } = {}) {
   const { found } = compareRuns(install(plain), install(reflink), WORK);
   assert.ok(found.size > 0, 'the case has a difference');
   const { unknown, known: names, diverged } = splitKnown({
@@ -160,9 +160,10 @@ function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, 
     reflink: install(reflink),
     path: { status, reason },
     workDir: WORK,
+    npmVersion,
     npmMajor,
     run,
-    testCase: { packages },
+    testCase: { packages, ...testCase },
   });
   return [names, unknown.size, diverged];
 }
@@ -208,6 +209,8 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(fresh, stale, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
   assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
   assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
+  const unneeded = (extraneous) => ({ packages: { 'node_modules/a': {} }, hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }) });
+  assert.deepEqual(known(unneeded(), unneeded(true), resolved), [['old flags in the Hidden Lockfile'], 0, true]);
 
   const spare = (extraneous, inBundle = true) => ({
     packages: { 'node_modules/a': { inBundle } },
@@ -218,18 +221,26 @@ test('skips exactly what a known difference explains', () => {
 
   const claims = { packages: { 'node_modules/a': { optional: true, os: ['win32'], bin: { tool: 'cli.js' } } } };
   const linked = (name) => ({ ...claims, tree: `l node_modules/.bin/${name} -> ../b/cli.js\n` });
-  assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [['bin of a skipped package on npm 10'], 0, true]);
+  assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [['bin of a skipped package'], 0, true]);
   assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
-  assert.deepEqual(known(claims, linked('tool'))[0], [], 'npm 10 only');
+  assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.1' })[0], ['bin of a skipped package']);
+  assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.2' })[0], [], 'fixed in npm');
 
   const warnings = (...names) => ({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   const [early, late] = [warnings('tarball t', 'deprecated d', 'ERESOLVE e'), warnings('deprecated d', 'tarball t', 'ERESOLVE e')];
   assert.deepEqual(known(early, late, { npmMajor: 10 }), [['order of tarball warnings'], 0, false]);
   assert.deepEqual(known(early, warnings('tarball t', 'ERESOLVE e', 'deprecated d'), { npmMajor: 10 })[0], []);
+  const twice = warnings('deprecated d', 'deprecated c', 'tarball t');
+  assert.deepEqual(known(warnings('tarball t', 'deprecated c', 'deprecated d'), twice, { npmMajor: 10 })[0], ['order of tarball warnings']);
+  assert.deepEqual(known(early, late)[0], [], 'npm 11 only with linked');
+  assert.deepEqual(known(early, late, { testCase: { npmrc: { 'install-strategy': 'linked' } } })[0], ['order of tarball warnings']);
 
   const folder = 'd packages/a/node_modules 0755\n';
   assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
-  assert.deepEqual(known({ tree: `${folder}d packages/a/node_modules/b 0755\n` }, {})[0], [], 'it was not empty');
+  assert.deepEqual(known({ tree: folder + file('packages/a/node_modules/b') }, {})[0], [], 'it was not empty');
+  const skippedFolder = { tree: 'd node_modules/a 0755\nd node_modules/a/node_modules 0755\n' };
+  assert.deepEqual(known(skippedFolder, {}, { npmVersion: '11.6.1' }), [['empty node_modules of a workspace'], 0, true]);
+  assert.deepEqual(known(skippedFolder, {})[0], [], 'npm no longer leaves it');
 
   const peer = (version) => ({ packages: { 'node_modules/b': { peer: true, optional: true, engines: { node: version } } } });
   const present = { ...peer('>=99'), tree: file('node_modules/b') };
@@ -237,6 +248,91 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(present, peer('>=99'), removes), [[275], 0, true]);
   assert.deepEqual(known(present, peer('>=99'), { ...removes, npmMajor: 11 })[0], [], 'npm 10 only');
   assert.deepEqual(known({ ...present, ...peer('>=10') }, peer('>=10'), removes)[0], [], 'it supports this Node');
+});
+
+test('a rule for a bundled package leaves the other packages alone', () => {
+  const packages = {
+    'node_modules/a': { resolved: 'a.tgz', bundleDependencies: ['b'] },
+    'node_modules/a/node_modules/b': { inBundle: true, version: '1.0.0', bin: { run: 'run.js' } },
+    'node_modules/a/node_modules/c': { version: '1.0.0', bin: { run: 'run.js' } },
+    'node_modules/d': { resolved: 'd.tgz', version: '1.0.0', bin: { run: 'run.js' } },
+  };
+  const bin = (at, mode, link = '') => ({ packages, tree: `f ${at}/run.js ${mode} 1 ${HASH} links=1\n${link}` });
+  const modeOf = (at, link) => known(bin(at, '0755', link), bin(at, '0644', link));
+  assert.deepEqual(modeOf('node_modules/a/node_modules/b'), [['mode of a bundled bin without a link'], 0, true]);
+  assert.deepEqual(modeOf('node_modules/a/node_modules/c')[0], ['mode of a bundled bin without a link'], 'npm forgot inBundle');
+  assert.deepEqual(modeOf('node_modules/a/node_modules/b', 'l node_modules/a/node_modules/.bin/run -> ../b/run.js\n')[0], [], 'linked');
+  assert.deepEqual(modeOf('node_modules/d')[0], [], 'not bundled');
+  const at = 'node_modules/a/node_modules/b';
+  assert.deepEqual(known(bin(at, '0644'), bin(at, '0755'))[0], [], 'the other way round');
+
+  const warns = (name) => ({ packages, stderr: `npm warn deprecated ${name}@1.0.0: old\n` });
+  const resolved = { status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(warns('c'), { packages }, resolved), [['deprecated package in a bundle'], 0, false]);
+  assert.deepEqual(known(warns('d'), { packages }, resolved)[0], [], 'not bundled');
+  assert.deepEqual(known(warns('c'), { packages })[0], [], 'npm did not resolve it');
+
+  const added = (count, inBundle) => ({
+    packages,
+    stdout: `\nadded ${count} packages in 2s\n`,
+    hidden: JSON.stringify({ packages: { 'node_modules/a/node_modules/c': { inBundle } } }),
+  });
+  assert.deepEqual(known(added(4), added(3), resolved), [['bundled package counted as added'], 0, false]);
+  assert.deepEqual(known(added(4), added(3, true)), [['bundled package counted as added'], 0, true], 'from the lockfile');
+  assert.deepEqual(known(added(5), added(3), resolved)[0], [], 'more than it bundles');
+
+  const bundles = (...names) => ({ hidden: JSON.stringify({ packages: { 'node_modules/a': { bundleDependencies: names } } }) });
+  assert.deepEqual(known(bundles('c', 'b'), bundles('b', 'c')), [['order of bundleDependencies in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(bundles('c', 'b'), bundles('b'))[0], [], 'another list');
+});
+
+test('skips only the lockfile entries of what a skipped package bundles', () => {
+  const skipped = {
+    'node_modules/a': { optional: true, os: ['win32'], bundleDependencies: ['b'] },
+    'node_modules/c': { bundleDependencies: ['b'] },
+  };
+  const tree = 'd node_modules/c 0755\n';
+  const lost = (at) => [{ packages: { ...skipped, [at]: { inBundle: true } }, tree }, { packages: skipped, tree }];
+  const resolved = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(...lost('node_modules/a/node_modules/b'), resolved), [[288], 0, true]);
+  assert.deepEqual(known(...lost('node_modules/a/node_modules/b'), { ...resolved, npmMajor: 11 })[0], [], 'npm 10 only');
+  assert.deepEqual(known(...lost('node_modules/c/node_modules/b'), resolved)[0], [], 'installed');
+});
+
+test('skips the new command of a workspace, and no other', () => {
+  const testCase = {
+    files: { 'package.json': {}, 'packages/a/package.json': { name: 'ws-a' }, 'packages/b/package.json': { name: 'ws-b' } },
+    steps: [{ edits: [{ file: 'packages/a/package.json', key: ['bin'], value: 'cli.js' }] }],
+  };
+  const linked = (name) => ({ tree: `d node_modules/.bin 0755\nl node_modules/.bin/${name} -> ../${name}/cli.js\n` });
+  const run = { status: 'done-after-resolve', run: ['install'], testCase };
+  assert.deepEqual(known({}, linked('ws-a'), run), [[291], 0, true]);
+  assert.deepEqual(known({}, linked('ws-b'), run)[0], [], 'its bin did not change');
+  const says = (text) => ({ stdout: `\n${text} in 1s\n` });
+  assert.deepEqual(known(says('changed 1 package'), says('up to date'), run), [[291], 0, false]);
+  assert.deepEqual(known(says('changed 2 packages'), says('up to date'), run)[0], [], 'one workspace has a new bin');
+  assert.deepEqual(known({}, linked('ws-a'), { ...run, status: 'done', run: ['ci'] })[0], [], 'npm ci links it');
+});
+
+test('skips npm ci only when it rejects what npm wrote', () => {
+  const packages = {
+    'node_modules/a': { bundleDependencies: ['b'] },
+    'node_modules/a/node_modules/b': { inBundle: true, dependencies: { c: 'latest', d: '^1.0.0' } },
+  };
+  const rejects = (...complaints) => ({
+    exit: 1,
+    stdout: '',
+    packages,
+    stderr: ['npm error code EUSAGE', ...complaints.map((text) => `npm error ${text}`), ''].join('\n'),
+  });
+  const installed = { packages, tree: 'd node_modules/a 0755\n' };
+  const testCase = { files: { 'package.json': { overrides: { x: '1.0.0' } } } };
+  const rule = ['npm ci rejects its own lockfile'];
+  assert.deepEqual(known(rejects('Missing: c@2.0.0 from lock file'), installed), [rule, 0, true]);
+  assert.deepEqual(known(rejects('Missing: x@ from lock file'), installed, { testCase }), [rule, 0, true]);
+  assert.deepEqual(known(rejects('Missing: d@1.0.0 from lock file'), installed)[0], [], 'no dist-tag');
+  assert.deepEqual(known(rejects('Missing: c@2.0.0 from lock file', 'Missing: d@1.0.0 from lock file'), installed)[0], [], 'one of two');
+  assert.deepEqual(known(rejects('Missing: x@ from lock file'), installed)[0], [], 'no override');
 });
 
 test('every rule has a project that shows it, and names its docs section', () => {
@@ -249,6 +345,8 @@ test('every rule has a project that shows it, and names its docs section', () =>
   const inert = KNOWN_CASES.find(({ known: name }) => name === 'ideallyInert packages');
   const applies = ['10.9.0', '11.2.9', '11.3.0', '11.6.1', '11.6.2', '11.10.0'].map((version) => appliesTo(inert, version));
   assert.deepEqual(applies, [false, false, true, true, false, false]);
+  const later = KNOWN_CASES.find(({ known: name }) => name === 254);
+  assert.deepEqual(['10.9.11', '11.6.2', '11.6.3', '12.0.0'].map((version) => appliesTo(later, version)), [true, false, true, true]);
 });
 
 test('a known difference stops only when the comparison finished without it', () => {
