@@ -239,6 +239,37 @@ export const RULES = [
       keysOf(emptyFolders(found, plain).filter(([, { path }]) => /^packages\/[^/]+\/node_modules(?:\/@[^/]+)?$/.test(path))),
   },
   {
+    // A root override that only has rules for the dependencies of a package. When a workspace needs
+    // another version of that package than the root has, npm leaves out the workspace's own copy.
+    known: 'workspace copy of an overridden package',
+    docs: ACCEPTED,
+    explains({ found, plain, npmVersion, history, testCase }) {
+      if (order(npmVersion, '11.3.0') < 0 || order(npmVersion, '11.14.0') >= 0) return [];
+      const packages = lockedPackages(plain);
+      const fitsRoot = (range, name) => !/^(?:npm:|latest$)/.test(range) && fits(range, packages[`node_modules/${name}`].version);
+      const ruled = Object.entries(rootManifest(testCase, history).overrides ?? {})
+        .filter(([name, rule]) => typeof rule === 'object' && !('.' in rule) && packages[`node_modules/${name}`])
+        .map(([name]) => name);
+      const copies = Object.keys(packages)
+        .filter((at) => at && !at.includes('node_modules/'))
+        .flatMap((folder) => {
+          const { dependencies, devDependencies, optionalDependencies } = packages[folder];
+          const ranges = { ...devDependencies, ...dependencies, ...optionalDependencies };
+          return ruled.filter((name) => ranges[name] && !fitsRoot(ranges[name], name)).map((name) => `${folder}/node_modules/${name}`);
+        })
+        .filter((at) => packages[at] && !isInstalled(plain, at));
+      const belongs = (file) => copies.some((at) => file === at || file.startsWith(`${at}/`));
+      const files = entriesOf(found, 'node_modules', 'bin-links').filter(([, { kind, path: file, text }]) => {
+        if (!text.startsWith('+ ')) return false;
+        if (kind === 'bin-links' && text.startsWith('+ l ')) return belongs(binOwner(text));
+        const isParent = copies.some((at) => at.startsWith(`${file}/`) || file === `${at.slice(0, at.indexOf('node_modules/'))}node_modules/.bin`);
+        return belongs(file) || (text.startsWith('+ d ') && isParent);
+      });
+      if (files.length === 0) return [];
+      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
+    },
+  },
+  {
     // When npm 11.6.1 replaces a package, it moves back what was in the old folder's `node_modules`. It
     // takes a package that `--omit` leaves out for one of those, and creates its folder.
     known: 'empty folder of an omitted package',
