@@ -80,6 +80,9 @@ function skippedPackages(run) {
   return new Set([...withDependencies(packages, wrongPlatformPackages(run))].filter((at) => packages[at].optional || packages[at].devOptional));
 }
 
+/** Whether npm may leave out this package because of the platform or its `engines`. */
+const maySkip = ({ optional, devOptional, os, cpu, libc, engines }) => Boolean((optional || devOptional) && (os || cpu || libc || engines));
+
 /** The name a package is installed under. */
 const packageName = (location) => location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
 
@@ -128,6 +131,12 @@ function emptyFolders(found, { tree }) {
 
 const omitted = (run, type) => run.includes(`--omit=${type}`);
 
+/** Whether the `--omit` options leave out a package with these lockfile flags. */
+const isOmitted = ({ dev, optional, devOptional, peer }, run) => {
+  const omits = (type) => omitted(run, type);
+  return (dev && omits('dev')) || (optional && omits('optional')) || (peer && omits('peer')) || (devOptional && omits('dev') && omits('optional'));
+};
+
 /** The file that a differing `.bin` link points to, or the `.bin` folder itself. */
 function binOwner(text) {
   const [, at, target] = /^[-+] [dl] (\S+)(?: -> (\S+)| \d+)$/.exec(text) ?? [];
@@ -152,6 +161,17 @@ function moreAdded(npm, ours) {
   const [before, after] = [npm, ours].map((text) => Number(ADDED.exec(text)?.[1] ?? 0));
   return after - before;
 }
+
+/** The "added" and "audited" counts of npm's summary, and the output without them. */
+const summaryCounts = (text) => ({
+  added: Number(ADDED.exec(text)?.[1] ?? 0),
+  audited: Number(/ audited (\d+)/.exec(text)?.[1] ?? 0),
+  rest: text
+    .replace(/^up to date(?:, )?/m, '')
+    .replace(ADDED, '')
+    .replace(/^and |(?<=, )and /gm, '')
+    .replace(/audited \d+ packages?/, 'audited'),
+});
 
 export const RULES = [
   {
@@ -243,7 +263,7 @@ export const RULES = [
     // another version of that package than the root has, npm leaves out the workspace's own copy.
     known: 'workspace copy of an overridden package',
     docs: ACCEPTED,
-    explains({ found, plain, npmVersion, history, testCase }) {
+    explains({ found, plain, reflink, path: { status }, npmVersion, run, history, workDir, testCase }) {
       if (order(npmVersion, '11.3.0') < 0 || order(npmVersion, '11.14.0') >= 0) return [];
       const packages = lockedPackages(plain);
       const fitsRoot = (range, name) => !/^(?:npm:|latest$)/.test(range) && fits(range, packages[`node_modules/${name}`].version);
@@ -257,7 +277,8 @@ export const RULES = [
           const ranges = { ...devDependencies, ...dependencies, ...optionalDependencies };
           return ruled.filter((name) => ranges[name] && !fitsRoot(ranges[name], name)).map((name) => `${folder}/node_modules/${name}`);
         })
-        .filter((at) => packages[at] && !isInstalled(plain, at));
+        .filter((at) => packages[at] && !isInstalled(plain, at) && isInstalled(reflink, at))
+        .filter((at) => !isOmitted(packages[at], run) && !maySkip(packages[at]));
       const belongs = (file) => copies.some((at) => file === at || file.startsWith(`${at}/`));
       const files = entriesOf(found, 'node_modules', 'bin-links').filter(([, { kind, path: file, text }]) => {
         if (!text.startsWith('+ ')) return false;
@@ -266,7 +287,11 @@ export const RULES = [
         return belongs(file) || (text.startsWith('+ d ') && isParent);
       });
       if (files.length === 0) return [];
-      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
+      const restored = Object.keys(packages).filter(belongs).length;
+      const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
+      const [before, after] = [['done', 'noop'].includes(status) ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const explained = before.rest === after.rest && ['added', 'audited'].every((count) => after[count] >= before[count] && after[count] - before[count] <= restored);
+      return keysOf([...files, ...(explained ? entriesOf(found, 'stdout') : [])]);
     },
   },
   {
@@ -277,14 +302,9 @@ export const RULES = [
     explains({ found, plain, npmVersion, run, history }) {
       if (npmVersion !== '11.6.1' || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
       const packages = lockedPackages(plain);
-      const omits = (type) => omitted(run, type);
       const leftOut = absentPackages(plain).filter((at) => {
-        const { dev, optional, devOptional, peer } = packages[at];
         const parent = at.slice(0, at.lastIndexOf('/node_modules/'));
-        return (
-          parent.includes('node_modules/') && packages[parent] && isInstalled(plain, parent) &&
-          ((dev && omits('dev')) || (optional && omits('optional')) || (peer && omits('peer')) || (devOptional && omits('dev') && omits('optional')))
-        );
+        return parent.includes('node_modules/') && packages[parent] && isInstalled(plain, parent) && isOmitted(packages[at], run);
       });
       const created = leftOut.map((at) => (packages[at].bundleDependencies ? `${at}/node_modules` : at));
       const belowParent = (path, at) => at === path || (at.startsWith(`${path}/`) && !isInstalled(plain, path));
