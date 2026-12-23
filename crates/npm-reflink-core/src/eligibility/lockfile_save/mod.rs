@@ -1,4 +1,5 @@
 use super::*;
+use crate::extraneous::SavedHeader;
 
 pub(super) fn first_extraneous<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
@@ -33,15 +34,96 @@ pub(super) fn check_kept_extraneous<S: ReasonSink>(
     Ok(())
 }
 
+pub(super) enum OutdatedFormat {
+    Corrected(SavedHeader),
+    LeftToNpm(String),
+}
+
+pub(super) fn outdated_format(
+    lockfile: &Lockfile<'_>,
+    version: u32,
+    configured: Option<&str>,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    pruned: &BTreeSet<&str>,
+) -> Option<OutdatedFormat> {
+    let saved = match configured {
+        Some(text) => match u32::try_from(parse_leading_int(text)?).ok()? {
+            saved if saved == version || saved == 3 => saved,
+            _ => {
+                return Some(OutdatedFormat::LeftToNpm(format!(
+                    "converts the lockfile to `lockfile-version={text}`"
+                )));
+            }
+        },
+        None => version,
+    };
+    let LockfileFormat {
+        requires,
+        legacy_dependencies: legacy,
+    } = lockfile.format;
+    let lists_legacy = saved < 3
+        && packages
+            .keys()
+            .any(|loc| !pruned.contains(loc.as_ref()) && loc.starts_with("node_modules/"));
+    if lists_legacy && legacy != LegacyDependencies::Listed {
+        return Some(OutdatedFormat::LeftToNpm(
+            "rebuilds the legacy `dependencies` of a v2 lockfile".to_owned(),
+        ));
+    }
+    let is_emptied_by_prune =
+        saved < 3 && legacy == LegacyDependencies::Listed && !pruned.is_empty();
+    let has_leftovers =
+        !lists_legacy && legacy != LegacyDependencies::Absent && !is_emptied_by_prune;
+    (saved != version || !requires || has_leftovers).then_some(OutdatedFormat::Corrected(
+        SavedHeader {
+            version: saved,
+            lists_legacy,
+        },
+    ))
+}
+
+pub(super) fn is_refused_lockfile_version(configured: &str) -> bool {
+    !matches!(parse_leading_int(configured), Some(1..=3))
+}
+
 pub(super) struct SaveInputs<'s> {
     pub(super) raw: Option<&'s str>,
-    pub(super) lockfile_version: u32,
     pub(super) cwd: Option<&'s Path>,
     pub(super) manifests: &'s ProjectManifests<'s>,
     pub(super) needs_format: bool,
     pub(super) recomputes: bool,
+    pub(super) lockfile_version: u32,
+    pub(super) outdated_format: Option<&'s OutdatedFormat>,
     pub(super) entry_edits: &'s BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     pub(super) unmodeled: &'s BTreeSet<String>,
+}
+
+impl SaveInputs<'_> {
+    fn converted(&self) -> Option<(u32, u32)> {
+        match self.outdated_format {
+            Some(OutdatedFormat::Corrected(header)) if header.version != self.lockfile_version => {
+                Some((self.lockfile_version, header.version))
+            }
+            _ => None,
+        }
+    }
+
+    fn saved_header(&self) -> Option<SavedHeader> {
+        match self.outdated_format {
+            Some(OutdatedFormat::Corrected(header)) => Some(*header),
+            _ => self.needs_format.then_some(SavedHeader {
+                version: self.lockfile_version,
+                lists_legacy: self.lockfile_version < 3,
+            }),
+        }
+    }
+
+    fn left_to_npm(&self) -> Option<&str> {
+        match self.outdated_format {
+            Some(OutdatedFormat::LeftToNpm(why)) => Some(why),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -59,7 +141,8 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     effective: &EffectiveConfig,
 ) -> Result<LockfileSaves, IneligibleReason> {
-    let needs_format = inputs.needs_format;
+    let header = inputs.saved_header();
+    let needs_format = header.is_some();
     let has_pruned = !pruned.is_empty();
     let has_bin_edits = !fresh_bin_edits.is_empty() || !always_bin_edits.is_empty();
     let entry_edits = inputs.entry_edits;
@@ -112,12 +195,11 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         LockfileSaveReason::FormatMismatch => {
             "re-saves `package-lock.json` in `package.json`'s format"
         }
-        LockfileSaveReason::Recomputed => "saves `package-lock.json` with recomputed fields",
+        LockfileSaveReason::Recomputed if inputs.recomputes => {
+            "saves `package-lock.json` with recomputed fields"
+        }
+        LockfileSaveReason::Recomputed => "saves `package-lock.json`",
     };
-    let converts = effective
-        .lockfile_version
-        .as_deref()
-        .is_some_and(|v| v != inputs.lockfile_version.to_string());
     let rewrite = || -> Option<(String, String)> {
         let raw = inputs.raw?;
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -157,44 +239,12 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg) {
             return Some((String::new(), why));
         }
-        if needs_format || inputs.recomputes {
-            if lock.get("requires") != Some(&serde_json::Value::Bool(true)) {
-                return Some((
-                    String::new(),
-                    "npm adds `\"requires\": true` when re-saving the lockfile".to_owned(),
-                ));
-            }
-            if inputs.lockfile_version >= 3 && lock.get("dependencies").is_some() {
-                return Some((
-                    String::new(),
-                    "npm removes legacy `dependencies` from a v3 lockfile on save".to_owned(),
-                ));
-            }
-            if inputs.lockfile_version == 2 {
-                let expects_legacy_deps = packages
-                    .keys()
-                    .any(|k| !pruned.contains(k.as_ref()) && k.starts_with("node_modules/"));
-                match lock.get("dependencies") {
-                    Some(serde_json::Value::Object(map))
-                        if !map.is_empty() && (expects_legacy_deps || !pruned.is_empty()) => {}
-                    None if !expects_legacy_deps => {}
-                    _ => {
-                        return Some((
-                            String::new(),
-                            "npm rebuilds the legacy `dependencies` tree for a v2 lockfile on save"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            }
-        }
         None
     };
     if effective.save != Some(false) {
-        if converts {
+        if let Some(why) = inputs.left_to_npm() {
             sink.report(make_reason(format!(
-                "`npm install` {action_desc} and converts the lockfile to `lockfile-version={}`",
-                effective.lockfile_version.as_deref().unwrap_or_default()
+                "`npm install` {action_desc} and {why}"
             )))?;
             return Ok(LockfileSaves::default());
         }
@@ -232,6 +282,7 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
     let need_noop = has_pruned || !always_bin_edits.is_empty() || has_entry_edits || needs_format;
     let need_fresh = has_pruned || !fresh_bin_edits.is_empty() || has_entry_edits || needs_format;
     let root_format = &inputs.manifests.root_format;
+    let converted = inputs.converted();
 
     let noop = if need_noop {
         match crate::extraneous::edit_lockfile_entries(
@@ -241,11 +292,12 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             entry_edits,
             packages,
             root_format,
-            !needs_format,
+            header,
         ) {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
                 contents,
+                converted,
                 reason: save_reason,
             })),
             Err(why) => {
@@ -271,11 +323,12 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             entry_edits,
             packages,
             root_format,
-            !needs_format,
+            header,
         ) {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
                 contents,
+                converted,
                 reason: save_reason,
             })),
             Err(why) => {
@@ -296,11 +349,7 @@ pub(super) fn save_recomputed(
     recomputed: &RecomputedFields,
     effective: &EffectiveConfig,
 ) {
-    let keeps_version = effective
-        .lockfile_version
-        .as_deref()
-        .is_none_or(|v| v == inputs.lockfile_version.to_string());
-    let (Some(raw), Some(true), true) = (inputs.raw, effective.save, keeps_version) else {
+    let (Some(raw), Some(true), None) = (inputs.raw, effective.save, inputs.left_to_npm()) else {
         return;
     };
     let format = &inputs.manifests.root_format;
@@ -310,6 +359,7 @@ pub(super) fn save_recomputed(
         Some(Box::new(LockfileSave {
             file: "package-lock.json".to_owned(),
             contents,
+            converted: save.and_then(|save| save.converted),
             reason: save.map_or(LockfileSaveReason::Recomputed, |save| save.reason),
         }))
     };
@@ -347,6 +397,7 @@ pub(super) fn without_entries<'a>(
             .cloned()
             .collect(),
         top_entry_text: lockfile.top_entry_text.clone(),
+        format: lockfile.format,
     }
 }
 

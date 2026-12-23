@@ -131,6 +131,15 @@ pub(super) fn parse_nullable_string_value(
     }
 }
 
+pub(in crate::eligibility) fn parse_leading_int(text: &str) -> Option<i64> {
+    let text = text.trim_start();
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let digits = unsigned
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(unsigned.len());
+    text[..text.len() - unsigned.len() + digits].parse().ok()
+}
+
 pub(super) fn is_null_value(val: &IniValue, env: &BTreeMap<String, String>) -> bool {
     match val {
         IniValue::Null => true,

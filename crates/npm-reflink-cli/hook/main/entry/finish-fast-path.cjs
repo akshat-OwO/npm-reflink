@@ -26,6 +26,7 @@ async function finishFastPath(h, f, api, served = null) {
     added,
     plannedFunding,
     saveLockfile,
+    conversionWarnings,
     needsRootLifecycle,
     writeSummary,
     reportableUnreviewed,
@@ -242,6 +243,9 @@ async function finishFastPath(h, f, api, served = null) {
         }
       }
       saveLockfile(where);
+      for (const args of conversionWarnings(where)) {
+        log.warn(...args);
+      }
 
       if (needsRootLifecycle) {
         if (ui) {

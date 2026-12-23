@@ -267,3 +267,69 @@ for (const text of [multiline, '100%s %d %% %o', '123e4567-e89b-12d3-a456-426614
         stderr_str(&out),
     );
 }
+
+#[test]
+fn a_converted_lockfile_is_saved_and_reported_as_npm_does() {
+    if !assert_npm_available()
+        || skip_without_npm_lifecycle_api("a_converted_lockfile_is_saved_and_reported_as_npm_does")
+    {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    for scripts in [
+        serde_json::Value::Null,
+        serde_json::json!({"postinstall": "node -e \"console.error('root script')\""}),
+    ] {
+        let install = |hooked: bool| {
+            let proj = TempDir::new().unwrap();
+            let registry = create_warm_fixture(proj.path(), cache.path(), scripts.clone());
+            let lock_path = proj.path().join("package-lock.json");
+            let mut lock: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+            lock["lockfileVersion"] = 2.into();
+            lock["packages"]["node_modules/alpha-pkg"]["deprecated"] = "use beta".into();
+            lock["packages"]["node_modules/beta-pkg"]["engines"] =
+                serde_json::json!({"node": ">=999"});
+            write_json_file(&lock_path, &lock);
+            let npmrc = proj.path().join(".npmrc");
+            let config = fs::read_to_string(&npmrc).unwrap() + "lockfile-version=3\n";
+            fs::write(&npmrc, config).unwrap();
+            let mut cmd = if hooked {
+                hooked_npm_cmd(
+                    proj.path(),
+                    scratch.path(),
+                    cache.path(),
+                    store.path(),
+                    &hook_path,
+                    true,
+                )
+            } else {
+                isolated_npm_cmd(proj.path(), scratch.path(), cache.path())
+            };
+            let out = cmd.arg("install").output().unwrap();
+            assert!(out.status.success(), "{}", stderr_str(&out));
+            let port = |text: String| text.replace(&registry.url(""), "<registry>");
+            (
+                port(stderr_str(&out)),
+                port(fs::read_to_string(&lock_path).unwrap()),
+            )
+        };
+        let (plain_stderr, plain_lock) = install(false);
+        assert!(plain_stderr.contains("(package-lock.json) from v2 -> v3"));
+        let (stderr, lock) = install(true);
+        assert!(
+            stderr.contains("[npm-reflink] fast-path status=done"),
+            "{stderr}"
+        );
+        let shown: String = stderr
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("[npm-reflink]"))
+            .collect();
+        assert_eq!(shown, plain_stderr);
+        assert_eq!(lock, plain_lock);
+    }
+}

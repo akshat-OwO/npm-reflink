@@ -4,6 +4,7 @@ mod dependency_map;
 mod deprecated;
 mod empty_fields;
 mod fields;
+mod format;
 mod funding;
 mod manifest;
 mod ordered_json;
@@ -38,6 +39,7 @@ pub use self::{
     ordered_json::OrderedJson,
 };
 pub(crate) use self::{
+    format::{LegacyDependencies, LockfileFormat},
     manifest::location_folder_name,
     workspaces::{
         matches_workspace_patterns, parse_workspace_patterns, workspace_pattern_supported,
@@ -81,6 +83,9 @@ pub struct Lockfile<'a> {
 
     #[serde(skip)]
     pub(crate) top_entry_text: BTreeMap<Cow<'a, str>, &'a str>,
+
+    #[serde(skip)]
+    pub(crate) format: LockfileFormat,
 }
 
 impl PartialEq for Lockfile<'_> {
@@ -114,6 +119,12 @@ struct LockfileWire<'a> {
 
     #[serde(default, deserialize_with = "borrowed::opt_packages_map")]
     packages: Option<PackagesWire<'a>>,
+
+    #[serde(default, deserialize_with = "format::is_true")]
+    requires: bool,
+
+    #[serde(default)]
+    dependencies: LegacyDependencies,
 }
 
 impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
@@ -129,6 +140,10 @@ impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
             packages,
             package_order,
             top_entry_text,
+            format: LockfileFormat {
+                requires: wire.requires,
+                legacy_dependencies: wire.dependencies,
+            },
         }
     }
 }

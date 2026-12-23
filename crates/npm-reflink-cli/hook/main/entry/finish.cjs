@@ -43,6 +43,15 @@ function startFinish(
     typeof result.lockfileSave.contents === 'string'
       ? result.lockfileSave
       : null;
+  const conversionWarnings = (where) => {
+    const versions = lockfileSave && lockfileSave.converted;
+    if (!Array.isArray(versions)) {
+      return [];
+    }
+    const file = path.relative(process.cwd(), path.join(where, lockfileSave.file));
+    const [from, to] = versions;
+    return [['shrinkwrap', `Converting lock file (${file}) from v${from} -> v${to}`]];
+  };
   const hiddenLockfileSave =
     typeof result.hiddenLockfileSave === 'string' ? result.hiddenLockfileSave : null;
   const saveLockfile = (where) => {
@@ -83,9 +92,9 @@ function startFinish(
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
       });
     }
-    const writePackWarnings = () => {
+    const writeLateWarnings = () => {
       if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
-        writeNpmWarnings(npmDir, packWarnings, colorNow);
+        writeNpmWarnings(npmDir, [...packWarnings, ...conversionWarnings(where)], colorNow);
       }
     };
     const write = options.write || ((line) => process.stdout.write(`${line}\n`));
@@ -94,7 +103,7 @@ function startFinish(
       if (!warnedByNpm) {
         writeDeprecations(npmDir, deprecations, colorNow);
       }
-      writePackWarnings();
+      writeLateWarnings();
       if (!silentNow) {
         write(formatSummaryLine(count, startedAt, removed, changed));
         if (funding > 0) {
@@ -103,7 +112,7 @@ function startFinish(
       }
       return;
     }
-    writePackWarnings();
+    writeLateWarnings();
     const { deps, total } = installUiData(fs, path, where);
     const lines = renderInstallUi(mode, {
       added: count,
@@ -258,6 +267,7 @@ function startFinish(
     added,
     plannedFunding,
     saveLockfile,
+    conversionWarnings,
     needsRootLifecycle,
     writeSummary,
     reportableUnreviewed,

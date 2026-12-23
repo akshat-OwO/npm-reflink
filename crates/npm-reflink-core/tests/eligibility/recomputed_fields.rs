@@ -163,25 +163,32 @@ fn fields_npm_never_writes_empty_are_removed() {
 }
 
 #[test]
-fn npm_saves_recomputed_fields_itself_when_it_also_converts_the_lockfile() {
+fn recomputed_fields_are_saved_with_a_corrected_header_but_not_a_downgraded_one() {
     let mut project = Project::new(
         root_with(json!({"dependencies": {"host": "1.0.0"}})),
         json!({"node_modules/host": reg_entry_extra("host", "1.0.0", json!({"dev": true}))}),
     );
     let npmrc = project.dir.path().join(".npmrc");
     fs::write(&npmrc, "lockfile-version=2\n").unwrap();
-    let assert_left_to_npm = |project: &Project, why: &str| {
-        let decision = eval_with_npm(project.dir.path(), NPM_12, &["install"]);
-        assert!(
-            matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains(why)),
-            "{decision:?}"
-        );
-    };
-    assert_left_to_npm(&project, "lockfile-version=2");
+    let decision = eval_with_npm(project.dir.path(), NPM_12, &["install"]);
+    assert!(
+        matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains("lockfile-version=2")),
+        "{decision:?}"
+    );
     fs::remove_file(npmrc).unwrap();
     project.lock.as_object_mut().unwrap().remove("requires");
     project.write_lockfile();
-    assert_left_to_npm(&project, "`\"requires\": true`");
+    project.lock["requires"] = json!(true);
+    project.lock["packages"]["node_modules/host"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dev");
+    let Eligibility::Eligible(plan) = eval_with_npm(project.dir.path(), NPM_12, &["install"])
+    else {
+        panic!("npm would save the lockfile")
+    };
+    let saved: Value = serde_json::from_str(&plan.lockfile_save.unwrap().contents).unwrap();
+    assert_eq!(saved, project.lock);
 }
 
 #[test]
