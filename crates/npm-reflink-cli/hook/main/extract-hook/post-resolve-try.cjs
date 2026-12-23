@@ -216,6 +216,7 @@ async function tryPostResolve(x, r, arb, options) {
     bundlers.loaded.length > 0 &&
     postResolveReadBundles({
       bundlers: bundlers.loaded,
+      nodes: tree.inventory.values(),
       result,
       installed,
       isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),

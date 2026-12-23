@@ -115,12 +115,12 @@ function postResolveBundlers(tree) {
 
 const POST_RESOLVE_FLAGS = ['extraneous', 'dev', 'optional', 'devOptional', 'peer'];
 
-function postResolveRecorded(node) {
-  const flags = POST_RESOLVE_FLAGS.filter((flag) => node[flag]);
-  const written = node.extraneous
-    ? ['extraneous']
-    : flags.filter((flag) => flag !== 'devOptional' || !(node.dev || node.optional));
-  return JSON.stringify([node.resolved || null, node.integrity || null, written]);
+function postResolveFlagBits({ extraneous, dev, optional, devOptional, peer }) {
+  if (extraneous) {
+    return 16;
+  }
+  const either = devOptional && !dev && !optional;
+  return (dev ? 1 : 0) | (optional ? 2 : 0) | (either ? 4 : 0) | (peer ? 8 : 0);
 }
 
 function postResolveSetFlags(node, flags) {
@@ -134,18 +134,24 @@ function postResolveFlagsOutsideBundles(result, tree) {
   let changed = false;
   for (const [location, flags] of Object.entries((result && result.flagsOutsideBundles) || {})) {
     const node = tree.inventory.get(location);
-    if (!node) {
-      continue;
+    if (node) {
+      const before = postResolveFlagBits(node);
+      postResolveSetFlags(node, flags);
+      changed ||= postResolveFlagBits(node) !== before;
     }
-    const before = postResolveRecorded(node);
-    postResolveSetFlags(node, flags);
-    changed ||= postResolveRecorded(node) !== before;
   }
   return changed;
 }
 
-function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDepFlags }) {
+function postResolveRecorded(node) {
+  return JSON.stringify([node.resolved || null, node.integrity || null, postResolveFlagBits(node)]);
+}
+
+function postResolveReadBundles({ bundlers, nodes, result, installed, isOnDisk, calcDepFlags }) {
   const placed = postResolvePlaced(result);
+  const walksAgain = bundlers.some((bundler) => placed.has(postResolveLocation(bundler)));
+  const reachable = walksAgain ? [...nodes] : [];
+  const flagsBefore = reachable.map(postResolveFlagBits);
   const computed = (result && result.bundleFlags) || {};
   let changed = false;
   for (const bundler of bundlers) {
@@ -176,7 +182,7 @@ function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDep
     }
     changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);
   }
-  return changed;
+  return changed || reachable.some((node, i) => postResolveFlagBits(node) !== flagsBefore[i]);
 }
 
 function postResolveBundledNodes(bundler) {
