@@ -16,7 +16,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub(crate) struct SecretCreation {
     started: AtomicBool,
-    running: Mutex<()>,
+    pub(super) running: Mutex<()>,
 }
 
 impl SecretCreation {
@@ -28,9 +28,11 @@ impl SecretCreation {
 
 pub(super) fn secret_or_create(store: &Store) -> io::Result<KeySecret> {
     let memo = GitMemo::new(store.root());
-    match memo.secret()? {
-        Some(secret) => Ok(secret),
-        None => store.secret_creation.create(&memo),
+    match memo.secret() {
+        Ok(Some(secret)) => Ok(secret),
+        Ok(None) => store.secret_creation.create(&memo),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => store.secret_creation.create(&memo),
+        Err(err) => Err(err),
     }
 }
 

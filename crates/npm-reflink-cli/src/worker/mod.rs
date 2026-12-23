@@ -17,7 +17,11 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     process::ExitCode,
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Instant, SystemTime},
 };
@@ -161,11 +165,20 @@ fn handle_line(
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let started = Instant::now();
+    let npm_may_have_exited = AtomicBool::new(false);
+    let watched_notify = |message: &Value| {
+        if message.get("projectIsRead").is_some() {
+            npm_may_have_exited.store(true, Ordering::Relaxed);
+        }
+        notify(message)
+    };
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        handle_request(service, &request, &id, notify, deferred_packuments)
+        handle_request(service, &request, &id, &watched_notify, deferred_packuments)
     }));
     let mut response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
-    note_store_checks(service.bridge().store(), &mut response);
+    if !npm_may_have_exited.into_inner() {
+        note_store_checks(service.bridge().store(), &mut response);
+    }
     if debug {
         errln!(
             "[npm-reflink] worker {} {} -> {} in {:.2}ms",
@@ -209,7 +222,7 @@ fn handle_request(
         "git-extract" => git_memo::git_extract(service, request, id),
         "git-ingest" => git_memo::git_ingest(service, request, id),
         "build-extract" => built_entries::build_extract(service, request, id, notify),
-        "build-ingest" => built_entries::build_ingest(service, request, id),
+        "build-ingest" => built_entries::build_ingest(service, request, id, notify),
         "ingest" => extract::ingest(service, request, id),
         "ingest-cached" => extract::ingest_cached(service, request, id),
         "memo" => integrity_memo::memo(service, request, id),

@@ -40,6 +40,7 @@ async function finishFastPath(h, f, api, served = null) {
 
     let err;
     let handledByNpmLoad = false;
+    let buildsSaved = null;
     try {
       try {
         await npm.load();
@@ -121,6 +122,13 @@ async function finishFastPath(h, f, api, served = null) {
       if (ui && foregroundScripts) {
         ui.close();
       }
+      const saveBuilds = (skip) => {
+        buildsSaved = buildCache
+          .save(skip)
+          .catch((saveErr) => debugLog(`build save failed: ${saveErr && saveErr.message}`))
+          .then(() => buildCache.report());
+        return buildsSaved;
+      };
       const isBuilt = (item) =>
         Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
       let scriptsToRun = scriptPlan.filter((item) => !isBuilt(item)).length;
@@ -172,7 +180,7 @@ async function finishFastPath(h, f, api, served = null) {
           isBuilt,
           linkBins: (phase) =>
             linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations),
-          saveBuilds: buildCache ? (skip) => buildCache.save(skip) : null,
+          saveBuilds: buildCache ? saveBuilds : null,
           run: runDependencyScript,
           onSkipped: () => {
             scriptsToRun -= 1;
@@ -202,13 +210,11 @@ async function finishFastPath(h, f, api, served = null) {
       }
 
       disarmInterrupt();
-      if (buildCache) {
-        buildCache.report();
-      }
 
       let effectiveAdded = added;
       let funding = plannedFunding;
       if (trashedLocations.size > 0) {
+        await buildsSaved;
         pruneTrashedOptionalDeps(
           fs,
           path,
@@ -244,6 +250,7 @@ async function finishFastPath(h, f, api, served = null) {
       saveLockfile(where);
 
       if (needsRootLifecycle) {
+        await buildsSaved;
         if (ui) {
           ui.close();
         }
@@ -285,6 +292,7 @@ async function finishFastPath(h, f, api, served = null) {
     if (!handledByNpmLoad && npm.loaded) {
       npm.finish(err);
     }
+    await buildsSaved;
     exitHandler.exit(err);
     return;
   }

@@ -127,7 +127,7 @@ npm also repeats work while it resolves: it checks every version range for a Git
 
 Dependencies with `preinstall`, `install`, or `postinstall` scripts often redo the same work on every install, such as a node-gyp build. npm-reflink keeps what those scripts produce, on both the Fast-Path and npm's normal path.
 
-- After the scripts succeed, the worker saves each built package folder as a Built Store Entry.
+- After the scripts succeed, the worker saves each built package folder as a Built Store Entry. It copies the folder while npm finishes, and npm waits for the copy before it runs the project's own scripts or exits. The worker hashes and publishes the copy on its own, after npm if need be.
 - A later install with the same key restores that entry and skips the package's scripts.
 - The key covers the package's integrity, its resolved dependency graph, the npm and Node versions, the platform, `NODE_ENV`, and npm's resolved config. The project's location is not in the key, so worktrees share builds.
 - Some scripts replace a file with a hardlink to a file of a dependency, as esbuild does with its binary. The entry records that link instead of a copy, and a restore links the two files again. On npm's normal path, npm makes a dependency's bin executable only after the restore, so when a package ships that bin without the execute bit, a script that links to it runs on every install.

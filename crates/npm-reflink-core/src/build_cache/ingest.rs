@@ -11,15 +11,28 @@ pub enum BuildIngestOutcome {
     Skipped(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BuildSave<'a> {
+    pub key: &'a PreparedBuildKey,
+    pub src: &'a Path,
+    pub node_modules: &'a [String],
+    pub dependencies: &'a [InstalledDependency],
+    pub npm_umask: Umask,
+}
+
 pub fn ingest_built(
     store: &Store,
     materializer: &dyn PackageMaterializer,
-    key: &PreparedBuildKey,
-    src: &Path,
-    node_modules: &[String],
-    dependencies: &[InstalledDependency],
-    npm_umask: Umask,
+    save: &BuildSave<'_>,
+    project_is_read: &dyn Fn(),
 ) -> Result<BuildIngestOutcome, BuildCacheError> {
+    let BuildSave {
+        key,
+        src,
+        node_modules,
+        dependencies,
+        npm_umask,
+    } = *save;
     let umask = materializer.umask().union(npm_umask);
     let checked = check_dependencies_unchanged(store, dependencies)
         .and_then(|()| find_links(store, src, dependencies))
@@ -46,6 +59,7 @@ pub fn ingest_built(
     let linked = links.iter().map(|link| link.path.clone()).collect();
     store.ingest_build(&id, |dst| {
         materializer.copy_for_ingestion_emptying(src, dst, &linked)?;
+        project_is_read();
         let nested = dst.join("node_modules");
         if fs::symlink_metadata(&nested).is_ok() {
             fs::remove_dir_all(&nested)?;

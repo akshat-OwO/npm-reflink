@@ -201,21 +201,32 @@ function buildCacheRequests(fs, worker, umask) {
         debugLog(`build save skipped (a script changed bin target ${changed}) ${entry.location}`);
         return;
       }
-      const res = await worker.request({
-        op: 'build-ingest',
-        key: entry.key,
-        src: entry.dir,
-        nodeModules: entry.nodeModules,
-        dependencies: entry.dependencies,
-        umask,
+      let onProjectRead;
+      const projectRead = new Promise((resolve) => {
+        onProjectRead = resolve;
       });
-      if (res && res.ok && res.saved !== 'skipped') {
-        stats.saved += 1;
-        debugLog(`build save ${res.saved} ${entry.location}`);
-      } else {
-        stats.skipped += 1;
-        debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
-      }
+      const saved = worker
+        .request(
+          {
+            op: 'build-ingest',
+            key: entry.key,
+            src: entry.dir,
+            nodeModules: entry.nodeModules,
+            dependencies: entry.dependencies,
+            umask,
+          },
+          isDebugEnabled() ? {} : { onProjectRead },
+        )
+        .then((res) => {
+          if (res && res.ok && res.saved !== 'skipped') {
+            stats.saved += 1;
+            debugLog(`build save ${res.saved} ${entry.location}`);
+          } else {
+            stats.skipped += 1;
+            debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
+          }
+        });
+      await Promise.race([projectRead, saved]);
     },
     report() {
       debugLog(
