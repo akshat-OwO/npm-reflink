@@ -14,9 +14,8 @@ use crate::{
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
-            build_noop_or_fallback, has_existing_tree_to_reconcile, link_noop_bins,
-            project_has_any_scripts, restore_skipped_parent_dirs, root_has_project_scripts,
-            sync_noop_hidden_lockfile,
+            NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
+            project_has_any_scripts, publish_noop, root_has_project_scripts,
         },
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
         prefetch_session::EarlyStaging,
@@ -318,17 +317,20 @@ pub(super) fn noop_or_in_place(
                         true,
                     )?;
                 }
-                link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
-                restore_skipped_parent_dirs(&opts.cwd, &ctx.plan, materializer.umask())?;
-                if !sync_noop_hidden_lockfile(
-                    &opts.cwd,
+                let lock = if opts.post_resolve() {
+                    NoopLock::Acquire
+                } else {
+                    NoopLock::NotNeeded
+                };
+                if !publish_noop(
+                    opts,
                     &ctx.lockfile_raw,
                     &ctx.plan,
                     &ctx.manifests,
-                    &mut res,
-                    materializer.umask(),
+                    materializer,
                     tree,
-                    opts.post_resolve().then_some(materializer),
+                    lock,
+                    &mut res,
                 )? {
                     return Ok(ControlFlow::Break(
                         ctx.emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON),
