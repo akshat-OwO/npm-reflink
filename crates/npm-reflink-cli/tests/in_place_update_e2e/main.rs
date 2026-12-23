@@ -10,7 +10,7 @@ use std::{
     io::{self, BufReader, Read as _},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Output},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use harness::*;

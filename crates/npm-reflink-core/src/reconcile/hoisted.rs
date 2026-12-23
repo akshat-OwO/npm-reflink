@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    assert_no_newer, bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out,
-    touches_bundle,
+    TreeTrust, bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out,
+    npm_rereads_the_same_tree, touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -266,10 +266,14 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     if delta.added.is_empty() && delta.changed.is_empty() && delta.removed.is_empty() {
         return Err("nothing to change, but the tree isn't up to date".to_owned());
     }
-    if !assert_no_newer(cwd, old, deadline) {
-        return Err("node_modules doesn't match its Hidden Lockfile".to_owned());
+    match tree_trust(cwd, old, deadline) {
+        TreeTrust::Trusted => Ok(delta),
+        TreeTrust::NewerLinkedFolder if npm_rereads_the_same_tree(cwd, old, plan) => Ok(delta),
+        TreeTrust::NewerLinkedFolder => {
+            Err("a workspace folder is newer than the Hidden Lockfile, and an installed package differs from it".to_owned())
+        }
+        TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
     }
-    Ok(delta)
 }
 
 fn loses_bin(plan: &Plan, node: &PlannedNode, retired_bins: &BTreeSet<String>) -> bool {

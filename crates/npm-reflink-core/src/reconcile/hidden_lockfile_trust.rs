@@ -7,11 +7,18 @@ use std::{
 
 use crate::lockfile::LockfilePackage;
 
-pub(super) fn assert_no_newer(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeTrust {
+    Trusted,
+    NewerLinkedFolder,
+    Broken,
+}
+
+pub(super) fn tree_trust(
     cwd: &Path,
     old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
     deadline: SystemTime,
-) -> bool {
+) -> TreeTrust {
     let keys: BTreeSet<&str> = old.keys().map(AsRef::as_ref).collect();
     let links: BTreeSet<&str> = old
         .iter()
@@ -24,10 +31,11 @@ pub(super) fn assert_no_newer(
         links: &links,
         deadline,
         seen: BTreeSet::new(),
+        newer_linked_folder: false,
     };
     walk.seen.insert(String::new());
     if !walk.visit("node_modules") {
-        return false;
+        return TreeTrust::Broken;
     }
 
     let link_targets: BTreeSet<String> = old
@@ -39,7 +47,7 @@ pub(super) fn assert_no_newer(
     let mut extra: BTreeSet<&str> = BTreeSet::new();
     for loc in &keys {
         if loc.contains("/.store/") {
-            return false;
+            return TreeTrust::Broken;
         }
         let root = loc.find("/node_modules/").map_or(*loc, |i| &loc[..i]);
         if !root.is_empty()
@@ -51,10 +59,17 @@ pub(super) fn assert_no_newer(
     }
     for rel in extra {
         if !walk.visit(rel) {
-            return false;
+            return TreeTrust::Broken;
         }
     }
-    keys.iter().all(|loc| walk.seen.contains(*loc))
+    if !keys.iter().all(|loc| walk.seen.contains(*loc)) {
+        return TreeTrust::Broken;
+    }
+    if walk.newer_linked_folder {
+        TreeTrust::NewerLinkedFolder
+    } else {
+        TreeTrust::Trusted
+    }
 }
 
 struct NoNewerWalk<'k> {
@@ -63,6 +78,7 @@ struct NoNewerWalk<'k> {
     links: &'k BTreeSet<&'k str>,
     deadline: SystemTime,
     seen: BTreeSet<String>,
+    newer_linked_folder: bool,
 }
 
 impl NoNewerWalk<'_> {
@@ -76,7 +92,10 @@ impl NoNewerWalk<'_> {
             return false;
         }
         if !meta.modified().is_ok_and(|mtime| mtime <= self.deadline) {
-            return false;
+            if rel.split('/').any(|seg| seg == "node_modules") {
+                return false;
+            }
+            self.newer_linked_folder = true;
         }
         let base = rel.rsplit('/').next().unwrap_or(rel);
         let is_nm = base == "node_modules";

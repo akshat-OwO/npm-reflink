@@ -8,9 +8,8 @@ use crate::{
         isolation::isolate_hardlinked_packages,
         materializer::PackageMaterializer,
         noop::{
-            build_noop_or_fallback, has_existing_tree_to_reconcile, link_noop_bins,
-            project_has_any_scripts, restore_skipped_parent_dirs, root_has_project_scripts,
-            sync_noop_hidden_lockfile,
+            NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
+            project_has_any_scripts, publish_noop, root_has_project_scripts,
         },
         options::{FastPathOptions, PhaseTimings, debug_log},
         preflight::{can_commit_plan_safely, post_resolve_noop_declines},
@@ -159,17 +158,15 @@ pub(crate) fn revalidate_under_lock(
                     false,
                 );
             }
-            link_noop_bins(&opts.cwd, &mut res, materializer.umask(), opts.debug)?;
-            restore_skipped_parent_dirs(&opts.cwd, plan, materializer.umask())?;
-            if !sync_noop_hidden_lockfile(
-                &opts.cwd,
+            if !publish_noop(
+                opts,
                 lockfile_raw,
                 plan,
                 manifests,
+                materializer,
+                noop_tree,
+                NoopLock::NotNeeded,
                 &mut res,
-                materializer.umask(),
-                opts.post_resolve(),
-                noop_tree.entries,
             )? {
                 let elapsed = total_start.elapsed();
                 if opts.debug {
