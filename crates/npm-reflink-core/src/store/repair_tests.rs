@@ -322,9 +322,14 @@ fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_w
 
 #[test]
 fn migrating_an_entry_carries_its_record_over_damage_included() {
-    for damaged in [false, true] {
+    for (damaged, filed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("damaged={damaged}, filed before the copy={filed}");
         let dir = TempDir::new().unwrap();
-        let entry = ingest(&open(&dir, EntryKind::ReadOnly), &INTEGRITY);
+        let original = open(&dir, EntryKind::ReadOnly);
+        let entry = original.ingest_with(&INTEGRITY, fill).unwrap();
+        if filed {
+            original.file_new_records().unwrap();
+        }
         #[cfg(unix)]
         if damaged {
             make_writable(&entry.path().join("lib"));
@@ -336,7 +341,7 @@ fn migrating_an_entry_carries_its_record_over_damage_included() {
         assert_eq!(
             after_check(&dir, EntryKind::Writable),
             sound,
-            "damaged={damaged}: neither the copy nor its damaged original survives"
+            "{case}: neither the copy nor its damaged original survives"
         );
     }
 }

@@ -48,6 +48,11 @@ impl Store {
             path: record_path.clone(),
             source,
         };
+        if kind == EntryKind::Writable && self.entry_record(integrity, kind) == RecordState::Absent
+        {
+            self.record_like_the_original(integrity)
+                .map_err(record_err)?;
+        }
         let identity = fs_identity(&entry.path);
         let damage = match self.entry_record(integrity, kind) {
             RecordState::Absent => return self.record_unrecorded(&entry, used, unpack),

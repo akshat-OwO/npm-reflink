@@ -38,9 +38,22 @@ pub(super) struct OwingInstall {
     npm: Option<NpmProcess>,
     pub(super) project: OsString,
     pub(super) cacache_dir: OsString,
+    other_cacache_dirs: BTreeSet<OsString>,
 }
 
 impl OwingInstall {
+    pub(super) fn cacache_dirs(&self) -> impl Iterator<Item = &OsString> {
+        std::iter::once(&self.cacache_dir).chain(&self.other_cacache_dirs)
+    }
+
+    fn take_over(&mut self, earlier: Self) {
+        self.since = self.since.min(earlier.since);
+        self.started = self.started.min(earlier.started);
+        self.other_cacache_dirs.extend(earlier.other_cacache_dirs);
+        self.other_cacache_dirs.insert(earlier.cacache_dir);
+        self.other_cacache_dirs.remove(&self.cacache_dir);
+    }
+
     pub(super) fn npm_is_running(
         &self,
         now: SystemTime,
@@ -125,16 +138,11 @@ impl OwedList {
                 install: latest.install,
                 sha1: latest.sha1.or(earlier.sha1),
             };
-            let Some((since, started)) = self
-                .installs
-                .get(earlier.install)
-                .map(|install| (install.since, install.started))
-            else {
-                continue;
-            };
-            if let Some(install) = self.installs.get_mut(latest.install) {
-                install.since = install.since.min(since);
-                install.started = install.started.min(started);
+            let replaced = self.installs.get(earlier.install).cloned();
+            if let (Some(install), Some(replaced)) =
+                (self.installs.get_mut(latest.install), replaced)
+            {
+                install.take_over(replaced);
             }
         }
     }
@@ -340,6 +348,7 @@ impl UsedEntries {
                 npm: install.npm.cloned(),
                 project: install.project.as_os_str().to_owned(),
                 cacache_dir: std::path::absolute(&self.cacache_dir)?.into_os_string(),
+                other_cacache_dirs: BTreeSet::new(),
             }],
             entries: self
                 .entries

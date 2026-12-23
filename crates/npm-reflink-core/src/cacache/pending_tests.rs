@@ -169,6 +169,25 @@ fn a_tarball_npm_keeps_under_its_sha1_proves_an_entry_wrong() {
 }
 
 #[test]
+fn the_tarball_is_found_in_any_cache_an_owing_install_used() {
+    let mut installed = Installed::new();
+    let (&(kind, integrity), _) = installed.used.entries.first_key_value().unwrap();
+    installed.env.store.file_new_records().unwrap();
+    fs::remove_file(installed.env.store.entry_record_path(&integrity, kind)).unwrap();
+    installed.damage();
+    installed.owe("/cached", None);
+    for project in ["/other", "/another"] {
+        installed.used.cacache_dir = installed.env.store.root().join(project.trim_matches('/'));
+        installed.owe(project, None);
+        installed.merge();
+    }
+
+    check_pending(&installed.env.store, once_idle_for(Duration::ZERO)).unwrap();
+
+    assert!(installed.is_sound(), "the damage was adopted");
+}
+
+#[test]
 fn unreadable_lists_are_deleted_and_do_not_stop_the_others() {
     let installed = Installed::new();
     installed.damage();

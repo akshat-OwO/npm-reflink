@@ -80,10 +80,15 @@ fn work_off(
 
 fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) {
     store.begin_check();
-    let bridges: Vec<CacacheBridge> = list
+    let caches: Vec<Vec<CacacheBridge>> = list
         .installs
         .iter()
-        .map(|install| CacacheBridge::new(store.clone(), &install.cacache_dir))
+        .map(|install| {
+            install
+                .cacache_dirs()
+                .map(|dir| CacacheBridge::new(store.clone(), dir))
+                .collect()
+        })
         .collect();
     let mut least_recent_first: Vec<_> = list
         .entries
@@ -92,8 +97,8 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
         .collect();
     least_recent_first.sort_by_key(|(checked, key, _)| (*checked, **key));
     for (_, (kind, integrity), owed) in least_recent_first {
-        let (Some(install), Some(bridge)) =
-            (list.installs.get(owed.install), bridges.get(owed.install))
+        let (Some(install), Some(caches)) =
+            (list.installs.get(owed.install), caches.get(owed.install))
         else {
             continue;
         };
@@ -102,9 +107,15 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
             before: install.finished,
         };
         let checked = store.check_entry(integrity, *kind, &used, &|staging, hashes| {
-            bridge
-                .unpack_cached(*integrity, owed.sha1, staging, hashes)
-                .map_err(io::Error::other)
+            for bridge in caches {
+                if bridge
+                    .unpack_cached(*integrity, owed.sha1, staging, hashes)
+                    .map_err(io::Error::other)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         });
         if !store.has_check_lock() {
             return;
