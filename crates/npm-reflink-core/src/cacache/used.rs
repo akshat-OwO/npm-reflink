@@ -56,7 +56,6 @@ fn work_off(
     let merge = || pending.merge(|key| store.has_entry(key), wait.is_running);
     store.make_record_folders()?;
     pending.resume();
-    merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
     while !pending.installs().is_empty() {
         quiet.borrow_mut().wait()?;
