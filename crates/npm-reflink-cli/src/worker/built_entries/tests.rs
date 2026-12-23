@@ -21,7 +21,14 @@ const DEPENDENCY: u8 = 2;
 struct Fixture {
     dir: TempDir,
     service: ExtractService<Materializer>,
-    nested: bool,
+    layout: Layout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Layout {
+    Hoisted,
+    Nested,
+    Bundled,
 }
 
 struct Project {
@@ -66,7 +73,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 impl Fixture {
-    fn new(nested: bool) -> Self {
+    fn new(layout: Layout) -> Self {
         let dir = TempDir::new().unwrap();
         let store = Store::new(dir.path().join("store"));
         for (seed, write) in [
@@ -75,7 +82,11 @@ impl Fixture {
         ] {
             store
                 .ingest_with(&sri(seed), |staging| {
-                    write(staging);
+                    if seed == DEPENDENCY && layout == Layout::Bundled {
+                        write(&staging.join("node_modules/dep"));
+                    } else {
+                        write(staging);
+                    }
                     Ok(())
                 })
                 .unwrap();
@@ -89,7 +100,7 @@ impl Fixture {
         Self {
             dir,
             service,
-            nested,
+            layout,
         }
     }
 
@@ -97,10 +108,10 @@ impl Fixture {
         let node_modules = self.dir.path().join(name).join("node_modules");
         let package = node_modules.join("pkg");
         write_package(&package);
-        let dependency = if self.nested {
-            package.join("node_modules/dep")
-        } else {
-            node_modules.join("dep")
+        let dependency = match self.layout {
+            Layout::Hoisted => node_modules.join("dep"),
+            Layout::Nested => package.join("node_modules/dep"),
+            Layout::Bundled => node_modules.join("bundler/node_modules/dep"),
         };
         write_dependency(&dependency);
         Project {
@@ -116,7 +127,7 @@ impl Fixture {
             "umask": 0o022,
             "src": project.package,
             "dest": project.package,
-            "nodeModules": if self.nested { vec!["dep"] } else { Vec::new() },
+            "nodeModules": if self.layout == Layout::Nested { vec!["dep"] } else { Vec::new() },
             "key": {
                 "integrity": sri(PACKAGE).to_sri(),
                 "subtree": "a".repeat(64),
@@ -137,6 +148,9 @@ impl Fixture {
                 "dir": project.dependency,
                 "integrity": sri(DEPENDENCY).to_sri(),
             }]);
+            if self.layout == Layout::Bundled {
+                request["dependencies"][0]["bundlePath"] = json!("node_modules/dep");
+            }
         }
         request
     }
@@ -159,8 +173,8 @@ impl Fixture {
 
 #[test]
 fn a_link_to_a_dependency_is_restored_or_missed_whole() {
-    for nested in [false, true] {
-        let fixture = Fixture::new(nested);
+    for layout in [Layout::Hoisted, Layout::Nested, Layout::Bundled] {
+        let fixture = Fixture::new(layout);
         let built = fixture.project("built");
         link(
             &built.dependency.join("bin/tool"),
@@ -169,7 +183,7 @@ fn a_link_to_a_dependency_is_restored_or_missed_whole() {
         assert_eq!(fixture.save(&built, true), "saved");
 
         let restored = fixture.project("restored");
-        assert_eq!(fixture.restore(&restored, true), "hit", "nested {nested}");
+        assert_eq!(fixture.restore(&restored, true), "hit", "{layout:?}");
         assert!(same_file(
             &restored.package.join("bin/run"),
             &restored.dependency.join("bin/tool")
@@ -179,7 +193,14 @@ fn a_link_to_a_dependency_is_restored_or_missed_whole() {
             .flatten()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(left, if nested { vec!["dep"] } else { Vec::new() });
+        assert_eq!(
+            left,
+            if layout == Layout::Nested {
+                vec!["dep"]
+            } else {
+                Vec::new()
+            }
+        );
 
         assert_eq!(
             fixture.restore(&fixture.project("older-release"), false),
@@ -212,7 +233,7 @@ fn a_link_to_a_dependency_is_restored_or_missed_whole() {
 
 #[test]
 fn a_link_to_a_changed_dependency_file_is_not_saved() {
-    let fixture = Fixture::new(false);
+    let fixture = Fixture::new(Layout::Hoisted);
     let built = fixture.project("built");
     let tool = built.dependency.join("bin/tool");
     write_file(&tool, "edited tool", 0o755);
@@ -248,7 +269,7 @@ fn only_an_older_entry_that_lost_a_link_misses() {
         ),
     ];
     for (case, build, lost) in cases {
-        let fixture = Fixture::new(false);
+        let fixture = Fixture::new(Layout::Hoisted);
         let built = fixture.project("built");
         build(&built);
         assert_eq!(fixture.save(&built, false), "saved", "{case}");

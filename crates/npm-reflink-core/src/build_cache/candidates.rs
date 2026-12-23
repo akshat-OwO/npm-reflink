@@ -84,18 +84,37 @@ pub fn plan_build_candidates(
             dependencies: direct
                 .into_iter()
                 .filter(|(_, target)| !runs.contains(target))
-                .filter_map(|(name, target)| match &nodes.get(target)?.kind {
-                    PlannedNodeKind::Package { integrity, .. } => Some(BuildDependency {
+                .filter_map(|(name, target)| {
+                    let (integrity, bundle_path) = published_in(target, &nodes)?;
+                    Some(BuildDependency {
                         name: name.to_owned(),
                         location: target.to_owned(),
-                        integrity: integrity.clone(),
-                    }),
-                    _ => None,
+                        integrity: integrity.to_owned(),
+                        bundle_path: bundle_path.map(str::to_owned),
+                    })
                 })
                 .collect(),
         });
     }
     candidates
+}
+
+fn published_in<'n>(
+    path: &'n str,
+    nodes: &BTreeMap<&str, &'n PlannedNode>,
+) -> Option<(&'n str, Option<&'n str>)> {
+    match &nodes.get(path)?.kind {
+        PlannedNodeKind::Package { integrity, .. } => Some((integrity, None)),
+        PlannedNodeKind::Bundled { bundler, .. } => {
+            let PlannedNodeKind::Package { integrity, .. } = &nodes.get(bundler.as_str())?.kind
+            else {
+                return None;
+            };
+            let rel = path.strip_prefix(bundler.as_str())?.strip_prefix('/')?;
+            Some((integrity, Some(rel)))
+        }
+        PlannedNodeKind::Link { .. } | PlannedNodeKind::Git { .. } => None,
+    }
 }
 
 type DirectDependencies<'a> = Vec<(&'a str, &'a str)>;
@@ -115,17 +134,9 @@ fn subtree_digest<'a>(
     let mut next = 0;
     while let Some(&path) = order.get(next) {
         next += 1;
-        let content_id: Value = match &nodes.get(path)?.kind {
-            PlannedNodeKind::Package { integrity, .. } => Value::String(integrity.clone()),
-            PlannedNodeKind::Bundled { bundler, .. } => {
-                let PlannedNodeKind::Package { integrity, .. } = &nodes.get(bundler.as_str())?.kind
-                else {
-                    return None;
-                };
-                let rel = path.strip_prefix(bundler.as_str())?.strip_prefix('/')?;
-                json!(["bundled", integrity, rel])
-            }
-            PlannedNodeKind::Link { .. } | PlannedNodeKind::Git { .. } => return None,
+        let content_id: Value = match published_in(path, nodes)? {
+            (integrity, None) => Value::String(integrity.to_owned()),
+            (integrity, Some(rel)) => json!(["bundled", integrity, rel]),
         };
         let pkg = packages.get(plan.source_lockfile_path(path))?;
         let names: BTreeSet<&str> = pkg

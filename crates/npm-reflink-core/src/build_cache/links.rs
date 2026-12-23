@@ -7,6 +7,7 @@ pub struct InstalledDependency {
     pub name: String,
     pub dir: PathBuf,
     pub integrity: Integrity,
+    pub bundle_path: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +102,7 @@ fn matches_store_entry(
     let Some(entry) = store.lookup(&dependency.integrity) else {
         return false;
     };
-    let published = entry.path().join(path);
+    let published = entry.path().join(&dependency.bundle_path).join(path);
     let Ok(meta) = fs::symlink_metadata(&published) else {
         return false;
     };

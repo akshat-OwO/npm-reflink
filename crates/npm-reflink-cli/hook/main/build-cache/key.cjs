@@ -85,6 +85,7 @@ function createBuildCache({
         name: d.name,
         dir: path.resolve(where, d.location),
         integrity: d.integrity,
+        bundlePath: d.bundlePath,
       })),
       bins: Array.isArray(c.bins) ? c.bins.map((t) => path.resolve(where, c.location, t)) : [],
     }));

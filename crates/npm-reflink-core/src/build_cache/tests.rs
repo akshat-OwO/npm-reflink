@@ -567,7 +567,16 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
 
 #[test]
 fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
+    let bundled = PlannedNode {
+        kind: PlannedNodeKind::Bundled {
+            bundler: "node_modules/bundler".to_owned(),
+        },
+        ..node("node_modules/bundler/node_modules/inner", sri(7))
+    };
     let plan = plan(vec![
+        node("node_modules/bundler", sri(7)),
+        bundled,
+        node("node_modules/bundler/node_modules/placed", sri(8)),
         node("node_modules/built", sri(1)),
         node("node_modules/built/node_modules/nested", sri(2)),
         node("node_modules/hoisted", sri(3)),
@@ -584,9 +593,13 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
         ("node_modules/hoisted", &["transitive"], &[]),
         ("node_modules/scripted", &[], &[]),
         ("node_modules/transitive", &[], &[]),
+        ("node_modules/bundler", &["inner", "placed"], &[]),
+        ("node_modules/bundler/node_modules/inner", &[], &[]),
+        ("node_modules/bundler/node_modules/placed", &["inner"], &[]),
     ]);
     let scripts = [
         script("node_modules/built"),
+        script("node_modules/bundler/node_modules/placed"),
         script("node_modules/scripted"),
     ];
     let candidates =
@@ -595,6 +608,7 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
         name: name.to_owned(),
         location: location.to_owned(),
         integrity,
+        bundle_path: None,
     };
     assert_eq!(
         candidates[0].dependencies,
@@ -602,6 +616,13 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
             dependency("hoisted", "node_modules/hoisted", sri(3)),
             dependency("nested", "node_modules/built/node_modules/nested", sri(2)),
         ]
+    );
+    assert_eq!(
+        candidates[1].dependencies,
+        [BuildDependency {
+            bundle_path: Some("node_modules/inner".to_owned()),
+            ..dependency("inner", "node_modules/bundler/node_modules/inner", sri(7))
+        }]
     );
 }
 

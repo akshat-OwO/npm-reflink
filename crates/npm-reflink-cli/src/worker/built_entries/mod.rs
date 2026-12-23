@@ -134,6 +134,11 @@ fn parse_dependencies(request: &Value) -> Result<Vec<InstalledDependency>, Strin
                 name: name.to_owned(),
                 dir: absolute_path(dependency, "dir")?,
                 integrity: parse_integrity(dependency)?,
+                bundle_path: dependency
+                    .get("bundlePath")
+                    .and_then(Value::as_str)
+                    .map(Into::into)
+                    .unwrap_or_default(),
             })
         })
         .collect()

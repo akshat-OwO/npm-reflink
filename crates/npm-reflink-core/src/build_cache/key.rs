@@ -69,6 +69,8 @@ pub struct BuildDependency {
     pub name: String,
     pub location: String,
     pub integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
