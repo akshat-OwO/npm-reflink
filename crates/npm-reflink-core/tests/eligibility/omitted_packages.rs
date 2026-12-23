@@ -129,6 +129,34 @@ fn npm_11_6_1_installs_what_an_omitted_package_contains_without_listing_it() {
     }
 }
 
+fn npm_that_checks_engines(version: &str, skips_omitted: bool) -> (TempDir, NpmRuntime) {
+    let (install, runtime) = npm_runtime_with_version(version);
+    if skips_omitted {
+        let arborist = runtime
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/arborist");
+        fs::create_dir_all(&arborist).unwrap();
+        fs::write(
+            arborist.join("build-ideal-tree.js"),
+            "async #checkEngineAndPlatform () { if (!node.optional && !node.shouldOmit(omitSet)) {} }\n",
+        )
+        .unwrap();
+    }
+    (install, runtime)
+}
+
+fn warned_engines(plan: &Plan) -> BTreeSet<(&str, &str)> {
+    plan.engine_warnings
+        .iter()
+        .map(|warning| {
+            (
+                warning.id.as_deref().unwrap(),
+                warning.required_json.as_str(),
+            )
+        })
+        .collect()
+}
+
 #[test]
 fn npm_warns_about_the_engines_of_what_an_omitted_package_contains() {
     let dir = TempDir::new().unwrap();
@@ -153,18 +181,7 @@ fn npm_warns_about_the_engines_of_what_an_omitted_package_contains() {
         ("11.6.2", true, inside.to_vec()),
         ("12.2.3", true, Vec::new()),
     ] {
-        let (_install, runtime) = npm_runtime_with_version(npm);
-        if skips_omitted {
-            let arborist = runtime
-                .npm_dir
-                .join("node_modules/@npmcli/arborist/lib/arborist");
-            fs::create_dir_all(&arborist).unwrap();
-            fs::write(
-                arborist.join("build-ideal-tree.js"),
-                "async #checkEngineAndPlatform () { if (!node.optional && !node.shouldOmit(omitSet)) {} }\n",
-            )
-            .unwrap();
-        }
+        let (_install, runtime) = npm_that_checks_engines(npm, skips_omitted);
         let args = ["ci", "--omit=dev"];
         let Eligibility::Eligible(plan) = eval_dir_rt(
             dir.path(),
@@ -175,16 +192,46 @@ fn npm_warns_about_the_engines_of_what_an_omitted_package_contains() {
         ) else {
             panic!("npm {npm}: expected eligible")
         };
-        let warned: BTreeSet<(&str, &str)> = plan
-            .engine_warnings
-            .iter()
-            .map(|warning| {
-                (
-                    warning.id.as_deref().unwrap(),
-                    warning.required_json.as_str(),
-                )
-            })
-            .collect();
+        let warned = warned_engines(&plan);
         assert_eq!(warned, expected.into_iter().collect(), "npm {npm}");
+    }
+}
+
+#[test]
+fn npm_checks_the_engines_of_an_omitted_folder_outside_node_modules() {
+    let dir = TempDir::new().unwrap();
+    write_project(dir.path(), "dev", "devDependencies", true);
+    let engines = json!({"node": ">=97"});
+    let path = dir.path().join("package-lock.json");
+    let mut lockfile = j(&fs::read_to_string(&path).unwrap());
+    lockfile["packages"]["linked"]["engines"] = engines.clone();
+    write_json(&path, &lockfile);
+    let path = dir.path().join("linked/package.json");
+    let mut linked = j(&fs::read_to_string(&path).unwrap());
+    linked["engines"] = engines;
+    write_json(&path, &linked);
+    for (npm, skips_omitted) in [("10.9.11", false), ("11.6.2", true), ("12.2.3", true)] {
+        let (_install, runtime) = npm_that_checks_engines(npm, skips_omitted);
+        let evaluate = |args: &[&str]| {
+            eval_dir_rt(
+                dir.path(),
+                args,
+                linux_glibc(),
+                &empty_env(),
+                Some(&runtime),
+            )
+        };
+        let Eligibility::Eligible(plan) = evaluate(&["ci", "--omit=dev"]) else {
+            panic!("npm {npm}: expected eligible")
+        };
+        let expected = BTreeSet::from([("linked@1.0.0", r#"{"node":">=97"}"#)]);
+        assert_eq!(warned_engines(&plan), expected, "npm {npm}");
+        assert!(
+            matches!(
+                evaluate(&["ci", "--omit=dev", "--engine-strict"]),
+                Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { .. })
+            ),
+            "npm {npm}"
+        );
     }
 }

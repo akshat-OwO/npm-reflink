@@ -170,6 +170,40 @@ fn an_unchanged_bundle_gets_its_flags_from_the_installed_tree() {
 }
 
 #[test]
+fn an_unchanged_bundle_is_extraneous_when_only_a_skipped_package_needs_it() {
+    let root = json!({"name": "project", "dependencies": {"needs": "1.0.0"}});
+    let packages = json!({
+        "": root,
+        HOST: package("host", json!({
+            "optional": true, "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        })),
+        INNER: {"version": "1.0.0", "inBundle": true, "optional": true},
+        "node_modules/needs": package("needs", json!({"optionalDependencies": {"skipped": "1.0.0"}})),
+        "node_modules/skipped": package("skipped", json!({
+            "optional": true, "os": ["win32"], "optionalDependencies": {"host": "1.0.0"},
+        })),
+    });
+    let mut installed = packages.clone();
+    for missing in ["", "node_modules/skipped"] {
+        installed.as_object_mut().unwrap().remove(missing);
+    }
+    for (npm, expected) in [
+        (NPM_10, "extraneous"),
+        ("11.2.0", "extraneous"),
+        ("11.6.1", "optional"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "package.json", &root);
+        for (file, lockfile) in
+            saved_by_install(dir.path(), npm, [packages.clone(), installed.clone()])
+        {
+            assert_eq!(flags(&lockfile, INNER), [expected], "npm {npm}, {file}");
+            assert_eq!(flags(&lockfile, HOST), ["optional"], "npm {npm}, {file}");
+        }
+    }
+}
+
+#[test]
 fn an_unchanged_bundle_leaves_the_flags_of_its_bundler() {
     let case = Case {
         label: "npm 11.6.2 marks each target of a peer dependency",
@@ -345,6 +379,19 @@ fn flags(lockfile: &Value, loc: &str) -> Vec<String> {
         .collect()
 }
 
+fn package(name: &str, extra: Value) -> Value {
+    let mut entry = json!({
+        "version": "1.0.0",
+        "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+    });
+    entry
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    entry
+}
+
 fn saved_lockfiles(
     case: &Case,
     npm: &str,
@@ -354,18 +401,6 @@ fn saved_lockfiles(
     let dir = dir.path();
     let mut root = case.root.clone();
     root["name"] = json!("project");
-    let package = |name: &str, extra: Value| {
-        let mut entry = json!({
-            "version": "1.0.0",
-            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
-            "integrity": format!("sha512-{}==", "A".repeat(86)),
-        });
-        entry
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        entry
-    };
     let host = package(
         "host",
         json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}}),
@@ -392,6 +427,14 @@ fn saved_lockfiles(
             .unwrap()
             .remove("node_modules/peers");
     }
+    saved_by_install(dir, npm, [packages, installed])
+}
+
+fn saved_by_install(
+    dir: &Path,
+    npm: &str,
+    [packages, installed]: [Value; 2],
+) -> [(&'static str, Value); 3] {
     let lock = |packages| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
     write(dir, "package-lock.json", &lock(packages));
     write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
@@ -420,4 +463,51 @@ fn saved_lockfiles(
         (HIDDEN_LOCKFILE_REL, serde_json::from_str(&hidden).unwrap()),
         ("what the hook puts on npm's tree", hook),
     ]
+}
+
+#[test]
+fn a_folder_outside_node_modules_is_walked_in_the_order_of_its_package_json() {
+    let child = |version: &str| with_fields(entry("child", json!({})), json!({"version": version}));
+    let needs = json!({"peerDependencies": {"host": "*"}});
+    let workspace = json!({"dependencies": {"child": "2.0.0"}, "workspaces": ["folders/*"]});
+    let link = json!({"dependencies": {"child": "2.0.0", "own": "file:folders/own"}});
+    for (kind, root) in [("workspace", workspace), ("linked folder", link)] {
+        let in_two_sections =
+            json!({"name": "project", "version": "1.0.0", "devDependencies": {"child": "2.0.0"}});
+        let root = with_fields(in_two_sections, root);
+        for (section, flags) in [
+            ("dependencies", &[][..]),
+            ("optionalDependencies", &["optional"][..]),
+        ] {
+            let sorted = json!({"name": "own", "version": "1.0.0", section: {"@one/needs": "1.0.0", "host": "1.0.0"}});
+            let lock = json!({
+                "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": {
+                    "": root,
+                    "folders/own": sorted,
+                    "node_modules/@one/needs": with_flags(entry("@one/needs", needs.clone()), flags),
+                    "node_modules/child": with_flags(child("2.0.0"), &["dev"]),
+                    HOST: with_flags(entry("host", json!({"dependencies": {"child": "1.0.0"}})), flags),
+                    "node_modules/host/node_modules/child": with_flags(child("1.0.0"), flags),
+                    "node_modules/own": {"resolved": "folders/own", "link": true},
+                },
+            });
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), "package.json", &root);
+            write(dir.path(), "package-lock.json", &lock);
+            write(dir.path(), "folders/own/package.json", &sorted);
+            let manifest = format!(
+                r#"{{"name":"own","version":"1.0.0","{section}":{{"host":"1.0.0","@one/needs":"1.0.0"}}}}"#
+            );
+            fs::write(dir.path().join("folders/own/package.json"), manifest).unwrap();
+            for command in ["install", "ci"] {
+                for npm in [NPM_10, "11.6.1", NPM_11_6_2, NPM_12] {
+                    let plan = planned(dir.path(), npm, command);
+                    let label = format!("npm {npm} {command}, {kind}, {section}");
+                    assert!(plan.recomputed.is_empty(), "{label}: {:?}", plan.recomputed);
+                    assert!(plan.nodes.iter().any(|node| node.path == HOST), "{label}");
+                }
+            }
+        }
+    }
 }

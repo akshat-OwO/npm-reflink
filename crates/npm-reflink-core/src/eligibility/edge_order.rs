@@ -97,6 +97,7 @@ pub(super) fn workspace_names_in_npm_order<'a>(
 }
 
 pub(super) struct EdgeNames<'a> {
+    pub(super) cwd: Option<&'a Path>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) legacy_peer_deps: bool,
@@ -105,11 +106,21 @@ pub(super) struct EdgeNames<'a> {
 impl<'a> EdgeNames<'a> {
     pub(super) fn of(&self, loc: &str, entry: &'a LockfilePackage<'a>) -> Vec<&'a str> {
         let legacy_peer_deps = self.legacy_peer_deps;
-        if !loc.is_empty() {
-            let is_top = is_top_node(loc, self.workspace_paths);
-            return DeclaredDependencies::of_entry(entry, is_top, legacy_peer_deps)
+        if let Some(workspace) = self.manifests.workspaces.get(loc) {
+            return DeclaredDependencies::of_manifest(workspace, legacy_peer_deps)
                 .in_edge_order()
                 .collect();
+        }
+        if !loc.is_empty() {
+            let is_top = is_top_node(loc, self.workspace_paths);
+            let mut names: Vec<&str> =
+                DeclaredDependencies::of_entry(entry, is_top, legacy_peer_deps)
+                    .in_edge_order()
+                    .collect();
+            if names.len() > 1 && !is_inside_node_modules(loc) {
+                self.sort_as_in_linked_folder(loc, &mut names);
+            }
+            return names;
         }
         let mut names = workspace_names_in_npm_order(self.manifests, self.workspace_paths);
         let declared: Vec<&str> =
@@ -119,5 +130,22 @@ impl<'a> EdgeNames<'a> {
                 .collect();
         names.extend(declared);
         names
+    }
+
+    fn sort_as_in_linked_folder(&self, folder: &str, names: &mut [&str]) {
+        let Some(path) = self.cwd.map(|cwd| cwd.join(folder).join("package.json")) else {
+            return;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(manifest) = Manifest::parse_with_path(&raw, &path) else {
+            return;
+        };
+        let written: Vec<&str> =
+            DeclaredDependencies::of_manifest(&manifest, self.legacy_peer_deps)
+                .in_edge_order()
+                .collect();
+        names.sort_by_key(|name| written.iter().position(|other| other == name));
     }
 }
