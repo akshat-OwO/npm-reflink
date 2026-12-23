@@ -112,20 +112,21 @@ function postResolveBundlers(tree) {
 
 const POST_RESOLVE_FLAGS = ['extraneous', 'dev', 'optional', 'devOptional', 'peer'];
 
-function postResolveReadBundles({ bundlers, result, hiddenText, calcDepFlags }) {
+function postResolveRecorded(node) {
+  const flags = POST_RESOLVE_FLAGS.filter((flag) => node[flag]);
+  const written = node.extraneous
+    ? ['extraneous']
+    : flags.filter((flag) => flag !== 'devOptional' || !(node.dev || node.optional));
+  return JSON.stringify([node.resolved || null, node.integrity || null, written]);
+}
+
+function postResolveReadBundles({ bundlers, result, installed, calcDepFlags }) {
   const placed = postResolvePlaced(result);
   const computed = (result && result.bundleFlags) || {};
-  let installed = null;
   let changed = false;
   for (const bundler of bundlers) {
     const children = postResolveBundledNodes(bundler);
-    const recorded = (node) =>
-      JSON.stringify([
-        node.resolved || null,
-        node.integrity || null,
-        ...POST_RESOLVE_FLAGS.map((flag) => Boolean(node[flag])),
-      ]);
-    const before = children.map(recorded);
+    const before = children.map(postResolveRecorded);
     if (placed.has(postResolveLocation(bundler))) {
       for (const node of children) {
         node.resolved = null;
@@ -136,7 +137,6 @@ function postResolveReadBundles({ bundlers, result, hiddenText, calcDepFlags }) 
       }
       calcDepFlags(bundler, false);
     } else {
-      installed ??= JSON.parse(hiddenText || '{}').packages || {};
       for (const node of children) {
         const entry = installed[postResolveLocation(node)];
         if (!entry) {
@@ -151,7 +151,7 @@ function postResolveReadBundles({ bundlers, result, hiddenText, calcDepFlags }) 
         node.devOptional ||= node.dev || node.optional;
       }
     }
-    changed ||= children.some((node, i) => recorded(node) !== before[i]);
+    changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);
   }
   return changed;
 }

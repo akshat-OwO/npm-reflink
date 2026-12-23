@@ -40,7 +40,9 @@ async function tryPostResolve(x, r, arb, options) {
   }
 
   const hiddenText = await readHiddenLockfile(fs, path, arb.path);
-  if (hiddenText === null || !hiddenLockfileLoadsCleanly(hiddenText, arb.path, path)) {
+  const installed =
+    hiddenText === null ? null : cleanHiddenLockfilePackages(hiddenText, arb.path, path);
+  if (installed === null) {
     return decline("Hidden Lockfile needs npm's loader");
   }
   const tree = await arb.buildIdealTree({ ...options, complete: false });
@@ -203,7 +205,7 @@ async function tryPostResolve(x, r, arb, options) {
     postResolveReadBundles({
       bundlers: bundlers.loaded,
       result,
-      hiddenText,
+      installed,
       calcDepFlags: require(path.join(arboristLib, 'calc-dep-flags.js')),
     });
   let bundlesLoaded = 0;
