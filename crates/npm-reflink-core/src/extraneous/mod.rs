@@ -193,10 +193,16 @@ pub(crate) fn pruned_locations<'a>(
     legacy_peer_deps: bool,
     rules: &[PeerOptionalRule],
 ) -> Result<Unplanned<'a>, (String, String)> {
-    let flagged = flagged(packages);
+    let mut flagged = flagged(packages);
     let orphans = orphaned(packages)?;
-    for &rule in rules {
-        let computed = computed_extraneous(packages, workspace_paths, legacy_peer_deps, rule);
+    let computed_by_rule: Vec<BTreeSet<&'a str>> = rules
+        .iter()
+        .map(|&rule| computed_extraneous(packages, workspace_paths, legacy_peer_deps, rule))
+        .collect();
+    flagged.retain(|loc| {
+        !packages[*loc].in_bundle || computed_by_rule.iter().any(|set| set.contains(loc))
+    });
+    for computed in &computed_by_rule {
         if let Some(&loc) = computed.symmetric_difference(&flagged).next() {
             let detail = if flagged.contains(loc) {
                 "npm finds a dependency on this entry, so it keeps it and clears the flag"

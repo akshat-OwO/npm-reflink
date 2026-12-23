@@ -29,6 +29,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) undepended: BTreeSet<String>,
     pub(crate) root_name: Option<String>,
     pub(crate) bundle_walk: Option<FlagWalk>,
+    pub(crate) forgets_skipped: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
     pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
@@ -106,6 +107,12 @@ impl RecomputedFields {
             self.changed_by_loading.retain(|loc, _| kept(loc));
         }
         self
+    }
+
+    pub(crate) fn add_bundled(&mut self, replanned: Self) {
+        self.flags.extend(replanned.flags);
+        self.normalized.extend(replanned.normalized);
+        self.drops_libc |= replanned.drops_libc;
     }
 
     pub(crate) fn is_empty(&self) -> bool {

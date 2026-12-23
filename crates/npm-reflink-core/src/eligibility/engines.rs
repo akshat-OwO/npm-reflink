@@ -53,7 +53,7 @@ pub(super) fn collect_engine_warnings(
     let mut hits: Vec<Hit<'_>> = Vec::new();
     let mut skips_omitted: Option<bool> = None;
     let mut is_omitted = |loc: &str| {
-        scan.omission.is_by_flags(loc)
+        scan.omission.exempts_from_engine_checks(loc)
             && *skips_omitted.get_or_insert_with(|| config.skips_omitted_engine_checks())
     };
 

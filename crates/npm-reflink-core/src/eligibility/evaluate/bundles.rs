@@ -94,7 +94,7 @@ pub(super) fn index_bundles<'a>(
         if loc_str.is_empty() || workspace_paths.contains(loc_str) || !entry.in_bundle {
             continue;
         }
-        if entry.extraneous || inert.contains(loc_str) || omission.contains(loc_str) {
+        if inert.contains(loc_str) || omission.contains(loc_str) {
             continue;
         }
         if entry.link {

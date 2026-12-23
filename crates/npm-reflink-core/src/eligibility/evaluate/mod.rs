@@ -197,6 +197,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
     let edge_names = EdgeNames {
+        cwd,
         manifests,
         workspace_paths: &workspace_paths,
         legacy_peer_deps: effective.legacy_peer_deps,
@@ -403,6 +404,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         config,
     )
     .without(&optional_peers);
+    recomputed.forgets_skipped = loads_bundles && forgets_skipped(config, &skip_inputs, &inert);
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }
