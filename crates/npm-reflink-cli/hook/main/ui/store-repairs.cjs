@@ -1,13 +1,47 @@
 const storeRepairs = { seen: new Set(), pending: [], awaitingNpm: false };
 
-function storeRepairMessage(repair) {
-  const what = repair.package || repair.integrity;
-  const message = `discarded a damaged Package Store copy of ${what}: ${repair.damage}`;
+const MOST_REPAIRS_WARNED_ONE_BY_ONE = 3;
+
+function storeRepairToWarn({ package: name, integrity, damage, project }) {
   const parsed = parseNpmCommand(process.argv.slice(2));
-  const reinstalls = parsed && parsed.command === 'ci' && repair.project === process.cwd();
-  return reinstalls || typeof repair.project !== 'string'
-    ? message
-    : `${message}. The last install in ${repair.project} used it, so run \`npm ci\` there`;
+  const reinstalls = parsed && parsed.command === 'ci' && project === process.cwd();
+  return {
+    what: name || integrity,
+    damage,
+    project: reinstalls || typeof project !== 'string' ? null : project,
+  };
+}
+
+function storeRepairMessages(repairs) {
+  if (repairs.length > MOST_REPAIRS_WARNED_ONE_BY_ONE) {
+    return [manyStoreRepairsMessage(repairs)];
+  }
+  return repairs.map(({ what, damage, project }) => {
+    const message = `discarded a damaged Package Store copy of ${what}: ${damage}`;
+    return project === null
+      ? message
+      : `${message}. The last install in ${project} used it, so run \`npm ci\` there`;
+  });
+}
+
+function manyStoreRepairsMessage(repairs) {
+  const path = require('node:path');
+  const named = repairs.slice(0, MOST_REPAIRS_WARNED_ONE_BY_ONE).map(({ what }) => what);
+  const more = repairs.length - named.length;
+  const sentences = [
+    `discarded damaged Package Store copies of ${named.join(', ')} and ${more} more`,
+  ];
+  const projects = [...new Set(repairs.map(({ project }) => project).filter(Boolean))];
+  if (projects.length === 1) {
+    sentences.push(`The last install in ${projects[0]} used them, so run \`npm ci\` there`);
+  } else if (projects.length > 1) {
+    sentences.push(`Installs in ${projects.join(', ')} used them, so run \`npm ci\` in each`);
+  }
+  const store = storeRootOf(path);
+  if (store) {
+    sentences.push(`${path.join(store, 'v2', 'repairs')} lists them all`);
+  }
+  return sentences.join('. ');
 }
 
 function noteStoreRepairs(answer) {
@@ -24,7 +58,7 @@ function noteStoreRepairs(answer) {
       continue;
     }
     storeRepairs.seen.add(repair.integrity);
-    storeRepairs.pending.push(stripControl(storeRepairMessage(repair)));
+    storeRepairs.pending.push(storeRepairToWarn(repair));
   }
   if (storeRepairs.pending.length === 0) {
     return;
@@ -47,7 +81,7 @@ function noteStoreRepairs(answer) {
 }
 
 function flushStoreRepairs(warn) {
-  for (const message of storeRepairs.pending.splice(0)) {
-    warn(message);
+  for (const message of storeRepairMessages(storeRepairs.pending.splice(0))) {
+    warn(stripControl(message));
   }
 }

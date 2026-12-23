@@ -204,3 +204,72 @@ fn a_repair_warning_follows_npms_loglevel_and_never_reaches_stdout() {
         );
     }
 }
+
+#[test]
+fn many_repairs_make_one_warning_that_names_every_project() {
+    if !assert_npm_available() {
+        return;
+    }
+    let setup = Setup::new();
+    let version_dir = setup.store.path().join("v2");
+    fs::create_dir(&version_dir).unwrap();
+    let cases: [(usize, &str, &[&str], &str); 3] = [
+        (3, "1", &["/app"], ""),
+        (
+            4,
+            "0",
+            &["/app"],
+            "p0@1.0.0, p1@1.0.0, p2@1.0.0 and 1 more. The last install in /app used them, \
+             so run `npm ci` there. ",
+        ),
+        (
+            167,
+            "1",
+            &["/app", "/other"],
+            "p0@1.0.0, p1@1.0.0, p2@1.0.0 and 164 more. Installs in /app, /other used them, \
+             so run `npm ci` in each. ",
+        ),
+    ];
+    for (repairs, fast_path, projects, summary) in cases {
+        let notices: String = (0..repairs)
+            .zip(projects.iter().cycle())
+            .map(|(at, project)| {
+                let notice = serde_json::json!({
+                    "package": format!("p{at}@1.0.0"),
+                    "integrity": format!("sha512-{at}"),
+                    "damage": "`index.js` changed permissions",
+                    "project": project,
+                });
+                format!("{notice}\n")
+            })
+            .collect();
+        fs::write(version_dir.join("repair-notices"), notices).unwrap();
+        let out = setup
+            .ci(&[])
+            .env("NPM_REFLINK_FAST_PATH", fast_path)
+            .output()
+            .unwrap();
+        assert_ok(&out, &format!("{repairs} repairs"));
+        let stderr = stderr_str(&out);
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("npm warn npm-reflink discarded "))
+            .collect();
+        let expected: Vec<String> = if summary.is_empty() {
+            (0..repairs)
+                .map(|at| {
+                    format!(
+                        "a damaged Package Store copy of p{at}@1.0.0: `index.js` changed \
+                         permissions. The last install in /app used it, so run `npm ci` there"
+                    )
+                })
+                .collect()
+        } else {
+            vec![format!(
+                "damaged Package Store copies of {summary}{} lists them all",
+                version_dir.join("repairs").display()
+            )]
+        };
+        assert_eq!(warnings, expected, "{repairs} repairs: {stderr}");
+    }
+}
