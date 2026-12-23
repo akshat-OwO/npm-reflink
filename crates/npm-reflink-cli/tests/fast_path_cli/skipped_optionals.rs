@@ -2,11 +2,6 @@ use std::{io::Write as _, process::Stdio};
 
 use super::*;
 
-#[cfg(test)]
-fn tree_paths(project: &Path, tree: &str) -> Vec<String> {
-    snapshot_tree(&project.join(tree)).into_keys().collect()
-}
-
 #[test]
 fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
     let project = TempDir::new().unwrap();
