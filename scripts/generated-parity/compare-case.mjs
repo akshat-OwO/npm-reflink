@@ -36,7 +36,10 @@ export class CaseRunner {
     return lockfile;
   }
 
-  /** Every step on one side, on one checkout, from an empty npm cache and Package Store. */
+  /**
+   * Every step on one side, on one checkout, from an empty npm cache and Package Store. Ends early
+   * when npm deletes the project.
+   */
   async #play(testCase, lockfile, side, again = false) {
     const { sandbox } = this;
     const dir = again ? `${side.dir}-again` : side.dir;
@@ -53,6 +56,7 @@ export class CaseRunner {
           log: `${index + 1}.${dir}`,
         }),
       );
+      if (!fs.existsSync(sandbox.checkout)) break;
     }
     return runs;
   }
@@ -88,7 +92,7 @@ export class CaseRunner {
     };
     let repeated;
     const steps = [];
-    for (const [index, step] of testCase.steps.entries()) {
+    for (const [index, step] of testCase.steps.slice(0, Math.min(plain.length, reflink.length)).entries()) {
       const reason = inconclusive(plain[index], { plain: true });
       if (reason || plain[index].exit === 'timeout') {
         return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile };
