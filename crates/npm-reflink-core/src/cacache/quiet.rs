@@ -20,6 +20,7 @@ const MERGE_FROM: usize = 16;
 pub(super) enum QuietFor {
     Checks,
     Sync,
+    Shutdown,
 }
 
 pub(super) struct QuietStore {
@@ -51,6 +52,9 @@ impl QuietStore {
         }
         self.looked = Instant::now();
         self.store.ensure_not_being_deleted()?;
+        if (self.wait.is_shutting_down)() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if self.wait.idle.is_zero() {
             return Ok(());
         }
@@ -95,6 +99,9 @@ impl QuietStore {
                 )?;
             }
             self.last_use = self.store.last_use();
+            if (self.wait.is_shutting_down)() {
+                return Ok(QuietFor::Shutdown);
+            }
             let now = SystemTime::now();
             let owing = pending.installs();
             if owing

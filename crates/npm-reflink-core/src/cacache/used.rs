@@ -25,6 +25,7 @@ pub struct CheckWait {
     pub idle: Duration,
     pub idle_before_sync: Duration,
     pub is_running: fn(&NpmProcess) -> bool,
+    pub is_shutting_down: fn() -> bool,
 }
 
 pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError> {
@@ -42,7 +43,7 @@ pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError>
         let is_being_deleted = store.is_being_deleted();
         drop(watching);
         drop(lock);
-        if is_being_deleted {
+        if is_being_deleted || (wait.is_shutting_down)() {
             return Ok(());
         }
         checked.map_err(|source| StoreError::Lock {
@@ -77,6 +78,9 @@ fn work_off(
     {
         let quiet_for = quiet.borrow_mut().wait()?;
         store.ensure_not_being_deleted()?;
+        if quiet_for == QuietFor::Shutdown {
+            return sync(store, &quiet).map(drop);
+        }
         if quiet_for == QuietFor::Sync {
             match sync(store, &quiet)? {
                 SyncRound::Done => has_checked_doubt = false,
@@ -99,6 +103,9 @@ fn work_off(
         }
         drop(pausing);
         store.ensure_not_being_deleted()?;
+        if (wait.is_shutting_down)() {
+            continue;
+        }
         filed?;
         if list.is_some() {
             pending.settle()?;

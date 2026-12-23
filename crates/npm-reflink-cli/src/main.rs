@@ -10,6 +10,7 @@ mod plan;
 mod progress;
 mod publication;
 mod runtime_env;
+mod shutdown;
 mod stdio;
 mod trash;
 mod worker;

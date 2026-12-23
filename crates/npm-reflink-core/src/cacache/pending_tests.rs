@@ -30,6 +30,7 @@ const fn once_idle_for(idle: Duration) -> CheckWait {
         idle,
         idle_before_sync: idle,
         is_running: |_| false,
+        is_shutting_down: || false,
     }
 }
 
@@ -322,9 +323,8 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     let guard = install.read_guard().unwrap();
 
     let wait = CheckWait {
-        idle: IDLE,
-        idle_before_sync: IDLE,
         is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
+        ..once_idle_for(IDLE)
     };
     let check = check_in_background(store, wait);
     drop(guard);
@@ -609,5 +609,32 @@ fn a_check_after_a_reboot_settles_the_unsynced_entries_no_install_needed() {
             .flatten()
             .count();
         assert_eq!(left_over, 0, "{case}");
+    }
+}
+
+#[test]
+fn a_shutdown_ends_the_wait_and_confirms_what_was_added() {
+    static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+    let wait = CheckWait {
+        is_shutting_down: || SHUTTING_DOWN.load(Ordering::Relaxed),
+        ..once_idle_for(NEVER_IDLE)
+    };
+    for is_installing in [false, true] {
+        SHUTTING_DOWN.store(false, Ordering::Relaxed);
+        let installed = Installed::new();
+        let store = &installed.env.store;
+        installed.owe("/app", None);
+        let guard = store.read_guard().unwrap();
+        let guard = is_installing.then_some(guard);
+        let check = check_in_background(&Store::new(store.root()), wait);
+        let merged = [installed.pending_dir().join("merged")];
+        wait_until("the check to wait", || installed.pending_files() == merged);
+        assert!(store.has_unsynced_entries());
+        SHUTTING_DOWN.store(true, Ordering::Relaxed);
+        assert!(check.recv_timeout(DEADLINE).unwrap());
+        assert_eq!(store.has_unsynced_entries(), is_installing);
+        assert_eq!(installed.pending_files(), merged, "the check is still owed");
+        drop(guard);
     }
 }

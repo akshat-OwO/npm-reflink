@@ -14,7 +14,7 @@ use npm_reflink_core::{
 };
 use npm_reflink_fs::Materializer;
 
-use crate::{cli::CheckEntriesArgs, detached::detached_command, stdio::errln};
+use crate::{cli::CheckEntriesArgs, detached::detached_command, shutdown, stdio::errln};
 
 const TEST_WAIT_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
 const TEST_IDLE_ENV: &str = "NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS";
@@ -23,11 +23,13 @@ const IDLE_BEFORE_SYNC: Duration = Duration::from_secs(60);
 
 pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     npm_reflink_fs::run_in_background();
+    shutdown::watch();
     let store = Store::with_copier(&args.store_dir, Materializer::new());
     let wait = CheckWait {
         idle: idle_before(IDLE_BEFORE_CHECK),
         idle_before_sync: idle_before(IDLE_BEFORE_SYNC),
         is_running,
+        is_shutting_down: shutdown::has_begun,
     };
     match check_pending(&store, wait) {
         Ok(()) => ExitCode::SUCCESS,
