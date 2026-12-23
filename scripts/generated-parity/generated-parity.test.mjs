@@ -601,7 +601,6 @@ test('skips the damaged lockfile warning only for a tree with a bundle that npm 
   assert.deepEqual(known(run({}, warning), run({}), resolved)[0], [], 'no bundle');
   assert.deepEqual(known(run(bundled, warning), run(bundled), { ...resolved, status: 'done' })[0], [], 'npm did not resolve');
 });
-});
 
 test('every rule has a project that shows it, and names its docs section', () => {
   const rules = RULES.map(({ known: name }) => name);

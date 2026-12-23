@@ -49,8 +49,8 @@ impl<'a> Omission<'a> {
         self.by_flags.contains(loc) || self.inside_omitted.contains(loc)
     }
 
-    pub(super) fn is_by_flags(&self, loc: &str) -> bool {
-        self.by_flags.contains(loc)
+    pub(super) fn exempts_from_engine_checks(&self, loc: &str) -> bool {
+        self.by_flags.contains(loc) && is_inside_node_modules(loc)
     }
 }
 
