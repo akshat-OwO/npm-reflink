@@ -351,3 +351,62 @@ fn remote_https_tarballs_with_sha512_respect_allow_remote_and_guards() {
         );
     }
 }
+
+#[test]
+fn a_bundled_link_to_a_skipped_package_goes_to_npm_that_loses_the_package() {
+    let root = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "optionalDependencies": {"skipped": "*"},
+    });
+    let link = "node_modules/skipped/node_modules/bundler/node_modules/copy/node_modules/skipped";
+    let lock = |copy_needs: &str| {
+        json!({
+            "node_modules/leaf": reg_entry_extra("leaf", "1.0.0", j(r#"{"optional":true}"#)),
+            "node_modules/skipped": reg_entry_extra("skipped", "2.0.0", j(
+                r#"{"optional":true,"os":["!darwin"],"dependencies":{"bundler":"1.0.0","leaf":"1.0.0"}}"#,
+            )),
+            "node_modules/skipped/node_modules/bundler": reg_entry_extra("bundler", "1.0.0", j(
+                r#"{"optional":true,"dependencies":{"copy":"1.0.0"},"bundleDependencies":["copy"]}"#,
+            )),
+            "node_modules/skipped/node_modules/bundler/node_modules/copy": {
+                "version": "1.0.0",
+                "inBundle": true,
+                "optional": true,
+                "optionalDependencies": {"skipped": copy_needs},
+            },
+            "node_modules/skipped/node_modules/bundler/node_modules/skipped": {
+                "version": "1.0.0",
+                "inBundle": true,
+                "optional": true,
+            },
+        })
+    };
+    let mut linked = lock("^2.0.0");
+    linked[link] = json!({"resolved": "node_modules/skipped", "link": true});
+    let satisfied = lock("^1.0.0");
+    let mut unbundled = lock("^1.0.0");
+    let entries = unbundled.as_object_mut().unwrap();
+    entries.retain(|loc, _| !loc.contains("/bundler/"));
+    entries["node_modules/skipped/node_modules/bundler"] =
+        reg_entry_extra("bundler", "1.0.0", j(r#"{"optional":true}"#));
+
+    for (case, npm, packages, goes_to_npm) in [
+        ("linked", "10.9.11", &linked, true),
+        ("linked", "11.6.1", &linked, true),
+        ("the bundle has the version", "10.9.11", &satisfied, false),
+        ("the bundle has the version", "11.21.3", &satisfied, false),
+        ("no bundle", "10.9.11", &unbundled, false),
+    ] {
+        let config = cfg_rc("").with_npm_version(npm);
+        let decision = eval_lock("ci", &[], &config, &root, packages.clone());
+        if goes_to_npm {
+            assert!(
+                matches!(&decision, Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { path, target }) if path == link && target == "node_modules/skipped"),
+                "{case}, npm {npm}: {decision:?}"
+            );
+        } else {
+            assert!(decision.is_eligible(), "{case}, npm {npm}: {decision:?}");
+        }
+    }
+}
