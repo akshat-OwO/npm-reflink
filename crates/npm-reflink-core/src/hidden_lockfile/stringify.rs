@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::{
     hidden_lockfile::{HiddenLockfileError, SW_KEY_ORDER},
+    js_text::js_number,
     json_format::JsonFormat,
 };
 
@@ -119,7 +120,11 @@ fn write_nice_value(
     depth: usize,
 ) -> Result<(), HiddenLockfileError> {
     match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+        Value::Number(number) => {
+            out.push_str(&js_number(number));
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::String(_) => {
             let s = serde_json::to_string(value)
                 .map_err(|source| HiddenLockfileError::Serialize { source })?;
             out.push_str(&s);

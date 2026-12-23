@@ -111,6 +111,83 @@ fn npm_install_prunes_extraneous_entries_and_saves_the_lockfile_without_them() {
     );
 }
 
+fn write_locked_project(dir: &Path, root: Value, packages: Value) {
+    write_json(&dir.join("package.json"), &root);
+    let mut lock = json!({
+        "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {"": root},
+    });
+    lock["packages"]
+        .as_object_mut()
+        .unwrap()
+        .extend(packages.as_object().unwrap().clone());
+    write_json(&dir.join("package-lock.json"), &lock);
+}
+
+#[test]
+fn an_optional_peer_ends_at_the_extraneous_entry_when_npm_computes_flags() {
+    let optional_peer = |name: &str, peer: bool| json!({"peer": peer, "peerDependencies": {name: "*"}, "peerDependenciesMeta": {name: {"optional": true}}});
+    let only_dev = TempDir::new().unwrap();
+    write_locked_project(
+        only_dev.path(),
+        j(
+            r#"{"name":"root","version":"1.0.0","dependencies":{"ws":"1.0.0"},"devDependencies":{"native":"1.0.0"}}"#,
+        ),
+        json!({
+            "node_modules/native": reg_entry_extra("native", "1.0.0", json!({"dev": true})),
+            "node_modules/ws": reg_entry_extra("ws", "1.0.0", optional_peer("native", false)),
+            "node_modules/ws/node_modules/native": extraneous_entry("native", "1.0.0"),
+        }),
+    );
+    let dev_and_peer = TempDir::new().unwrap();
+    write_json(
+        &dev_and_peer.path().join("packages/b/package.json"),
+        &j(r#"{"name":"b","version":"1.0.0","dependencies":{"gamma":"^0.3.0","lambda":"^0.3.0"}}"#),
+    );
+    write_locked_project(
+        dev_and_peer.path(),
+        j(
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"devDependencies":{"gamma":"1.x"}}"#,
+        ),
+        json!({
+            "node_modules/b": {"resolved": "packages/b", "link": true},
+            "node_modules/epsilon": reg_entry_extra("epsilon", "2.1.0", optional_peer("lambda", true)),
+            "node_modules/gamma": reg_entry_extra("gamma", "1.2.3", json!({"devOptional": true})),
+            "node_modules/lambda": reg_entry_extra("lambda", "2.1.0", json!({"extraneous": true, "peerDependencies": {"gamma": "*"}})),
+            "packages/b": {"version": "1.0.0", "dependencies": {"gamma": "^0.3.0", "lambda": "^0.3.0"}},
+            "packages/b/node_modules/gamma": reg_entry_extra("gamma", "0.3.0", json!({"peerDependencies": {"epsilon": "*"}})),
+            "packages/b/node_modules/lambda": reg_entry("lambda", "0.3.0"),
+        }),
+    );
+    for npm in ["11.21.3", "12.2.3"] {
+        for (dir, package, is_kept) in [
+            (&only_dev, "node_modules/native", false),
+            (&dev_and_peer, "node_modules/gamma", true),
+        ] {
+            let production = eval_with_npm(dir.path(), npm, &["ci", "--omit=dev"]);
+            assert_eq!(
+                planned_paths(&production).contains(package),
+                is_kept,
+                "npm {npm}: {package}"
+            );
+            let Eligibility::Eligible(plan) = eval_with_npm(dir.path(), npm, &["install"]) else {
+                panic!("npm {npm}: {package} is ineligible")
+            };
+            let raw = fs::read_to_string(dir.path().join("package-lock.json")).unwrap();
+            let mut expected: Value = serde_json::from_str(&raw).unwrap();
+            expected["packages"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, entry| entry.get("extraneous").is_none());
+            assert_eq!(
+                j(&plan.lockfile_save.unwrap().contents),
+                expected,
+                "npm {npm}"
+            );
+        }
+    }
+}
+
 #[test]
 fn extraneous_entries_npm_handles_differently_fall_back() {
     let linked = TempDir::new().unwrap();
@@ -458,10 +535,11 @@ fn plan_deprecations_match_the_raw_lockfile_on_hoisted_and_linked_plans() {
             })
             .filter_map(|n| {
                 let entry = pkgs.get(plan.source_lockfile_path(&n.path))?;
-                let msg = entry
-                    .get("deprecated")?
-                    .as_str()
-                    .filter(|m| !m.is_empty())?;
+                let msg = match entry.get("deprecated")? {
+                    Value::String(message) if !message.is_empty() => message,
+                    Value::Bool(true) => "true",
+                    _ => return None,
+                };
                 let id = n.version.as_ref().map_or_else(
                     || "undefined".to_owned(),
                     |v| {

@@ -201,21 +201,6 @@ const CASES = [
     steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
-    // npm's lockfile has an extraneous `d` below `c`, where `b`'s optional peer resolves to it. With
-    // `--omit=dev`, npm leaves the root's `d` out and npm-reflink installs it.
-    known: 284,
-    npm: [11, 12],
-    except: ['11.0.0', '11.7.0'],
-    packages: {
-      a: { '1.0.0': { dependencies: { d: '^1.0.0' } } },
-      b: { '1.0.0': { peerDependencies: { d: '>=1.0.0' }, peerDependenciesMeta: { d: { optional: true } } } },
-      c: { '1.0.0': { dependencies: { b: '1.0.0' } } },
-      d: { '1.0.0': { peerDependencies: { c: '>=1.0.0' } }, '3.0.0-beta.1': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, devDependencies: { d: '3.0.0-beta.1' } }) },
-    steps: [step('ci --omit=dev')],
-  },
-  {
     // npm 10 warns that `b` 2.0.0 is deprecated, though it doesn't stay in `node_modules`.
     known: 'deprecated package below a skipped one on npm 10',
     npm: [10],
@@ -308,6 +293,14 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { a: '~1.0.0', b: '^1.0.0' }, overrides: { b: '1.0.0' } }) },
     steps: [step('install', { file: 'package.json', key: ['overrides'], value: null })],
+  },
+  {
+    // npm warns "a@1.0.0: [object Object]". The lockfile it saves doesn't have the value.
+    known: 'deprecated value npm does not save',
+    npm: [10, 11, 12],
+    packages: { a: { '1.0.0': { deprecated: {} } } },
+    files: { 'package.json': manifest({}) },
+    steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
     // `a` bundles `c`, whose own list is `["d", "b"]`. npm-reflink sorts it.

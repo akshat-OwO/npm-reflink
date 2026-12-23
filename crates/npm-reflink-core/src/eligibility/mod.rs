@@ -20,6 +20,7 @@ mod project_dir;
 mod reason;
 mod recompute;
 mod registry;
+mod unpruned_flags;
 
 #[cfg(test)]
 mod tests;
@@ -84,6 +85,7 @@ use recompute::*;
 pub(crate) use registry::dist_tarball_fetch_url;
 use registry::*;
 use serde::{Deserialize, Serialize};
+use unpruned_flags::UnprunedFlags;
 
 use crate::{
     bundle_synthesis::bundled_lockfile,

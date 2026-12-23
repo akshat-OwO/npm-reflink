@@ -202,3 +202,29 @@ fn workspace_discovery_skips_only_owned_staging_trees() {
         ]
     );
 }
+
+#[test]
+fn a_deprecation_message_is_the_text_npm_prints_for_the_value() {
+    for (value, message) in [
+        (r#""old""#, Some("old")),
+        (r#"" ""#, Some(" ")),
+        ("true", Some("true")),
+        ("1.5", Some("1.5")),
+        (
+            r#"["a", ["b", null, 1e21], {}]"#,
+            Some("a,b,,1e+21,[object Object]"),
+        ),
+        ("[]", Some("")),
+        ("{}", Some("[object Object]")),
+        (r#"{ "message": "old" }"#, Some("[object Object]")),
+        (r#""""#, None),
+        ("null", None),
+        ("false", None),
+        ("-0", None),
+        (r#"{ "toString": 1 }"#, None),
+    ] {
+        let json = format!(r#"{{ "deprecated": {value} }}"#);
+        let entry: LockfilePackage<'_> = serde_json::from_str(&json).unwrap();
+        assert_eq!(entry.deprecated.message(), message, "{value}");
+    }
+}

@@ -16,6 +16,7 @@ pub mod git_cache;
 pub mod hidden_lockfile;
 mod ideal_tree;
 pub mod integrity_lookup;
+mod js_text;
 pub mod json_format;
 pub mod linked;
 pub mod lockfile;

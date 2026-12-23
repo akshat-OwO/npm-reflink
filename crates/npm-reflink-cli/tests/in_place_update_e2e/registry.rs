@@ -251,6 +251,10 @@ pub(super) fn start_registry() -> LocalTarballRegistry {
             if pkg.name == PICKS_FOREIGN || pkg.name == FOREIGN {
                 manifest["funding"] = json!(format!("https://example.com/fund/{}", pkg.name));
             }
+            if pkg.name == "holder" {
+                manifest["deprecated"] = json!(true);
+                manifest["funding"] = json!({ "url": ["https://example.com/fund/holder"] });
+            }
             if pkg.name == SCRIPTED {
                 manifest["scripts"] = json!({
                     "install": "node -e \"require('fs').writeFileSync('installed.txt', '')\""

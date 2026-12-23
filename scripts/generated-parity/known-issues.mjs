@@ -426,44 +426,6 @@ export const RULES = [
     },
   },
   {
-    // The lockfile has an extraneous entry where an optional peer resolves to. npm-reflink skips it. It
-    // takes the root's dev package of that name for more than a dev package, and what the extraneous
-    // one needs for less.
-    known: 284,
-    explains({ found, plain, reflink, npmMajor, path, run }) {
-      if (npmMajor === 10 || path.status !== 'done') return [];
-      const packages = lockedPackages(plain);
-      const extraneous = Object.keys(packages).flatMap((from) =>
-        Object.entries(packages[from].peerDependenciesMeta ?? {})
-          .filter(([, { optional }]) => optional)
-          .map(([name]) => resolveFrom(packages, from, name))
-          .filter((at) => packages[at]?.extraneous),
-      );
-      const roots = extraneous.map((at) => `node_modules/${packageName(at)}`).filter((at) => packages[at]?.dev);
-      const added = [...withDependencies(packages, roots)].filter((at) => packages[at].dev || !(packages[at].optional || packages[at].devOptional));
-      const lost = [...withDependencies(packages, extraneous)].filter((at) => packages[at].devOptional);
-      const explainedBy = (locations, without, [sign, gained, dropped]) => {
-        const missing = locations.filter((at) => !isInstalled(without, at));
-        const inside = (file) => missing.some((at) => file === at || file.startsWith(`${at}/`));
-        const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|devOptional)"\]$/.exec(at) ?? [];
-          return locations.includes(location) && text.endsWith(field === gained ? ': (absent) -> true' : field === dropped && ': true -> (absent)');
-        });
-        if (!omitted(run, 'dev')) return flags;
-        const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-          if (kind === 'bin-links') return text.startsWith(sign) && inside(binOwner(text));
-          const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-          if (!locked) return text.startsWith(sign) && inside(file);
-          return missing.includes(locked) && (sign === '+' ? text.includes(': (absent) -> ') : text.endsWith(' -> (absent)'));
-        });
-        return [...flags, ...files];
-      };
-      const explained = [...explainedBy(added, plain, ['+', 'devOptional', 'dev']), ...explainedBy(lost, reflink, ['-', 'dev', 'devOptional'])];
-      const files = explained.some(([, { text }]) => /^[-+] f /.test(text));
-      return keysOf([...explained, ...(files ? entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text)) : [])]);
-    },
-  },
-  {
     // npm 10 downloads what a skipped optional package depends on, so it warns about it too.
     known: 'deprecated package below a skipped one on npm 10',
     explains({ found, plain, npmMajor }) {
@@ -475,7 +437,7 @@ export const RULES = [
           const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
           return `- npm warn deprecated ${name}@${packages[location].version}: ${packages[location].deprecated}`;
         });
-      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text)));
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text.replace(/ \(\d+ times\)$/, ''))));
     },
   },
   {
@@ -572,6 +534,20 @@ export const RULES = [
           return warned.some((at) => isBundled(packages, at)) && (!fetched || reflink.stderr.includes(text.slice(2)));
         }),
       );
+    },
+  },
+  {
+    // The registry has an empty object or list as `deprecated`. npm warns, but doesn't save the value.
+    known: 'deprecated value npm does not save',
+    docs: ACCEPTED,
+    explains({ found, path: { status }, testCase }) {
+      if (status !== 'done-after-resolve') return [];
+      const warnings = Object.entries(testCase.packages).flatMap(([name, versions]) =>
+        Object.entries(versions)
+          .filter(([, { deprecated }]) => deprecated && typeof deprecated === 'object' && Object.keys(deprecated).length === 0)
+          .map(([version, { deprecated }]) => `- npm warn deprecated ${name}@${version}: ${deprecated}`.trimEnd()),
+      );
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text.trimEnd())));
     },
   },
   {
