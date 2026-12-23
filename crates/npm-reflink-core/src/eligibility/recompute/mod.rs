@@ -26,6 +26,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) drops_libc: bool,
     pub(crate) read_from_disk: BTreeSet<String>,
     pub(crate) gyp: BTreeSet<String>,
+    pub(crate) undepended: BTreeSet<String>,
     pub(crate) root_name: Option<String>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
@@ -96,6 +97,17 @@ impl RecomputedFields {
         fields
     }
 
+    pub(in crate::eligibility) fn without(mut self, pruned: &BTreeSet<&str>) -> Self {
+        if !pruned.is_empty() {
+            let kept = |loc: &String| !pruned.contains(loc.as_str());
+            self.flags.retain(|loc, _| kept(loc));
+            self.normalized.retain(kept);
+            self.read_from_disk.retain(kept);
+            self.changed_by_loading.retain(|loc, _| kept(loc));
+        }
+        self
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.root_name.is_none() && self.locations().next().is_none()
     }
@@ -106,6 +118,7 @@ impl RecomputedFields {
             .chain(&self.normalized)
             .chain(&self.read_from_disk)
             .chain(&self.gyp)
+            .chain(&self.undepended)
             .chain(self.installed_tarballs.keys())
             .map(String::as_str)
     }
@@ -204,6 +217,11 @@ impl RecomputedFields {
         if let Some(flags) = self.flags.get(loc) {
             flags.write_json(entry);
         }
+        if self.undepended.contains(loc)
+            && let Some(resolved) = entry.remove("resolved")
+        {
+            entry.insert("version".to_owned(), resolved);
+        }
     }
 }
 
@@ -218,6 +236,7 @@ fn legacy_entry<'v>(lock: &'v mut Value, loc: &str) -> Option<&'v mut Map<String
 fn needs_normalizing(entry: &LockfilePackage<'_>, npm_records_libc: &dyn Fn() -> bool) -> bool {
     entry.has_empty_field()
         || entry.funding.needs_normalizing()
+        || entry.deprecated.needs_normalizing()
         || matches!(&entry.license, Some(LicenseField::Other(license)) if license_type(license).is_some())
         || (!entry.optional_dependencies.is_empty()
             && entry

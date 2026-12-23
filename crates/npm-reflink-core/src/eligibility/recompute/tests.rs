@@ -44,15 +44,31 @@ fn with_fields(mut entry: Value, mut fields: Value) -> Value {
     entry
 }
 
+fn entry(name: &str, fields: Value) -> Value {
+    with_fields(
+        json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": format!("sha512-{}==", "A".repeat(86)),
+        }),
+        fields,
+    )
+}
+
 fn planned(dir: &Path, npm: &str, command: &str) -> Box<Plan> {
+    planned_with(dir, npm, command, &IntegrityDirs::default())
+}
+
+fn planned_with(dir: &Path, npm: &str, command: &str, dirs: &IntegrityDirs) -> Box<Plan> {
     let npm_dir = dir.join("npm");
     write(
         &npm_dir,
         "package.json",
         &json!({"name": "npm", "version": npm}),
     );
-    let decision = evaluate_dir(
+    let decision = evaluate_dir_with_integrity_dirs(
         dir,
+        None,
         &[command.to_owned()],
         Platform::new("linux", "x64", Some("glibc")),
         &BTreeMap::new(),
@@ -62,7 +78,9 @@ fn planned(dir: &Path, npm: &str, command: &str) -> Box<Plan> {
             npm_dir,
             node_version: Some("v22.0.0".to_owned()),
         }),
-    );
+        dirs,
+    )
+    .decision;
     match decision {
         Eligibility::Eligible(plan) => plan,
         other => panic!("npm {npm} {command}: {other:?}"),
@@ -215,16 +233,6 @@ fn an_unchanged_bundle_gets_its_tarball_fields_from_the_installed_tree() {
 
 #[test]
 fn a_correct_lockfile_needs_no_recomputed_flags() {
-    let entry = |name: &str, fields: Value| {
-        with_fields(
-            json!({
-                "version": "1.0.0",
-                "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
-                "integrity": format!("sha512-{}==", "A".repeat(86)),
-            }),
-            fields,
-        )
-    };
     for (section, flag) in [
         ("devDependencies", "dev"),
         ("optionalDependencies", "optional"),
@@ -260,6 +268,70 @@ fn a_correct_lockfile_needs_no_recomputed_flags() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn an_optional_package_in_a_bundler_leaves_the_bundlers_flags() {
+    let optional_peer = json!({"peerDependencies": {"extra": "1.0.0"}, "peerDependenciesMeta": {"extra": {"optional": true}}});
+    let root = json!({
+        "name": "project", "version": "1.0.0",
+        "devDependencies": {"host": "1.0.0"}, "optionalDependencies": {"peers": "1.0.0"},
+    });
+    let packages = json!({
+        "": root,
+        HOST: entry("host", json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}, "devOptional": true})),
+        INNER: with_fields(json!({"version": "1.0.0", "inBundle": true, "devOptional": true}), optional_peer),
+        "node_modules/host/node_modules/extra": entry("extra", json!({"optional": true, "peer": true})),
+        "node_modules/peers": entry("peers", json!({"optional": true, "peerDependencies": {"host": "1.0.0"}})),
+    });
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), "package.json", &root);
+    write(
+        dir.path(),
+        "package-lock.json",
+        &json!({"name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": packages}),
+    );
+    for npm in ["10.8.0", NPM_10] {
+        let plan = planned(dir.path(), npm, "ci");
+        assert!(
+            plan.recomputed.is_empty(),
+            "npm {npm}: {:?}",
+            plan.recomputed
+        );
+    }
+}
+
+#[test]
+fn a_bundle_unsets_dev_without_adding_dev_optional_since_npm_11_6_3() {
+    let root = json!({
+        "name": "project", "version": "1.0.0",
+        "dependencies": {"peers": "1.0.0"}, "devDependencies": {"host": "1.0.0", "extra": "1.0.0"},
+    });
+    let packages = json!({
+        "": root,
+        HOST: entry("host", json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}})),
+        INNER: {
+            "version": "1.0.0", "inBundle": true,
+            "peerDependencies": {"extra": "1.0.0"}, "peerDependenciesMeta": {"extra": {"optional": true}},
+        },
+        "node_modules/extra": entry("extra", json!({"dev": true})),
+        "node_modules/peers": entry("peers", json!({"peerDependencies": {"host": "1.0.0"}})),
+    });
+    let dir = TempDir::new().unwrap();
+    let lock = json!({"name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": packages});
+    write(dir.path(), "package.json", &root);
+    write(dir.path(), "package-lock.json", &lock);
+    let resolved = IntegrityDirs {
+        resolved_lockfile: Some(lock.to_string().into()),
+        ..IntegrityDirs::default()
+    };
+    for npm in ["11.6.3", "11.21.3", NPM_12] {
+        let plan = planned_with(dir.path(), npm, "install", &resolved);
+        let mut hidden = lock["packages"]["node_modules/extra"].clone();
+        plan.recomputed
+            .apply("node_modules/extra", hidden.as_object_mut().unwrap());
+        assert_eq!(hidden, entry("extra", json!({})), "npm {npm}");
     }
 }
 

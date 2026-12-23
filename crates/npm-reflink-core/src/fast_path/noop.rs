@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, io, path::Path, time::Instant};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::Path,
+    time::{Instant, SystemTime},
+};
 
 use crate::{
     bin_links::{BinLinksError, plan_bin_links, relink_bins},
@@ -9,7 +14,7 @@ use crate::{
         materializer::PackageMaterializer,
         options::{FastPathOptions, PhaseTimings, debug_log},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, lock_error_fallback},
-        publish::replace_hidden_lockfile,
+        publish::{begin_publication, replace_hidden_lockfile},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
             LifecycleEvent, NodeScriptInfo, UnreviewedScript, make_unreviewed_entry,
@@ -18,12 +23,12 @@ use crate::{
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
             script_package_for_node,
         },
-        store_access::touch_file_now,
+        store_access::{set_file_modified, touch_file_now},
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, en_locale_cmp,
-        format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
-        rewrite_hidden_lockfile_format,
+        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, NoopTree,
+        en_locale_cmp, format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
+        noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -199,20 +204,7 @@ pub(crate) fn build_noop_or_fallback(
 
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),
-        Ok(true) if opts.post_resolve() => {
-            let elapsed = total_start.elapsed();
-            if opts.debug {
-                timings.emit_debug(
-                    FastPathStatus::Fallback,
-                    Some(HIDDEN_LOCKFILE_FORMAT_REASON),
-                    elapsed,
-                );
-            }
-            return Some(FastPathResult::fallback(
-                HIDDEN_LOCKFILE_FORMAT_REASON,
-                elapsed,
-            ));
-        }
+        Ok(true) if opts.post_resolve() => Ok(()),
         Ok(true) => {
             let guard = match lock_with {
                 Some(materializer) => {
@@ -290,11 +282,7 @@ pub(crate) fn link_noop_bins(
     Ok(())
 }
 
-pub(crate) fn restore_skipped_parent_dirs(
-    cwd: &Path,
-    plan: &Plan,
-    umask: Umask,
-) -> Result<(), FastPathError> {
+fn restore_skipped_parent_dirs(cwd: &Path, plan: &Plan, umask: Umask) -> Result<(), FastPathError> {
     let mut created = CreatedDirs::kept();
     for dir in &plan.skipped_parent_dirs {
         created.ensure(&cwd.join(dir), umask)?;
@@ -305,29 +293,33 @@ pub(crate) fn restore_skipped_parent_dirs(
     touch_file_now(&cwd.join(HIDDEN_LOCKFILE_REL))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the no-op paths pass what they already hold rather than reading it again"
-)]
-pub(crate) fn sync_noop_hidden_lockfile(
+enum HiddenLockfileSave {
+    Keep,
+    MarkRead(SystemTime),
+    Write(String),
+}
+
+fn hidden_lockfile_save(
     cwd: &Path,
     lockfile_raw: &str,
     plan: &Plan,
-    manifests: &crate::lockfile::ProjectManifests<'_>,
-    res: &mut FastPathResult,
-    umask: Umask,
+    manifests: &ProjectManifests<'_>,
+    tree: NoopTree,
     post_resolve: bool,
-    hidden_entries: HiddenEntries,
-) -> Result<bool, FastPathError> {
-    if (!plan.has_unnormalized_bins || plan.nodes.is_empty())
+) -> Result<HiddenLockfileSave, FastPathError> {
+    let unchanged = tree
+        .reread_at
+        .map_or(HiddenLockfileSave::Keep, HiddenLockfileSave::MarkRead);
+    let text_current = (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
-        && match hidden_entries {
+        && match tree.entries {
             HiddenEntries::Current => post_resolve || plan.recomputed.is_empty(),
             HiddenEntries::FlagsBuiltGyp => post_resolve,
             HiddenEntries::Stale => false,
         }
-    {
-        return Ok(true);
+        && !hidden_lockfile_needs_format(cwd, plan, manifests)?;
+    if text_current {
+        return Ok(unchanged);
     }
     let expected = format_hidden_lockfile_with_mode(
         lockfile_raw,
@@ -335,17 +327,95 @@ pub(crate) fn sync_noop_hidden_lockfile(
         manifests,
         HiddenBinMode::PreserveRaw,
     )?;
-    let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
-    if fs::read_to_string(&hidden_path).ok().as_deref() == Some(expected.as_str()) {
-        return Ok(true);
-    }
-    if post_resolve {
-        return Ok(false);
-    }
-    if res.script_plan.is_empty() {
-        replace_hidden_lockfile(cwd, &expected, umask)?;
+    let current = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
+    Ok(if current.as_deref() == Some(expected.as_str()) {
+        unchanged
     } else {
-        res.hidden_lockfile_save = Some(expected);
+        HiddenLockfileSave::Write(expected)
+    })
+}
+
+fn hidden_lockfile_is_older(cwd: &Path, than: SystemTime) -> bool {
+    fs::metadata(cwd.join(HIDDEN_LOCKFILE_REL))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|mtime| mtime < than)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoopLock {
+    Acquire,
+    NotNeeded,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the no-op paths pass what they already hold rather than reading it again"
+)]
+pub(crate) fn publish_noop(
+    opts: &FastPathOptions,
+    lockfile_raw: &str,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    materializer: &dyn PackageMaterializer,
+    tree: NoopTree,
+    lock: NoopLock,
+    res: &mut FastPathResult,
+) -> Result<bool, FastPathError> {
+    let cwd = opts.cwd.as_path();
+    let umask = materializer.umask();
+    let save = hidden_lockfile_save(
+        cwd,
+        lockfile_raw,
+        plan,
+        manifests,
+        tree,
+        opts.post_resolve(),
+    )?;
+
+    let _guard = if lock == NoopLock::Acquire && matches!(save, HiddenLockfileSave::Write(_)) {
+        let Ok(guard) = materializer.acquire_project_lock(&cwd.join("node_modules")) else {
+            return Ok(false);
+        };
+        if noop_tree_state(cwd, plan, manifests).is_none() {
+            return Ok(false);
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
+    let saves = match &save {
+        HiddenLockfileSave::Keep => false,
+        HiddenLockfileSave::MarkRead(read_at) => hidden_lockfile_is_older(cwd, *read_at),
+        HiddenLockfileSave::Write(_) => true,
+    };
+    if saves
+        || res.bin_phases.iter().any(|phase| phase.before == 0)
+        || plan
+            .skipped_parent_dirs
+            .iter()
+            .any(|dir| fs::symlink_metadata(cwd.join(dir)).is_err())
+    {
+        begin_publication(cwd)?;
+    }
+
+    link_noop_bins(cwd, res, umask, opts.debug)?;
+    restore_skipped_parent_dirs(cwd, plan, umask)?;
+    let has_scripts = !res.script_plan.is_empty();
+    match save {
+        HiddenLockfileSave::Keep => {}
+        HiddenLockfileSave::MarkRead(_) if has_scripts => {
+            res.hidden_lockfile_save = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
+        }
+        HiddenLockfileSave::MarkRead(read_at) => {
+            if hidden_lockfile_is_older(cwd, read_at) {
+                let _ = set_file_modified(&cwd.join(HIDDEN_LOCKFILE_REL), read_at);
+            }
+        }
+        HiddenLockfileSave::Write(expected) if has_scripts => {
+            res.hidden_lockfile_save = Some(expected);
+        }
+        HiddenLockfileSave::Write(expected) => replace_hidden_lockfile(cwd, &expected, umask)?,
     }
     Ok(true)
 }

@@ -102,10 +102,6 @@ const rootManifest = ({ files = {} }, history) =>
     .filter(({ file }) => file === 'package.json')
     .reduce(editManifest, files['package.json'] ?? {});
 
-/** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
-const excludesNode = ({ engines }) =>
-  Number(/^>=(\d+)$/.exec(engines?.node)?.[1] ?? 0) > Number(process.versions.node.split('.')[0]);
-
 /** Whether `version` fits `range`. Only for the forms the generator writes. */
 function fits(range, version) {
   return range.replace(/^npm:.+@/, '').split(' || ').some((set) =>
@@ -345,28 +341,6 @@ export const RULES = [
     },
   },
   {
-    // On npm 10, `npm install` removes packages that became optional, such as an optional peer, when one
-    // of them doesn't support this Node. npm keeps them.
-    known: 275,
-    explains({ found, plain, reflink, npmMajor, path }) {
-      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
-      const packages = lockedPackages(plain);
-      const optional = (at) => packages[at].optional;
-      const unsupported = Object.keys(packages).filter(
-        (at) => optional(at) && [...withDependencies(packages, [at])].some((needed) => excludesNode(packages[needed])),
-      );
-      const kept = [...withDependencies(packages, unsupported)].filter((at) => optional(at) && !isInstalled(reflink, at));
-      const inside = (path) => kept.some((at) => path === at || path.startsWith(`${at}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-        if (kind === 'bin-links') return text.startsWith('- ') && inside(binOwner(text));
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        return locked ? inside(locked) && text.endsWith(' -> (absent)') : text.startsWith('- ') && inside(file);
-      });
-      if (files.length === 0) return [];
-      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
-    },
-  },
-  {
     // npm prints both kinds of warning while it extracts packages, and the Extract Hook is faster.
     known: 'order of tarball warnings',
     explains({ found, plain, reflink, npmMajor, workDir, testCase }) {
@@ -426,44 +400,6 @@ export const RULES = [
     },
   },
   {
-    // The lockfile has an extraneous entry where an optional peer resolves to. npm-reflink skips it. It
-    // takes the root's dev package of that name for more than a dev package, and what the extraneous
-    // one needs for less.
-    known: 284,
-    explains({ found, plain, reflink, npmMajor, path, run }) {
-      if (npmMajor === 10 || path.status !== 'done') return [];
-      const packages = lockedPackages(plain);
-      const extraneous = Object.keys(packages).flatMap((from) =>
-        Object.entries(packages[from].peerDependenciesMeta ?? {})
-          .filter(([, { optional }]) => optional)
-          .map(([name]) => resolveFrom(packages, from, name))
-          .filter((at) => packages[at]?.extraneous),
-      );
-      const roots = extraneous.map((at) => `node_modules/${packageName(at)}`).filter((at) => packages[at]?.dev);
-      const added = [...withDependencies(packages, roots)].filter((at) => packages[at].dev || !(packages[at].optional || packages[at].devOptional));
-      const lost = [...withDependencies(packages, extraneous)].filter((at) => packages[at].devOptional);
-      const explainedBy = (locations, without, [sign, gained, dropped]) => {
-        const missing = locations.filter((at) => !isInstalled(without, at));
-        const inside = (file) => missing.some((at) => file === at || file.startsWith(`${at}/`));
-        const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|devOptional)"\]$/.exec(at) ?? [];
-          return locations.includes(location) && text.endsWith(field === gained ? ': (absent) -> true' : field === dropped && ': true -> (absent)');
-        });
-        if (!omitted(run, 'dev')) return flags;
-        const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-          if (kind === 'bin-links') return text.startsWith(sign) && inside(binOwner(text));
-          const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-          if (!locked) return text.startsWith(sign) && inside(file);
-          return missing.includes(locked) && (sign === '+' ? text.includes(': (absent) -> ') : text.endsWith(' -> (absent)'));
-        });
-        return [...flags, ...files];
-      };
-      const explained = [...explainedBy(added, plain, ['+', 'devOptional', 'dev']), ...explainedBy(lost, reflink, ['-', 'dev', 'devOptional'])];
-      const files = explained.some(([, { text }]) => /^[-+] f /.test(text));
-      return keysOf([...explained, ...(files ? entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text)) : [])]);
-    },
-  },
-  {
     // npm 10 downloads what a skipped optional package depends on, so it warns about it too.
     known: 'deprecated package below a skipped one on npm 10',
     explains({ found, plain, npmMajor }) {
@@ -475,7 +411,7 @@ export const RULES = [
           const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
           return `- npm warn deprecated ${name}@${packages[location].version}: ${packages[location].deprecated}`;
         });
-      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text)));
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text.replace(/ \(\d+ times\)$/, ''))));
     },
   },
   {
@@ -530,32 +466,6 @@ export const RULES = [
     },
   },
   {
-    // `npm install` links a workspace's changed `bin`. npm still links the old one, and the new one in
-    // the next install.
-    known: 291,
-    explains({ found, plain, reflink, path: { status }, run, history, testCase }) {
-      if (!['done-after-resolve', 'noop'].includes(status) || run[0] !== 'install') return [];
-      const edits = unsavedEdits(history);
-      const changed = Object.entries(testCase.files ?? {})
-        .filter(([file]) => edits.some((edit) => edit.file === file && edit.key[0] === 'bin'))
-        .map(([file, { name }]) => ({ folder: path.posix.dirname(file), name }))
-        .filter(({ folder }) => folder !== '.');
-      const targets = ({ name, folder }) => [`../${name}/`, `../${folder}/`];
-      const files = entriesOf(found, 'bin-links', 'project-files').filter(([, { kind, text }]) =>
-        changed.some((workspace) =>
-          kind === 'bin-links'
-            ? targets(workspace).some((target) => text.includes(` ${target}`))
-            : text.startsWith(`~ ${workspace.folder}/`) && text.endsWith(': mode 0644 -> 0755'),
-        ),
-      );
-      const [npm, ours] = [plain, reflink].map(({ stdout }) => Number(/\bchanged (\d+) package/.exec(stdout)?.[1] ?? 0));
-      if (files.length === 0 && !(npm > ours && npm - ours <= changed.length)) return [];
-      const folder = entriesOf(found, 'bin-links').filter(([, { text }]) => /^\+ d (?:\S+\/)?node_modules\/\.bin 0755$/.test(text));
-      const counts = entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text));
-      return keysOf([...files, ...folder, ...counts]);
-    },
-  },
-  {
     // npm warns about a deprecated package that another one bundles when it had to look it up.
     known: 'deprecated package in a bundle',
     docs: ACCEPTED,
@@ -572,6 +482,20 @@ export const RULES = [
           return warned.some((at) => isBundled(packages, at)) && (!fetched || reflink.stderr.includes(text.slice(2)));
         }),
       );
+    },
+  },
+  {
+    // The registry has an empty object or list as `deprecated`. npm warns, but doesn't save the value.
+    known: 'deprecated value npm does not save',
+    docs: ACCEPTED,
+    explains({ found, path: { status }, testCase }) {
+      if (status !== 'done-after-resolve') return [];
+      const warnings = Object.entries(testCase.packages).flatMap(([name, versions]) =>
+        Object.entries(versions)
+          .filter(([, { deprecated }]) => deprecated && typeof deprecated === 'object' && Object.keys(deprecated).length === 0)
+          .map(([version, { deprecated }]) => `- npm warn deprecated ${name}@${version}: ${deprecated}`.trimEnd()),
+      );
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text.trimEnd())));
     },
   },
   {
@@ -620,42 +544,6 @@ export const RULES = [
       if (status !== 'done-after-resolve' || !Object.keys(packages).some((at) => isBundled(packages, at))) return [];
       const damaged = /^- npm warn reify (?:invalid or damaged lockfile detected|please re-try this operation|so that the damage can|a fresh install with no lockfile)/;
       return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => damaged.test(text)));
-    },
-  },
-  {
-    // A package has an optional dependency that isn't published, and npm 10 calculates every flag again.
-    // npm-reflink keeps the lockfile's, which lack some. With `--omit`, it installs those packages.
-    known: 299,
-    explains({ found, plain, npmMajor, path: { status }, run }) {
-      if (npmMajor !== 10 || status !== 'done') return [];
-      const packages = lockedPackages(plain);
-      const unpublished = Object.keys(packages).some((at) =>
-        Object.keys(packages[at].optionalDependencies ?? {}).some((name) => !packages[resolveFrom(packages, at, name)]),
-      );
-      if (!unpublished) return [];
-      const { devDependencies = {}, optionalDependencies = {} } = packages[''];
-      const bundledToo = (name) => Object.keys(packages).some((at) => packages[at].inBundle && packageName(at) === name);
-      const unmarkedFrom = (dependencies) => {
-        const roots = Object.keys(dependencies).filter(bundledToo).map((name) => `node_modules/${name}`);
-        return [...withDependencies(packages, roots.filter((at) => packages[at]))].filter(
-          (at) => !['dev', 'optional', 'devOptional', 'peer'].some((flag) => packages[at][flag]),
-        );
-      };
-      const unmarked = unmarkedFrom({ ...devDependencies, ...optionalDependencies });
-      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]\["(?:dev|optional)"\]$/.exec(at)?.[1];
-        return unmarked.includes(location) && text.endsWith(': true -> (absent)');
-      });
-      const missing = unmarkedFrom({ ...(omitted(run, 'dev') && devDependencies), ...(omitted(run, 'optional') && optionalDependencies) }).filter(
-        (at) => !isInstalled(plain, at),
-      );
-      const inside = (file) => missing.some((at) => file === at || file.startsWith(`${at}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-        if (kind === 'bin-links') return text.startsWith('+ ') && inside(binOwner(text));
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        return locked ? missing.includes(locked) && text.includes(': (absent) -> ') : text.startsWith('+ ') && inside(file);
-      });
-      return keysOf([...flags, ...files, ...(files.length > 0 ? entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text)) : [])]);
     },
   },
 ];

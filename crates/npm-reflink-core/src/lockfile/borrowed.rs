@@ -129,15 +129,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptStringCow<'a> {
     }
 }
 
-pub(super) fn tolerant_opt_cow<'de: 'a, 'a, D>(
-    deserializer: D,
-) -> Result<Option<Cow<'a, str>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(OptStringCow::deserialize(deserializer)?.0)
-}
-
 pub(super) fn tolerant_cow_map<'de: 'a, 'a, D>(
     deserializer: D,
 ) -> Result<BTreeMap<Cow<'a, str>, Cow<'a, str>>, D::Error>

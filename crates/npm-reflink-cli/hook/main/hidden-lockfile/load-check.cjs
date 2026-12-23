@@ -141,7 +141,6 @@ function hiddenLockfileEntryLoadsCleanly(meta, isRoot = false) {
       case 'version':
       case 'resolved':
       case 'integrity':
-      case 'deprecated':
         if (typeof value !== 'string') {
           return false;
         }
@@ -186,8 +185,13 @@ function hiddenLockfileEntryLoadsCleanly(meta, isRoot = false) {
         }
         break;
       case 'license':
-      case 'funding':
         if (!isStringOrSafeObjectList(value)) {
+          return false;
+        }
+        break;
+      case 'funding':
+      case 'deprecated':
+        if (!hasNoProtoKeys(value)) {
           return false;
         }
         break;

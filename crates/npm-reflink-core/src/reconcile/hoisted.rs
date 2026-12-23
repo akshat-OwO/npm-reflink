@@ -5,14 +5,15 @@ use std::{
 };
 
 use super::{
-    assert_no_newer, bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out,
-    touches_bundle,
+    TreeTrust, bins_in_place, check_plan_supported, installed_packages, is_unchanged,
+    is_unchanged_left_out, npm_rereads_the_same_tree, read_hidden_lockfile, touches_bundle,
+    tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
-    hidden_lockfile::{HIDDEN_LOCKFILE_REL, MTIME_JITTER, split_nm_dir_and_entry},
-    lockfile::{Lockfile, LockfilePackage},
+    hidden_lockfile::split_nm_dir_and_entry,
+    lockfile::LockfilePackage,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -94,29 +95,8 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         return Err("node_modules is not a folder".to_owned());
     }
 
-    let hidden_path = cwd.join(HIDDEN_LOCKFILE_REL);
-    let meta = fs::symlink_metadata(&hidden_path)
-        .map_err(|_| "node_modules has no Hidden Lockfile".to_owned())?;
-    if !meta.file_type().is_file() {
-        return Err("node_modules/.package-lock.json is not a file".to_owned());
-    }
-    let deadline = meta
-        .modified()
-        .map_err(|_| "the Hidden Lockfile has no mtime".to_owned())?
-        + MTIME_JITTER;
-    let raw = fs::read_to_string(&hidden_path)
-        .map_err(|_| "the Hidden Lockfile can't be read".to_owned())?;
-    let hidden =
-        Lockfile::parse(&raw).map_err(|_| "the Hidden Lockfile can't be parsed".to_owned())?;
-    if hidden.lockfile_version.is_none_or(|v| v < 3) {
-        return Err("the Hidden Lockfile is older than lockfileVersion 3".to_owned());
-    }
-    let Some(old) = hidden.packages.as_ref() else {
-        return Err("the Hidden Lockfile has no packages".to_owned());
-    };
-    if old.contains_key("") {
-        return Err("the Hidden Lockfile has a root entry".to_owned());
-    }
+    let (raw, deadline) = read_hidden_lockfile(cwd)?;
+    let old = &installed_packages(&raw)?;
     let desired: BTreeMap<&str, &PlannedNode> = plan
         .nodes
         .iter()
@@ -266,10 +246,14 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     if delta.added.is_empty() && delta.changed.is_empty() && delta.removed.is_empty() {
         return Err("nothing to change, but the tree isn't up to date".to_owned());
     }
-    if !assert_no_newer(cwd, old, deadline) {
-        return Err("node_modules doesn't match its Hidden Lockfile".to_owned());
+    match tree_trust(cwd, old, deadline) {
+        TreeTrust::Trusted => Ok(delta),
+        TreeTrust::NewerLinkedFolder if npm_rereads_the_same_tree(cwd, old, plan) => Ok(delta),
+        TreeTrust::NewerLinkedFolder => {
+            Err("a workspace folder is newer than the Hidden Lockfile, and an installed package differs from it".to_owned())
+        }
+        TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
     }
-    Ok(delta)
 }
 
 fn loses_bin(plan: &Plan, node: &PlannedNode, retired_bins: &BTreeSet<String>) -> bool {

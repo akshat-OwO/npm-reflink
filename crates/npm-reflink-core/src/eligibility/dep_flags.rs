@@ -248,13 +248,16 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     sink: &mut S,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     graph: &LazyFlagGraph<'g, 'a>,
+    unpruned: &UnprunedFlags<'_>,
     recalculation: &FlagRecalculation<'_>,
 ) -> Result<GraphFlags<'a>, IneligibleReason> {
     let walk = recalculation.walk();
     if walk != FlagWalk::Queue && recalculation.happens() == Some(false) {
         return Ok(GraphFlags::default());
     }
-    let calculated = graph().calc(walk);
+    let calculated = unpruned
+        .calc(packages, walk)
+        .unwrap_or_else(|| graph().calc(walk));
     let compared = || {
         packages
             .iter()

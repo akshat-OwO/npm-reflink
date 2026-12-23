@@ -86,17 +86,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 keeps `b`, an optional peer of `a`. npm-reflink removes it.
-    known: 275,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { peerDependencies: { b: '*' }, peerDependenciesMeta: { b: { optional: true } } } },
-      b: { '1.0.0': { engines: { node: '>=99' } } },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
-    steps: [step('install'), step('install', set('dependencies', 'b', null))],
-  },
-  {
     // npm prints "tarball data for ws-d seems to be corrupted" before it says that `@one/kappa` is
     // deprecated, and npm-reflink after it. This is about timing, so it needs these exact packages.
     known: 'order of tarball warnings',
@@ -201,21 +190,6 @@ const CASES = [
     steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
-    // npm's lockfile has an extraneous `d` below `c`, where `b`'s optional peer resolves to it. With
-    // `--omit=dev`, npm leaves the root's `d` out and npm-reflink installs it.
-    known: 284,
-    npm: [11, 12],
-    except: ['11.0.0', '11.7.0'],
-    packages: {
-      a: { '1.0.0': { dependencies: { d: '^1.0.0' } } },
-      b: { '1.0.0': { peerDependencies: { d: '>=1.0.0' }, peerDependenciesMeta: { d: { optional: true } } } },
-      c: { '1.0.0': { dependencies: { b: '1.0.0' } } },
-      d: { '1.0.0': { peerDependencies: { c: '>=1.0.0' } }, '3.0.0-beta.1': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, devDependencies: { d: '3.0.0-beta.1' } }) },
-    steps: [step('ci --omit=dev')],
-  },
-  {
     // npm 10 warns that `b` 2.0.0 is deprecated, though it doesn't stay in `node_modules`.
     known: 'deprecated package below a skipped one on npm 10',
     npm: [10],
@@ -283,20 +257,6 @@ const CASES = [
     steps: [step('install', set('optionalDependencies', 'a', '1.0.0'))],
   },
   {
-    // The workspace gets its first command. npm links it in the next install.
-    known: 291,
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': {} } },
-    files: {
-      'package.json': manifest({ workspaces: ['packages/*'] }),
-      'packages/a/package.json': { name: 'ws-a', version: '1.0.0' },
-    },
-    steps: [
-      step('ci', { file: 'packages/a/package.json', key: ['bin'], value: 'cli.js' }),
-      step('install', set('dependencies', 'a', '1.0.0')),
-    ],
-  },
-  {
     // npm says that the bundled `d` is deprecated. `b` needs a newer `c` than the one in the bundle.
     known: 'deprecated package in a bundle',
     npm: [11, 12],
@@ -308,6 +268,14 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { a: '~1.0.0', b: '^1.0.0' }, overrides: { b: '1.0.0' } }) },
     steps: [step('install', { file: 'package.json', key: ['overrides'], value: null })],
+  },
+  {
+    // npm warns "a@1.0.0: [object Object]". The lockfile it saves doesn't have the value.
+    known: 'deprecated value npm does not save',
+    npm: [10, 11, 12],
+    packages: { a: { '1.0.0': { deprecated: {} } } },
+    files: { 'package.json': manifest({}) },
+    steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
     // `a` bundles `c`, whose own list is `["d", "b"]`. npm-reflink sorts it.
@@ -350,18 +318,6 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { a: '^1.0.0' } }) },
     steps: [step('install')],
-  },
-  {
-    // `a` bundles a `b` that doesn't match its own range, and nobody published `c`. npm leaves the
-    // root's optional `b` out. npm-reflink installs it.
-    known: 299,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: 'latest' }, optionalDependencies: { c: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
-      b: { '1.0.0': {}, '2.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, optionalDependencies: { b: '2.0.0' } }) },
-    steps: [step('ci --omit=optional')],
   },
   {
     // npm skips `b@3.0.0`, which leaves an optional `d` that bundles `e`. npm takes `optional` off `e`.

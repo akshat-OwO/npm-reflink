@@ -1,12 +1,15 @@
 mod hidden_lockfile_trust;
 mod hoisted;
 mod linked;
+mod reread;
 #[cfg(test)]
 mod tests;
 mod unchanged;
 
 use self::{
-    hidden_lockfile_trust::{assert_no_newer, lexical_normalize},
+    hidden_lockfile_trust::{
+        TreeTrust, installed_packages, lexical_normalize, read_hidden_lockfile, tree_trust,
+    },
     unchanged::{
         bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out, touches_bundle,
     },
@@ -15,3 +18,4 @@ pub use self::{
     hoisted::{Reconcile, plan_reconcile},
     linked::{LinkedReconcile, plan_linked_reconcile, stale_bins},
 };
+pub(crate) use self::{reread::npm_rereads_the_same_tree, unchanged::unchanged_in_tree};
