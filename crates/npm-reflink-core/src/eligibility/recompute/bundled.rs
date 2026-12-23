@@ -51,7 +51,7 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         let loaded: BTreeSet<usize> = children.into_values().flatten().collect();
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
             let is_loaded = loaded.contains(&at);
-            if !is_loaded && flags != before[at] {
+            if !is_loaded && !flags.saves_like(before[at]) {
                 fields
                     .changed_by_loading
                     .insert(loc.to_string(), before[at]);
@@ -59,8 +59,8 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             if loc.is_empty() || entry.link || (flags.extraneous && !is_loaded) {
                 continue;
             }
-            if flags != DepFlags::of_entry(entry) {
-                fields.flags.insert(loc.to_string(), flags);
+            if let Some(written) = flags.correction_of(entry) {
+                fields.flags.insert(loc.to_string(), written);
             } else {
                 fields.flags.remove(loc.as_ref());
             }

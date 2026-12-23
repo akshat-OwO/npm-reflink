@@ -49,21 +49,26 @@ impl DepFlags {
         }
     }
 
+    pub(crate) fn written(self) -> Self {
+        if self.extraneous {
+            return Self {
+                extraneous: true,
+                ..Self::NONE
+            };
+        }
+        Self {
+            dev_optional: self.dev_optional && !self.dev && !self.optional,
+            ..self
+        }
+    }
+
     pub(crate) fn saves_like(self, other: Self) -> bool {
-        let saved = |flags: Self| {
-            if flags.extraneous {
-                Self {
-                    extraneous: true,
-                    ..Self::NONE
-                }
-            } else {
-                Self {
-                    dev_optional: flags.dev_optional && !flags.dev && !flags.optional,
-                    ..flags
-                }
-            }
-        };
-        saved(self) == saved(other)
+        self.written() == other.written()
+    }
+
+    pub(crate) fn correction_of(self, entry: &LockfilePackage<'_>) -> Option<Self> {
+        let written = self.written();
+        (written != Self::of_entry(entry)).then_some(written)
     }
 
     pub(crate) fn apply(self, entry: &mut LockfilePackage<'_>) {
@@ -75,27 +80,19 @@ impl DepFlags {
     }
 
     pub(crate) fn write_json(self, obj: &mut serde_json::Map<String, serde_json::Value>) {
-        for key in ["extraneous", "peer", "dev", "optional", "devOptional"] {
+        let written = self.written();
+        let fields = [
+            ("extraneous", written.extraneous),
+            ("peer", written.peer),
+            ("dev", written.dev),
+            ("optional", written.optional),
+            ("devOptional", written.dev_optional),
+        ];
+        for (key, _) in fields {
             obj.remove(key);
         }
-        let mut set = |key: &str| {
+        for (key, _) in fields.into_iter().filter(|&(_, is_set)| is_set) {
             obj.insert(key.to_owned(), serde_json::Value::Bool(true));
-        };
-        if self.extraneous {
-            set("extraneous");
-            return;
-        }
-        if self.peer {
-            set("peer");
-        }
-        if self.dev {
-            set("dev");
-        }
-        if self.optional {
-            set("optional");
-        }
-        if self.dev_optional && !self.dev && !self.optional {
-            set("devOptional");
         }
     }
 }

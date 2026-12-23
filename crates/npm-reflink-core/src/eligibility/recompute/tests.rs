@@ -44,7 +44,7 @@ fn with_fields(mut entry: Value, mut fields: Value) -> Value {
     entry
 }
 
-fn planned(dir: &Path, npm: &str) -> Box<Plan> {
+fn planned(dir: &Path, npm: &str, command: &str) -> Box<Plan> {
     let npm_dir = dir.join("npm");
     write(
         &npm_dir,
@@ -53,7 +53,7 @@ fn planned(dir: &Path, npm: &str) -> Box<Plan> {
     );
     let decision = evaluate_dir(
         dir,
-        &["install".to_owned()],
+        &[command.to_owned()],
         Platform::new("linux", "x64", Some("glibc")),
         &BTreeMap::new(),
         None,
@@ -65,7 +65,7 @@ fn planned(dir: &Path, npm: &str) -> Box<Plan> {
     );
     match decision {
         Eligibility::Eligible(plan) => plan,
-        other => panic!("npm {npm}: {other:?}"),
+        other => panic!("npm {npm} {command}: {other:?}"),
     }
 }
 
@@ -213,6 +213,56 @@ fn an_unchanged_bundle_gets_its_tarball_fields_from_the_installed_tree() {
     }
 }
 
+#[test]
+fn a_correct_lockfile_needs_no_recomputed_flags() {
+    let entry = |name: &str, fields: Value| {
+        with_fields(
+            json!({
+                "version": "1.0.0",
+                "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+                "integrity": format!("sha512-{}==", "A".repeat(86)),
+            }),
+            fields,
+        )
+    };
+    for (section, flag) in [
+        ("devDependencies", "dev"),
+        ("optionalDependencies", "optional"),
+    ] {
+        let root = json!({"name": "project", "version": "1.0.0", section: {"host": "1.0.0"}});
+        let plain = json!({"": root, HOST: with_flags(entry("host", json!({})), &[flag])});
+        let bundles = json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}});
+        let bundling = json!({
+            "": root,
+            HOST: with_flags(entry("host", bundles), &[flag]),
+            INNER: with_flags(json!({"version": "1.0.0", "inBundle": true}), &[flag]),
+        });
+        for packages in [plain, bundling] {
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), "package.json", &root);
+            write(
+                dir.path(),
+                "package-lock.json",
+                &json!({
+                    "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                    "packages": packages,
+                }),
+            );
+            for npm in [
+                "10.8.0", NPM_10, "11.0.0", "11.6.1", NPM_11_6_2, "11.6.3", NPM_12,
+            ] {
+                for command in ["install", "ci"] {
+                    let plan = planned(dir.path(), npm, command);
+                    let label = format!("npm {npm} {command}: {packages}");
+                    assert_eq!(plan.lockfile_save, None, "{label}");
+                    assert_eq!(plan.noop_lockfile_save, None, "{label}");
+                    assert!(plan.recomputed.is_empty(), "{label}: {:?}", plan.recomputed);
+                }
+            }
+        }
+    }
+}
+
 fn flags(lockfile: &Value, loc: &str) -> Vec<String> {
     lockfile["packages"][loc]
         .as_object()
@@ -274,7 +324,7 @@ fn saved_lockfiles(
     write(dir, "package-lock.json", &lock(packages));
     write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
 
-    let mut plan = planned(dir, npm);
+    let mut plan = planned(dir, npm, "install");
     let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
     let manifests = ProjectManifests::load_from_dir(dir).unwrap();
     let installed = fs::read_to_string(dir.join(HIDDEN_LOCKFILE_REL)).unwrap();

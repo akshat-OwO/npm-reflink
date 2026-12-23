@@ -265,7 +265,8 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
                     .then_some((loc, entry, flags))
             })
     };
-    if compared().all(|(_, entry, flags)| !flags.extraneous && flags == DepFlags::of_entry(entry)) {
+    if compared().all(|(_, entry, flags)| !flags.extraneous && flags.correction_of(entry).is_none())
+    {
         return Ok(GraphFlags {
             changed: BTreeMap::new(),
             calculated: Some(calculated),
@@ -284,8 +285,8 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
                          doesn't mark it extraneous"
                     .to_owned(),
             })?;
-        } else if flags != DepFlags::of_entry(entry) {
-            changed.insert(loc, flags);
+        } else if let Some(written) = flags.correction_of(entry) {
+            changed.insert(loc, written);
         }
     }
     if let Some((&loc, &computed)) = changed.iter().next()
@@ -312,10 +313,7 @@ fn shown(flags: DepFlags) -> String {
     let set: Vec<&str> = [
         (flags.dev, "dev"),
         (flags.optional, "optional"),
-        (
-            flags.dev_optional && !flags.dev && !flags.optional,
-            "devOptional",
-        ),
+        (flags.dev_optional, "devOptional"),
         (flags.peer, "peer"),
     ]
     .into_iter()

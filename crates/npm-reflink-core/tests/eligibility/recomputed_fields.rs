@@ -246,6 +246,22 @@ fn npm_before_11_6_3_leaves_dev_on_an_optional_dependency_it_reached_through_dev
 }
 
 #[test]
+fn a_recorded_dev_optional_next_to_dev_or_optional_is_removed() {
+    for (section, flag) in [
+        ("devDependencies", "dev"),
+        ("optionalDependencies", "optional"),
+    ] {
+        let project = Project::new(
+            root_with(json!({section: {"a": "1.0.0"}})),
+            json!({"node_modules/a": reg_entry_extra("a", "1.0.0", json!({flag: true, "devOptional": true}))}),
+        );
+        for npm in ["10.8.0", NPM_10, "11.6.2", "11.6.3", NPM_12] {
+            project.assert_recomputes(npm, &[("node_modules/a", "devOptional", Value::Null)]);
+        }
+    }
+}
+
+#[test]
 fn npm_ci_recomputes_flags_when_the_lockfile_reads_the_root_differently() {
     for (workspaces, dev) in [("packages/w", Value::Null), ("packages/w/", json!(true))] {
         let mut project =
