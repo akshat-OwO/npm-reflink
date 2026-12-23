@@ -73,11 +73,15 @@ export class CaseRunner {
     return runs;
   }
 
-  /** What differs from plain npm's `first` run of a step when plain npm runs again. */
-  async #repeatPlain(testCase, lockfile, index, first) {
-    const run = (await this.#play(testCase, lockfile, PLAIN, { again: true, count: index + 1 }))[index];
-    if (!run || inconclusive(run, { plain: true })) return [];
-    return compareRuns(first, run, this.sandbox.workDir).found;
+  /**
+   * What differs from plain npm's `first` run of a step in repeated `runs`. Nothing when one of them
+   * was cut short up to there: what it hadn't installed yet is not a difference npm has with itself.
+   */
+  #plainDifferences(first, runs, index) {
+    const played = runs.slice(0, index + 1);
+    const wasCutShort = (run) => run.exit === 'timeout' || inconclusive(run, { plain: true });
+    if (played.length <= index || played.some(wasCutShort)) return new Map();
+    return compareRuns(first, played[index], this.sandbox.workDir).found;
   }
 
   /**
@@ -131,12 +135,13 @@ export class CaseRunner {
       }
       // When npm deletes the project earlier in a repeated run, that run has no such step to compare.
       if (unknown.size > 0 && repeated?.plain[index] && repeated.reflink[index]) {
-        const plainRepeat = compareRuns(plain[index], repeated.plain[index], sandbox.workDir).found;
+        const plainRepeat = this.#plainDifferences(plain[index], repeated.plain, index);
         const reflinkRepeat = compare(index, repeated.reflink[index]).unknown;
         let settled = settle(unknown, plainRepeat, reflinkRepeat);
         const more = this.npmMajor === 10 && hasNestedBundle(testCase) ? NESTED_BUNDLE_REPEATS : 0;
         for (let i = 0; settled.differences.length > 0 && i < more; i += 1) {
-          for (const [key, difference] of await this.#repeatPlain(testCase, lockfile, index, plain[index])) {
+          const runs = await this.#play(testCase, lockfile, PLAIN, { again: true, count: index + 1 });
+          for (const [key, difference] of this.#plainDifferences(plain[index], runs, index)) {
             plainRepeat.set(key, difference);
           }
           settled = settle(unknown, plainRepeat, reflinkRepeat);
