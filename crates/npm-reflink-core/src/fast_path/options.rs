@@ -38,7 +38,7 @@ pub struct ResolvedLockfile {
     pub text: Arc<str>,
     pub manifest_integrity: BTreeMap<String, String>,
     pub flagged_install_script: BTreeSet<String>,
-    pub inert: BTreeSet<String>,
+    pub skipped: Option<Arc<BTreeSet<String>>>,
     pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
 }
 
@@ -50,7 +50,7 @@ struct ResolvedTreeFacts {
     #[serde(default)]
     flagged_install_script: BTreeSet<String>,
     #[serde(default)]
-    inert: BTreeSet<String>,
+    skipped: Option<BTreeSet<String>>,
     #[serde(default)]
     dep_order: BTreeMap<String, crate::linked::ManifestKeyOrder>,
 }
@@ -69,7 +69,7 @@ impl ResolvedLockfile {
             text: Arc::from(text),
             manifest_integrity: facts.manifest_integrity,
             flagged_install_script: facts.flagged_install_script,
-            inert: facts.inert,
+            skipped: facts.skipped.map(Arc::new),
             dep_order: Arc::new(facts.dep_order),
         })
     }
@@ -87,6 +87,10 @@ impl FastPathOptions {
                 .as_ref()
                 .filter(|r| !r.dep_order.is_empty())
                 .map(|r| Arc::clone(&r.dep_order)),
+            resolved_skips: self
+                .resolved_lockfile
+                .as_ref()
+                .and_then(|r| r.skipped.clone()),
         }
     }
 

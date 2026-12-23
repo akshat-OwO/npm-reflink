@@ -19,12 +19,20 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 creates the folder `@s` for what the skipped `a` needs, and leaves it empty.
+    // npm 10 leaves out `c`, because only the skipped `b` needs it: `a` has its own copy. npm-reflink
+    // installs `c`. The first step puts it in the Package Store.
     known: 250,
     npm: [10],
-    packages: { a: { '1.0.0': { os: ['win32'], dependencies: { '@s/b': '1.0.0' } } }, '@s/b': { '1.0.0': {} }, c: { '1.0.0': {} } },
-    files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
-    steps: [step('ci')],
+    packages: {
+      a: { '1.0.0': { dependencies: { c: '1.0.0' }, bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
+      b: { '1.0.0': { os: ['win32'], dependencies: { c: '1.0.0' } } },
+      c: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '1.0.0' }, optionalDependencies: { b: '1.0.0' } }) },
+    steps: [
+      step('ci'),
+      step('install', set('dependencies', 'c', null), { remove: 'node_modules' }, { remove: 'package-lock.json' }),
+    ],
   },
   {
     // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
@@ -47,14 +55,6 @@ const CASES = [
     packages: { a: { '1.0.0': { dependencies: { b: '1.0.0' } } }, b: { '1.0.0': {} } },
     files: { 'package.json': manifest({ devDependencies: { a: '1.0.0' } }) },
     steps: [step('ci'), step('install', set('dependencies', 'b', '^1.0.0'))],
-  },
-  {
-    // npm audits 2 packages. npm-reflink says 3, and that the omitted `b` is looking for funding.
-    known: 'omitted packages in the summary',
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': {} }, b: { '1.0.0': { funding: 'https://example.com/b' } } },
-    files: { 'package.json': manifest({ devDependencies: { b: '1.0.0' } }) },
-    steps: [step('install --omit=dev', set('dependencies', 'a', '1.0.0'))],
   },
   {
     // npm marks the bundled `b` as extraneous in both lockfiles. npm-reflink doesn't.

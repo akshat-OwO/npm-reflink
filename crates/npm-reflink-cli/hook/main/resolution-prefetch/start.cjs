@@ -7,11 +7,13 @@ function startResolutionPrefetch(ctx, arb, options) {
   attachPrefetchTarballs(p);
   const {
     opts,
+    ci,
     fs,
     path,
     root,
     deps,
     queueLockedTarballs,
+    queueTarball,
     walk,
     resolveEdge,
     packumentAbort,
@@ -95,10 +97,44 @@ function startResolutionPrefetch(ctx, arb, options) {
     .catch((err) => debugLog(`resolution prefetch: seeding failed (${err && err.message})`))
     .finally(() => lockSeeded());
 
+  function queueBelowSkipped(tree) {
+    if (!tarballs || !tree || !tree.inventory) {
+      return;
+    }
+    const alreadyInstalled = (node) => {
+      if (ci) {
+        return false;
+      }
+      try {
+        const manifest = fs.readFileSync(path.join(node.path, 'package.json'), 'utf8');
+        return JSON.parse(manifest).version === node.version;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const { arboristLib } = ctx;
+      const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
+      for (const node of installedOnlyBelowSkipped(skipped, opts)) {
+        if (/^https?:/.test(node.resolved || '') && !alreadyInstalled(node)) {
+          queueTarball(
+            node.packageName,
+            node.resolved,
+            pickSha512(node.integrity),
+            () => node.isRegistryDependency,
+          );
+        }
+      }
+    } catch (err) {
+      debugLog(`resolution prefetch: skipped packages: ${err && err.message}`);
+    }
+  }
+
   function settle(tree) {
     if (p.settled) {
       return;
     }
+    queueBelowSkipped(tree);
     p.settled = true;
     packumentAbort.abort();
     const needed = new Set();

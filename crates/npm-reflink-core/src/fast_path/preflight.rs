@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     eligibility::{
-        AllReasons, Eligibility, IneligibleReason, NpmRuntime, Plan, PlannedNodeKind, ReasonSink,
+        AllReasons, Eligibility, IneligibleReason, NpmRuntime, Plan, ReasonSink,
         UnplannedScriptEntry, evaluate_dir_collect, node_modules_depth,
     },
     fast_path::{
@@ -148,24 +148,6 @@ pub(crate) fn check_script_policy_preflight<S: ReasonSink>(
         }
     }
     Ok(())
-}
-
-pub(crate) fn plans_any(plan: &Plan, locations: &BTreeSet<String>) -> bool {
-    if locations.is_empty() {
-        return false;
-    }
-    match plan.linked.as_deref() {
-        Some(linked) => linked
-            .source_lockfile_paths
-            .values()
-            .chain(linked.shared_source_paths.values().flatten())
-            .any(|source| locations.contains(source)),
-        None => plan
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
-            .any(|node| locations.contains(&node.path)),
-    }
 }
 
 pub(crate) fn fill_store_integrity(

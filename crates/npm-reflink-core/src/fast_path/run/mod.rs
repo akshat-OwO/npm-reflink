@@ -210,6 +210,7 @@ fn install_from_store(
     }
 
     if ctx.plan.nodes.is_empty()
+        && ctx.plan.skipped_parent_dirs.is_empty()
         && ctx
             .plan
             .linked

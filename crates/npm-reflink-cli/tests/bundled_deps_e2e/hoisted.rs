@@ -337,11 +337,13 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     let h_omit = make_project(&work.path().join("h-omit-dev"), &registry, &dev_pkg);
     let v_omit_out = isolated_npm_cmd(&v_omit, &scratch, &vanilla_cache)
         .args(["install", "--ignore-scripts", "--omit=dev"])
+        .env_remove("npm_config_audit")
         .output()
         .unwrap();
     assert_ok(&v_omit_out, "vanilla install --omit=dev without a lockfile");
     let h_omit_out = hooked_npm_cmd(&h_omit, &scratch, &hooked_cache, &store, &hook, true)
         .args(["install", "--ignore-scripts", "--omit=dev"])
+        .env_remove("npm_config_audit")
         .output()
         .unwrap();
     assert_ok(&h_omit_out, "hooked install --omit=dev without a lockfile");
@@ -351,6 +353,7 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         stderr_str(&h_omit_out)
     );
     assert_project_matches(&v_omit, &h_omit);
+    assert!(npm_summary(&v_omit_out).contains(", and audited "));
     assert_eq!(npm_summary(&h_omit_out), npm_summary(&v_omit_out));
 
     let v_install = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)

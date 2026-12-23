@@ -131,19 +131,6 @@ pub fn active_npm_defines_allow_remote() -> bool {
     })
 }
 
-pub fn active_npm_marks_inert_optionals() -> bool {
-    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
-        fs::read_to_string(
-            npm_dir.join("node_modules/@npmcli/arborist/lib/arborist/build-ideal-tree.js"),
-        )
-        .is_ok_and(|source| source.contains("node.inert = true"))
-    })
-}
-
-pub fn npm_leaves_empty_scope_dirs() -> bool {
-    !active_npm_marks_inert_optionals()
-}
-
 pub fn linked_rerun_failure(stderr: &str, project: &Path, scripted: &[&str]) -> Vec<String> {
     let lines: Vec<&str> = stderr
         .lines()

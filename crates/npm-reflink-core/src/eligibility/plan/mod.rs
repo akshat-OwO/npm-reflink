@@ -42,7 +42,7 @@ impl Eligibility {
             None,
             &mut FirstReason,
             &mut NoLookup,
-            false,
+            None,
         ) {
             Ok(plan) => Self::Eligible(Box::new(plan)),
             Err(reason) => Self::Ineligible(reason),
@@ -92,6 +92,10 @@ pub struct Plan {
     pub integrity_fetches: BTreeMap<String, IntegrityFetch>,
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
+    #[serde(skip)]
+    pub skipped_parent_dirs: BTreeSet<String>,
+    #[serde(skip)]
+    pub skipped_bundlers: BTreeSet<String>,
     #[serde(skip)]
     pub inert: BTreeSet<String>,
     #[serde(skip)]

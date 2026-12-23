@@ -68,8 +68,6 @@ pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
 
 pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
 
-pub const POST_RESOLVE_INERT_REASON: &str = "post-resolve-inert";
-
 pub const HIDDEN_LOCKFILE_FORMAT_REASON: &str = "hidden-lockfile-format";
 
 pub const NO_ROLLBACK_IDENTITY_REASON: &str = "no-rollback-identity";

@@ -42,6 +42,9 @@ mod trash;
 #[cfg(test)]
 mod damage;
 
+#[cfg(test)]
+mod skipped_optionals;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod interrupted_project;

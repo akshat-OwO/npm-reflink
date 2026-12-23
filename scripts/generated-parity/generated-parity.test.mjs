@@ -175,23 +175,23 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {}).slice(0, 2), [['no audit on the Fast-Path'], 3], 'another count');
   assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
 
-  const packages = {
-    'node_modules/a': { optional: true, os: ['win32'], dependencies: { '@s/b': '1' } },
-    'node_modules/@s/b': { optional: true },
-    'node_modules/c': {},
-  };
   const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
-  const c = file('node_modules/c');
-  const below = { packages, tree: `d node_modules/@s 0755\n${file('node_modules/@s/b')}${c}` };
-  assert.deepEqual(known(below, { packages, tree: c }, { npmMajor: 10 }), [[250], 0, true]);
-  assert.deepEqual(known(below, { packages, tree: c }, { npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known(below, { packages }, { npmMajor: 10 }).slice(0, 2), [[250], 2], 'c has another cause');
-
-  const edited = below.tree.replace(`@s/b/package.json 0644 1 ${HASH}`, `@s/b/package.json 0644 2 ${'1'.repeat(64)}`);
-  assert.notEqual(edited, below.tree);
-  assert.deepEqual(known(below, { packages, tree: edited }, { npmMajor: 10 })[0], [], 'on both sides, with other content');
-  const needed = { ...packages, 'node_modules/@s/b': {} };
-  assert.deepEqual(known({ ...below, packages: needed }, { packages: needed, tree: c }, { npmMajor: 10 })[0], [], 'not only optional');
+  const packages = {
+    'node_modules/a': { dependencies: { c: '1' }, bundleDependencies: ['c'] },
+    'node_modules/a/node_modules/c': { inBundle: true },
+    'node_modules/b': { optional: true, os: ['win32'], dependencies: { c: '1' } },
+    'node_modules/c': { dependencies: { d: '1' } },
+    'node_modules/d': {},
+  };
+  const [bundler, extra] = [file('node_modules/a'), file('node_modules/c') + file('node_modules/d')];
+  const [without, withExtra] = [{ packages, tree: bundler }, { packages, tree: bundler + extra }];
+  const resolvedFirst = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(without, withExtra, resolvedFirst), [[250], 0, true]);
+  assert.deepEqual(known(without, withExtra, { ...resolvedFirst, npmMajor: 11 })[0], [], 'npm 10 only');
+  assert.deepEqual(known(without, withExtra, { ...resolvedFirst, status: 'done' })[0], [], 'with a lockfile');
+  assert.deepEqual(known(withExtra, without, resolvedFirst)[0], [], 'missing instead of extra');
+  const unbundled = { ...packages, 'node_modules/a/node_modules/c': undefined };
+  assert.deepEqual(known({ ...without, packages: unbundled }, { ...withExtra, packages: unbundled }, resolvedFirst)[0], [], 'no own copy');
 
   const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
@@ -208,17 +208,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(fresh, stale, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
   assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
   assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
-
-  const omitted = { 'node_modules/b': { dev: true } };
-  const counted = (n) => ({ packages: omitted, stdout: `\nadded 1 package, and audited ${n} packages in 1s\n\nfound 0 vulnerabilities\n` });
-  const omit = { status: 'done-after-resolve', reason: 'out of sync', run: ['install', '--omit=dev'] };
-  assert.deepEqual(known(counted(2), counted(3), omit), [['omitted packages in the summary'], 0, false]);
-  assert.deepEqual(known(counted(2), counted(4), omit)[0], [], 'more than were omitted');
-  assert.deepEqual(known(counted(3), counted(2), omit)[0], []);
-  assert.deepEqual(known(counted(2), counted(3), { ...omit, run: ['install'] })[0], []);
-  const funded = { packages: omitted, stdout: `${counted(3).stdout}${funding}` };
-  assert.deepEqual(known(counted(2), funded, omit), [['omitted packages in the summary'], 0, false]);
-  assert.deepEqual(known({ packages: omitted, stdout: `${counted(2).stdout}${funding}` }, counted(3), omit)[0], []);
 
   const spare = (extraneous, inBundle = true) => ({
     packages: { 'node_modules/a': { inBundle } },

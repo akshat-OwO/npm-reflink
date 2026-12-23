@@ -125,7 +125,6 @@ fn hook_writable_entries_match_vanilla_npm_under_umasks_and_npm_umask() {
         write_json_file(&dir.join("package-lock.json"), &lock);
     };
 
-    let npm_major = npm_major_version().unwrap_or(11);
     let cases: &[(&str, Option<&str>)] = &[
         ("022", None),
         ("002", None),
@@ -175,7 +174,7 @@ fn hook_writable_entries_match_vanilla_npm_under_umasks_and_npm_umask() {
 
         let v_tree = snapshot_tree(&vanilla.join("node_modules"));
         let h_tree = snapshot_tree(&hooked.join("node_modules"));
-        assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+        assert_trees_match_npm(&v_tree, &h_tree);
         for rel in ["node_modules", "node_modules/.package-lock.json"] {
             let mode =
                 |root: &Path| fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o7777;

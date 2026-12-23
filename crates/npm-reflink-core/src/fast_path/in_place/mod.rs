@@ -11,6 +11,7 @@ use crate::{
         noop::project_has_any_scripts, options::FastPathOptions, publish::set_dir_mode,
         result::FastPathError,
     },
+    fault,
     lockfile::ProjectManifests,
     umask::Umask,
 };
@@ -124,6 +125,13 @@ pub(crate) struct CreatedDirs {
 }
 
 impl CreatedDirs {
+    pub(crate) fn kept() -> Self {
+        Self {
+            dirs: Vec::new(),
+            armed: false,
+        }
+    }
+
     pub(crate) fn ensure(&mut self, dir: &Path, umask: Umask) -> Result<(), FastPathError> {
         let mut missing = Vec::new();
         let mut cur = dir;
@@ -135,7 +143,7 @@ impl CreatedDirs {
             cur = parent;
         }
         for path in missing.into_iter().rev() {
-            match fs::create_dir(&path) {
+            match fault::step("parent-dir-created", || fs::create_dir(&path)) {
                 Ok(()) => {
                     set_dir_mode(&path, umask)?;
                     self.dirs.push(path);

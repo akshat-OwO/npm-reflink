@@ -58,14 +58,19 @@ function absentPackages(run) {
   return Object.keys(packages).filter((at) => at && !packages[at].link && !run.tree.includes(`f ${at}/package.json `));
 }
 
-/** Optional packages for another platform that npm left out, and what only optional packages need. */
-function skippedPackages(run) {
+/** Optional packages for another platform that npm left out. */
+function wrongPlatformPackages(run) {
   const packages = lockedPackages(run);
-  const skipped = absentPackages(run).filter((at) => {
+  return absentPackages(run).filter((at) => {
     const { optional, os, cpu, libc } = packages[at];
     return optional && (os || cpu || libc);
   });
-  return new Set([...withDependencies(packages, skipped)].filter((at) => packages[at].optional || packages[at].devOptional));
+}
+
+/** Optional packages for another platform that npm left out, and what only optional packages need. */
+function skippedPackages(run) {
+  const packages = lockedPackages(run);
+  return new Set([...withDependencies(packages, wrongPlatformPackages(run))].filter((at) => packages[at].optional || packages[at].devOptional));
 }
 
 /** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
@@ -91,6 +96,22 @@ function moreAdded(npm, ours) {
   return after - before;
 }
 
+/** What npm left out because only skipped packages need it: an installed one has its own bundled copy. */
+function shadowedByBundles(run) {
+  const packages = lockedPackages(run);
+  const absent = new Set(absentPackages(run));
+  const below = withDependencies(packages, wrongPlatformPackages(run));
+  const shadowed = Object.keys(packages).flatMap((bundler) => {
+    if (absent.has(bundler)) return [];
+    const parent = bundler.slice(0, Math.max(bundler.lastIndexOf('/node_modules/'), 0));
+    return (packages[bundler].bundleDependencies ?? [])
+      .filter((name) => packages[`${bundler}/node_modules/${name}`]?.inBundle)
+      .map((name) => resolveFrom(packages, parent, name))
+      .filter((location) => below.has(location) && absent.has(location));
+  });
+  return [...withDependencies(packages, shadowed)].filter((location) => absent.has(location));
+}
+
 export const RULES = [
   {
     // An install straight from the lockfile runs no audit and prints npm's summary line without it.
@@ -105,20 +126,19 @@ export const RULES = [
     },
   },
   {
-    // npm 10 installs what a skipped optional package depends on, and leaves empty folders behind.
+    // Without a lockfile, npm-reflink installs what only a skipped package needs when another package
+    // bundles its own copy of it. npm 10 loads that copy first, and then skips the outer one.
     known: 250,
-    explains({ found, plain, npmMajor }) {
-      if (npmMajor !== 10) return [];
-      const skipped = [...skippedPackages(plain)];
-      const inside = (path) => skipped.some((location) => path === location || path.startsWith(`${location}/`));
-      const above = (path) => skipped.some((location) => location.startsWith(`${path}/`));
+    explains({ found, plain, path, npmMajor }) {
+      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
+      const extra = shadowedByBundles(plain);
+      const inside = (at) => extra.some((location) => at === location || at.startsWith(`${location}/`));
       const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, entry]) => {
-        const { kind, path, at, text } = entry;
-        const target = /^[-+] l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
-        if (kind === 'bin-links' && target) return text.startsWith('-') && inside(`node_modules/${target}`);
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        if (locked) return inside(locked) && /: \(absent\) -> | -> \(absent\)$/.test(text);
-        return /^[-+] /.test(text) && (inside(path) || (/^[-+] d /.test(text) && above(path)));
+        const { kind, path: at, at: field, text } = entry;
+        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(field)?.[1];
+        if (locked) return inside(locked) && text.includes(': (absent) -> ');
+        const target = kind === 'bin-links' && /^\+ l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
+        return text.startsWith('+ ') && inside(target ? `node_modules/${target}` : at);
       });
       if (files.length === 0) return [];
       return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
@@ -153,30 +173,6 @@ export const RULES = [
           return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
         }),
       );
-    },
-  },
-  {
-    // After npm resolved the tree, the summary counts packages that `--omit` left out.
-    known: 'omitted packages in the summary',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, path, run, workDir }) {
-      if (!path.reason || !['done-after-resolve', 'noop'].includes(path.status)) return [];
-      if (!run.some((arg) => arg.startsWith('--omit='))) return [];
-      const summary = ({ stdout }) => {
-        const text = normalizeOutput(stdout, workDir).join('\n');
-        const [audited, funded] = [/\baudited (\d+) /, /^(\d+) packages? (?:is|are) looking for funding$/m].map((count) =>
-          Number(count.exec(text)?.[1] ?? 0),
-        );
-        const rest = text
-          .replace(/(?<=\baudited )\d+ packages?/, '')
-          .replace(/\n\d+ packages? (?:is|are) looking for funding\n {2}run `npm fund` for details\n/, '');
-        return { audited, funded, rest };
-      };
-      const [npm, ours] = [summary(plain), summary(reflink)];
-      const absent = absentPackages(plain);
-      const more = ['audited', 'funded'].map((count) => ours[count] - npm[count]);
-      const explained = more.every((n) => n >= 0 && n <= absent.length);
-      return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
     },
   },
   {

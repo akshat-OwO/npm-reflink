@@ -6,18 +6,21 @@ pub(super) struct PlanContext<'a> {
     pub(super) cmd: InstallCommand,
     pub(super) effective: &'a EffectiveConfig,
     pub(super) config: &'a NpmConfig,
-    pub(super) platform: &'a Platform,
+    pub(super) host_checks: HostChecks<'a>,
     pub(super) packages: &'a Packages<'a>,
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) graph: &'a LockfileGraph<'a>,
-    pub(super) host_libc: Option<&'a str>,
-    pub(super) check_required_engines: bool,
-    pub(super) skips_omitted_engines: bool,
+    pub(super) optional_sets: &'a OptionalSets<'a>,
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) lockfile_raw: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedByNpm<'a> {
+    pub(super) skipped: Option<&'a BTreeSet<String>>,
 }
 
 pub(super) struct PlanBuilder<'a, 's, S> {
@@ -32,6 +35,7 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     pub(super) sink: &'s mut S,
     lookup: &'s mut dyn IntegrityLookup,
     bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
+    skips_omitted_checks: std::cell::OnceCell<bool>,
 }
 
 #[allow(
@@ -50,7 +54,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     cwd: Option<&Path>,
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
-    resolved_by_npm: bool,
+    resolved: Option<ResolvedByNpm<'_>>,
 ) -> Result<Plan, IneligibleReason> {
     let cmd = match InstallCommand::parse(command) {
         Some(cmd) => cmd,
@@ -144,7 +148,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
                 matches_raw_spec: config.override_matches_raw_spec,
                 workspace_mode,
             },
-            resolved_by_npm,
+            resolved.is_some(),
         )
         .map(Some),
         || None,
@@ -199,7 +203,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &graph,
         &left_out,
         overrides,
-        resolved_by_npm,
+        resolved.is_some(),
     )?;
     let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
@@ -223,74 +227,30 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         None => None,
     };
 
-    let mut inert: BTreeSet<&str> = BTreeSet::new();
-    for (loc, entry) in packages {
-        if loc.is_empty() || entry.link || workspace_paths.contains(loc.as_ref()) {
-            continue;
-        }
-        if entry.optional && !inert.contains(loc.as_ref()) {
-            let platform_ok = check_platform_entry(entry, opt_os, opt_cpu, opt_libc);
-            let engine_ok = if platform_ok {
-                match engine_eval.check(entry.engines.as_ref()) {
-                    EngineCheck::Pass => true,
-                    EngineCheck::Mismatch(_) => false,
-                    EngineCheck::Indeterminate(detail) => {
-                        sink.report(IneligibleReason::IncompatibleEngine {
-                            path: loc.to_string(),
-                            detail,
-                        })?;
-                        true
-                    }
-                }
-            } else {
-                true
-            };
-            if !platform_ok || !engine_ok {
-                let set = compute_optional_set(loc.as_ref(), &graph, &inert, &workspace_paths);
-                inert.extend(set);
-            }
-        }
-    }
-
-    let check_required_engines = effective.engine_strict || effective.engine_strict_configured;
-    let skips_omitted_engines = if check_required_engines && !effective.omit.is_empty() {
-        config.skips_omitted_engine_checks()
-    } else {
-        true
+    let optional_sets = OptionalSets::new(&graph, &workspace_paths, config);
+    let skip_inputs = SkipInputs {
+        packages,
+        workspace_paths: &workspace_paths,
+        optional_sets: &optional_sets,
+        omit: &effective.omit,
+        host: (opt_os, opt_cpu, opt_libc),
+        skipped_by_npm: resolved.and_then(|resolved| resolved.skipped),
     };
-    if check_required_engines {
-        if !(supports_dev_engines && manifests.root.dev_engines.is_some()) {
-            match engine_eval.check(manifests.root.engines.as_ref()) {
-                EngineCheck::Pass => {}
-                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
-                    sink.report(IneligibleReason::IncompatibleEngine {
-                        path: String::new(),
-                        detail,
-                    })?;
-                }
-            }
-        }
-        for ws_rel in &workspace_paths {
-            let ws_engines = manifests
-                .workspaces
-                .get(ws_rel)
-                .map(|m| m.engines.as_ref())
-                .unwrap_or_else(|| {
-                    packages
-                        .get(ws_rel.as_str())
-                        .and_then(|e| e.engines.as_ref())
-                });
-            match engine_eval.check(ws_engines) {
-                EngineCheck::Pass => {}
-                EngineCheck::Mismatch(detail) | EngineCheck::Indeterminate(detail) => {
-                    sink.report(IneligibleReason::IncompatibleEngine {
-                        path: ws_rel.clone(),
-                        detail,
-                    })?;
-                }
-            }
-        }
-    }
+    let inert = skipped_packages(sink, &skip_inputs, &mut engine_eval)?;
+
+    let host_checks = HostChecks {
+        platform,
+        libc: host_libc,
+        engines: effective.engine_strict || effective.engine_strict_configured,
+    };
+    host_checks.report_rejected_projects(
+        sink,
+        packages,
+        manifests,
+        &workspace_paths,
+        supports_dev_engines,
+        &mut engine_eval,
+    )?;
 
     let bundles = index_bundles(
         sink,
@@ -305,13 +265,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         cmd,
         effective: &effective,
         config,
-        platform,
+        host_checks,
         packages,
         workspace_paths: &workspace_paths,
         graph: &graph,
-        host_libc,
-        check_required_engines,
-        skips_omitted_engines,
+        optional_sets: &optional_sets,
         bundles,
         inert: &inert,
         manifests,
@@ -330,6 +288,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         sink,
         lookup,
         bin_dir_step: std::cell::OnceCell::new(),
+        skips_omitted_checks: std::cell::OnceCell::new(),
     };
     let deprecations: BTreeMap<String, Deprecation> = packages
         .iter()
@@ -362,7 +321,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
-    let funding = if effective.fund && effective.loglevel != "silent" && !resolved_by_npm {
+    let skipped_parent_dirs = skipped_parent_dirs(&skip_inputs, config, &inert, &omitted, &nodes);
+    let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
+    let funding = if effective.fund && effective.loglevel != "silent" && resolved.is_none() {
         let omit_counts = effective.install_strategy == InstallStrategy::Linked;
         FundingTree {
             packages,
@@ -431,6 +392,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             registry_manifests,
             integrity_fetches,
             omitted,
+            skipped_parent_dirs,
+            skipped_bundlers,
             link_target_bins,
             workspace_link_bins,
         },
@@ -438,7 +401,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bins,
         &mut engine_eval,
     )?;
-    if audit_requested && !resolved_by_npm {
+    if audit_requested && resolved.is_none() {
         sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "audit".to_owned(),
             value: "true".to_owned(),
@@ -451,6 +414,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
 mod bundles;
 use bundles::*;
+
+mod rejected;
+pub(super) use rejected::HostChecks;
+
+mod skipped;
+use skipped::*;
 
 mod lockfile_view;
 use lockfile_view::*;

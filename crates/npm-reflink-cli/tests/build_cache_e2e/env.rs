@@ -283,11 +283,7 @@ pub(super) fn assert_fast_path(out: &Output, what: &str) {
 impl Env {
     pub(super) fn parity(&self, vanilla: &BTreeMap<String, TreeEntry>, dir: &Path) {
         let node_modules = dir.join("node_modules");
-        assert_trees_match_npm(
-            vanilla,
-            &snapshot_tree(&node_modules),
-            npm_leaves_empty_scope_dirs(),
-        );
+        assert_trees_match_npm(vanilla, &snapshot_tree(&node_modules));
         assert_store_links_read_only(self.store.path(), &node_modules);
         if self.store.path().join("v2/packages").is_dir()
             || self.store.path().join("v2/writable-packages").is_dir()

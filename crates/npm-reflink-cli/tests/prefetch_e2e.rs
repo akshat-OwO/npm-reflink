@@ -361,11 +361,7 @@ fn partial_cache_prefetches_only_missing_packages() {
         vec![f.pkg("beta-pkg").tarball_path()],
         "only the missing package is fetched, once"
     );
-    assert_trees_match_npm(
-        &vanilla_tree,
-        &snapshot_tree(&project.join("node_modules")),
-        true,
-    );
+    assert_trees_match_npm(&vanilla_tree, &snapshot_tree(&project.join("node_modules")));
     assert_eq!(
         fs::read_to_string(project.join("package-lock.json")).unwrap(),
         fs::read_to_string(vanilla.join("package-lock.json")).unwrap()
@@ -460,7 +456,6 @@ fn cold_install_prefetches_every_package() {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&project.join("node_modules")),
-        true,
     );
     assert_store_entries_published(&store);
     assert_eq!(store_entry_dirs(&store).len(), f.packages.len());
@@ -666,7 +661,6 @@ fn cold_install_fetches_entries_without_a_sha512() {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&project.join("node_modules")),
-        true,
     );
     assert_eq!(
         fs::read_to_string(project.join("package-lock.json")).unwrap(),
@@ -763,7 +757,6 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&project.join("node_modules")),
-        true,
     );
     assert_eq!(
         fs::read_to_string(project.join("package-lock.json")).unwrap(),
