@@ -1,4 +1,24 @@
-use super::*;
+use super::{
+    record::{Found, FoundNode},
+    *,
+};
+use crate::pause;
+
+const READ_ONLY_DIR_MODE: u32 = 0o555;
+
+pub(super) fn entry_dir_mode(kind: EntryKind) -> u32 {
+    match kind {
+        EntryKind::ReadOnly => READ_ONLY_DIR_MODE,
+        EntryKind::Writable => WRITABLE_ENTRY_UMASK.dir_mode(),
+    }
+}
+
+pub(super) fn entry_file_mode(mode: u32, kind: EntryKind) -> u32 {
+    match kind {
+        EntryKind::ReadOnly => 0o444 | (mode & 0o111),
+        EntryKind::Writable => WRITABLE_ENTRY_UMASK.file_mode(mode),
+    }
+}
 
 pub(crate) fn lexical_target_within_root(rel_dir: &Path, target: &Path) -> Result<(), String> {
     let mut depth: usize = rel_dir
@@ -31,8 +51,9 @@ pub(super) fn finalize_staged_tree(
     root: &Path,
     integrity: Integrity,
     modes: EntryKind,
-) -> Result<(), StoreError> {
+) -> Result<Vec<Found>, StoreError> {
     let mut canonical_root: Option<PathBuf> = None;
+    let mut found = Vec::new();
     finalize_staged_dir(
         root,
         root,
@@ -40,7 +61,9 @@ pub(super) fn finalize_staged_tree(
         &mut canonical_root,
         integrity,
         modes,
-    )
+        &mut found,
+    )?;
+    Ok(found)
 }
 
 fn finalize_staged_dir(
@@ -50,6 +73,7 @@ fn finalize_staged_dir(
     canonical_root: &mut Option<PathBuf>,
     integrity: Integrity,
     modes: EntryKind,
+    found: &mut Vec<Found>,
 ) -> Result<(), StoreError> {
     let io_err = |path: &Path, source: io::Error| StoreError::CopyTree {
         integrity,
@@ -58,9 +82,16 @@ fn finalize_staged_dir(
         source,
     };
 
-    for entry_res in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
-        let entry = entry_res.map_err(|e| io_err(dir, e))?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+        let entry = entry.map_err(|e| io_err(dir, e))?;
+        entries.push((entry.file_name(), entry));
+    }
+    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    for (name, entry) in entries {
         let path = entry.path();
+        pause::point().map_err(|e| io_err(&path, e))?;
+        let rel_path = rel_dir.join(name);
         let file_type = entry.file_type().map_err(|e| io_err(&path, e))?;
 
         if file_type.is_symlink() {
@@ -87,9 +118,26 @@ fn finalize_staged_dir(
                     resolved.display()
                 )));
             }
+            found.push(Found {
+                path: rel_path,
+                node: FoundNode::Symlink { target },
+            });
         } else if file_type.is_dir() {
-            let child_rel = rel_dir.join(entry.file_name());
-            finalize_staged_dir(root, &path, &child_rel, canonical_root, integrity, modes)?;
+            found.push(Found {
+                path: rel_path.clone(),
+                node: FoundNode::Dir {
+                    mode: entry_dir_mode(modes),
+                },
+            });
+            finalize_staged_dir(
+                root,
+                &path,
+                &rel_path,
+                canonical_root,
+                integrity,
+                modes,
+                found,
+            )?;
             let set_mode = match modes {
                 EntryKind::ReadOnly => seal_dir_read_only(&path),
                 EntryKind::Writable => set_dir_writable_entry_mode(&path),
@@ -100,7 +148,10 @@ fn finalize_staged_dir(
                 source,
             })?;
         } else if file_type.is_file() {
-            set_entry_file_mode(&path, integrity, modes)?;
+            found.push(Found {
+                path: rel_path,
+                node: set_entry_file_mode(&path, integrity, modes)?,
+            });
         } else {
             return Err(StoreError::UnsupportedFileType { integrity, path });
         }
@@ -130,29 +181,21 @@ fn set_entry_file_mode(
     path: &Path,
     integrity: Integrity,
     modes: EntryKind,
-) -> Result<(), StoreError> {
+) -> Result<FoundNode, StoreError> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
+    let set_permissions_err = |source| StoreError::SetPermissions {
         integrity,
         path: path.to_path_buf(),
         source,
-    })?;
-    let current = meta.permissions().mode() & 0o7777;
-    let mode = match modes {
-        EntryKind::ReadOnly => 0o444 | (current & 0o111),
-        EntryKind::Writable => WRITABLE_ENTRY_UMASK.file_mode(current),
     };
-    if current == mode {
-        return Ok(());
+    let meta = fs::symlink_metadata(path).map_err(set_permissions_err)?;
+    let current = meta.permissions().mode() & 0o7777;
+    let mode = entry_file_mode(current, modes);
+    if current != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(set_permissions_err)?;
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
-        StoreError::SetPermissions {
-            integrity,
-            path: path.to_path_buf(),
-            source,
-        }
-    })
+    FoundNode::file(&meta, mode).map_err(set_permissions_err)
 }
 
 #[cfg(not(unix))]
@@ -160,23 +203,20 @@ fn set_entry_file_mode(
     path: &Path,
     integrity: Integrity,
     modes: EntryKind,
-) -> Result<(), StoreError> {
-    let meta = fs::symlink_metadata(path).map_err(|source| StoreError::SetPermissions {
+) -> Result<FoundNode, StoreError> {
+    let set_permissions_err = |source| StoreError::SetPermissions {
         integrity,
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let meta = fs::symlink_metadata(path).map_err(set_permissions_err)?;
     let mut perms = meta.permissions();
     let read_only = modes == EntryKind::ReadOnly;
-    if perms.readonly() == read_only {
-        return Ok(());
+    if perms.readonly() != read_only {
+        perms.set_readonly(read_only);
+        fs::set_permissions(path, perms).map_err(set_permissions_err)?;
     }
-    perms.set_readonly(read_only);
-    fs::set_permissions(path, perms).map_err(|source| StoreError::SetPermissions {
-        integrity,
-        path: path.to_path_buf(),
-        source,
-    })
+    FoundNode::file(&meta, entry_file_mode(0, modes)).map_err(set_permissions_err)
 }
 
 pub(super) fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
@@ -188,10 +228,25 @@ pub(super) fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<
 }
 
 #[cfg(unix)]
+pub(super) fn set_mode_and_keep_execute_bits(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let now = fs::symlink_metadata(path)?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode | (now & 0o111)))
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_mode_and_keep_execute_bits(path: &Path, mode: u32) -> io::Result<()> {
+    let mut perms = fs::symlink_metadata(path)?.permissions();
+    perms.set_readonly(mode & 0o222 == 0);
+    fs::set_permissions(path, perms)
+}
+
+#[cfg(unix)]
 pub(super) fn is_dir_read_only(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
 
-    meta.permissions().mode() & 0o777 == 0o555
+    meta.permissions().mode() & 0o777 == READ_ONLY_DIR_MODE
 }
 
 #[cfg(not(unix))]
@@ -207,7 +262,7 @@ pub(crate) fn seal_dir_read_only(path: &Path) -> io::Result<()> {
     if is_dir_read_only(&meta) {
         return Ok(());
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o555))
+    fs::set_permissions(path, fs::Permissions::from_mode(READ_ONLY_DIR_MODE))
 }
 
 #[cfg(not(unix))]
@@ -281,6 +336,7 @@ pub(crate) fn remove_tree_force(path: &Path) -> io::Result<()> {
 
     make_entry_removable(path, true)?;
     for entry_res in fs::read_dir(path)? {
+        pause::point()?;
         let entry = entry_res?;
         let child_path = entry.path();
         let file_type = entry.file_type()?;

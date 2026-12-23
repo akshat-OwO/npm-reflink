@@ -190,3 +190,80 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
         }
     }
 }
+
+#[test]
+fn repeated_deprecations_are_cleaned_once_and_print_as_npm_formats_them() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const [hookPath, npmDir] = process.argv.slice(1);
+const npmRedact = require(require.resolve('@npmcli/redact', { paths: [npmDir] }));
+const { redactLog } = npmRedact;
+let cleaned = [];
+npmRedact.redactLog = (text) => {
+  cleaned.push(text);
+  return redactLog(text);
+};
+const formatter = path.join(npmDir, 'lib', 'utils', 'format.js');
+const { formatWithOptions } = require(formatter);
+const { writeDeprecations } = require(hookPath);
+
+const multiline = 'Use new-api instead\n\n(See the guide)\r\n  npm i new-api\n';
+const secrets = [
+  'https://user:secret@example.com/x?a=1',
+  `token=npm_${'a'.repeat(36)}`,
+  '123e4567-e89b-12d3-a456-426614174000',
+  '\x1b[31mred\x1b[39m \x1b[2J\x9b',
+].join(' ');
+const deprecations = [
+  { id: 'old-api@1.0.0', message: multiline },
+  { id: 'old-api@2.0.0', message: multiline },
+  { id: '@scope/old@1.0.0', message: secrets },
+  { id: '@scope/older@1.0.0', message: secrets },
+  { id: '@scope/older@1.0.0', message: secrets },
+  { id: 'percent@1.0.0', message: '100%s %d %% %o' },
+  { id: 'no-reason@1.0.0', message: '' },
+];
+const prefix = ['npm', 'warn', 'deprecated'];
+const expected = deprecations.map(({ id, message }) =>
+  formatWithOptions({ prefix }, `${id}: ${message}`),
+);
+const npmCleans = cleaned.length > 0;
+assert.equal(npmCleans, String(fs.readFileSync(formatter)).includes('redactLog'));
+
+cleaned = [];
+const written = [];
+process.stderr.write = (text) => written.push(text);
+writeDeprecations(npmDir, deprecations, false);
+delete process.stderr.write;
+
+assert.equal(written.join(''), expected.join(''));
+for (const text of [multiline, '100%s %d %% %o', '123e4567-e89b-12d3-a456-426614174000']) {
+  const times = cleaned.filter((input) => input.includes(text)).length;
+  assert.equal(times, npmCleans ? 1 : 0, `cleaned ${times} times: ${JSON.stringify(text)}`);
+}
+"#;
+
+    if !assert_npm_available() {
+        return;
+    }
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        assert!(
+            !require_npm_parity(),
+            "could not resolve the active npm directory"
+        );
+        return;
+    };
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .arg(&npm_dir)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "deprecation output test failed: {}",
+        stderr_str(&out),
+    );
+}

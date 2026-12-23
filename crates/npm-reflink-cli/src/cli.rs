@@ -81,6 +81,19 @@ pub(crate) enum Command {
                  `<store>/v2/trash/`"
     )]
     ReapTrash(ReapTrashArgs),
+
+    #[command(
+        hide = true,
+        about = "Once no install uses the store, compare the Store Entries that installs used \
+                 with their Entry Records and replace damaged ones"
+    )]
+    CheckEntries(CheckEntriesArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CheckEntriesArgs {
+    #[arg(long, help = "Package Store root")]
+    pub(crate) store_dir: PathBuf,
 }
 
 #[derive(Debug, Args)]

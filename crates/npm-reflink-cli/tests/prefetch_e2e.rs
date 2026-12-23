@@ -14,7 +14,7 @@ use std::{
 };
 
 use common::*;
-use npm_reflink_core::{integrity_lookup::Sha1Digest, store::Integrity};
+use npm_reflink_core::{cacache::content_path, integrity_lookup::Sha1Digest, store::Integrity};
 use npm_reflink_testing::TempDir;
 use sha1::{Digest as _, Sha1};
 
@@ -367,6 +367,13 @@ fn partial_cache_prefetches_only_missing_packages() {
         fs::read_to_string(vanilla.join("package-lock.json")).unwrap()
     );
 
+    #[cfg(all(unix, debug_assertions))]
+    {
+        assert_eq!(empty_stored_file(&store, "alpha-pkg", "index.js"), 1);
+        assert_eq!(empty_stored_file(&store, "beta-pkg", "index.js"), 1);
+        let beta_blob = content_path(&cache.join("_cacache"), &f.pkg("beta-pkg").integrity);
+        fs::remove_file(beta_blob).unwrap();
+    }
     let again = f.project("again");
     let out = f.hooked(&again, &cache, &store, CI, &[]).output().unwrap();
     assert_ok(&out, "second hooked npm ci");
@@ -374,6 +381,36 @@ fn partial_cache_prefetches_only_missing_packages() {
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("status=prefetch"), "{log}");
     assert!(tarball_requests(&f.take_requests()).is_empty());
+
+    #[cfg(all(unix, debug_assertions))]
+    {
+        let repaired = f.project("repaired");
+        let out = f
+            .hooked(&repaired, &cache, &store, CI, &[])
+            .output()
+            .unwrap();
+        assert_ok(&out, "hooked npm ci after one that used damaged entries");
+        let log = stderr_str(&out);
+        assert!(log.contains("fast-path status=done"), "{log}");
+        assert!(!log.contains("hook fallback"), "{log}");
+        for package in ["alpha-pkg@1.0.0", "beta-pkg@1.0.0"] {
+            let warning = format!(
+                "npm warn npm-reflink discarded a damaged Package Store copy of {package}: \
+                 `index.js` changed size. The last install in {} used it, so run `npm ci` there\n",
+                fs::canonicalize(&again).unwrap().display()
+            );
+            assert_eq!(log.matches(&warning).count(), 1, "{log}");
+        }
+        assert_eq!(
+            tarball_requests(&f.take_requests()),
+            vec![f.pkg("beta-pkg").tarball_path()],
+            "only the damaged package npm's cache lost is fetched"
+        );
+        assert_trees_match_npm(
+            &vanilla_tree,
+            &snapshot_tree(&repaired.join("node_modules")),
+        );
+    }
 }
 
 #[test]

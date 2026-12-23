@@ -443,3 +443,100 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         }
     }
 }
+
+#[test]
+fn npm_10_keeps_an_unchanged_package_that_became_optional() {
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let mut integrities = Vec::new();
+    for version in ["1.0.0", "2.0.0"] {
+        let manifest = format!(r#"{{"name":"tool","version":"{version}"}}"#);
+        let (tgz, integrity) = build_tgz(&[("package.json", manifest.as_bytes(), 0o644)]);
+        write_cacache_blob(cache_dir.path(), &integrity, &tgz);
+        integrities.push((version, integrity.to_sri()));
+    }
+
+    let cases = [
+        ("npm 10", 10, "install", "1.0.0", true),
+        ("npm 10 with a new version", 10, "install", "2.0.0", false),
+        ("npm 10 ci", 10, "ci", "1.0.0", false),
+        ("npm 11", 11, "install", "1.0.0", false),
+    ];
+    for (label, npm_major, command, version, kept) in cases {
+        let project = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let fake_install = TempDir::new().unwrap();
+        let npm_dir = fake_install.path().join("lib/node_modules/npm");
+        fs::create_dir_all(&npm_dir).unwrap();
+        let npm_version = if npm_major == 10 {
+            "10.9.11"
+        } else {
+            "11.21.3"
+        };
+        write_json_file(
+            &npm_dir.join("package.json"),
+            &serde_json::json!({ "name": "npm", "version": npm_version }),
+        );
+        let run = |field: &str, version: &str, command: &str| {
+            let integrity = &integrities.iter().find(|(v, _)| *v == version).unwrap().1;
+            let root = serde_json::json!({
+                "name": "became-optional",
+                "version": "1.0.0",
+                field: { "tool": version },
+            });
+            let mut tool = serde_json::json!({
+                "version": version,
+                "resolved": format!("https://registry.npmjs.org/tool/-/tool-{version}.tgz"),
+                "integrity": integrity,
+                "engines": { "node": ">=99" },
+            });
+            if field == "optionalDependencies" {
+                tool["optional"] = true.into();
+            }
+            write_json_file(&project.path().join("package.json"), &root);
+            write_json_file(
+                &project.path().join("package-lock.json"),
+                &serde_json::json!({
+                    "name": "became-optional",
+                    "version": "1.0.0",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": { "": root, "node_modules/tool": tool },
+                }),
+            );
+            let opts = FastPathOptions {
+                npm_major: Some(npm_major),
+                ..test_fast_path_opts(
+                    project.path(),
+                    scratch.path(),
+                    fake_install.path(),
+                    store_dir.path(),
+                    cache_dir.path(),
+                    &[command, "--no-audit"],
+                )
+            };
+            run_fast_path(&opts, &Materializer::new()).unwrap()
+        };
+        let nm = project.path().join("node_modules");
+        assert_eq!(
+            run("dependencies", "1.0.0", "install").status,
+            FastPathStatus::Done
+        );
+
+        let result = run("optionalDependencies", version, command);
+        assert_ne!(
+            result.status,
+            FastPathStatus::Fallback,
+            "{label}: {result:?}"
+        );
+        assert_eq!(nm.join("tool").exists(), kept, "{label}");
+        let hidden = fs::read_to_string(nm.join(".package-lock.json")).unwrap();
+        assert_eq!(hidden.contains("node_modules/tool"), kept, "{label}");
+        assert_eq!(
+            run("optionalDependencies", version, "install").status,
+            FastPathStatus::Noop,
+            "{label}: the next install"
+        );
+        assert_eq!(nm.join("tool").exists(), kept, "{label}: the next install");
+    }
+}

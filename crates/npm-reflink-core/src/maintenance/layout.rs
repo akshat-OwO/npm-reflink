@@ -18,9 +18,16 @@ pub(super) struct PackumentIndexFile {
     pub(super) last_used: SystemTime,
 }
 
+pub(super) struct EntryRecordFile {
+    pub(super) path: PathBuf,
+    pub(super) integrity: Integrity,
+    pub(super) kind: EntryKind,
+}
+
 #[derive(Default)]
 pub(super) struct Layout {
     pub(super) entries: Vec<EntryInfo>,
+    pub(super) records: Vec<EntryRecordFile>,
     pub(super) packument_indexes: Vec<PackumentIndexFile>,
     pub(super) staging: Vec<StagingDir>,
 }
@@ -39,6 +46,10 @@ pub(super) fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
             if real_dir_or_missing(&entries_dir)? {
                 scan_entries_dir(&entries_dir, kind, legacy, &mut layout)?;
             }
+        }
+        let records_dir = store.records_dir_of(kind);
+        if real_dir_or_missing(&records_dir)? {
+            scan_records_dir(&records_dir, kind, &mut layout)?;
         }
     }
     let packument_dir = version_dir.join(PACKUMENT_INDEX_DIR);
@@ -93,10 +104,13 @@ fn scan_entries_dir(
         if !is_lower_hex(shard_name, SHARD_LEN) {
             continue;
         }
-        for (name, path) in sorted_real_dirs(&shard_path)? {
+        for (name, path, file_type) in sorted_children(&shard_path)? {
             let Some(name) = name.to_str() else {
                 continue;
             };
+            if !file_type.is_dir() {
+                continue;
+            }
             if name.starts_with(STAGING_PREFIX) {
                 if let Some(staging) = staging_dir(path)? {
                     layout.staging.push(staging);
@@ -122,6 +136,36 @@ fn scan_entries_dir(
                 legacy,
                 last_used,
             });
+        }
+    }
+    Ok(())
+}
+
+fn scan_records_dir(
+    records_dir: &Path,
+    kind: EntryKind,
+    layout: &mut Layout,
+) -> Result<(), MaintenanceError> {
+    for (shard_name, shard_path) in sorted_real_dirs(records_dir)? {
+        for (name, path, file_type) in sorted_children(&shard_path)? {
+            let (Some(shard_name), Some(name)) = (shard_name.to_str(), name.to_str()) else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            if name.starts_with(STAGING_PREFIX) {
+                layout.staging.extend(staging_dir(path)?);
+            } else if let Some((rest, ENTRY_RECORD_EXTENSION)) = name.split_once('.')
+                && is_lower_hex(shard_name, SHARD_LEN)
+                && let Some(integrity) = integrity_from_hex(shard_name, rest)
+            {
+                layout.records.push(EntryRecordFile {
+                    path,
+                    integrity,
+                    kind,
+                });
+            }
         }
     }
     Ok(())
@@ -201,7 +245,15 @@ fn staging_dir(path: PathBuf) -> Result<Option<StagingDir>, MaintenanceError> {
     }))
 }
 
-fn sorted_real_dirs(dir: &Path) -> Result<Vec<(OsString, PathBuf)>, MaintenanceError> {
+pub(super) fn sorted_real_dirs(dir: &Path) -> Result<Vec<(OsString, PathBuf)>, MaintenanceError> {
+    Ok(sorted_children(dir)?
+        .into_iter()
+        .filter(|(_, _, file_type)| file_type.is_dir())
+        .map(|(name, path, _)| (name, path))
+        .collect())
+}
+
+fn sorted_children(dir: &Path) -> Result<Vec<(OsString, PathBuf, fs::FileType)>, MaintenanceError> {
     let read_err = |source| MaintenanceError::Read {
         path: dir.to_path_buf(),
         source,
@@ -214,11 +266,11 @@ fn sorted_real_dirs(dir: &Path) -> Result<Vec<(OsString, PathBuf)>, MaintenanceE
     let mut out = Vec::new();
     for entry in iter {
         let entry = entry.map_err(read_err)?;
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            out.push((entry.file_name(), entry.path()));
+        if let Ok(file_type) = entry.file_type() {
+            out.push((entry.file_name(), entry.path(), file_type));
         }
     }
-    out.sort();
+    out.sort_by(|(a, ..), (b, ..)| a.cmp(b));
     Ok(out)
 }
 

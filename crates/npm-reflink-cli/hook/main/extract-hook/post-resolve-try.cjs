@@ -52,7 +52,11 @@ async function tryPostResolve(x, r, arb, options) {
     if (why) {
       return why_(why);
     }
-    const bundlers = linked ? { unloaded: [], loaded: [] } : postResolveBundlers(tree);
+    const bundlers = linked
+      ? { unloaded: [], loaded: [], fromBundles: [] }
+      : postResolveBundlers(tree);
+    const belowBundled = postResolveBelowBundled(bundlers, { installed, options: arb.options });
+    const installedInBundles = await postResolveInstalledInBundles(arb, belowBundled, installed);
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));
@@ -135,6 +139,8 @@ async function tryPostResolve(x, r, arb, options) {
       audit,
       AuditReport,
       bundlers,
+      belowBundled,
+      installedInBundles,
       normalizeBin,
       pending,
     };
@@ -154,6 +160,8 @@ async function tryPostResolve(x, r, arb, options) {
     saveFormat,
     AuditReport,
     bundlers,
+    belowBundled,
+    installedInBundles,
     normalizeBin,
     pending,
   } = prepared;
@@ -197,12 +205,19 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
+  const bundlesPruned = postResolveDropBelowBundled({
+    belowBundled,
+    installed,
+    installedInBundles,
+    result,
+  });
   const bundlesRead =
     bundlers.loaded.length > 0 &&
     postResolveReadBundles({
       bundlers: bundlers.loaded,
       result,
       installed,
+      isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
       calcDepFlags: require(path.join(arboristLib, 'calc-dep-flags.js')),
     });
   let bundlesLoaded = 0;
@@ -212,16 +227,14 @@ async function tryPostResolve(x, r, arb, options) {
       audit = AuditReport.load(tree, { ...arb.options });
     }
   }
+  const treeChanged =
+    binsChanged || gypMarked || bundlesPruned || bundlesRead || bundlesLoaded > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]
       : arb.options.usePackageLock;
   if (options.save !== false && usePackageLock) {
-    await saveLockfileText(
-      tree.meta,
-      { format: saveFormat },
-      binsChanged || gypMarked || bundlesRead || bundlesLoaded > 0 ? null : lockJson,
-    );
+    await saveLockfileText(tree.meta, { format: saveFormat }, treeChanged ? null : lockJson);
   }
   arb.diff = postResolveDiff(result, tree);
   arb.auditReport = audit ? await audit : null;

@@ -116,6 +116,7 @@ pub fn extract_built(
         entry
     };
     let _ = store.touch(&entry);
+    store.note_used([&entry]);
 
     let links = match &linkable_id {
         Some(linkable) if entry.integrity() == linkable => {

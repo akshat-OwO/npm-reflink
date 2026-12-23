@@ -17,6 +17,9 @@ pub fn fixtures_dir() -> PathBuf {
         .join("fixtures")
 }
 
+pub const WAIT_FOR_ENTRY_CHECK_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
+pub const ENTRY_CHECK_IDLE_ENV: &str = "NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS";
+
 pub fn isolated_npm_cmd(cwd: &Path, scratch: &Path, cache_dir: &Path) -> Command {
     let mut cmd = Command::new("npm");
     cmd.current_dir(cwd)
@@ -86,7 +89,8 @@ pub fn hooked_npm_cmd(
 ) -> Command {
     let mut cmd = isolated_npm_cmd(cwd, scratch, cache_dir);
     cmd.env("NODE_OPTIONS", node_options_for_hook(hook_path))
-        .env("NPM_REFLINK_DIR", store_dir);
+        .env("NPM_REFLINK_DIR", store_dir)
+        .env(WAIT_FOR_ENTRY_CHECK_ENV, "1");
     if debug {
         cmd.env("NPM_REFLINK_DEBUG", "1");
     }
@@ -128,6 +132,7 @@ pub fn fast_path_cli_cmd(
     }
     cmd.args(extra_args)
         .env("NPM_REFLINK_DIR", store_dir)
+        .env(WAIT_FOR_ENTRY_CHECK_ENV, "1")
         .env("npm_config_cache", cache_dir)
         .env("npm_config_userconfig", scratch.join("empty.npmrc"))
         .env(

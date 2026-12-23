@@ -39,8 +39,8 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         if children.is_empty() {
             return;
         }
-        let mut flags = self.calculated.unwrap_or_else(|| graph.recorded());
         let walk = self.recalculation.walk();
+        let mut flags = self.calculated.unwrap_or_else(|| graph.recorded(walk));
         fields.bundle_walk = Some(walk);
         let before = flags.clone();
         for (bundler, loaded) in &children {

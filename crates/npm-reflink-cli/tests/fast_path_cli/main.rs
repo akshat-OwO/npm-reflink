@@ -9,7 +9,7 @@ use std::{
 use npm_reflink_core::{
     eligibility::{NpmRuntime, Platform},
     fast_path::{FastPathOptions, FastPathStatus, PackageMaterializer, SwapHandle, run_fast_path},
-    store::{Store, StoreEntry},
+    store::{Integrity, Store, StoreEntry},
     umask::Umask,
 };
 use npm_reflink_fs::Materializer;
@@ -41,6 +41,9 @@ mod concurrency;
 
 #[cfg(test)]
 mod trash;
+
+#[cfg(test)]
+mod damage;
 
 #[cfg(test)]
 mod skipped_optionals;

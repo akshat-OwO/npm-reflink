@@ -45,7 +45,10 @@ pub use publish::{
 pub use result::{
     Deprecation, FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations,
 };
-pub use run::{run_fast_path, run_fast_path_with_git_session};
+pub use run::{
+    run_fast_path, run_fast_path_with_git_session, set_used_entries_listener,
+    take_entries_a_failed_run_used,
+};
 pub use scripts::{BinPhase, LifecycleEvent, PlannedScript, ScriptEventCommand, UnreviewedScript};
 
 pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";

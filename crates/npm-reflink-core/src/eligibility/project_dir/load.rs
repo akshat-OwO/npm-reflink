@@ -127,6 +127,9 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         dirs.skips_by_npm(),
     ) {
         Ok(mut plan) => {
+            if let Some(bins) = &dirs.resolved_link_bins {
+                plan.link_bins_npm_loaded(bins);
+            }
             let needs_write = resolved.is_none()
                 && (plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some());
             if let Some(file) = lock_path.file_name() {

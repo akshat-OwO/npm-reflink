@@ -13,9 +13,9 @@ use crate::{
     fs_ops::rename_managed,
     packument_index::PACKUMENT_INDEX_DIR,
     store::{
-        EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX, STORE_VERSION_DIR, Store,
-        StoreError, TRASH_ENTRY_PREFIX, ensure_dir_owner_writable, remove_tree_force,
-        seal_entry_root,
+        ENTRY_RECORD_EXTENSION, EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX,
+        STORE_VERSION_DIR, Store, StoreError, TRASH_ENTRY_PREFIX, ensure_dir_owner_writable,
+        package_id, remove_tree_force, seal_entry_root,
     },
     store_lock::EvictLock,
 };
@@ -74,13 +74,7 @@ pub struct EntryInfo {
 
 impl EntryInfo {
     pub fn package_id(&self) -> Option<String> {
-        let raw = fs::read_to_string(self.path.join("package.json")).ok()?;
-        let pkg: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let name = pkg.get("name")?.as_str()?;
-        match pkg.get("version").and_then(serde_json::Value::as_str) {
-            Some(version) => Some(format!("{name}@{version}")),
-            None => Some(name.to_owned()),
-        }
+        package_id(&self.path)
     }
 }
 
@@ -122,6 +116,8 @@ mod gc;
 pub use gc::collect_garbage;
 
 mod layout;
+#[cfg(test)]
+use layout::sorted_real_dirs;
 use layout::{PackumentIndexFile, scan};
 
 #[cfg(test)]

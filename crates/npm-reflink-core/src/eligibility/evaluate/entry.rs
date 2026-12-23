@@ -76,6 +76,12 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
 
             if inert.contains(loc_str) {
+                if let Some(target) = replaced_link_target(ctx, loc_str, entry) {
+                    self.sink.report(IneligibleReason::NonWorkspaceLink {
+                        path: loc_str.to_owned(),
+                        target,
+                    })?;
+                }
                 self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
                 continue;
             }
@@ -325,4 +331,19 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         }
         Ok(())
     }
+}
+
+fn replaced_link_target(
+    ctx: &PlanContext<'_>,
+    loc: &str,
+    entry: &LockfilePackage<'_>,
+) -> Option<String> {
+    if !entry.link
+        || !ctx.optional_sets.rule().skips_while_unpacking()
+        || !in_dependency_bundle(ctx.packages, parent_resolve_dir(loc))
+    {
+        return None;
+    }
+    let target = normalize_relpath(entry.resolved.as_deref()?);
+    (is_inside_node_modules(&target) && ctx.inert.contains(target.as_str())).then_some(target)
 }

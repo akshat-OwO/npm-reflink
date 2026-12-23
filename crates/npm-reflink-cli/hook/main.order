@@ -1,6 +1,7 @@
 prelude.cjs
 cli/npm-command.cjs
 ui/warnings.cjs
+ui/store-repairs.cjs
 ui/progress.cjs
 ui/npm-display.cjs
 ui/install-summary.cjs
@@ -18,6 +19,7 @@ npm-patches/isolated-reifier.cjs
 npm-patches/js-source.cjs
 npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
+post-resolve/bundled-entries.cjs
 post-resolve/skipped-packages.cjs
 hidden-lockfile/load-check.cjs
 extract-hook/interrupt-undo.cjs

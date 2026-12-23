@@ -13,6 +13,7 @@ use std::{
 
 use common::*;
 use npm_reflink_testing::TempDir;
+use published::*;
 use serde_json::{Value, json};
 use support::*;
 
@@ -22,5 +23,9 @@ mod git;
 mod hoisted;
 #[cfg(test)]
 mod linked;
+#[cfg(test)]
+mod pruned;
+#[cfg(test)]
+mod published;
 #[cfg(test)]
 mod support;

@@ -5,7 +5,43 @@ use std::{
     time::SystemTime,
 };
 
-use crate::lockfile::LockfilePackage;
+use crate::{
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, MTIME_JITTER},
+    lockfile::{Lockfile, LockfilePackage},
+};
+
+pub(super) fn read_hidden_lockfile(cwd: &Path) -> Result<(String, SystemTime), String> {
+    let path = cwd.join(HIDDEN_LOCKFILE_REL);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|_| "node_modules has no Hidden Lockfile".to_owned())?;
+    if !meta.file_type().is_file() {
+        return Err("node_modules/.package-lock.json is not a file".to_owned());
+    }
+    let deadline = meta
+        .modified()
+        .map_err(|_| "the Hidden Lockfile has no mtime".to_owned())?
+        + MTIME_JITTER;
+    let raw =
+        fs::read_to_string(&path).map_err(|_| "the Hidden Lockfile can't be read".to_owned())?;
+    Ok((raw, deadline))
+}
+
+pub(super) fn installed_packages(
+    raw: &str,
+) -> Result<BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>, String> {
+    let hidden =
+        Lockfile::parse(raw).map_err(|_| "the Hidden Lockfile can't be parsed".to_owned())?;
+    if hidden.lockfile_version.is_none_or(|v| v < 3) {
+        return Err("the Hidden Lockfile is older than lockfileVersion 3".to_owned());
+    }
+    let packages = hidden
+        .packages
+        .ok_or_else(|| "the Hidden Lockfile has no packages".to_owned())?;
+    if packages.contains_key("") {
+        return Err("the Hidden Lockfile has a root entry".to_owned());
+    }
+    Ok(packages)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TreeTrust {

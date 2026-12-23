@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256, Sha512};
 use tar::{Archive, EntryType};
 use thiserror::Error;
 
-use crate::store::{Integrity, Store, StoreEntry, StoreError};
+use crate::store::{ContentHash, ContentHashes, Integrity, Store, StoreEntry, StoreError};
 
 pub const NPM_CONFIG_CACHE_ENV: &str = "npm_config_cache";
 
@@ -135,11 +135,24 @@ pub use content::{
 };
 use content::{hex_lower, verify_digest_bytes, verify_digest_stream};
 
+mod blob;
+use blob::VerifiedBlob;
+
+mod pending;
+pub use pending::{InstallUse, NpmProcess, PENDING_CHECKS_DIR};
+
+mod quiet;
+
+mod used;
+pub use used::{CheckWait, UsedEntries, check_pending};
+
 mod bridge;
 pub use bridge::CacacheBridge;
 
 mod extract;
 use extract::{extract_archive_bytes, extract_archive_reader, extract_archive_stream};
 
+#[cfg(test)]
+mod pending_tests;
 #[cfg(test)]
 mod tests;

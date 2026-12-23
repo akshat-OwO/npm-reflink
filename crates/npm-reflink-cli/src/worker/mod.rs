@@ -19,7 +19,7 @@ use std::{
     process::ExitCode,
     sync::{Mutex, mpsc},
     thread,
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use npm_reflink_core::{
@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 pub(crate) use self::ingest_stream::run_ingest_stream;
 use self::{packument_index::run_deferred_packument_indexes, request::error_response};
-use crate::stdio::errln;
+use crate::{entry_check::spawn_entry_check, stdio::errln};
 
 const MAX_THREADS: usize = 8;
 
@@ -43,6 +43,7 @@ pub(crate) struct WorkerOptions {
 }
 
 pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
+    let started = SystemTime::now();
     let debug = is_debug_enabled();
     let service = match open_service(&opts) {
         Ok(service) => service,
@@ -112,6 +113,14 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
     if !deferred.is_empty() {
         run_deferred_packument_indexes(&service, deferred, threads, debug);
     }
+    if let Some(used) = service.bridge().take_used() {
+        let project = std::env::current_dir().unwrap_or_default();
+        if let Err(err) = spawn_entry_check(&used, &project, started, None)
+            && debug
+        {
+            errln!("[npm-reflink] worker could not start the entry check: {err}");
+        }
+    }
 
     ExitCode::SUCCESS
 }
@@ -155,7 +164,8 @@ fn handle_line(
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         handle_request(service, &request, &id, notify, deferred_packuments)
     }));
-    let response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    let mut response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
+    note_store_checks(service.bridge().store(), &mut response);
     if debug {
         errln!(
             "[npm-reflink] worker {} {} -> {} in {:.2}ms",
@@ -170,6 +180,16 @@ fn handle_line(
         );
     }
     response
+}
+
+fn note_store_checks(store: &Store, response: &mut Value) {
+    let repaired = store.take_repair_notices();
+    if !repaired.is_empty() {
+        response["repaired"] = json!(repaired);
+    }
+    if store.has_used() {
+        response["checksEntries"] = Value::Bool(true);
+    }
 }
 
 fn handle_request(
