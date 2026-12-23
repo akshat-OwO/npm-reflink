@@ -399,13 +399,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let loads_bundles = effective.install_strategy != InstallStrategy::Linked
         && !context.bundles.dep_bundler_of.is_empty();
     let bundled = loads_bundles.then_some(&nodes[..]);
-    let recomputed = RecomputedFields::new(
+    let mut recomputed = RecomputedFields::new(
         recorded_packages,
         recomputed_flags,
         LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation),
         config,
     )
     .without(&optional_peers);
+    if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
+        recomputed.undepended = undepended_packages(packages, kept);
+    }
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,

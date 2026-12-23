@@ -189,6 +189,56 @@ fn npm_11_5_0_to_11_6_2_prune_the_peers_only_optional_packages_need() {
 }
 
 #[test]
+fn a_v2_lockfile_records_the_tarball_as_version_when_only_a_pruned_peer_needed_the_package() {
+    let dir = TempDir::new().unwrap();
+    let root =
+        json!({"name": "root", "version": "1.0.0", "optionalDependencies": {"plugin": "1.0.0"}});
+    write_json(&dir.path().join("package.json"), &root);
+    let packages = json!({
+        "": root,
+        "node_modules/dep": reg_entry_extra("dep", "1.0.0", json!({"optional": true})),
+        "node_modules/host": reg_entry_extra("host", "1.0.0", json!({
+            "optional": true, "peer": true, "dependencies": {"dep": "1.0.0"},
+        })),
+        "node_modules/plugin": reg_entry_extra("plugin", "1.0.0", json!({
+            "optional": true, "peerDependencies": {"host": "*"},
+        })),
+    });
+    let legacy = json!({
+        "dep": reg_entry_extra("dep", "1.0.0", json!({"optional": true})),
+        "host": reg_entry_extra("host", "1.0.0", json!({
+            "optional": true, "peer": true, "requires": {"dep": "1.0.0"},
+        })),
+        "plugin": reg_entry_extra("plugin", "1.0.0", json!({"optional": true, "requires": {}})),
+    });
+    write_json(
+        &dir.path().join("package-lock.json"),
+        &json!({
+            "name": "root", "version": "1.0.0", "lockfileVersion": 2, "requires": true,
+            "packages": packages, "dependencies": legacy,
+        }),
+    );
+    for (npm, left) in [("11.6.0", &["plugin"][..]), ("11.6.2", &["dep", "plugin"])] {
+        let Eligibility::Eligible(plan) = eval_with_npm(dir.path(), npm, &["install"]) else {
+            panic!("npm {npm}")
+        };
+        let saved = j(&plan.lockfile_save.unwrap().contents);
+        let legacy = saved["dependencies"].as_object().unwrap();
+        assert_eq!(legacy.keys().collect::<Vec<_>>(), left, "npm {npm}");
+        if let Some(dep) = legacy.get("dep") {
+            assert_eq!(
+                *dep,
+                json!({
+                    "version": "https://registry.npmjs.org/dep/-/dep-1.0.0.tgz",
+                    "integrity": ZERO_SRI, "optional": true,
+                })
+            );
+            assert_eq!(saved["packages"]["node_modules/dep"]["version"], "1.0.0");
+        }
+    }
+}
+
+#[test]
 fn extraneous_entries_npm_handles_differently_fall_back() {
     let linked = TempDir::new().unwrap();
     write_extraneous_project(linked.path(), "install-strategy=linked\n");

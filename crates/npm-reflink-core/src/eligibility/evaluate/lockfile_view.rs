@@ -190,3 +190,16 @@ fn pruned_optional_peers<'p>(
         .filter(|loc| optional_peers.iter().any(|peer| is_at_or_below(loc, peer)))
         .collect()
 }
+
+pub(super) fn undepended_packages(
+    packages: &Packages<'_>,
+    graph: &LockfileGraph<'_>,
+) -> BTreeSet<String> {
+    packages
+        .iter()
+        .filter(|(loc, entry)| {
+            is_inside_node_modules(loc) && !entry.link && !graph.edges_in.contains_key(loc.as_ref())
+        })
+        .map(|(loc, _)| loc.to_string())
+        .collect()
+}
