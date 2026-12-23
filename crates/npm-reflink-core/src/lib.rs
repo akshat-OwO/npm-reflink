@@ -34,3 +34,4 @@ pub mod reconcile;
 pub mod store;
 pub mod store_lock;
 pub mod umask;
+mod yarn_lock;

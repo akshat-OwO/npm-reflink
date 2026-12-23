@@ -338,6 +338,7 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        overridden: Default::default(),
     };
 
     let isolator = CopyIsolator {

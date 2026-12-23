@@ -23,7 +23,7 @@ fn problem_for(
     let packages = lock.packages.as_ref().expect("packages");
     let overridden = overridden
         .iter()
-        .map(|(from, name)| ((*from).to_owned(), (*name).to_owned()))
+        .map(|(from, name)| (((*from).to_owned(), (*name).to_owned()), String::new()))
         .collect();
     let graph = crate::eligibility::build_lockfile_graph(packages, &ws(&["packages/a"]), false);
     first_problem_edge(

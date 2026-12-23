@@ -193,6 +193,10 @@ pub(super) fn write_project(dir: &Path, files: &Files) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
     }
+    let yarn_lock = dir.join("yarn.lock");
+    if !yarn_lock.exists() {
+        fs::write(yarn_lock, "# yarn lockfile v1\n").unwrap();
+    }
 }
 
 pub(super) fn add_build_output(dir: &Path) {
@@ -249,4 +253,14 @@ pub(super) fn assert_projects_match(vanilla: &Path, hooked: &Path) {
             "{file} differs from vanilla npm"
         );
     }
+    let yarn_lock = |dir: &Path| {
+        fs::read_to_string(dir.join("yarn.lock"))
+            .unwrap()
+            .replace(dir.to_str().unwrap(), "<project>")
+    };
+    assert_eq!(
+        yarn_lock(hooked),
+        yarn_lock(vanilla),
+        "yarn.lock differs from vanilla npm"
+    );
 }

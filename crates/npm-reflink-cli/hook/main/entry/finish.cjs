@@ -45,6 +45,7 @@ function startFinish(
       : null;
   const hiddenLockfileSave =
     typeof result.hiddenLockfileSave === 'string' ? result.hiddenLockfileSave : null;
+  const yarnLock = typeof result.yarnLock === 'string' ? result.yarnLock : null;
   const saveLockfile = (where) => {
     if (lockfileSave) {
       fs.writeFileSync(path.join(where, lockfileSave.file), lockfileSave.contents);
@@ -56,6 +57,9 @@ function startFinish(
         hiddenLockfileSave,
       );
       debugLog('synced node_modules/.package-lock.json on no-op install');
+    }
+    if (yarnLock) {
+      fs.writeFileSync(path.join(where, 'yarn.lock'), yarnLock);
     }
   };
 

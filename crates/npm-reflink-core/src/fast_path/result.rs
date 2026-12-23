@@ -202,6 +202,8 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_lockfile_save: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yarn_lock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_lockfile_format: Option<JsonFormat>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub post_resolve: bool,
@@ -284,6 +286,7 @@ impl FastPathResult {
             used_entries: None,
             lockfile_save: plan.lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
+            yarn_lock: None,
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
@@ -340,6 +343,7 @@ impl FastPathResult {
             used_entries: None,
             lockfile_save: plan.noop_lockfile_save.as_deref().cloned(),
             hidden_lockfile_save: None,
+            yarn_lock: None,
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
@@ -390,6 +394,7 @@ impl FastPathResult {
             used_entries: None,
             lockfile_save: None,
             hidden_lockfile_save: None,
+            yarn_lock: None,
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,

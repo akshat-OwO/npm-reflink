@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::ControlFlow,
     path::PathBuf,
+    thread,
     time::Instant,
 };
 
@@ -32,9 +33,10 @@ use crate::{
             plan::resolve_plan_scripts,
         },
     },
-    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, format_hidden_lockfile},
+    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, HiddenLockfileError, format_hidden_lockfile},
     store::{Integrity, Store, StoreEntry},
     umask::Umask,
+    yarn_lock::{npm_updates_yarn_lock, updated_yarn_lock},
 };
 
 pub(super) type ManifestBins = BTreeMap<String, BTreeSet<String>>;
@@ -43,6 +45,7 @@ pub(super) struct Staged<'r> {
     pub(super) staging_guard: StagingGuard<'r>,
     pub(super) entries: BTreeMap<Integrity, StoreEntry>,
     pub(super) staged_hidden_path: Option<PathBuf>,
+    pub(super) yarn_lock: Option<String>,
 }
 
 pub(super) fn resolve_scripts(
@@ -309,56 +312,88 @@ pub(super) fn stage_and_materialize<'r>(
     }
 
     let mut detail = opts.debug.then(MaterializeTimings::default);
-    let t_mat = Instant::now();
-    let entries = materialize_plan_nodes(
-        &opts.cwd,
-        plan,
-        entries,
-        store,
-        &staged_nm_roots,
-        &resolved_scripts.mutable_paths,
-        all_mutable,
-        &staged_early,
-        materializer,
-        detail.as_mut(),
-    )?;
-    create_skipped_parent_dirs(&opts.cwd, plan, &staged_nm_roots, materializer.umask())?;
-    ctx.timings.materialize = t_mat.elapsed();
+    let updates_yarn_lock =
+        staged_nm_roots.contains_key("node_modules") && npm_updates_yarn_lock(&opts.cwd, plan);
+    let replaced_lockfile = updates_yarn_lock.then(|| ctx.replaced_lockfile()).flatten();
+    let materialize = || {
+        let t_mat = Instant::now();
+        let entries = materialize_plan_nodes(
+            &opts.cwd,
+            plan,
+            entries,
+            store,
+            &staged_nm_roots,
+            &resolved_scripts.mutable_paths,
+            all_mutable,
+            &staged_early,
+            materializer,
+            detail.as_mut(),
+        )?;
+        create_skipped_parent_dirs(&opts.cwd, plan, &staged_nm_roots, materializer.umask())?;
+        ctx.timings.materialize = t_mat.elapsed();
 
-    let t_bins = Instant::now();
-    mark_manifest_bins_executable(
-        &opts.cwd,
-        plan,
-        &staged_nm_roots,
-        manifest_bins,
-        materializer.umask().union(Umask::new(plan.npm_umask)),
-    )?;
-    if let Some(detail) = &mut detail {
-        detail.bin_mark = t_bins.elapsed();
-    }
-    let bin_workers = staged_nm_roots
-        .values()
-        .map(|root| materializer.directory_entry_workers(root))
-        .min()
-        .unwrap_or(1);
-    let workspaces: Vec<&str> = ctx
-        .manifests
-        .workspaces
-        .keys()
-        .map(String::as_str)
-        .collect();
-    materialize_bin_links(
-        &opts.cwd,
-        plan,
-        &staged_nm_roots,
-        &workspaces,
-        materializer.umask(),
-        bin_workers,
-    )?;
-    ctx.timings.bin_links = t_bins.elapsed();
-
-    let t_hidden = Instant::now();
-    let hidden_json = format_hidden_lockfile(&ctx.lockfile_raw, plan, &ctx.manifests)?;
+        let t_bins = Instant::now();
+        mark_manifest_bins_executable(
+            &opts.cwd,
+            plan,
+            &staged_nm_roots,
+            manifest_bins,
+            materializer.umask().union(Umask::new(plan.npm_umask)),
+        )?;
+        if let Some(detail) = &mut detail {
+            detail.bin_mark = t_bins.elapsed();
+        }
+        let bin_workers = staged_nm_roots
+            .values()
+            .map(|root| materializer.directory_entry_workers(root))
+            .min()
+            .unwrap_or(1);
+        let workspaces: Vec<&str> = ctx
+            .manifests
+            .workspaces
+            .keys()
+            .map(String::as_str)
+            .collect();
+        materialize_bin_links(
+            &opts.cwd,
+            plan,
+            &staged_nm_roots,
+            &workspaces,
+            materializer.umask(),
+            bin_workers,
+        )?;
+        ctx.timings.bin_links = t_bins.elapsed();
+        Ok::<_, FastPathError>(entries)
+    };
+    let format_hidden = || format_hidden_lockfile(&ctx.lockfile_raw, plan, &ctx.manifests);
+    let format_both = || {
+        let hidden = format_hidden()?;
+        let yarn_lock = updated_yarn_lock(
+            &opts.cwd,
+            &ctx.lockfile_raw,
+            replaced_lockfile.as_deref(),
+            Some(&hidden),
+            plan,
+            &ctx.manifests,
+        );
+        Ok::<_, HiddenLockfileError>((hidden, yarn_lock))
+    };
+    let (entries, t_hidden, formatted) = if updates_yarn_lock {
+        thread::scope(|scope| {
+            let formatting = thread::Builder::new().spawn_scoped(scope, format_both).ok();
+            let entries = materialize()?;
+            let t_hidden = Instant::now();
+            let formatted = formatting
+                .and_then(|formatting| formatting.join().ok())
+                .unwrap_or_else(format_both)?;
+            Ok::<_, FastPathError>((entries, t_hidden, formatted))
+        })?
+    } else {
+        let entries = materialize()?;
+        let t_hidden = Instant::now();
+        (entries, t_hidden, (format_hidden()?, None))
+    };
+    let (hidden_json, yarn_lock) = formatted;
     if let Some(detail) = &mut detail {
         detail.hidden_format = t_hidden.elapsed();
     }
@@ -389,5 +424,6 @@ pub(super) fn stage_and_materialize<'r>(
         staging_guard,
         entries,
         staged_hidden_path,
+        yarn_lock,
     })
 }

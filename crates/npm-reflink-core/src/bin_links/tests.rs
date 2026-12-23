@@ -54,6 +54,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        overridden: Default::default(),
     }
 }
 

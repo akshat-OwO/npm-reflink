@@ -233,8 +233,16 @@ async function tryPostResolve(x, r, arb, options) {
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]
       : arb.options.usePackageLock;
+  const yarnLock =
+    usePackageLock && typeof result.yarnLock === 'string' ? result.yarnLock : null;
+  if (yarnLock) {
+    tree.meta.yarnLock = null;
+  }
   if (options.save !== false && usePackageLock) {
     await saveLockfileText(tree.meta, { format: saveFormat }, treeChanged ? null : lockJson);
+  }
+  if (yarnLock) {
+    fs.writeFileSync(path.join(tree.path, 'yarn.lock'), yarnLock);
   }
   arb.diff = postResolveDiff(result, tree);
   arb.auditReport = audit ? await audit : null;

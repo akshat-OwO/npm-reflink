@@ -149,6 +149,8 @@ pub struct Plan {
     pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
     pub(crate) workspace_entry_text: EntryTexts,
+    #[serde(skip)]
+    pub(crate) overridden: crate::overrides::OverriddenEdges,
 }
 
 impl Plan {

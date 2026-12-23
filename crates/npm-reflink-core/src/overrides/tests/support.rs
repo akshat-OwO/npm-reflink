@@ -32,9 +32,9 @@ pub(super) fn overridden_edges(
     overrides: &str,
     workspaces: &[&str],
     runtime: OverrideRuntime,
-) -> Result<OverriddenEdges, IneligibleReason> {
+) -> Result<BTreeSet<(String, String)>, IneligibleReason> {
     verified_overrides(packages_json, overrides, workspaces, runtime)
-        .map(|verified| verified.overridden)
+        .map(|verified| verified.overridden.into_keys().collect())
 }
 
 pub(super) fn verified_overrides(

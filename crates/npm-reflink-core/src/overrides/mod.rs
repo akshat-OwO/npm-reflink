@@ -46,7 +46,7 @@ pub(crate) struct OverrideRuntime {
     pub workspace_mode: WorkspaceOverrideMode,
 }
 
-pub(crate) type OverriddenEdges = BTreeSet<(String, String)>;
+pub(crate) type OverriddenEdges = BTreeMap<(String, String), String>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedAgainEdge {

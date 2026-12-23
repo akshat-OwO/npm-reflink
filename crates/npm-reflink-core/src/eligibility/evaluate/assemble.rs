@@ -241,6 +241,7 @@ pub(super) fn assemble(
         recomputed,
         top_entries,
         workspace_entry_text,
+        overridden: Default::default(),
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(

@@ -151,6 +151,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         || None,
     )?;
 
+    let overridden = overrides
+        .as_ref()
+        .map_or_else(Default::default, |verified| verified.overridden.clone());
+
     let root_differs = || {
         root_differs_from_lockfile(
             root_lock,
@@ -407,7 +411,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         recomputed.undepended = undepended_packages(packages, kept);
     }
     let audit_requested = effective.audit_requested;
-    let plan = assemble(
+    let mut plan = assemble(
         sink,
         Assembly {
             cmd,
@@ -456,6 +460,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             path: None,
         })?;
     }
+    plan.overridden = overridden;
     Ok(plan)
 }
 

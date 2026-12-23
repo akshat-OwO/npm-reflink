@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    fs,
     ops::ControlFlow,
     path::PathBuf,
     sync::{Mutex, OnceLock, PoisonError},
@@ -22,6 +23,7 @@ use crate::{
     lockfile::ProjectManifests,
     policy::Policy,
     store::Store,
+    yarn_lock::{npm_updates_yarn_lock, updated_yarn_lock},
 };
 
 mod commit;
@@ -57,6 +59,20 @@ pub(super) struct RunCtx<'r> {
 }
 
 impl RunCtx<'_> {
+    pub(super) fn replaced_lockfile(&self) -> Option<String> {
+        if !self.opts.post_resolve() {
+            return None;
+        }
+        let names: &[&str] = if self.npm_major < 12 {
+            &["npm-shrinkwrap.json", "package-lock.json"]
+        } else {
+            &["package-lock.json"]
+        };
+        names
+            .iter()
+            .find_map(|name| fs::read_to_string(self.opts.cwd.join(name)).ok())
+    }
+
     pub(super) fn emit_fallback(&self, reason: &str) -> FastPathResult {
         let elapsed = self.total_start.elapsed();
         if self.opts.debug {
@@ -180,7 +196,7 @@ fn run_passes(
         } else {
             match plan::noop_or_in_place(&mut ctx, &required_nm_roots)? {
                 ControlFlow::Continue(in_place) => in_place,
-                ControlFlow::Break(result) => return Ok(with_skipped(&ctx, result)),
+                ControlFlow::Break(result) => return Ok(completed(&ctx, result)),
             }
         };
 
@@ -226,15 +242,26 @@ fn run_passes(
         if result.status == FastPathStatus::Done {
             result.pack_warnings = pack_warnings;
         }
-        return Ok(with_skipped(&ctx, result));
+        return Ok(completed(&ctx, result));
     }
 }
 
-fn with_skipped(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
-    if ctx.opts.post_resolve()
-        && matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop)
-    {
+fn completed(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
+    if !matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop) {
+        return result;
+    }
+    if ctx.opts.post_resolve() {
         result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
+    }
+    if result.yarn_lock.is_none() && npm_updates_yarn_lock(&ctx.opts.cwd, &ctx.plan) {
+        result.yarn_lock = updated_yarn_lock(
+            &ctx.opts.cwd,
+            &ctx.lockfile_raw,
+            ctx.replaced_lockfile().as_deref(),
+            result.hidden_lockfile_save.as_deref(),
+            &ctx.plan,
+            &ctx.manifests,
+        );
     }
     result
 }
@@ -292,6 +319,7 @@ fn install_from_store(
         mut staging_guard,
         entries,
         staged_hidden_path,
+        yarn_lock,
     } = stage::stage_and_materialize(
         ctx,
         early,
@@ -310,11 +338,7 @@ fn install_from_store(
         staged_hidden_path.as_deref(),
     )?);
 
-    Ok(commit::finish(
-        ctx,
-        store,
-        &entries,
-        resolved_scripts,
-        published,
-    ))
+    let mut result = commit::finish(ctx, store, &entries, resolved_scripts, published);
+    result.yarn_lock = yarn_lock;
+    Ok(result)
 }

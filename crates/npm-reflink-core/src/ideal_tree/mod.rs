@@ -82,7 +82,7 @@ fn edge_problem<'a>(
         return (None, link_target);
     };
     let peer_local = peer.is_some() && !top && parent_resolve_dir(raw_target) == from;
-    let overrides = overridden.contains(&(from.to_owned(), name.to_owned()));
+    let overrides = overridden.contains_key(&(from.to_owned(), name.to_owned()));
     let verdict = if overrides {
         Some(true)
     } else {
