@@ -100,8 +100,7 @@ async function tryPostResolve(x, r, arb, options) {
     } catch (err) {
       return why_(`lockfile: ${err && err.message}`);
     }
-    const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
-    const facts = postResolveTreeFacts(tree, { linked, skipped });
+    const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
     const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
@@ -136,7 +135,6 @@ async function tryPostResolve(x, r, arb, options) {
       bundlers,
       normalizeBin,
       pending,
-      skipped,
     };
   };
   let prepared;
@@ -156,7 +154,6 @@ async function tryPostResolve(x, r, arb, options) {
     bundlers,
     normalizeBin,
     pending,
-    skipped,
   } = prepared;
   let { audit } = prepared;
   const declineAfterAudit = (why) => {
@@ -218,7 +215,9 @@ async function tryPostResolve(x, r, arb, options) {
   arb.diff = postResolveDiff(result, tree);
   arb.auditReport = audit ? await audit : null;
   postResolveDetachAbsent(tree, {
-    skipped,
+    skipped: npmMarksSkipped(tree)
+      ? packagesMarkedSkipped(tree)
+      : packagesAt(tree, result.skipped || []),
     options: arb.options,
     reifySource: readReifySource(),
   });

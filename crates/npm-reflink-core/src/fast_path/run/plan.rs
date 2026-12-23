@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
-use super::RunCtx;
+use super::{Pass, RunCtx};
 use crate::{
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
@@ -89,6 +89,7 @@ pub(super) fn evaluate<'r>(
     opts: &'r FastPathOptions,
     materializer: &'r dyn PackageMaterializer,
     early: Option<&EarlyStaging<'_>>,
+    pass: Pass,
 ) -> Result<ControlFlow<FastPathResult, RunCtx<'r>>, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -107,7 +108,7 @@ pub(super) fn evaluate<'r>(
     }
 
     let t_plan = Instant::now();
-    if !opts.post_resolve() {
+    if !opts.post_resolve() && pass == Pass::First {
         recover_interrupted(opts, materializer, &owned);
     }
     let evaluated = evaluate_dir_skipping(
@@ -163,14 +164,16 @@ pub(super) fn evaluate<'r>(
         plan.config_warnings.clear();
     }
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
-    progress::done(progress::StepKind::Plan, || {
-        let packages = plan
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
-            .count();
-        format!("Read lockfile · {}", progress::plural(packages, "package"))
-    });
+    if pass == Pass::First {
+        progress::done(progress::StepKind::Plan, || {
+            let packages = plan
+                .nodes
+                .iter()
+                .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+                .count();
+            format!("Read lockfile · {}", progress::plural(packages, "package"))
+        });
+    }
 
     let config = evaluated.config.ok_or_else(|| FastPathError::Io {
         operation: "load_config",
@@ -206,6 +209,8 @@ pub(super) fn evaluate<'r>(
         argv: evaluated.argv,
         npm_major,
         policy,
+        pass,
+        reads_bundles: false,
     }))
 }
 

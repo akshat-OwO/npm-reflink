@@ -18,11 +18,6 @@ pub(super) struct PlanContext<'a> {
     pub(super) lockfile_raw: Option<&'a str>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ResolvedByNpm<'a> {
-    pub(super) skipped: Option<&'a BTreeSet<String>>,
-}
-
 pub(super) struct PlanBuilder<'a, 's, S> {
     pub(super) nodes: Vec<PlannedNode>,
     prefetch: BTreeMap<String, PrefetchSpec>,
@@ -54,7 +49,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     cwd: Option<&Path>,
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
-    resolved: Option<ResolvedByNpm<'_>>,
+    resolved_by_npm: bool,
+    known_skips: Option<KnownSkips<'_>>,
 ) -> Result<Plan, IneligibleReason> {
     let cmd = match InstallCommand::parse(command) {
         Some(cmd) => cmd,
@@ -148,7 +144,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
                 matches_raw_spec: config.override_matches_raw_spec,
                 workspace_mode,
             },
-            resolved.is_some(),
+            resolved_by_npm,
         )
         .map(Some),
         || None,
@@ -203,7 +199,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &graph,
         &left_out,
         overrides,
-        resolved.is_some(),
+        resolved_by_npm,
     )?;
     let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
@@ -234,9 +230,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         optional_sets: &optional_sets,
         omit: &effective.omit,
         host: (opt_os, opt_cpu, opt_libc),
-        skipped_by_npm: resolved.and_then(|resolved| resolved.skipped),
+        known: known_skips,
+        effective: &effective,
+        kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
     };
-    let inert = skipped_packages(sink, &skip_inputs, &mut engine_eval)?;
+    let (inert, unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
 
     let host_checks = HostChecks {
         platform,
@@ -337,7 +335,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     } else {
         BTreeMap::new()
     };
-    let funding = if effective.fund && effective.loglevel != "silent" && resolved.is_none() {
+    let funding = if effective.fund && effective.loglevel != "silent" && !resolved_by_npm {
         let omit_counts = effective.install_strategy == InstallStrategy::Linked;
         FundingTree {
             packages,
@@ -397,6 +395,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             orphaned_extraneous,
             recomputed_flags,
             inert,
+            unpack_skips,
             deprecations,
             funding,
             supports_dev_engines,
@@ -416,7 +415,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bins,
         &mut engine_eval,
     )?;
-    if audit_requested && resolved.is_none() {
+    if audit_requested && !resolved_by_npm {
         sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "audit".to_owned(),
             value: "true".to_owned(),
@@ -434,7 +433,12 @@ mod rejected;
 pub(super) use rejected::HostChecks;
 
 mod skipped;
+pub(crate) use skipped::KnownSkips;
 use skipped::*;
+
+mod unpacking;
+pub(crate) use unpacking::UnpackSkips;
+use unpacking::*;
 
 mod lockfile_view;
 use lockfile_view::*;

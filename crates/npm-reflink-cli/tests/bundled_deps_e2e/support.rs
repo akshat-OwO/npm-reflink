@@ -13,11 +13,14 @@ pub(super) fn assert_project_matches(vanilla: &Path, actual: &Path) {
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&actual.join("node_modules")),
     );
-    for file in [
-        "package.json",
-        "package-lock.json",
-        "node_modules/.package-lock.json",
-    ] {
+    let hidden =
+        |project: &Path| fs::read(project.join("node_modules/.package-lock.json")).unwrap();
+    assert_hidden_lockfiles_match_npm(
+        &hidden(vanilla),
+        &hidden(actual),
+        &actual.display().to_string(),
+    );
+    for file in ["package.json", "package-lock.json"] {
         assert_eq!(
             fs::read_to_string(actual.join(file)).unwrap(),
             fs::read_to_string(vanilla.join(file)).unwrap(),
@@ -120,6 +123,49 @@ pub(super) fn start_bundled_registry() -> LocalTarballRegistry {
             "license": "MIT",
             "bin": { "scoped-bcli": "cli.js" },
         });
+
+        for (name, fields) in [
+            ("inner-a", json!({})),
+            ("lone", json!({})),
+            (
+                "hollow-pkg",
+                json!({
+                    "dependencies": { "lone": "1.0.0" },
+                    "optionalDependencies": { "plat-leaf": "1.0.0" },
+                    "bundleDependencies": ["lone", "plat-leaf"],
+                }),
+            ),
+            ("plat-leaf", json!({ "os": ["npm-reflink-nowhere"] })),
+            (
+                "plat-app",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "inner-a": "1.0.0", "lone": "1.0.0" },
+                }),
+            ),
+        ] {
+            let mut manifest = json!({ "name": name, "version": "1.0.0", "license": "MIT" });
+            for (key, value) in fields.as_object().unwrap() {
+                manifest[key] = value.clone();
+            }
+            let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+            let (tgz, integrity) = build_tgz(&[("package.json", &bytes, 0o644)]);
+            let tarball = format!("/{name}/-/{name}-1.0.0.tgz");
+            manifest["dist"] = json!({
+                "tarball": format!("{base}{tarball}"),
+                "integrity": integrity.to_sri(),
+            });
+            routes.insert(tarball, tgz);
+            routes.insert(
+                format!("/{name}"),
+                serde_json::to_vec(&json!({
+                    "name": name,
+                    "dist-tags": { "latest": "1.0.0" },
+                    "versions": { "1.0.0": manifest },
+                }))
+                .unwrap(),
+            );
+        }
 
         let bundler_pkg_bytes = serde_json::to_vec_pretty(&bundler_manifest).unwrap();
         let inner_a_bytes = serde_json::to_vec_pretty(&inner_a_manifest).unwrap();

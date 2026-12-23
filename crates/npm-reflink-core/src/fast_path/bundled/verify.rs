@@ -107,10 +107,12 @@ pub(crate) fn verify_bundled_store_entries(
             continue;
         }
 
-        let actual = match discover_bundled_packages(&node.path, entry_dir) {
+        let mut actual = match discover_bundled_packages(&node.path, entry_dir) {
             Ok(map) => map,
             Err(detail) => return Some(format!("{BUNDLED_MISMATCH_REASON}: {detail}")),
         };
+
+        actual.retain(|loc, _| !plan.unpack_skips.bundled.contains(loc));
 
         let expected = expected_by_bundler.get(node.path.as_str());
         let expected_len = expected.map_or(0, BTreeMap::len);

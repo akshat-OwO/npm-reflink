@@ -176,22 +176,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
 
   const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
-  const packages = {
-    'node_modules/a': { dependencies: { c: '1' }, bundleDependencies: ['c'] },
-    'node_modules/a/node_modules/c': { inBundle: true },
-    'node_modules/b': { optional: true, os: ['win32'], dependencies: { c: '1' } },
-    'node_modules/c': { dependencies: { d: '1' } },
-    'node_modules/d': {},
-  };
-  const [bundler, extra] = [file('node_modules/a'), file('node_modules/c') + file('node_modules/d')];
-  const [without, withExtra] = [{ packages, tree: bundler }, { packages, tree: bundler + extra }];
-  const resolvedFirst = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
-  assert.deepEqual(known(without, withExtra, resolvedFirst), [[250], 0, true]);
-  assert.deepEqual(known(without, withExtra, { ...resolvedFirst, npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known(without, withExtra, { ...resolvedFirst, status: 'done' })[0], [], 'with a lockfile');
-  assert.deepEqual(known(withExtra, without, resolvedFirst)[0], [], 'missing instead of extra');
-  const unbundled = { ...packages, 'node_modules/a/node_modules/c': undefined };
-  assert.deepEqual(known({ ...without, packages: unbundled }, { ...withExtra, packages: unbundled }, resolvedFirst)[0], [], 'no own copy');
 
   const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
   assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);

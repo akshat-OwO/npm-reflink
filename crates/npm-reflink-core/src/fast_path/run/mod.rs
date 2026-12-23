@@ -6,7 +6,8 @@ use crate::{
         git::GitSession,
         in_place::InPlace,
         materializer::PackageMaterializer,
-        options::{FastPathOptions, PhaseTimings},
+        noop::has_existing_tree_to_reconcile,
+        options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
         result::{FastPathError, FastPathResult, FastPathStatus},
         store_access::open_store,
@@ -44,6 +45,8 @@ pub(super) struct RunCtx<'r> {
     pub(super) argv: Vec<String>,
     pub(super) npm_major: u32,
     pub(super) policy: Policy,
+    pub(super) pass: Pass,
+    pub(super) reads_bundles: bool,
 }
 
 impl RunCtx<'_> {
@@ -58,6 +61,11 @@ impl RunCtx<'_> {
 
     pub(super) fn preserve_dots(&self) -> bool {
         self.plan.command == InstallCommand::Install
+    }
+
+    fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
+        self.plan.command == InstallCommand::Install
+            && has_existing_tree_to_reconcile(&self.opts.cwd, &self.manifests, required_nm_roots)
     }
 
     pub(super) fn root_nm_abs(&self) -> PathBuf {
@@ -80,38 +88,83 @@ pub fn run_fast_path_with_git_session(
     run_fast_path_inner(opts, materializer, Some(session), None)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Pass {
+    First,
+    WithBundles,
+}
+
 pub(crate) fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
-    session: Option<&mut dyn GitSession>,
+    mut session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
-    let mut ctx = proceed!(plan::evaluate(opts, materializer, early.as_deref())?);
-    let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
-    let in_place = proceed!(plan::noop_or_in_place(&mut ctx, &required_nm_roots)?);
+    let mut pass = Pass::First;
+    let mut unread_before: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut ctx = proceed!(plan::evaluate(opts, materializer, early.as_deref(), pass)?);
+        let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
+        let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
+        ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
+        let only_bundlers =
+            ctx.reads_bundles && !ctx.plan_only && ctx.updates_tree(&required_nm_roots);
+        let in_place = if only_bundlers {
+            ctx.plan.nodes.retain(|node| unread.contains(&node.path));
+            None
+        } else {
+            match plan::noop_or_in_place(&mut ctx, &required_nm_roots)? {
+                ControlFlow::Continue(in_place) => in_place,
+                ControlFlow::Break(result) => return Ok(with_skipped(&ctx, result)),
+            }
+        };
 
-    let store = open_store(opts, materializer.tree_copier())?;
-    let mut ensured = proceed!(rounds::ensure_store_entries(
-        &mut ctx,
-        &store,
-        &required_nm_roots,
-        in_place.is_none(),
-        session,
-        early.as_deref_mut(),
-    )?);
-    let pack_warnings = std::mem::take(&mut ensured.pack_warnings);
-    let mut result = install_from_store(
-        &mut ctx,
-        &store,
-        ensured,
-        &required_nm_roots,
-        in_place,
-        early,
-    )?;
-    if result.status == FastPathStatus::Done {
-        result.pack_warnings = pack_warnings;
+        let store = open_store(opts, materializer.tree_copier())?;
+        let mut ensured = proceed!(rounds::ensure_store_entries(
+            &mut ctx,
+            &store,
+            &required_nm_roots,
+            in_place.is_none() && !only_bundlers,
+            match &mut session {
+                Some(session) => Some(&mut **session),
+                None => None,
+            },
+            early.as_deref_mut(),
+        )?);
+        if ctx.reads_bundles {
+            if opts.debug {
+                debug_log(format_args!(
+                    "[npm-reflink] planning again with the bundles of {}",
+                    unread.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            unread_before = unread;
+            pass = Pass::WithBundles;
+            continue;
+        }
+        let pack_warnings = std::mem::take(&mut ensured.pack_warnings);
+        let mut result = install_from_store(
+            &mut ctx,
+            &store,
+            ensured,
+            &required_nm_roots,
+            in_place,
+            early,
+        )?;
+        if result.status == FastPathStatus::Done {
+            result.pack_warnings = pack_warnings;
+        }
+        return Ok(with_skipped(&ctx, result));
     }
-    Ok(result)
+}
+
+fn with_skipped(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
+    if ctx.opts.post_resolve()
+        && matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop)
+    {
+        result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
+    }
+    result
 }
 
 fn install_from_store(
