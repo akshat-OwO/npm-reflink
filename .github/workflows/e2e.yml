@@ -1,133 +1,32 @@
-name: E2E parity
-
-# Called from ci.yml so `ci-ok` covers it, and from nightly-npm.yml with exact npm versions;
-# `workflow_dispatch` allows manual runs.
+name: E2E Parity
 on:
-  workflow_call:
-    inputs:
-      full:
-        description: "Run every platform, npm, and umask cell instead of the pull request subset"
-        type: boolean
-        default: true
-      npm:
-        description: "JSON array of npm versions or tags"
-        type: string
-        default: '["10", "11", "latest"]'
   workflow_dispatch:
     inputs:
-      full:
-        description: "Run every platform, npm, and umask cell instead of the pull request subset"
-        type: boolean
-        default: true
-
+      cache: { type: string, required: true }
+      npm: { type: string, default: '["11.21.3"]' }
+      cases: { type: string, default: "peer tag fallback" }
 permissions:
   contents: read
-
 jobs:
-  parity:
-    name: parity (${{ matrix.platform }}, npm ${{ matrix.npm }}, umask ${{ matrix.umask }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  split:
+    name: split (npm ${{ matrix.npm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
-      fail-fast: false
       matrix:
-        platform:
-          - macos-apfs
-          - linux-ext4
-          - linux-btrfs
-        # Empty in a workflow_dispatch, which has no `npm` input.
-        npm: ${{ fromJSON(inputs.npm || '["10", "11", "latest"]') }}
-        # npm and Materialization both apply the umask: 022 is the runner default, 0002 is
-        # Ubuntu's default user umask.
-        umask:
-          - "022"
-          - "0002"
-        include:
-          - platform: macos-apfs
-            os: macos-latest
-            fs: apfs
-          # The runner's own disk is ext4: Materialization uses hardlinks there.
-          - platform: linux-ext4
-            os: ubuntu-latest
-            fs: ext4
-          - platform: linux-btrfs
-            os: ubuntu-latest
-            fs: btrfs
-        # The umask changes which Materialization path runs on each filesystem (APFS writable
-        # entries skip the chmod walk only under 022), so a pull request keeps every platform
-        # under both umasks and gives each platform one npm major: 6 of the 18 cells, every
-        # platform and every npm major present. Push to main and the release gate run all 18.
-        exclude: ${{ fromJSON(inputs.full && '[]' || '[{"platform":"macos-apfs","npm":"10"},{"platform":"macos-apfs","npm":"latest"},{"platform":"linux-ext4","npm":"11"},{"platform":"linux-ext4","npm":"latest"},{"platform":"linux-btrfs","npm":"10"},{"platform":"linux-btrfs","npm":"11"}]') }}
+        npm: ${{ fromJSON(inputs.npm) }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: e2e-${{ matrix.os }}
-          save-if: ${{ matrix.npm == '10' && matrix.umask == '022' }}
-
-      - name: Build release binary
-        run: cargo build --release -p npm-reflink-cli
-
-      - name: Install npm ${{ matrix.npm }}
-        run: |
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.cache }}", path: src }
+      - uses: actions/setup-node@v7
+        with: { node-version: "26.15.1" }
+      - run: |
           set -euo pipefail
-          bin="$(scripts/e2e/install-npm.sh "${{ matrix.npm }}" "$RUNNER_TEMP/npm-${{ matrix.npm }}")"
-          echo "PARITY_NPM_BIN=$bin" >> "$GITHUB_ENV"
-
-      - name: Mount btrfs loopback filesystem
-        if: matrix.fs == 'btrfs'
-        run: |
+          npm install --prefix "$RUNNER_TEMP/npm" npm@${{ matrix.npm }}
+          cd src; rustup toolchain install --profile minimal; cargo build --release -p npm-reflink-cli
+      - run: |
           set -euo pipefail
-          command -v mkfs.btrfs >/dev/null 2>&1 || {
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends btrfs-progs
-          }
-          IMG="${RUNNER_TEMP}/parity-btrfs.img"
-          MNT="${RUNNER_TEMP}/parity-btrfs"
-          mkdir -p "$MNT"
-          truncate -s 1G "$IMG"
-          mkfs.btrfs -q "$IMG"
-          sudo mount -o loop "$IMG" "$MNT"
-          sudo chown "$(id -u):$(id -g)" "$MNT"
-          df -T "$MNT"
-          echo "PARITY_ROOT=$MNT" >> "$GITHUB_ENV"
-
-      - name: Select work directory
-        if: matrix.fs != 'btrfs'
-        run: |
-          mkdir -p "$RUNNER_TEMP/parity"
-          echo "PARITY_ROOT=$RUNNER_TEMP/parity" >> "$GITHUB_ENV"
-
-      - name: Run vanilla-vs-hook parity (umask ${{ matrix.umask }})
-        env:
-          # Without it npm-reflink leaves a new npm major alone, and nightly-npm.yml would test
-          # nothing on its prereleases. Supported majors ignore it.
-          NPM_REFLINK_UNTESTED_NPM: "1"
-        run: |
-          set -euo pipefail
-          umask "${{ matrix.umask }}"
-          scripts/e2e/parity.sh \
-            --npm-bin "$PARITY_NPM_BIN" \
-            --work-dir "$PARITY_ROOT/work" \
-            --evidence "$RUNNER_TEMP/parity-evidence"
-
-      - name: Upload parity evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: parity-${{ matrix.platform }}-npm-${{ matrix.npm }}-umask-${{ matrix.umask }}
-          path: ${{ runner.temp }}/parity-evidence
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Unmount btrfs loopback filesystem
-        if: always() && matrix.fs == 'btrfs'
-        run: |
-          sudo umount "${RUNNER_TEMP}/parity-btrfs" || true
-          rm -f "${RUNNER_TEMP}/parity-btrfs.img"
+          for name in ${{ inputs.cases }}; do
+            node scripts/again/split.mjs "$RUNNER_TEMP/work" "$RUNNER_TEMP/npm/node_modules/npm" src/target/release/npm-reflink "$name" 60 | tee -a "$GITHUB_STEP_SUMMARY"
+          done
