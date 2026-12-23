@@ -492,32 +492,6 @@ export const RULES = [
     },
   },
   {
-    // `npm install` links a workspace's changed `bin`. npm still links the old one, and the new one in
-    // the next install.
-    known: 291,
-    explains({ found, plain, reflink, path: { status }, run, history, testCase }) {
-      if (!['done-after-resolve', 'noop'].includes(status) || run[0] !== 'install') return [];
-      const edits = unsavedEdits(history);
-      const changed = Object.entries(testCase.files ?? {})
-        .filter(([file]) => edits.some((edit) => edit.file === file && edit.key[0] === 'bin'))
-        .map(([file, { name }]) => ({ folder: path.posix.dirname(file), name }))
-        .filter(({ folder }) => folder !== '.');
-      const targets = ({ name, folder }) => [`../${name}/`, `../${folder}/`];
-      const files = entriesOf(found, 'bin-links', 'project-files').filter(([, { kind, text }]) =>
-        changed.some((workspace) =>
-          kind === 'bin-links'
-            ? targets(workspace).some((target) => text.includes(` ${target}`))
-            : text.startsWith(`~ ${workspace.folder}/`) && text.endsWith(': mode 0644 -> 0755'),
-        ),
-      );
-      const [npm, ours] = [plain, reflink].map(({ stdout }) => Number(/\bchanged (\d+) package/.exec(stdout)?.[1] ?? 0));
-      if (files.length === 0 && !(npm > ours && npm - ours <= changed.length)) return [];
-      const folder = entriesOf(found, 'bin-links').filter(([, { text }]) => /^\+ d (?:\S+\/)?node_modules\/\.bin 0755$/.test(text));
-      const counts = entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text));
-      return keysOf([...files, ...folder, ...counts]);
-    },
-  },
-  {
     // npm warns about a deprecated package that another one bundles when it had to look it up.
     known: 'deprecated package in a bundle',
     docs: ACCEPTED,
