@@ -113,7 +113,10 @@ impl Store {
                     match fs::rename(self.new_records_path(), &filing) {
                         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
                         Err(err) => return Err(err),
-                        Ok(()) => continue,
+                        Ok(()) => {
+                            self.note_added(&filing);
+                            continue;
+                        }
                     }
                 }
                 opened => opened?,

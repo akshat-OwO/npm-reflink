@@ -83,6 +83,29 @@ fn a_check_adds_nothing_to_a_store_that_is_being_deleted() {
 }
 
 #[test]
+fn a_check_takes_back_what_it_added_just_before_the_deletion_showed() {
+    for (case, dir, kind) in stores() {
+        let store = open(&dir, kind);
+        for integrity in [&LOGGED, &GONE] {
+            store.ingest_with(integrity, fill).unwrap();
+        }
+        let _lock = store.try_check_lock().unwrap();
+        let before = paths_below(dir.path());
+        let _watching = store.watch_for_deletion();
+        store.file_new_records().unwrap();
+        assert!(store.entry_record_path(&LOGGED, kind).exists(), "{case}");
+
+        delete(&store.shard_dir(&GONE, kind));
+        assert!(store.is_being_deleted(), "{case}");
+        let added: Vec<PathBuf> = paths_below(dir.path())
+            .difference(&before)
+            .cloned()
+            .collect();
+        assert_eq!(added, Vec::<PathBuf>::new(), "{case}");
+    }
+}
+
+#[test]
 fn an_entry_whose_files_are_going_is_not_repaired() {
     for (case, dir, kind) in stores() {
         let store = open(&dir, kind);

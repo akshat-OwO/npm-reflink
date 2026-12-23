@@ -235,9 +235,17 @@ impl Store {
 
     pub(crate) fn make_record_folders(&self) -> io::Result<()> {
         self.ensure_not_being_deleted()?;
-        ensure_folder(&self.root.join(STORE_VERSION_DIR).join(RECORDS_DIR))?;
-        ensure_folder(&self.records_dir_of(EntryKind::ReadOnly))?;
-        ensure_folder(&self.records_dir_of(EntryKind::Writable))
+        let records = self.root.join(STORE_VERSION_DIR).join(RECORDS_DIR);
+        for folder in [
+            records,
+            self.records_dir_of(EntryKind::ReadOnly),
+            self.records_dir_of(EntryKind::Writable),
+        ] {
+            if ensure_folder(&folder)? {
+                self.note_added(&folder);
+            }
+        }
+        Ok(())
     }
 
     fn write_record_checked_at(
@@ -257,10 +265,10 @@ impl Store {
                     if err.kind() == io::ErrorKind::NotFound && !self.is_watched_for_deletion() =>
                 {
                     self.make_record_folders()?;
-                    ensure_folder(shard)?;
+                    ensure_folder(shard)?
                 }
                 made => made?,
-            }
+            };
         }
         let written = fs::File::create(&staged)
             .and_then(|mut file| {
@@ -268,6 +276,7 @@ impl Store {
                 file.set_modified(checked)
             })
             .and_then(|()| fs::rename(&staged, &path));
+        self.note_added(&path);
         if written.is_err() {
             let _ = fs::remove_file(&staged);
         }
@@ -275,10 +284,10 @@ impl Store {
     }
 }
 
-fn ensure_folder(path: &Path) -> io::Result<()> {
+fn ensure_folder(path: &Path) -> io::Result<bool> {
     match fs::create_dir(path) {
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        made => made,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        made => made.map(|()| true),
     }
 }
 

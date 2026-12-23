@@ -1,10 +1,11 @@
-use std::{sync::Mutex, thread};
+use std::{collections::VecDeque, sync::Mutex, thread, time::Instant};
 
 use super::{record::scan_tree, repair::locked, *};
 
 const CHECK_LOCK_FILE: &str = "check.lock";
 const JUST_UNSEALED: Duration = Duration::from_secs(60);
 const PUBLISHING_TAKES: Duration = Duration::from_millis(20);
+const JUST_ADDED: Duration = Duration::from_secs(1);
 const DELETING_SHOWS_WITHIN: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default)]
@@ -15,6 +16,7 @@ struct Watched {
     locks: [SeenFile; 2],
     folders: Vec<WatchedFolder>,
     sealed_entry: Option<PathBuf>,
+    added: VecDeque<(PathBuf, Instant)>,
     is_going: bool,
 }
 
@@ -107,8 +109,10 @@ fn is_just_unsealed(_entry: &Path) -> bool {
 
 impl Watched {
     fn is_going(&mut self) -> bool {
-        self.is_going = self.is_going
-            || self.locks.iter_mut().any(SeenFile::is_gone)
+        if self.is_going {
+            return true;
+        }
+        self.is_going = self.locks.iter_mut().any(SeenFile::is_gone)
             || self.folders.iter_mut().any(WatchedFolder::lost_a_folder)
             || self.sealed_entry.as_deref().is_some_and(|entry| {
                 is_just_unsealed(entry) && {
@@ -116,7 +120,29 @@ impl Watched {
                     is_just_unsealed(entry)
                 }
             });
+        if self.is_going {
+            self.take_back_what_was_just_added();
+        }
         self.is_going
+    }
+
+    fn forget_what_was_added_earlier(&mut self) {
+        while self
+            .added
+            .front()
+            .is_some_and(|(_, at)| at.elapsed() >= JUST_ADDED)
+        {
+            self.added.pop_front();
+        }
+    }
+
+    fn take_back_what_was_just_added(&mut self) {
+        self.forget_what_was_added_earlier();
+        for (path, _) in self.added.drain(..).rev() {
+            if fs::remove_dir(&path).is_err() && fs::remove_file(&path).is_ok() {
+                let _ = path.parent().map(fs::remove_dir);
+            }
+        }
     }
 }
 
@@ -152,6 +178,7 @@ impl Store {
             ],
             folders: folders.map(WatchedFolder::new).collect(),
             sealed_entry: None,
+            added: VecDeque::new(),
             is_going: false,
         };
         watched.is_going();
@@ -179,6 +206,15 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn note_added(&self, path: &Path) {
+        if let Some(watched) = locked(&self.deletion.0).as_mut() {
+            watched.forget_what_was_added_earlier();
+            watched
+                .added
+                .push_back((path.to_path_buf(), Instant::now()));
+        }
+    }
+
     pub(super) fn turn_to(&self, (kind, integrity): &EntryKey) -> io::Result<()> {
         if let Some(watched) = locked(&self.deletion.0).as_mut() {
             watched.sealed_entry =
@@ -202,6 +238,7 @@ impl Store {
             && let Some(watched) = locked(&self.deletion.0).as_mut()
         {
             watched.is_going = true;
+            watched.take_back_what_was_just_added();
         }
         self.ensure_not_being_deleted()
     }
