@@ -76,11 +76,14 @@ fn is_boot_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
-fn this_boot() -> Option<String> {
-    let injected = cfg!(debug_assertions)
+fn injected_boot() -> Option<String> {
+    cfg!(debug_assertions)
         .then(|| std::env::var(BOOT_ID_ENV).ok())
-        .flatten();
-    injected.or_else(boot_id).filter(|id| is_boot_id(id))
+        .flatten()
+}
+
+fn this_boot() -> Option<String> {
+    injected_boot().or_else(boot_id).filter(|id| is_boot_id(id))
 }
 
 fn skips_the_disk() -> bool {

@@ -219,7 +219,11 @@ fn a_reader_on_another_machine_is_enough_to_leave_entries_alone() {
     let on = |boot, ground| Store::new(env.temp.path()).in_boot_on(Some(boot), ground);
     publish(&on(BEFORE, Ground::TellsReboots), 1);
     assert!(finds(&on("33333333-cccc", Ground::MaybeShared), 1));
-    assert!(finds(&on(AFTER, Ground::TellsReboots), 1));
+    let note = env.sync_dir().join("maybe-shared");
+    for seen_there in ["12 - 0\n", "12 3456 0\n", ""] {
+        fs::write(&note, seen_there).unwrap();
+        assert!(finds(&on(AFTER, Ground::TellsReboots), 1), "{seen_there:?}");
+    }
 }
 
 #[test]
@@ -398,25 +402,53 @@ fn an_install_goes_on_when_another_process_never_lets_go_of_the_vouched_list() {
     drop(vouched);
 }
 
+fn publish_build(store: &Store, seed: u8) -> StoreEntry {
+    store
+        .ingest_build(&Integrity::from_sha512_bytes([seed; 64]), |dst| {
+            fs::create_dir(dst)?;
+            fs::write(dst.join("built.node"), [seed; 100])
+        })
+        .unwrap()
+}
+
+fn lose_contents(build: &StoreEntry) {
+    let file = build.path().join("built.node");
+    let written = fs::metadata(&file).unwrap().modified().unwrap();
+    remove_tree_force(build.path()).unwrap();
+    fs::create_dir(build.path()).unwrap();
+    fs::write(&file, [0; 100]).unwrap();
+    set_modified(&file, written);
+}
+
+#[test]
+fn an_entry_that_failed_its_comparison_is_not_used_although_the_vouched_list_is_locked() {
+    let env = Env::new();
+    let before = env.store(Some(BEFORE));
+    publish_build(&before, 5);
+    let damaged = publish_build(&before, 6);
+    publish(&before, 7);
+    lose_contents(&damaged);
+    let vouched = fs::File::create(env.sync_dir().join(format!("vouched-{AFTER}"))).unwrap();
+    vouched.lock().unwrap();
+    let store = env.store(Some(AFTER));
+    assert!(!finds(&store, 6), "compared, and it differs");
+    assert!(!finds(&store, 6), "asked again");
+    assert!(finds(&store, 5), "compared, and it matches");
+    assert!(finds(&store, 7), "cannot be compared");
+    assert!(
+        damaged.path().is_dir(),
+        "another process may be replacing it"
+    );
+    drop(vouched);
+}
+
 #[test]
 fn an_unsynced_entry_with_content_hashes_is_kept_if_they_match() {
     for lost in [false, true] {
         let env = Env::new();
-        let integrity = Integrity::from_sha512_bytes([7; 64]);
-        let build = env
-            .store(Some(BEFORE))
-            .ingest_build(&integrity, |dst| {
-                fs::create_dir(dst)?;
-                fs::write(dst.join("built.node"), [7; 100])
-            })
-            .unwrap();
+        let build = publish_build(&env.store(Some(BEFORE)), 7);
         if lost {
-            let file = build.path().join("built.node");
-            let written = fs::metadata(&file).unwrap().modified().unwrap();
-            remove_tree_force(build.path()).unwrap();
-            fs::create_dir(build.path()).unwrap();
-            fs::write(&file, [0; 100]).unwrap();
-            set_modified(&file, written);
+            lose_contents(&build);
         }
         for process in 1..=2 {
             let rebooted = env.store(Some(AFTER));
@@ -427,22 +459,30 @@ fn an_unsynced_entry_with_content_hashes_is_kept_if_they_match() {
 }
 
 #[test]
-fn a_system_that_cannot_name_its_boot_uses_every_entry_and_clears_no_doubt() {
+fn a_process_that_does_not_see_the_boot_and_the_host_leave_each_others_entries_alone() {
     let env = Env::new();
     publish(&env.store(Some(BEFORE)), 1);
-    publish(&env.store(None), 2);
-    let unnamed = env.store(None);
-    assert!(finds(&unnamed, 1) && finds(&unnamed, 2));
-    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1, 2]);
+    let container = env.store(None);
+    assert!(finds(&container, 1));
+    publish(&container, 2);
+    for boot in [BEFORE, AFTER] {
+        let host = env.store(Some(boot));
+        assert!(finds(&host, 1) && finds(&host, 2), "{boot}");
+        assert_eq!(unconfirmed(&host), [0; 0], "{boot}");
+    }
+    assert_eq!(container.sync_new_entries().unwrap(), SyncRound::Done);
+    assert_eq!(env.marks(), [""; 0], "installs in the container stay cheap");
+}
 
-    assert_eq!(unnamed.sync_new_entries().unwrap(), SyncRound::Done);
-    assert_eq!(env.marks(), [format!("boot-{BEFORE}")]);
-    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1, 2]);
+#[cfg(target_os = "linux")]
+#[test]
+fn a_boot_id_that_a_container_put_in_place_of_the_kernels_is_not_taken_for_one() {
+    use crate::store::sys::kernels_boot_id;
 
-    fs::remove_file(env.sync_dir().join(format!("boot-{BEFORE}"))).unwrap();
-    publish(&unnamed, 3);
-    assert_eq!(unnamed.sync_new_entries().unwrap(), SyncRound::Done);
-    assert_eq!(env.marks(), [""; 0], "installs on this system stay cheap");
+    let env = Env::new();
+    let replaced = env.temp.path().join("boot_id");
+    fs::write(&replaced, "5f0c8a3e-6d1b-4b57-9c0e-2a7d4e91b6f3\n").unwrap();
+    assert_eq!(kernels_boot_id(&replaced), None);
 }
 
 fn set_modified(path: &Path, at: SystemTime) {

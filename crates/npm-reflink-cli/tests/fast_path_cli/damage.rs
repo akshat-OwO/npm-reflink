@@ -76,7 +76,7 @@ impl Sandbox {
         let fake_npm = self.scratch.path().join("lib/node_modules/npm");
         let mut args = extra.to_vec();
         args.extend(["--command", "ci", "--", "--no-audit"]);
-        fast_path_cli_cmd(
+        let mut cmd = fast_path_cli_cmd(
             project.path(),
             self.store.path(),
             self.cache.path(),
@@ -84,7 +84,9 @@ impl Sandbox {
             Some((&fake_node, &fake_npm)),
             &args,
             false,
-        )
+        );
+        cmd.env("NPM_REFLINK_TEST_BOOT_ID", "this-boot");
+        cmd
     }
 
     fn install(&self, extra: &[&str]) -> (TempDir, serde_json::Value) {
@@ -258,7 +260,7 @@ fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache()
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn the_first_install_after_a_power_loss_replaces_what_was_not_synced() {
     use std::os::unix::fs::MetadataExt as _;

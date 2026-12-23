@@ -26,6 +26,13 @@ pub(super) struct Doubt {
     has_given_up: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordedContents {
+    Same,
+    Differ,
+    NotCompared,
+}
+
 fn is_unwritable(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -187,19 +194,19 @@ impl Store {
         if !self.follows_a_lost_boot() {
             return Ok(true);
         }
-        let Some(mut vouched) = doubt.lock_vouched()? else {
-            return Ok(true);
-        };
-        doubt.read_new_lines(&mut vouched)?;
+        if let Some(mut vouched) = doubt.lock_vouched()? {
+            doubt.read_new_lines(&mut vouched)?;
+        }
         let found = identity_of(entry);
         if found.is_some_and(|identity| doubt.trusts(key, &identity)) {
             return Ok(true);
         }
-        drop(vouched);
-        let is_sound = self.has_recorded_contents(key, entry);
+        let contents = self.recorded_contents(key, entry);
 
         let Some(mut vouched) = doubt.lock_vouched()? else {
-            return Ok(true);
+            let now = identity_of(entry);
+            let was_replaced = now != found;
+            return Ok(now.is_some() && (was_replaced || contents != RecordedContents::Differ));
         };
         doubt.read_new_lines(&mut vouched)?;
         let now = identity_of(entry);
@@ -209,7 +216,7 @@ impl Store {
         if doubt.trusts(key, &identity) {
             return Ok(true);
         }
-        if is_sound && now == found {
+        if contents == RecordedContents::Same && now == found {
             doubt.vouch(&mut vouched, key, identity)?;
             return Ok(true);
         }
@@ -225,20 +232,20 @@ impl Store {
         trash.park(entry)
     }
 
-    fn has_recorded_contents(&self, (kind, integrity): &EntryKey, entry: &Path) -> bool {
-        let RecordState::Valid(record) = self.entry_record(integrity, *kind) else {
-            return false;
+    fn recorded_contents(&self, (kind, integrity): &EntryKey, entry: &Path) -> RecordedContents {
+        let record = match self.entry_record(integrity, *kind) {
+            RecordState::Valid(record) if record.has_every_hash() => record,
+            _ => return RecordedContents::NotCompared,
         };
-        let compared = record.has_every_hash().then(|| {
-            let found = scan_tree(entry)?;
+        let compared = scan_tree(entry).and_then(|found| {
             record.compare(entry, &found, ContentCheck::Always, &|path, mode| {
                 self.restore_mode(path, mode)
             })
         });
-        matches!(
-            compared,
-            Some(Ok(Compared::Same | Compared::SameContents(_)))
-        )
+        match compared {
+            Ok(Compared::Same | Compared::SameContents(_)) => RecordedContents::Same,
+            _ => RecordedContents::Differ,
+        }
     }
 
     pub(crate) fn is_in_doubt(&self) -> bool {
@@ -280,7 +287,7 @@ impl Store {
         let found = identity_of(&entry.path);
         let staging = self.unique_staging_path(&integrity, kind);
         let mut guard = StagingGuard::new(staging.clone());
-        let mut is_sound = self.has_recorded_contents(key, &entry.path);
+        let mut is_sound = self.recorded_contents(key, &entry.path) == RecordedContents::Same;
         let mut expected = None;
         if !is_sound {
             expected = self.unpack_expected(&entry, &staging, unpack)?;

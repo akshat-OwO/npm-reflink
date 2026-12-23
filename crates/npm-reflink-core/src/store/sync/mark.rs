@@ -30,7 +30,7 @@ fn ground_of(dir: &Path) -> Ground {
     let has_creation_time = created_at(dir).is_some();
     match filesystem_kind(dir) {
         Some(FilesystemKind::Local) if has_creation_time => Ground::TellsReboots,
-        Some(FilesystemKind::Local | FilesystemKind::Layered) | None => Ground::CannotTell,
+        Some(FilesystemKind::Local) | None => Ground::CannotTell,
         Some(FilesystemKind::Other) => Ground::MaybeShared,
     }
 }
@@ -83,6 +83,9 @@ impl Store {
 
     fn ground(&self) -> Ground {
         *self.sync.ground.get_or_init(|| {
+            if injected_boot().is_some() {
+                return Ground::TellsReboots;
+            }
             self.sync_dir()
                 .ancestors()
                 .find(|dir| dir.exists())
@@ -95,12 +98,12 @@ impl Store {
     }
 
     fn is_noted_as_maybe_shared(&self) -> bool {
-        let note = self.maybe_shared_path();
-        note.exists() && !is_copy(&note)
+        self.maybe_shared_path().exists()
     }
 
     pub(super) fn note_if_maybe_shared(&self) -> io::Result<()> {
-        if self.ground() != Ground::MaybeShared || self.is_noted_as_maybe_shared() {
+        let is_this_machine_alone = self.boot().is_some() && self.ground() != Ground::MaybeShared;
+        if is_this_machine_alone || self.is_noted_as_maybe_shared() {
             return Ok(());
         }
         self.create_in_sync_dir(&self.maybe_shared_path())
