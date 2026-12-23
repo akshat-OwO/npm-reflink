@@ -475,7 +475,7 @@ export const RULES = [
           const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
           return `- npm warn deprecated ${name}@${packages[location].version}: ${packages[location].deprecated}`;
         });
-      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text)));
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text.replace(/ \(\d+ times\)$/, ''))));
     },
   },
   {
@@ -572,6 +572,20 @@ export const RULES = [
           return warned.some((at) => isBundled(packages, at)) && (!fetched || reflink.stderr.includes(text.slice(2)));
         }),
       );
+    },
+  },
+  {
+    // The registry has an empty object or list as `deprecated`. npm warns, but doesn't save the value.
+    known: 'deprecated value npm does not save',
+    docs: ACCEPTED,
+    explains({ found, path: { status }, testCase }) {
+      if (status !== 'done-after-resolve') return [];
+      const warnings = Object.entries(testCase.packages).flatMap(([name, versions]) =>
+        Object.entries(versions)
+          .filter(([, { deprecated }]) => deprecated && typeof deprecated === 'object' && Object.keys(deprecated).length === 0)
+          .map(([version, { deprecated }]) => `- npm warn deprecated ${name}@${version}: ${deprecated}`.trimEnd()),
+      );
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => warnings.includes(text.trimEnd())));
     },
   },
   {

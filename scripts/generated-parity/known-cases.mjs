@@ -310,6 +310,14 @@ const CASES = [
     steps: [step('install', { file: 'package.json', key: ['overrides'], value: null })],
   },
   {
+    // npm warns "a@1.0.0: [object Object]". The lockfile it saves doesn't have the value.
+    known: 'deprecated value npm does not save',
+    npm: [10, 11, 12],
+    packages: { a: { '1.0.0': { deprecated: {} } } },
+    files: { 'package.json': manifest({}) },
+    steps: [step('install', set('dependencies', 'a', '1.0.0'))],
+  },
+  {
     // `a` bundles `c`, whose own list is `["d", "b"]`. npm-reflink sorts it.
     known: 'order of bundleDependencies in the Hidden Lockfile',
     npm: [10, 11, 12],
