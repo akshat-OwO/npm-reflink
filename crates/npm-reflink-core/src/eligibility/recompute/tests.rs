@@ -183,22 +183,25 @@ fn an_unchanged_bundle_is_extraneous_when_only_a_skipped_package_needs_it() {
             "optional": true, "os": ["win32"], "optionalDependencies": {"host": "1.0.0"},
         })),
     });
-    let mut installed = packages.clone();
-    for missing in ["", "node_modules/skipped"] {
-        installed.as_object_mut().unwrap().remove(missing);
-    }
-    for (npm, expected) in [
-        (NPM_10, "extraneous"),
-        ("11.2.0", "extraneous"),
-        ("11.6.1", "optional"),
+    let mut skipped_bundles_too = packages.clone();
+    skipped_bundles_too["node_modules/skipped"]["bundleDependencies"] = json!(["host"]);
+    for (skipped, packages, npm, expected) in [
+        ("plain", &packages, NPM_10, "extraneous"),
+        ("plain", &packages, "11.2.0", "extraneous"),
+        ("plain", &packages, "11.6.1", "optional"),
+        ("a bundler", &skipped_bundles_too, NPM_10, "optional"),
+        ("a bundler", &skipped_bundles_too, "11.2.0", "optional"),
     ] {
+        let mut installed = packages.clone();
+        for missing in ["", "node_modules/skipped"] {
+            installed.as_object_mut().unwrap().remove(missing);
+        }
         let dir = TempDir::new().unwrap();
         write(dir.path(), "package.json", &root);
-        for (file, lockfile) in
-            saved_by_install(dir.path(), npm, [packages.clone(), installed.clone()])
-        {
-            assert_eq!(flags(&lockfile, INNER), [expected], "npm {npm}, {file}");
-            assert_eq!(flags(&lockfile, HOST), ["optional"], "npm {npm}, {file}");
+        for (file, lockfile) in saved_by_install(dir.path(), npm, [packages.clone(), installed]) {
+            let case = format!("npm {npm}, the skipped package is {skipped}, {file}");
+            assert_eq!(flags(&lockfile, INNER), [expected], "{case}");
+            assert_eq!(flags(&lockfile, HOST), ["optional"], "{case}");
         }
     }
 }

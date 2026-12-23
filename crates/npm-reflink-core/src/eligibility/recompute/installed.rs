@@ -142,8 +142,47 @@ impl Plan {
         } else {
             graph.calc_recorded(walk)
         };
-        self.bundled_nodes()
+        let installed = self
+            .bundled_nodes()
             .filter_map(|node| Some((node.path.clone(), flags[graph.index_of(&node.path)?])))
-            .collect()
+            .collect();
+        if !self.recomputed.forgets_skipped || self.skipped_bundlers.is_empty() {
+            return installed;
+        }
+        self.walked_from_skipped_bundlers(installed, current.clone(), &edge_names, walk)
+    }
+
+    fn walked_from_skipped_bundlers(
+        &self,
+        mut bundled: BTreeMap<String, DepFlags>,
+        mut packages: Packages<'_>,
+        edge_names: &EdgeNames<'_>,
+        walk: FlagWalk,
+    ) -> BTreeMap<String, DepFlags> {
+        for (loc, flags) in self.recomputed.flags.iter().chain(&bundled) {
+            if let Some(entry) = packages.get_mut(loc.as_str()) {
+                flags.apply(entry);
+            }
+        }
+        let packages = packages;
+        let workspace_paths = edge_names.workspace_paths;
+        let edges =
+            build_lockfile_graph(&packages, workspace_paths, self.legacy_peer_deps).raw_edges;
+        let names_in_order = |loc, entry| edge_names.of(loc, entry);
+        let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
+        let mut flags = graph.recorded(walk);
+        let mut bundlers: Vec<&String> = self.skipped_bundlers.iter().collect();
+        bundlers.sort_by_key(|loc| node_modules_depth(loc));
+        for bundler in bundlers {
+            if let Some(bundler) = graph.index_of(bundler) {
+                graph.calc_loaded(bundler, &[], &mut flags, walk);
+            }
+        }
+        for (loc, bundled) in &mut bundled {
+            if let Some(at) = graph.index_of(loc) {
+                *bundled = flags[at];
+            }
+        }
+        bundled
     }
 }
