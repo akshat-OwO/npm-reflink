@@ -14,7 +14,7 @@ def interval(setups, draws=4000):
 
 for name in sys.argv[1:]:
     data = json.load(open(name))
-    for kind in ("warm", "empty-compile-cache"):
+    for kind in dict.fromkeys(one["kind"] for one in data["installs"]):
         cells = {}
         for one in data["installs"]:
             if one["kind"] == kind:
