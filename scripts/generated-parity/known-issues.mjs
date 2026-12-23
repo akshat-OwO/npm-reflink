@@ -339,6 +339,24 @@ export const RULES = [
     },
   },
   {
+    // npm marks a package as bundled when a bundled one next to it needs it, even if the tarball lacks
+    // it. It installs one that has a bundle itself, but doesn't count it.
+    known: 'package missing from a bundle, with a bundle of its own',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status }, workDir }) {
+      if (status !== 'done-after-resolve') return [];
+      const packages = lockedPackages(plain);
+      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
+        if (!packages[location]?.inBundle || !packages[location].bundleDependencies || !text.endsWith(': true -> (absent)')) return false;
+        const bundler = packages[location.slice(0, location.lastIndexOf('/node_modules/'))];
+        return Boolean(bundler?.bundleDependencies) && ![bundler.bundleDependencies].flat().includes(packageName(location));
+      });
+      const more = moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
+      return keysOf(flags.length > 0 && more === flags.length ? [...flags, ...entriesOf(found, 'stdout')] : flags);
+    },
+  },
+  {
     // On npm 10, `npm install` removes packages that became optional, such as an optional peer, when one
     // of them doesn't support this Node. npm keeps them.
     known: 275,

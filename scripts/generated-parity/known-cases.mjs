@@ -153,6 +153,20 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', '1.0.0', 'packages/w/package.json'))],
   },
   {
+    // The tarball of `a` lacks the `c` that its bundled `b` needs. npm says "added 2 packages", and
+    // npm-reflink 3.
+    known: 'package missing from a bundle, with a bundle of its own',
+    npm: [10, 11, 12],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0', c: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': { dependencies: { c: '*' } } },
+      c: { '1.0.0': { dependencies: { d: '1.0.0' }, bundleDependencies: ['d'], $bundled: { d: '1.0.0' } }, '2.0.0': {} },
+      d: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '2.0.0' } }) },
+    steps: [step('install', { remove: 'package-lock.json' })],
+  },
+  {
     // npm says "added 4 packages" and npm-reflink says 3. The trees are the same. The skipped `d` needs
     // the package that is already there under the name `c-alias`.
     known: 'added count with linked',

@@ -284,6 +284,24 @@ test('a rule for a bundled package leaves the other packages alone', () => {
   assert.deepEqual(known(bundles('c', 'b'), bundles('b'))[0], [], 'another list');
 });
 
+test('skips a package missing from a bundle only when it has a bundle itself', () => {
+  const at = 'node_modules/a/node_modules/c';
+  const run = (inBundle, added, { bundled = ['b'], own = ['d'] } = {}) => ({
+    packages: { 'node_modules/a': { bundleDependencies: bundled }, [at]: { inBundle: true, bundleDependencies: own } },
+    hidden: JSON.stringify({ packages: { [at]: { inBundle } } }),
+    stdout: `\nadded ${added} packages in 2s\n`,
+  });
+  const rule = ['package missing from a bundle, with a bundle of its own'];
+  const resolved = { status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(run(true, 2), run(undefined, 3), resolved), [rule, 0, true]);
+  assert.equal(known(run(true, 2), run(undefined, 4), resolved)[1], 2, 'two more than npm');
+  assert.deepEqual(known(run(true, 2), run(undefined, 3))[0], [], 'npm did not resolve it');
+  for (const other of [{ bundled: ['b', 'c'] }, { own: null }]) {
+    const plain = run(true, 2, other);
+    assert.deepEqual(known(plain, run(undefined, 3, other), resolved)[0], [], JSON.stringify(other));
+  }
+});
+
 test('skips only the lockfile entries of what a skipped package bundles', () => {
   const skipped = {
     'node_modules/a': { optional: true, os: ['win32'], bundleDependencies: ['b'] },
