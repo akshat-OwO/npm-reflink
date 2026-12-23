@@ -75,7 +75,7 @@ pub(super) fn find_links(
         let Some((dependency, dependency_path, meta)) = owners.get(&id) else {
             continue;
         };
-        if !may_be_as_published(store, dependency, dependency_path, meta) {
+        if !may_hold_published_bytes(store, dependency, dependency_path, meta) {
             return Err(format!(
                 "`{}` is linked to a file of {} that isn't as published",
                 path.display(),
@@ -93,7 +93,7 @@ pub(super) fn find_links(
     Ok(links)
 }
 
-fn may_be_as_published(
+fn may_hold_published_bytes(
     store: &Store,
     dependency: &InstalledDependency,
     path: &Path,
@@ -107,7 +107,6 @@ fn may_be_as_published(
         return false;
     };
     meta.is_file()
-        && is_executable(&meta) == is_executable(installed)
         && (shared_file_id(&meta).is_some_and(|id| Some(id) == shared_file_id(installed))
             || (meta.len() == installed.len()
                 && same_bytes(&published, &dependency.dir.join(path)).unwrap_or(false)))

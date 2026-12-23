@@ -258,6 +258,28 @@ fn a_link_to_a_changed_dependency_file_is_not_saved() {
 }
 
 #[test]
+fn a_link_to_a_file_npm_made_executable_is_restored() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let project = |name| {
+        let project = fixture.project(name);
+        let published = project.dependency.join("LICENSE");
+        fs::set_permissions(&published, fs::Permissions::from_mode(0o755)).unwrap();
+        (published, project)
+    };
+    let (source, built) = project("built");
+    link(&source, &built.package.join("bin/run"));
+    assert_eq!(fixture.save(&built, true), "saved");
+
+    let (source, restored) = project("restored");
+    assert_eq!(fixture.restore(&restored, true), "hit");
+    assert!(same_file(&source, &restored.package.join("bin/run")));
+    assert_eq!(
+        fixture.restore(&fixture.project("not-executable"), true),
+        "no-link-target"
+    );
+}
+
+#[test]
 fn only_an_older_entry_that_lost_a_link_misses() {
     type Build = fn(&Project);
     let cases: [(&str, Build, bool); 4] = [
