@@ -6,6 +6,7 @@ function storeRepairToWarn({ package: name, integrity, damage, project }) {
   const parsed = parseNpmCommand(process.argv.slice(2));
   const reinstalls = parsed && parsed.command === 'ci' && project === process.cwd();
   return {
+    integrity,
     what: name || integrity,
     damage,
     project: reinstalls || typeof project !== 'string' ? null : project,
@@ -26,11 +27,10 @@ function storeRepairMessages(repairs) {
 
 function manyStoreRepairsMessage(repairs) {
   const path = require('node:path');
-  const named = repairs.slice(0, MOST_REPAIRS_WARNED_ONE_BY_ONE).map(({ what }) => what);
-  const more = repairs.length - named.length;
-  const sentences = [
-    `discarded damaged Package Store copies of ${named.join(', ')} and ${more} more`,
-  ];
+  const packages = [...new Map(repairs.map((repair) => [repair.integrity, repair.what])).values()];
+  const named = packages.splice(0, MOST_REPAIRS_WARNED_ONE_BY_ONE).join(', ');
+  const more = packages.length > 0 ? ` and ${packages.length} more` : '';
+  const sentences = [`discarded damaged Package Store copies of ${named}${more}`];
   const projects = [...new Set(repairs.map(({ project }) => project).filter(Boolean))];
   if (projects.length === 1) {
     sentences.push(`The last install in ${projects[0]} used them, so run \`npm ci\` there`);
@@ -49,15 +49,14 @@ function noteStoreRepairs(answer) {
     return;
   }
   for (const repair of answer.repaired) {
-    if (
-      !repair ||
-      typeof repair.integrity !== 'string' ||
-      typeof repair.damage !== 'string' ||
-      storeRepairs.seen.has(repair.integrity)
-    ) {
+    if (!repair || typeof repair.integrity !== 'string' || typeof repair.damage !== 'string') {
       continue;
     }
-    storeRepairs.seen.add(repair.integrity);
+    const key = JSON.stringify([repair.integrity, repair.project]);
+    if (storeRepairs.seen.has(key)) {
+      continue;
+    }
+    storeRepairs.seen.add(key);
     storeRepairs.pending.push(storeRepairToWarn(repair));
   }
   if (storeRepairs.pending.length === 0) {

@@ -213,14 +213,21 @@ fn many_repairs_make_one_warning_that_names_every_project() {
     let setup = Setup::new();
     let version_dir = setup.store.path().join("v2");
     fs::create_dir(&version_dir).unwrap();
-    let cases: [(usize, &str, &[&str], &str); 3] = [
-        (3, "1", &["/app"], ""),
+    let one_by_one = "";
+    let cases: [(usize, &str, &[&str], &str); 4] = [
+        (3, "1", &["/app"], one_by_one),
         (
             4,
             "0",
             &["/app"],
             "p0@1.0.0, p1@1.0.0, p2@1.0.0 and 1 more. The last install in /app used them, \
              so run `npm ci` there. ",
+        ),
+        (
+            2,
+            "1",
+            &["/app", "/other"],
+            "p0@1.0.0, p1@1.0.0. Installs in /app, /other used them, so run `npm ci` in each. ",
         ),
         (
             167,
@@ -231,8 +238,9 @@ fn many_repairs_make_one_warning_that_names_every_project() {
         ),
     ];
     for (repairs, fast_path, projects, summary) in cases {
-        let notices: String = (0..repairs)
-            .zip(projects.iter().cycle())
+        let notices: String = projects
+            .iter()
+            .flat_map(|project| (0..repairs).map(move |at| (at, project)))
             .map(|(at, project)| {
                 let notice = serde_json::json!({
                     "package": format!("p{at}@1.0.0"),

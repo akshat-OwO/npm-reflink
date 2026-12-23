@@ -120,7 +120,7 @@ npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `
 ```
 
 - Run `npm ci` in the project the warning names. Its `node_modules` has the damaged file.
-- When more than three packages were damaged, one warning names the first three, how many more there were, and every project to run `npm ci` in.
+- Instead of more than three warnings you get one. It names up to three packages, how many more there were, and every project to run `npm ci` in.
 - Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
 - `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
 
