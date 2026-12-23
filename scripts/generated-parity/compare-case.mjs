@@ -109,6 +109,9 @@ export class CaseRunner {
           plain: await this.#play(testCase, lockfile, PLAIN, true),
           reflink: await this.#play(testCase, lockfile, this.other, true),
         };
+      }
+      // A repeated run that lost the project before this step can't settle anything.
+      if (unknown.size > 0 && repeated?.plain[index] && repeated.reflink[index]) {
         const plainRepeat = compareRuns(plain[index], repeated.plain[index], sandbox.workDir).found;
         const settled = settle(unknown, plainRepeat, compare(index, repeated.reflink[index]).unknown);
         result.differences.push(...settled.differences);

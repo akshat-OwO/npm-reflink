@@ -4,9 +4,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { compareRuns } from '../nightly-parity/compare.mjs';
+import { CaseRunner } from './compare-case.mjs';
 import { editManifest, generateCase } from './generate.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { RULES, splitKnown } from './known-issues.mjs';
@@ -127,6 +130,33 @@ test('a failure shrinks to what causes it and keeps its kind', async () => {
   assert.deepEqual(Object.keys(small.files), ['package.json']);
   assert.ok(JSON.stringify(small).length < JSON.stringify(testCase).length / 3);
   assert.equal((await shrink(testCase, await run(testCase), { run, deadline: 0 })).testCase.seed, testCase.seed);
+});
+
+test('a project that npm deletes ends the comparison, not the run', async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-parity-'));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const testCase = { npmrc: {}, files: { 'package.json': { name: 'project' } }, steps: [step('done'), step('done')].map(({ run }) => ({ edits: [], run })) };
+  const compare = (deletedBy, exits = {}) => {
+    const sandbox = {
+      workDir,
+      checkout: path.join(workDir, 'project'),
+      logs: path.join(workDir, 'logs'),
+      tmp: path.join(workDir, 'tmp'),
+      remove: async (...names) => names.forEach((name) => fs.rmSync(path.join(workDir, name), { recursive: true, force: true })),
+      npmIn: async ({ dir, hook }, checkout, { log }) => {
+        if (deletedBy.includes(log)) fs.rmSync(checkout, { recursive: true });
+        const stderr = hook ? '[npm-reflink] fast-path status=done\n' : '';
+        return { exit: exits[log] ?? 0, stdout: '', stderr, tree: fs.existsSync(checkout) ? 'f package.json 0644 1 a links=1\n' : '', locks: {} };
+      },
+    };
+    return new CaseRunner({ sandbox, registry: { serve() {} }, npmVersion: '10.9.11', npmMajor: 10 }).run(testCase);
+  };
+  assert.deepEqual([(await compare([])).status, (await compare([])).steps.length], ['identical', 2]);
+  const both = await compare(['1.npm', '1.reflink']);
+  assert.deepEqual([both.status, both.steps.length], ['identical', 1]);
+  assert.equal((await compare(['1.reflink', '1.reflink-again'])).status, 'different');
+  const retry = await compare(['1.npm-again'], { '2.reflink': 1 });
+  assert.deepEqual([retry.status, retry.steps.length], ['different', 2], 'the retry never reached step 2');
 });
 
 test('a signature names the kind of difference, not the project', () => {
