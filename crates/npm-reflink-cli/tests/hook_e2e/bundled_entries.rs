@@ -22,7 +22,7 @@ for (let bits = 0; bits < 2 ** FLAGS.length; bits++) {
   const flags = Object.fromEntries(FLAGS.map((flag, i) => [flag, Boolean(bits & (1 << i))]));
   states.push(flags, { ...flags, ...tarball });
 }
-const read = (before, { installed = {}, placed = [], bundleFlags, calcDepFlags }) => {
+const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlags, calcDepFlags }) => {
   const inner = {
     ...{ resolved: null, integrity: null, ...before },
     location: LOCATION,
@@ -41,6 +41,7 @@ const read = (before, { installed = {}, placed = [], bundleFlags, calcDepFlags }
     bundlers: [bundler],
     result: { diff: { added: placed, changed: [] }, bundleFlags },
     installed,
+    isOnDisk: () => isOnDisk,
     calcDepFlags,
   });
   return { reported, differs: written() !== was, inner };
@@ -69,6 +70,20 @@ assert.ok(kept > states.length, 'states that differ only in what npm leaves out'
 const skipped = { dev: true, optional: true };
 const { reported, inner } = read(skipped, { installed: { [LOCATION]: skipped } });
 assert.deepEqual([reported, inner.devOptional], [false, true]);
+
+const [bundler, { resolved }] = ['node_modules/bundler', tarball];
+const locked = { ...tarball, optional: true, devOptional: true };
+for (const [what, options, expected] of [
+  ['skipped for this platform', { placed: [bundler], isOnDisk: false }, [false, resolved, true]],
+  ['downloaded on its own', { placed: [bundler, LOCATION] }, [false, resolved, true]],
+  ['in the tarball', { placed: [bundler] }, [true, null, false]],
+]) {
+  const calcDepFlags = () => {};
+  const { reported, inner } = read(locked, { ...options, calcDepFlags });
+  const kept = [inner.resolved, !inner.extraneous];
+  assert.deepEqual([reported, ...kept], expected, what);
+  assert.equal(inner.integrity, inner.resolved && tarball.integrity, what);
+}
 "#;
 
     if !assert_npm_available() {

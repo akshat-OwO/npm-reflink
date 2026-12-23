@@ -1,6 +1,7 @@
 use std::ops::Bound;
 
 use super::*;
+use crate::reconcile::unchanged_in_tree;
 
 pub(super) struct SkipInputs<'s, 'a> {
     pub(super) packages: &'a Packages<'a>,
@@ -118,6 +119,12 @@ pub(super) fn skipped_packages<'a>(
             skipped.extend(set);
         }
     }
+    if let Some(cwd) = kept_tree.filter(|_| effective.install_strategy != InstallStrategy::Linked) {
+        let kept = unchanged_in_tree(cwd, &unsupported, |loc| {
+            Some(left_out_package(loc, packages.get(loc)?))
+        });
+        unsupported.retain(|loc| !kept.contains(loc));
+    }
     if unsupported.is_empty() {
         return Ok((skipped, UnpackSkips::default()));
     }
@@ -195,23 +202,23 @@ pub(super) fn left_out_in_tree(
         .into_iter()
         .filter_map(|loc| {
             let entry = inputs.packages.get(loc)?;
-            Some((
-                loc.to_owned(),
-                LeftOutPackage {
-                    version: entry.version.as_deref().map(str::to_owned),
-                    integrity: entry.integrity.as_deref().map(str::to_owned),
-                    resolved: entry.resolved.as_deref().map(str::to_owned),
-                    bins: entry
-                        .normalized_bins(
-                            crate::hidden_lockfile::split_nm_dir_and_entry(loc)
-                                .map(|(_, name)| name),
-                        )
-                        .into_keys()
-                        .collect(),
-                },
-            ))
+            Some((loc.to_owned(), left_out_package(loc, entry)))
         })
         .collect()
+}
+
+fn left_out_package(loc: &str, entry: &LockfilePackage<'_>) -> LeftOutPackage {
+    LeftOutPackage {
+        version: entry.version.as_deref().map(str::to_owned),
+        integrity: entry.integrity.as_deref().map(str::to_owned),
+        resolved: entry.resolved.as_deref().map(str::to_owned),
+        bins: entry
+            .normalized_bins(
+                crate::hidden_lockfile::split_nm_dir_and_entry(loc).map(|(_, name)| name),
+            )
+            .into_keys()
+            .collect(),
+    }
 }
 
 pub(super) fn skipped_parent_dirs(

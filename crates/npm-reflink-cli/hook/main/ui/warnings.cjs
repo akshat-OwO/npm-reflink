@@ -101,12 +101,20 @@ function prefixLines(prefix, text) {
   return text.split(/\r?\n/).map((line) => (line ? `${prefix} ${line}` : prefix));
 }
 
+function paintsStderr(color) {
+  return Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
+}
+
 function writeDeprecations(npmDir, deprecations, color) {
-  writeNpmWarnings(
-    npmDir,
-    deprecations.map(({ id, message }) => ['deprecated', `${id}: ${message}`]),
-    color,
-  );
+  if (deprecations.length === 0) {
+    return;
+  }
+  const prefix = warnPrefix('deprecated', paintsStderr(color)).join(' ');
+  const clean = npmTextCleaner(npmDir);
+  for (const { id, message } of deprecations) {
+    const text = `${clean(`${id}:`)} ${clean(message)}`;
+    process.stderr.write(`${prefixLines(prefix, text).join('\n')}\n`);
+  }
 }
 
 function resultEngineWarnings(result) {
@@ -169,7 +177,7 @@ function writeNpmWarnings(npmDir, warnings, color) {
   if (warnings.length === 0) {
     return;
   }
-  const paint = Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
+  const paint = paintsStderr(color);
   let format;
   try {
     format = require(require('node:path').join(npmDir, 'lib', 'utils', 'format.js'))

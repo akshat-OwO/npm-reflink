@@ -46,6 +46,8 @@ mod manifests_and_overrides;
 #[cfg(test)]
 mod peer_deps_prefetch_bundles;
 #[cfg(test)]
+mod pruned_optional_peers;
+#[cfg(test)]
 mod recomputed_fields;
 #[cfg(test)]
 mod support;

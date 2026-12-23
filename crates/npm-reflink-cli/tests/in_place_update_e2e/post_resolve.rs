@@ -410,3 +410,126 @@ fn post_resolve_keeps_a_hidden_lockfile_error() {
     }
     assert_projects_match(vanilla, hooked);
 }
+
+#[test]
+fn post_resolve_links_the_bins_npm_loaded_from_the_lockfile() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let sources = [
+        "packages/new",
+        "packages/renamed",
+        "packages/removed",
+        "linked/filed",
+        "packages/shares-later",
+        "packages/shares-already",
+    ];
+    let project = |changer: &str, bins: [Value; 6]| -> Files {
+        let manifest = json!({
+            "name": "link-bins",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": { "changer": changer, "filed": "file:linked/filed" },
+        });
+        let mut files = vec![("package.json".to_owned(), manifest.to_string())];
+        for (dir, bin) in sources.into_iter().zip(bins) {
+            let name = dir.rsplit('/').next().unwrap();
+            let manifest = json!({ "name": name, "version": "1.0.0", "bin": bin });
+            files.push((format!("{dir}/package.json"), manifest.to_string()));
+        }
+        files
+    };
+    let old = project(
+        "1.0.0",
+        [
+            json!({}),
+            json!({ "before": "cli.js" }),
+            json!({ "gone": "cli.js" }),
+            json!({ "filed-before": "cli.js" }),
+            json!({}),
+            json!({ "shared": "cli.js" }),
+        ],
+    );
+    let new = project(
+        "2.0.0",
+        [
+            json!({ "new": "cli.js" }),
+            json!({ "after": "cli.js" }),
+            json!({}),
+            json!({ "filed-after": "cli.js" }),
+            json!({ "shared": "cli.js" }),
+            json!({ "shared": "cli.js" }),
+        ],
+    );
+    let mut renamed_again = project(
+        "1.0.0",
+        [
+            json!({ "new": "cli.js" }),
+            json!({ "again": "cli.js" }),
+            json!({}),
+            json!({ "filed-after": "cli.js" }),
+            json!({ "shared": "cli.js" }),
+            json!({ "shared": "cli.js" }),
+        ],
+    );
+    renamed_again.push(("packages/renamed/notes.txt".to_owned(), String::new()));
+    let locked = h.dir("link-bins-lock");
+    write_project(&locked, &old);
+    h.npm(&locked, false, &["install", "--package-lock-only"]);
+    let lockfile = fs::read_to_string(locked.join("package-lock.json")).unwrap();
+
+    let vanilla = h.dir("link-bins-vanilla");
+    let hooked = h.dir("link-bins-hooked");
+    for dir in [&vanilla, &hooked] {
+        fs::write(dir.join("package-lock.json"), &lockfile).unwrap();
+        write_project(dir, &new);
+        for source in sources {
+            fs::write(dir.join(source).join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+        }
+    }
+    let steps: [(&str, &Files, &[&str], bool); 3] = [
+        ("new tree", &new, &["before", "filed-before"], true),
+        (
+            "next install",
+            &new,
+            &["after", "filed-after", "new"],
+            false,
+        ),
+        ("existing tree", &renamed_again, &["after"], true),
+    ];
+    for (label, files, linked, resolves) in steps {
+        for dir in [&vanilla, &hooked] {
+            write_project(dir, files);
+            if let Ok(hidden) = fs::metadata(dir.join("node_modules/.package-lock.json"))
+                && resolves
+            {
+                let newer = hidden.modified().unwrap() + Duration::from_millis(20);
+                fs::File::open(dir.join("packages/renamed"))
+                    .unwrap()
+                    .set_modified(newer)
+                    .unwrap();
+            }
+        }
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let fast = h.npm(&hooked, true, &["install"]);
+        let stderr = String::from_utf8_lossy(&fast.stderr);
+        assert!(
+            stderr.contains("fast-path status=done") && post_resolved(&stderr) == resolves,
+            "{label}: {stderr}"
+        );
+        for name in linked {
+            let bin = Path::new("node_modules/.bin").join(name);
+            assert!(vanilla.join(&bin).exists(), "{label}: npm links {name}");
+        }
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
+        assert_projects_match(&vanilla, &hooked);
+        for source in sources {
+            assert_eq!(
+                snapshot_tree(&hooked.join(source)),
+                snapshot_tree(&vanilla.join(source)),
+                "{label}: {source}"
+            );
+        }
+    }
+}

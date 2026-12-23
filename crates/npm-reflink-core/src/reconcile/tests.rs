@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    time::{Duration, SystemTime},
 };
 
 use super::{
@@ -10,8 +11,8 @@ use super::{
 };
 use crate::{
     eligibility::{InstallCommand, LeftOutPackage, Plan, PlannedNode, PlannedNodeKind},
-    hidden_lockfile::HIDDEN_LOCKFILE_REL,
-    lockfile::Lockfile,
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, is_tree_up_to_date},
+    lockfile::{Lockfile, Manifest, ProjectManifests},
 };
 
 mod linked {
@@ -575,6 +576,119 @@ mod linked {
                 (Err(err), Err(want)) => assert!(err.contains(want), "{case}: {err}"),
                 (got, want) => panic!("{case}: got {got:?}, want {want:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_newer_workspace_folder_keeps_the_tree_only_while_installed_packages_match() {
+        const KEPT: &str = "node_modules/kept";
+        const ADDED: &str = "node_modules/added";
+        const WS: &str = "packages/ws";
+        let hidden = serde_json::json!({
+            "name": "p",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                KEPT: {
+                    "version": "1.0.0",
+                    "resolved": format!("https://registry.test/{KEPT}.tgz"),
+                    "integrity": "sha512-AAAA",
+                },
+                "node_modules/ws": { "resolved": WS, "link": true },
+                WS: { "version": "1.0.0", "bin": { "ws": "cli.js" } },
+            },
+        });
+        let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
+            root_format: Default::default(),
+            root: Manifest::parse(r#"{"name":"p"}"#).unwrap().into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let manifest_in = |rel: &'static str, text: &'static str| {
+            move |dir: &Path| fs::write(dir.join(rel).join("package.json"), text).unwrap()
+        };
+        let manifest = |text| manifest_in(KEPT, text);
+        let hidden_text = hidden.to_string();
+        let locked_bits = hidden_text.replace("sha512-AAAA", "sha512-BBBB");
+        type Edit = Box<dyn Fn(&Path)>;
+        let cases: [(&str, Edit, bool); 9] = [
+            ("same packages", Box::new(|_| {}), true),
+            (
+                "other workspace bin",
+                Box::new(manifest_in(WS, r#"{"name":"ws","bin":"two.js"}"#)),
+                true,
+            ),
+            (
+                "version npm cleans up",
+                Box::new(manifest(r#"{"name":"kept","version":"v1.0.0"}"#)),
+                true,
+            ),
+            (
+                "other version",
+                Box::new(manifest(r#"{"name":"kept","version":"1.0.1"}"#)),
+                false,
+            ),
+            (
+                "other name",
+                Box::new(manifest(r#"{"name":"other","version":"1.0.0"}"#)),
+                false,
+            ),
+            (
+                "no package.json",
+                Box::new(|dir| fs::remove_file(dir.join(KEPT).join("package.json")).unwrap()),
+                false,
+            ),
+            (
+                "other integrity in package-lock.json",
+                Box::new(move |dir| {
+                    fs::write(dir.join("package-lock.json"), &locked_bits).unwrap()
+                }),
+                false,
+            ),
+            (
+                "no package-lock.json",
+                Box::new(|dir| fs::remove_file(dir.join("package-lock.json")).unwrap()),
+                false,
+            ),
+            (
+                "newer installed package",
+                Box::new(|dir| fs::create_dir(dir.join(KEPT).join("node_modules")).unwrap()),
+                false,
+            ),
+        ];
+        for (case, edit, keeps) in cases {
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
+            let dir = tmp.path();
+            write_package(dir, KEPT);
+            write_package(dir, WS);
+            write_link(dir, "node_modules/ws", WS);
+            manifest(r#"{"name":"kept","version":"1.0.0"}"#)(dir);
+            manifest_in(WS, r#"{"name":"ws","bin":"cli.js"}"#)(dir);
+            fs::write(dir.join("package-lock.json"), &hidden_text).unwrap();
+            fs::write(dir.join(HIDDEN_LOCKFILE_REL), &hidden_text).unwrap();
+            let set_mtime = |rel: &str, time: SystemTime| {
+                fs::File::open(dir.join(rel))
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            };
+            let written = SystemTime::now() - Duration::from_secs(60);
+            for rel in ["node_modules", KEPT] {
+                set_mtime(rel, written - Duration::from_secs(60));
+            }
+            set_mtime(HIDDEN_LOCKFILE_REL, written);
+            edit(dir);
+            if case != "newer installed package" {
+                set_mtime(KEPT, written - Duration::from_secs(60));
+            }
+
+            let mut plan = plan();
+            plan.install_strategy = InstallStrategy::Hoisted;
+            plan.linked = None;
+            plan.nodes = vec![package(KEPT, &[]), link("node_modules/ws", WS, &[])];
+            assert_eq!(is_tree_up_to_date(dir, &plan, &manifests), keeps, "{case}");
+            plan.nodes.push(package(ADDED, &[]));
+            assert_eq!(plan_reconcile(dir, &plan).is_ok(), keeps, "{case}: update");
         }
     }
 

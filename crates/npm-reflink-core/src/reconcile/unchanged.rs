@@ -1,5 +1,6 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
+use super::hidden_lockfile_trust::{installed_packages, read_hidden_lockfile};
 use crate::{
     eligibility::{
         InstallCommand, LeftOutPackage, Plan, PlannedNode, PlannedNodeKind, normalize_relpath,
@@ -100,6 +101,38 @@ pub(super) fn is_unchanged_left_out(
                 .iter()
                 .all(|name| cwd.join(format!("{nm_dir}/.bin/{name}")).exists())
         })
+}
+
+pub(crate) fn unchanged_in_tree<'l>(
+    cwd: &Path,
+    locs: &[&'l str],
+    locked: impl Fn(&str) -> Option<LeftOutPackage>,
+) -> BTreeSet<&'l str> {
+    let present: Vec<&str> = locs
+        .iter()
+        .copied()
+        .filter(|loc| {
+            fs::symlink_metadata(cwd.join(loc)).is_ok_and(|meta| meta.file_type().is_dir())
+        })
+        .collect();
+    if present.is_empty() {
+        return BTreeSet::new();
+    }
+    let Ok((raw, _)) = read_hidden_lockfile(cwd) else {
+        return BTreeSet::new();
+    };
+    let Ok(installed) = installed_packages(&raw) else {
+        return BTreeSet::new();
+    };
+    present
+        .into_iter()
+        .filter(|loc| {
+            installed
+                .get(*loc)
+                .zip(locked(loc))
+                .is_some_and(|(entry, locked)| is_unchanged_left_out(cwd, loc, entry, &locked))
+        })
+        .collect()
 }
 
 fn same_bits(

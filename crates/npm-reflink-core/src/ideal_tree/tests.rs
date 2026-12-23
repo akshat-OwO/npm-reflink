@@ -10,6 +10,15 @@ fn ws(paths: &[&str]) -> BTreeSet<String> {
 }
 
 fn problem(raw: &str, overridden: &[(&str, &str)], trusts: bool) -> Option<ProblemEdge> {
+    problem_for(raw, overridden, trusts, true)
+}
+
+fn problem_for(
+    raw: &str,
+    overridden: &[(&str, &str)],
+    trusts: bool,
+    adds_missing_optional: bool,
+) -> Option<ProblemEdge> {
     let lock = parse(raw);
     let packages = lock.packages.as_ref().expect("packages");
     let overridden = overridden
@@ -24,7 +33,7 @@ fn problem(raw: &str, overridden: &[(&str, &str)], trusts: bool) -> Option<Probl
         false,
         Some(&overridden),
         &mut || trusts,
-        &|| true,
+        &|| adds_missing_optional,
     )
 }
 
@@ -301,4 +310,50 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
     );
     let overridden = [("node_modules/host", "other")];
     assert_eq!(problem(&wrong, &overridden, false), None, "overridden");
+}
+
+#[test]
+fn older_npm_resolves_a_missing_optional_dependency_of_a_package_with_an_invalid_bundled_one() {
+    let lock = |bundler: serde_json::Value, bundled: serde_json::Value| {
+        let mut bundler = bundler;
+        bundler["version"] = serde_json::json!("1.0.0");
+        bundler["bundleDependencies"] = serde_json::json!(["b"]);
+        bundler["optionalDependencies"] = serde_json::json!({ "gone": "1.0.0" });
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "dependencies": { "a": "1.0.0" } },
+                "node_modules/a": bundler,
+                "node_modules/a/node_modules/b": bundled
+            }
+        })
+        .to_string()
+    };
+    let on = |spec: &str| serde_json::json!({ "dependencies": { "b": spec } });
+    let bundled = serde_json::json!({ "version": "1.0.0", "inBundle": true });
+    let tagged = serde_json::json!({
+        "version": "1.0.0", "inBundle": true, "resolved": "https://registry.npmjs.org/b/-/b-1.0.0.tgz"
+    });
+    for (case, lock, expected) in [
+        ("out of range", lock(on("2.0.0"), bundled.clone()), true),
+        ("a tag", lock(on("latest"), bundled.clone()), true),
+        (
+            "a peer in its own folder",
+            lock(
+                serde_json::json!({ "peerDependencies": { "b": "1.0.0" } }),
+                bundled.clone(),
+            ),
+            true,
+        ),
+        ("in range", lock(on("^1.0.0"), bundled), false),
+        (
+            "a tag of a registry package",
+            lock(on("latest"), tagged),
+            false,
+        ),
+    ] {
+        let found = found_at(problem_for(&lock, &[], false, false));
+        let gone = || ("node_modules/a".to_owned(), "gone".to_owned());
+        assert_eq!(found, expected.then(gone), "{case}");
+    }
 }

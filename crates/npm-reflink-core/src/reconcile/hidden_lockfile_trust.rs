@@ -5,13 +5,56 @@ use std::{
     time::SystemTime,
 };
 
-use crate::lockfile::LockfilePackage;
+use crate::{
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, MTIME_JITTER},
+    lockfile::{Lockfile, LockfilePackage},
+};
 
-pub(super) fn assert_no_newer(
+pub(super) fn read_hidden_lockfile(cwd: &Path) -> Result<(String, SystemTime), String> {
+    let path = cwd.join(HIDDEN_LOCKFILE_REL);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|_| "node_modules has no Hidden Lockfile".to_owned())?;
+    if !meta.file_type().is_file() {
+        return Err("node_modules/.package-lock.json is not a file".to_owned());
+    }
+    let deadline = meta
+        .modified()
+        .map_err(|_| "the Hidden Lockfile has no mtime".to_owned())?
+        + MTIME_JITTER;
+    let raw =
+        fs::read_to_string(&path).map_err(|_| "the Hidden Lockfile can't be read".to_owned())?;
+    Ok((raw, deadline))
+}
+
+pub(super) fn installed_packages(
+    raw: &str,
+) -> Result<BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>, String> {
+    let hidden =
+        Lockfile::parse(raw).map_err(|_| "the Hidden Lockfile can't be parsed".to_owned())?;
+    if hidden.lockfile_version.is_none_or(|v| v < 3) {
+        return Err("the Hidden Lockfile is older than lockfileVersion 3".to_owned());
+    }
+    let packages = hidden
+        .packages
+        .ok_or_else(|| "the Hidden Lockfile has no packages".to_owned())?;
+    if packages.contains_key("") {
+        return Err("the Hidden Lockfile has a root entry".to_owned());
+    }
+    Ok(packages)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeTrust {
+    Trusted,
+    NewerLinkedFolder,
+    Broken,
+}
+
+pub(super) fn tree_trust(
     cwd: &Path,
     old: &BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>,
     deadline: SystemTime,
-) -> bool {
+) -> TreeTrust {
     let keys: BTreeSet<&str> = old.keys().map(AsRef::as_ref).collect();
     let links: BTreeSet<&str> = old
         .iter()
@@ -24,10 +67,11 @@ pub(super) fn assert_no_newer(
         links: &links,
         deadline,
         seen: BTreeSet::new(),
+        newer_linked_folder: false,
     };
     walk.seen.insert(String::new());
     if !walk.visit("node_modules") {
-        return false;
+        return TreeTrust::Broken;
     }
 
     let link_targets: BTreeSet<String> = old
@@ -39,7 +83,7 @@ pub(super) fn assert_no_newer(
     let mut extra: BTreeSet<&str> = BTreeSet::new();
     for loc in &keys {
         if loc.contains("/.store/") {
-            return false;
+            return TreeTrust::Broken;
         }
         let root = loc.find("/node_modules/").map_or(*loc, |i| &loc[..i]);
         if !root.is_empty()
@@ -51,10 +95,17 @@ pub(super) fn assert_no_newer(
     }
     for rel in extra {
         if !walk.visit(rel) {
-            return false;
+            return TreeTrust::Broken;
         }
     }
-    keys.iter().all(|loc| walk.seen.contains(*loc))
+    if !keys.iter().all(|loc| walk.seen.contains(*loc)) {
+        return TreeTrust::Broken;
+    }
+    if walk.newer_linked_folder {
+        TreeTrust::NewerLinkedFolder
+    } else {
+        TreeTrust::Trusted
+    }
 }
 
 struct NoNewerWalk<'k> {
@@ -63,6 +114,7 @@ struct NoNewerWalk<'k> {
     links: &'k BTreeSet<&'k str>,
     deadline: SystemTime,
     seen: BTreeSet<String>,
+    newer_linked_folder: bool,
 }
 
 impl NoNewerWalk<'_> {
@@ -76,7 +128,10 @@ impl NoNewerWalk<'_> {
             return false;
         }
         if !meta.modified().is_ok_and(|mtime| mtime <= self.deadline) {
-            return false;
+            if rel.split('/').any(|seg| seg == "node_modules") {
+                return false;
+            }
+            self.newer_linked_folder = true;
         }
         let base = rel.rsplit('/').next().unwrap_or(rel);
         let is_nm = base == "node_modules";

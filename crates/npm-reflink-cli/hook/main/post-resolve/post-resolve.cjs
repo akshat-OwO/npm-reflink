@@ -120,7 +120,7 @@ function postResolveRecorded(node) {
   return JSON.stringify([node.resolved || null, node.integrity || null, written]);
 }
 
-function postResolveReadBundles({ bundlers, result, installed, calcDepFlags }) {
+function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDepFlags }) {
   const placed = postResolvePlaced(result);
   const computed = (result && result.bundleFlags) || {};
   let changed = false;
@@ -128,7 +128,10 @@ function postResolveReadBundles({ bundlers, result, installed, calcDepFlags }) {
     const children = postResolveBundledNodes(bundler);
     const before = children.map(postResolveRecorded);
     if (placed.has(postResolveLocation(bundler))) {
-      for (const node of children) {
+      const unpacked = children.filter(
+        (node) => !placed.has(postResolveLocation(node)) && isOnDisk(node),
+      );
+      for (const node of unpacked) {
         node.resolved = null;
         node.integrity = null;
         for (const flag of POST_RESOLVE_FLAGS) {
@@ -212,12 +215,28 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
   return loaded;
 }
 
+function postResolveLinkBins(tree) {
+  const bins = {};
+  for (const node of tree.inventory.values()) {
+    const target = node.isLink && node.target;
+    if (!target || !target.package || !node.package) {
+      continue;
+    }
+    const loaded = node.package.bin || {};
+    if (JSON.stringify(loaded) !== JSON.stringify(target.package.bin || {})) {
+      bins[postResolveLocation(node)] = loaded;
+    }
+  }
+  return bins;
+}
+
 function postResolveTreeFacts(tree, { linked = false, ...context }) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
     : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
   if (!linked) {
-    return skips;
+    const linkBins = postResolveLinkBins(tree);
+    return Object.keys(linkBins).length > 0 ? { ...skips, linkBins } : skips;
   }
   const manifestIntegrity = {};
   const depOrder = {};

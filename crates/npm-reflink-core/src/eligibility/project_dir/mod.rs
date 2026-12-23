@@ -21,6 +21,7 @@ pub struct IntegrityDirs {
     pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
     pub resolved_skips: Option<Arc<BTreeSet<String>>>,
     pub resolved_unsupported: Option<Arc<BTreeSet<String>>>,
+    pub resolved_link_bins: Option<Arc<BTreeMap<String, BTreeMap<String, String>>>>,
 }
 
 impl IntegrityDirs {

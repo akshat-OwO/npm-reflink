@@ -73,6 +73,7 @@ impl Project {
             resolved_key_orders: None,
             resolved_skips: None,
             resolved_unsupported: None,
+            resolved_link_bins: None,
         }
     }
 
