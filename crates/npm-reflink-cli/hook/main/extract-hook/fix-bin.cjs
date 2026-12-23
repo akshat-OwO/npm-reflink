@@ -29,10 +29,10 @@ function patchBinLinksFixBin(x) {
           resolved = fs.realpathSync(resolved);
         } catch {
         }
-        let mayBeStoreFile = resolved.split(path.sep).includes('node_modules');
+        let inStoreDest = false;
         for (const prefix of storeExtractedDirs) {
           if (resolved.startsWith(prefix)) {
-            mayBeStoreFile = true;
+            inStoreDest = true;
             break;
           }
         }
@@ -41,13 +41,16 @@ function patchBinLinksFixBin(x) {
           st = fs.lstatSync(resolved);
         } catch {
         }
-        if (mayBeStoreFile && st && st.isFile() && st.nlink > 1) {
+        if (st && st.isFile() && st.nlink > 1) {
           const mode = st.mode & 0o777;
-          if (mode === 0o555 && !hasWindowsHashbang(fs, resolved)) {
+          const execMode = 0o777 & ~process.umask();
+          const storeFile =
+            (mode === 0o444 || mode === 0o555) &&
+            (inStoreDest || resolved.split(path.sep).includes('node_modules'));
+          if (storeFile && mode === 0o555 && !hasWindowsHashbang(fs, resolved)) {
             return Promise.resolve();
           }
-          const execMode = 0o777 & ~process.umask();
-          if (mode === 0o444 || mode === 0o555 || (mode & execMode) !== execMode) {
+          if (storeFile || (inStoreDest && (mode & execMode) !== execMode)) {
             const dir = path.dirname(resolved);
             let tmp = null;
             let dstFd = null;
