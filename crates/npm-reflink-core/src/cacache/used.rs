@@ -64,11 +64,15 @@ fn work_off(
         };
         let giving_way = Rc::clone(&quiet);
         let pausing = pause::at_points(move || giving_way.borrow_mut().give_way());
-        check_list(store, &list, failure);
+        let filed = store.file_new_records();
+        if filed.is_ok() {
+            check_list(store, &list, failure);
+        }
         drop(pausing);
         if !store.has_check_lock() {
             return Ok(());
         }
+        filed?;
         pending.settle()?;
     }
     Ok(())

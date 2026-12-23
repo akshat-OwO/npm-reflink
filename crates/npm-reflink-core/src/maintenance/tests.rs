@@ -97,6 +97,7 @@ fn gc_older_than_reads_the_throttled_last_use() {
     assert_eq!(dry_run(Duration::ZERO), vec![integrity(1), integrity(2)]);
 
     let record = |seed| store.entry_record_path(&integrity(seed), EntryKind::ReadOnly);
+    store.file_new_records().unwrap();
     fs::create_dir_all(record(9).parent().unwrap()).unwrap();
     fs::copy(record(1), record(9)).unwrap();
     let report = collect_garbage(

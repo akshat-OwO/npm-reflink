@@ -47,6 +47,10 @@ pub(super) fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
                 scan_entries_dir(&entries_dir, kind, legacy, &mut layout)?;
             }
         }
+        let records_dir = store.records_dir_of(kind);
+        if real_dir_or_missing(&records_dir)? {
+            scan_records_dir(&records_dir, kind, &mut layout)?;
+        }
     }
     let packument_dir = version_dir.join(PACKUMENT_INDEX_DIR);
     if real_dir_or_missing(&packument_dir)? {
@@ -104,19 +108,7 @@ fn scan_entries_dir(
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if file_type.is_file() && !name.starts_with(STAGING_PREFIX) {
-                if let Some((rest, ENTRY_RECORD_EXTENSION)) = name.split_once('.')
-                    && let Some(integrity) = integrity_from_hex(shard_name, rest)
-                {
-                    layout.records.push(EntryRecordFile {
-                        path,
-                        integrity,
-                        kind,
-                    });
-                }
-                continue;
-            }
-            if !file_type.is_dir() && !file_type.is_file() {
+            if !file_type.is_dir() {
                 continue;
             }
             if name.starts_with(STAGING_PREFIX) {
@@ -144,6 +136,36 @@ fn scan_entries_dir(
                 legacy,
                 last_used,
             });
+        }
+    }
+    Ok(())
+}
+
+fn scan_records_dir(
+    records_dir: &Path,
+    kind: EntryKind,
+    layout: &mut Layout,
+) -> Result<(), MaintenanceError> {
+    for (shard_name, shard_path) in sorted_real_dirs(records_dir)? {
+        for (name, path, file_type) in sorted_children(&shard_path)? {
+            let (Some(shard_name), Some(name)) = (shard_name.to_str(), name.to_str()) else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            if name.starts_with(STAGING_PREFIX) {
+                layout.staging.extend(staging_dir(path)?);
+            } else if let Some((rest, ENTRY_RECORD_EXTENSION)) = name.split_once('.')
+                && is_lower_hex(shard_name, SHARD_LEN)
+                && let Some(integrity) = integrity_from_hex(shard_name, rest)
+            {
+                layout.records.push(EntryRecordFile {
+                    path,
+                    integrity,
+                    kind,
+                });
+            }
         }
     }
     Ok(())

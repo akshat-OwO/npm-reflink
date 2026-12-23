@@ -239,13 +239,7 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
     }
     worker.finish();
 
-    let records: Vec<_> = store_entry_dirs(&store)
-        .iter()
-        .map(|entry| entry.with_extension("record"))
-        .collect();
-    for record in &records {
-        fs::remove_file(record).unwrap();
-    }
+    forget_entry_records(&store);
     let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
     let resp = worker.call(
         &json!({"id": 1, "op": "extract", "integrity": plain.to_sri(), "dest": nm.join("late")}),
@@ -253,8 +247,11 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
     assert_eq!(resp["hit"], true, "{resp}");
     assert_eq!(resp["checksEntries"], true, "{resp}");
     worker.finish();
-    let written = records.iter().filter(|record| record.is_file()).count();
-    assert_eq!(written, 1, "only the entry the install used gets a record");
+    assert_eq!(
+        entry_records(&store).len(),
+        1,
+        "only the entry the install used gets a record"
+    );
 }
 
 #[test]

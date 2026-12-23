@@ -207,13 +207,13 @@ mod lookup;
 use lookup::is_real_dir;
 
 mod ingest;
-use ingest::{Phase, StagedContents};
+use ingest::{Phase, RecordTo, StagedContents};
 
 mod record;
 use record::Found;
 pub use record::{
     ContentHash, ContentHashes, Damage, DamageKind, ENTRY_RECORD_EXTENSION, EntryRecord, Mtime,
-    Provenance, RecordState, RecordedNode, RecordedPath,
+    NEW_RECORDS_FILE, Provenance, RECORDS_DIR, RecordState, RecordedNode, RecordedPath,
 };
 
 mod entry_check;

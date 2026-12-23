@@ -69,7 +69,7 @@ impl Store {
         } else {
             EntryKind::ReadOnly
         };
-        self.ingest_as(integrity, kind, provenance, src, fill)
+        self.ingest_as(integrity, kind, provenance, RecordTo::Log, src, fill)
     }
 
     pub(super) fn ingest_as(
@@ -77,10 +77,11 @@ impl Store {
         integrity: &Integrity,
         kind: EntryKind,
         provenance: Provenance,
+        record_to: RecordTo,
         src: Option<&Path>,
         fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
-        self.publish_staged(integrity, kind, Phase::Ingest, |staging_path| {
+        self.publish_staged(integrity, kind, Phase::Ingest, record_to, |staging_path| {
             let stage_err = |source: io::Error| match src {
                 Some(src_path) => StoreError::CopyTree {
                     integrity: *integrity,
@@ -114,20 +115,26 @@ impl Store {
             return Ok(existing);
         }
         let integrity = entry.integrity;
-        self.publish_staged(&integrity, EntryKind::Writable, Phase::Migrate, |staging| {
-            self.copier
-                .copy_entry(&entry.path, staging)
-                .map_err(|source| StoreError::CopyTree {
-                    integrity,
-                    src: entry.path.clone(),
-                    dst: staging.to_path_buf(),
-                    source,
-                })?;
-            Ok(match self.entry_record(&integrity, entry.kind) {
-                RecordState::Valid(record) => StagedContents::Copied(record),
-                RecordState::Absent | RecordState::Unreadable => StagedContents::Unknown,
-            })
-        })
+        self.publish_staged(
+            &integrity,
+            EntryKind::Writable,
+            Phase::Migrate,
+            RecordTo::Log,
+            |staging| {
+                self.copier
+                    .copy_entry(&entry.path, staging)
+                    .map_err(|source| StoreError::CopyTree {
+                        integrity,
+                        src: entry.path.clone(),
+                        dst: staging.to_path_buf(),
+                        source,
+                    })?;
+                Ok(match self.entry_record(&integrity, entry.kind) {
+                    RecordState::Valid(record) => StagedContents::Copied(record),
+                    RecordState::Absent | RecordState::Unreadable => StagedContents::Unknown,
+                })
+            },
+        )
     }
 
     fn ensure_shard_dir(
@@ -176,6 +183,7 @@ impl Store {
         integrity: &Integrity,
         kind: EntryKind,
         phase: Phase,
+        record_to: RecordTo,
         stage: impl FnOnce(&Path) -> Result<StagedContents, StoreError>,
     ) -> Result<StoreEntry, StoreError> {
         let final_path = self.entry_path_of(integrity, kind);
@@ -204,12 +212,21 @@ impl Store {
             })
         })?;
         if let Some(record) = &record {
-            crate::fault::step("entry-recorded", || self.write_entry_record(record, kind))
-                .map_err(|source| StoreError::Record {
+            let is_logged = record_to == RecordTo::Log && record.provenance != Provenance::Built;
+            let recorded = crate::fault::step("entry-recorded", || {
+                if is_logged {
+                    self.log_new_record(record, kind)
+                } else {
+                    self.write_entry_record(record, kind)
+                }
+            });
+            if !is_logged {
+                recorded.map_err(|source| StoreError::Record {
                     integrity: *integrity,
                     path: self.entry_record_path(integrity, kind),
                     source,
                 })?;
+            }
         }
         crate::fault::point(phase.finalized());
 
@@ -298,6 +315,12 @@ pub(super) enum StagedContents {
     Filled(Provenance, ContentHashes),
     Copied(EntryRecord),
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordTo {
+    Log,
+    Folder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

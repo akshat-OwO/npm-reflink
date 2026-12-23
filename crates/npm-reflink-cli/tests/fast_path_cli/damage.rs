@@ -224,8 +224,7 @@ fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache()
         let (first, _) = sandbox.install(&[]);
         let pristine = installed(&first);
         let entry = sandbox.entry();
-        let record = entry.with_extension("record");
-        fs::remove_file(&record).unwrap();
+        forget_entry_records(sandbox.store.path());
         if damaged {
             unlock(&entry.join("index.js"));
             fs::write(entry.join("index.js"), "").unwrap();
@@ -233,7 +232,11 @@ fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache()
 
         let (_, answer) = sandbox.install(&[]);
         assert_eq!(answer["status"], "done", "damaged={damaged}: {answer}");
-        assert!(record.is_file(), "damaged={damaged}");
+        assert_eq!(
+            entry_records(sandbox.store.path()).len(),
+            1,
+            "damaged={damaged}"
+        );
 
         let (after, answer) = sandbox.install(&[]);
         assert_eq!(answer["status"], "done", "damaged={damaged}: {answer}");

@@ -1,3 +1,5 @@
+use std::io::Write as _;
+
 use super::{
     integrity::SHA512_DIGEST_LEN,
     modes::{entry_dir_mode, entry_file_mode},
@@ -6,11 +8,15 @@ use super::{
 
 mod check;
 mod format;
+mod log;
 mod tree;
 
 pub(super) use check::{Compared, ContentCheck};
 pub use check::{Damage, DamageKind};
+pub use log::NEW_RECORDS_FILE;
 pub(super) use tree::{Found, FoundNode, scan_tree};
+
+pub const RECORDS_DIR: &str = "records";
 
 pub const ENTRY_RECORD_EXTENSION: &str = "record";
 
@@ -159,8 +165,18 @@ impl EntryRecord {
 
 impl Store {
     pub fn entry_record_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
-        self.entry_path_of(integrity, kind)
+        let hex = integrity.hex();
+        self.records_dir_of(kind)
+            .join(&hex[..2])
+            .join(&hex[2..])
             .with_extension(ENTRY_RECORD_EXTENSION)
+    }
+
+    pub fn records_dir_of(&self, kind: EntryKind) -> PathBuf {
+        self.root
+            .join(STORE_VERSION_DIR)
+            .join(RECORDS_DIR)
+            .join(kind.dir_name())
     }
 
     pub fn entry_record(&self, integrity: &Integrity, kind: EntryKind) -> RecordState {
@@ -182,10 +198,28 @@ impl Store {
         record: &EntryRecord,
         kind: EntryKind,
     ) -> io::Result<()> {
+        self.write_record_checked_at(record, kind, SystemTime::now())
+    }
+
+    fn write_record_checked_at(
+        &self,
+        record: &EntryRecord,
+        kind: EntryKind,
+        checked: SystemTime,
+    ) -> io::Result<()> {
         let path = self.entry_record_path(&record.integrity, kind);
-        let staged = self.unique_staging_path(&record.integrity, kind);
-        let written =
-            fs::write(&staged, format::encode(record)?).and_then(|()| fs::rename(&staged, &path));
+        let staging = self.unique_staging_path(&record.integrity, kind);
+        let staged = path.with_file_name(staging.file_name().unwrap_or_default());
+        if let Some(shard) = path.parent() {
+            fs::create_dir_all(shard)?;
+        }
+        let bytes = format::encode(record)?;
+        let written = fs::File::create(&staged)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.set_modified(checked)
+            })
+            .and_then(|()| fs::rename(&staged, &path));
         if written.is_err() {
             let _ = fs::remove_file(&staged);
         }

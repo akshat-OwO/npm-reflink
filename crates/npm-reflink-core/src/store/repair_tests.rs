@@ -62,6 +62,12 @@ fn open(dir: &TempDir, kind: EntryKind) -> Store {
     }
 }
 
+fn ingest(store: &Store, integrity: &Integrity) -> StoreEntry {
+    let entry = store.ingest_with(integrity, fill).unwrap();
+    store.file_new_records().unwrap();
+    entry
+}
+
 fn used_now() -> Use<'static> {
     Use {
         project: Path::new("/app"),
@@ -71,6 +77,7 @@ fn used_now() -> Use<'static> {
 
 fn after_check(dir: &TempDir, kind: EntryKind) -> Option<EntryKind> {
     let store = open(dir, kind);
+    store.file_new_records().unwrap();
     store
         .check_entry(&INTEGRITY, kind, &used_now(), &not_cached)
         .unwrap();
@@ -105,9 +112,7 @@ fn make_writable(path: &Path) {
 #[test]
 fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not() {
     for (case, dir, kind) in stores() {
-        let file = open(&dir, kind)
-            .ingest_with(&INTEGRITY, fill)
-            .unwrap()
+        let file = ingest(&open(&dir, kind), &INTEGRITY)
             .path()
             .join("lib/index.js");
         let recorded = lib_mtime(&open(&dir, kind), kind);
@@ -148,9 +153,7 @@ fn changed_permissions_are_put_back_unless_a_project_shares_the_file() {
     use std::os::unix::fs::PermissionsExt as _;
 
     for (case, dir, kind) in stores() {
-        let file = open(&dir, kind)
-            .ingest_with(&INTEGRITY, fill)
-            .unwrap()
+        let file = ingest(&open(&dir, kind), &INTEGRITY)
             .path()
             .join("lib/index.js");
         let mode = || fs::metadata(&file).unwrap().permissions().mode() & 0o777;
@@ -176,12 +179,12 @@ fn changed_permissions_are_put_back_unless_a_project_shares_the_file() {
 fn an_entry_whose_record_is_torn_is_not_trusted() {
     for (case, dir, kind) in stores() {
         let store = open(&dir, kind);
-        store.ingest_with(&INTEGRITY, fill).unwrap();
+        ingest(&store, &INTEGRITY);
         fs::write(store.entry_record_path(&INTEGRITY, kind), "").unwrap();
         assert_eq!(after_check(&dir, kind), None, "{case}");
         let store = open(&dir, kind);
         assert_eq!(store.logged_repairs().len(), 1, "{case}");
-        store.ingest_with(&INTEGRITY, fill).unwrap();
+        ingest(&store, &INTEGRITY);
         assert_eq!(after_check(&dir, kind), Some(kind), "{case}");
     }
 }
@@ -204,7 +207,7 @@ fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_w
         for (store_case, dir, kind) in stores() {
             let case = format!("{case}, {store_case}");
             let store = open(&dir, kind);
-            let entry = store.ingest_with(&INTEGRITY, fill).unwrap();
+            let entry = ingest(&store, &INTEGRITY);
             let file = entry.path().join("lib/index.js");
             fs::remove_file(store.entry_record_path(&INTEGRITY, kind)).unwrap();
             if damaged {
@@ -246,9 +249,7 @@ fn an_unrecorded_entry_gets_a_record_or_is_replaced_when_its_tarball_proves_it_w
 fn migrating_an_entry_carries_its_record_over_damage_included() {
     for damaged in [false, true] {
         let dir = TempDir::new().unwrap();
-        let entry = open(&dir, EntryKind::ReadOnly)
-            .ingest_with(&INTEGRITY, fill)
-            .unwrap();
+        let entry = ingest(&open(&dir, EntryKind::ReadOnly), &INTEGRITY);
         #[cfg(unix)]
         if damaged {
             make_writable(&entry.path().join("lib"));
@@ -269,9 +270,7 @@ fn migrating_an_entry_carries_its_record_over_damage_included() {
 #[test]
 fn a_damaged_migrated_entry_is_rebuilt_in_place_of_the_original_it_was_copied_from() {
     let dir = TempDir::new().unwrap();
-    let original = open(&dir, EntryKind::ReadOnly)
-        .ingest_with(&INTEGRITY, fill)
-        .unwrap();
+    let original = ingest(&open(&dir, EntryKind::ReadOnly), &INTEGRITY);
     make_writable(&original.path().join("lib"));
     edit(&original.path().join("lib/index.js"), "");
     let store = open(&dir, EntryKind::Writable);
@@ -291,7 +290,7 @@ fn a_damaged_migrated_entry_is_rebuilt_in_place_of_the_original_it_was_copied_fr
 fn an_unrecorded_entry_is_not_adopted_while_its_tarball_cannot_be_read() {
     for (case, dir, kind) in stores() {
         let store = open(&dir, kind);
-        store.ingest_with(&INTEGRITY, fill).unwrap();
+        ingest(&store, &INTEGRITY);
         fs::remove_file(store.entry_record_path(&INTEGRITY, kind)).unwrap();
         for unreadable in [
             (&|_: &Path, _: &mut ContentHashes| Err(io::ErrorKind::PermissionDenied.into()))
@@ -324,11 +323,11 @@ fn builds_are_dropped_when_an_entry_the_install_used_turns_out_damaged() {
     const OTHER: Integrity = Integrity::from_sha512_bytes([0x99; 64]);
     for (case, dir, kind) in stores() {
         let started = SystemTime::now();
-        let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+        let entry = ingest(&open(&dir, kind), &INTEGRITY);
         make_writable(&entry.path().join("lib"));
         edit(&entry.path().join("lib/index.js"), "");
         open(&dir, kind).ingest_build(&BUILD, fill).unwrap();
-        open(&dir, kind).ingest_with(&OTHER, fill).unwrap();
+        ingest(&open(&dir, kind), &OTHER);
         assert_eq!(after_check(&dir, kind), None, "{case}");
         let store = open(&dir, kind);
         assert!(
@@ -354,7 +353,7 @@ fn builds_are_dropped_when_an_entry_the_install_used_turns_out_damaged() {
 #[test]
 fn a_check_reads_no_contents_when_an_archive_cut_mtimes_to_whole_seconds() {
     for (case, dir, kind) in stores() {
-        let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+        let entry = ingest(&open(&dir, kind), &INTEGRITY);
         let file = entry.path().join("lib/index.js");
         let recorded = lib_mtime(&open(&dir, kind), kind);
         make_writable(&file);
@@ -376,7 +375,7 @@ fn a_check_reads_no_contents_when_an_archive_cut_mtimes_to_whole_seconds() {
 fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_install() {
     let dir = TempDir::new().unwrap();
     let kind = EntryKind::ReadOnly;
-    let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+    let entry = ingest(&open(&dir, kind), &INTEGRITY);
     let earlier = used_now();
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(after_check(&dir, kind), Some(kind));
@@ -398,11 +397,42 @@ fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_insta
 #[test]
 fn an_entry_an_install_uses_is_handed_to_its_check_once() {
     for (case, dir, kind) in stores() {
-        let entry = open(&dir, kind).ingest_with(&INTEGRITY, fill).unwrap();
+        let entry = ingest(&open(&dir, kind), &INTEGRITY);
         let install = open(&dir, kind);
         install.note_used([&entry]);
         assert_eq!(install.take_used().len(), 1, "{case}");
         install.note_used([&entry]);
         assert!(!install.has_used(), "{case}: owed twice");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn new_records_are_filed_after_a_killed_check_and_behind_a_torn_one() {
+    const OTHER: Integrity = Integrity::from_sha512_bytes([0x99; 64]);
+    for (case, dir, kind) in stores() {
+        let store = open(&dir, kind);
+        let log = store.new_records_path();
+        let first = store.ingest_with(&INTEGRITY, fill).unwrap();
+        let whole = fs::read(&log).unwrap();
+        fs::rename(&log, log.with_extension("filing")).unwrap();
+        fs::write(&log, &whole[..whole.len() / 2]).unwrap();
+        let second = store.ingest_with(&OTHER, fill).unwrap();
+        for entry in [&first, &second] {
+            make_writable(&entry.path().join("lib"));
+            edit(&entry.path().join("lib/index.js"), "");
+        }
+
+        store.file_new_records().unwrap();
+        for integrity in [&INTEGRITY, &OTHER] {
+            store
+                .check_entry(integrity, kind, &used_now(), &not_cached)
+                .unwrap();
+            assert!(
+                store.lookup(integrity).is_none(),
+                "{case}: without its record the damage would be adopted"
+            );
+        }
+        assert!(!log.exists(), "{case}");
     }
 }

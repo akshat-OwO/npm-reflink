@@ -157,6 +157,7 @@ fn a_tarball_npm_keeps_under_its_sha1_proves_an_entry_wrong() {
     let alias = sha1_content_path(cacache, &sha1);
     fs::create_dir_all(alias.parent().unwrap()).unwrap();
     fs::rename(&blob, &alias).unwrap();
+    installed.env.store.file_new_records().unwrap();
     fs::remove_file(installed.env.store.entry_record_path(&integrity, kind)).unwrap();
     installed.damage();
     installed.used.entries = BTreeMap::from([((kind, integrity), Some(Sha1Digest(sha1)))]);
@@ -369,6 +370,7 @@ fn entries_checked_longest_ago_are_checked_first() {
     );
     let other = installed.env.put_blob(&finish_tar_gz(tar));
     installed.env.bridge.ensure(&other).unwrap();
+    store.file_new_records().unwrap();
     let kind = store.lookup(&other).unwrap().kind();
     let first = *installed.used.entries.keys().next().unwrap();
     let mut used = installed.used.clone();
@@ -410,6 +412,7 @@ fn a_check_can_give_way_inside_a_large_file() {
     );
     let integrity = env.put_blob(&finish_tar_gz(tar));
     env.bridge.ensure(&integrity).unwrap();
+    env.store.file_new_records().unwrap();
     let entry = env.store.lookup(&integrity).unwrap();
     let check = |remove_record: bool| {
         let record = env.store.entry_record_path(&integrity, entry.kind());

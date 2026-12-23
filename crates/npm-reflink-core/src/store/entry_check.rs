@@ -89,6 +89,7 @@ impl Store {
             integrity,
             kind,
             Provenance::Ingested,
+            RecordTo::Folder,
             None,
             |staging, hashes| {
                 has_tarball = unpack(staging, hashes)?;
@@ -135,7 +136,7 @@ impl Store {
                 .map(|entry| entry.path())
         };
         for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
-            for shard in paths_in(&self.entries_dir_of(kind)).filter(|shard| is_real_dir(shard)) {
+            for shard in paths_in(&self.records_dir_of(kind)).filter(|shard| is_real_dir(shard)) {
                 for path in paths_in(&shard) {
                     let is_record = path
                         .extension()
