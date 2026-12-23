@@ -1,5 +1,5 @@
 use super::{
-    links::{RecordedLink, find_links, leave_out_links},
+    links::{RecordedLink, find_links, record_links},
     *,
 };
 
@@ -48,7 +48,7 @@ pub fn ingest_built(
             fs::remove_dir_all(&nested)?;
         }
         if !dependencies.is_empty() {
-            leave_out_links(dst, &links)?;
+            record_links(dst, &links)?;
         }
         Ok(())
     })?;

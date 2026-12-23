@@ -1,5 +1,5 @@
 use super::{
-    links::{leave_out_links, package_files, same_bytes},
+    links::{package_files, record_links, same_bytes},
     *,
 };
 
@@ -48,7 +48,7 @@ pub(super) fn adopt(store: &Store, entry: &StoreEntry, id: &Integrity) -> Result
     store
         .ingest_with(id, |staging| {
             share_tree(entry.path(), staging)?;
-            leave_out_links(staging, &[])
+            record_links(staging, &[])
         })
         .map(|_| ())
 }

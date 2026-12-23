@@ -113,9 +113,11 @@ fn matches_store_entry(
                 && same_bytes(&published, &dependency.dir.join(path)).unwrap_or(false)))
 }
 
-pub(super) fn leave_out_links(entry: &Path, links: &[RecordedLink]) -> io::Result<()> {
+pub(super) fn record_links(entry: &Path, links: &[RecordedLink]) -> io::Result<()> {
     for link in links {
-        fs::remove_file(entry.join(&link.path))?;
+        let placeholder = entry.join(&link.path);
+        fs::remove_file(&placeholder)?;
+        fs::write(placeholder, "")?;
     }
     let dir = entry.join("node_modules");
     fs::create_dir(&dir)?;
@@ -138,7 +140,9 @@ impl PlannedLinks {
     pub(super) fn apply(&self, staging: &Path) -> io::Result<()> {
         fs::remove_dir_all(staging.join("node_modules"))?;
         for (source, path) in &self.0 {
-            fs::hard_link(source, staging.join(path))?;
+            let placeholder = staging.join(path);
+            fs::remove_file(&placeholder)?;
+            fs::hard_link(source, placeholder)?;
         }
         Ok(())
     }

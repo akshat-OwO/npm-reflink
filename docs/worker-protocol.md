@@ -100,7 +100,7 @@ It replaces the package folder `dest` with the Built Store Entry for `key`, keep
 
 It saves the package folder `src`, after its install scripts ran, as the Built Store Entry for `key`. `nodeModules` is an optional list of strings.
 
-With `dependencies`, a file of `src` that is the same file (device and inode) as a file of a dependency is left out of the entry. Its path, the dependency, the path there, the size and the mode go into `node_modules/.npm-reflink-links.json` inside the entry. If the dependency's file isn't as published, the build is skipped. Such an entry has another key than one saved without `dependencies`, so a release that doesn't know the record never finds it.
+With `dependencies`, a file of `src` that is the same file (device and inode) as a file of a dependency is an empty file in the entry. Its path, the dependency, the path there, the size and the mode go into `node_modules/.npm-reflink-links.json` inside the entry. If the dependency's file isn't as published, the build is skipped. Such an entry has another key than one saved without `dependencies`, so a release that doesn't know the record never finds it.
 
 `build-*` requests validate `key` before they touch the store. `build-extract` writes nothing without a Built Store Entry, and `build-ingest` checks `src` before it creates the store's key secret, so a skipped request writes nothing either.
 

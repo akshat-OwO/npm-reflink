@@ -1,6 +1,6 @@
 use std::{
     fs,
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
 };
 
@@ -182,6 +182,7 @@ fn a_link_to_a_dependency_is_restored_or_missed_whole() {
             &built.dependency.join("bin/tool"),
             &built.package.join("bin/run"),
         );
+        symlink("run", built.package.join("bin/alias")).unwrap();
         assert_eq!(fixture.save(&built, true), "saved");
 
         let restored = fixture.project("restored");
@@ -190,6 +191,10 @@ fn a_link_to_a_dependency_is_restored_or_missed_whole() {
             &restored.package.join("bin/run"),
             &restored.dependency.join("bin/tool")
         ));
+        assert_eq!(
+            fs::read_to_string(restored.package.join("bin/alias")).unwrap(),
+            TOOL
+        );
         let left: Vec<_> = fs::read_dir(restored.package.join("node_modules"))
             .into_iter()
             .flatten()
