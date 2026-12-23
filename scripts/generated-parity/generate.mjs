@@ -247,7 +247,25 @@ function makeWorkspace(random, letter, { packages, names, platformNames }, other
   return manifest;
 }
 
-function makeFiles(random, world) {
+/**
+ * Gives a workspace a package and the one it needs as a peer, in either order. On npm 11.6.1 and 11.6.2 the
+ * order in package.json decides whether the second one gets `peer`.
+ */
+function addPeerPair(random, manifest, packages) {
+  const pairs = Object.entries(packages).flatMap(([name, versions]) =>
+    Object.entries(versions).flatMap(([version, { peerDependencies = {} }]) =>
+      Object.keys(peerDependencies).map((peer) => [[name, [version]], [peer, Object.keys(packages[peer])]]),
+    ),
+  );
+  if (pairs.length === 0) return;
+  const section = random.weighted([[70, 'dependencies'], [30, 'optionalDependencies']]);
+  for (const [name, versions] of random.sample(random.pick(pairs), 2)) {
+    if (SECTIONS.some((other) => manifest[other]?.[name] !== undefined)) continue;
+    (manifest[section] ??= {})[name] = rangeFor(random, versions).range;
+  }
+}
+
+function makeFiles(random, world, peerPairs) {
   const { packages, names, platformNames } = world;
   const plain = names.filter((name) => !platformNames.has(name));
   const root = { name: 'project', version: '1.0.0' };
@@ -271,6 +289,7 @@ function makeFiles(random, world) {
     const workspaces = [];
     for (const letter of ['a', 'b', 'c'].slice(0, random.int(1, 3))) {
       const manifest = makeWorkspace(random, letter, world, workspaces);
+      if (peerPairs.chance(40)) addPeerPair(peerPairs, manifest, packages);
       workspaces.push(manifest.name);
       files[`packages/${letter}/package.json`] = manifest;
     }
@@ -365,7 +384,8 @@ export function generateCase(seed) {
   if (random.chance(8)) npmrc['legacy-peer-deps'] = 'true';
   const publicTarballs = random.chance(15);
   const world = makePackages(random);
-  const files = makeFiles(random, world);
+  // Random numbers of its own, so that the rest of a seed's project stays the same.
+  const files = makeFiles(random, world, new Random(`${seed}:peer-pairs`));
   const steps = makeSteps(random, files, world);
   return { seed: String(seed), npmrc, publicTarballs, packages: world.packages, files, steps };
 }

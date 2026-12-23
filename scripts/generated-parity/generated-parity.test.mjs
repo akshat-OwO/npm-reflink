@@ -31,7 +31,7 @@ test('a seed gives the same project and tarballs on every machine', () => {
     const [name] = Object.keys(testCase.packages);
     digest.update(tarball(testCase.packages, name, Object.keys(testCase.packages[name])[0]));
   }
-  assert.equal(digest.digest('hex'), '8465e2a4eee510ee5627a45315a01a3bdec41f574a6cf67592210774ba99a6e6');
+  assert.equal(digest.digest('hex'), '448a19298467c494f8fc0feba4bed761f0db2b392197e723f43114807157811c');
 });
 
 test('generated projects have everything the generator promises', () => {
