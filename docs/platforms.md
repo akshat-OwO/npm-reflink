@@ -90,6 +90,7 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | npm | Difference |
 | --- | --- |
 | Before 11.6.2 | npm-reflink links a command that npm leaves out. When two packages provide the same command and one is skipped because it is for another platform or left out by `--omit`, older npm can create no link. npm-reflink links the installed package's command, as npm does since 11.6.2. |
+| Before 11.6.2 | When a bundled package needs another version of a package in its bundle, npm can warn "invalid or damaged lockfile detected" about the lockfile it is writing. npm-reflink installs the same packages without that warning. |
 | Before 11.6.0 | npm-reflink replaces `${VAR?}` in `.npmrc` with an empty string when `VAR` isn't set, as npm does since 11.6.0. Older npm doesn't know this form and keeps the text, so it can read such a setting differently. |
 | 10 | npm warns that a package is deprecated even when only a skipped optional package needs it, so it isn't installed. npm-reflink doesn't warn about it. |
 | 10 | When your project has a skipped optional package with `bundleDependencies`, `npm install` can leave an empty `node_modules` folder in a package whose dependency moved, if another package had a command of the same name. npm-reflink leaves no such folder. |
