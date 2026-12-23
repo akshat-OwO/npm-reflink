@@ -281,10 +281,10 @@ pub(super) fn noop_or_in_place(
         let t_noop = Instant::now();
         let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
-        if tree_state.is_some_and(|tree| tree.bundle_flags_differ) {
+        if tree_state.is_some_and(|tree| tree.installed_bundles_differ) {
             ctx.plan
-                .use_installed_bundle_flags(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
-                .map_err(FastPathError::InstalledFlags)?;
+                .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                .map_err(FastPathError::InstalledBundles)?;
         }
         if let Some(tree) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
@@ -346,13 +346,9 @@ pub(super) fn noop_or_in_place(
             match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
                 Ok((delta, lock)) => {
                     let mut full = ctx.plan.clone();
-                    if delta.bundle_flags_differ() {
-                        full.use_installed_bundle_flags(
-                            &opts.cwd,
-                            &ctx.lockfile_raw,
-                            &ctx.manifests,
-                        )
-                        .map_err(FastPathError::InstalledFlags)?;
+                    if delta.installed_bundles_differ() {
+                        full.use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                            .map_err(FastPathError::InstalledBundles)?;
                     }
                     let keep = delta.staged();
                     ctx.plan

@@ -121,6 +121,7 @@ pub(super) fn assemble(
     if saves_lockfile && !resolved_by_npm {
         recomputed.root_name = rewritten_root_name(lockfile, manifests, cwd);
     }
+    let recomputes = saves_lockfile && !resolved_by_npm && !recomputed.is_empty();
     let entry_edits = if saves_lockfile {
         top_entries.clone()
     } else {
@@ -132,6 +133,7 @@ pub(super) fn assemble(
         cwd,
         manifests,
         needs_format,
+        recomputes,
         entry_edits: &entry_edits,
         unmodeled: &unmodeled,
     };
@@ -140,7 +142,8 @@ pub(super) fn assemble(
             || !fresh_bin_edits.is_empty()
             || !always_bin_edits.is_empty()
             || (saves_lockfile && !top_entries.is_empty())
-            || needs_format)
+            || needs_format
+            || recomputes)
     {
         saved_lockfile_pair(
             sink,
@@ -176,7 +179,7 @@ pub(super) fn assemble(
             BTreeMap::new()
         };
 
-    if saves_lockfile && !resolved_by_npm && !recomputed.is_empty() {
+    if recomputes {
         save_recomputed(&mut saves, &save_inputs(), &recomputed, &effective);
     }
 

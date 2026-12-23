@@ -41,6 +41,7 @@ pub(super) struct SaveInputs<'s> {
     pub(super) cwd: Option<&'s Path>,
     pub(super) manifests: &'s ProjectManifests<'s>,
     pub(super) needs_format: bool,
+    pub(super) recomputes: bool,
     pub(super) entry_edits: &'s BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     pub(super) unmodeled: &'s BTreeSet<String>,
 }
@@ -71,8 +72,10 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         LockfileSaveReason::NormalizedBin
     } else if has_entry_edits {
         LockfileSaveReason::TopEntry
-    } else {
+    } else if needs_format {
         LockfileSaveReason::FormatMismatch
+    } else {
+        LockfileSaveReason::Recomputed
     };
     let first = if has_pruned {
         pruned.first().copied().unwrap_or_default().to_owned()
@@ -108,9 +111,10 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         LockfileSaveReason::TopEntry => {
             "saves `package-lock.json` with this entry from `package.json`"
         }
-        LockfileSaveReason::FormatMismatch | LockfileSaveReason::Recomputed => {
+        LockfileSaveReason::FormatMismatch => {
             "re-saves `package-lock.json` in `package.json`'s format"
         }
+        LockfileSaveReason::Recomputed => "saves `package-lock.json` with recomputed fields",
     };
     let converts = effective
         .lockfile_version
@@ -155,7 +159,7 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg) {
             return Some((String::new(), why));
         }
-        if needs_format {
+        if needs_format || inputs.recomputes {
             if lock.get("requires") != Some(&serde_json::Value::Bool(true)) {
                 return Some((
                     String::new(),

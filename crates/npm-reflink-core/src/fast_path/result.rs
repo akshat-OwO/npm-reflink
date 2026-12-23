@@ -48,7 +48,7 @@ pub enum FastPathError {
     MissingStoreEntry { integrity: String, path: PathBuf },
 
     #[error("the flags of the installed bundled packages: {0}")]
-    InstalledFlags(String),
+    InstalledBundles(String),
 
     #[error("failed to materialize `{package}` from `{src}` to `{dst}`: {source}")]
     Materialize {

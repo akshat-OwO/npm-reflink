@@ -30,7 +30,7 @@ pub(crate) enum HiddenEntries {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoopTree {
     pub(crate) entries: HiddenEntries,
-    pub(crate) bundle_flags_differ: bool,
+    pub(crate) installed_bundles_differ: bool,
 }
 
 impl HiddenEntries {
@@ -52,7 +52,7 @@ pub(crate) fn noop_tree_state(
 ) -> Option<NoopTree> {
     let mut tree = NoopTree {
         entries: HiddenEntries::Current,
-        bundle_flags_differ: false,
+        installed_bundles_differ: false,
     };
     let up_to_date = match plan.linked.as_ref() {
         Some(linked) => is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut tree.entries),

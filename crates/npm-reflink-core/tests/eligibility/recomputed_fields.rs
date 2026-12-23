@@ -130,6 +130,53 @@ fn package_fields_are_saved_as_npm_normalizes_them() {
 }
 
 #[test]
+fn fields_npm_never_writes_empty_are_removed() {
+    let entry = |extra: Value| {
+        Project::new(
+            root_with(json!({"dependencies": {"host": "1.0.0"}})),
+            json!({"node_modules/host": reg_entry_extra("host", "1.0.0", extra)}),
+        )
+    };
+    for (field, empty) in [
+        ("dependencies", json!({})),
+        ("optionalDependencies", json!({})),
+        ("peerDependencies", json!({})),
+        ("peerDependenciesMeta", json!({})),
+        ("engines", json!({})),
+        ("os", json!([])),
+        ("bundleDependencies", json!([])),
+        ("license", json!("")),
+    ] {
+        let changes = [("node_modules/host", field, Value::Null)];
+        let project = entry(json!({field: empty}));
+        project.assert_recomputes(NPM_12, &changes);
+        project.assert_hidden(NPM_12, "ci", &changes);
+    }
+}
+
+#[test]
+fn npm_saves_recomputed_fields_itself_when_it_also_converts_the_lockfile() {
+    let mut project = Project::new(
+        root_with(json!({"dependencies": {"host": "1.0.0"}})),
+        json!({"node_modules/host": reg_entry_extra("host", "1.0.0", json!({"dev": true}))}),
+    );
+    let npmrc = project.dir.path().join(".npmrc");
+    fs::write(&npmrc, "lockfile-version=2\n").unwrap();
+    let assert_left_to_npm = |project: &Project, why: &str| {
+        let decision = eval_with_npm(project.dir.path(), NPM_12, &["install"]);
+        assert!(
+            matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains(why)),
+            "{decision:?}"
+        );
+    };
+    assert_left_to_npm(&project, "lockfile-version=2");
+    fs::remove_file(npmrc).unwrap();
+    project.lock.as_object_mut().unwrap().remove("requires");
+    project.write_lockfile();
+    assert_left_to_npm(&project, "`\"requires\": true`");
+}
+
+#[test]
 fn libc_is_saved_only_by_an_npm_that_records_it() {
     let project = Project::new(
         root_with(json!({"dependencies": {"host": "1.0.0"}})),
@@ -271,6 +318,32 @@ fn bundled_packages_are_saved_as_npm_reads_them_from_the_unpacked_bundler() {
             project.assert_recomputes(npm, &changes);
             project.assert_hidden(npm, "ci", &changes);
         }
+    }
+}
+
+#[test]
+fn a_linked_install_keeps_the_bundled_entries_of_the_lockfile() {
+    let project = bundling_project(
+        "dependencies",
+        json!({}),
+        json!({"resolved": "https://registry.npmjs.org/child/-/child-1.0.0.tgz", "integrity": ZERO_SRI}),
+    );
+    let argv = ["install", "--install-strategy=linked"].map(str::to_owned);
+    for npm in ["11.21.3", NPM_12] {
+        let (_npm, runtime) = modern_linked_npm_runtime(npm);
+        let decision = evaluate_dir(
+            project.dir.path(),
+            &argv,
+            linux_glibc(),
+            &BTreeMap::new(),
+            None,
+            Some(&runtime),
+        );
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("npm {npm}: {decision:?}")
+        };
+        assert_eq!(plan.lockfile_save, None, "npm {npm}");
+        assert_eq!(plan.noop_lockfile_save, None, "npm {npm}");
     }
 }
 

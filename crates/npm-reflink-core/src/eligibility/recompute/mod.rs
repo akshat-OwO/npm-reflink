@@ -30,9 +30,32 @@ pub(crate) struct RecomputedFields {
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
+    pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
 }
 
-const TARBALL_FIELDS: [&str; 2] = ["resolved", "integrity"];
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TarballFields {
+    resolved: Option<String>,
+    integrity: Option<String>,
+}
+
+impl TarballFields {
+    fn of_entry(entry: &LockfilePackage<'_>) -> Self {
+        Self {
+            resolved: entry.resolved.as_deref().map(str::to_owned),
+            integrity: entry.integrity.as_deref().map(str::to_owned),
+        }
+    }
+
+    fn write_json(&self, entry: &mut Map<String, Value>) {
+        for (field, value) in [("resolved", &self.resolved), ("integrity", &self.integrity)] {
+            match value {
+                Some(value) => entry.insert(field.to_owned(), Value::String(value.clone())),
+                None => entry.remove(field),
+            };
+        }
+    }
+}
 
 const PACKAGE_FIELDS: [&str; 17] = [
     "version",
@@ -83,6 +106,7 @@ impl RecomputedFields {
             .chain(&self.normalized)
             .chain(&self.read_from_disk)
             .chain(&self.gyp)
+            .chain(self.installed_tarballs.keys())
             .map(String::as_str)
     }
 
@@ -91,6 +115,7 @@ impl RecomputedFields {
             || self.normalized.contains(loc)
             || self.read_from_disk.contains(loc)
             || self.gyp.contains(loc)
+            || self.installed_tarballs.contains_key(loc)
     }
 
     fn record_unnormalized(
@@ -110,11 +135,7 @@ impl RecomputedFields {
         if self.normalized.contains(loc) {
             normalize_entry(entry, self.drops_libc);
         }
-        if self.read_from_disk.contains(loc) {
-            for field in TARBALL_FIELDS {
-                entry.remove(field);
-            }
-        }
+        self.apply_tarball_fields(loc, entry);
         if self.gyp.contains(loc) {
             entry.insert("hasInstallScript".to_owned(), Value::Bool(true));
         }
@@ -170,12 +191,16 @@ impl RecomputedFields {
         Ok(())
     }
 
-    fn apply_to_legacy(&self, loc: &str, entry: &mut Map<String, Value>) {
-        if self.read_from_disk.contains(loc) {
-            for field in TARBALL_FIELDS {
-                entry.remove(field);
-            }
+    fn apply_tarball_fields(&self, loc: &str, entry: &mut Map<String, Value>) {
+        if let Some(installed) = self.installed_tarballs.get(loc) {
+            installed.write_json(entry);
+        } else if self.read_from_disk.contains(loc) {
+            TarballFields::default().write_json(entry);
         }
+    }
+
+    fn apply_to_legacy(&self, loc: &str, entry: &mut Map<String, Value>) {
+        self.apply_tarball_fields(loc, entry);
         if let Some(flags) = self.flags.get(loc) {
             flags.write_json(entry);
         }
@@ -191,7 +216,8 @@ fn legacy_entry<'v>(lock: &'v mut Value, loc: &str) -> Option<&'v mut Map<String
 }
 
 fn needs_normalizing(entry: &LockfilePackage<'_>, npm_records_libc: &dyn Fn() -> bool) -> bool {
-    entry.funding.needs_normalizing()
+    entry.has_empty_field()
+        || entry.funding.needs_normalizing()
         || matches!(&entry.license, Some(LicenseField::Other(license)) if license_type(license).is_some())
         || (!entry.optional_dependencies.is_empty()
             && entry

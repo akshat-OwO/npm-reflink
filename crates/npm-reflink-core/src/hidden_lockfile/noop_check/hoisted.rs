@@ -288,7 +288,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
 
     *tree = NoopTree {
         entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
-        bundle_flags_differ: plan.bundle_flags_differ(hidden_pkgs),
+        installed_bundles_differ: plan.installed_bundles_differ(hidden_pkgs),
     };
     true
 }

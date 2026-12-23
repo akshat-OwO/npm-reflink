@@ -20,7 +20,7 @@ pub struct Reconcile {
     pub retired_bins: BTreeSet<String>,
     pub relinked: BTreeSet<String>,
     pub rewritten: BTreeSet<String>,
-    pub bundle_flags_differ: bool,
+    pub installed_bundles_differ: bool,
 }
 
 impl Reconcile {
@@ -126,7 +126,7 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         .map(String::as_str)
         .collect();
     let mut delta = Reconcile {
-        bundle_flags_differ: plan.bundle_flags_differ(old),
+        installed_bundles_differ: plan.installed_bundles_differ(old),
         ..Reconcile::default()
     };
     for (loc, entry) in old {

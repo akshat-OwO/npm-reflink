@@ -4,7 +4,17 @@ use crate::{
 };
 
 impl Plan {
-    pub(crate) fn bundle_flags_differ(&self, installed: &Packages<'_>) -> bool {
+    pub(crate) fn installed_bundles_differ(&self, installed: &Packages<'_>) -> bool {
+        self.bundle_flags_differ(installed)
+            || self.recomputed.bundle_walk.is_some()
+                && self.bundled_nodes().any(|node| {
+                    installed
+                        .get(node.path.as_str())
+                        .is_some_and(|entry| entry.resolved.is_some() || entry.integrity.is_some())
+                })
+    }
+
+    fn bundle_flags_differ(&self, installed: &Packages<'_>) -> bool {
         !self.recomputed.changed_by_loading.is_empty()
             || self.recomputed.bundle_walk.is_some()
                 && self.bundled_nodes().any(|node| {
@@ -14,7 +24,6 @@ impl Plan {
                     let recorded = DepFlags::of_entry(entry);
                     match self.recomputed.flags.get(&node.path) {
                         Some(planned) => !planned.saves_like(recorded),
-                        None if entry.extraneous => false,
                         None => !DepFlags::of_planned(node).saves_like(recorded),
                     }
                 })
@@ -26,7 +35,7 @@ impl Plan {
             .filter(|node| matches!(node.kind, PlannedNodeKind::Bundled { .. }))
     }
 
-    pub(crate) fn use_installed_bundle_flags(
+    pub(crate) fn use_installed_bundles(
         &mut self,
         cwd: &Path,
         lockfile_raw: &str,
@@ -36,11 +45,19 @@ impl Plan {
             fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).map_err(|err| err.to_string())?;
         let hidden = Lockfile::parse(&hidden_raw).map_err(|err| err.to_string())?;
         let lockfile = Lockfile::parse(lockfile_raw).map_err(|err| err.to_string())?;
-        let mut flags = self.installed_bundle_flags(hidden, &lockfile, manifests);
-        flags.extend(std::mem::take(&mut self.recomputed.changed_by_loading));
+        let Some(installed) = &hidden.packages else {
+            return Ok(());
+        };
+        let tarballs = self.installed_tarballs(installed);
+        let mut flags = BTreeMap::new();
+        if self.bundle_flags_differ(installed) {
+            flags = self.installed_bundle_flags(hidden, &lockfile, manifests);
+            flags.extend(std::mem::take(&mut self.recomputed.changed_by_loading));
+        }
         if self.saves_lockfile {
             let installed = RecomputedFields {
                 flags: flags.clone(),
+                installed_tarballs: tarballs.clone(),
                 ..RecomputedFields::default()
             };
             let save = self.noop_lockfile_save.take();
@@ -57,7 +74,27 @@ impl Plan {
         }
         self.recomputed.flags.extend(flags.clone());
         self.recomputed.installed_bundles = flags;
+        self.recomputed.installed_tarballs = tarballs;
+        self.recomputed.installed_tarballs.retain(|loc, installed| {
+            self.recomputed.read_from_disk.remove(loc);
+            let locked = lockfile
+                .packages
+                .as_ref()
+                .and_then(|all| all.get(loc.as_str()));
+            locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
+        });
         Ok(())
+    }
+
+    fn installed_tarballs(&self, installed: &Packages<'_>) -> BTreeMap<String, TarballFields> {
+        self.bundled_nodes()
+            .filter_map(|node| {
+                let fields = TarballFields::of_entry(installed.get(node.path.as_str())?);
+                let is_recorded = fields != TarballFields::default()
+                    || self.recomputed.read_from_disk.contains(&node.path);
+                is_recorded.then(|| (node.path.clone(), fields))
+            })
+            .collect()
     }
 
     fn installed_bundle_flags(

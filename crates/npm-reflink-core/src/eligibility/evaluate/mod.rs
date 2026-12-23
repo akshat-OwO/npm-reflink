@@ -394,7 +394,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
-    let bundled = (!context.bundles.dep_bundler_of.is_empty()).then_some(&nodes[..]);
+    let loads_bundles = effective.install_strategy != InstallStrategy::Linked
+        && !context.bundles.dep_bundler_of.is_empty();
+    let bundled = loads_bundles.then_some(&nodes[..]);
     let recomputed = RecomputedFields::new(
         recorded_packages,
         recomputed_flags,
