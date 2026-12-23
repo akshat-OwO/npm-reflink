@@ -28,7 +28,7 @@ impl<'a> Omission<'a> {
         let inside: BTreeSet<&str> = packages
             .keys()
             .map(AsRef::as_ref)
-            .filter(|loc| !by_flags.contains(loc) && is_inside_any(loc, &by_flags))
+            .filter(|loc| is_inside_any(loc, &by_flags) && !by_flags.contains(loc))
             .collect();
         let installs_inside = !inside.is_empty() && config.installs_inside_omitted();
         let (unlisted, inside_omitted) = inside
@@ -66,7 +66,12 @@ fn npm_may_omit(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
 }
 
 fn is_inside_any(loc: &str, omitted: &BTreeSet<&str>) -> bool {
-    loc.match_indices("/")
-        .map(|(at, _)| &loc[..at])
-        .any(|folder| is_inside_node_modules(folder) && omitted.contains(folder))
+    let mut folder = parent_resolve_dir(loc);
+    while !folder.is_empty() {
+        if omitted.contains(folder) && is_inside_node_modules(folder) {
+            return true;
+        }
+        folder = parent_resolve_dir(folder);
+    }
+    false
 }

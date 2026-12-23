@@ -128,3 +128,63 @@ fn npm_11_6_1_installs_what_an_omitted_package_contains_without_listing_it() {
         assert_eq!(listed, expected, "npm {npm} {diff_js:?}");
     }
 }
+
+#[test]
+fn npm_warns_about_the_engines_of_what_an_omitted_package_contains() {
+    let dir = TempDir::new().unwrap();
+    write_project(dir.path(), "dev", "devDependencies", false);
+    let path = dir.path().join("package-lock.json");
+    let mut lockfile = j(&fs::read_to_string(&path).unwrap());
+    for (loc, node) in [
+        ("node_modules/left", ">=97"),
+        ("node_modules/left/node_modules/kept", ">=98"),
+        ("node_modules/bundler/node_modules/kept", ">=99"),
+    ] {
+        lockfile["packages"][loc]["engines"] = json!({"node": node});
+    }
+    write_json(&path, &lockfile);
+    let inside = [
+        ("kept@1.0.0", r#"{"node":">=98"}"#),
+        ("kept@1.0.0", r#"{"node":">=99"}"#),
+    ];
+    let left = ("left@1.0.0", r#"{"node":">=97"}"#);
+    for (npm, skips_omitted, expected) in [
+        ("10.9.11", false, vec![inside[0], inside[1], left]),
+        ("11.6.2", true, inside.to_vec()),
+        ("12.2.3", true, Vec::new()),
+    ] {
+        let (_install, runtime) = npm_runtime_with_version(npm);
+        if skips_omitted {
+            let arborist = runtime
+                .npm_dir
+                .join("node_modules/@npmcli/arborist/lib/arborist");
+            fs::create_dir_all(&arborist).unwrap();
+            fs::write(
+                arborist.join("build-ideal-tree.js"),
+                "async #checkEngineAndPlatform () { if (!node.optional && !node.shouldOmit(omitSet)) {} }\n",
+            )
+            .unwrap();
+        }
+        let args = ["ci", "--omit=dev"];
+        let Eligibility::Eligible(plan) = eval_dir_rt(
+            dir.path(),
+            &args,
+            linux_glibc(),
+            &empty_env(),
+            Some(&runtime),
+        ) else {
+            panic!("npm {npm}: expected eligible")
+        };
+        let warned: BTreeSet<(&str, &str)> = plan
+            .engine_warnings
+            .iter()
+            .map(|warning| {
+                (
+                    warning.id.as_deref().unwrap(),
+                    warning.required_json.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(warned, expected.into_iter().collect(), "npm {npm}");
+    }
+}

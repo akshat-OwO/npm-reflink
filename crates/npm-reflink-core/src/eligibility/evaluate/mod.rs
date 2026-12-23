@@ -437,11 +437,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             registry_manifests,
             integrity_fetches,
             omitted,
-            unlisted: omission
-                .unlisted
-                .iter()
-                .map(|loc| (*loc).to_owned())
-                .collect(),
+            omission: &omission,
             skipped_parent_dirs,
             skipped_bundlers,
             left_out_in_tree,

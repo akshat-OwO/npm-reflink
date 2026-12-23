@@ -29,7 +29,7 @@ pub(super) struct Assembly<'a> {
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
     pub(super) omitted: BTreeSet<String>,
-    pub(super) unlisted: BTreeSet<String>,
+    pub(super) omission: &'a Omission<'a>,
     pub(super) skipped_parent_dirs: BTreeSet<String>,
     pub(super) skipped_bundlers: BTreeSet<String>,
     pub(super) left_out_in_tree: BTreeMap<String, LeftOutPackage>,
@@ -72,7 +72,7 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         omitted,
-        unlisted,
+        omission,
         skipped_parent_dirs,
         skipped_bundlers,
         left_out_in_tree,
@@ -96,7 +96,7 @@ pub(super) fn assemble(
                 packages,
                 workspace_paths,
                 manifests,
-                omitted: &omitted,
+                omission,
                 root_has_dev_engines: supports_dev_engines,
                 lockfile_raw,
                 cwd,
@@ -213,7 +213,11 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         omitted,
-        unlisted,
+        unlisted: omission
+            .unlisted
+            .iter()
+            .map(|loc| (*loc).to_owned())
+            .collect(),
         skipped_parent_dirs,
         missing_from_bundles: Vec::new(),
         skipped_bundlers,
