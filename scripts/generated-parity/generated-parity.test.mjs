@@ -425,6 +425,48 @@ test('skips a package missing from a bundle only when it has a bundle itself', (
   assert.deepEqual(known(run(true, 2), run(undefined, 3), shipped)[0], [], 'the tarball has it, with another count');
 });
 
+test('skips the bundled package that `--omit` deletes, and no other', () => {
+  const at = 'node_modules/a/node_modules/b';
+  const entry = { version: '1.0.0', extraneous: true, inBundle: true };
+  const run = (b, installed) => {
+    const packages = {
+      'node_modules/a': { optional: true, bundleDependencies: ['b'], dependencies: { b: '1.0.0' } },
+      [at]: b,
+      'node_modules/skip': { optional: true, os: ['win32'], optionalDependencies: { a: '1.0.0' } },
+    };
+    const files = ['node_modules/a', ...(installed ? [at] : [])].map((folder) => `d ${folder} 0755\nf ${folder}/package.json 0644 1 ${HASH} links=1\n`);
+    return { packages, hidden: JSON.stringify({ packages: installed ? { [at]: b } : {} }), tree: files.join('') };
+  };
+  const omits = ['install', '--omit=dev'];
+  const again = {
+    npmMajor: 10,
+    status: 'noop',
+    run: omits,
+    testCase: { files: { 'package.json': { workspaces: ['packages/*'] } } },
+    history: [{ edits: [], run: ['install'], exit: 0 }, { edits: [], run: omits, exit: 0 }],
+  };
+  const names = (b, extra) => known(run(b, false), run(b, true), { ...again, ...extra })[0];
+  assert.deepEqual(known(run(entry, false), run(entry, true), again), [['bundled package only a skipped one needs'], 0, true]);
+  assert.deepEqual(names(entry, { npmVersion: '11.2.0' }), ['bundled package only a skipped one needs']);
+  assert.deepEqual(names(entry, { npmVersion: '11.3.0' }), [], 'fixed in npm');
+  assert.deepEqual(names(entry, { run: ['install'] }), [], 'nothing is omitted');
+  assert.deepEqual(names(entry, { run: ['ci', '--omit=dev'] }), [], 'npm ci');
+  assert.deepEqual(names(entry, { history: again.history.slice(1) }), [], 'the first install');
+  const manifest = (fields, npmrc = {}) => ({ testCase: { npmrc, files: { 'package.json': fields } } });
+  const peers = { peerDependencies: { c: '1.0.0' } };
+  assert.equal(names(entry, manifest({ dependencies: { c: '1.0.0' }, devDependencies: { c: '1.0.0' } })).length, 1, 'in both sections');
+  assert.equal(names(entry, manifest(peers, { 'legacy-peer-deps': 'true' })).length, 1, 'legacy peers');
+  assert.deepEqual(names(entry, manifest({ dependencies: { c: '1.0.0' }, devDependencies: { d: '1.0.0' } })), [], 'no package in both');
+  assert.deepEqual(names(entry, manifest(peers)), [], 'peers without legacy-peer-deps');
+  assert.deepEqual(names(entry, manifest({}, { 'legacy-peer-deps': 'true' })), [], 'legacy-peer-deps without peers');
+  const printed = (before, after) => known({ ...run(entry, false), stdout: `\n${before} in 1s\n` }, { ...run(entry, true), stdout: `\n${after} in 1s\n` }, again)[1];
+  assert.equal(printed('removed 1 package', 'up to date'), 0);
+  assert.equal(printed('removed 2 packages', 'up to date'), 2, 'more than npm deletes');
+  assert.equal(printed('removed 1 package', 'added 1 package'), 2, 'another count');
+  assert.deepEqual(names({ ...entry, extraneous: undefined, optional: true }), [], 'npm still knows who needs it');
+  assert.deepEqual(names({ ...entry, inBundle: undefined }), [], 'not bundled');
+});
+
 test('skips only the lockfile entries of what a skipped package bundles', () => {
   const skipped = {
     'node_modules/a': { optional: true, os: ['win32'], bundleDependencies: ['b'] },
@@ -559,17 +601,6 @@ test('skips the damaged lockfile warning only for a tree with a bundle that npm 
   assert.deepEqual(known(run({}, warning), run({}), resolved)[0], [], 'no bundle');
   assert.deepEqual(known(run(bundled, warning), run(bundled), { ...resolved, status: 'done' })[0], [], 'npm did not resolve');
 });
-
-test('skips only the flags of #300', () => {
-  const saved = (packages) => ({ packages, hidden: '{}' });
-  const resolved = { status: 'done-after-resolve', run: ['install'] };
-  const flag = (optional, bundler = { optional: true }) => {
-    const child = { inBundle: true, optional };
-    return saved({ 'node_modules/a': { bundleDependencies: ['b'], ...bundler }, 'node_modules/a/node_modules/b': child });
-  };
-  assert.deepEqual(known(flag(), flag(true), { ...resolved, npmMajor: 10 })[0], [300]);
-  assert.ok(!known(flag(), flag(true), resolved)[0].includes(300), 'npm 10 only');
-  assert.ok(!known(flag(undefined, {}), flag(true, {}), { ...resolved, npmMajor: 10 })[0].includes(300), 'the bundler is not optional');
 });
 
 test('every rule has a project that shows it, and names its docs section', () => {
