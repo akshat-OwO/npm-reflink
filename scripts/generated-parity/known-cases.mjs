@@ -60,6 +60,18 @@ const CASES = [
     steps: [step('ci'), step('install', set('dependencies', 'b', '1.0.0')), step('ci')],
   },
   {
+    // npm leaves out `packages/d/node_modules/a`, and the workspace gets `a` 1.1.0.
+    known: 'workspace copy of an overridden package',
+    npm: [11],
+    versions: ['11.3.0', '11.13.0'],
+    packages: { a: { '1.0.0': {}, '1.1.0': {} } },
+    files: {
+      'package.json': manifest({ dependencies: { a: '^1.0.0' }, workspaces: ['packages/*'], overrides: { a: { b: '1.0.0' } } }),
+      'packages/d/package.json': { name: 'd', version: '1.0.0', dependencies: { a: '1.0.0' } },
+    },
+    steps: [step('ci')],
+  },
+  {
     // npm creates an empty `node_modules/a/node_modules/b`. The Fast-Path doesn't.
     known: 'empty folder of an omitted package',
     npm: [11],

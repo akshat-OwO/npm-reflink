@@ -417,6 +417,54 @@ test('skips only the lockfile entries of what a skipped package bundles', () => 
   assert.deepEqual(known(dev('node_modules/d'), dev('node_modules/d', true), resolved)[0], [], 'no version of it bundles anything');
 });
 
+test('skips the copy that npm drops from a workspace, and no other', () => {
+  const project = (rule, range = '1.0.0') => ({
+    npmVersion: '11.10.0',
+    testCase: { files: { 'package.json': { overrides: { a: rule } } } },
+    packages: {
+      'node_modules/a': { version: '1.1.0' },
+      'node_modules/d': { link: true },
+      'packages/d': { version: '1.0.0', dependencies: { a: range, c: '1.0.0' } },
+      'packages/d/node_modules/a': { version: '1.0.0', bin: { a: 'cli.js' } },
+      'packages/d/node_modules/c': { version: '1.0.0' },
+    },
+  });
+  const file = (at) => `d ${at} 0755\nf ${at}/package.json 0644 1 ${HASH} links=1\n`;
+  const copy = `d packages/d/node_modules 0755\n${file('packages/d/node_modules/a')}${file('packages/d/node_modules/a/node_modules/b')}`;
+  const bins = 'd packages/d/node_modules/.bin 0755\nl packages/d/node_modules/.bin/a -> ../a/cli.js\n';
+  const check = ({ packages, ...run }, tree = copy + bins, extra = {}) =>
+    known({ packages, stdout: '\nadded 2 packages in 1s\n' }, { packages, stdout: '\nadded 3 packages in 1s\n', tree }, { ...run, ...extra });
+  assert.deepEqual(check(project({ b: '1.0.0' })), [['workspace copy of an overridden package'], 0, true]);
+  assert.deepEqual(check(project({ b: '1.0.0' }), copy + bins, { run: ['install'] })[0], ['workspace copy of an overridden package']);
+  for (const npmVersion of ['11.2.0', '11.14.0', '10.9.11']) {
+    assert.deepEqual(check(project({ b: '1.0.0' }), copy, { npmVersion })[0], [], npmVersion);
+  }
+  assert.deepEqual(check(project('1.0.0'))[0], [], 'the override sets a version');
+  assert.deepEqual(check(project({ '.': '1.0.0', b: '1.0.0' }))[0], [], 'so does this one');
+  assert.deepEqual(check(project({ b: '1.0.0' }, '^1.0.0'))[0], [], "the root's version fits");
+  assert.equal(check(project({ b: '1.0.0' }), copy + file('packages/d/node_modules/c'))[1], 2, 'another package');
+
+  const flagged = (entry) => {
+    const run = project({ b: '1.0.0' });
+    Object.assign(run.packages['packages/d/node_modules/a'], entry);
+    return run;
+  };
+  const omitDev = { run: ['ci', '--omit=dev'] };
+  assert.deepEqual(check(flagged({ dev: true }))[0], ['workspace copy of an overridden package']);
+  assert.deepEqual(check(flagged({ dev: true }), copy + bins, omitDev)[0], [], '--omit leaves it out');
+  assert.deepEqual(check(flagged({ optional: true, os: ['win32'] }))[0], [], 'it is for another platform');
+  assert.deepEqual(check(flagged({ optional: true, engines: { node: '>=99' } }))[0], [], 'its engines rule it out');
+  assert.deepEqual(check(project({ b: '1.0.0' }), 'd packages/d/node_modules 0755\n')[0], [], 'npm-reflink lacks the copy too');
+  const { packages, ...run } = project({ b: '1.0.0' });
+  const unexplained = (before, after) => known({ packages, stdout: before }, { packages, stdout: after, tree: copy + bins }, run)[1];
+  const summary = (text) => `\n${text} in 1s\n`;
+  assert.equal(unexplained(summary('up to date'), summary('added 1 package')), 0);
+  assert.equal(unexplained(summary('removed 2 packages'), summary('added 1 package, and removed 2 packages')), 0);
+  assert.equal(unexplained(summary('added 2 packages'), summary('removed 97 packages')), 2, 'removed');
+  assert.equal(unexplained(summary('added 2 packages'), summary('added 1 package')), 2, 'fewer');
+  assert.equal(unexplained(summary('added 2 packages'), summary('added 9 packages')), 2, 'more than the copy');
+});
+
 test('skips what older npm writes about packages it skipped', () => {
   const listed = (...names) => {
     const entries = {
