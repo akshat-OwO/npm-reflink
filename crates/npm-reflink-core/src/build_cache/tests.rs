@@ -283,7 +283,9 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
         skipped_bundlers: Default::default(),
+        left_out_in_tree: Default::default(),
         inert: Default::default(),
+        unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
@@ -297,7 +299,8 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         materialize_bin_edits: BTreeMap::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
-        recomputed_flags: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
     }
@@ -511,8 +514,6 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
         version: Some("1.0.0".to_owned()),
         kind: PlannedNodeKind::Bundled {
             bundler: "node_modules/bundler".to_owned(),
-            resolved: None,
-            integrity: None,
         },
         mutable: true,
         in_bundle: true,

@@ -63,58 +63,81 @@ impl<'a> OptionalSets<'a> {
         *self.rule.get_or_init(|| self.config.optional_set_rule())
     }
 
+    pub(super) fn edges(&self) -> (&'a EdgeMap<'a>, &'a EdgeMap<'a>) {
+        (&self.graph.edges_out, &self.graph.edges_in)
+    }
+
     pub(super) fn of(&self, start: &'a str, skipped: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
-        let rule = self.rule();
-        let boundary = self.required_dependents(start);
-        let counts = |from: &str, to: &str, is_optional: bool| match rule {
-            OptionalSetRule::RequiredEdges => !is_optional,
-            OptionalSetRule::AllEdges => !boundary.contains(to),
-            OptionalSetRule::EdgesFromInstalled => {
-                !boundary.contains(to) && !skipped.contains(from)
-            }
-        };
+        optional_set(
+            self.rule(),
+            self.edges(),
+            self.workspace_paths,
+            start,
+            skipped,
+        )
+    }
+}
 
-        let mut set = boundary.clone();
-        let mut expand: VecDeque<&'a str> = boundary.iter().copied().collect();
-        while let Some(from) = expand.pop_front() {
-            for &(to, is_optional) in self.graph.edges_out.get(from).into_iter().flatten() {
-                if counts(from, to, is_optional) && set.insert(to) {
-                    expand.push_back(to);
-                }
+pub(super) fn optional_set<'t>(
+    rule: OptionalSetRule,
+    (edges_out, edges_in): (&EdgeMap<'t>, &EdgeMap<'t>),
+    workspace_paths: &BTreeSet<String>,
+    start: &'t str,
+    skipped: &BTreeSet<&'t str>,
+) -> BTreeSet<&'t str> {
+    let boundary = required_dependents(edges_in, workspace_paths, start);
+    let counts = |from: &str, to: &str, is_optional: bool| match rule {
+        OptionalSetRule::RequiredEdges => !is_optional,
+        OptionalSetRule::AllEdges => !boundary.contains(to),
+        OptionalSetRule::EdgesFromInstalled => !boundary.contains(to) && !skipped.contains(from),
+    };
+
+    let mut set = boundary.clone();
+    let mut expand: VecDeque<&'t str> = boundary.iter().copied().collect();
+    while let Some(from) = expand.pop_front() {
+        for &(to, is_optional) in edges_out.get(from).into_iter().flatten() {
+            if counts(from, to, is_optional) && set.insert(to) {
+                expand.push_back(to);
             }
         }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let candidates: Vec<&'a str> = set.difference(&boundary).copied().collect();
-            for to in candidates {
-                let needed_outside = self.graph.edges_in.get(to).into_iter().flatten().any(
-                    |&(from, is_optional)| !set.contains(from) && counts(from, to, is_optional),
-                );
-                if needed_outside {
-                    set.remove(to);
-                    changed = true;
-                }
-            }
-        }
-        set
     }
 
-    fn required_dependents(&self, start: &'a str) -> BTreeSet<&'a str> {
-        let mut dependents = BTreeSet::from([start]);
-        let mut queue = VecDeque::from([start]);
-        while let Some(to) = queue.pop_front() {
-            for &(from, is_optional) in self.graph.edges_in.get(to).into_iter().flatten() {
-                if !is_optional
-                    && !from.is_empty()
-                    && !self.workspace_paths.contains(from)
-                    && dependents.insert(from)
-                {
-                    queue.push_back(from);
-                }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let candidates: Vec<&'t str> = set.difference(&boundary).copied().collect();
+        for to in candidates {
+            let needed_outside = edges_in
+                .get(to)
+                .into_iter()
+                .flatten()
+                .any(|&(from, is_optional)| !set.contains(from) && counts(from, to, is_optional));
+            if needed_outside {
+                set.remove(to);
+                changed = true;
             }
         }
-        dependents
     }
+    set
+}
+
+fn required_dependents<'t>(
+    edges_in: &EdgeMap<'t>,
+    workspace_paths: &BTreeSet<String>,
+    start: &'t str,
+) -> BTreeSet<&'t str> {
+    let mut dependents = BTreeSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    while let Some(to) = queue.pop_front() {
+        for &(from, is_optional) in edges_in.get(to).into_iter().flatten() {
+            if !is_optional
+                && !from.is_empty()
+                && !workspace_paths.contains(from)
+                && dependents.insert(from)
+            {
+                queue.push_back(from);
+            }
+        }
+    }
+    dependents
 }

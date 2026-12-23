@@ -29,6 +29,14 @@ pub fn write_cacache_blob(npm_cache_root: &Path, integrity: &Integrity, bytes: &
     fs::write(blob, bytes).unwrap();
 }
 
+pub fn write_sha1_cacache_blob(npm_cache_root: &Path, bytes: &[u8]) -> String {
+    let sha1 = Sha1Digest(Sha1::digest(bytes).into());
+    let blob = sha1_content_path(&npm_cache_root.join("_cacache"), &sha1.0);
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(blob, bytes).unwrap();
+    sha1.to_sri()
+}
+
 pub struct RegistryReply {
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,

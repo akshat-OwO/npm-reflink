@@ -1,4 +1,5 @@
 use super::*;
+use crate::ideal_tree::FlagWalk;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpmRuntime {
@@ -26,6 +27,14 @@ pub(super) fn top_bin_dir_step_of(version: (u32, u32, u32)) -> BinDirStep {
 
 pub(super) fn adds_missing_optional_since(version: (u32, u32, u32)) -> bool {
     version >= (11, 6, 2)
+}
+
+pub(super) fn flag_walk_of(version: (u32, u32, u32)) -> FlagWalk {
+    match version {
+        (11, 6, 1 | 2) => FlagWalk::DepthMarkingPeers,
+        older if older < (11, 6, 1) => FlagWalk::Depth,
+        _ => FlagWalk::Queue,
+    }
 }
 
 fn method_body<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
@@ -209,6 +218,28 @@ impl NpmRuntime {
                 PeerOptionalRule::Counts
             }
         })
+    }
+
+    pub(crate) fn flag_walk(&self) -> Option<FlagWalk> {
+        let calc = self
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/calc-dep-flags.js");
+        let src = fs::read_to_string(calc).ok()?;
+        if src.contains("peer && optional") {
+            Some(FlagWalk::Queue)
+        } else if src.contains("hasIncomingPeerEdge") {
+            Some(FlagWalk::DepthMarkingPeers)
+        } else {
+            src.contains("treeverse").then_some(FlagWalk::Depth)
+        }
+    }
+
+    pub(crate) fn records_libc(&self) -> Option<bool> {
+        let shrinkwrap = self
+            .npm_dir
+            .join("node_modules/@npmcli/arborist/lib/shrinkwrap.js");
+        let src = fs::read_to_string(shrinkwrap).ok()?;
+        Some(src.contains("'libc'"))
     }
 
     pub fn node_constructor_normalizes_bin(&self) -> Option<bool> {

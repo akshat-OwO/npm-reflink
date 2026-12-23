@@ -21,9 +21,29 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenEntries {
+    Current,
+    FlagsBuiltGyp,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NoopTree {
-    pub(crate) entries_current: bool,
+    pub(crate) entries: HiddenEntries,
+    pub(crate) installed_bundles_differ: bool,
     pub(crate) reread_at: Option<SystemTime>,
+}
+
+impl HiddenEntries {
+    fn new(hidden: &Lockfile<'_>, plan: &Plan, flags_built_gyp: bool) -> Self {
+        if !workspace_entries_current(hidden, plan) {
+            Self::Stale
+        } else if flags_built_gyp {
+            Self::FlagsBuiltGyp
+        } else {
+            Self::Current
+        }
+    }
 }
 
 pub(crate) fn noop_tree_state(
@@ -32,19 +52,18 @@ pub(crate) fn noop_tree_state(
     manifests: &ProjectManifests<'_>,
 ) -> Option<NoopTree> {
     let mut tree = NoopTree {
-        entries_current: true,
+        entries: HiddenEntries::Current,
+        installed_bundles_differ: false,
         reread_at: None,
     };
     let up_to_date = match plan.linked.as_ref() {
-        Some(linked) => {
-            is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut tree.entries_current)
-        }
+        Some(linked) => is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut tree.entries),
         None => is_hoisted_tree_up_to_date(cwd, plan, manifests, &mut tree),
     };
     up_to_date.then_some(tree)
 }
 
-pub(super) fn workspace_entries_current(hidden: &Lockfile<'_>, plan: &Plan) -> bool {
+fn workspace_entries_current(hidden: &Lockfile<'_>, plan: &Plan) -> bool {
     plan.workspace_entry_text.iter().all(|(loc, text)| {
         hidden
             .top_entry_text

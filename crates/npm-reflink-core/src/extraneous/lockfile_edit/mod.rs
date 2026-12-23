@@ -21,22 +21,14 @@ use crate::{
     lockfile::LockfilePackage,
 };
 
-pub(crate) fn root_header_rewrite(lock: &Value, pkg: &Value, cwd: &Path) -> Option<String> {
-    let expected_name = pkg
-        .get("name")
-        .filter(|v| js_truthy(v))
-        .cloned()
-        .or_else(|| name_from_folder(cwd).map(Value::String));
-    if expected_name.as_ref() != lock.get("name") {
-        return Some("npm rewrites the lockfile's `name` from `package.json`".to_owned());
-    }
+pub(crate) fn root_header_rewrite(lock: &Value, pkg: &Value) -> Option<String> {
     if pkg.get("version").filter(|v| js_truthy(v)) != lock.get("version") {
         return Some("npm rewrites the lockfile's `version` from `package.json`".to_owned());
     }
     None
 }
 
-fn name_from_folder(dir: &Path) -> Option<String> {
+pub(crate) fn name_from_folder(dir: &Path) -> Option<String> {
     let owned;
     let path = if dir.file_name().is_some() {
         dir

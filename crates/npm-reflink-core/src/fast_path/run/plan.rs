@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
-use super::RunCtx;
+use super::{Pass, RunCtx};
 use crate::{
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
@@ -88,6 +88,7 @@ pub(super) fn evaluate<'r>(
     opts: &'r FastPathOptions,
     materializer: &'r dyn PackageMaterializer,
     early: Option<&EarlyStaging<'_>>,
+    pass: Pass,
 ) -> Result<ControlFlow<FastPathResult, RunCtx<'r>>, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -106,7 +107,7 @@ pub(super) fn evaluate<'r>(
     }
 
     let t_plan = Instant::now();
-    if !opts.post_resolve() {
+    if !opts.post_resolve() && pass == Pass::First {
         recover_interrupted(opts, materializer, &owned);
     }
     let evaluated = evaluate_dir_skipping(
@@ -162,14 +163,16 @@ pub(super) fn evaluate<'r>(
         plan.config_warnings.clear();
     }
     progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
-    progress::done(progress::StepKind::Plan, || {
-        let packages = plan
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
-            .count();
-        format!("Read lockfile · {}", progress::plural(packages, "package"))
-    });
+    if pass == Pass::First {
+        progress::done(progress::StepKind::Plan, || {
+            let packages = plan
+                .nodes
+                .iter()
+                .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+                .count();
+            format!("Read lockfile · {}", progress::plural(packages, "package"))
+        });
+    }
 
     let config = evaluated.config.ok_or_else(|| FastPathError::Io {
         operation: "load_config",
@@ -205,6 +208,8 @@ pub(super) fn evaluate<'r>(
         argv: evaluated.argv,
         npm_major,
         policy,
+        pass,
+        reads_bundles: false,
     }))
 }
 
@@ -280,6 +285,11 @@ pub(super) fn noop_or_in_place(
         let t_noop = Instant::now();
         let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
+        if tree_state.is_some_and(|tree| tree.installed_bundles_differ) {
+            ctx.plan
+                .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                .map_err(FastPathError::InstalledBundles)?;
+        }
         if let Some(tree) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
                 opts,
@@ -342,7 +352,11 @@ pub(super) fn noop_or_in_place(
         if has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, required_nm_roots) {
             match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
                 Ok((delta, lock)) => {
-                    let full = ctx.plan.clone();
+                    let mut full = ctx.plan.clone();
+                    if delta.installed_bundles_differ() {
+                        full.use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                            .map_err(FastPathError::InstalledBundles)?;
+                    }
                     let keep = delta.staged();
                     ctx.plan
                         .nodes

@@ -101,6 +101,16 @@ pub(super) fn resolve_scripts(
             return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
         }
     };
+    if !resolved_scripts.gyp.is_empty() {
+        let gyp = &resolved_scripts.gyp;
+        if let Some(in_place) = in_place.as_mut() {
+            in_place.full.recomputed.gyp = gyp.clone();
+        }
+        let format = &ctx.manifests.root_format;
+        if let Err(why) = ctx.plan.save_gyp_packages(gyp, &ctx.lockfile_raw, format) {
+            return Ok(ControlFlow::Break(ctx.emit_fallback(&why)));
+        }
+    }
     if !ROLLBACK_IDENTITY_SUPPORTED && script_plan_needs_rollback(&resolved_scripts.script_plan) {
         return Ok(ControlFlow::Break(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
@@ -331,10 +341,17 @@ pub(super) fn stage_and_materialize<'r>(
         .map(|root| materializer.directory_entry_workers(root))
         .min()
         .unwrap_or(1);
+    let workspaces: Vec<&str> = ctx
+        .manifests
+        .workspaces
+        .keys()
+        .map(String::as_str)
+        .collect();
     materialize_bin_links(
         &opts.cwd,
         plan,
         &staged_nm_roots,
+        &workspaces,
         materializer.umask(),
         bin_workers,
     )?;

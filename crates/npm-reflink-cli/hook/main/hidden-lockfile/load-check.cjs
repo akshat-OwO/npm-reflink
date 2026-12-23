@@ -302,18 +302,18 @@ function hiddenLockfileTopLevelLoadsCleanly(data) {
   return true;
 }
 
-function hiddenLockfileLoadsCleanly(text, rootPath, path) {
+function cleanHiddenLockfilePackages(text, rootPath, path) {
   if (text === '') {
-    return true;
+    return {};
   }
   let data;
   try {
     data = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
-    return false;
+    return null;
   }
   if (!isPlainJsonObject(data) || !hiddenLockfileTopLevelLoadsCleanly(data)) {
-    return false;
+    return null;
   }
   const packages = data.packages;
   const nodes = new Set(['']);
@@ -321,20 +321,20 @@ function hiddenLockfileLoadsCleanly(text, rootPath, path) {
   for (const location of Object.keys(packages)) {
     const meta = packages[location];
     if (!isPlainJsonObject(meta)) {
-      return false;
+      return null;
     }
     if (!location) {
       if (!hiddenLockfileEntryLoadsCleanly(meta, true)) {
-        return false;
+        return null;
       }
     } else if (meta.link !== undefined) {
       if (!hiddenLockfileLinkLoadsCleanly(meta)) {
-        return false;
+        return null;
       }
       links.push(meta.resolved);
     } else {
       if (!hiddenLockfileEntryLoadsCleanly(meta)) {
-        return false;
+        return null;
       }
       nodes.add(location);
     }
@@ -344,10 +344,14 @@ function hiddenLockfileLoadsCleanly(text, rootPath, path) {
       ? resolved
       : path.relative(rootPath, path.resolve(rootPath, resolved)).replace(/\\/g, '/');
     if (!nodes.has(target)) {
-      return false;
+      return null;
     }
   }
-  return true;
+  return packages;
+}
+
+function hiddenLockfileLoadsCleanly(text, rootPath, path) {
+  return cleanHiddenLockfilePackages(text, rootPath, path) !== null;
 }
 
 function readHiddenLockfile(fs, path, rootPath) {

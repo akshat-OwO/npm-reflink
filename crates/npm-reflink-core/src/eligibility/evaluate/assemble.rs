@@ -16,8 +16,10 @@ pub(super) struct Assembly<'a> {
     pub(super) all_packages: &'a Packages<'a>,
     pub(super) pruned_set: BTreeSet<&'a str>,
     pub(super) orphaned_extraneous: Vec<String>,
-    pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    pub(super) recomputed: RecomputedFields,
+    pub(super) resolved_by_npm: bool,
     pub(super) inert: BTreeSet<&'a str>,
+    pub(super) unpack_skips: UnpackSkips,
     pub(super) deprecations: BTreeMap<String, Deprecation>,
     pub(super) funding: FundingCount,
     pub(super) supports_dev_engines: bool,
@@ -29,6 +31,7 @@ pub(super) struct Assembly<'a> {
     pub(super) omitted: BTreeSet<String>,
     pub(super) skipped_parent_dirs: BTreeSet<String>,
     pub(super) skipped_bundlers: BTreeSet<String>,
+    pub(super) left_out_in_tree: BTreeMap<String, LeftOutPackage>,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
 }
@@ -55,8 +58,10 @@ pub(super) fn assemble(
         all_packages,
         pruned_set,
         orphaned_extraneous,
-        recomputed_flags,
+        mut recomputed,
+        resolved_by_npm,
         inert,
+        unpack_skips,
         deprecations,
         funding,
         supports_dev_engines,
@@ -68,6 +73,7 @@ pub(super) fn assemble(
         omitted,
         skipped_parent_dirs,
         skipped_bundlers,
+        left_out_in_tree,
         link_target_bins,
         workspace_link_bins,
     } = inputs;
@@ -116,29 +122,36 @@ pub(super) fn assemble(
         ),
         TopEntryRewrites::default,
     )?;
-    let saves = if cmd == InstallCommand::Install
+    if saves_lockfile && !resolved_by_npm {
+        recomputed.root_name = rewritten_root_name(lockfile, manifests, cwd);
+    }
+    let recomputes = saves_lockfile && !resolved_by_npm && !recomputed.is_empty();
+    let entry_edits = if saves_lockfile {
+        top_entries.clone()
+    } else {
+        BTreeMap::new()
+    };
+    let save_inputs = || SaveInputs {
+        raw: lockfile_raw,
+        lockfile_version,
+        cwd,
+        manifests,
+        needs_format,
+        recomputes,
+        entry_edits: &entry_edits,
+        unmodeled: &unmodeled,
+    };
+    let mut saves = if cmd == InstallCommand::Install
         && (has_extraneous_prune
             || !fresh_bin_edits.is_empty()
             || !always_bin_edits.is_empty()
             || (saves_lockfile && !top_entries.is_empty())
-            || needs_format)
+            || needs_format
+            || recomputes)
     {
-        let entry_edits = if saves_lockfile {
-            top_entries.clone()
-        } else {
-            BTreeMap::new()
-        };
         saved_lockfile_pair(
             sink,
-            SaveInputs {
-                raw: lockfile_raw,
-                lockfile_version,
-                cwd,
-                manifests,
-                needs_format,
-                entry_edits: &entry_edits,
-                unmodeled: &unmodeled,
-            },
+            save_inputs(),
             &pruned_set,
             &fresh_bin_edits,
             &always_bin_edits,
@@ -170,6 +183,10 @@ pub(super) fn assemble(
             BTreeMap::new()
         };
 
+    if recomputes {
+        save_recomputed(&mut saves, &save_inputs(), &recomputed, &effective);
+    }
+
     let plan = Plan {
         command: cmd,
         lockfile_version,
@@ -196,12 +213,15 @@ pub(super) fn assemble(
         omitted,
         skipped_parent_dirs,
         skipped_bundlers,
+        left_out_in_tree,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
+        unpack_skips,
         deprecations,
         funding,
         engine_warnings,
         config_warnings: effective.config_warnings,
         lockfile_save: saves.fresh,
+        saves_lockfile: saves_lockfile && !resolved_by_npm && effective.save == Some(true),
         noop_lockfile_save: saves.noop,
         has_unnormalized_bins,
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
@@ -210,7 +230,7 @@ pub(super) fn assemble(
         materialize_bin_edits,
         link_target_bins,
         workspace_link_bins,
-        recomputed_flags,
+        recomputed,
         top_entries,
         workspace_entry_text,
     };
@@ -261,4 +281,17 @@ pub(super) fn assemble(
     } else {
         Ok(plan)
     }
+}
+
+fn rewritten_root_name(
+    lockfile: &Lockfile<'_>,
+    manifests: &ProjectManifests<'_>,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let declared = manifests.root.name.as_deref().filter(|n| !n.is_empty());
+    let name = match declared {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Owned(crate::extraneous::name_from_folder(cwd?)?),
+    };
+    (lockfile.name.as_deref() != Some(name.as_ref())).then(|| name.into_owned())
 }

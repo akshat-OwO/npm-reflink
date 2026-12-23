@@ -124,6 +124,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         sink,
         &mut lookup,
         dirs.resolved_by_npm(),
+        dirs.skips_by_npm(),
     ) {
         Ok(mut plan) => {
             let needs_write = resolved.is_none()
@@ -173,6 +174,15 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                                      entries from `package.json`, and it can't be written: {err}"
                                 ),
                             },
+                            LockfileSaveReason::Recomputed => {
+                                IneligibleReason::LockfileFormatMismatch {
+                                    detail: format!(
+                                        "`npm install` re-saves `{}` with fields it recomputes, \
+                                         and it can't be written: {err}",
+                                        lock_path.display()
+                                    ),
+                                }
+                            }
                             LockfileSaveReason::FormatMismatch => {
                                 IneligibleReason::LockfileFormatMismatch {
                                     detail: format!(
@@ -230,7 +240,8 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             Some(cwd),
             &mut FirstReason,
             &mut lookup,
-            Some(ResolvedByNpm { skipped: None }),
+            true,
+            None,
         )
         .is_ok();
     }

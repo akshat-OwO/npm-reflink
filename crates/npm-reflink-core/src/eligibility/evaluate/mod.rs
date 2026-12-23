@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_path::Deprecation;
+use crate::{fast_path::Deprecation, ideal_tree::FlagGraph};
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -16,11 +16,6 @@ pub(super) struct PlanContext<'a> {
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) lockfile_raw: Option<&'a str>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ResolvedByNpm<'a> {
-    pub(super) skipped: Option<&'a BTreeSet<String>>,
 }
 
 pub(super) struct PlanBuilder<'a, 's, S> {
@@ -54,7 +49,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     cwd: Option<&Path>,
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
-    resolved: Option<ResolvedByNpm<'_>>,
+    resolved_by_npm: bool,
+    known_skips: Option<KnownSkips<'_>>,
 ) -> Result<Plan, IneligibleReason> {
     let cmd = match InstallCommand::parse(command) {
         Some(cmd) => cmd,
@@ -148,11 +144,21 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
                 matches_raw_spec: config.override_matches_raw_spec,
                 workspace_mode,
             },
-            resolved.is_some(),
+            resolved_by_npm,
         )
         .map(Some),
         || None,
     )?;
+
+    let root_differs = || {
+        root_differs_from_lockfile(
+            root_lock,
+            manifests,
+            &workspace_paths,
+            effective.legacy_peer_deps,
+        )
+    };
+    let recalculation = FlagRecalculation::new(cmd, config, &root_differs);
 
     let all_packages = packages;
     let PrunedView {
@@ -162,12 +168,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         orphaned_extraneous,
     } = prune_lockfile(
         sink,
-        cmd,
         config,
         &effective,
         lockfile,
         packages,
         &workspace_paths,
+        &recalculation,
     )?;
     let (lockfile, packages, root_lock) = match pruned_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
@@ -189,9 +195,27 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
+    let edge_names = EdgeNames {
+        manifests,
+        workspace_paths: &workspace_paths,
+        legacy_peer_deps: effective.legacy_peer_deps,
+    };
+    let names_in_order = |loc, entry| edge_names.of(loc, entry);
+    let built_flag_graph = std::cell::OnceCell::new();
+    let flag_graph = || {
+        built_flag_graph.get_or_init(|| {
+            FlagGraph::new(
+                packages,
+                &graph.raw_edges,
+                &workspace_paths,
+                &names_in_order,
+            )
+        })
+    };
     let FlaggedView {
         lockfile: flagged_lockfile,
         recomputed_flags,
+        calculated,
     } = lockfile_view(
         sink,
         cmd,
@@ -201,10 +225,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         packages,
         &workspace_paths,
         &graph,
+        &flag_graph,
+        &recalculation,
         &left_out,
         overrides,
-        resolved.is_some(),
+        resolved_by_npm,
     )?;
+    let recorded_packages = packages;
     let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
         Some(flagged) => {
@@ -234,9 +261,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         optional_sets: &optional_sets,
         omit: &effective.omit,
         host: (opt_os, opt_cpu, opt_libc),
-        skipped_by_npm: resolved.and_then(|resolved| resolved.skipped),
+        known: known_skips,
+        effective: &effective,
+        kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
     };
-    let inert = skipped_packages(sink, &skip_inputs, &mut engine_eval)?;
+    let (inert, unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
 
     let host_checks = HostChecks {
         platform,
@@ -321,9 +350,23 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
-    let skipped_parent_dirs = skipped_parent_dirs(&skip_inputs, config, &inert, &omitted, &nodes);
+    let unpacks_first = std::cell::OnceCell::new();
+    let unpacks_before_omitting =
+        || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
+    let skipped_parent_dirs = skipped_parent_dirs(
+        &skip_inputs,
+        &unpacks_before_omitting,
+        &inert,
+        &omitted,
+        &nodes,
+    );
     let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
-    let funding = if effective.fund && effective.loglevel != "silent" && resolved.is_none() {
+    let left_out_in_tree = if cmd == InstallCommand::Install {
+        left_out_in_tree(&skip_inputs, &unpacks_before_omitting, &inert, &omitted)
+    } else {
+        BTreeMap::new()
+    };
+    let funding = if effective.fund && effective.loglevel != "silent" && !resolved_by_npm {
         let omit_counts = effective.install_strategy == InstallStrategy::Linked;
         FundingTree {
             packages,
@@ -363,6 +406,15 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
+    let loads_bundles = effective.install_strategy != InstallStrategy::Linked
+        && !context.bundles.dep_bundler_of.is_empty();
+    let bundled = loads_bundles.then_some(&nodes[..]);
+    let recomputed = RecomputedFields::new(
+        recorded_packages,
+        recomputed_flags,
+        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation),
+        config,
+    );
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
@@ -381,8 +433,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             all_packages,
             pruned_set,
             orphaned_extraneous,
-            recomputed_flags,
+            recomputed,
+            resolved_by_npm,
             inert,
+            unpack_skips,
             deprecations,
             funding,
             supports_dev_engines,
@@ -394,6 +448,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             omitted,
             skipped_parent_dirs,
             skipped_bundlers,
+            left_out_in_tree,
             link_target_bins,
             workspace_link_bins,
         },
@@ -401,7 +456,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bins,
         &mut engine_eval,
     )?;
-    if audit_requested && resolved.is_none() {
+    if audit_requested && !resolved_by_npm {
         sink.report(IneligibleReason::UnsupportedConfigOption {
             key: "audit".to_owned(),
             value: "true".to_owned(),
@@ -419,7 +474,12 @@ mod rejected;
 pub(super) use rejected::HostChecks;
 
 mod skipped;
+pub(crate) use skipped::KnownSkips;
 use skipped::*;
+
+mod unpacking;
+pub(crate) use unpacking::UnpackSkips;
+use unpacking::*;
 
 mod lockfile_view;
 use lockfile_view::*;

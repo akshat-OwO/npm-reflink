@@ -62,7 +62,7 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
             }),
         );
     };
-    let run = |command: &str| {
+    let run_with = |args: &[&str]| {
         let opts = FastPathOptions {
             npm_major: Some(10),
             ..test_fast_path_opts(
@@ -71,10 +71,13 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
                 fake_install.path(),
                 store_dir.path(),
                 cache_dir.path(),
-                &[command, "--no-audit"],
+                args,
             )
         };
-        let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+        run_fast_path(&opts, &Materializer::new()).unwrap()
+    };
+    let run = |command: &str| {
+        let result = run_with(&[command, "--no-audit"]);
         (result.status, result.reason)
     };
 
@@ -183,6 +186,32 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
     assert_eq!(run("ci"), (FastPathStatus::Done, None));
     assert_eq!(tree_paths(project.path(), "node_modules"), kept_paths);
 
+    let mut dev_only = kept;
+    dev_only["dev"] = true.into();
+    let mut dev_nested = skipped("nested");
+    dev_nested["dev"] = true.into();
+    write_project(
+        serde_json::json!({
+            "devDependencies": { "kept": "1.0.0" },
+            "optionalDependencies": { "@win/tool": "1.0.0" },
+        }),
+        serde_json::json!({
+            "node_modules/@win/tool": skipped("@win/tool"),
+            "node_modules/kept": dev_only,
+            "node_modules/kept/node_modules/nested": dev_nested,
+        }),
+    );
+    let omitted = run_with(&["install", "--omit=dev", "--no-audit"]);
+    assert_eq!(
+        (omitted.status, omitted.reason),
+        (FastPathStatus::Done, None)
+    );
+    assert_eq!((omitted.changed, omitted.removed), (0, 0));
+    assert_eq!(
+        tree_paths(project.path(), "node_modules"),
+        nothing_installed
+    );
+
     let workspace = serde_json::json!({
         "name": "w",
         "version": "1.0.0",
@@ -207,4 +236,215 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
         tree_paths(project.path(), "packages/w"),
         ["node_modules", "package.json"]
     );
+}
+
+#[test]
+fn npm_10_skips_packages_after_reading_the_bundles() {
+    let fake_install = TempDir::new().unwrap();
+    let npm_dir = fake_install.path().join("lib/node_modules/npm");
+    fs::create_dir_all(&npm_dir).unwrap();
+    fs::write(
+        npm_dir.join("package.json"),
+        r#"{"name":"npm","version":"10.9.11"}"#,
+    )
+    .unwrap();
+    let nowhere = serde_json::json!({ "os": ["npm-reflink-nowhere"] });
+    let needs_leaf = serde_json::json!({ "dependencies": { "leaf": "1.0.0" } });
+    let needs_bundler = serde_json::json!({
+        "dependencies": { "bundler": "1.0.0" },
+        "optionalDependencies": { "leaf": "1.0.0" },
+    });
+    let optional_bundler = serde_json::json!({
+        "optionalDependencies": { "copy": "1.0.0" },
+        "bundleDependencies": ["copy"],
+    });
+    let bundler = serde_json::json!({
+        "dependencies": { "copy": "1.0.0" },
+        "bundleDependencies": ["copy"],
+    });
+    let elsewhere = serde_json::json!({
+        "os": ["npm-reflink-nowhere"],
+        "dependencies": { "copy": "1.0.0" },
+    });
+    let bundled_nowhere = serde_json::json!({
+        "version": "1.0.0",
+        "inBundle": true,
+        "optional": true,
+        "os": ["npm-reflink-nowhere"],
+    });
+
+    let cases = [
+        (
+            "the tarball has the copy",
+            vec![
+                ("bundler", &bundler, vec![("copy", &nowhere)]),
+                ("copy", &nowhere, vec![]),
+                ("elsewhere", &elsewhere, vec![]),
+            ],
+            None,
+            Some(vec![
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "the tarball lacks the copy",
+            vec![
+                ("bundler", &bundler, vec![]),
+                ("copy", &nowhere, vec![]),
+                ("elsewhere", &elsewhere, vec![]),
+            ],
+            None,
+            Some(vec![]),
+        ),
+        (
+            "the copy needs a skipped package",
+            vec![
+                ("bundler", &optional_bundler, vec![("copy", &needs_leaf)]),
+                ("leaf", &nowhere, vec![]),
+            ],
+            None,
+            Some(vec![
+                "bundler",
+                "bundler/node_modules",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "a required package's copy needs a skipped package",
+            vec![
+                ("bundler", &bundler, vec![("copy", &needs_leaf)]),
+                ("leaf", &nowhere, vec![]),
+            ],
+            None,
+            None,
+        ),
+        (
+            "a copy depends on its bundler",
+            vec![(
+                "bundler",
+                &bundler,
+                vec![("copy", &needs_bundler), ("leaf", &nowhere)],
+            )],
+            None,
+            None,
+        ),
+        (
+            "the lockfile lists the copy",
+            vec![("bundler", &bundler, vec![("copy", &nowhere)])],
+            Some(("node_modules/bundler/node_modules/copy", &bundled_nowhere)),
+            Some(vec![
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+    ];
+    let runs = cases
+        .iter()
+        .flat_map(|case| [(case, "sha512"), (case, "sha1")]);
+    for ((label, packages, listed, installed), algorithm) in runs {
+        let project = TempDir::new().unwrap();
+        let scratch = TempDir::new().unwrap();
+        let store_dir = TempDir::new().unwrap();
+        let cache_dir = TempDir::new().unwrap();
+        let manifest = |name: &str, fields: &serde_json::Value| {
+            let mut manifest = fields.clone();
+            manifest["name"] = name.into();
+            manifest["version"] = "1.0.0".into();
+            serde_json::to_vec(&manifest).unwrap()
+        };
+        let mut root = serde_json::json!({ "name": "bundles", "version": "1.0.0" });
+        let mut entries = serde_json::json!({});
+        for (name, fields, copies) in packages {
+            let name = *name;
+            let own = manifest(name, fields);
+            let copies: Vec<_> = copies
+                .iter()
+                .map(|(name, fields)| {
+                    let path = format!("node_modules/{name}/package.json");
+                    (path, manifest(name, fields))
+                })
+                .collect();
+            let mut files = vec![("package.json", own.as_slice(), 0o644)];
+            files.extend(
+                copies
+                    .iter()
+                    .map(|(path, content)| (path.as_str(), content.as_slice(), 0o644)),
+            );
+            let (tgz, integrity) = build_tgz(&files);
+            write_cacache_blob(cache_dir.path(), &integrity, &tgz);
+            let mut entry = (*fields).clone();
+            entry["version"] = "1.0.0".into();
+            entry["resolved"] =
+                format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz").into();
+            entry["integrity"] = if algorithm == "sha1" {
+                write_sha1_cacache_blob(cache_dir.path(), &tgz).into()
+            } else {
+                integrity.to_sri().into()
+            };
+            let is_required = name == "bundler" && installed.is_none();
+            if !is_required {
+                entry["optional"] = true.into();
+            }
+            entries[format!("node_modules/{name}")] = entry;
+            let field = if is_required {
+                "dependencies"
+            } else {
+                "optionalDependencies"
+            };
+            root[field][name] = "1.0.0".into();
+        }
+        if let Some((location, entry)) = listed {
+            entries[*location] = (*entry).clone();
+        }
+        write_json_file(&project.path().join("package.json"), &root);
+        entries[""] = root;
+        write_json_file(
+            &project.path().join("package-lock.json"),
+            &serde_json::json!({
+                "name": "bundles",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": entries,
+            }),
+        );
+        for store in ["an empty store", "a warm store"] {
+            let opts = FastPathOptions {
+                npm_major: Some(10),
+                ..test_fast_path_opts(
+                    project.path(),
+                    scratch.path(),
+                    fake_install.path(),
+                    store_dir.path(),
+                    cache_dir.path(),
+                    &["ci", "--no-audit"],
+                )
+            };
+            let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+            let Some(installed) = installed else {
+                assert_eq!(
+                    result.status,
+                    FastPathStatus::Fallback,
+                    "{label}, {algorithm}, {store}"
+                );
+                assert!(!project.path().join("node_modules").exists());
+                continue;
+            };
+            assert_eq!(
+                (result.status, result.reason),
+                (FastPathStatus::Done, None),
+                "{label}, {algorithm}, {store}"
+            );
+            let mut paths = tree_paths(project.path(), "node_modules");
+            paths.retain(|path| path != ".package-lock.json");
+            assert_eq!(&paths, installed, "{label}, {algorithm}, {store}");
+        }
+    }
 }

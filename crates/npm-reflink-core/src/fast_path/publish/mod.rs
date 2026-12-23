@@ -223,8 +223,13 @@ pub(crate) fn relink_bins_in(
             .filter(|bin| pending_links.contains(bin.link_rel_path.as_str()))
         {
             let target = bin.target_path(cwd);
-            if guarded.insert(target.clone()) && fs::metadata(&target).is_ok() {
-                publish_tx.guard_bin_target(&target, &swapped, umask)?;
+            if target.ancestors().any(|dir| swapped.contains(dir)) {
+                continue;
+            }
+            if let Ok(canonical) = fs::canonicalize(&target)
+                && guarded.insert(canonical.clone())
+            {
+                publish_tx.guard_bin_target(&canonical, &swapped, umask)?;
             }
         }
     }

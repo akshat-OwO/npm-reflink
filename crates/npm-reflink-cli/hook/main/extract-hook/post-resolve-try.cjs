@@ -40,7 +40,9 @@ async function tryPostResolve(x, r, arb, options) {
   }
 
   const hiddenText = await readHiddenLockfile(fs, path, arb.path);
-  if (hiddenText === null || !hiddenLockfileLoadsCleanly(hiddenText, arb.path, path)) {
+  const installed =
+    hiddenText === null ? null : cleanHiddenLockfilePackages(hiddenText, arb.path, path);
+  if (installed === null) {
     return decline("Hidden Lockfile needs npm's loader");
   }
   const tree = await arb.buildIdealTree({ ...options, complete: false });
@@ -50,7 +52,7 @@ async function tryPostResolve(x, r, arb, options) {
     if (why) {
       return why_(why);
     }
-    const bundlers = linked ? [] : postResolveUnloadedBundlers(tree);
+    const bundlers = linked ? { unloaded: [], loaded: [] } : postResolveBundlers(tree);
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));
@@ -100,8 +102,7 @@ async function tryPostResolve(x, r, arb, options) {
     } catch (err) {
       return why_(`lockfile: ${err && err.message}`);
     }
-    const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
-    const facts = postResolveTreeFacts(tree, { linked, skipped });
+    const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
     const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
@@ -119,7 +120,7 @@ async function tryPostResolve(x, r, arb, options) {
     if (arb.options.audit !== false) {
       try {
         AuditReport = require(path.join(arboristLib, 'audit-report.js'));
-        if (bundlers.length === 0) {
+        if (bundlers.unloaded.length === 0) {
           audit = AuditReport.load(tree, { ...arb.options });
           audit.catch(() => {});
         }
@@ -136,7 +137,6 @@ async function tryPostResolve(x, r, arb, options) {
       bundlers,
       normalizeBin,
       pending,
-      skipped,
     };
   };
   let prepared;
@@ -156,7 +156,6 @@ async function tryPostResolve(x, r, arb, options) {
     bundlers,
     normalizeBin,
     pending,
-    skipped,
   } = prepared;
   let { audit } = prepared;
   const declineAfterAudit = (why) => {
@@ -197,9 +196,18 @@ async function tryPostResolve(x, r, arb, options) {
     }
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
+  const gypMarked = postResolveMarkGyp(result, tree);
+  const bundlesRead =
+    bundlers.loaded.length > 0 &&
+    postResolveReadBundles({
+      bundlers: bundlers.loaded,
+      result,
+      installed,
+      calcDepFlags: require(path.join(arboristLib, 'calc-dep-flags.js')),
+    });
   let bundlesLoaded = 0;
-  if (bundlers.length > 0) {
-    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers, result);
+  if (bundlers.unloaded.length > 0) {
+    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
     if (AuditReport) {
       audit = AuditReport.load(tree, { ...arb.options });
     }
@@ -212,13 +220,15 @@ async function tryPostResolve(x, r, arb, options) {
     await saveLockfileText(
       tree.meta,
       { format: saveFormat },
-      binsChanged || bundlesLoaded > 0 ? null : lockJson,
+      binsChanged || gypMarked || bundlesRead || bundlesLoaded > 0 ? null : lockJson,
     );
   }
   arb.diff = postResolveDiff(result, tree);
   arb.auditReport = audit ? await audit : null;
   postResolveDetachAbsent(tree, {
-    skipped,
+    skipped: npmMarksSkipped(tree)
+      ? packagesMarkedSkipped(tree)
+      : packagesAt(tree, result.skipped || []),
     options: arb.options,
     reifySource: readReifySource(),
   });

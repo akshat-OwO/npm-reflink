@@ -26,9 +26,9 @@ use crate::{
         store_access::{set_file_modified, touch_file_now},
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileRewrite, NoopTree, en_locale_cmp,
-        format_hidden_lockfile_with_mode, hidden_lockfile_needs_format, noop_tree_state,
-        rewrite_hidden_lockfile_format,
+        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, NoopTree,
+        en_locale_cmp, format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
+        noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -305,13 +305,18 @@ fn hidden_lockfile_save(
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
     tree: NoopTree,
+    post_resolve: bool,
 ) -> Result<HiddenLockfileSave, FastPathError> {
     let unchanged = tree
         .reread_at
         .map_or(HiddenLockfileSave::Keep, HiddenLockfileSave::MarkRead);
     let text_current = (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
-        && tree.entries_current
+        && match tree.entries {
+            HiddenEntries::Current => post_resolve || plan.recomputed.is_empty(),
+            HiddenEntries::FlagsBuiltGyp => post_resolve,
+            HiddenEntries::Stale => false,
+        }
         && !hidden_lockfile_needs_format(cwd, plan, manifests)?;
     if text_current {
         return Ok(unchanged);
@@ -358,7 +363,14 @@ pub(crate) fn publish_noop(
 ) -> Result<bool, FastPathError> {
     let cwd = opts.cwd.as_path();
     let umask = materializer.umask();
-    let save = hidden_lockfile_save(cwd, lockfile_raw, plan, manifests, tree)?;
+    let save = hidden_lockfile_save(
+        cwd,
+        lockfile_raw,
+        plan,
+        manifests,
+        tree,
+        opts.post_resolve(),
+    )?;
 
     let _guard = if lock == NoopLock::Acquire && matches!(save, HiddenLockfileSave::Write(_)) {
         let Ok(guard) = materializer.acquire_project_lock(&cwd.join("node_modules")) else {

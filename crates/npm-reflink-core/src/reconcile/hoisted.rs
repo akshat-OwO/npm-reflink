@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    TreeTrust, bins_in_place, check_plan_supported, is_unchanged, npm_rereads_the_same_tree,
-    touches_bundle, tree_trust,
+    TreeTrust, bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out,
+    npm_rereads_the_same_tree, touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -23,9 +23,18 @@ pub struct Reconcile {
     pub retired_bins: BTreeSet<String>,
     pub relinked: BTreeSet<String>,
     pub rewritten: BTreeSet<String>,
+    pub removed_uncounted: BTreeSet<String>,
+    pub changed_then_removed: BTreeSet<String>,
+    pub installed_bundles_differ: bool,
 }
 
 impl Reconcile {
+    pub fn counted_removed(&self) -> impl Iterator<Item = &String> {
+        self.removed.iter().filter(|loc| {
+            !self.removed_uncounted.contains(*loc) && !self.changed_then_removed.contains(*loc)
+        })
+    }
+
     pub fn materialized(&self) -> BTreeSet<&str> {
         self.added
             .iter()
@@ -127,7 +136,10 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         .iter()
         .map(String::as_str)
         .collect();
-    let mut delta = Reconcile::default();
+    let mut delta = Reconcile {
+        installed_bundles_differ: plan.installed_bundles_differ(old),
+        ..Reconcile::default()
+    };
     for (loc, entry) in old {
         let loc = loc.as_ref();
         if desired.contains_key(loc) || workspace_targets.contains(loc) || orphans.contains(loc) {
@@ -140,6 +152,14 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
             return Err(format!("link `{loc}` is no longer in the tree"));
         }
         delta.removed.insert(loc.to_owned());
+        if let Some(left_out) = plan.left_out_in_tree.get(loc) {
+            let list = if is_unchanged_left_out(cwd, loc, entry, left_out) {
+                &mut delta.removed_uncounted
+            } else {
+                &mut delta.changed_then_removed
+            };
+            list.insert(loc.to_owned());
+        }
     }
     for target in &workspace_targets {
         if !old.contains_key(*target) {

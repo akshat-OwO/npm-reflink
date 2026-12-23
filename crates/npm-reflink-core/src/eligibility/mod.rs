@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod dep_flags;
 mod dev_engines;
+mod edge_order;
 mod engines;
 mod evaluate;
 mod funding;
@@ -17,6 +18,7 @@ mod plan;
 mod platform;
 mod project_dir;
 mod reason;
+mod recompute;
 mod registry;
 
 #[cfg(test)]
@@ -35,7 +37,9 @@ use cli::*;
 pub use config::*;
 use dep_flags::*;
 use dev_engines::*;
+use edge_order::*;
 use engines::*;
+pub(crate) use evaluate::UnpackSkips;
 use evaluate::*;
 pub use funding::FundingCount;
 use funding::*;
@@ -58,7 +62,7 @@ use manifest_sync::*;
 use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
-    DerivedIntegrity, Eligibility, IntegrityFetch, LockfileSave, Plan, PlannedNode,
+    DerivedIntegrity, Eligibility, IntegrityFetch, LeftOutPackage, LockfileSave, Plan, PlannedNode,
     PlannedNodeKind, PrefetchSpec, RegistryManifest,
 };
 pub(crate) use plan::{
@@ -75,11 +79,14 @@ pub(crate) use project_dir::{
 };
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};
+pub(crate) use recompute::RecomputedFields;
+use recompute::*;
 pub(crate) use registry::dist_tarball_fetch_url;
 use registry::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    bundle_synthesis::bundled_lockfile,
     extraneous::BinDirStep,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,

@@ -82,7 +82,9 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
         skipped_bundlers: Default::default(),
+        left_out_in_tree: Default::default(),
         inert: Default::default(),
+        unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),
@@ -96,7 +98,8 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         materialize_bin_edits: BTreeMap::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
-        recomputed_flags: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
     };
@@ -421,4 +424,128 @@ fn rollback_restores_bin_targets_outside_swapped_trees() {
         fs::metadata(&cli).unwrap().permissions().mode() & 0o7777,
         0o644
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn relink_bins_in_guards_resolved_target_of_workspace_symlink_bin() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    struct Unused;
+    impl PackageMaterializer for Unused {
+        fn materialize_package(
+            &self,
+            _entry: &StoreEntry,
+            _dst: &Path,
+            _mutable: bool,
+            _npm_umask: Umask,
+        ) -> io::Result<()> {
+            unreachable!()
+        }
+        fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+            unreachable!()
+        }
+        fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+            unreachable!()
+        }
+        fn stage_swap(
+            &self,
+            _staging: &Path,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+            _touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            unreachable!()
+        }
+        fn stage_remove(
+            &self,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            unreachable!()
+        }
+        fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+            unreachable!()
+        }
+        fn rollback_swap(&self, handle: SwapHandle) -> io::Result<()> {
+            match handle.kind {
+                SwapHandleKind::Created { .. } => fs::remove_file(&handle.target),
+                _ => unreachable!(),
+            }
+        }
+        fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn umask(&self) -> Umask {
+            Umask::new(0o022)
+        }
+    }
+
+    const CRLF: &[u8] = b"#!/usr/bin/env node\r\nconsole.log('sym');\r\n";
+    const FIXED: &[u8] = b"#!/usr/bin/env node\nconsole.log('sym');\r\n";
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let ws = cwd.join("packages/ws");
+    let nm = cwd.join("node_modules");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(nm.join(".bin")).unwrap();
+    std::os::unix::fs::symlink("../packages/ws", nm.join("ws")).unwrap();
+    let tool = cwd.join("tool.js");
+    fs::write(&tool, CRLF).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink("../../tool.js", ws.join("cli.js")).unwrap();
+    let orig_ino = fs::metadata(&tool).unwrap().ino();
+
+    let bin = PlannedBinLink {
+        link_rel_path: "node_modules/.bin/ws-tool".to_owned(),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: "../ws/cli.js".to_owned(),
+        node_path: "node_modules/ws".to_owned(),
+        target_rel_in_pkg: "cli.js".to_owned(),
+        workspace_target: Some("packages/ws".to_owned()),
+        store_target: None,
+    };
+    let mut created = CreatedDirs {
+        dirs: Vec::new(),
+        armed: true,
+    };
+    let m = Unused;
+    let mut tx = PublishTransaction::new(&m, cwd);
+    relink_bins_in(cwd, &[bin], Umask::new(0o022), &mut created, &mut tx).unwrap();
+    assert_eq!(
+        fs::read_link(ws.join("cli.js")).unwrap(),
+        Path::new("../../tool.js")
+    );
+    assert_eq!(fs::read(&tool).unwrap(), FIXED);
+    assert_eq!(
+        fs::metadata(&tool).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    drop(tx);
+    assert_eq!(
+        fs::read_link(ws.join("cli.js")).unwrap(),
+        Path::new("../../tool.js")
+    );
+    assert_eq!(fs::read(&tool).unwrap(), CRLF);
+    assert_eq!(fs::metadata(&tool).unwrap().ino(), orig_ino);
+    assert_eq!(
+        fs::metadata(&tool).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(fs::symlink_metadata(nm.join(".bin/ws-tool")).is_err());
+    for dir in [cwd, &ws, &nm] {
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".npm-reflink-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
 }

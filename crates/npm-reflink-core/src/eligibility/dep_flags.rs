@@ -1,4 +1,5 @@
 use super::*;
+use crate::ideal_tree::{DepFlags, FlagWalk, LazyFlagGraph};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LegacyDepFlags {
@@ -237,131 +238,98 @@ pub(super) fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
     Ok(())
 }
 
-pub(super) fn recompute_dep_flags<'a, S: ReasonSink>(
+#[derive(Default)]
+pub(super) struct GraphFlags<'a> {
+    pub(super) changed: BTreeMap<&'a str, DepFlags>,
+    pub(super) calculated: Option<Vec<DepFlags>>,
+}
+
+pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     sink: &mut S,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
-    raw_edges: &[Vec<RawEdge<'_>>],
-    workspace_paths: &BTreeSet<String>,
-    config: &NpmConfig,
-    cmd: InstallCommand,
-) -> Result<BTreeMap<&'a str, crate::ideal_tree::DepFlags>, IneligibleReason> {
-    use crate::{
-        extraneous::PeerOptionalRule,
-        ideal_tree::{DepFlags, calc_dep_flags, shared_link_targets},
-    };
-
-    let computed = calc_dep_flags(
-        packages,
-        raw_edges,
-        workspace_paths,
-        PeerOptionalRule::Ignored,
-    );
+    graph: &LazyFlagGraph<'g, 'a>,
+    recalculation: &FlagRecalculation<'_>,
+) -> Result<GraphFlags<'a>, IneligibleReason> {
+    let walk = recalculation.walk();
+    if walk != FlagWalk::Queue && recalculation.happens() == Some(false) {
+        return Ok(GraphFlags::default());
+    }
+    let calculated = graph().calc(walk);
     let compared = || {
         packages
             .iter()
-            .zip(&computed)
-            .enumerate()
-            .filter_map(|(i, ((loc, entry), &flags))| {
+            .zip(&calculated)
+            .filter_map(|((loc, entry), &flags)| {
                 let loc = loc.as_ref();
-                (!loc.is_empty() && !entry.link && !entry.in_bundle)
-                    .then_some((i, loc, entry, flags))
+                (!loc.is_empty() && !entry.link && !(entry.in_bundle && flags.extraneous))
+                    .then_some((loc, entry, flags))
             })
     };
-    if compared()
-        .all(|(_, _, entry, flags)| !flags.extraneous && flags == DepFlags::of_entry(entry))
+    if compared().all(|(_, entry, flags)| !flags.extraneous && flags.correction_of(entry).is_none())
     {
-        return Ok(BTreeMap::new());
+        return Ok(GraphFlags {
+            changed: BTreeMap::new(),
+            calculated: Some(calculated),
+        });
     }
-    let recomputes = match cmd {
-        InstallCommand::Install => Some(true),
-        InstallCommand::Ci => config.ci_prunes_extraneous(),
-    };
-    if recomputes == Some(false) {
-        return Ok(BTreeMap::new());
+    if recalculation.happens() == Some(false) {
+        return Ok(GraphFlags::default());
     }
 
-    let rules = config.peer_optional_rules();
-    let counted = (!rules.contains(&PeerOptionalRule::Ignored)).then(|| {
-        calc_dep_flags(
-            packages,
-            raw_edges,
-            workspace_paths,
-            PeerOptionalRule::Counts,
-        )
-    });
     let mut changed: BTreeMap<&'a str, DepFlags> = BTreeMap::new();
-    for (i, loc, entry, flags) in compared() {
-        let extraneous = counted
-            .as_ref()
-            .map_or(flags.extraneous, |run| run[i].extraneous);
-        if extraneous {
+    for (loc, entry, flags) in compared() {
+        if flags.extraneous {
             sink.report(IneligibleReason::ExtraneousPackage {
                 path: loc.to_owned(),
                 detail: "nothing depends on this entry, so npm prunes it although the lockfile \
                          doesn't mark it extraneous"
                     .to_owned(),
             })?;
-            continue;
-        }
-        let flags = DepFlags {
-            extraneous: false,
-            ..flags
-        };
-        if flags != DepFlags::of_entry(entry) {
-            changed.insert(loc, flags);
+        } else if let Some(written) = flags.correction_of(entry) {
+            changed.insert(loc, written);
         }
     }
-    let Some((&loc, &computed)) = changed.iter().next() else {
-        return Ok(changed);
-    };
-    let show = |f: DepFlags| {
-        let set: Vec<&str> = [
-            (f.dev, "dev"),
-            (f.optional, "optional"),
-            (f.dev_optional && !f.dev && !f.optional, "devOptional"),
-            (f.peer, "peer"),
-        ]
-        .into_iter()
-        .filter_map(|(on, name)| on.then_some(name))
-        .collect();
-        if set.is_empty() {
-            "no flags".to_owned()
-        } else {
-            format!("`{}`", set.join("`, `"))
-        }
-    };
-    let what = format!(
-        "npm computes {} where the lockfile records {}",
-        show(computed),
-        show(DepFlags::of_entry(&packages[loc]))
-    );
-    let shared = shared_link_targets(packages);
-    let blocker = if recomputes.is_none() {
-        Some(
-            "npm's version is unknown: `npm ci` keeps the lockfile's flags before npm 11.11.1 \
-             and recomputes them since",
-        )
-    } else if cmd == InstallCommand::Install {
-        Some("`npm install` saves `package-lock.json` with them")
-    } else if changed.keys().any(|loc| shared.contains(loc)) {
-        Some("more than one link points at a changed entry")
-    } else {
-        None
-    };
-    if let Some(blocker) = blocker {
+    if let Some((&loc, &computed)) = changed.iter().next()
+        && let Some(blocker) = recalculation.blocker(packages, &changed)
+    {
+        let detail = format!(
+            "npm computes {} where the lockfile records {}, and {blocker}",
+            shown(computed),
+            shown(DepFlags::of_entry(&packages[loc]))
+        );
         sink.report(IneligibleReason::DependencyFlags {
             path: loc.to_owned(),
-            detail: format!("{what}, and {blocker}"),
+            detail,
         })?;
-        return Ok(BTreeMap::new());
+        return Ok(GraphFlags::default());
     }
-    Ok(changed)
+    Ok(GraphFlags {
+        changed,
+        calculated: Some(calculated),
+    })
+}
+
+fn shown(flags: DepFlags) -> String {
+    let set: Vec<&str> = [
+        (flags.dev, "dev"),
+        (flags.optional, "optional"),
+        (flags.dev_optional, "devOptional"),
+        (flags.peer, "peer"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    if set.is_empty() {
+        "no flags".to_owned()
+    } else {
+        format!("`{}`", set.join("`, `"))
+    }
 }
 
 pub(super) fn with_dep_flags<'a>(
     lockfile: &Lockfile<'a>,
     packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
-    flags: &BTreeMap<&str, crate::ideal_tree::DepFlags>,
+    flags: &BTreeMap<&str, DepFlags>,
 ) -> Lockfile<'a> {
     Lockfile {
         name: lockfile.name.clone(),

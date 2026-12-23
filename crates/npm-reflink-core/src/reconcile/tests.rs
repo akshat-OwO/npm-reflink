@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind},
+    eligibility::{InstallCommand, LeftOutPackage, Plan, PlannedNode, PlannedNodeKind},
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, is_tree_up_to_date},
     lockfile::{Lockfile, Manifest, ProjectManifests},
 };
@@ -144,7 +144,9 @@ mod linked {
             omitted: Default::default(),
             skipped_parent_dirs: Default::default(),
             skipped_bundlers: Default::default(),
+            left_out_in_tree: Default::default(),
             inert: Default::default(),
+            unpack_skips: Default::default(),
             deprecations: BTreeMap::new(),
             funding: crate::eligibility::FundingCount::default(),
             engine_warnings: Vec::new(),
@@ -158,7 +160,8 @@ mod linked {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             workspace_link_bins: BTreeMap::new(),
-            recomputed_flags: BTreeMap::new(),
+            saves_lockfile: false,
+            recomputed: Default::default(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
         }
@@ -322,6 +325,62 @@ mod linked {
     }
 
     #[test]
+    fn packages_npm_leaves_out_but_keeps_in_its_tree_do_not_count_as_removed() {
+        const GONE: &str = "node_modules/gone";
+        let left_out = |version: &str, bin: &str| LeftOutPackage {
+            version: Some(version.to_owned()),
+            integrity: Some("sha512-AAAA".to_owned()),
+            resolved: None,
+            bins: vec![bin.to_owned()],
+        };
+        for (case, in_tree, counted_removed, changed_then_removed) in [
+            ("not in npm's tree", None, &[GONE][..], &[][..]),
+            ("same version", Some(left_out("1.0.0", "gone")), &[], &[]),
+            (
+                "other version",
+                Some(left_out("2.0.0", "gone")),
+                &[],
+                &[GONE],
+            ),
+            (
+                "missing bin",
+                Some(left_out("1.0.0", "unlinked")),
+                &[],
+                &[GONE],
+            ),
+        ] {
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
+            let dir = tmp.path();
+            write_package(dir, GONE);
+            write_link(dir, "node_modules/.bin/gone", "node_modules/gone/cli.js");
+            let hidden = serde_json::json!({
+                "name": "p",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": { GONE: { "version": "1.0.0", "integrity": "sha512-AAAA" } },
+            });
+            fs::write(dir.join(HIDDEN_LOCKFILE_REL), hidden.to_string()).unwrap();
+            let mut hoisted = plan();
+            hoisted.install_strategy = InstallStrategy::Hoisted;
+            hoisted.linked = None;
+            hoisted.nodes = Vec::new();
+            hoisted.left_out_in_tree = in_tree
+                .map(|package| (GONE.to_owned(), package))
+                .into_iter()
+                .collect();
+            let delta = plan_reconcile(dir, &hoisted).unwrap();
+            assert_eq!(delta.removed, strings(&[GONE]), "{case}");
+            let counted: BTreeSet<String> = delta.counted_removed().cloned().collect();
+            assert_eq!(counted, strings(counted_removed), "{case}");
+            assert_eq!(
+                delta.changed_then_removed,
+                strings(changed_then_removed),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn an_absent_skipped_bundler_changes_packages_whose_bin_an_update_moves() {
         const SKIPPED: &str = "node_modules/skipped";
         let shares_tool = "node_modules/shares-tool";
@@ -400,8 +459,6 @@ mod linked {
                 path,
                 PlannedNodeKind::Bundled {
                     bundler: BUNDLER.to_owned(),
-                    resolved: None,
-                    integrity: None,
                 },
                 &[],
             )

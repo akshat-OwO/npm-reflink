@@ -57,23 +57,54 @@ pub(super) fn validate_relink(bin: &PlannedBinLink) -> Result<(), BinLinksError>
     Ok(())
 }
 
+type TreesAfterSwap = BTreeMap<PathBuf, Option<PathBuf>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Staging<'a> {
+    pub(super) cwd: &'a Path,
+    pub(super) staged_nm_roots: &'a BTreeMap<String, PathBuf>,
+    pub(super) workspaces: &'a [&'a str],
+}
+
+impl Staging<'_> {
+    fn trees_after_swap(&self) -> io::Result<TreesAfterSwap> {
+        let mut trees = BTreeMap::new();
+        let removed = self
+            .workspaces
+            .iter()
+            .map(|workspace| (format!("{workspace}/node_modules"), None));
+        let staged = self
+            .staged_nm_roots
+            .iter()
+            .map(|(nm_rel, staged)| (nm_rel.clone(), Some(staged.clone())));
+        for (nm_rel, staged) in removed.chain(staged) {
+            let live = join_posix(self.cwd, &nm_rel);
+            let (Some(parent), Some(name)) = (live.parent(), live.file_name()) else {
+                continue;
+            };
+            if let Some(parent) = found(fs::canonicalize(parent))? {
+                trees.insert(parent.join(name), staged);
+            }
+        }
+        Ok(trees)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct TargetCache {
+pub(super) struct TargetCache<'a> {
+    staging: Option<Staging<'a>>,
+    after_swap: Option<TreesAfterSwap>,
     resolved_targets: BTreeMap<PathBuf, Option<PathBuf>>,
     canonical_roots: BTreeMap<PathBuf, PathBuf>,
     fixed_targets: BTreeSet<PathBuf>,
 }
 
-impl TargetCache {
-    pub(super) fn bin_target_exists(
-        &mut self,
-        pkg_root: &Path,
-        target_abs: &Path,
-        bin: &PlannedBinLink,
-    ) -> Result<bool, BinLinksError> {
-        Ok(self
-            .existing_bin_target(pkg_root, target_abs, bin)?
-            .is_some())
+impl<'a> TargetCache<'a> {
+    pub(super) fn before_swap(staging: Staging<'a>) -> Self {
+        Self {
+            staging: Some(staging),
+            ..Self::default()
+        }
     }
 
     pub(super) fn existing_bin_target(
@@ -82,26 +113,22 @@ impl TargetCache {
         target_abs: &Path,
         bin: &PlannedBinLink,
     ) -> Result<Option<PathBuf>, BinLinksError> {
+        if bin.workspace_target.is_some() {
+            return self.local_link_target(pkg_root, target_abs, bin);
+        }
         let Some(canonical_target) = self.resolved_target(target_abs)? else {
             return Ok(None);
         };
         let canonical_pkg = self.canonical_root(pkg_root)?;
         if !canonical_target.starts_with(&canonical_pkg) {
-            return Err(BinLinksError::UnsafeTarget {
-                package: bin.node_path.clone(),
-                bin_name: bin
-                    .link_rel_path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-                target: bin.target_rel_in_pkg.clone(),
-                reason: format!(
+            return Err(unsafe_target(
+                bin,
+                format!(
                     "resolved target `{}` escapes package root `{}`",
                     canonical_target.display(),
                     canonical_pkg.display()
                 ),
-            });
+            ));
         }
         Ok(Some(canonical_target))
     }
@@ -117,6 +144,47 @@ impl TargetCache {
         fix_bin_target(target_abs, umask)?;
         self.fixed_targets.insert(target_abs.to_path_buf());
         Ok(())
+    }
+
+    fn local_link_target(
+        &mut self,
+        pkg_root: &Path,
+        target_abs: &Path,
+        bin: &PlannedBinLink,
+    ) -> Result<Option<PathBuf>, BinLinksError> {
+        let resolved = self.resolved_target(target_abs)?;
+        let Some(staging) = self.staging else {
+            return Ok(resolved);
+        };
+        if let Some(canonical_target) = &resolved
+            && !is_inside_node_modules(&bin.target_rel_in_pkg)
+            && *canonical_target
+                == join_posix(&self.canonical_root(pkg_root)?, &bin.target_rel_in_pkg)
+        {
+            return Ok(resolved);
+        }
+        let io_error = |source| BinLinksError::Io {
+            operation: "resolve_after_swap",
+            path: target_abs.to_path_buf(),
+            source,
+        };
+        let trees = match self.after_swap.take() {
+            Some(trees) => trees,
+            None => staging.trees_after_swap().map_err(io_error)?,
+        };
+        let target =
+            resolve_after_swap(self.after_swap.insert(trees), target_abs).map_err(io_error)?;
+        if target.is_none()
+            && found(fs::symlink_metadata(target_abs))
+                .map_err(io_error)?
+                .is_some_and(|meta| meta.is_symlink())
+        {
+            return Err(unsafe_target(
+                bin,
+                "the link leads to a file that the install does not have".to_owned(),
+            ));
+        }
+        Ok(target)
     }
 
     fn resolved_target(&mut self, target_abs: &Path) -> Result<Option<PathBuf>, BinLinksError> {
@@ -164,6 +232,71 @@ fn resolve_existing_target(target_abs: &Path) -> Result<Option<PathBuf>, BinLink
             path: target_abs.to_path_buf(),
             source,
         }),
+    }
+}
+
+fn resolve_after_swap(
+    after_swap: &TreesAfterSwap,
+    target_abs: &Path,
+) -> io::Result<Option<PathBuf>> {
+    const MAX_SYMLINKS: usize = 40;
+
+    let parts_of = |path: &Path| -> Vec<OsString> {
+        path.components()
+            .rev()
+            .map(|part| part.as_os_str().to_owned())
+            .collect()
+    };
+    let mut pending = parts_of(target_abs);
+    let mut resolved = PathBuf::new();
+    let mut followed = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(part);
+        if let Some(staged_root) = after_swap.get(&resolved) {
+            let Some(staged_root) = staged_root else {
+                return Ok(None);
+            };
+            resolved.clone_from(staged_root);
+            continue;
+        }
+        let Some(meta) = found(fs::symlink_metadata(&resolved))? else {
+            return Ok(None);
+        };
+        if meta.is_symlink() {
+            followed += 1;
+            if followed > MAX_SYMLINKS {
+                return Err(io::Error::other("too many symlinks"));
+            }
+            pending.extend(parts_of(&fs::read_link(&resolved)?));
+            resolved.pop();
+        }
+    }
+    found(fs::canonicalize(&resolved))
+}
+
+fn unsafe_target(bin: &PlannedBinLink, reason: String) -> BinLinksError {
+    BinLinksError::UnsafeTarget {
+        package: bin.node_path.clone(),
+        bin_name: bin
+            .link_rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+        target: bin.target_rel_in_pkg.clone(),
+        reason,
+    }
+}
+
+fn found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 

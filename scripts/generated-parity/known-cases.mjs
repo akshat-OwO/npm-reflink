@@ -19,36 +19,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 leaves out `c`, because only the skipped `b` needs it: `a` has its own copy. npm-reflink
-    // installs `c`. The first step puts it in the Package Store.
-    known: 250,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { c: '1.0.0' }, bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
-      b: { '1.0.0': { os: ['win32'], dependencies: { c: '1.0.0' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '1.0.0' }, optionalDependencies: { b: '1.0.0' } }) },
-    steps: [
-      step('ci'),
-      step('install', set('dependencies', 'c', null), { remove: 'node_modules' }, { remove: 'package-lock.json' }),
-    ],
-  },
-  {
-    // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
-    // and `c`. npm-reflink also puts it on `d`, which `c` bundles, in package-lock.json.
-    known: 254,
-    npm: [10, 11, 12],
-    packages: {
-      a: { '1.0.0': { peerDependencies: { b: '^1.0.0' } } },
-      b: { '1.0.0': { dependencies: { c: '1.0.0' } } },
-      c: { '1.0.0': { dependencies: { d: '1.0.0' }, bundleDependencies: ['d'], $bundled: { d: '1.0.0' } } },
-      d: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
-    steps: [step('install'), step('install', set('dependencies', 'b', null))],
-  },
-  {
     // `b` is no longer only a dev dependency. The Hidden Lockfile keeps `"dev": true` on it.
     known: 'old flags in the Hidden Lockfile',
     npm: [10, 11, 12],
@@ -113,14 +83,6 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
     steps: [step('install'), step('install', set('dependencies', 'b', null))],
-  },
-  {
-    // `a` 2.0.0 is for another platform. npm 10 says "changed 1 package", npm-reflink "removed 1".
-    known: 'summary of an update npm 10 skips',
-    npm: [10],
-    packages: { a: { '1.0.0': {}, '2.0.0': { os: ['win32'] } } },
-    files: { 'package.json': manifest({ optionalDependencies: { a: '1.0.0' } }) },
-    steps: [step('ci'), step('install', set('optionalDependencies', 'a', '2.0.0'))],
   },
   {
     // npm prints "tarball data for ws-d seems to be corrupted" before it says that `@one/kappa` is

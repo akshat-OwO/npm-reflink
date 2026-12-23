@@ -43,7 +43,7 @@ use crate::{
         read_verified_content_status, sha1_content_path,
     },
     lockfile::{BinField, normalize_bin_field},
-    store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR},
+    store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store},
 };
 
 pub const MEMO_DIR_NAME: &str = "integrity";

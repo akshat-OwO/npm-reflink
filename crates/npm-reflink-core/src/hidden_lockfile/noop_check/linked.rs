@@ -6,8 +6,8 @@ use std::{
 };
 
 use super::{
-    ExpectedEntry, has_any_non_dot_entry, is_empty_tree_up_to_date, mtime_not_newer,
-    raw_bin_diff_paths_exist, verify_nm_dir_entries, workspace_entries_current,
+    ExpectedEntry, HiddenEntries, has_any_non_dot_entry, is_empty_tree_up_to_date, mtime_not_newer,
+    raw_bin_diff_paths_exist, verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
@@ -21,7 +21,7 @@ pub(super) fn is_linked_tree_up_to_date(
     plan: &Plan,
     linked: &crate::linked::LinkedPlanMeta,
     manifests: &ProjectManifests<'_>,
-    entries_current: &mut bool,
+    entries: &mut HiddenEntries,
 ) -> bool {
     if plan.nodes.is_empty() && linked.workspaces.is_empty() {
         return is_empty_tree_up_to_date(cwd, manifests);
@@ -241,7 +241,7 @@ pub(super) fn is_linked_tree_up_to_date(
         return false;
     }
 
-    *entries_current = workspace_entries_current(&hidden, plan);
+    *entries = HiddenEntries::new(&hidden, plan, false);
     true
 }
 
