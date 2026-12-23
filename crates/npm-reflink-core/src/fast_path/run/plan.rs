@@ -353,16 +353,16 @@ pub(super) fn noop_or_in_place(
             match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
                 Ok((delta, lock)) => {
                     let mut full = ctx.plan.clone();
-                    if delta.keeps_bundles(&full) {
+                    let keep = delta.staged();
+                    if delta.keeps_bundles(&full, &keep) {
                         full.use_installed_bundles(
                             &opts.cwd,
                             &ctx.lockfile_raw,
                             &ctx.manifests,
-                            Some(&delta.staged()),
+                            Some(&keep),
                         )
                         .map_err(FastPathError::InstalledBundles)?;
                     }
-                    let keep = delta.staged();
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
