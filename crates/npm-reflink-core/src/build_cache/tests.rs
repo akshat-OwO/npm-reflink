@@ -692,3 +692,15 @@ fn dev_optional_is_normalized_when_dev_or_optional_is_set() {
     let c_opt = by_loc["node_modules/opt-pkg"];
     assert!(!c_opt.key.dev_optional && c_opt.key.optional);
 }
+
+#[test]
+fn the_key_secret_is_created_by_one_thread_per_store() {
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
+    let store = Store::new(dir.path());
+    let creating = secret::start_creating_secret(&store).unwrap();
+    assert!(secret::start_creating_secret(&store.clone()).is_none());
+    let saved_with = secret::secret_or_create(&store).unwrap();
+    creating.join().unwrap();
+    let kept = GitMemo::new(store.root()).secret().unwrap();
+    assert_eq!(kept, Some(saved_with));
+}

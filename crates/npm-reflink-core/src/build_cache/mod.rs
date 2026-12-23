@@ -4,6 +4,7 @@ mod ingest;
 mod key;
 mod links;
 mod restore;
+pub(crate) mod secret;
 
 use std::{
     borrow::Cow,
@@ -12,7 +13,6 @@ use std::{
     fs,
     io::{self, BufRead as _},
     path::{Path, PathBuf},
-    thread,
 };
 
 pub use candidates::plan_build_candidates;

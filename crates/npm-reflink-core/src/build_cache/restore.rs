@@ -1,6 +1,7 @@
 use super::{
     adopt::{adopt, lost_a_link},
     links::PlannedLinks,
+    secret::start_creating_secret,
     *,
 };
 
@@ -73,10 +74,6 @@ pub struct BuildRestore<'a> {
     pub npm_umask: Umask,
 }
 
-fn create_secret_while_the_script_runs(memo: GitMemo) {
-    let _ = thread::Builder::new().spawn(move || memo.secret_or_create());
-}
-
 pub fn extract_built(
     store: &Store,
     materializer: &dyn PackageMaterializer,
@@ -90,12 +87,11 @@ pub fn extract_built(
         staging,
         npm_umask,
     } = *restore;
-    let memo = GitMemo::new(store.root());
-    let secret = memo
+    let secret = GitMemo::new(store.root())
         .secret()
         .map_err(io_err("read the key secret of", store.root()))?;
     let Some(secret) = secret else {
-        create_secret_while_the_script_runs(memo);
+        start_creating_secret(store);
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let id = key.entry_integrity(&secret);

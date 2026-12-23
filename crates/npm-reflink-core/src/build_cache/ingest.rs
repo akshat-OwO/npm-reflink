@@ -1,5 +1,6 @@
 use super::{
     links::{RecordedLink, check_dependencies_unchanged, find_links, record_links},
+    secret::secret_or_create,
     *,
 };
 
@@ -30,9 +31,8 @@ pub fn ingest_built(
         Ok(links) => links,
         Err(reason) => return Ok(BuildIngestOutcome::Skipped(reason)),
     };
-    let secret = GitMemo::new(store.root())
-        .secret_or_create()
-        .map_err(io_err("create the key secret of", store.root()))?;
+    let secret =
+        secret_or_create(store).map_err(io_err("create the key secret of", store.root()))?;
     let id = if dependencies.is_empty() {
         key.entry_integrity(&secret)
     } else {
