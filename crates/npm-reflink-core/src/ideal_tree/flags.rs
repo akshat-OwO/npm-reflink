@@ -235,6 +235,21 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         flags
     }
 
+    pub(crate) fn calc_before_and_after_workspaces(&mut self, walk: FlagWalk) -> Vec<DepFlags> {
+        let Some(root) = self.root else {
+            return self.calc(walk);
+        };
+        let with_workspaces =
+            std::mem::replace(&mut self.root_edges, self.raw_edges[root].to_vec());
+        let mut flags = self.calc(walk);
+        self.root_edges = with_workspaces;
+        for (at, flags) in flags.iter_mut().enumerate() {
+            flags.extraneous = at != root;
+        }
+        self.unset_from(root, &mut flags, walk);
+        flags
+    }
+
     pub(crate) fn calc_recorded(&self, walk: FlagWalk) -> Vec<DepFlags> {
         let mut flags = self.recorded(walk);
         if let Some(root) = self.root {
