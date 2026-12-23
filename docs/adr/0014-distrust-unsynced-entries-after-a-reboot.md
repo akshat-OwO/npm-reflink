@@ -26,7 +26,8 @@ While a mark of another boot is left, each entry added in the new boot is noted 
 ## Nothing waits without an end
 
 - **An install never waits for the check.** The check looks at the Store Lock without holding it for any work.
-- **An install waits at most 2 seconds, once, for the lock on `vouched-<boot id>`.** Holders keep it for a few file operations and never while they compare contents. If it still isn't free, for example because the holder was suspended, the install uses the store as v0.6.0 did until it ends.
+- **An install waits at most 2 seconds, once, for the lock on `vouched-<boot id>`.** Holders keep it for a few file operations and never while they compare contents. If it still isn't free, for example because the holder was suspended, the install uses the store as v0.6.0 did until it ends. It still compares an entry whose record has hashes, which needs no lock, and doesn't use one that differs. It doesn't set that entry aside either, because another process may be replacing it.
+- **Nothing waits for `check-entries`**, which now lives for at least 60 seconds after an install that adds packages. It has its own process group and none of npm's open files. If something ends it early, such as the end of a container or a CI job, the mark stays.
 
 ## What it relies on
 
@@ -39,16 +40,16 @@ If the rename of an entry survives a power loss, so does the mark created before
 
 ## Which boot is it
 
-- **Linux:** `/proc/sys/kernel/random/boot_id`. Containers see the id of the host's kernel.
+- **Linux:** `/proc/sys/kernel/random/boot_id`. A Docker container sees the id of the host's kernel. systemd-nspawn and LXC mount a file with an id of their own over it, which changes with every start of the container. That file isn't on procfs, so npm-reflink recognizes it and treats the boot as unknown.
 - **macOS:** `kern.bootsessionuuid`.
-- **Unknown**, for example on Linux without `/proc`: installs use every entry, as before this change. They can't tell a reboot from the next install, so any check would slow every install, not only the first one after a reboot. The mark is then `boot-unknown`. Entries are still synced, and a process that knows its boot distrusts what such a mark left behind.
+- **Unknown**, in such a container or on Linux without `/proc`: installs use every entry, as before this change. They can't tell a reboot from the next install, so any check would slow every install, not only the first one after a reboot. The mark is then `boot-unknown`, and entries are still synced. If the host uses the same store, it can't tell a reboot from the container's marks either, so the store counts as shared, see below.
 
 ## When a mark of another boot doesn't count
 
 A check that isn't after a reboot of this machine would only make installs slower, again and again. So a mark counts only where npm-reflink can tell a reboot. Everywhere else installs use the store as v0.6.0 did.
 
 - **A copied store.** A CI cache saves the store when the job ends, often before the sync, so the restored store holds a mark. The archive was read from memory, not from a disk that lost data. The mark therefore contains its own inode number and creation time, and on Btrfs the id of its subvolume, so that a snapshot counts as a copy too. If they don't match the file, it's a copy. Comparing the creation time with the mtime isn't enough: macOS moves the creation time back when a tool restores an older mtime. A mark whose contents were lost can't be told from a copy of one, so it counts.
-- **A store that another machine may use**, on a network drive or in a folder shared with a virtual machine. The other machine has another boot id although nothing rebooted, and setting an entry aside could take it from an install there. A store counts as shared if it's on any filesystem but ext4, XFS, Btrfs, tmpfs or APFS. A process that sees such a filesystem leaves `v2/sync/maybe-shared`, because the machine that has the disk sees a local one. That file stays until someone deletes it.
+- **A store that another machine may use**, on a network drive or in a folder shared with a virtual machine, or that a process with an unknown boot uses. The other machine has another boot id although nothing rebooted, and setting an entry aside could take it from an install there. A store counts as shared if it's on any filesystem but ext4, XFS, Btrfs, tmpfs or APFS. A process that sees such a filesystem, or no boot id, leaves `v2/sync/maybe-shared`, because the machine that has the disk sees nothing unusual. That file counts whatever it contains: the other machine can see different inode numbers and creation times, so a file it wrote would look like a copy. It stays until someone deletes it, so one install in such a container turns the check off for good, and a copied store keeps it off too. That is the safe side: the store then works as in v0.6.0.
 - **A container's own filesystem** (overlayfs). `RUN npm ci` ends before the sync, so the image keeps the mark. On the machine that built the image, the layer is the original and not a copy, and what a container confirms is gone with the container. After a reboot, every new container would check again. npm-reflink can't tell that layer from the container's own files, so it doesn't distrust entries on overlayfs. It still syncs them. A store in a volume is on the volume's filesystem and is protected.
 - **A filesystem without creation times.** Entries can't be identified, so `confirmed` could never name one.
 - **A store this user can't write to.** Nothing could be set aside or confirmed, so the check would come back with every install.
