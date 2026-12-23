@@ -54,6 +54,8 @@ A check only needs a hash when a file's mtime differs from the record. That is r
 - If an mtime differs, the check unpacks the tarball and compares contents, as for an entry from an older build. It then files a record with hashes and the new mtimes, so this happens once.
 - If the tarball is gone, the entry counts as damaged and is fetched again. Recording what is on the disk could turn damage into the truth. The warning says that the contents can't be verified, not that they changed.
 
+Run [51259369432](https://github.com/akshat-OwO/npm-reflink/actions/runs/51259369432) timed the version without hashes (`1b3f39f`) the same way, against main (`d0180e5`). The first install into an empty store wasn't measurably slower: `vscode` −71 ms (−181 to 38, 49 rounds), `gutenberg` +35 ms (−53 to 91, 33 rounds). It used no more CPU time on `vscode` and 95 ms more on `gutenberg` (55 to 125, 0.5%).
+
 What this can't do:
 
 - It doesn't see contents that changed while size and mtime stayed the same. With hashes the check didn't either, because it doesn't read a file whose mtime matches.
@@ -119,7 +121,7 @@ So the check stays out of the way of installs:
 
 - **It waits for a quiet store.** It starts once every npm that owes a check has exited, nothing holds the Store Lock, and no install has used the store for 5 s. The 5 s are chosen, not measured: long enough for a script that runs `npm ci` in one folder after another.
 - **It gives way.** An install that takes the Store Lock sets the mtime of `store.lock`, at most once a second. That write is best effort, so a read-only store installs as before. A running check looks at the mtime at least every 5 ms of work: between files, and between chunks of a file it hashes or unpacks. When it changed, the check stops where it is until the store is quiet again. It doesn't stop while it replaces a damaged entry, because an install would find that entry missing.
-- **One process waits.** It holds `v2/check.lock`. A process that finds the lock taken exits, and the holder works off every list in `v2/pending-checks/`. It exits when the store is deleted.
+- **One process waits.** It holds `v2/check.lock`. A process that finds the lock taken exits, and the holder works off every list in `v2/pending-checks/`. It exits when the store is deleted ([below](#deleting-the-store-during-a-check)).
 - **The lists stay small.** Each check process first merges them into one that names every entry once, with the last install that used it and the npm caches of the earlier ones, and drops entries `gc` has removed. So the merged list is never longer than the store has entries. If no check process lives long enough to merge, as on a machine that only runs short containers on a shared store, an install that finds 100 files there deletes the oldest until 50 are left. What those owed is forgotten until an install uses the entries again.
 - **Containers that share a store** see their own process ids, so a list names npm's PID namespace too. The check doesn't wait for an npm of another namespace to exit, only for the store to be quiet.
 - **Nothing owed is forgotten.** A pending file is removed only after its last entry was checked. If the machine shuts down or a container ends first, the next install that uses a Store Entry starts a check that finishes it, and entries already checked are skipped. Entries checked longest ago come first, so checks that are always cut short still get through all of them. A list that can't be read is deleted.
@@ -131,6 +133,29 @@ What this costs:
 - More installs can use a damaged entry before it is replaced: every install until the store has been quiet for 5 s, or for 10 minutes in a row of installs without a pause.
 
 **This leaves the first install uncovered.** An install that uses a damaged entry installs the damage, where plain npm would have recovered. Only the installs after its check get a sound copy. [Checking Store Entries](../how-it-works.md#checking-store-entries) lists this and the other gaps.
+
+### Deleting the store during a check
+
+A user or a script can delete the store at any time, without a lock. `rm` lists a folder, deletes what it listed and then removes the folder, so a name added in between makes it fail with `Directory not empty`. The `Benchmark` workflow found this: it deletes the store of its recording run right after the install. A check also sealed the entries it looked up, which undid the user's `chmod` and made `rm` fail with `Permission denied`.
+
+So a check looks for signs of a deletion before every write, and at least every 5 ms of work. It ends at the first one and leaves its list for the next check:
+
+- `check.lock` or `store.lock` is gone, or a folder in `v2`, a shard folder of the entries or a shard folder of the records. npm-reflink never removes any of these.
+- The entry it works on was sealed and became writable within the last minute. That is the `chmod` a user needs before `rm`.
+- A damaged entry loses more paths within 0.1 s. A half-deleted entry looks damaged, so a check looks twice before it replaces one.
+
+It also adds as few names as it can:
+
+- It creates only the last missing folder of a path, so it can't bring back a deleted store.
+- It creates the folders under `v2/records` when it starts, before it waits, and moves the record log into `v2/records`. During a deletion, `v2` itself is the folder with the longest time between listing and removal.
+- It looks at the Store Lock without creating the file.
+- When it sees a deletion, it takes back the records and folders it added within the last second. `rm` is usually still busy with other folders then, so it finds them gone.
+
+LOOPRESULTS
+
+**A small window is left.** `rm` can list a folder just after the check looked for signs and just before it writes there. Closing it would take a lock that `rm` doesn't know about. `rm` then fails once, and a second `rm` succeeds, because the check has ended. The user docs say so, and the scripts here that delete a store retry.
+
+`gc` is safe: it deletes only entries it has renamed, and a check adds nothing to those. `disable` doesn't touch the store, and `reap-trash` deletes only from `v2/trash`, where a check writes nothing.
 
 ## Entries from older builds
 

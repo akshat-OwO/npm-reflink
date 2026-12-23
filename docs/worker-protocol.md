@@ -146,7 +146,7 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 
 - The file's first line is a JSON array of installs: the project, npm's `_cacache` directory, npm's process id and PID namespace, when the install started and finished, and since when its check is owed. The other lines list the Store Entries they used, one `<index of the install> <directory under v2> <sha512 sri> [<sha1 sri>]` each. The SHA-1 is the lockfile's, under which npm's cache may hold the tarball.
 - The command takes `<store>/v2/check.lock`, or exits if another process holds it. The holder waits until each listed npm has exited, for up to an hour, and the store is quiet. It merges all files into `merged`, renames that to `checking` while it works, and deletes it afterwards.
-- Before it checks anything, it files the records in `<store>/v2/new-records` in `<store>/v2/records`. It renames the file to `new-records.filing` first, so installs can start a new one. A record that was cut off is skipped.
+- Before it checks anything, it files the records in `<store>/v2/new-records` in `<store>/v2/records`. It moves the file to `v2/records/filing` first, so installs can start a new one. A record that was cut off is skipped.
 - If one of the install's entries was repaired since the install started, the check drops every Built Store Entry.
 
 What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notices` with the project. The next install that opens the store takes the notices and prints them. Both files hold one JSON object per line.

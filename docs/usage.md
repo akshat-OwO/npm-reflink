@@ -101,6 +101,16 @@ It refuses projects with workspaces or `file:` and `link:` dependencies, because
 - `--older-than` takes a number and a unit: `s`, `m`, `h`, `d`, or `w`. `--older-than 0s` skips the grace period.
 - If an install is using the store, `gc` deletes nothing and reports that the store is busy.
 
+### Delete the store
+
+On Linux the packages in the store are read-only folders, so make them writable first:
+
+```sh
+chmod -R u+w ~/.npm-reflink && rm -rf ~/.npm-reflink
+```
+
+After an install, npm-reflink [checks the store](#damaged-packages-in-the-store) in the background. The check stops when it sees that the store is being deleted. If it writes a file at the moment `rm` empties that folder, `rm` ends with `Directory not empty`. Run the command again: the check has stopped by then. In a script that deletes the store right after an install, retry the deletion.
+
 ## Damaged packages in the store
 
 npm-reflink checks the packages an install took from the Package Store in the background, once no install has used the store for 5 seconds. If a file is missing, extra, truncated or edited, it throws that copy away and builds the package again from npm's cache, or the next install downloads it. The next install says so, as npm does for a corrupted tarball in its own cache:
