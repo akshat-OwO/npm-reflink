@@ -60,6 +60,14 @@ pub enum StoreError {
         source: io::Error,
     },
 
+    #[error("failed to record the contents of Store Entry `{integrity}` at `{path}`: {source}")]
+    Record {
+        integrity: Integrity,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("failed to publish staged `{staging}` to `{target}` for `{integrity}`: {source}")]
     Publish {
         integrity: Integrity,

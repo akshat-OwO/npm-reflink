@@ -6,15 +6,15 @@ use npm_reflink_testing::TempDir;
 use super::*;
 use crate::store::STAGING_PREFIX;
 
-struct TestEnv {
+pub(super) struct TestEnv {
     store_temp: TempDir,
     _cache_temp: TempDir,
-    store: Store,
-    bridge: CacacheBridge,
+    pub(super) store: Store,
+    pub(super) bridge: CacacheBridge,
 }
 
 impl TestEnv {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let store_temp = TempDir::new().unwrap();
         let _cache_temp = TempDir::new().unwrap();
         let store = Store::new(store_temp.path());
@@ -27,7 +27,7 @@ impl TestEnv {
         }
     }
 
-    fn put_blob(&self, bytes: &[u8]) -> Integrity {
+    pub(super) fn put_blob(&self, bytes: &[u8]) -> Integrity {
         let digest: [u8; 64] = Sha512::digest(bytes).into();
         let integrity = Integrity::from_sha512_bytes(digest);
         self.put_blob_at(&integrity, bytes);
@@ -47,7 +47,7 @@ impl Drop for TestEnv {
     }
 }
 
-fn make_writable_recursive(path: &Path) -> io::Result<()> {
+pub(super) fn make_writable_recursive(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return Ok(()),
@@ -86,7 +86,7 @@ fn staging_leftovers(store: &Store) -> Vec<PathBuf> {
         .collect()
 }
 
-fn append_raw_tar_entry(
+pub(super) fn append_raw_tar_entry(
     tar_buf: &mut Vec<u8>,
     path: &str,
     entry_type: EntryType,
@@ -126,7 +126,7 @@ fn append_raw_tar_entry(
     tar_buf.extend(std::iter::repeat_n(0u8, pad));
 }
 
-fn finish_tar_gz(mut tar_buf: Vec<u8>) -> Vec<u8> {
+pub(super) fn finish_tar_gz(mut tar_buf: Vec<u8>) -> Vec<u8> {
     tar_buf.extend(std::iter::repeat_n(0u8, 1024));
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
     enc.write_all(&tar_buf).unwrap();
@@ -649,10 +649,10 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     let ok_integrity = env.put_blob(&ok_tgz);
     let blob_path = env.bridge.content_path(&ok_integrity);
     let file = fs::File::open(&blob_path).unwrap();
-    let entry = env
-        .bridge
-        .ingest_verified_stream(ok_integrity, file, ok_tgz.len() as u64, &blob_path)
+    env.bridge
+        .ensure_stream(&ok_integrity, file, &blob_path)
         .unwrap();
+    let entry = env.store.lookup(&ok_integrity).unwrap();
     assert_eq!(
         fs::read_to_string(entry.path().join("index.js")).unwrap(),
         "streamed-ok\n"
@@ -662,7 +662,7 @@ fn rejects_gnu_long_name_traversal_and_verifies_stream_path() {
     let file = fs::File::open(&blob_path).unwrap();
     let err = env
         .bridge
-        .ingest_verified_stream(wrong_integrity, file, ok_tgz.len() as u64, &blob_path)
+        .ensure_stream(&wrong_integrity, file, &blob_path)
         .unwrap_err();
     assert!(
         matches!(err, CacacheError::IntegrityMismatch { .. }),

@@ -37,8 +37,20 @@ Populating the Package Store offline by unpacking compressed tarballs already pr
 _Avoid_: npm cache reader
 
 **Store Entry**:
-An unpacked package directory inside the Package Store, uniquely identified by its Subresource Integrity (SRI) hash and never changed after Ingestion. Read-only entries live in `v2/packages`; on stores where Materialization clones whole directories (macOS APFS), writable entries live in `v2/writable-packages` with npm's modes under umask `022` ([ADR 0004](docs/adr/0004-writable-store-entries-on-cow-stores.md)). Every file keeps the tarball's execute bits. Entries in `v2/entries` and `v2/writable-entries`, left by builds that marked every declared bin executable, are adopted only when their modes match the tarball's ([ADR 0007](docs/adr/0007-store-entries-keep-tarball-bin-modes.md)).
+An unpacked package directory inside the Package Store, uniquely identified by its Subresource Integrity (SRI) hash and never changed after Ingestion. Its Entry Record says what it must contain. Read-only entries live in `v2/packages`; on stores where Materialization clones whole directories (macOS APFS), writable entries live in `v2/writable-packages` with npm's modes under umask `022` ([ADR 0004](docs/adr/0004-writable-store-entries-on-cow-stores.md)). Every file keeps the tarball's execute bits. Entries in `v2/entries` and `v2/writable-entries`, left by builds that marked every declared bin executable, are adopted only when their modes match the tarball's ([ADR 0007](docs/adr/0007-store-entries-keep-tarball-bin-modes.md)).
 _Avoid_: cached package, store folder, package blob
+
+**Entry Record**:
+What a Store Entry must contain, kept in `v2/records`: every path with its type, size, mode and mtime, and a content hash where npm's cache has no tarball to compare with. Ingestion appends it to `v2/new-records`, and the next Entry Check files it ([ADR 0012](docs/adr/0012-check-store-entries-against-a-record.md)).
+_Avoid_: manifest, checksum file, entry metadata
+
+**Entry Check**:
+Comparing each Store Entry an install used with its Entry Record, by `stat`, and by contents where an mtime differs. It runs once npm has exited and no install uses the store. Until then it is owed, and listed in `v2/pending-checks`.
+_Avoid_: verification, scan, audit
+
+**Repair**:
+Setting a damaged Store Entry aside, so that it is built again from npm's cache, the registry, or the dependency's own scripts.
+_Avoid_: heal, restore, fix-up
 
 **Integrity Memo**:
 The record in the Package Store (`<store>/v2/integrity`) of SHA-512 integrities that npm verified for lockfile entries that have no `integrity` or only a `sha1-` one, keyed by the tarball URL npm fetches, the packument URL and version, or the SHA-1.

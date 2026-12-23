@@ -155,6 +155,10 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/packages` | Read-only Store Entries, keyed by SHA-512 integrity. Used where Materialization may hardlink. |
 | `v2/writable-packages` | Store Entries with npm's file modes. Used on macOS APFS, where Materialization clones whole directories ([ADR 0004](adr/0004-writable-store-entries-on-cow-stores.md)). |
 | `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
+| `v2/records` | One Entry Record per Store Entry, under the same folder names as the entry. |
+| `v2/new-records` | Entry Records of new Store Entries, one after another in a single file, until the next Entry Check or `gc` files them in `v2/records`. |
+| `v2/repairs` | The damaged Store Entries set aside so far, one JSON object per line. |
+| `v2/repair-notices` | Repairs no install has reported yet. |
 | `v2/integrity` | The integrity memo. |
 | `v2/git` | The Git Memo. |
 | `v2/install-scripts` | Whether each Store Entry's `package.json` has a `preinstall`, `install` or `postinstall` script, one line per entry: its SHA-512 in hex, then `Y` or `N`. A linked Fast-Path Install writes the Hidden Lockfile's `hasInstallScript` from it, reads `package.json` only for entries it doesn't list yet and appends their answers. It skips the record and reads every `package.json` when the record holds more than 64 lines per package the install needs. A line that isn't whole counts as missing. `gc` drops the lines of removed entries ([ADR 0011](adr/0011-record-install-scripts-per-store-entry.md)). |
@@ -163,6 +167,25 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 - A Store Entry never changes after Ingestion.
 - On a store miss, npm-reflink first unpacks the tarball from npm's cache, `_cacache`. npm-reflink never goes to the network itself ([ADR 0002](adr/0002-delegate-network-fetches-to-npm.md)).
 - `npm-reflink gc` deletes entries that no install used recently.
+
+### Checking Store Entries
+
+npm checks a tarball's hash each time it reads its cache. npm-reflink does the same job for unpacked packages with an Entry Record: Ingestion writes down each path of the entry with its type, size, mode and mtime ([ADR 0012](adr/0012-check-store-entries-against-a-record.md)). It appends the record to one file, and the check files it later, because a file per package written during the install would slow later installs down.
+
+- **When.** Once npm has exited and no install has used the store for 5 seconds, on every path. Checking first slowed warm installs down, on APFS by seconds, and checking right after npm slowed the next install down. One detached, low-priority process per store checks the entries that installs used, and stops while another install runs. Nothing that waits for npm waits for it. Installs list what they used in `v2/pending-checks/`, so a check that was cut off is finished after a later install.
+- **How.** The check lists the entry and compares `stat` results. Only where the mtime or mode of a file differs from the record does it compare contents, with the tarball in npm's cache. If they still match, as after a cache restore, it updates the record. Entries that don't come from a tarball in npm's cache, such as Built Store Entries, have content hashes in their record instead.
+- **Damage.** A damaged entry is set aside and built again from npm's cache. If npm's cache lacks the tarball, the next install downloads it. A Built Store Entry or a prepared Git dependency counts as missing, so its scripts or `prepare` run again. Every saved build is dropped too, because it could have been made from the damaged files. The next install prints a warning that names the package and the project that used it.
+- **Permissions.** A changed mode alone isn't damage, because a package's script can change it through a hardlink. The check puts the mode back without a warning, also in the projects that share the file. The exception is an added execute bit. It stays in the store and is written to the record, because a program that a script or tool made executable has to keep running.
+- **Entries without a record**, left by an older release or because the disk was full, still take the Fast-Path. The check after the first install that uses one unpacks its tarball from npm's cache, compares the two, and replaces the entry if they differ. Without the tarball, it records the entry as it is.
+
+What this leaves uncovered:
+
+- **The first install that uses a damaged entry still gets the damage.** Plain npm would have recovered. So can every install that follows before the check has run, for example the later ones in a script that installs in several folders. The installs after the check get a sound copy.
+- On a CI runner or in a container that ends with the install, or within 5 seconds of it, the check doesn't run. If the store is kept, a later install's check makes up for it. The store stays usable. With a store restored from a CI cache, the check costs one `stat` per file as long as the archive keeps mtimes, to the second is enough. If it resets them, each run unpacks every package it used once more, in the background.
+- A store npm-reflink can't write to, such as a read-only one. Nothing in it is repaired or reported.
+- An edit that keeps a file's size and puts its mtime back goes unnoticed.
+- A store copied without its mtimes, for example with `cp -r`, can't be verified if npm's cache is gone. Its packages then count as damaged and are downloaded again.
+- Damage from before this release, in an entry whose tarball npm's cache no longer has. That includes every Built Store Entry.
 
 ## Materialization
 
@@ -204,7 +227,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
-| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, trash, the Store Lock and `gc`. `store/sys/` holds the ownership and ACL syscalls. |
+| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership and ACL syscalls. |
 | `fault/` | Fault points for tests, compiled out of release builds ([Fault points](worker-protocol.md#fault-points)). |
 | `cacache/`, `extract/` | The Cacache Bridge and tarball extraction. |
 | `bin_links/` | `.bin` links. |

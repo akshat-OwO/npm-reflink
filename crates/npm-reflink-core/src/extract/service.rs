@@ -44,6 +44,7 @@ impl<M: PackageMaterializer> ExtractService<M> {
             Err(reason) => return Ok(ExtractOutcome::Miss(reason)),
         };
         let _ = self.bridge.store().touch(&entry);
+        self.bridge.store().note_used([&entry]);
 
         if !dest_accepts_package(dest)? {
             return Ok(ExtractOutcome::Miss(MissReason::DestOccupied));

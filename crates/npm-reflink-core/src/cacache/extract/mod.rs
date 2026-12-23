@@ -2,6 +2,7 @@ mod tar;
 use tar::{extract_tar_stream, set_dir_mode};
 
 use super::*;
+use crate::pause;
 
 struct HashingReader<R> {
     inner: R,
@@ -70,6 +71,7 @@ impl<R> GuardedReader<R> {
 
 impl<R: Read> Read for GuardedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        pause::point()?;
         let n = self.inner.read(buf)?;
         self.bytes_read = self.bytes_read.saturating_add(n as u64);
         let compressed_len = match &self.compressed {
@@ -207,6 +209,7 @@ pub(super) fn extract_archive_bytes(
     bytes: &[u8],
     staging: &Path,
     integrity: Integrity,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
     if bytes.is_empty() {
         return Err(CacacheError::InvalidArchive {
@@ -231,11 +234,11 @@ pub(super) fn extract_archive_bytes(
     if bytes.starts_with(&GZIP_MAGIC) {
         let decoder = GzipMemberReader::new(bytes);
         let guarded = GuardedReader::new(decoder, compressed_len);
-        let remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_and_verify_non_empty(remaining, integrity)?;
     } else {
         let guarded = GuardedReader::new(bytes, compressed_len);
-        let remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_and_verify_non_empty(remaining, integrity)?;
     }
     Ok(())
@@ -247,8 +250,16 @@ pub(super) fn extract_archive_stream(
     staging: &Path,
     integrity: Integrity,
     blob_path: &Path,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
-    extract_archive_reader(file, Some(compressed_len), staging, integrity, blob_path)
+    extract_archive_reader(
+        file,
+        Some(compressed_len),
+        staging,
+        integrity,
+        blob_path,
+        hashes,
+    )
 }
 
 pub(super) fn extract_archive_reader<R: Read>(
@@ -257,6 +268,7 @@ pub(super) fn extract_archive_reader<R: Read>(
     staging: &Path,
     integrity: Integrity,
     source: &Path,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
     let mut magic = [0u8; 2];
     let mut got = 0;
@@ -284,27 +296,26 @@ pub(super) fn extract_archive_reader<R: Read>(
     let gzip = got == magic.len() && magic == GZIP_MAGIC;
     let head = magic.get(..got).unwrap_or_default().to_vec();
     let hashing = HashingReader::new(io::Cursor::new(head).chain(reader));
-    let read = Rc::clone(&hashing.read);
     let whole = BufReader::with_capacity(64 * 1024, hashing);
     extract_archive_buffered(
         whole,
-        read,
         gzip,
         compressed_len,
         staging,
         integrity,
         source,
+        hashes,
     )
 }
 
 fn extract_archive_buffered<R: Read>(
     buffered: BufReader<HashingReader<R>>,
-    read: Rc<Cell<u64>>,
     gzip: bool,
     compressed_len: Option<u64>,
     staging: &Path,
     integrity: Integrity,
     source: &Path,
+    hashes: &mut ContentHashes,
 ) -> Result<(), CacacheError> {
     fs::create_dir(staging).map_err(|source| CacacheError::ExtractIo {
         integrity,
@@ -319,12 +330,12 @@ fn extract_archive_buffered<R: Read>(
 
     let guard = match compressed_len {
         Some(len) => CompressedLen::Known(len),
-        None => CompressedLen::SoFar(read),
+        None => CompressedLen::SoFar(Rc::clone(&buffered.get_ref().read)),
     };
     let mut buffered = if gzip {
         let decoder = GzipMemberReader::new(buffered);
         let guarded = GuardedReader::with(decoder, guard);
-        let mut remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let mut remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
             return Err(CacacheError::InvalidArchive {
@@ -336,7 +347,7 @@ fn extract_archive_buffered<R: Read>(
         remaining.into_inner().try_into_inner(integrity)?
     } else {
         let guarded = GuardedReader::with(buffered, guard);
-        let mut remaining = extract_tar_stream(guarded, staging, integrity)?;
+        let mut remaining = extract_tar_stream(guarded, staging, integrity, hashes)?;
         drain_stream(&mut remaining, integrity)?;
         if remaining.bytes_read() == 0 {
             return Err(CacacheError::InvalidArchive {

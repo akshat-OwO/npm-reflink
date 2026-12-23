@@ -2,6 +2,8 @@
 
 mod admin;
 mod cli;
+mod detached;
+mod entry_check;
 mod fast_path;
 mod hook;
 mod plan;
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
             worker::run_ingest_stream(args.store_dir, &args.integrity)
         }
         Some(Command::ReapTrash(args)) => trash::run_reap_trash_cmd(args),
+        Some(Command::CheckEntries(args)) => entry_check::run_check_entries_cmd(args),
     }
 }
 

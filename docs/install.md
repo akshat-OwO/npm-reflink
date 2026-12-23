@@ -65,7 +65,7 @@ When `install.sh` upgrades npm-reflink, it also rewrites the hook. Other upgrade
 
 2. Remove the binary with the tool you installed it with, for example `npm uninstall --global npm-reflink`.
 3. Close every shell and app that was open before step 1. They still load the hook from `~/.npm-reflink`.
-4. To free the disk the store uses, delete `~/.npm-reflink`, and your `NPM_REFLINK_DIR` if you set one.
+4. To free the disk the store uses, delete `~/.npm-reflink`, and your `NPM_REFLINK_DIR` if you set one. See [Delete the store](usage.md#delete-the-store).
 
 If you delete `~/.npm-reflink` first, see [Node stops with `Cannot find module`](#node-stops-with-cannot-find-module).
 

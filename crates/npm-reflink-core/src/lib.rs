@@ -27,6 +27,7 @@ mod npm_semver;
 pub mod npm_support;
 mod overrides;
 pub mod packument_index;
+mod pause;
 pub mod policy;
 pub mod progress;
 pub mod reconcile;

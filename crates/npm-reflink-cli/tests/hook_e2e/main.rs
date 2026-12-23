@@ -13,6 +13,10 @@ use common::*;
 use npm_reflink_testing::TempDir;
 
 #[cfg(test)]
+#[cfg(all(unix, debug_assertions))]
+mod entry_checks;
+
+#[cfg(test)]
 mod support;
 
 #[cfg(test)]

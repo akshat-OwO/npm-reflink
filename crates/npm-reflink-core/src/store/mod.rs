@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt, fs, io,
     path::{Component, Path, PathBuf},
@@ -100,6 +100,9 @@ pub struct Store {
     copier: Arc<dyn TreeCopier>,
     writable_entries: Arc<OnceLock<bool>>,
     git_memo_integrities: Arc<OnceLock<BTreeSet<Integrity>>>,
+    checks: Arc<Checks>,
+    deletion: Arc<DeletionWatch>,
+    pub(crate) marked_in_use: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
 
@@ -124,6 +127,9 @@ impl Store {
             copier,
             writable_entries: Arc::default(),
             git_memo_integrities: Arc::default(),
+            checks: Arc::default(),
+            deletion: Arc::default(),
+            marked_in_use: Arc::default(),
             held_read_lock: Arc::default(),
         }
     }
@@ -203,7 +209,24 @@ mod lookup;
 use lookup::is_real_dir;
 
 mod ingest;
-use ingest::Phase;
+use ingest::{Phase, RecordTo, StagedContents};
+
+mod record;
+use record::Found;
+pub use record::{
+    ContentHash, ContentHashes, Damage, DamageKind, ENTRY_RECORD_EXTENSION, EntryRecord, Mtime,
+    NEW_RECORDS_FILE, Provenance, RECORDS_DIR, RecordState, RecordedNode, RecordedPath,
+};
+
+mod entry_check;
+pub(crate) use entry_check::Use;
+
+mod deletion;
+use deletion::DeletionWatch;
+
+mod repair;
+use repair::Checks;
+pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, RepairNotice, package_id};
 
 mod trash;
 pub use trash::TrashBatch;
@@ -223,3 +246,10 @@ pub(crate) use modes::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod repair_tests;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod deletion_tests;

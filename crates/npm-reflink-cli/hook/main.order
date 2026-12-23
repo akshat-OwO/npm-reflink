@@ -1,6 +1,7 @@
 prelude.cjs
 cli/npm-command.cjs
 ui/warnings.cjs
+ui/store-repairs.cjs
 ui/progress.cjs
 ui/npm-display.cjs
 ui/install-summary.cjs

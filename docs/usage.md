@@ -42,7 +42,7 @@ In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment setting
 
 | Command | What it does |
 | --- | --- |
-| `npm-reflink status` | Shows Package Store usage and whether the hook is active in this shell. |
+| `npm-reflink status` | Shows Package Store usage, the last [repair](#damaged-packages-in-the-store), and whether the hook is active in this shell. |
 | `npm-reflink doctor` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support, and npm. Prints a fix for each problem. |
 | `npm-reflink doctor --json` | Prints the same report as JSON. |
 | `npm-reflink doctor --benchmark [--runs N]` | Times `npm ci` on this project with and without npm-reflink. See [Benchmark your project](#benchmark-your-project). |
@@ -100,6 +100,38 @@ It refuses projects with workspaces or `file:` and `link:` dependencies, because
 - So `gc --older-than D` keeps 10 extra minutes of grace. It deletes an entry only when its last recorded use is more than `D` plus 10 minutes ago.
 - `--older-than` takes a number and a unit: `s`, `m`, `h`, `d`, or `w`. `--older-than 0s` skips the grace period.
 - If an install is using the store, `gc` deletes nothing and reports that the store is busy.
+
+### Delete the store
+
+On Linux the packages in the store are read-only folders, so make them writable first:
+
+```sh
+chmod -R u+w ~/.npm-reflink && rm -rf ~/.npm-reflink
+```
+
+After an install, npm-reflink [checks the store](#damaged-packages-in-the-store) in the background. The check stops when it sees that the store is being deleted. If it writes a file at the moment `rm` empties that folder, `rm` ends with `Directory not empty`. Run the command again: the check has stopped by then. In a script that deletes the store right after an install, retry the deletion.
+
+## Damaged packages in the store
+
+npm-reflink checks the packages an install took from the Package Store in the background, once no install has used the store for 5 seconds. If a file is missing, extra, truncated or edited, it throws that copy away and builds the package again from npm's cache, or the next install downloads it. The next install says so, as npm does for a corrupted tarball in its own cache:
+
+```text
+npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `index.js` changed size. The last install in /home/me/app used it, so run `npm ci` there
+```
+
+- Run `npm ci` in the project the warning names. Its `node_modules` has the damaged file.
+- Instead of more than three warnings you get one. It names up to three packages, how many more there were, and every project to run `npm ci` in.
+- Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
+- `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
+
+Until the check has run, installs can use a damaged copy:
+
+- Several installs in a row can all get the damaged file, because the check waits until they are done.
+- A container or CI job that ends within 5 seconds of its install isn't checked. If it keeps the store, a later install's check makes up for it.
+
+If you copy the store, keep the modification times (`cp -a`, not `cp -r`) or copy npm's cache too. Otherwise npm-reflink can't tell whether the packages are intact. It downloads them again, and the warning says that a file has a new modification time.
+
+[Checking Store Entries](how-it-works.md#checking-store-entries) says what the check doesn't cover.
 
 ## Find out why an install falls back
 

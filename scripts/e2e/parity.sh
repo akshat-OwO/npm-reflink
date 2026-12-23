@@ -14,6 +14,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly SCRIPT_DIR REPO_ROOT
+# shellcheck source=scripts/remove-tree.sh
+source "${REPO_ROOT}/scripts/remove-tree.sh"
 readonly FIXTURES_DIR="${SCRIPT_DIR}/fixtures"
 readonly MANIFEST="${SCRIPT_DIR}/tree-manifest.cjs"
 readonly COMPARE="${SCRIPT_DIR}/compare-trees.cjs"
@@ -133,15 +135,16 @@ cleanup() {
     log "Keeping work directory ${WORK_DIR}"
     return
   fi
-  # Store Entries are read-only; make them writable so they can be deleted.
-  chmod -R u+w "$WORK_DIR" 2>/dev/null || true
+  local child
   case "$EVIDENCE_DIR" in
     "$WORK_DIR"/*)
       # Keep the evidence; remove everything else the run created.
-      find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -path "$EVIDENCE_DIR" -exec rm -rf {} + 2>/dev/null || true
+      find "$WORK_DIR" -mindepth 1 -maxdepth 1 ! -path "$EVIDENCE_DIR" | while IFS= read -r child; do
+        remove_tree "$child" 2>/dev/null || true
+      done
       ;;
     *)
-      rm -rf "$WORK_DIR"
+      remove_tree "$WORK_DIR"
       ;;
   esac
 }
@@ -444,8 +447,8 @@ run_cache_miss_steps() {
     else
       record "$fixture" ci-cold hook failed
     fi
-    chmod -R u+w "$ISO_CACHE" "$ISO_STORE"
-    rm -rf "$ISO_CACHE" "$ISO_STORE"
+    remove_tree "$ISO_CACHE"
+    remove_tree "$ISO_STORE"
     mv "${ISO_CACHE}.warm" "$ISO_CACHE"
     mv "${ISO_STORE}.warm" "$ISO_STORE"
   fi
