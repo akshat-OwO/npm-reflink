@@ -30,6 +30,32 @@ pub(super) fn in_dependency_bundle(packages: &Packages<'_>, loc: &str) -> bool {
     parent != loc && !parent.is_empty()
 }
 
+pub(super) fn npm_bundler<'a>(
+    packages: &'a Packages<'a>,
+    edges_in: &EdgeMap<'a>,
+    workspace_paths: &BTreeSet<String>,
+    loc: &'a str,
+    visited: &mut BTreeSet<&'a str>,
+) -> Option<&'a str> {
+    if !visited.insert(loc) || workspace_paths.contains(loc) || !is_inside_node_modules(loc) {
+        return None;
+    }
+    let parent = parent_resolve_dir(loc);
+    if let Some(bundler) = npm_bundler(packages, edges_in, workspace_paths, parent, visited) {
+        return Some(bundler);
+    }
+    let lists_it = packages.get(parent).is_some_and(|entry| {
+        entry
+            .normalized_bundle_dependencies()
+            .contains(location_folder_name(loc))
+    });
+    let needed_by_its_bundle = lists_it
+        || edges_in.get(loc).into_iter().flatten().any(|&(from, _)| {
+            npm_bundler(packages, edges_in, workspace_paths, from, visited) == Some(parent)
+        });
+    needed_by_its_bundle.then_some(parent)
+}
+
 pub(super) fn skipped_while_unpacking<'a>(
     inputs: &UnpackInputs<'_, 'a>,
     unsupported: &[&'a str],

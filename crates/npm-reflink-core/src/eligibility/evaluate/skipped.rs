@@ -49,6 +49,31 @@ pub(super) fn skipped_packages<'a>(
         .map(|(loc, _)| loc.as_ref())
         .collect();
     if matches!(known, Some(KnownSkips::WhileUnpacking(_))) {
+        let (_, edges_in) = optional_sets.edges();
+        for (loc, entry) in packages {
+            let loc = loc.as_ref();
+            if entry.optional
+                && !skipped.contains(loc)
+                && in_dependency_bundle(packages, loc)
+                && !(check_platform_entry(entry, os, cpu, libc)
+                    && matches!(engine_eval.check(entry.engines.as_ref()), EngineCheck::Pass))
+                && npm_bundler(
+                    packages,
+                    edges_in,
+                    workspace_paths,
+                    loc,
+                    &mut BTreeSet::new(),
+                )
+                .is_none()
+            {
+                sink.report(IneligibleReason::BundledDependency {
+                    path: loc.to_owned(),
+                    detail: "npm checks this copy, because a package in the bundle depends on \
+                             the package that bundles it"
+                        .to_owned(),
+                })?;
+            }
+        }
         return Ok((skipped, UnpackSkips::default()));
     }
     let mut unsupported: Vec<&str> = Vec::new();

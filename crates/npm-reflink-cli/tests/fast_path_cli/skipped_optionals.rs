@@ -167,6 +167,10 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
     .unwrap();
     let nowhere = serde_json::json!({ "os": ["npm-reflink-nowhere"] });
     let needs_leaf = serde_json::json!({ "dependencies": { "leaf": "1.0.0" } });
+    let needs_bundler = serde_json::json!({
+        "dependencies": { "bundler": "1.0.0" },
+        "optionalDependencies": { "leaf": "1.0.0" },
+    });
     let optional_bundler = serde_json::json!({
         "optionalDependencies": { "copy": "1.0.0" },
         "bundleDependencies": ["copy"],
@@ -190,9 +194,9 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         (
             "the tarball has the copy",
             vec![
-                ("bundler", &bundler, Some(&nowhere)),
-                ("copy", &nowhere, None),
-                ("elsewhere", &elsewhere, None),
+                ("bundler", &bundler, vec![("copy", &nowhere)]),
+                ("copy", &nowhere, vec![]),
+                ("elsewhere", &elsewhere, vec![]),
             ],
             None,
             Some(vec![
@@ -206,9 +210,9 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         (
             "the tarball lacks the copy",
             vec![
-                ("bundler", &bundler, None),
-                ("copy", &nowhere, None),
-                ("elsewhere", &elsewhere, None),
+                ("bundler", &bundler, vec![]),
+                ("copy", &nowhere, vec![]),
+                ("elsewhere", &elsewhere, vec![]),
             ],
             None,
             Some(vec![]),
@@ -216,8 +220,8 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         (
             "the copy needs a skipped package",
             vec![
-                ("bundler", &optional_bundler, Some(&needs_leaf)),
-                ("leaf", &nowhere, None),
+                ("bundler", &optional_bundler, vec![("copy", &needs_leaf)]),
+                ("leaf", &nowhere, vec![]),
             ],
             None,
             Some(vec![
@@ -229,15 +233,25 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         (
             "a required package's copy needs a skipped package",
             vec![
-                ("bundler", &bundler, Some(&needs_leaf)),
-                ("leaf", &nowhere, None),
+                ("bundler", &bundler, vec![("copy", &needs_leaf)]),
+                ("leaf", &nowhere, vec![]),
             ],
             None,
             None,
         ),
         (
+            "a copy depends on its bundler",
+            vec![(
+                "bundler",
+                &bundler,
+                vec![("copy", &needs_bundler), ("leaf", &nowhere)],
+            )],
+            None,
+            None,
+        ),
+        (
             "the lockfile lists the copy",
-            vec![("bundler", &bundler, Some(&nowhere))],
+            vec![("bundler", &bundler, vec![("copy", &nowhere)])],
             Some(("node_modules/bundler/node_modules/copy", &bundled_nowhere)),
             Some(vec![
                 "bundler",
@@ -264,16 +278,25 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         };
         let mut root = serde_json::json!({ "name": "bundles", "version": "1.0.0" });
         let mut entries = serde_json::json!({});
-        for &(name, fields, copy) in packages {
+        for (name, fields, copies) in packages {
+            let name = *name;
             let own = manifest(name, fields);
-            let copy = copy.map(|fields| manifest("copy", fields));
+            let copies: Vec<_> = copies
+                .iter()
+                .map(|(name, fields)| {
+                    let path = format!("node_modules/{name}/package.json");
+                    (path, manifest(name, fields))
+                })
+                .collect();
             let mut files = vec![("package.json", own.as_slice(), 0o644)];
-            if let Some(copy) = &copy {
-                files.push(("node_modules/copy/package.json", copy.as_slice(), 0o644));
-            }
+            files.extend(
+                copies
+                    .iter()
+                    .map(|(path, content)| (path.as_str(), content.as_slice(), 0o644)),
+            );
             let (tgz, integrity) = build_tgz(&files);
             write_cacache_blob(cache_dir.path(), &integrity, &tgz);
-            let mut entry = fields.clone();
+            let mut entry = (*fields).clone();
             entry["version"] = "1.0.0".into();
             entry["resolved"] =
                 format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz").into();
