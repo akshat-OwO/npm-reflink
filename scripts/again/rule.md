@@ -45,3 +45,10 @@ What counts as slower is the rule at the top, for `cache` - `plain` in each scen
 `tag:install` and `peer:install` on ext4 with npm 11.21.3, 5 setups with 20 rounds each. Arms: `plain`, `plain-again`, `v060`, `main`, and `cache`, which here is #322 plus the compile cache change. #322 now also reads ranges with leading zeros, so `peer` should no longer reach npm there.
 
 What counts as slower is the rule at the top, for `cache` - `plain`.
+
+# Fifth run: macOS, written before its data
+
+`fallback:install` on APFS with npm 11.21.3 and npm@latest, one job, 4 setups with 15 rounds each. Arms: `plain`, `plain-again`, `v060`, and `cache`, the head of #338 with the cheaper check. No CPU times.
+
+- **Empty cache:** `cache` - `v060` in `empty-compile-cache` and `second-run` must lie within the noise, which is the interval of `plain-again` - `plain`.
+- **Filled cache:** `cache` - `v060` in `after-npm-ls` shows the gain.

@@ -27,6 +27,7 @@ const registry = await new Promise((resolve, reject) => { worker.once("message",
 
 const hooks = {};
 function childCpu() {
+  if (process.platform !== "linux") return 0;
   const own = fs.readFileSync("/proc/self/stat", "utf8").split(") ")[1].split(" ");
   return (Number(own[13]) + Number(own[14])) * 10;
 }
