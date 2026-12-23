@@ -23,3 +23,19 @@ Per round `fix` - `plain` and `plain-again` - `plain`, for each project and each
 # Second run, written before its data
 
 The first run found `fix` slower in both projects. Most of the extra instructions come from loading npm's modules before npm's `lib/cli.js` turns on Node's compile cache. The arm `v060` makes way for `early`: the same binary and hook as `fix`, with the cache turned on by a file loaded before the hook. It shows what turning it on there would save. The rule above applies to `early` - `plain`, and `early` - `fix` is reported the same way.
+
+# Third run: the compile cache in the hook, written before its data
+
+Question: with the hook turning on npm's compile cache before it loads npm's modules, is an install that npm takes over or resolves first still slower than plain npm?
+
+- One job per npm version: 10.9.11, 11.21.3 and 12.2.3, on ext4.
+- Arms: `plain`, `plain-again` (the control), `main` (without the change), `cache` (main plus the change), `v060`.
+- Each arm has its own temp folder, so its own compile cache.
+- Scenarios:
+  - `fallback:install`: 4 packages with `install-strategy=nested`, which always falls back. `npm install` with nothing to do.
+  - `peer:install`: 4 packages with a peer dependency on `^01.0.0`, where npm resolves first. `npm install` with nothing to do.
+  - `mid:install`: 400 packages with `install-strategy=nested`. `npm install` with nothing to do.
+  - `mid:ci`: the same project, `npm ci`.
+- 4 setups with 15 rounds each. A block is half a second of pause, one `warm` install, then one `empty-compile-cache` install, before which the arm's compile cache is deleted.
+
+What counts as slower is the rule at the top, for `cache` - `plain` in each scenario, npm version and kind. `cache` - `main` and `cache` - `v060` are reported the same way: the change must not be slower than either in any of them.

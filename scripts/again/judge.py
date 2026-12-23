@@ -14,16 +14,16 @@ def interval(setups, draws=4000):
 
 for name in sys.argv[1:]:
     data = json.load(open(name))
-    for kind in ("after-pause", "right-after"):
+    for kind in ("warm", "empty-compile-cache"):
         cells = {}
         for one in data["installs"]:
             if one["kind"] == kind:
                 cells.setdefault(one["setup"], {}).setdefault(one["round"], {})[one["arm"]] = one
         rounds = [r for s in cells.values() for r in s.values()]
         print(f"\n{data['name']} {kind}: {len(rounds)} rounds, {len(cells)} setups")
-        for arm in ("plain", "plain-again", "fix", "early"):
+        for arm in ("plain", "plain-again", "main", "cache", "v060"):
             print(f"  {arm:12} median {st.median(r[arm]['ms'] for r in rounds):.1f} ms, cpu mean {st.mean(r[arm]['cpu'] for r in rounds):.0f} ms")
-        for arm, base in (("plain-again", "plain"), ("fix", "plain"), ("early", "plain"), ("early", "fix")):
+        for arm, base in (("plain-again", "plain"), ("main", "plain"), ("cache", "plain"), ("cache", "main"), ("cache", "v060")):
             setups = [[r[arm]["ms"] - r[base]["ms"] for r in s.values()] for s in cells.values()]
             flat = [d for s in setups for d in s]
             low, high = interval(setups)

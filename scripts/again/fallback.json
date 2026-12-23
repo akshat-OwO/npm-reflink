@@ -1,0 +1,1 @@
+{"seed": "fallback", "npmrc": {"install-strategy": "nested"}, "publicTarballs": false, "packages": {"a": {"1.0.0": {"dependencies": {"b": "1.0.0"}}}, "b": {"1.0.0": {}}, "c": {"1.0.0": {}}, "d": {"1.0.0": {}}}, "files": {"package.json": {"name": "project", "version": "1.0.0", "dependencies": {"a": "1.0.0", "c": "1.0.0", "d": "1.0.0"}}}, "steps": []}

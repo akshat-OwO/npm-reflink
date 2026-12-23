@@ -1,44 +1,58 @@
 name: Benchmark
 on:
   workflow_dispatch:
+    inputs:
+      main: { type: string, required: true }
+      cache: { type: string, required: true }
+      npm: { type: string, default: '["10.9.11","11.21.3","12.2.3"]' }
 permissions:
   contents: read
 jobs:
   time:
-    name: repeated install (ext4)
+    name: hand-over (ext4, npm ${{ matrix.npm }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: ${{ fromJSON(inputs.npm) }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.main }}", path: src/main }
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.cache }}", path: src/cache }
       - uses: actions/setup-node@v7
         with: { node-version: "26.15.1" }
-      - run: npm install --global npm@11.21.3
+      - run: npm install --global npm@${{ matrix.npm }}
       - name: Get the builds
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          rustup toolchain install --profile minimal
-          cargo build --release -p npm-reflink-cli
-          mkdir -p "$RUNNER_TEMP"/bins/{fix,v060}
-          cp target/release/npm-reflink "$RUNNER_TEMP/bins/fix/"
+          for label in main cache; do
+            mkdir -p "$RUNNER_TEMP/bins/$label"
+            (cd "src/$label" && git log --oneline -1 && rustup toolchain install --profile minimal && cargo build --release -p npm-reflink-cli)
+            cp "src/$label/target/release/npm-reflink" "$RUNNER_TEMP/bins/$label/"
+          done
+          mkdir -p "$RUNNER_TEMP/bins/v060"
           gh release download v0.6.0 --pattern npm-reflink-x86_64-unknown-linux-gnu.tar.gz --dir "$RUNNER_TEMP"
           tar -xzf "$RUNNER_TEMP/npm-reflink-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/bins/v060" npm-reflink
           sha256sum "$RUNNER_TEMP"/bins/*/npm-reflink
-      - name: Time repeated installs
+      - name: Time installs npm takes over
         run: |
           set -euo pipefail
           node --version; npm --version; nproc
           work="$(scripts/bench-ci/mount-fs.sh ext4)"
           findmnt -no FSTYPE --target "$work"
           mkdir -p "$RUNNER_TEMP/out"
-          for name in tag peer; do
-            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$name" "$RUNNER_TEMP/out/$name.json"
+          for scenario in fallback:install peer:install mid:install mid:ci; do
+            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$scenario" "$RUNNER_TEMP/out/${scenario/:/-}.json"
           done
-          python3 scripts/again/judge.py "$RUNNER_TEMP"/out/*.json
+          python3 scripts/again/judge.py "$RUNNER_TEMP"/out/*.json | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: again-ext4
+          name: again-npm-${{ matrix.npm }}
           path: ${{ runner.temp }}/out
           if-no-files-found: ignore

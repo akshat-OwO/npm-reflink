@@ -4,11 +4,12 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { writeProject } from "../generated-parity/project.mjs";
 
-const [work, bins, name, out, setupsText = "5", roundsText = "20"] = process.argv.slice(2);
+const [work, bins, scenario, out, setupsText = "4", roundsText = "15"] = process.argv.slice(2);
+const [name, timed] = scenario.split(":");
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
-const BINARY = { plain: null, "plain-again": null, fix: "fix", early: "fix" };
+const BINARY = { plain: null, "plain-again": null, main: "main", cache: "cache", v060: "v060" };
 const ARMS = Object.keys(BINARY);
-const result = { name, installs: [], states: {} };
+const result = { name: scenario, installs: [], states: {} };
 const root = path.join(work, name);
 const at = (arm, folder) => path.join(root, arm, folder);
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -33,12 +34,13 @@ function npm(arm, command, extra = {}) {
   const env = {
     PATH: process.env.PATH,
     HOME: at(arm, "home"),
+    TMPDIR: at(arm, "tmp"),
     npm_config_cache: at(arm, "cache"),
     npm_config_registry: registry,
     npm_config_audit: "false",
     npm_config_fund: "false",
     npm_config_update_notifier: "false",
-    ...(BINARY[arm] ? { NODE_OPTIONS: `${arm === "early" ? `--require "${new URL("early.cjs", import.meta.url).pathname}" ` : ""}--require "${hooks[arm]}"`, NPM_REFLINK_DIR: at(arm, "store") } : {}),
+    ...(BINARY[arm] ? { NODE_OPTIONS: `--require "${hooks[arm]}"`, NPM_REFLINK_DIR: at(arm, "store") } : {}),
     ...extra,
   };
   const before = childCpu();
@@ -62,7 +64,7 @@ function setUp(number) {
   spawnSync("chmod", ["-R", "u+rwX", root]);
   fs.rmSync(root, { recursive: true, force: true });
   for (const arm of shuffled(ARMS)) {
-    for (const folder of ["home", "app"]) fs.mkdirSync(at(arm, folder), { recursive: true });
+    for (const folder of ["home", "app", "tmp"]) fs.mkdirSync(at(arm, folder), { recursive: true });
     if (BINARY[arm]) {
       hooks[arm] = spawnSync(path.join(bins, BINARY[arm], "npm-reflink"), ["hook", "path"], { env: { ...process.env, HOME: at(arm, "home") }, encoding: "utf8" }).stdout.trim();
       if (!hooks[arm].startsWith(at(arm, "home"))) throw new Error(`hook at ${hooks[arm]}`);
@@ -97,9 +99,10 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
   setUp(setup);
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
-      sleep(1000);
-      for (const kind of ["after-pause", "right-after"]) {
-        const { ms, cpu } = npm(arm, "install");
+      sleep(500);
+      for (const kind of ["warm", "empty-compile-cache"]) {
+        if (kind !== "warm") fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true });
+        const { ms, cpu } = npm(arm, timed);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
       }
     }
