@@ -173,7 +173,7 @@ node scripts/generated-parity/run.mjs --npm 10 --npm 11 --npm latest --known   #
 
 A failing night opens or updates one issue. It never closes it: the next night has other seeds, so a clean night doesn't show that a bug is gone. Reproduce each cause by hand and add its rule and case. File an issue only when npm-reflink installs something wrong or missing, fails where npm succeeds, or changes a file people commit. Then close the nightly one.
 
-Pull requests run four fixed seeds in the `release scripts` job, which has a release binary already: 36 npm launches on one npm version. They catch a change to the hook, its debug lines or the shared sandbox that would break the nightly run. The Node tests can't, because they start no npm. The seeds were picked to take every main path with the fewest launches: `done`, `done-after-resolve`, `noop` and a fallback, each hoisted and linked, plus workspaces, bundled packages, aliases and a step that npm rejects. After a change to the generator, pick them again.
+Pull requests run four fixed seeds in the `release scripts` job, which has a release binary already: 38 npm launches on one npm version. They catch a change to the hook, its debug lines or the shared sandbox that would break the nightly run. The Node tests can't, because they start no npm. The seeds were picked to take every main path with the fewest launches: `done`, `done-after-resolve`, `noop` and a fallback, each hoisted and linked, plus workspaces, bundled packages, aliases and a step that npm rejects. After a change to the generator, pick them again.
 
 ## The nightly run against npm releases
 

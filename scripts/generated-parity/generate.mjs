@@ -247,25 +247,7 @@ function makeWorkspace(random, letter, { packages, names, platformNames }, other
   return manifest;
 }
 
-/**
- * Gives a workspace a package and the one it needs as a peer, in either order. On npm 11.6.1 and 11.6.2 the
- * order in package.json decides whether the second one gets `peer`.
- */
-function addPeerPair(random, manifest, packages) {
-  const pairs = Object.entries(packages).flatMap(([name, versions]) =>
-    Object.entries(versions).flatMap(([version, { peerDependencies = {} }]) =>
-      Object.keys(peerDependencies).map((peer) => [[name, [version]], [peer, Object.keys(packages[peer])]]),
-    ),
-  );
-  if (pairs.length === 0) return;
-  const section = random.weighted([[70, 'dependencies'], [30, 'optionalDependencies']]);
-  for (const [name, versions] of random.sample(random.pick(pairs), 2)) {
-    if (SECTIONS.some((other) => manifest[other]?.[name] !== undefined)) continue;
-    (manifest[section] ??= {})[name] = rangeFor(random, versions).range;
-  }
-}
-
-function makeFiles(random, world, peerPairs) {
+function makeFiles(random, world) {
   const { packages, names, platformNames } = world;
   const plain = names.filter((name) => !platformNames.has(name));
   const root = { name: 'project', version: '1.0.0' };
@@ -289,7 +271,6 @@ function makeFiles(random, world, peerPairs) {
     const workspaces = [];
     for (const letter of ['a', 'b', 'c'].slice(0, random.int(1, 3))) {
       const manifest = makeWorkspace(random, letter, world, workspaces);
-      if (peerPairs.chance(40)) addPeerPair(peerPairs, manifest, packages);
       workspaces.push(manifest.name);
       files[`packages/${letter}/package.json`] = manifest;
     }
@@ -377,6 +358,30 @@ function makeSteps(random, files, world) {
   return steps;
 }
 
+/**
+ * Gives a workspace a peer and the package that needs it. npm nests a dependency in the peer, because the root
+ * project has another version. npm 11.6.1 and 11.6.2 then mark the peer or not, depending on the order in the
+ * workspace's package.json. The lockfile's sorted order gives another result only when the peer comes first
+ * here and last there, so that is the usual case. The names are new to the project, because any other package
+ * that needs the peer hides the difference.
+ */
+function addNestedPeer(random, files, packages) {
+  const workspaces = Object.keys(files).filter((file) => file !== ROOT);
+  const unused = NAMES.filter((name) => !packages[name]);
+  if (workspaces.length === 0 || unused.length < 3 || !random.chance(40)) return false;
+  const [nested, ...pair] = random.sample(unused, 3);
+  const usual = random.chance(75);
+  const [needsPeer, peer] = usual ? pair.sort((a, b) => a.localeCompare(b, 'en')) : pair;
+  packages[nested] = { '1.0.0': {}, '2.0.0': {} };
+  packages[peer] = { '1.0.0': { dependencies: { [nested]: '1.0.0' } } };
+  packages[needsPeer] = { '1.0.0': { peerDependencies: { [peer]: '*' } } };
+  (files[ROOT].dependencies ??= {})[nested] = '2.0.0';
+  const manifest = files[random.pick(workspaces)];
+  const section = random.weighted([[60, 'dependencies'], [10, 'devDependencies'], [30, 'optionalDependencies']]);
+  for (const name of usual ? [peer, needsPeer] : random.sample(pair, 2)) (manifest[section] ??= {})[name] = '1.0.0';
+  return true;
+}
+
 export function generateCase(seed) {
   const random = new Random(seed);
   const npmrc = {};
@@ -384,8 +389,10 @@ export function generateCase(seed) {
   if (random.chance(8)) npmrc['legacy-peer-deps'] = 'true';
   const publicTarballs = random.chance(15);
   const world = makePackages(random);
-  // Random numbers of its own, so that the rest of a seed's project stays the same.
-  const files = makeFiles(random, world, new Random(`${seed}:peer-pairs`));
+  const files = makeFiles(random, world);
+  // Random numbers of its own, so that a project without the peer stays the same.
+  const hasNestedPeer = addNestedPeer(new Random(`${seed}:nested-peer`), files, world.packages);
   const steps = makeSteps(random, files, world);
+  if (hasNestedPeer) steps.splice(1, 0, { edits: [], run: ['install', ...steps[0].run.slice(1)] });
   return { seed: String(seed), npmrc, publicTarballs, packages: world.packages, files, steps };
 }
