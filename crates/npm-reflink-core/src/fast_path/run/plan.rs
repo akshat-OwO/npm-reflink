@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
+use std::{collections::BTreeSet, io, ops::ControlFlow, thread, time::Instant};
 
 use super::{Pass, RunCtx};
 use crate::{
@@ -26,11 +26,12 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus},
         store_access::resolve_store_root_for_opts,
     },
-    hidden_lockfile::noop_tree_state,
+    hidden_lockfile::{NoopTree, noop_tree_state},
     npm_support::blocked_npm_major,
     policy::ScriptPolicy,
     progress,
     store::Store,
+    yarn_lock::YarnLockOfTree,
 };
 
 fn recover_interrupted(
@@ -210,6 +211,7 @@ pub(super) fn evaluate<'r>(
         policy,
         pass,
         reads_bundles: false,
+        yarn_lock_of_tree: None,
     }))
 }
 
@@ -270,6 +272,22 @@ pub(super) fn preflight(
     ControlFlow::Continue(required_nm_roots)
 }
 
+fn tree_state_and_yarn_lock(ctx: &RunCtx<'_>) -> (Option<NoopTree>, Option<YarnLockOfTree>) {
+    let (cwd, plan, manifests) = (&ctx.opts.cwd, &ctx.plan, &ctx.manifests);
+    let tree_state = || noop_tree_state(cwd, plan, manifests);
+    if ctx.opts.post_resolve() || !YarnLockOfTree::is_worth_making(cwd, plan) {
+        return (tree_state(), None);
+    }
+    let yarn_lock = || YarnLockOfTree::make(cwd, &ctx.lockfile_raw, plan, manifests);
+    thread::scope(|scope| {
+        let making = thread::Builder::new().spawn_scoped(scope, yarn_lock).ok();
+        let tree = tree_state();
+        let yarn_lock = making.and_then(|making| making.join().ok()).flatten();
+        let is_as_planned = tree.is_some_and(|tree| !tree.installed_bundles_differ);
+        (tree, yarn_lock.filter(|_| is_as_planned))
+    })
+}
+
 pub(super) fn noop_or_in_place(
     ctx: &mut RunCtx<'_>,
     required_nm_roots: &BTreeSet<String>,
@@ -283,7 +301,8 @@ pub(super) fn noop_or_in_place(
         && !ctx.plan_only
     {
         let t_noop = Instant::now();
-        let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
+        let (tree_state, yarn_lock) = tree_state_and_yarn_lock(ctx);
+        ctx.yarn_lock_of_tree = yarn_lock;
         ctx.timings.noop_check = t_noop.elapsed();
         if tree_state.is_some_and(|tree| tree.installed_bundles_differ) {
             ctx.plan

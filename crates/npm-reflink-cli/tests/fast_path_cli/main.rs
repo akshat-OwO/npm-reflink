@@ -48,6 +48,9 @@ mod damage;
 #[cfg(test)]
 mod skipped_optionals;
 
+#[cfg(test)]
+mod yarn_lock;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod interrupted_project;

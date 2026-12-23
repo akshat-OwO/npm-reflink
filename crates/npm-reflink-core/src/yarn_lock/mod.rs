@@ -1,4 +1,5 @@
 mod entries;
+mod of_tree;
 mod root_entry;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ use std::{
     path::Path,
 };
 
+pub(crate) use self::of_tree::YarnLockOfTree;
 use self::{
     entries::{Entries, EntryData},
     root_entry::root_entry,
@@ -58,6 +60,12 @@ pub(crate) fn updated_yarn_lock(
     let mut installed = Lockfile::parse(&hidden_lockfile).ok()?.packages?;
     installed.insert(Cow::Borrowed(""), root_entry(lockfile_raw)?);
     Some(yarn_lock_of(cwd, &installed, &replaced, plan, manifests))
+}
+
+pub(crate) fn is_yarn_lock_of(cwd: &Path, text: &str) -> bool {
+    let path = cwd.join(YARN_LOCK);
+    fs::metadata(&path).is_ok_and(|meta| meta.len() == text.len() as u64)
+        && fs::read(&path).is_ok_and(|found| found == text.as_bytes())
 }
 
 fn yarn_lock_of(

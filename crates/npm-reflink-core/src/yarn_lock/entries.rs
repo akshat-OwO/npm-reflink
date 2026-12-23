@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt::Write,
 };
 
 use crate::{hidden_lockfile::en_locale_cmp, lockfile::DependencyMap};
@@ -114,15 +113,16 @@ impl Entry<'_> {
         let mut specs: Vec<&str> = self.specs.iter().map(String::as_str).collect();
         specs.sort_by(|a, b| en_locale_cmp(a, b));
         let specs: Vec<Cow<'_, str>> = specs.into_iter().map(quote_if_needed).collect();
-        let mut out = format!("{}:\n", specs.join(", "));
+        let mut out = String::with_capacity(256);
+        push_all(&mut out, &[&specs.join(", "), ":\n"]);
         if let Some(version) = self.data.version.filter(|version| !version.is_empty()) {
-            let _ = writeln!(out, "  version {}", quote(version));
+            push_all(&mut out, &["  version ", &quote(version), "\n"]);
         }
         if let Some(resolved) = &self.data.resolved {
-            let _ = writeln!(out, "  resolved {}", quote(resolved));
+            push_all(&mut out, &["  resolved ", &quote(resolved), "\n"]);
         }
         if let Some(integrity) = self.data.integrity {
-            let _ = writeln!(out, "  integrity {integrity}");
+            push_all(&mut out, &["  integrity ", integrity, "\n"]);
         }
         write_dependencies(&mut out, "dependencies", self.data.dependencies);
         write_dependencies(
@@ -143,14 +143,16 @@ fn write_dependencies(out: &mut String, field: &str, dependencies: Option<&Depen
         .map(|(name, spec)| (name.as_ref(), spec.as_ref()))
         .collect();
     names.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
-    let _ = writeln!(out, "  {field}:");
+    push_all(out, &["  ", field, ":\n"]);
     for (name, spec) in names {
-        let _ = writeln!(
-            out,
-            "    {} {}",
-            quote_if_needed(name),
-            quote_if_needed(spec)
-        );
+        let (name, spec) = (quote_if_needed(name), quote_if_needed(spec));
+        push_all(out, &["    ", &name, " ", &spec, "\n"]);
+    }
+}
+
+fn push_all(out: &mut String, parts: &[&str]) {
+    for part in parts {
+        out.push_str(part);
     }
 }
 
@@ -167,7 +169,10 @@ fn quote_if_needed(value: &str) -> Cow<'_, str> {
 }
 
 fn quote(value: &str) -> String {
-    if value.contains(|c: char| c.is_control() || matches!(c, '"' | '\\')) {
+    let is_plain = |byte: u8| matches!(byte, b' '..=b'~') && !matches!(byte, b'"' | b'\\');
+    if !value.bytes().all(is_plain)
+        && value.contains(|c: char| c.is_control() || matches!(c, '"' | '\\'))
+    {
         serde_json::Value::from(value).to_string()
     } else {
         format!("\"{value}\"")

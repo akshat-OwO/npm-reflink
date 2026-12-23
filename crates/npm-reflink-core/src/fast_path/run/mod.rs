@@ -23,7 +23,7 @@ use crate::{
     lockfile::ProjectManifests,
     policy::Policy,
     store::Store,
-    yarn_lock::{npm_updates_yarn_lock, updated_yarn_lock},
+    yarn_lock::{YarnLockOfTree, is_yarn_lock_of, npm_updates_yarn_lock, updated_yarn_lock},
 };
 
 mod commit;
@@ -56,6 +56,7 @@ pub(super) struct RunCtx<'r> {
     pub(super) policy: Policy,
     pub(super) pass: Pass,
     pub(super) reads_bundles: bool,
+    pub(super) yarn_lock_of_tree: Option<YarnLockOfTree>,
 }
 
 impl RunCtx<'_> {
@@ -196,7 +197,7 @@ fn run_passes(
         } else {
             match plan::noop_or_in_place(&mut ctx, &required_nm_roots)? {
                 ControlFlow::Continue(in_place) => in_place,
-                ControlFlow::Break(result) => return Ok(completed(&ctx, result)),
+                ControlFlow::Break(result) => return Ok(completed(&mut ctx, result)),
             }
         };
 
@@ -242,13 +243,17 @@ fn run_passes(
         if result.status == FastPathStatus::Done {
             result.pack_warnings = pack_warnings;
         }
-        return Ok(completed(&ctx, result));
+        return Ok(completed(&mut ctx, result));
     }
 }
 
-fn completed(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
+fn completed(ctx: &mut RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
     if !matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop) {
         return result;
+    }
+    if result.status == FastPathStatus::Noop && result.hidden_lockfile_save.is_none() {
+        let made = ctx.yarn_lock_of_tree.take();
+        result.yarn_lock = made.and_then(|made| made.if_current(&ctx.opts.cwd));
     }
     if ctx.opts.post_resolve() {
         result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
@@ -263,6 +268,9 @@ fn completed(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
             &ctx.manifests,
         );
     }
+    let hook_writes_it =
+        |text: &String| ctx.opts.post_resolve() || !is_yarn_lock_of(&ctx.opts.cwd, text);
+    result.yarn_lock = result.yarn_lock.filter(hook_writes_it);
     result
 }
 

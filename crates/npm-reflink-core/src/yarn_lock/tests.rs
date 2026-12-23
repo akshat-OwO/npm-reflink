@@ -1,4 +1,7 @@
+use npm_reflink_testing::TempDir;
+
 use super::*;
+use crate::fast_path::fs_identity;
 
 const LOCKFILE: &str = r#"{"name":"root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{
 "":{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"x":"1.x","y":"^1.0.0","z":"1.x","true-case":"*"}},
@@ -116,4 +119,27 @@ fn a_package_below_a_missing_one_depends_on_what_is_above_it() {
             "b@^5.0.0:\n  version \"5.0.0\"\n  dependencies:\n    a \"^4.0.2\"",
         ]
     );
+}
+
+#[test]
+fn a_yarn_lock_of_a_tree_another_install_changed_is_not_used() {
+    let project = TempDir::new().unwrap();
+    let hidden_lockfile = project.path().join(HIDDEN_LOCKFILE_REL);
+    let write = |path: &Path| fs::write(path, "{}").unwrap();
+    fs::create_dir(project.path().join("node_modules")).unwrap();
+    write(&hidden_lockfile);
+    let made = || YarnLockOfTree {
+        text: "made".to_owned(),
+        hidden_lockfile: fs_identity(&hidden_lockfile).unwrap(),
+    };
+
+    let (unchanged, replaced) = (made(), made());
+    assert_eq!(
+        unchanged.if_current(project.path()).as_deref(),
+        Some("made")
+    );
+    let staged = project.path().join("staged");
+    write(&staged);
+    fs::rename(&staged, &hidden_lockfile).unwrap();
+    assert_eq!(replaced.if_current(project.path()), None);
 }
