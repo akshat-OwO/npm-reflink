@@ -205,6 +205,7 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
+  const flagsChanged = postResolveFlagsOutsideBundles(result, tree);
   const bundlesPruned = postResolveDropBelowBundled({
     belowBundled,
     installed,
@@ -239,6 +240,7 @@ async function tryPostResolve(x, r, arb, options) {
   const treeChanged =
     binsChanged ||
     gypMarked ||
+    flagsChanged ||
     bundlesPruned ||
     manifestsReplaced ||
     bundlesRead ||

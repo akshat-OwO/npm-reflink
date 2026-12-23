@@ -1,5 +1,6 @@
 mod depth_flags;
 mod flags;
+mod shadowed;
 use std::{
     borrow::Cow,
     cell::OnceCell,
