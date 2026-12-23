@@ -60,7 +60,7 @@ pub(super) fn check_dependencies_unchanged(
                 .zip(&installed)
                 .all(|((published, from), (installed, meta))| {
                     let removed = from.len().checked_sub(meta.len());
-                    published == installed
+                    published.as_os_str() == installed.as_os_str()
                         && removed.is_some_and(|bytes| bytes <= CARRIAGE_RETURN_NPM_REMOVES)
                 });
         if !unchanged {
@@ -193,7 +193,7 @@ pub(super) fn package_files(dir: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata
             }
         }
     }
-    files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    files.sort_by(|(a, _), (b, _)| a.as_os_str().cmp(b.as_os_str()));
     Ok(files)
 }
 
