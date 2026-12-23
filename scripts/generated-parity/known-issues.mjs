@@ -86,6 +86,15 @@ function skippedPackages(run, excludes) {
 /** The name a package is installed under. */
 const packageName = (location) => location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
 
+/** Whether the registry has another package with a command of the one at `location`. */
+function sharesCommand({ packages: published }, packages, location) {
+  const own = packages[location].name ?? packageName(location);
+  return Object.entries(published).some(
+    ([name, versions]) =>
+      name !== own && Object.values(versions).some(({ bin }) => Object.keys(bin ?? {}).some((command) => command in packages[location].bin)),
+  );
+}
+
 /** Whether another package's tarball brings the one at `location`. npm doesn't always mark it `inBundle`. */
 const isBundled = (packages, location) =>
   packages[location].inBundle ||
@@ -269,13 +278,14 @@ export const RULES = [
     // npm unpacks that one over its folder, npm-reflink into a new one without the emptied folders.
     known: 'empty folder of a package with a shared command on npm 10',
     docs: ACCEPTED,
-    explains({ found, plain, npmMajor, path, run }) {
+    explains({ found, plain, npmMajor, path, run, history, testCase }) {
       if (npmMajor !== 10 || path.status !== 'done-after-resolve' || run[0] !== 'install') return [];
+      if (!history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
       const packages = lockedPackages(plain);
       if (![...skippedPackages(plain)].some((at) => packages[at].bundleDependencies && !isInstalled(plain, at))) return [];
       const empty = emptyFolders(found, plain).filter(([, { path: folder }]) => {
         const parent = folder.replace(/\/node_modules(?:\/@[^/]+)?$/, '');
-        return packages[parent]?.bin && isInstalled(plain, parent);
+        return packages[parent]?.bin && isInstalled(plain, parent) && sharesCommand(testCase, packages, parent);
       });
       return empty.length === entriesOf(found, 'node_modules').length ? keysOf(empty) : [];
     },
@@ -427,7 +437,7 @@ export const RULES = [
       if (npmMajor !== 10) return [];
       const packages = lockedPackages(plain);
       const warnings = [...skippedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked))]
-        .filter((location) => packages[location].deprecated)
+        .filter((location) => packages[location].deprecated && !isInstalled(plain, location))
         .map((location) => {
           const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
           return `- npm warn deprecated ${name}@${packages[location].version}: ${packages[location].deprecated}`;

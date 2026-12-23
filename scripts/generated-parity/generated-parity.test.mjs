@@ -331,13 +331,20 @@ test('skips an empty folder on npm 10 only below a package with a command', () =
     packages: { [at]: { bin }, [skipped]: { optional: true, os: ['win32'], ...bundler } },
     tree: `${file}${folders.map((folder) => `d ${folder} 0755\n`).join('')}${more}`,
   });
-  const update = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
+  const installed = { edits: [], run: ['install'], exit: 0 };
+  const packages = { a: { '1.0.0': { bin: { tool: 'a.js' } } }, b: { '1.0.0': { bin: { tool: 'b.js' } } } };
+  const update = { npmMajor: 10, status: 'done-after-resolve', run: ['install'], history: [installed, installed], packages };
   const rule = ['empty folder of a package with a shared command on npm 10'];
   const folders = [`${at}/node_modules`, `${at}/node_modules/@s`];
   assert.deepEqual(known(run(folders), run([]), update), [rule, 0, true]);
   assert.deepEqual(known(run(folders), run([]), { ...update, npmMajor: 11 })[0], [], 'npm 11');
   assert.deepEqual(known(run(folders), run([]), { ...update, status: 'done' })[0], [], 'npm did not resolve it');
   assert.deepEqual(known(run([], {}), run(folders), update)[0], [], 'npm-reflink has the folder');
+  assert.deepEqual(known(run(folders), run([]), { ...update, history: [installed] })[0], [], 'the first install');
+  assert.deepEqual(known(run(folders), run([]), { ...update, history: [{ ...installed, exit: 1 }, installed] })[0], [], 'the install before failed');
+  for (const other of [{}, { b: { '1.0.0': { bin: { other: 'b.js' } } } }]) {
+    assert.deepEqual(known(run(folders), run([]), { ...update, packages: { a: packages.a, ...other } })[0], [], 'no other package has the command');
+  }
   for (const [without, why] of [[{ bin: null }, 'it has no command'], [{ bundler: {} }, 'the skipped package bundles nothing']]) {
     assert.deepEqual(known(run(folders, without), run([], without), update)[0], [], why);
   }
@@ -361,6 +368,15 @@ test('skips a deprecation warning on npm 10 only below a skipped package', () =>
     assert.deepEqual(compare(10, excludes, '3.0.0')[0], [], 'another version');
   }
   assert.deepEqual(compare(10, { engines: { node: '>=1' } })[0], [], 'npm did not skip it');
+
+  const packages = {
+    'node_modules/a': { version: '1.0.0', optional: true, dependencies: { b: '1.0.0' }, engines: { node: '>=99' } },
+    'node_modules/b': { version: '1.0.0', optional: true, deprecated: 'old' },
+    'node_modules/c': { version: '1.0.0', optional: true, dependencies: { b: '1.0.0' } },
+  };
+  const tree = ['b', 'c'].map((name) => `f node_modules/${name}/package.json 0644 1 ${HASH} links=1\n`).join('');
+  const shared = known({ packages, tree, stderr: 'npm warn deprecated b@1.0.0: old\n' }, { packages, tree }, { npmMajor: 10 });
+  assert.deepEqual(shared[0], [], 'an installed package needs it too');
 });
 
 test('skips a package missing from a bundle only when it has a bundle itself', () => {
