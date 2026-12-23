@@ -561,42 +561,6 @@ export const RULES = [
       return keysOf([...entries, ...flags, ...entriesOf(found, 'stderr').filter(([, { text }]) => damaged.test(text))]);
     },
   },
-  {
-    // A package has an optional dependency that isn't published, and npm 10 calculates every flag again.
-    // npm-reflink keeps the lockfile's, which lack some. With `--omit`, it installs those packages.
-    known: 299,
-    explains({ found, plain, npmMajor, path: { status }, run }) {
-      if (npmMajor !== 10 || status !== 'done') return [];
-      const packages = lockedPackages(plain);
-      const unpublished = Object.keys(packages).some((at) =>
-        Object.keys(packages[at].optionalDependencies ?? {}).some((name) => !packages[resolveFrom(packages, at, name)]),
-      );
-      if (!unpublished) return [];
-      const { devDependencies = {}, optionalDependencies = {} } = packages[''];
-      const bundledToo = (name) => Object.keys(packages).some((at) => packages[at].inBundle && packageName(at) === name);
-      const unmarkedFrom = (dependencies) => {
-        const roots = Object.keys(dependencies).filter(bundledToo).map((name) => `node_modules/${name}`);
-        return [...withDependencies(packages, roots.filter((at) => packages[at]))].filter(
-          (at) => !['dev', 'optional', 'devOptional', 'peer'].some((flag) => packages[at][flag]),
-        );
-      };
-      const unmarked = unmarkedFrom({ ...devDependencies, ...optionalDependencies });
-      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]\["(?:dev|optional)"\]$/.exec(at)?.[1];
-        return unmarked.includes(location) && text.endsWith(': true -> (absent)');
-      });
-      const missing = unmarkedFrom({ ...(omitted(run, 'dev') && devDependencies), ...(omitted(run, 'optional') && optionalDependencies) }).filter(
-        (at) => !isInstalled(plain, at),
-      );
-      const inside = (file) => missing.some((at) => file === at || file.startsWith(`${at}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-        if (kind === 'bin-links') return text.startsWith('+ ') && inside(binOwner(text));
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        return locked ? missing.includes(locked) && text.includes(': (absent) -> ') : text.startsWith('+ ') && inside(file);
-      });
-      return keysOf([...flags, ...files, ...(files.length > 0 ? entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text)) : [])]);
-    },
-  },
 ];
 
 /**

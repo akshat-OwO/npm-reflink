@@ -318,18 +318,6 @@ const CASES = [
     steps: [step('install')],
   },
   {
-    // `a` bundles a `b` that doesn't match its own range, and nobody published `c`. npm leaves the
-    // root's optional `b` out. npm-reflink installs it.
-    known: 299,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: 'latest' }, optionalDependencies: { c: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
-      b: { '1.0.0': {}, '2.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, optionalDependencies: { b: '2.0.0' } }) },
-    steps: [step('ci --omit=optional')],
-  },
-  {
     // npm skips `b@3.0.0`, which leaves an optional `d` that bundles `e`. npm takes `optional` off `e`.
     known: 300,
     npm: [10],
