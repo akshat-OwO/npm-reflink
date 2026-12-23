@@ -223,6 +223,7 @@ async function tryPostResolve(x, r, arb, options) {
   let bundlesLoaded = 0;
   if (bundlers.unloaded.length > 0) {
     bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
+    postResolveDropShadowed(bundlers.unloaded, result);
     if (AuditReport) {
       audit = AuditReport.load(tree, { ...arb.options });
     }

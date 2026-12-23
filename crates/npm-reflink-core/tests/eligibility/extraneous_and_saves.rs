@@ -217,6 +217,52 @@ fn extraneous_entries_npm_handles_differently_fall_back() {
 }
 
 #[test]
+fn a_bundled_package_marked_extraneous_stays_with_its_bundler() {
+    let bundler = |name: &str, flag: &str| {
+        let extra = json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}, flag: true,
+        });
+        reg_entry_extra(name, "1.0.0", extra)
+    };
+    let inner = json!({"version": "1.0.0", "extraneous": true, "inBundle": true});
+    let root = json!({"name": "root", "version": "1.0.0", "devDependencies": {"needed": "1.0.0"}});
+    let dir = TempDir::new().unwrap();
+    write_json(&dir.path().join("package.json"), &root);
+    let write_lock = |with_unneeded: bool| {
+        let mut packages = json!({
+            "": root,
+            "node_modules/needed": bundler("needed", "dev"),
+            "node_modules/needed/node_modules/inner": inner,
+        });
+        if with_unneeded {
+            packages["node_modules/unneeded"] = bundler("unneeded", "extraneous");
+            packages["node_modules/unneeded/node_modules/inner"] = inner.clone();
+        }
+        let lock = json!({
+            "lockfileVersion": 3, "name": "root", "version": "1.0.0", "requires": true,
+            "packages": packages,
+        });
+        write_json(&dir.path().join("package-lock.json"), &lock);
+    };
+    let kept = [
+        "node_modules/needed",
+        "node_modules/needed/node_modules/inner",
+    ];
+    for (npm, command, with_unneeded) in [
+        ("10.9.11", "ci", false),
+        ("10.9.11", "install", true),
+        ("12.2.3", "ci", true),
+        ("12.2.3", "install", true),
+    ] {
+        write_lock(with_unneeded);
+        let planned = planned_paths(&eval_with_npm(dir.path(), npm, &[command]));
+        assert!(planned.iter().eq(kept), "npm {npm} {command}: {planned:?}");
+        let omitted = planned_paths(&eval_with_npm(dir.path(), npm, &[command, "--omit=dev"]));
+        assert!(omitted.is_empty(), "npm {npm} {command}: {omitted:?}");
+    }
+}
+
+#[test]
 fn ci_extraneous_probe_reads_npm_ci_js_before_the_version() {
     let (_install, rt) = npm_runtime_with_version("11.21.3");
     assert_eq!(rt.ci_prunes_extraneous(), Some(true));

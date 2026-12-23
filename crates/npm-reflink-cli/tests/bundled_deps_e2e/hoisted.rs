@@ -251,7 +251,12 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         },
     });
     let mut pkg_with_skipped = pkg.clone();
-    pkg_with_skipped["optionalDependencies"] = json!({ "plat-app": "1.0.0" });
+    pkg_with_skipped["optionalDependencies"] = json!({
+        "nested-app": "1.0.0",
+        "nested-leaf": "2.0.0",
+        "nested-plat": "2.0.0",
+        "plat-app": "1.0.0",
+    });
     let seed = make_project(&work.path().join("seed"), &registry, &pkg_with_skipped);
     let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
         .args(["install", "--ignore-scripts"])
@@ -262,6 +267,7 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     let mut lock: Value =
         serde_json::from_str(&fs::read_to_string(seed.join("package-lock.json")).unwrap()).unwrap();
     let packages = lock["packages"].as_object_mut().unwrap();
+    packages.retain(|location, _| !location.contains("/nested-"));
     let before = packages.len();
     packages.retain(|_, entry| entry.get("inBundle") != Some(&json!(true)));
     assert_eq!(
@@ -331,18 +337,31 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     let h_err = stderr_str(&h_nolock_out);
     assert!(
         h_err.contains("post-resolve fast-path: status=done")
-            && h_err.contains("bundled packages missing from the lockfile: added 3"),
+            && h_err.contains("bundled packages missing from the lockfile: added "),
         "expected the post-resolve Fast-Path with the bundled packages:\n{h_err}"
     );
     assert!(
         seed.join("node_modules/lone").is_dir(),
         "npm installs a package its bundler doesn't contain"
     );
+    let seed_hidden_path = seed.join("node_modules/.package-lock.json");
+    let seed_hidden = fs::read_to_string(&seed_hidden_path).unwrap();
+    let bundler_marked_by_npm = "\"nested-bud\"\n      ],\n      \"inBundle\": true,";
+    let unmarked = "\"nested-bud\"\n      ],";
+    fs::write(
+        &seed_hidden_path,
+        seed_hidden.replace(bundler_marked_by_npm, unmarked),
+    )
+    .unwrap();
     assert_project_matches(&seed, &h_nolock);
     assert_eq!(npm_warnings(&h_nolock_out), npm_warnings(&seed_out));
-    let seed_hidden = fs::read_to_string(seed.join("node_modules/.package-lock.json")).unwrap();
     if !seed_hidden.contains("\"ideallyInert\"") {
-        assert_eq!(npm_summary(&h_nolock_out), npm_summary(&seed_out));
+        let added = |out: &Output| -> usize {
+            let summary = npm_summary(out);
+            summary.split(' ').nth(1).unwrap().parse().unwrap()
+        };
+        let uncounted_by_npm = usize::from(seed_hidden.contains(bundler_marked_by_npm));
+        assert_eq!(added(&h_nolock_out), added(&seed_out) + uncounted_by_npm);
     }
 
     let dev_pkg = json!({

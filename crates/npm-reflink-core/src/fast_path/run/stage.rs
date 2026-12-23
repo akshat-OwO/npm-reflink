@@ -97,6 +97,7 @@ pub(super) fn resolve_scripts(
         store,
         &ctx.policy,
         ctx.npm_major,
+        &|| ctx.config.records_libc(),
         opts.fallback_on_root_scripts,
     )? {
         ScriptPlanOutcome::Ready(resolved) => resolved,

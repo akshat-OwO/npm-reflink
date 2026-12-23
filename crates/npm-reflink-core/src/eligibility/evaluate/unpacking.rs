@@ -1,9 +1,12 @@
+use std::cell::OnceCell;
+
 use super::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnpackSkips {
     pub(crate) bundled: BTreeSet<String>,
     pub(crate) unread_bundlers: BTreeSet<String>,
+    pub(crate) missing_from_bundles: BTreeSet<String>,
 }
 
 pub(super) struct UnpackInputs<'s, 'a> {
@@ -81,7 +84,7 @@ pub(super) fn skipped_while_unpacking<'a>(
     unsupported: &[&'a str],
     lookup: &mut dyn IntegrityLookup,
 ) -> (BTreeSet<&'a str>, UnpackSkips) {
-    let bundles = unlisted_bundles(inputs, lookup);
+    let bundles = unlisted_bundles(inputs, unsupported, lookup);
     if bundles.is_empty() {
         let skipped = unsupported
             .iter()
@@ -140,11 +143,19 @@ pub(super) fn skipped_while_unpacking<'a>(
             }
         }
     }
+    let mut never_checked: BTreeSet<&str> = BTreeSet::new();
     for loc in unsupported {
-        if !skipped.contains(loc) && !tree.required.contains(loc) {
+        if skipped.contains(loc) || tree.required.contains(loc) {
+            continue;
+        }
+        if tree.counts_as_bundled(loc) {
+            never_checked.insert(loc);
+            never_checked.extend(emptied_with(inputs, loc));
+        } else {
             skipped.extend(tree.optional_set(loc));
         }
     }
+    never_checked.retain(|loc| !skipped.contains(loc) && !is_below_any(loc, &skipped));
 
     unread.retain(|loc| !is_below_any(loc, &skipped));
     let below_skipped: Vec<&str> = tree
@@ -169,8 +180,29 @@ pub(super) fn skipped_while_unpacking<'a>(
     let skips = UnpackSkips {
         bundled,
         unread_bundlers: unread.into_iter().map(str::to_owned).collect(),
+        missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
     };
     (in_lockfile, skips)
+}
+
+fn emptied_with<'a>(
+    inputs: &UnpackInputs<'_, 'a>,
+    never_checked: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let packages = inputs.packages;
+    let comes_with_nested_bundler = move |loc: &str, entry: &LockfilePackage<'_>| {
+        let mut bundler = loc;
+        while bundler != never_checked && packages.get(bundler).is_some_and(|entry| entry.in_bundle)
+        {
+            bundler = parent_resolve_dir(bundler);
+        }
+        entry.has_bundle_dependencies() || (bundler != loc && bundler != never_checked)
+    };
+    packages_inside(packages, never_checked)
+        .filter(move |(loc, entry)| {
+            !inputs.omission.contains(loc) && !comes_with_nested_bundler(loc, entry)
+        })
+        .map(|(loc, _)| loc)
 }
 
 fn is_below_any(loc: &str, skipped: &BTreeSet<&str>) -> bool {
@@ -213,11 +245,30 @@ fn bundlers_by_depth<'a>(inputs: &UnpackInputs<'_, 'a>) -> BTreeMap<usize, Vec<&
 
 fn unlisted_bundles<'a>(
     inputs: &UnpackInputs<'_, 'a>,
+    unsupported: &[&'a str],
     lookup: &mut dyn IntegrityLookup,
 ) -> BTreeMap<&'a str, Bundle> {
+    let tied = OnceCell::new();
+    let is_tied_to_skipped = |loc: &str| {
+        tied.get_or_init(|| {
+            let edges = inputs.optional_sets.edges();
+            tied_by_required_edges(edges, inputs.workspace_paths, unsupported)
+        })
+        .contains(loc)
+    };
     bundlers(inputs)
-        .filter(|(loc, _)| !packages_inside(inputs.packages, loc).any(|(_, entry)| entry.in_bundle))
-        .map(|(loc, entry)| (loc, read_bundle(inputs, lookup, loc, entry)))
+        .filter_map(|(loc, entry)| {
+            let inside = || packages_inside(inputs.packages, loc);
+            let is_listed = inside().any(|(_, entry)| entry.in_bundle);
+            let may_replace_tied =
+                || inside().any(|(loc, entry)| !entry.in_bundle && is_tied_to_skipped(loc));
+            if is_listed && !may_replace_tied() {
+                return None;
+            }
+            let bundle = read_bundle(inputs, lookup, loc, entry);
+            let adds_nothing = is_listed && matches!(bundle, Bundle::OnDisk(_));
+            (!adds_nothing).then_some((loc, bundle))
+        })
         .collect()
 }
 
@@ -262,6 +313,7 @@ struct UnpackedTree<'t> {
     workspace_paths: &'t BTreeSet<String>,
     legacy_peer_deps: bool,
     loaded: BTreeMap<&'t str, &'t LockfilePackage<'t>>,
+    replaced: BTreeSet<&'t str>,
     required: BTreeSet<&'t str>,
     edges_out: EdgeMap<'t>,
     edges_in: EdgeMap<'t>,
@@ -275,6 +327,7 @@ impl<'t> UnpackedTree<'t> {
             workspace_paths: inputs.workspace_paths,
             legacy_peer_deps: inputs.effective.legacy_peer_deps,
             loaded: BTreeMap::new(),
+            replaced: BTreeSet::new(),
             required: BTreeSet::new(),
             edges_out: edges_out.clone(),
             edges_in: edges_in.clone(),
@@ -291,9 +344,35 @@ impl<'t> UnpackedTree<'t> {
         )
     }
 
+    fn counts_as_bundled(&self, loc: &'t str) -> bool {
+        npm_bundler(
+            self.packages,
+            &self.edges_in,
+            self.workspace_paths,
+            loc,
+            &mut BTreeSet::new(),
+        )
+        .is_some_and(|bundler| !bundler.is_empty())
+    }
+
     fn load_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
+        self.remove_replaced(bundler, bundle);
         self.keep_bundle(bundler, bundle);
         self.require_dependencies(bundler);
+    }
+
+    fn remove_replaced(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
+        let copies: BTreeSet<&str> = bundle.keys().map(AsRef::as_ref).collect();
+        let replaced: Vec<&str> = packages_inside(self.packages, bundler)
+            .map(|(loc, _)| loc)
+            .filter(|loc| !copies.contains(loc) && is_below_any(loc, &copies))
+            .collect();
+        for loc in replaced {
+            for (to, _) in self.edges_out.remove(loc).unwrap_or_default() {
+                self.unlink(loc, to);
+            }
+            self.replaced.insert(loc);
+        }
     }
 
     fn keep_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
@@ -362,7 +441,7 @@ impl<'t> UnpackedTree<'t> {
             .map(|(loc, entry)| (loc.as_ref(), entry))
             .into_iter()
             .chain(packages_inside(self.packages, bundler))
-            .filter(|(_, entry)| !entry.link)
+            .filter(|(loc, entry)| !entry.link && !self.replaced.contains(loc))
             .collect()
     }
 
@@ -401,8 +480,10 @@ impl<'t> UnpackedTree<'t> {
             if let Some((loc, _)) = self.loaded.get_key_value(candidate.as_str()) {
                 return Some(loc);
             }
-            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str()) {
-                return resolve_link_target(self.packages, entry).or(Some(loc.as_ref()));
+            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str())
+                && !self.replaced.contains(loc.as_ref())
+            {
+                return outer_link_target(self.packages, entry).or(Some(loc));
             }
             if parent.is_empty() {
                 return None;

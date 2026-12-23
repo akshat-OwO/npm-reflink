@@ -247,6 +247,7 @@ function gitFetchFacts(pacote, fetcher, baseEnv, canTellSource) {
 }
 
 async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
+  useNpmCompileCache(npmDir);
   const configMain = require.resolve('@npmcli/config', { paths: [npmDir] });
   const Config = require(configMain);
   const defs = require(require.resolve('@npmcli/config/lib/definitions', { paths: [npmDir] }));
@@ -303,6 +304,7 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
 }
 
 async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
+  useNpmCompileCache(npmDir);
   installPackumentIndexHook(fs, path, npmDir);
   installResolutionWrappers(path, npmDir);
   const pacotePath = require.resolve('pacote', { paths: [npmDir] });
