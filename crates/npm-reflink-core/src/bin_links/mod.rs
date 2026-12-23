@@ -99,3 +99,6 @@ use target_fix::{ensure_executable_without_mutating_store, fix_bin_target};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod staged_tests;

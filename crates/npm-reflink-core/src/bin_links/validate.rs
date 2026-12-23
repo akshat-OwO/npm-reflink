@@ -62,19 +62,17 @@ type TreesAfterSwap = BTreeMap<PathBuf, Option<PathBuf>>;
 #[derive(Clone, Copy)]
 pub(super) struct Staging<'a> {
     pub(super) cwd: &'a Path,
-    pub(super) plan: &'a Plan,
     pub(super) staged_nm_roots: &'a BTreeMap<String, PathBuf>,
+    pub(super) workspaces: &'a [&'a str],
 }
 
 impl Staging<'_> {
     fn trees_after_swap(&self) -> io::Result<TreesAfterSwap> {
         let mut trees = BTreeMap::new();
-        let removed = self.plan.nodes.iter().filter_map(|node| match &node.kind {
-            PlannedNodeKind::Link { link_target } if !self.plan.is_store_link(&node.path) => {
-                Some((format!("{link_target}/node_modules"), None))
-            }
-            _ => None,
-        });
+        let removed = self
+            .workspaces
+            .iter()
+            .map(|workspace| (format!("{workspace}/node_modules"), None));
         let staged = self
             .staged_nm_roots
             .iter()

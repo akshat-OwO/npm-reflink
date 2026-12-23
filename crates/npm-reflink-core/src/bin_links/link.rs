@@ -5,6 +5,7 @@ pub fn materialize_bin_links(
     cwd: &Path,
     plan: &Plan,
     staged_nm_roots: &BTreeMap<String, PathBuf>,
+    workspaces: &[&str],
     umask: Umask,
     workers: usize,
 ) -> Result<(), BinLinksError> {
@@ -13,8 +14,8 @@ pub fn materialize_bin_links(
         .partition(|bin| bin.workspace_target.is_some());
     let mut targets = TargetCache::before_swap(Staging {
         cwd,
-        plan,
         staged_nm_roots,
+        workspaces,
     });
     let mut fixed: BTreeSet<PathBuf> = BTreeSet::new();
     for bins in [packages, local_links] {
