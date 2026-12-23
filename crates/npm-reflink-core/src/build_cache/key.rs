@@ -5,6 +5,7 @@ const BUILD_KEY_VERSION: u32 = 2;
 const ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry\0";
 
 const LINKABLE_ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry with a link record\0";
+const LOST_LINK_DOMAIN: &[u8] = b"npm-reflink built store entry that lost a link\0";
 
 const BUILD_CONFIG_LAYERS: [&str; 7] = [
     "default", "builtin", "global", "user", "project", "env", "cli",
@@ -165,6 +166,10 @@ impl PreparedBuildKey {
 
     pub fn linkable_entry_integrity(&self, secret: &KeySecret) -> Integrity {
         self.integrity_in(LINKABLE_ENTRY_DOMAIN, secret)
+    }
+
+    pub fn lost_link_note_integrity(&self, secret: &KeySecret) -> Integrity {
+        self.integrity_in(LOST_LINK_DOMAIN, secret)
     }
 
     fn integrity_in(&self, domain: &[u8], secret: &KeySecret) -> Integrity {

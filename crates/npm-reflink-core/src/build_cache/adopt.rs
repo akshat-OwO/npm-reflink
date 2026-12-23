@@ -3,7 +3,34 @@ use super::{
     *,
 };
 
-pub(super) fn holds_a_lost_link(
+const LOST_LINK_NOTE: &str = "lost-link";
+
+pub(super) fn lost_a_link(
+    store: &Store,
+    entry: &StoreEntry,
+    key: &PreparedBuildKey,
+    secret: &KeySecret,
+    dependencies: &[InstalledDependency],
+) -> bool {
+    let note = key.lost_link_note_integrity(secret);
+    if let Some(noted) = store.lookup(&note) {
+        let _ = store.touch(&noted);
+        return true;
+    }
+    match holds_a_lost_link(store, entry.path(), key.package(), dependencies) {
+        Ok(false) => false,
+        Ok(true) => {
+            let _ = store.ingest_with(&note, |staging| {
+                fs::create_dir(staging)?;
+                fs::write(staging.join(LOST_LINK_NOTE), "")
+            });
+            true
+        }
+        Err(_) => true,
+    }
+}
+
+fn holds_a_lost_link(
     store: &Store,
     entry: &Path,
     package: &Integrity,

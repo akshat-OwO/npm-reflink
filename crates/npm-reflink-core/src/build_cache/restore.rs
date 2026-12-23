@@ -1,5 +1,5 @@
 use super::{
-    adopt::{adopt, holds_a_lost_link},
+    adopt::{adopt, lost_a_link},
     links::PlannedLinks,
     *,
 };
@@ -125,7 +125,7 @@ pub fn extract_built(
             Some(links)
         }
         Some(linkable) => {
-            if holds_a_lost_link(store, entry.path(), key.package(), dependencies).unwrap_or(true) {
+            if lost_a_link(store, &entry, key, &secret, dependencies) {
                 return Ok(BuildExtractOutcome::LostLink);
             }
             let _ = adopt(store, &entry, linkable);

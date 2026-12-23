@@ -258,6 +258,29 @@ fn a_link_to_a_changed_dependency_file_is_not_saved() {
 }
 
 #[test]
+fn an_older_entry_that_lost_a_link_is_compared_once() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let built = fixture.project("built");
+    link(
+        &built.dependency.join("bin/tool"),
+        &built.package.join("bin/run"),
+    );
+    assert_eq!(fixture.save(&built, false), "saved");
+    assert_eq!(
+        fixture.restore(&fixture.project("first"), true),
+        "lost-link"
+    );
+
+    let second = fixture.project("second");
+    fs::remove_file(second.dependency.join("bin/tool")).unwrap();
+    assert_eq!(
+        fixture.restore(&second, true),
+        "lost-link",
+        "without the file, only the note from the first restore can tell"
+    );
+}
+
+#[test]
 fn a_link_to_a_file_npm_made_executable_is_restored() {
     let fixture = Fixture::new(Layout::Hoisted);
     let project = |name| {
