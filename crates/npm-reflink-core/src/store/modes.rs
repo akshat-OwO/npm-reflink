@@ -110,12 +110,12 @@ fn finalize_staged_dir(
 }
 
 #[cfg(unix)]
-pub(super) fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, dst)
 }
 
 #[cfg(not(unix))]
-pub(super) fn create_symlink(_target: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn create_symlink(_target: &Path, dst: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(

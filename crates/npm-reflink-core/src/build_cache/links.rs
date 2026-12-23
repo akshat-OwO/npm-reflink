@@ -1,0 +1,207 @@
+use super::*;
+
+const LINK_RECORD: &str = ".npm-reflink-links.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledDependency {
+    pub name: String,
+    pub dir: PathBuf,
+    pub integrity: Integrity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecordedLink {
+    path: PathBuf,
+    dependency: String,
+    dependency_path: PathBuf,
+    size: u64,
+    mode: u32,
+}
+
+impl RecordedLink {
+    fn source(&self, dependencies: &[InstalledDependency]) -> Option<PathBuf> {
+        let dependency = dependencies.iter().find(|d| d.name == self.dependency)?;
+        let source = dependency.dir.join(&self.dependency_path);
+        let meta = fs::symlink_metadata(&source).ok()?;
+        (stays_inside(&self.path)
+            && stays_inside(&self.dependency_path)
+            && meta.is_file()
+            && meta.len() == self.size
+            && is_executable(&meta) == is_executable_mode(self.mode))
+        .then_some(source)
+    }
+}
+
+fn stays_inside(path: &Path) -> bool {
+    path.components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+pub(super) fn find_links(
+    store: &Store,
+    src: &Path,
+    dependencies: &[InstalledDependency],
+) -> Result<Vec<RecordedLink>, String> {
+    if dependencies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = |dir: &Path| {
+        package_files(dir).map_err(|err| format!("cannot list `{}`: {err}", dir.display()))
+    };
+    let shared: Vec<_> = list(src)?
+        .into_iter()
+        .filter_map(|(path, meta)| Some((path, shared_file_id(&meta)?)))
+        .collect();
+    if shared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut owners: BTreeMap<(u64, u64), (&InstalledDependency, PathBuf, fs::Metadata)> =
+        BTreeMap::new();
+    for dependency in dependencies {
+        for (path, meta) in list(&dependency.dir)? {
+            if let Some(id) = shared_file_id(&meta) {
+                owners.entry(id).or_insert((dependency, path, meta));
+            }
+        }
+    }
+    let mut links = Vec::new();
+    for (path, id) in shared {
+        let Some((dependency, dependency_path, meta)) = owners.get(&id) else {
+            continue;
+        };
+        if !matches_store_entry(store, dependency, dependency_path, meta) {
+            return Err(format!(
+                "`{}` is linked to a file of {} that isn't as published",
+                path.display(),
+                dependency.name
+            ));
+        }
+        links.push(RecordedLink {
+            path,
+            dependency: dependency.name.clone(),
+            dependency_path: dependency_path.clone(),
+            size: meta.len(),
+            mode: if is_executable(meta) { 0o755 } else { 0o644 },
+        });
+    }
+    Ok(links)
+}
+
+fn matches_store_entry(
+    store: &Store,
+    dependency: &InstalledDependency,
+    path: &Path,
+    installed: &fs::Metadata,
+) -> bool {
+    let Some(entry) = store.lookup(&dependency.integrity) else {
+        return false;
+    };
+    let published = entry.path().join(path);
+    let Ok(meta) = fs::symlink_metadata(&published) else {
+        return false;
+    };
+    meta.is_file()
+        && is_executable(&meta) == is_executable(installed)
+        && (shared_file_id(&meta).is_some_and(|id| Some(id) == shared_file_id(installed))
+            || (meta.len() == installed.len()
+                && same_bytes(&published, &dependency.dir.join(path)).unwrap_or(false)))
+}
+
+pub(super) fn leave_out_links(entry: &Path, links: &[RecordedLink]) -> io::Result<()> {
+    for link in links {
+        fs::remove_file(entry.join(&link.path))?;
+    }
+    let dir = entry.join("node_modules");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join(LINK_RECORD), serde_json::to_vec(links)?)
+}
+
+pub(super) struct PlannedLinks(Vec<(PathBuf, PathBuf)>);
+
+impl PlannedLinks {
+    pub(super) fn read(entry: &Path, dependencies: &[InstalledDependency]) -> Option<Self> {
+        let raw = fs::read(entry.join("node_modules").join(LINK_RECORD)).ok()?;
+        let links: Vec<RecordedLink> = serde_json::from_slice(&raw).ok()?;
+        links
+            .into_iter()
+            .map(|link| Some((link.source(dependencies)?, link.path)))
+            .collect::<Option<_>>()
+            .map(Self)
+    }
+
+    pub(super) fn apply(&self, staging: &Path) -> io::Result<()> {
+        fs::remove_dir_all(staging.join("node_modules"))?;
+        for (source, path) in &self.0 {
+            fs::hard_link(source, staging.join(path))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn package_files(dir: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
+    let mut files = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        for entry in fs::read_dir(dir.join(&rel))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if rel.as_os_str().is_empty() && name == "node_modules" {
+                continue;
+            }
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(rel.join(name));
+            } else if file_type.is_file() {
+                files.push((rel.join(name), entry.metadata()?));
+            }
+        }
+    }
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(files)
+}
+
+pub(super) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut a = io::BufReader::with_capacity(64 * 1024, fs::File::open(a)?);
+    let mut b = io::BufReader::with_capacity(64 * 1024, fs::File::open(b)?);
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let len = left.len().min(right.len());
+        if len == 0 {
+            return Ok(left.len() == right.len());
+        }
+        if left[..len] != right[..len] {
+            return Ok(false);
+        }
+        a.consume(len);
+        b.consume(len);
+    }
+}
+
+fn is_executable_mode(mode: u32) -> bool {
+    mode & 0o100 != 0
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    is_executable_mode(meta.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn shared_file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn shared_file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}

@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    links::{find_links, leave_out_links},
+    *,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildIngestOutcome {
@@ -13,6 +16,7 @@ pub fn ingest_built(
     key: &PreparedBuildKey,
     src: &Path,
     node_modules: &[String],
+    dependencies: &[InstalledDependency],
     npm_umask: Umask,
 ) -> Result<BuildIngestOutcome, BuildCacheError> {
     if let Err(reason) =
@@ -20,10 +24,18 @@ pub fn ingest_built(
     {
         return Ok(BuildIngestOutcome::Skipped(reason));
     }
+    let links = match find_links(store, src, dependencies) {
+        Ok(links) => links,
+        Err(reason) => return Ok(BuildIngestOutcome::Skipped(reason)),
+    };
     let secret = GitMemo::new(store.root())
         .secret_or_create()
         .map_err(io_err("create the key secret of", store.root()))?;
-    let id = key.entry_integrity(&secret);
+    let id = if dependencies.is_empty() {
+        key.entry_integrity(&secret)
+    } else {
+        key.linkable_entry_integrity(&secret)
+    };
     let _store_guard = store.read_guard()?;
     if let Some(entry) = store.lookup(&id) {
         let _ = store.touch(&entry);
@@ -34,6 +46,9 @@ pub fn ingest_built(
         let nested = dst.join("node_modules");
         if fs::symlink_metadata(&nested).is_ok() {
             fs::remove_dir_all(&nested)?;
+        }
+        if !dependencies.is_empty() {
+            leave_out_links(dst, &links)?;
         }
         Ok(())
     })?;

@@ -23,26 +23,31 @@ function patchBinLinksFixBin(x) {
       continue;
     }
     const wrappedFixBin = function npmReflinkFixBin(file, ...rest) {
-      if (storeExtractedDirs.size > 0 && typeof file === 'string') {
+      if (typeof file === 'string') {
         let resolved = path.resolve(file);
         try {
           resolved = fs.realpathSync(resolved);
         } catch {
         }
-        let inStoreDest = false;
+        let mayBeStoreFile = resolved.split(path.sep).includes('node_modules');
         for (const prefix of storeExtractedDirs) {
           if (resolved.startsWith(prefix)) {
-            inStoreDest = true;
+            mayBeStoreFile = true;
             break;
           }
         }
-        if (inStoreDest) {
-          let st = null;
-          try {
-            st = fs.lstatSync(resolved);
-          } catch {
+        let st = null;
+        try {
+          st = fs.lstatSync(resolved);
+        } catch {
+        }
+        if (mayBeStoreFile && st && st.isFile() && st.nlink > 1) {
+          const mode = st.mode & 0o777;
+          if (mode === 0o555 && !hasWindowsHashbang(fs, resolved)) {
+            return Promise.resolve();
           }
-          if (st && st.isFile() && st.nlink > 1) {
+          const execMode = 0o777 & ~process.umask();
+          if (mode === 0o444 || mode === 0o555 || (mode & execMode) !== execMode) {
             const dir = path.dirname(resolved);
             let tmp = null;
             let dstFd = null;
@@ -114,6 +119,22 @@ function patchBinLinksFixBin(x) {
     wrappedFixBin.npmReflinkFixBin = true;
     if (require.cache[fixBinPath]) {
       require.cache[fixBinPath].exports = wrappedFixBin;
+    }
+  }
+}
+
+function hasWindowsHashbang(fs, file) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(2048);
+    const length = fs.readSync(fd, buf, 0, buf.length, 0);
+    return /^#![^\n]+\r\n/.test(buf.toString('latin1', 0, length));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      fs.closeSync(fd);
     }
   }
 }

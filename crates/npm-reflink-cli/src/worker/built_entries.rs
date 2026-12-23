@@ -2,8 +2,9 @@ use std::{io, thread};
 
 use npm_reflink_core::{
     build_cache::{
-        BuildExtractOutcome, BuildIngestOutcome, BuildKeyInputs, BuildRestoreClaim,
-        BuildRestoreStep, PreparedBuildKey, build_staging_path, extract_built, ingest_built,
+        BuildExtractOutcome, BuildIngestOutcome, BuildKeyInputs, BuildRestore, BuildRestoreClaim,
+        BuildRestoreStep, InstalledDependency, PreparedBuildKey, build_staging_path, extract_built,
+        ingest_built,
     },
     extract::ExtractService,
     fast_path::FsIdentity,
@@ -11,7 +12,9 @@ use npm_reflink_core::{
 use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
 
-use super::request::{absolute_path, error_response, id_tag, parse_npm_umask, parse_string_list};
+use super::request::{
+    absolute_path, error_response, id_tag, parse_integrity, parse_npm_umask, parse_string_list,
+};
 
 pub(super) fn build_extract(
     service: &ExtractService<Materializer>,
@@ -29,6 +32,10 @@ pub(super) fn build_extract(
             return error_response(id.clone(), &msg);
         }
     };
+    let dependencies = match parse_dependencies(request) {
+        Ok(dependencies) => dependencies,
+        Err(msg) => return error_response(id.clone(), &msg),
+    };
     let tag = format!("{}-b{}", std::process::id(), id_tag(id));
     let Some(staging) = build_staging_path(&dest, &tag) else {
         return error_response(id.clone(), "`dest` has no parent directory");
@@ -44,10 +51,13 @@ pub(super) fn build_extract(
     match extract_built(
         store,
         service.materializer(),
-        &prepared,
-        &dest,
-        &staging,
-        npm_umask,
+        &BuildRestore {
+            key: &prepared,
+            dependencies: &dependencies,
+            dest: &dest,
+            staging: &staging,
+            npm_umask,
+        },
         &checkpoint,
     ) {
         Ok(BuildExtractOutcome::Hit) => json!({ "id": id, "ok": true, "hit": true }),
@@ -73,9 +83,12 @@ pub(super) fn build_ingest(
             return error_response(id.clone(), &msg);
         }
     };
-    let node_modules = match parse_string_list(request, "nodeModules") {
-        Ok(list) => list,
-        Err(msg) => return error_response(id.clone(), &msg),
+    let (node_modules, dependencies) = match (
+        parse_string_list(request, "nodeModules"),
+        parse_dependencies(request),
+    ) {
+        (Ok(node_modules), Ok(dependencies)) => (node_modules, dependencies),
+        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
     };
     let store = service.bridge().store();
     match ingest_built(
@@ -84,6 +97,7 @@ pub(super) fn build_ingest(
         &prepared,
         &src,
         &node_modules,
+        &dependencies,
         npm_umask,
     ) {
         Ok(BuildIngestOutcome::Saved) => json!({ "id": id, "ok": true, "saved": "saved" }),
@@ -102,6 +116,27 @@ fn parse_build_key(request: &Value) -> Result<PreparedBuildKey, String> {
     let inputs = serde_json::from_value::<BuildKeyInputs>(raw.clone())
         .map_err(|e| format!("invalid `key`: {e}"))?;
     inputs.prepare().map_err(|e| e.to_string())
+}
+
+fn parse_dependencies(request: &Value) -> Result<Vec<InstalledDependency>, String> {
+    let list = match request.get("dependencies") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("`dependencies` must be a list".to_owned()),
+    };
+    list.iter()
+        .map(|dependency| {
+            let name = dependency
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("missing `name` of a dependency")?;
+            Ok(InstalledDependency {
+                name: name.to_owned(),
+                dir: absolute_path(dependency, "dir")?,
+                integrity: parse_integrity(dependency)?,
+            })
+        })
+        .collect()
 }
 
 fn staged_message(id: &Value, claim: &BuildRestoreClaim) -> Value {

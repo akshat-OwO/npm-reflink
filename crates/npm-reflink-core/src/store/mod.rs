@@ -213,11 +213,11 @@ pub use install_scripts::{INSTALL_SCRIPT_RECORD_FILE, InstallScriptRecord};
 
 mod modes;
 use modes::{
-    create_symlink, ensure_dir_read_only, finalize_staged_tree, is_dir_read_only,
+    ensure_dir_read_only, finalize_staged_tree, is_dir_read_only,
     set_dir_writable_entry_mode,
 };
 pub(crate) use modes::{
-    ensure_dir_owner_writable, lexical_target_within_root, remove_tree_force, seal_dir_read_only,
+    create_symlink, ensure_dir_owner_writable, lexical_target_within_root, remove_tree_force, seal_dir_read_only,
     seal_entry_root,
 };
 

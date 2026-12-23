@@ -313,6 +313,13 @@ function planExtractHookBuild(arb, nodes, ctx) {
         config,
       },
       nodeModules,
+      dependencies: sub.direct
+        .filter(([, dep]) => !dep.inBundle && !runs(dep))
+        .map(([name, dep]) => ({
+          name,
+          dir: path.resolve(dep.path),
+          integrity: packageIntegrity(dep),
+        })),
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: options.binLinks === false ? [] : bins,

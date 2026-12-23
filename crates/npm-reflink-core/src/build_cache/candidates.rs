@@ -43,7 +43,7 @@ pub fn plan_build_candidates(
         else {
             continue;
         };
-        let Some(subtree) = subtree_digest(plan, location, &nodes, packages, &runs) else {
+        let Some((subtree, direct)) = subtree_digest(plan, location, &nodes, packages, &runs) else {
             continue;
         };
         let bin_target_missing = planned_bins.iter().any(|bin| {
@@ -80,22 +80,37 @@ pub fn plan_build_candidates(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
+            dependencies: direct
+                .into_iter()
+                .filter(|(_, target)| !runs.contains(target))
+                .filter_map(|(name, target)| match &nodes.get(target)?.kind {
+                    PlannedNodeKind::Package { integrity, .. } => Some(BuildDependency {
+                        name: name.to_owned(),
+                        location: target.to_owned(),
+                        integrity: integrity.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect(),
         });
     }
     candidates
 }
 
-fn subtree_digest(
+type DirectDependencies<'a> = Vec<(&'a str, &'a str)>;
+
+fn subtree_digest<'a>(
     plan: &Plan,
     root: &str,
-    nodes: &BTreeMap<&str, &PlannedNode>,
-    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    nodes: &BTreeMap<&'a str, &PlannedNode>,
+    packages: &'a BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     runs: &BTreeSet<&str>,
-) -> Option<String> {
+) -> Option<(String, DirectDependencies<'a>)> {
     let (&root, _) = nodes.get_key_value(root)?;
     let mut order: Vec<&str> = vec![root];
     let mut index: BTreeMap<&str, usize> = BTreeMap::from([(root, 0)]);
     let mut listed: Vec<Value> = Vec::new();
+    let mut direct = Vec::new();
     let mut next = 0;
     while let Some(&path) = order.get(next) {
         next += 1;
@@ -142,6 +157,9 @@ fn subtree_digest(
                     ) {
                         return None;
                     }
+                    if path == root {
+                        direct.push((name, target));
+                    }
                     let number = *index.entry(target).or_insert_with(|| {
                         order.push(target);
                         order.len() - 1
@@ -154,7 +172,7 @@ fn subtree_digest(
         listed.push(json!([content_id, runs.contains(path), edges]));
     }
     let bytes = serde_json::to_vec(&listed).ok()?;
-    Some(hex_lower(&Sha256::digest(&bytes)))
+    Some((hex_lower(&Sha256::digest(&bytes)), direct))
 }
 
 #[derive(Debug, PartialEq, Eq)]
