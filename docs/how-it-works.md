@@ -21,6 +21,7 @@ npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Packag
 
 - On an npm version npm-reflink [doesn't support](platforms.md#npm-and-nodejs-versions), the hook does nothing for these commands either.
 - If the hook or the binary fails, npm installs as it would without npm-reflink.
+- npm turns on Node's [module compile cache](https://nodejs.org/api/module.html#module-compile-cache) in the first lines of its `lib/cli.js`. When the hook needs npm's modules, it loads them before those lines run, so it turns the same cache on first. It does so only if this npm's `lib/cli.js` calls `enableCompileCache()` without an argument. It also does so only once npm's installer is in the cache, which npm puts there itself in commands such as `npm ls` and `npx`: filling the cache takes longer than compiling the modules, so an install that had to fill it would be slower. A Fast-Path Install that needs none of npm's modules never turns it on.
 - `NPM_REFLINK=0` turns the hook off for one process.
 
 [ADR 0001](adr/0001-node-options-interception.md) explains why the hook uses `NODE_OPTIONS`.
