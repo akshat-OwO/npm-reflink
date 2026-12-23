@@ -352,8 +352,22 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
-    let skipped_parent_dirs = skipped_parent_dirs(&skip_inputs, config, &inert, &omitted, &nodes);
+    let unpacks_first = std::cell::OnceCell::new();
+    let unpacks_before_omitting =
+        || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
+    let skipped_parent_dirs = skipped_parent_dirs(
+        &skip_inputs,
+        &unpacks_before_omitting,
+        &inert,
+        &omitted,
+        &nodes,
+    );
     let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
+    let left_out_in_tree = if cmd == InstallCommand::Install {
+        left_out_in_tree(&skip_inputs, &unpacks_before_omitting, &inert, &omitted)
+    } else {
+        BTreeMap::new()
+    };
     let funding = if effective.fund && effective.loglevel != "silent" && resolved.is_none() {
         let omit_counts = effective.install_strategy == InstallStrategy::Linked;
         FundingTree {
@@ -435,6 +449,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             omitted,
             skipped_parent_dirs,
             skipped_bundlers,
+            left_out_in_tree,
             link_target_bins,
             workspace_link_bins,
         },

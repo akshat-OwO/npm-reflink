@@ -1,7 +1,9 @@
 use std::{fs, path::Path};
 
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind, normalize_relpath},
+    eligibility::{
+        InstallCommand, LeftOutPackage, Plan, PlannedNode, PlannedNodeKind, normalize_relpath,
+    },
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
     store::Integrity,
@@ -77,6 +79,27 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
             !entry.link && entry.version.as_deref() == node.version.as_deref()
         }
     }
+}
+
+pub(super) fn is_unchanged_left_out(
+    cwd: &Path,
+    loc: &str,
+    entry: &LockfilePackage<'_>,
+    left_out: &LeftOutPackage,
+) -> bool {
+    entry.version.as_deref() == left_out.version.as_deref()
+        && same_bits(
+            left_out.integrity.as_deref(),
+            entry.integrity.as_deref(),
+            left_out.resolved.as_deref(),
+            entry.resolved.as_deref(),
+        )
+        && split_nm_dir_and_entry(loc).is_none_or(|(nm_dir, _)| {
+            left_out
+                .bins
+                .iter()
+                .all(|name| cwd.join(format!("{nm_dir}/.bin/{name}")).exists())
+        })
 }
 
 fn same_bits(

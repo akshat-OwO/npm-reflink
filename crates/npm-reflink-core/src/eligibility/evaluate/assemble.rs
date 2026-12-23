@@ -30,6 +30,7 @@ pub(super) struct Assembly<'a> {
     pub(super) omitted: BTreeSet<String>,
     pub(super) skipped_parent_dirs: BTreeSet<String>,
     pub(super) skipped_bundlers: BTreeSet<String>,
+    pub(super) left_out_in_tree: BTreeMap<String, LeftOutPackage>,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
 }
@@ -70,6 +71,7 @@ pub(super) fn assemble(
         omitted,
         skipped_parent_dirs,
         skipped_bundlers,
+        left_out_in_tree,
         link_target_bins,
         workspace_link_bins,
     } = inputs;
@@ -209,6 +211,7 @@ pub(super) fn assemble(
         omitted,
         skipped_parent_dirs,
         skipped_bundlers,
+        left_out_in_tree,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,
         funding,

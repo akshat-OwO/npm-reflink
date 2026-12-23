@@ -61,7 +61,7 @@ use manifest_sync::*;
 use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
-    DerivedIntegrity, Eligibility, IntegrityFetch, LockfileSave, Plan, PlannedNode,
+    DerivedIntegrity, Eligibility, IntegrityFetch, LeftOutPackage, LockfileSave, Plan, PlannedNode,
     PlannedNodeKind, PrefetchSpec, RegistryManifest,
 };
 pub(crate) use plan::{

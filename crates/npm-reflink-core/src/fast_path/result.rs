@@ -212,6 +212,8 @@ pub struct FastPathResult {
 pub struct ResultDiff {
     pub added: Vec<String>,
     pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_then_removed: Vec<String>,
     pub removed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gyp: Vec<String>,

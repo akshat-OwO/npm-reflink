@@ -341,10 +341,17 @@ pub(super) fn stage_and_materialize<'r>(
         .map(|root| materializer.directory_entry_workers(root))
         .min()
         .unwrap_or(1);
+    let workspaces: Vec<&str> = ctx
+        .manifests
+        .workspaces
+        .keys()
+        .map(String::as_str)
+        .collect();
     materialize_bin_links(
         &opts.cwd,
         plan,
         &staged_nm_roots,
+        &workspaces,
         materializer.umask(),
         bin_workers,
     )?;
