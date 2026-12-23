@@ -10,7 +10,7 @@ pub(super) struct UnpackInputs<'s, 'a> {
     pub(super) packages: &'a Packages<'a>,
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) optional_sets: &'s OptionalSets<'a>,
-    pub(super) omit: &'s BTreeSet<OmitType>,
+    pub(super) omission: &'s Omission<'a>,
     pub(super) effective: &'s EffectiveConfig,
     pub(super) kept_tree: Option<&'s Path>,
 }
@@ -194,7 +194,7 @@ fn bundlers<'s, 'a>(
             && !entry.link
             && entry.has_bundle_dependencies()
             && !inputs.workspace_paths.contains(loc)
-            && !should_omit(entry, inputs.omit)
+            && !inputs.omission.contains(loc)
             && !in_dependency_bundle(packages, loc);
         is_bundler.then_some((loc, entry))
     })

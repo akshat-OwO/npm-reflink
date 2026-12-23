@@ -44,6 +44,8 @@ mod links_and_remote_tarballs;
 #[cfg(test)]
 mod manifests_and_overrides;
 #[cfg(test)]
+mod omitted_packages;
+#[cfg(test)]
 mod peer_deps_prefetch_bundles;
 #[cfg(test)]
 mod pruned_optional_peers;

@@ -5,7 +5,7 @@ pub(super) struct EngineWarningScan<'s, 'a, 'm> {
     pub(super) packages: &'s BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     pub(super) workspace_paths: &'s BTreeSet<String>,
     pub(super) manifests: &'s ProjectManifests<'m>,
-    pub(super) omitted: &'s BTreeSet<String>,
+    pub(super) omission: &'s Omission<'a>,
     pub(super) root_has_dev_engines: bool,
     pub(super) lockfile_raw: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,
@@ -53,7 +53,7 @@ pub(super) fn collect_engine_warnings(
     let mut hits: Vec<Hit<'_>> = Vec::new();
     let mut skips_omitted: Option<bool> = None;
     let mut is_omitted = |loc: &str| {
-        scan.omitted.contains(loc)
+        scan.omission.is_by_flags(loc)
             && *skips_omitted.get_or_insert_with(|| config.skips_omitted_engine_checks())
     };
 
