@@ -11,6 +11,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const E2E_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'e2e');
@@ -19,6 +20,7 @@ const INSTALL_NPM = path.join(E2E_DIR, 'install-npm.sh');
 // More than one install of the largest corpus project writes.
 const MIN_FREE_BYTES = 2 * 1024 ** 3;
 const MIN_FREE_INODES = 100_000;
+const REMOVE_ATTEMPTS = 10;
 
 // Process groups that are running. They are detached, so a Ctrl-C doesn't reach them by itself.
 const running = new Set();
@@ -210,19 +212,31 @@ export class Sandbox {
   /**
    * Deletes paths in the work directory. Read-only folders of Store Entries become writable first.
    * Files keep their modes: a checkout's files can be hardlinks to a store that stays.
+   * An Entry Check can still add read-only folders to a store. It ends once its `check.lock` is
+   * gone, so that goes first, and a deletion that failed meanwhile starts over.
    */
   async remove(...names) {
-    const targets = names.map((name) => path.join(this.workDir, name)).filter((p) => fs.existsSync(p));
-    if (targets.length === 0) return;
+    const paths = names.map((name) => path.join(this.workDir, name));
+    const stopCheck = ['-path', '*/v2/check.lock', '-exec', 'rm', '-f', '{}', ';'];
     const writable = ['-type', 'd', '-exec', 'chmod', 'u+rwx', '{}', '+'];
-    await run('find', [...targets, ...writable], {
-      cwd: this.workDir,
-      env: this.baseEnv(),
-      stdout: path.join(this.logs, 'remove.stdout'),
-      stderr: path.join(this.logs, 'remove.stderr'),
-      timeoutMs: 300_000,
-    });
-    for (const target of targets) fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
+    for (let attempt = 1; ; attempt += 1) {
+      const targets = paths.filter((p) => fs.existsSync(p));
+      if (targets.length === 0) return;
+      await run('find', [...targets, ...stopCheck, '-o', ...writable], {
+        cwd: this.workDir,
+        env: this.baseEnv(),
+        stdout: path.join(this.logs, 'remove.stdout'),
+        stderr: path.join(this.logs, 'remove.stderr'),
+        timeoutMs: 300_000,
+      });
+      try {
+        for (const target of targets) fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
+        return;
+      } catch (error) {
+        if (attempt === REMOVE_ATTEMPTS || !['EACCES', 'ENOTEMPTY'].includes(error.code)) throw error;
+        await delay(100);
+      }
+    }
   }
 
   /** Kills what is running and deletes the work directory, for a signal handler. */
