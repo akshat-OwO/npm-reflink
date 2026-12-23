@@ -1,0 +1,109 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { Worker } from "node:worker_threads";
+import { writeProject } from "../generated-parity/project.mjs";
+
+const [work, bins, name, out, setupsText = "5", roundsText = "20"] = process.argv.slice(2);
+const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
+const BINARY = { plain: null, "plain-again": null, fix: "fix", v060: "v060" };
+const ARMS = Object.keys(BINARY);
+const result = { name, installs: [], states: {} };
+const root = path.join(work, name);
+const at = (arm, folder) => path.join(root, arm, folder);
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+const worker = new Worker(
+  `const { workerData, parentPort } = require('node:worker_threads');
+   import(workerData.registry).then(async ({ Registry }) => {
+     const r = await new Registry().start();
+     r.serve(workerData.project);
+     parentPort.postMessage(r.url);
+   });`,
+  { eval: true, workerData: { registry: new URL("../generated-parity/registry.mjs", import.meta.url).href, project } },
+);
+const registry = await new Promise((resolve, reject) => { worker.once("message", resolve); worker.once("error", reject); });
+
+const hooks = {};
+function childCpu() {
+  const own = fs.readFileSync("/proc/self/stat", "utf8").split(") ")[1].split(" ");
+  return (Number(own[13]) + Number(own[14])) * 10;
+}
+function npm(arm, command, extra = {}) {
+  const env = {
+    PATH: process.env.PATH,
+    HOME: at(arm, "home"),
+    npm_config_cache: at(arm, "cache"),
+    npm_config_registry: registry,
+    npm_config_audit: "false",
+    npm_config_fund: "false",
+    npm_config_update_notifier: "false",
+    ...(BINARY[arm] ? { NODE_OPTIONS: `--require "${hooks[arm]}"`, NPM_REFLINK_DIR: at(arm, "store") } : {}),
+    ...extra,
+  };
+  const before = childCpu();
+  const start = process.hrtime.bigint();
+  const res = spawnSync("npm", [command], { cwd: at(arm, "app"), env, encoding: "utf8" });
+  const ms = Number(process.hrtime.bigint() - start) / 1e6;
+  if (res.status !== 0) throw new Error(`npm ${command} (${arm}): ${res.stderr.slice(-3000)}`);
+  return { ms, cpu: childCpu() - before, stdout: res.stdout, stderr: res.stderr };
+}
+function shuffled(list) {
+  const o = [...list];
+  for (let i = o.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [o[i], o[j]] = [o[j], o[i]];
+  }
+  return o;
+}
+const tree = (arm) => spawnSync("find", ["node_modules", "-name", "package.json"], { cwd: at(arm, "app"), encoding: "utf8" }).stdout.trim().split("\n").sort().join(" ");
+
+function setUp(number) {
+  spawnSync("chmod", ["-R", "u+rwX", root]);
+  fs.rmSync(root, { recursive: true, force: true });
+  for (const arm of shuffled(ARMS)) {
+    for (const folder of ["home", "app"]) fs.mkdirSync(at(arm, folder), { recursive: true });
+    if (BINARY[arm]) {
+      hooks[arm] = spawnSync(path.join(bins, BINARY[arm], "npm-reflink"), ["hook", "path"], { env: { ...process.env, HOME: at(arm, "home") }, encoding: "utf8" }).stdout.trim();
+      if (!hooks[arm].startsWith(at(arm, "home"))) throw new Error(`hook at ${hooks[arm]}`);
+    }
+    writeProject(at(arm, "app"), project);
+    const lock = path.join(root, "package-lock.json");
+    if (!fs.existsSync(lock)) {
+      const real = BINARY[arm];
+      BINARY[arm] = null;
+      npm(arm, "install");
+      BINARY[arm] = real;
+      fs.copyFileSync(path.join(at(arm, "app"), "package-lock.json"), lock);
+      fs.rmSync(at(arm, "app"), { recursive: true });
+      fs.mkdirSync(at(arm, "app"));
+      writeProject(at(arm, "app"), project);
+    }
+    fs.copyFileSync(lock, path.join(at(arm, "app"), "package-lock.json"));
+    npm(arm, "ci");
+    npm(arm, "install");
+    npm(arm, "install");
+    if (number === 0) {
+      const last = npm(arm, "install", { NPM_REFLINK_DEBUG: "1" });
+      result.states[arm] = { tree: tree(arm), said: last.stdout.trim(), log: last.stderr.split("\n").filter((l) => l.includes("[npm-reflink]")).slice(-6) };
+      console.log(arm, JSON.stringify(result.states[arm], null, 1));
+    }
+  }
+  spawnSync("sync", ["-f", work]);
+  sleep(3000);
+}
+
+for (let setup = 0; setup < Number(setupsText); setup++) {
+  setUp(setup);
+  for (let round = 0; round < Number(roundsText); round++) {
+    for (const arm of shuffled(ARMS)) {
+      sleep(1000);
+      for (const kind of ["after-pause", "right-after"]) {
+        const { ms, cpu } = npm(arm, "install");
+        result.installs.push({ setup, round, arm, kind, ms, cpu });
+      }
+    }
+  }
+  fs.writeFileSync(out, JSON.stringify(result));
+}
+await worker.terminate();
