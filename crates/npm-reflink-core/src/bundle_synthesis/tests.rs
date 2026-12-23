@@ -131,6 +131,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         skipped_parent_dirs: Default::default(),
         skipped_bundlers: Default::default(),
         inert: Default::default(),
+        unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
         engine_warnings: Vec::new(),

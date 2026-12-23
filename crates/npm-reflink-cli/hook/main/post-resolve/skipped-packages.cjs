@@ -1,4 +1,4 @@
-const skippedByTree = new WeakMap();
+const unsupportedByTree = new WeakMap();
 
 function omittedByOptions(node, options) {
   const omit = Array.isArray(options.omit) ? options.omit : [];
@@ -10,43 +10,69 @@ function omittedByOptions(node, options) {
   );
 }
 
-function skippedPackages(tree, { arboristLib, options, path }) {
-  const known = skippedByTree.get(tree);
+function npmMarksSkipped(tree) {
+  return typeof tree.inert === 'boolean';
+}
+
+function packagesMarkedSkipped(tree) {
+  return new Set([...tree.inventory.values()].filter((node) => node.inert));
+}
+
+function locationsOf(nodes) {
+  return [...nodes].map((node) => node.location.replace(/\\/g, '/'));
+}
+
+function packagesAt(tree, locations) {
+  const wanted = new Set(locations);
+  return [...tree.inventory.values()].filter((node) =>
+    wanted.has(node.location.replace(/\\/g, '/')),
+  );
+}
+
+function unsupportedPackages(tree, { arboristLib, options, path }) {
+  const known = unsupportedByTree.get(tree);
   if (known) {
     return known;
   }
-  const skipped = new Set();
-  if (typeof tree.inert === 'boolean') {
-    for (const node of tree.inventory.values()) {
-      if (node.inert) {
-        skipped.add(node);
-      }
+  const { checkEngine, checkPlatform } = require(
+    require.resolve('npm-install-checks', { paths: [path.join(arboristLib, 'arborist')] }),
+  );
+  const { npmVersion, nodeVersion, cpu, os, libc } = options;
+  const unsupported = [];
+  for (const node of tree.inventory.values()) {
+    if (!node.optional || node.isProjectRoot || omittedByOptions(node, options)) {
+      continue;
     }
-  } else {
-    const optionalSet = require(path.join(arboristLib, 'optional-set.js'));
-    const { checkEngine, checkPlatform } = require(
-      require.resolve('npm-install-checks', { paths: [path.join(arboristLib, 'arborist')] }),
-    );
-    const { npmVersion, nodeVersion, cpu, os, libc } = options;
-    for (const node of tree.inventory.values()) {
-      if (!node.optional || node.isProjectRoot || omittedByOptions(node, options)) {
-        continue;
-      }
-      try {
-        checkEngine(node.package, npmVersion, nodeVersion, false);
-        checkPlatform(node.package, false, { cpu, os, libc });
-      } catch {
-        for (const member of optionalSet(node)) {
-          skipped.add(member);
-        }
-      }
+    try {
+      checkEngine(node.package, npmVersion, nodeVersion, false);
+      checkPlatform(node.package, false, { cpu, os, libc });
+    } catch {
+      unsupported.push(node);
     }
   }
-  skippedByTree.set(tree, skipped);
-  return skipped;
+  unsupportedByTree.set(tree, unsupported);
+  return unsupported;
 }
 
-function installedOnlyBelowSkipped(skipped, options) {
+function packagesNotDownloaded(tree, context) {
+  if (npmMarksSkipped(tree)) {
+    return packagesMarkedSkipped(tree);
+  }
+  const unsupported = unsupportedPackages(tree, context);
+  if (unsupported.length === 0 || (!context.ci && hasBundlers(tree))) {
+    return new Set(unsupported);
+  }
+  const optionalSet = require(context.path.join(context.arboristLib, 'optional-set.js'));
+  return new Set(unsupported.flatMap((node) => [...optionalSet(node)]));
+}
+
+function hasBundlers(tree) {
+  return [...tree.inventory.values()].some(
+    (node) => !node.isProjectRoot && node.package.bundleDependencies,
+  );
+}
+
+function installedOnlyBelowSkipped(skipped, options, ci) {
   const kept = new Set();
   const keepDependencies = (from) => {
     for (const edge of from.edgesOut.values()) {
@@ -57,7 +83,7 @@ function installedOnlyBelowSkipped(skipped, options) {
   };
   skipped.forEach(keepDependencies);
   kept.forEach(keepDependencies);
-  const installs = (edge) => edge.type !== 'peerOptional';
+  const installs = (edge) => edge.type !== 'peerOptional' && (ci || !edge.bundled);
   const neededElsewhere = [...kept].filter((node) =>
     [...node.edgesIn].some(
       (edge) => installs(edge) && !skipped.has(edge.from) && !kept.has(edge.from),

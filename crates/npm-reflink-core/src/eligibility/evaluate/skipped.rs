@@ -8,77 +8,130 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) optional_sets: &'s OptionalSets<'a>,
     pub(super) omit: &'s BTreeSet<OmitType>,
     pub(super) host: (&'s str, &'s str, Option<&'s str>),
-    pub(super) skipped_by_npm: Option<&'s BTreeSet<String>>,
+    pub(super) known: Option<KnownSkips<'s>>,
+    pub(super) legacy_peer_deps: bool,
+    pub(super) kept_tree: Option<&'s Path>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KnownSkips<'s> {
+    ByNpm(&'s BTreeSet<String>),
+    Unsupported(&'s BTreeSet<String>),
+    WhileUnpacking(&'s BTreeSet<String>),
 }
 
 pub(super) fn skipped_packages<'a>(
     sink: &mut impl ReasonSink,
     inputs: &SkipInputs<'_, 'a>,
     engine_eval: &mut EngineEvaluator<'_>,
-) -> Result<BTreeSet<&'a str>, IneligibleReason> {
+    lookup: &dyn IntegrityLookup,
+) -> Result<(BTreeSet<&'a str>, UnpackSkips), IneligibleReason> {
     let SkipInputs {
         packages,
         workspace_paths,
         optional_sets,
         omit,
         host: (os, cpu, libc),
-        skipped_by_npm,
+        known,
+        legacy_peer_deps,
+        kept_tree,
     } = *inputs;
-    let mut skipped: BTreeSet<&str> = skipped_by_npm
+    let (known_skips, known_unsupported) = match known {
+        Some(KnownSkips::ByNpm(skips) | KnownSkips::WhileUnpacking(skips)) => (Some(skips), None),
+        Some(KnownSkips::Unsupported(unsupported)) => (None, Some(unsupported)),
+        None => (None, None),
+    };
+    let mut skipped: BTreeSet<&str> = known_skips
         .into_iter()
         .flatten()
         .filter_map(|loc| packages.get_key_value(loc.as_str()))
         .filter(|(_, entry)| !entry.link)
         .map(|(loc, _)| loc.as_ref())
         .collect();
+    if matches!(known, Some(KnownSkips::WhileUnpacking(_))) {
+        return Ok((skipped, UnpackSkips::default()));
+    }
+    let mut unsupported: Vec<&str> = Vec::new();
     for (loc, entry) in packages {
         let loc = loc.as_ref();
         if loc.is_empty()
             || entry.link
             || !entry.optional
             || workspace_paths.contains(loc)
-            || (skipped_by_npm.is_some() && !entry.in_bundle)
+            || (known_skips.is_some() && !entry.in_bundle)
         {
             continue;
         }
-        if skipped.contains(loc) && !optional_sets.rule().skips_while_unpacking() {
+        if skipped.contains(loc) {
             continue;
         }
-        let installable = check_platform_entry(entry, os, cpu, libc)
-            && match engine_eval.check(entry.engines.as_ref()) {
-                EngineCheck::Pass => true,
-                EngineCheck::Mismatch(_) => false,
-                EngineCheck::Indeterminate(detail) => {
-                    sink.report(IneligibleReason::IncompatibleEngine {
-                        path: loc.to_owned(),
-                        detail,
-                    })?;
-                    true
+        let installable = if let Some(unsupported) = known_unsupported {
+            !unsupported.contains(loc)
+        } else {
+            check_platform_entry(entry, os, cpu, libc)
+                && match engine_eval.check(entry.engines.as_ref()) {
+                    EngineCheck::Pass => true,
+                    EngineCheck::Mismatch(_) => false,
+                    EngineCheck::Indeterminate(detail) => {
+                        sink.report(IneligibleReason::IncompatibleEngine {
+                            path: loc.to_owned(),
+                            detail,
+                        })?;
+                        true
+                    }
                 }
-            };
-        if installable || (optional_sets.rule().skips_while_unpacking() && should_omit(entry, omit))
-        {
+        };
+        if installable {
             continue;
         }
-        let set = optional_sets.of(loc, &skipped);
-        skipped.extend(set);
+        if optional_sets.rule().skips_while_unpacking() {
+            if !should_omit(entry, omit) && !in_dependency_bundle(packages, loc) {
+                unsupported.push(loc);
+            }
+        } else {
+            let set = optional_sets.of(loc, &skipped);
+            skipped.extend(set);
+        }
     }
-    if !skipped.is_empty() && optional_sets.rule().skips_while_unpacking() {
-        let nested: Vec<&str> = skipped
+    if unsupported.is_empty() {
+        return Ok((skipped, UnpackSkips::default()));
+    }
+    let (mut skipped, mut skips) = skipped_while_unpacking(
+        &UnpackInputs {
+            packages,
+            workspace_paths,
+            optional_sets,
+            omit,
+            legacy_peer_deps,
+            kept_tree,
+            lookup,
+        },
+        &unsupported,
+    );
+    let nested: Vec<&str> = skipped
+        .iter()
+        .flat_map(|loc| packages_inside(packages, loc))
+        .map(|(loc, _)| loc)
+        .collect();
+    skipped.extend(nested);
+    skips.bundled.extend(
+        skipped
             .iter()
-            .flat_map(|loc| packages_inside(packages, loc))
-            .collect();
-        skipped.extend(nested);
-    }
-    Ok(skipped)
+            .filter(|loc| in_dependency_bundle(packages, loc))
+            .map(|loc| (*loc).to_owned()),
+    );
+    Ok((skipped, skips))
 }
 
-fn packages_inside<'a>(packages: &'a Packages<'a>, loc: &str) -> impl Iterator<Item = &'a str> {
+pub(super) fn packages_inside<'a>(
+    packages: &'a Packages<'a>,
+    loc: &str,
+) -> impl Iterator<Item = (&'a str, &'a LockfilePackage<'a>)> {
     let folder = format!("{loc}/node_modules/");
     packages
         .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
-        .map(|(inside, _)| inside.as_ref())
-        .take_while(move |inside| inside.starts_with(folder.as_str()))
+        .map(|(inside, entry)| (inside.as_ref(), entry))
+        .take_while(move |(inside, _)| inside.starts_with(folder.as_str()))
 }
 
 pub(super) fn skipped_bundlers(

@@ -96,22 +96,6 @@ function moreAdded(npm, ours) {
   return after - before;
 }
 
-/** What npm left out because only skipped packages need it: an installed one has its own bundled copy. */
-function shadowedByBundles(run) {
-  const packages = lockedPackages(run);
-  const absent = new Set(absentPackages(run));
-  const below = withDependencies(packages, wrongPlatformPackages(run));
-  const shadowed = Object.keys(packages).flatMap((bundler) => {
-    if (absent.has(bundler)) return [];
-    const parent = bundler.slice(0, Math.max(bundler.lastIndexOf('/node_modules/'), 0));
-    return (packages[bundler].bundleDependencies ?? [])
-      .filter((name) => packages[`${bundler}/node_modules/${name}`]?.inBundle)
-      .map((name) => resolveFrom(packages, parent, name))
-      .filter((location) => below.has(location) && absent.has(location));
-  });
-  return [...withDependencies(packages, shadowed)].filter((location) => absent.has(location));
-}
-
 export const RULES = [
   {
     // An install straight from the lockfile runs no audit and prints npm's summary line without it.
@@ -123,25 +107,6 @@ export const RULES = [
       if (withoutAudit(outputOf(plain, workDir)) === outputOf(reflink, workDir)) return keysOf(stdout);
       // Something else changes the summary line too. That is for another rule.
       return keysOf(stdout.filter(([, { text: line }]) => line === '- found 0 vulnerabilities'));
-    },
-  },
-  {
-    // Without a lockfile, npm-reflink installs what only a skipped package needs when another package
-    // bundles its own copy of it. npm 10 loads that copy first, and then skips the outer one.
-    known: 250,
-    explains({ found, plain, path, npmMajor }) {
-      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
-      const extra = shadowedByBundles(plain);
-      const inside = (at) => extra.some((location) => at === location || at.startsWith(`${location}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, entry]) => {
-        const { kind, path: at, at: field, text } = entry;
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(field)?.[1];
-        if (locked) return inside(locked) && text.includes(': (absent) -> ');
-        const target = kind === 'bin-links' && /^\+ l \S+ -> (?:\.\.\/)+(.+)$/.exec(text)?.[1];
-        return text.startsWith('+ ') && inside(target ? `node_modules/${target}` : at);
-      });
-      if (files.length === 0) return [];
-      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
     },
   },
   {
