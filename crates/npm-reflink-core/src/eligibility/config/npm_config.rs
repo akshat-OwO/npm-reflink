@@ -241,6 +241,14 @@ impl NpmConfig {
         .unwrap_or(false)
     }
 
+    pub(crate) fn installs_inside_omitted(&self) -> bool {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.installs_inside_omitted(),
+            None => self.version().map(installs_inside_omitted_in),
+        }
+        .unwrap_or(false)
+    }
+
     pub(crate) fn adds_missing_optional(&self) -> Option<bool> {
         match self.runtime_probe() {
             Some(runtime) => runtime.adds_missing_optional(),
