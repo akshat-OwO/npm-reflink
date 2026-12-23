@@ -129,6 +129,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
+        missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),
@@ -165,7 +166,7 @@ fn run(command: InstallCommand, lockfile_raw: &str, entry: &Path) -> Synthesis {
 }
 
 fn synthesized_packages(out: Synthesis) -> serde_json::Map<String, Value> {
-    let Synthesis::Lockfile(raw) = out else {
+    let Synthesis::Lockfile { raw, .. } = out else {
         panic!("expected a synthesized lockfile, got {out:?}");
     };
     let lock: Value = serde_json::from_str(&raw).unwrap();
@@ -211,7 +212,7 @@ fn bundles_are_synthesized_only_where_the_lockfile_stays_or_arborist_saves_it() 
             arborist_saves_lockfile,
         );
         assert_eq!(
-            matches!(out, Synthesis::Lockfile(_)),
+            matches!(out, Synthesis::Lockfile { .. }),
             synthesizes,
             "case {case}: {out:?}"
         );

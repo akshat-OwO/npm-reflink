@@ -168,3 +168,8 @@ pub(super) fn staged_siblings(dir: &Path) -> Vec<String> {
         .filter(|n| n.contains(".npm-reflink-"))
         .collect()
 }
+
+#[cfg(test)]
+pub(super) fn tree_paths(project: &Path, tree: &str) -> Vec<String> {
+    snapshot_tree(&project.join(tree)).into_keys().collect()
+}

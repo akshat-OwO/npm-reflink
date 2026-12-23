@@ -64,13 +64,13 @@ impl DepFlags {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct EdgeType {
+pub(super) struct EdgeType {
     dev: bool,
     optional: bool,
     peer: bool,
 }
 
-fn edges_out<'a>(
+pub(super) fn edges_out<'a>(
     entry: &'a LockfilePackage<'a>,
     is_top: bool,
     legacy_peer_deps: bool,
@@ -118,7 +118,7 @@ fn edges_out<'a>(
     edges
 }
 
-type Packages<'a> = BTreeMap<std::borrow::Cow<'a, str>, LockfilePackage<'a>>;
+pub(super) type Packages<'a> = BTreeMap<std::borrow::Cow<'a, str>, LockfilePackage<'a>>;
 
 pub(super) fn calc_bundled_flags<'a>(
     packages: &'a Packages<'a>,
