@@ -102,10 +102,6 @@ const rootManifest = ({ files = {} }, history) =>
     .filter(({ file }) => file === 'package.json')
     .reduce(editManifest, files['package.json'] ?? {});
 
-/** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
-const excludesNode = ({ engines }) =>
-  Number(/^>=(\d+)$/.exec(engines?.node)?.[1] ?? 0) > Number(process.versions.node.split('.')[0]);
-
 /** Whether `version` fits `range`. Only for the forms the generator writes. */
 function fits(range, version) {
   return range.replace(/^npm:.+@/, '').split(' || ').some((set) =>
@@ -342,28 +338,6 @@ export const RULES = [
       });
       const more = moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
       return keysOf(flags.length > 0 && more === flags.length ? [...flags, ...entriesOf(found, 'stdout')] : flags);
-    },
-  },
-  {
-    // On npm 10, `npm install` removes packages that became optional, such as an optional peer, when one
-    // of them doesn't support this Node. npm keeps them.
-    known: 275,
-    explains({ found, plain, reflink, npmMajor, path }) {
-      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
-      const packages = lockedPackages(plain);
-      const optional = (at) => packages[at].optional;
-      const unsupported = Object.keys(packages).filter(
-        (at) => optional(at) && [...withDependencies(packages, [at])].some((needed) => excludesNode(packages[needed])),
-      );
-      const kept = [...withDependencies(packages, unsupported)].filter((at) => optional(at) && !isInstalled(reflink, at));
-      const inside = (path) => kept.some((at) => path === at || path.startsWith(`${at}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-        if (kind === 'bin-links') return text.startsWith('- ') && inside(binOwner(text));
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        return locked ? inside(locked) && text.endsWith(' -> (absent)') : text.startsWith('- ') && inside(file);
-      });
-      if (files.length === 0) return [];
-      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
     },
   },
   {

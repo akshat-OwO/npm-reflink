@@ -250,16 +250,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
   assert.deepEqual(known({ tree: folder + file('packages/a/node_modules/b') }, {})[0], [], 'it was not empty');
   assert.deepEqual(known({ tree: 'd node_modules/a 0755\n' }, {}, { npmVersion: '11.6.1' })[0], [], 'not in a workspace');
-
-  const peer = (version) => ({ packages: { 'node_modules/b': { peer: true, optional: true, engines: { node: version } } } });
-  const present = { ...peer('>=99'), tree: file('node_modules/b') };
-  const removes = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
-  assert.deepEqual(known(present, peer('>=99'), removes), [[275], 0, true]);
-  assert.deepEqual(known(present, peer('>=99'), { ...removes, npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known({ ...present, ...peer('>=10') }, peer('>=10'), removes)[0], [], 'it supports this Node');
-  const nested = (target) => ({ ...present, tree: `d node_modules/b/node_modules/.bin 0755\nl node_modules/b/node_modules/.bin/run -> ../${target}/run.js\n` });
-  assert.deepEqual(known(nested('c'), peer('>=99'), removes), [[275], 0, true]);
-  assert.equal(known(nested('../../d'), peer('>=99'), removes)[1], 1, 'a link to another package');
 });
 
 test('a rule for a bundled package leaves the other packages alone', () => {
