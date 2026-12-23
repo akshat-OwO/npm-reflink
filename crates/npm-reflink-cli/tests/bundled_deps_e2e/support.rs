@@ -12,7 +12,6 @@ pub(super) fn assert_project_matches(vanilla: &Path, actual: &Path) {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&actual.join("node_modules")),
-        false,
     );
     for file in [
         "package.json",
@@ -45,6 +44,10 @@ pub(super) fn script_append_line(marker: &str) -> String {
 pub(super) fn start_bundled_registry() -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let mut routes = BTreeMap::new();
+        routes.insert(
+            "/-/npm/v1/security/advisories/bulk".to_owned(),
+            b"{}".to_vec(),
+        );
 
         let mut shared_versions = serde_json::Map::new();
         for (ver, bin_name) in [("1.0.0", "shared-v1"), ("2.0.0", "shared-v2")] {

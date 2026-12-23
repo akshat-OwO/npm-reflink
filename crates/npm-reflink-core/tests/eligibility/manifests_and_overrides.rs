@@ -27,6 +27,72 @@ fn optional_set_prunes_transitive_optional_deps_and_preserves_shared_deps() {
 }
 
 #[test]
+fn packages_below_skipped_optional_packages_follow_the_running_npm() {
+    let root = j(
+        r#"{"name":"shared-below","version":"1.0.0","optionalDependencies":{"@win/first":"1.0.0","second":"1.0.0"},"devDependencies":{"@dev/tool":"1.0.0"}}"#,
+    );
+    let optional = |extra: &str| j(&format!(r#"{{"optional":true{extra}}}"#));
+    let pkgs = json!({
+        "node_modules/@dev/tool": reg_entry_extra("@dev/tool", "1.0.0", j(r#"{"dev":true}"#)),
+        "node_modules/@win/first": reg_entry_extra("@win/first", "1.0.0", optional(r#","os":["win32"],"dependencies":{"only-first":"1.0.0","shared":"1.0.0"},"optionalDependencies":{"loose":"1.0.0","nested":"1.0.0"}"#)),
+        "node_modules/@win/first/node_modules/nested": reg_entry_extra("nested", "1.0.0", optional("")),
+        "node_modules/loose": reg_entry_extra("loose", "1.0.0", optional("")),
+        "node_modules/only-first": reg_entry_extra("only-first", "1.0.0", optional("")),
+        "node_modules/second": reg_entry_extra("second", "1.0.0", optional(r#","os":["win32"],"dependencies":{"shared":"1.0.0"}"#)),
+        "node_modules/shared": reg_entry_extra("shared", "1.0.0", optional("")),
+    });
+    let root_nm = "node_modules";
+    let win = "node_modules/@win";
+    let dev = "node_modules/@dev";
+    let loose = "node_modules/loose";
+    let shared = "node_modules/shared";
+    for (npm, installed, parents, parents_without_dev) in [
+        (
+            "10.8.0",
+            &[loose, shared][..],
+            &[root_nm, win][..],
+            &[root_nm, dev, win][..],
+        ),
+        (
+            "11.6.0",
+            &[loose, shared],
+            &[root_nm, win],
+            &[root_nm, dev, win],
+        ),
+        ("11.6.1", &[loose, shared], &[root_nm, win], &[root_nm, win]),
+        ("11.6.2", &[shared], &[], &[]),
+        ("11.12.1", &[shared], &[], &[]),
+        ("11.13.0", &[], &[], &[]),
+        ("12.2.3", &[], &[], &[]),
+    ] {
+        let cfg = NpmConfig::new(darwin()).with_npm_version(npm);
+        for (argv, dev_tool, parents) in [
+            (&[][..], &["node_modules/@dev/tool"][..], parents),
+            (&["--omit=dev"], &[], parents_without_dev),
+        ] {
+            let eligibility = eval_lock("ci", argv, &cfg, &root, pkgs.clone());
+            assert_eq!(
+                planned_paths(&eligibility),
+                installed
+                    .iter()
+                    .chain(dev_tool)
+                    .map(|&path| path.to_owned())
+                    .collect(),
+                "npm {npm} {argv:?}"
+            );
+            let Eligibility::Eligible(plan) = eligibility else {
+                panic!("npm {npm} {argv:?}: not eligible");
+            };
+            assert_eq!(
+                plan.skipped_parent_dirs,
+                parents.iter().map(|&path| path.to_owned()).collect(),
+                "npm {npm} {argv:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn required_incompatible_platform_and_dev_optional_omit_rules() {
     let root = j(
         r#"{"name":"platform-demo","version":"1.0.0","dependencies":{"linux-only":"1.0.0"},"devDependencies":{"dev-pkg":"1.0.0"},"optionalDependencies":{"opt-pkg":"1.0.0"}}"#,

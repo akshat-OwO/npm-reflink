@@ -323,9 +323,12 @@ pub(super) fn check_links<'a>(
         inert,
         effective,
         graph,
-        platform,
-        host_libc,
-        check_required_engines,
+        host_checks:
+            HostChecks {
+                platform,
+                libc: host_libc,
+                engines: check_required_engines,
+            },
         cwd,
         lockfile_raw,
         ..

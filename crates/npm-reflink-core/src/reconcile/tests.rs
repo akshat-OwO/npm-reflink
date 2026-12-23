@@ -141,6 +141,8 @@ mod linked {
             registry_manifests: BTreeMap::new(),
             integrity_fetches: BTreeMap::new(),
             omitted: Default::default(),
+            skipped_parent_dirs: Default::default(),
+            skipped_bundlers: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             funding: crate::eligibility::FundingCount::default(),
@@ -315,6 +317,72 @@ mod linked {
                 assert_eq!(delta.changed, strings(&["node_modules/a"]));
                 assert!(delta.added.is_empty() && delta.removed.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn an_absent_skipped_bundler_changes_packages_whose_bin_an_update_moves() {
+        const SKIPPED: &str = "node_modules/skipped";
+        let shares_tool = "node_modules/shares-tool";
+        let keeps_own = "node_modules/keeps-own";
+        let changes = "node_modules/changes";
+        let entry = |path: &str, version: &str, bin: &str| {
+            serde_json::json!({
+                "version": version,
+                "resolved": format!("https://registry.test/{path}.tgz"),
+                "integrity": "sha512-AAAA",
+                "bin": { bin: "cli.js" },
+            })
+        };
+        for (case, skipped_bundler, on_disk, changed) in [
+            ("nothing skipped", false, false, &[changes][..]),
+            ("absent", true, false, &[changes, shares_tool]),
+            ("on disk", true, true, &[changes]),
+        ] {
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
+            let dir = tmp.path();
+            let mut packages = serde_json::json!({
+                changes: entry(changes, "0.9.0", "tool"),
+                keeps_own: entry(keeps_own, "1.0.0", "own"),
+                shares_tool: entry(shares_tool, "1.0.0", "tool"),
+            });
+            for path in [changes, keeps_own, shares_tool] {
+                write_package(dir, path);
+            }
+            if on_disk {
+                write_package(dir, SKIPPED);
+                packages[SKIPPED] = entry(SKIPPED, "1.0.0", "skipped");
+            }
+            write_link(
+                dir,
+                "node_modules/.bin/tool",
+                "node_modules/shares-tool/cli.js",
+            );
+            write_link(
+                dir,
+                "node_modules/.bin/own",
+                "node_modules/keeps-own/cli.js",
+            );
+            let hidden = serde_json::json!({
+                "name": "p",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": packages,
+            });
+            fs::write(dir.join(HIDDEN_LOCKFILE_REL), hidden.to_string()).unwrap();
+            let mut hoisted = plan();
+            hoisted.install_strategy = InstallStrategy::Hoisted;
+            hoisted.linked = None;
+            hoisted.nodes = vec![
+                package(changes, &["tool"]),
+                package(keeps_own, &["own"]),
+                package(shares_tool, &["tool"]),
+            ];
+            if skipped_bundler {
+                hoisted.skipped_bundlers = strings(&[SKIPPED]);
+            }
+            let delta = plan_reconcile(dir, &hoisted).unwrap();
+            assert_eq!(delta.changed, strings(changed), "{case}");
         }
     }
 

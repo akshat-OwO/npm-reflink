@@ -175,6 +175,55 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         }
     }
 
+    let replaced: BTreeSet<&str> = delta
+        .changed
+        .iter()
+        .chain(&delta.removed)
+        .map(String::as_str)
+        .collect();
+    let mut retired_bins = Vec::new();
+    for loc in &replaced {
+        if has_ancestor_in(loc, &replaced) || delta.relinked.contains(*loc) {
+            continue;
+        }
+        let (Some(entry), Some((nm_dir, name))) = (old.get(*loc), split_nm_dir_and_entry(loc))
+        else {
+            continue;
+        };
+        for bin_name in entry.normalized_bins(Some(name)).keys() {
+            retired_bins.push(format!("{nm_dir}/.bin/{bin_name}"));
+        }
+    }
+    delta.retired_bins.extend(retired_bins);
+
+    let diffs_again = plan
+        .skipped_bundlers
+        .iter()
+        .any(|loc| !old.contains_key(loc.as_str()));
+    if diffs_again {
+        let unlinked: Vec<&str> = kept
+            .iter()
+            .copied()
+            .filter(|loc| {
+                desired
+                    .get(loc)
+                    .is_some_and(|node| loses_bin(plan, node, &delta.retired_bins))
+            })
+            .collect();
+        for loc in unlinked {
+            kept.remove(loc);
+            delta.changed.insert(loc.to_owned());
+            if let Some(node) = desired.get(loc)
+                && let PlannedNodeKind::Link { link_target } = &node.kind
+            {
+                if relink_in_place(cwd, old, node, link_target)?.rewrite {
+                    delta.rewritten.insert(loc.to_owned());
+                }
+                delta.relinked.insert(loc.to_owned());
+            }
+        }
+    }
+
     if let Some(loc) = changed_bundle(old, &desired, &delta) {
         return Err(format!("bundled dependency `{loc}` changes"));
     }
@@ -191,21 +240,6 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         ));
     }
 
-    for loc in &replaced {
-        if has_ancestor_in(loc, &replaced) || delta.relinked.contains(*loc) {
-            continue;
-        }
-        let (Some(entry), Some((nm_dir, name))) = (old.get(*loc), split_nm_dir_and_entry(loc))
-        else {
-            continue;
-        };
-        for bin_name in entry.normalized_bins(Some(name)).keys() {
-            delta
-                .retired_bins
-                .insert(format!("{nm_dir}/.bin/{bin_name}"));
-        }
-    }
-
     if delta.added.is_empty() && delta.changed.is_empty() && delta.removed.is_empty() {
         return Err("nothing to change, but the tree isn't up to date".to_owned());
     }
@@ -213,6 +247,14 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         return Err("node_modules doesn't match its Hidden Lockfile".to_owned());
     }
     Ok(delta)
+}
+
+fn loses_bin(plan: &Plan, node: &PlannedNode, retired_bins: &BTreeSet<String>) -> bool {
+    split_nm_dir_and_entry(&node.path).is_some_and(|(nm_dir, _)| {
+        plan.bin_path_bins(node)
+            .keys()
+            .any(|name| retired_bins.contains(&format!("{nm_dir}/.bin/{name}")))
+    })
 }
 
 fn changed_bundle<'a>(

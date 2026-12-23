@@ -57,6 +57,7 @@ function patchArboristBuildIdealTree(x) {
             path,
             pacote,
             deps,
+            arboristLib,
             stats,
             ensureClient,
             spawn,

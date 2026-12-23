@@ -374,3 +374,76 @@ fn engine_warnings_follow_arborist_inventory_without_engine_strict() {
         Eligibility::Ineligible(IneligibleReason::IncompatibleEngine { .. })
     ));
 }
+
+#[test]
+fn installs_npm_rejects_for_platform_or_engines_go_to_npm() {
+    const INSIDE_SKIPPED: &str = "node_modules/skipped/node_modules/inside";
+    let project = |at: &str, limits: &Value| {
+        let limited = |own: &str| {
+            let mut own = j(own);
+            own.as_object_mut()
+                .unwrap()
+                .extend(limits.as_object().unwrap().clone());
+            own
+        };
+        let root = r#"{"name":"rejected","version":"1.0.0","devDependencies":{"dev":"1.0.0"},"optionalDependencies":{"skipped":"1.0.0"}}"#;
+        let dev = r#"{"dev":true}"#;
+        let inside = r#"{"version":"1.0.0","extraneous":true}"#;
+        let own = |path: &str, fields: &str| {
+            if path == at {
+                limited(fields)
+            } else {
+                j(fields)
+            }
+        };
+        (
+            own("", root),
+            json!({
+                "node_modules/dev": reg_entry_extra("dev", "1.0.0", own("node_modules/dev", dev)),
+                "node_modules/skipped": reg_entry_extra("skipped", "1.0.0", j(r#"{"optional":true,"os":["win32"],"bundleDependencies":["absent"]}"#)),
+                INSIDE_SKIPPED: own(INSIDE_SKIPPED, inside),
+            }),
+        )
+    };
+    for (npm, checks_omitted, prunes_extraneous) in [
+        ("10.8.0", true, false),
+        ("10.9.11", true, false),
+        ("11.6.1", false, false),
+        ("11.12.1", false, true),
+        ("12.2.3", false, true),
+    ] {
+        for (limit, strict) in [
+            (r#"{"os":["linux"]}"#, false),
+            (r#"{"cpu":["s390x"]}"#, false),
+            (r#"{"libc":["glibc"]}"#, false),
+            (r#"{"engines":{"node":"<1"}}"#, true),
+            (r#"{"engines":{"node":"<1"}}"#, false),
+        ] {
+            let cfg = cfg_rc(if strict { "engine-strict = true\n" } else { "" })
+                .with_node_version("v24.18.0")
+                .with_npm_version(npm)
+                .with_skips_omitted_engine_checks(!checks_omitted);
+            let limits = j(limit);
+            let only_warns = limits.get("engines").is_some() && !strict;
+            for (at, argv, npm_checks) in [
+                ("", &[][..], true),
+                ("node_modules/dev", &[], true),
+                ("node_modules/dev", &["--omit=dev"], checks_omitted),
+                (INSIDE_SKIPPED, &[], !prunes_extraneous),
+            ] {
+                let case = format!("npm {npm}, {limit} at `{at}`, strict {strict}, {argv:?}");
+                let (root, packages) = project(at, &limits);
+                let rejected = match eval_lock("ci", argv, &cfg, &root, packages) {
+                    Eligibility::Ineligible(
+                        IneligibleReason::IncompatiblePlatform { path, .. }
+                        | IneligibleReason::IncompatibleEngine { path, .. },
+                    ) => Some(path),
+                    Eligibility::Ineligible(reason) => panic!("{case}: {reason}"),
+                    Eligibility::Eligible(_) => None,
+                };
+                let expected = (npm_checks && !only_warns).then(|| at.to_owned());
+                assert_eq!(rejected, expected, "{case}");
+            }
+        }
+    }
+}

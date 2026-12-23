@@ -123,7 +123,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         Some(cwd),
         sink,
         &mut lookup,
-        resolved.is_some(),
+        dirs.resolved_by_npm(),
     ) {
         Ok(mut plan) => {
             let needs_write = resolved.is_none()
@@ -230,7 +230,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             Some(cwd),
             &mut FirstReason,
             &mut lookup,
-            true,
+            Some(ResolvedByNpm { skipped: None }),
         )
         .is_ok();
     }

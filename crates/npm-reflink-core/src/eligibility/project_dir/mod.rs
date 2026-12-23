@@ -19,9 +19,16 @@ pub struct IntegrityDirs {
     pub fetch_misses: bool,
     pub resolved_lockfile: Option<Arc<str>>,
     pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
+    pub resolved_skips: Option<Arc<BTreeSet<String>>>,
 }
 
 impl IntegrityDirs {
+    pub(super) fn resolved_by_npm(&self) -> Option<ResolvedByNpm<'_>> {
+        self.resolved_lockfile.as_ref().map(|_| ResolvedByNpm {
+            skipped: self.resolved_skips.as_deref(),
+        })
+    }
+
     pub(super) fn lookup(
         &self,
         cwd: &Path,
@@ -330,7 +337,7 @@ pub(crate) fn evaluate_lockfile_raw(
         Some(cwd),
         &mut FirstReason,
         &mut lookup,
-        dirs.resolved_lockfile.is_some(),
+        dirs.resolved_by_npm(),
     )
 }
 

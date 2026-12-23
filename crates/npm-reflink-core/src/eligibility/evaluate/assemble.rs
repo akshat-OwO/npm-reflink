@@ -27,6 +27,8 @@ pub(super) struct Assembly<'a> {
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
     pub(super) omitted: BTreeSet<String>,
+    pub(super) skipped_parent_dirs: BTreeSet<String>,
+    pub(super) skipped_bundlers: BTreeSet<String>,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
 }
@@ -64,6 +66,8 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         omitted,
+        skipped_parent_dirs,
+        skipped_bundlers,
         link_target_bins,
         workspace_link_bins,
     } = inputs;
@@ -190,6 +194,8 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         omitted,
+        skipped_parent_dirs,
+        skipped_bundlers,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
         deprecations,
         funding,

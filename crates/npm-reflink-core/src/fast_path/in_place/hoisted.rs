@@ -223,6 +223,9 @@ pub(crate) fn publish_in_place(
         });
         touched_dirs.insert(parent);
     }
+    for dir in &full.skipped_parent_dirs {
+        created.ensure(&cwd.join(dir), umask)?;
+    }
     timings.swap = t_swap.elapsed();
 
     let t_bins = Instant::now();

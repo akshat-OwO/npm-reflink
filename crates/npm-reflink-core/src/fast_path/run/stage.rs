@@ -14,7 +14,7 @@ use crate::{
         bundled::synthesize_omitted_bundles_into_plan,
         in_place::{InPlace, hoisted::publish_in_place},
         manifest_bins::registry_manifest_bins,
-        materialize::{materialize_plan_nodes, root_first},
+        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -312,6 +312,7 @@ pub(super) fn stage_and_materialize<'r>(
         materializer,
         detail.as_mut(),
     )?;
+    create_skipped_parent_dirs(&opts.cwd, plan, &staged_nm_roots, materializer.umask())?;
     ctx.timings.materialize = t_mat.elapsed();
 
     let t_bins = Instant::now();

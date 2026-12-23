@@ -39,6 +39,9 @@ mod concurrency;
 #[cfg(test)]
 mod trash;
 
+#[cfg(test)]
+mod skipped_optionals;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod interrupted_project;

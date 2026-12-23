@@ -131,6 +131,26 @@ impl NpmRuntime {
         self.npm_semver().map(|version| version >= (11, 11, 1))
     }
 
+    pub(crate) fn optional_set_rule(&self) -> Option<OptionalSetRule> {
+        fs::read_to_string(
+            self.npm_dir
+                .join("node_modules/@npmcli/arborist/lib/optional-set.js"),
+        )
+        .ok()
+        .and_then(|source| OptionalSetRule::of_source(&source))
+        .or_else(|| self.npm_semver().map(OptionalSetRule::of_version))
+    }
+
+    pub(crate) fn unpacks_before_omitting(&self) -> Option<bool> {
+        fs::read_to_string(
+            self.npm_dir
+                .join("node_modules/@npmcli/arborist/lib/diff.js"),
+        )
+        .ok()
+        .map(|diff| !diff.contains("shouldOmit"))
+        .or_else(|| self.npm_semver().map(|version| version < (11, 6, 1)))
+    }
+
     pub(crate) fn top_bin_dir_step(&self) -> Option<BinDirStep> {
         let npmcli = self.npm_dir.join("node_modules/@npmcli");
         if let Ok(src) = fs::read_to_string(npmcli.join("arborist/lib/arborist/load-virtual.js")) {
