@@ -239,6 +239,27 @@ impl Plan {
         }
     }
 
+    pub(in crate::eligibility) fn link_bins_npm_loaded(
+        &mut self,
+        loaded: &BTreeMap<String, BTreeMap<String, String>>,
+    ) {
+        if loaded.is_empty() {
+            return;
+        }
+        for node in &self.nodes {
+            let Some(bins) = loaded.get(&node.path) else {
+                continue;
+            };
+            self.workspace_link_bins
+                .entry(node.path.clone())
+                .and_modify(|link| link.bins.clone_from(bins))
+                .or_insert_with(|| WorkspaceLinkBins {
+                    bins: bins.clone(),
+                    linked: !node.bins.is_empty(),
+                });
+        }
+    }
+
     pub(crate) fn bin_path_bins<'a>(
         &'a self,
         node: &'a PlannedNode,

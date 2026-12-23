@@ -268,20 +268,6 @@ const CASES = [
     steps: [step('install', set('optionalDependencies', 'a', '1.0.0'))],
   },
   {
-    // The workspace gets its first command. npm links it in the next install.
-    known: 291,
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': {} } },
-    files: {
-      'package.json': manifest({ workspaces: ['packages/*'] }),
-      'packages/a/package.json': { name: 'ws-a', version: '1.0.0' },
-    },
-    steps: [
-      step('ci', { file: 'packages/a/package.json', key: ['bin'], value: 'cli.js' }),
-      step('install', set('dependencies', 'a', '1.0.0')),
-    ],
-  },
-  {
     // npm says that the bundled `d` is deprecated. `b` needs a newer `c` than the one in the bundle.
     known: 'deprecated package in a bundle',
     npm: [11, 12],

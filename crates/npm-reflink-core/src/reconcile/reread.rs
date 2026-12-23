@@ -7,7 +7,7 @@ use super::is_unchanged;
 use crate::{
     eligibility::{Plan, PlannedNodeKind, is_inside_node_modules},
     hidden_lockfile::split_nm_dir_and_entry,
-    lockfile::{Lockfile, LockfilePackage, Manifest},
+    lockfile::{Lockfile, LockfilePackage},
     policy::normalize_semver,
 };
 
@@ -17,7 +17,6 @@ const SAVED_LOCKFILES: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
 
 pub(crate) fn npm_rereads_the_same_tree(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {
     only_linked_folders_outside_node_modules(hidden)
-        && linked_folders_keep_their_bins(cwd, hidden)
         && saved_lockfiles_describe_kept_packages(cwd, hidden, plan)
         && installed_packages_match(cwd, hidden)
 }
@@ -31,20 +30,6 @@ fn only_linked_folders_outside_node_modules(hidden: &Packages<'_>) -> bool {
     hidden
         .keys()
         .all(|loc| is_inside_node_modules(loc) || targets.contains(&loc.as_ref()))
-}
-
-fn linked_folders_keep_their_bins(cwd: &Path, hidden: &Packages<'_>) -> bool {
-    hidden
-        .iter()
-        .filter(|(loc, _)| !is_inside_node_modules(loc))
-        .all(|(loc, entry)| {
-            let Ok(raw) = fs::read_to_string(cwd.join(loc.as_ref()).join("package.json")) else {
-                return false;
-            };
-            Manifest::parse(&raw).is_ok_and(|manifest| {
-                manifest.normalized_bins(None) == entry.normalized_bins(manifest.name.as_deref())
-            })
-        })
 }
 
 fn saved_lockfiles_describe_kept_packages(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {

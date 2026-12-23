@@ -212,12 +212,28 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
   return loaded;
 }
 
+function postResolveLinkBins(tree) {
+  const bins = {};
+  for (const node of tree.inventory.values()) {
+    const target = node.isLink && node.target;
+    if (!target || !target.package || !node.package) {
+      continue;
+    }
+    const loaded = node.package.bin || {};
+    if (JSON.stringify(loaded) !== JSON.stringify(target.package.bin || {})) {
+      bins[postResolveLocation(node)] = loaded;
+    }
+  }
+  return bins;
+}
+
 function postResolveTreeFacts(tree, { linked = false, ...context }) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
     : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
   if (!linked) {
-    return skips;
+    const linkBins = postResolveLinkBins(tree);
+    return Object.keys(linkBins).length > 0 ? { ...skips, linkBins } : skips;
   }
   const manifestIntegrity = {};
   const depOrder = {};
