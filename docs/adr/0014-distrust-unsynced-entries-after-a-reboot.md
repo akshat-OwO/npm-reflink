@@ -49,7 +49,7 @@ A mark is also "of another boot" when a store on a network drive is used by two 
 | `v2/records`, `v2/new-records` | Checksum per record. A record that was lost or cut off leaves an entry without a record, which is compared with the tarball. |
 | `v2/git`, `v2/integrity`, `v2/manifest-bins` | Each file repeats its key and ends with a newline. A file that is empty, cut off or has zeros is a miss. A Git Memo record whose entry is gone is a miss too. Before this change, a Git Memo record cut off right before its warnings still counted, without them. |
 | `v2/git` secret | Synced before it gets its name. |
-| Packument Index | The hook checks its key, the size of the packument and every field, and builds it again if anything is off. |
+| Packument Index | The hook checks its key and every field, and builds it again if anything is off. Each part it reads from npm's cached packument has a hash in the index. |
 | `v2/install-scripts` | A line counts only if it is whole. What it says about a tarball doesn't depend on the entry on the disk. |
 | `v2/pending-checks` | A list that can't be read is deleted. The next install that uses the entries owes the check again. |
 | `v2/repairs`, `v2/repair-notices` | Only messages. A line that can't be read is skipped. |

@@ -246,7 +246,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
-| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership and ACL syscalls. |
+| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), which entries reached the disk (`store/sync/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership, ACL, boot id and sync syscalls. |
 | `fault/` | Fault points for tests, compiled out of release builds ([Fault points](worker-protocol.md#fault-points)). |
 | `cacache/`, `extract/` | The Cacache Bridge and tarball extraction. |
 | `bin_links/` | `.bin` links. |
