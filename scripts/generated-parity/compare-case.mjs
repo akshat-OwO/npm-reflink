@@ -82,6 +82,7 @@ export class CaseRunner {
         npmVersion: this.npmVersion,
         npmMajor: this.npmMajor,
         run: testCase.steps[index].run,
+        history: testCase.steps.slice(0, index + 1).map((step, at) => ({ ...step, exit: plain[at].exit })),
         testCase,
       });
     };

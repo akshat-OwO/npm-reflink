@@ -342,6 +342,54 @@ const CASES = [
     files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
     steps: [step('ci')],
   },
+  {
+    // `c` needs an optional `d` for another platform, and the bundle has an older `d`. npm-reflink
+    // saves `d@2.0.0` in package-lock.json.
+    known: 298,
+    npm: [10, 11, 12],
+    except: ['11.0.0', '11.6.1'],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0', c: '1.0.0', d: '1.0.0' } } },
+      b: { '1.0.0': { optionalDependencies: { c: '1.0.0', d: '1.0.0' } } },
+      c: { '1.0.0': { optionalDependencies: { d: '2.0.0' } } },
+      d: { '1.0.0': {}, '2.0.0': { os: ['win32'] } },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
+    steps: [step('install')],
+  },
+  {
+    // `a` bundles a `b` that doesn't match its own range, and nobody published `c`. npm leaves the
+    // root's optional `b` out. npm-reflink installs it.
+    known: 299,
+    npm: [10],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: 'latest' }, optionalDependencies: { c: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': {}, '2.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, optionalDependencies: { b: '2.0.0' } }) },
+    steps: [step('ci --omit=optional')],
+  },
+  {
+    // npm skips `b@3.0.0`, which leaves an optional `d` that bundles `e`. npm takes `optional` off `e`.
+    known: 300,
+    npm: [10],
+    packages: {
+      a: { '1.0.0': {}, '2.0.0': {}, '3.0.0': { dependencies: { c: '^2.0.0' } } },
+      b: { '1.0.0': {}, '3.0.0': { dependencies: { 'c-alias': 'npm:c@2.0.0' }, engines: { node: '>=99' } } },
+      c: { '2.0.0': { dependencies: { d: '1.0.0' } }, '2.1.0': { dependencies: { d: '2.0.0' } } },
+      d: {
+        '1.0.0': { dependencies: { e: '1.0.0' }, bundleDependencies: ['e'], $bundled: { e: '1.0.0' } },
+        '2.0.0': { optionalDependencies: { b: '3.0.0' }, peerDependencies: { a: '1.0.0' } },
+      },
+      e: { '1.0.0': { optionalDependencies: { b: '>=1.0.0 <9' } } },
+      f: { '1.0.0': { optionalDependencies: { b: '3.0.0' } } },
+    },
+    files: {
+      'package.json': manifest({ dependencies: { f: '1.0.0' }, optionalDependencies: { b: '1.0.0' }, workspaces: ['packages/*'] }),
+      'packages/a/package.json': { name: 'ws-a', version: '1.0.0', dependencies: { a: '3.0.0' } },
+    },
+    steps: [step('install'), step('install', set('dependencies', 'a', '2.0.0'))],
+  },
 ];
 
 export const KNOWN_CASES = CASES.map(({ known, ...testCase }) => ({
