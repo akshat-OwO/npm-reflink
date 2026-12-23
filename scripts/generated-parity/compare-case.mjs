@@ -13,8 +13,8 @@ const changesFiles = ({ kind }) => !['stdout', 'stderr'].includes(kind);
 
 export class CaseRunner {
   /** `control` runs plain npm on both sides, to show what the harness itself makes different. */
-  constructor({ sandbox, registry, npmMajor, timeoutMs = 120_000, control = false }) {
-    Object.assign(this, { sandbox, registry, npmMajor, timeoutMs });
+  constructor({ sandbox, registry, npmVersion, npmMajor, timeoutMs = 120_000, control = false }) {
+    Object.assign(this, { sandbox, registry, npmVersion, npmMajor, timeoutMs });
     this.other = control ? { ...REFLINK, hook: false } : REFLINK;
     this.control = control;
   }
@@ -36,7 +36,10 @@ export class CaseRunner {
     return lockfile;
   }
 
-  /** Every step on one side, on one checkout, from an empty npm cache and Package Store. */
+  /**
+   * Every step on one side, on one checkout, from an empty npm cache and Package Store. Ends early
+   * when npm deletes the project.
+   */
   async #play(testCase, lockfile, side, again = false) {
     const { sandbox } = this;
     const dir = again ? `${side.dir}-again` : side.dir;
@@ -53,6 +56,7 @@ export class CaseRunner {
           log: `${index + 1}.${dir}`,
         }),
       );
+      if (!fs.existsSync(sandbox.checkout)) break;
     }
     return runs;
   }
@@ -79,14 +83,16 @@ export class CaseRunner {
         // The repeated run isn't in debug mode and doesn't say which path it took.
         path: installPath(reflink[index].stderr),
         workDir: sandbox.workDir,
+        npmVersion: this.npmVersion,
         npmMajor: this.npmMajor,
         run: testCase.steps[index].run,
+        history: testCase.steps.slice(0, index + 1).map((step, at) => ({ ...step, exit: plain[at].exit })),
         testCase,
       });
     };
     let repeated;
     const steps = [];
-    for (const [index, step] of testCase.steps.entries()) {
+    for (const [index, step] of testCase.steps.slice(0, Math.min(plain.length, reflink.length)).entries()) {
       const reason = inconclusive(plain[index], { plain: true });
       if (reason || plain[index].exit === 'timeout') {
         return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile };
@@ -103,12 +109,16 @@ export class CaseRunner {
           plain: await this.#play(testCase, lockfile, PLAIN, true),
           reflink: await this.#play(testCase, lockfile, this.other, true),
         };
+      }
+      // When npm deletes the project earlier in a repeated run, that run has no such step to compare.
+      if (unknown.size > 0 && repeated?.plain[index] && repeated.reflink[index]) {
         const plainRepeat = compareRuns(plain[index], repeated.plain[index], sandbox.workDir).found;
         const settled = settle(unknown, plainRepeat, compare(index, repeated.reflink[index]).unknown);
         result.differences.push(...settled.differences);
         result.discarded = settled.discarded;
       } else {
-        result.differences.push(...[...unknown.values()].map((d) => ({ ...d, intermittent: false })));
+        const intermittent = Boolean(repeated);
+        result.differences.push(...[...unknown.values()].map((d) => ({ ...d, intermittent })));
       }
       if (result.differences.length > 0) return { status: 'different', steps, lockfile };
       if (diverged || [...unknown.values()].some(changesFiles)) break;

@@ -314,7 +314,8 @@ export class Sandbox {
       ms,
       stdout: fs.readFileSync(stdout, 'utf8'),
       stderr: fs.readFileSync(stderr, 'utf8'),
-      tree: await this.tool(process.execPath, [MANIFEST, this.checkout]),
+      // npm 10 with `install-strategy=linked` can delete the whole project.
+      tree: fs.existsSync(this.checkout) ? await this.tool(process.execPath, [MANIFEST, this.checkout]) : '',
       locks,
     };
   }

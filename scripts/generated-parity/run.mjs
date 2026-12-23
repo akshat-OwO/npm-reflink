@@ -166,7 +166,7 @@ async function main() {
         else if (!values.seed.includes(testCase.seed) && !values.case) chosen = [npms[index++ % npms.length]];
         for (const npm of chosen) {
           sandbox.useNpm(npm.binDir);
-          const runner = new CaseRunner({ sandbox, registry, npmMajor: npm.major, control: values.control });
+          const runner = new CaseRunner({ sandbox, registry, npmVersion: npm.version, npmMajor: npm.major, control: values.control });
           results.push(await check(runner, testCase, npm.version));
         }
       }
