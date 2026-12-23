@@ -9,7 +9,7 @@ pub fn materialize_bin_links(
     workers: usize,
 ) -> Result<(), BinLinksError> {
     let planned = plan_bin_links(plan)?;
-    let mut targets = TargetCache::default();
+    let mut targets = TargetCache::before_swap(cwd, staged_nm_roots);
     let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut links: Vec<(PathBuf, &str)> = Vec::with_capacity(planned.len());
     let mut fix_targets: BTreeSet<PathBuf> = BTreeSet::new();
@@ -142,7 +142,7 @@ pub fn bins_to_relink<'a>(
 fn needs_relink(
     cwd: &Path,
     bin: &PlannedBinLink,
-    targets: &mut TargetCache,
+    targets: &mut TargetCache<'_>,
 ) -> Result<Option<PathBuf>, BinLinksError> {
     validate_relink(bin)?;
     let pkg_root = join_posix(cwd, bin.package_rel());

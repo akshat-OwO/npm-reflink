@@ -699,3 +699,71 @@ fn local_link_symlink_bins_follow_target_and_registry_and_store_links_stay_confi
         Err(BinLinksError::UnsafeTarget { .. })
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn workspace_bin_into_node_modules_follows_the_staged_tree() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let mode = |file: &Path| fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    for replaces_a_tree in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path();
+        let live = project.join("node_modules/reg/script.js");
+        let staged_nm = project.join("node_modules.tmp");
+        let staged = staged_nm.join("reg/script.js");
+        let mut scripts = vec![&staged];
+        scripts.extend(replaces_a_tree.then_some(&live));
+        for script in scripts {
+            fs::create_dir_all(script.parent().unwrap()).unwrap();
+            fs::write(script, b"console.log('reg')\n").unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let workspace = project.join("packages/a");
+        fs::create_dir_all(&workspace).unwrap();
+        symlink(
+            "../../node_modules/reg/script.js",
+            workspace.join("file.js"),
+        )
+        .unwrap();
+        symlink("../../node_modules/reg", workspace.join("dir")).unwrap();
+        symlink("../../node_modules/reg/gone.js", workspace.join("gone.js")).unwrap();
+
+        let plan = make_plan(vec![PlannedNode {
+            path: "node_modules/a".to_owned(),
+            name: "a".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Link {
+                link_target: "packages/a".to_owned(),
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::from([
+                ("file".to_owned(), "file.js".to_owned()),
+                ("dir".to_owned(), "dir/script.js".to_owned()),
+                ("gone".to_owned(), "gone.js".to_owned()),
+            ]),
+        }]);
+        let roots = BTreeMap::from([("node_modules".to_owned(), staged_nm.clone())]);
+
+        materialize_bin_links(project, &plan, &roots, Umask::new(0o022), 2).unwrap();
+
+        for (name, target) in [("file", "../a/file.js"), ("dir", "../a/dir/script.js")] {
+            assert_eq!(
+                fs::read_link(staged_nm.join(".bin").join(name)).unwrap(),
+                Path::new(target)
+            );
+        }
+        assert!(fs::symlink_metadata(staged_nm.join(".bin/gone")).is_err());
+        assert_eq!(mode(&staged), 0o755);
+        if replaces_a_tree {
+            assert_eq!(mode(&live), 0o644, "the old tree stays as it was");
+        }
+    }
+}
