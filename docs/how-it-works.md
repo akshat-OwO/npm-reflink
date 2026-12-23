@@ -128,6 +128,7 @@ Dependencies with `preinstall`, `install`, or `postinstall` scripts often redo t
 - After the scripts succeed, the worker saves each built package folder as a Built Store Entry.
 - A later install with the same key restores that entry and skips the package's scripts.
 - The key covers the package's integrity, its resolved dependency graph, the npm and Node versions, the platform, `NODE_ENV`, and npm's resolved config. The project's location is not in the key, so worktrees share builds.
+- Some scripts replace a file with a hardlink to a file of a dependency, as esbuild does with its binary. The entry records that link instead of a copy, and a restore links the two files again.
 - The root project's scripts, workspace scripts, and scripts the Script Policy blocks always run as usual.
 
 A restored build skips anything the script did outside its own package folder. For example, Cypress and Puppeteer download a browser into `~/.cache` from `postinstall`.

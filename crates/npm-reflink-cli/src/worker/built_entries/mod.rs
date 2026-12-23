@@ -161,3 +161,6 @@ fn test_stall(step: BuildRestoreStep) {
     let ms = ms.parse::<u64>().unwrap_or(600_000);
     thread::sleep(std::time::Duration::from_millis(ms));
 }
+
+#[cfg(test)]
+mod tests;

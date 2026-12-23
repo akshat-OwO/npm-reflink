@@ -566,6 +566,46 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
 }
 
 #[test]
+fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
+    let plan = plan(vec![
+        node("node_modules/built", sri(1)),
+        node("node_modules/built/node_modules/nested", sri(2)),
+        node("node_modules/hoisted", sri(3)),
+        node("node_modules/scripted", sri(5)),
+        node("node_modules/transitive", sri(6)),
+    ]);
+    let packages = packages(&[
+        (
+            "node_modules/built",
+            &["nested", "hoisted", "scripted", "absent"],
+            &[],
+        ),
+        ("node_modules/built/node_modules/nested", &[], &[]),
+        ("node_modules/hoisted", &["transitive"], &[]),
+        ("node_modules/scripted", &[], &[]),
+        ("node_modules/transitive", &[], &[]),
+    ]);
+    let scripts = [
+        script("node_modules/built"),
+        script("node_modules/scripted"),
+    ];
+    let candidates =
+        plan_build_candidates(&plan, &packages, &scripts, &[], Path::new("/nonexistent"));
+    let dependency = |name: &str, location: &str, integrity: String| BuildDependency {
+        name: name.to_owned(),
+        location: location.to_owned(),
+        integrity,
+    };
+    assert_eq!(
+        candidates[0].dependencies,
+        [
+            dependency("hoisted", "node_modules/hoisted", sri(3)),
+            dependency("nested", "node_modules/built/node_modules/nested", sri(2)),
+        ]
+    );
+}
+
+#[test]
 fn dev_optional_is_normalized_when_dev_or_optional_is_set() {
     let secret = secret();
     let render = |edit: &dyn Fn(&mut BuildKeyInputs)| {

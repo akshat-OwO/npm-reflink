@@ -1,0 +1,279 @@
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
+};
+
+use npm_reflink_core::{
+    extract::ExtractService,
+    store::{Integrity, Store},
+};
+use npm_reflink_fs::Materializer;
+use npm_reflink_testing::TempDir;
+use serde_json::{Value, json};
+
+use crate::worker::{WorkerOptions, open_service};
+
+const TOOL: &str = "native tool";
+const PACKAGE: u8 = 1;
+const DEPENDENCY: u8 = 2;
+
+struct Fixture {
+    dir: TempDir,
+    service: ExtractService<Materializer>,
+    nested: bool,
+}
+
+struct Project {
+    package: PathBuf,
+    dependency: PathBuf,
+}
+
+fn sri(seed: u8) -> Integrity {
+    Integrity::from_sha512_bytes([seed; 64])
+}
+
+fn write_file(path: &Path, body: &str, mode: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn write_package(dir: &Path) {
+    write_file(&dir.join("package.json"), "{}", 0o644);
+    write_file(&dir.join("LICENSE"), "shared licence", 0o644);
+    write_file(&dir.join("bin/run"), "script", 0o755);
+}
+
+fn write_dependency(dir: &Path) {
+    write_file(&dir.join("package.json"), "{ }", 0o644);
+    write_file(&dir.join("LICENSE"), "shared licence", 0o644);
+    write_file(&dir.join("empty.c"), "", 0o644);
+    write_file(&dir.join("bin/tool"), TOOL, 0o755);
+}
+
+fn link(source: &Path, target: &Path) {
+    fs::remove_file(target).unwrap();
+    fs::hard_link(source, target).unwrap();
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let id = |path| {
+        let meta = fs::symlink_metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
+    id(a) == id(b)
+}
+
+impl Fixture {
+    fn new(nested: bool) -> Self {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("store"));
+        for (seed, write) in [
+            (PACKAGE, write_package as fn(&Path)),
+            (DEPENDENCY, write_dependency),
+        ] {
+            store
+                .ingest_with(&sri(seed), |staging| {
+                    write(staging);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let service = open_service(&WorkerOptions {
+            store_dir: Some(dir.path().join("store")),
+            cacache_dir: Some(dir.path().join("_cacache")),
+            threads: None,
+        })
+        .unwrap();
+        Self {
+            dir,
+            service,
+            nested,
+        }
+    }
+
+    fn project(&self, name: &str) -> Project {
+        let node_modules = self.dir.path().join(name).join("node_modules");
+        let package = node_modules.join("pkg");
+        write_package(&package);
+        let dependency = if self.nested {
+            package.join("node_modules/dep")
+        } else {
+            node_modules.join("dep")
+        };
+        write_dependency(&dependency);
+        Project {
+            package,
+            dependency,
+        }
+    }
+
+    fn request(&self, op: &str, project: &Project, records_links: bool) -> Value {
+        let mut request = json!({
+            "id": 1,
+            "op": op,
+            "umask": 0o022,
+            "src": project.package,
+            "dest": project.package,
+            "nodeModules": if self.nested { vec!["dep"] } else { Vec::new() },
+            "key": {
+                "integrity": sri(PACKAGE).to_sri(),
+                "subtree": "a".repeat(64),
+                "npmVersion": "11.6.2",
+                "nodeVersion": "22.11.0",
+                "nodeAbi": "127",
+                "platform": "linux",
+                "arch": "x64",
+                "config": {
+                    "default":{},"builtin":{},"global":{},"user":{},"project":{},"env":{},"cli":{},
+                    "rawEnv":{},
+                },
+            },
+        });
+        if records_links {
+            request["dependencies"] = json!([{
+                "name": "dep",
+                "dir": project.dependency,
+                "integrity": sri(DEPENDENCY).to_sri(),
+            }]);
+        }
+        request
+    }
+
+    fn save(&self, project: &Project, records_links: bool) -> Value {
+        let request = self.request("build-ingest", project, records_links);
+        super::build_ingest(&self.service, &request, &json!(1))["saved"].clone()
+    }
+
+    fn restore(&self, project: &Project, records_links: bool) -> Value {
+        let request = self.request("build-extract", project, records_links);
+        let answer = super::build_extract(&self.service, &request, &json!(1), &|_| Ok(()));
+        assert_eq!(answer["ok"], true, "{answer}");
+        match answer["hit"].as_bool().unwrap() {
+            true => json!("hit"),
+            false => answer["reason"].clone(),
+        }
+    }
+}
+
+#[test]
+fn a_link_to_a_dependency_is_restored_or_missed_whole() {
+    for nested in [false, true] {
+        let fixture = Fixture::new(nested);
+        let built = fixture.project("built");
+        link(
+            &built.dependency.join("bin/tool"),
+            &built.package.join("bin/run"),
+        );
+        assert_eq!(fixture.save(&built, true), "saved");
+
+        let restored = fixture.project("restored");
+        assert_eq!(fixture.restore(&restored, true), "hit", "nested {nested}");
+        assert!(same_file(
+            &restored.package.join("bin/run"),
+            &restored.dependency.join("bin/tool")
+        ));
+        let left: Vec<_> = fs::read_dir(restored.package.join("node_modules"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, if nested { vec!["dep"] } else { Vec::new() });
+
+        assert_eq!(
+            fixture.restore(&fixture.project("older-release"), false),
+            "not-recorded",
+            "a release that can't read link records must not find the entry"
+        );
+
+        type Damage = fn(&Path);
+        let cases: [(&str, Damage); 4] = [
+            ("absent", |tool| fs::remove_file(tool).unwrap()),
+            ("other size", |tool| write_file(tool, "tool", 0o755)),
+            ("not executable", |tool| write_file(tool, TOOL, 0o644)),
+            ("a folder", |tool| {
+                fs::remove_file(tool).unwrap();
+                fs::create_dir(tool).unwrap();
+            }),
+        ];
+        for (case, damage) in cases {
+            let project = fixture.project(case);
+            damage(&project.dependency.join("bin/tool"));
+            assert_eq!(fixture.restore(&project, true), "no-link-target", "{case}");
+            assert_eq!(
+                fs::read_to_string(project.package.join("bin/run")).unwrap(),
+                "script",
+                "{case}: a miss leaves the package as it was"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_link_to_a_changed_dependency_file_is_not_saved() {
+    let fixture = Fixture::new(false);
+    let built = fixture.project("built");
+    let tool = built.dependency.join("bin/tool");
+    write_file(&tool, "edited tool", 0o755);
+    link(&tool, &built.package.join("bin/run"));
+    assert_eq!(fixture.save(&built, true), "skipped");
+}
+
+#[test]
+fn only_an_older_entry_that_lost_a_link_misses() {
+    type Build = fn(&Project);
+    let cases: [(&str, Build, bool); 4] = [
+        (
+            "a link to the dependency",
+            |p| {
+                link(&p.dependency.join("bin/tool"), &p.package.join("bin/run"));
+            },
+            true,
+        ),
+        (
+            "a file as large as one of the dependency",
+            |p| write_file(&p.package.join("bin/run"), "naitve tool", 0o755),
+            false,
+        ),
+        (
+            "an empty file like one of the dependency",
+            |p| write_file(&p.package.join("build/stamp"), "", 0o644),
+            false,
+        ),
+        (
+            "a build output",
+            |p| write_file(&p.package.join("build/addon.node"), "compiled", 0o755),
+            false,
+        ),
+    ];
+    for (case, build, lost) in cases {
+        let fixture = Fixture::new(false);
+        let built = fixture.project("built");
+        build(&built);
+        assert_eq!(fixture.save(&built, false), "saved", "{case}");
+
+        let first = fixture.restore(&fixture.project("first"), true);
+        if lost {
+            assert_eq!(first, "lost-link", "{case}");
+            assert_eq!(fixture.save(&built, true), "saved", "{case}");
+        } else {
+            assert_eq!(first, "hit", "{case}");
+            assert_eq!(
+                fixture.save(&built, true),
+                "present",
+                "{case}: checked once"
+            );
+        }
+        assert_eq!(
+            fixture.restore(&fixture.project("second"), true),
+            "hit",
+            "{case}"
+        );
+        assert_eq!(
+            fixture.restore(&fixture.project("older-release"), false),
+            "hit",
+            "{case}: an older release still finds its own entry"
+        );
+    }
+}
