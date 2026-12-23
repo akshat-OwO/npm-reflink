@@ -7,12 +7,21 @@ mod other;
 #[cfg(unix)]
 mod unix;
 #[cfg(target_os = "linux")]
-pub(super) use linux::{boot_id, created_at, sync_filesystem_of};
+pub(super) use linux::{boot_id, created_at, filesystem_kind, snapshot_id, sync_filesystem_of};
 #[cfg(target_os = "macos")]
-pub(super) use macos::{boot_id, created_at, sync_filesystem_of, verify_no_directory_acl};
+pub(super) use macos::{
+    boot_id, created_at, filesystem_kind, snapshot_id, sync_filesystem_of, verify_no_directory_acl,
+};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) use other::{boot_id, created_at, sync_filesystem_of};
+pub(super) use other::{boot_id, created_at, filesystem_kind, snapshot_id, sync_filesystem_of};
 #[cfg(unix)]
 pub(super) use unix::effective_uid;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(super) use unix::verify_no_directory_acl;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilesystemKind {
+    Local,
+    Layered,
+    Other,
+}

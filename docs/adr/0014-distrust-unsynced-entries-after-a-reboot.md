@@ -4,8 +4,9 @@ npm-reflink writes a Store Entry, renames it into place and doesn't wait for the
 
 ## Decisions
 
-- **Sync after npm exits.** `check-entries` syncs the store's filesystem once no install uses the store. Installs never wait for it.
-- **One mark per boot instead of a note per entry.** Before the first new entry is renamed into place, the install creates `v2/sync/boot-<boot id>`, an empty file. The name carries the information, because a name can survive a power loss when contents don't. Later installs in the same boot find the mark, until a sync removes it. An install that adds nothing doesn't create it.
+- **Sync after npm exits, and late.** `check-entries` syncs the store's filesystem once no install has used the store for 60 seconds. Installs never wait for it. The first version synced after 5 seconds, together with the check. A second `gutenberg` install that started at that moment took 0.29 s longer than on main (1.94 s against 1.65 s, [33 rounds on Btrfs](https://github.com/akshat-OwO/npm-reflink/actions/runs/51393270710)). Linux writes new data out by itself after about 30 seconds, so a later sync finds little left to do. The price is a longer time in which a power loss makes the next install check its entries.
+- **Nothing new, nothing to do.** Without a mark, the check neither lists the entries nor syncs.
+- **One mark per boot instead of a note per entry.** Before the first new entry is renamed into place, the install creates `v2/sync/boot-<boot id>`. The name carries the information, because a name can survive a power loss when contents don't. The contents only help to recognize a copy, see below. A mark without them counts. Later installs in the same boot find the mark, until a sync removes it. An install that adds nothing doesn't create it.
 - **The list says what is safe, not what is missing.** After a sync, `v2/sync/confirmed` lists every entry that was there when the sync began. A list of unsynced entries could lose its end in the same power loss, and nobody would know. The confirmed list has a checksum and is synced before it replaces the old one, and only then the mark goes. A damaged list confirms nothing.
 - **An entry is identified by its inode number and creation time.** An entry that was deleted and added again is a new one, although its path is the same. The mtime can't tell, because installs set it to note the last use.
 - **After a reboot, check before use.** The user decided this on 2026-12-23: an install checks entries whose sync was never confirmed before it uses them, and that one install may be slower than v0.6.0. It covers only entries without a confirmed sync, only the ones the install needs, and only until they are confirmed once.
@@ -18,7 +19,7 @@ npm-reflink writes a Store Entry, renames it into place and doesn't wait for the
 2. Later, `check-entries` renames the mark to `boot-<boot id>.syncing` while it holds the Store Lock alone. No install is running then, so none believes the mark is still there. An install that starts now creates a new one.
 3. It lists the entries, syncs, writes the confirmed list and deletes `boot-<boot id>.syncing`.
 
-A crash between any two steps leaves a mark. The next boot has another id, so the mark says that entries may be missing from the list.
+A crash between any two steps leaves a mark. The next boot has another id, so the mark says that entries may be missing from the list. If an install starts while the sync is being prepared, the sync stops and waits for the next quiet time. If a folder can't be read, the mark stays.
 
 While a mark of another boot is left, each entry added in the new boot is noted in `v2/sync/vouched-<boot id>` before it is renamed into place. Otherwise the next process would distrust it too. This file needs no protection against a power loss: the boot after that ignores it. Setting aside happens under a lock on this file, so two installs can't take away each other's new entries.
 
@@ -37,9 +38,17 @@ If the rename of an entry survives a power loss, so does the mark created before
 - **macOS:** `kern.bootsessionuuid`.
 - **Unknown**, for example on Linux without `/proc`: installs use every entry, as before this change. They can't tell a reboot from the next install, so any check would slow every install, not only the first one after a reboot. The mark is then `boot-unknown`. Entries are still synced, and a process that knows its boot distrusts what such a mark left behind.
 
-A mark is also "of another boot" when a store on a network drive is used by two machines. The second one then unpacks again what the first hasn't synced yet.
+## When a mark of another boot doesn't count
 
-**Copied stores.** A CI cache saves the store when the job ends, often before the sync, so the restored store holds a mark. Distrusting it would make every such job slow for nothing, because the archive was read from memory, not from a disk that lost data. An archive restores the mark's mtime, but not its creation time. So a mark created more than a second after its mtime is a copy and is ignored. If the archive doesn't keep mtimes, the mark counts, and the job unpacks its packages again.
+A check that isn't after a reboot of this machine would only make installs slower, again and again. So a mark counts only where npm-reflink can tell a reboot. Everywhere else installs use the store as v0.6.0 did.
+
+- **A copied store.** A CI cache saves the store when the job ends, often before the sync, so the restored store holds a mark. The archive was read from memory, not from a disk that lost data. The mark therefore contains its own inode number and creation time, and on Btrfs the id of its subvolume, so that a snapshot counts as a copy too. If they don't match the file, it's a copy. Comparing the creation time with the mtime isn't enough: macOS moves the creation time back when a tool restores an older mtime. A mark whose contents were lost can't be told from a copy of one, so it counts.
+- **A store that another machine may use**, on a network drive or in a folder shared with a virtual machine. The other machine has another boot id although nothing rebooted, and setting an entry aside could take it from an install there. A store counts as shared if it's on any filesystem but ext4, XFS, Btrfs, tmpfs or APFS. A process that sees such a filesystem leaves `v2/sync/maybe-shared`, because the machine that has the disk sees a local one. That file stays until someone deletes it.
+- **A container's own filesystem** (overlayfs). `RUN npm ci` ends before the sync, so the image keeps the mark. On the machine that built the image, the layer is the original and not a copy, and what a container confirms is gone with the container. After a reboot, every new container would check again. npm-reflink can't tell that layer from the container's own files, so it doesn't distrust entries on overlayfs. It still syncs them. A store in a volume is on the volume's filesystem and is protected.
+- **A filesystem without creation times.** Entries can't be identified, so `confirmed` could never name one.
+- **A store this user can't write to.** Nothing could be set aside or confirmed, so the check would come back with every install.
+
+Docker's old `btrfs` storage driver is covered by the subvolume id. A machine that always stops before the sync, such as a short job in a virtual machine with a persistent disk, does pay the check each time it starts. Its entries really were never synced.
 
 ## Other state an install trusts
 

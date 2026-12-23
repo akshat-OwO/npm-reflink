@@ -1,5 +1,7 @@
 use std::{fs, io, path::Path, time::SystemTime};
 
+use super::FilesystemKind;
+
 pub(in crate::store) fn boot_id() -> Option<String> {
     None
 }
@@ -10,4 +12,12 @@ pub(in crate::store) fn created_at(path: &Path) -> Option<SystemTime> {
 
 pub(in crate::store) fn sync_filesystem_of(_dir: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(in crate::store) fn filesystem_kind(_dir: &Path) -> Option<FilesystemKind> {
+    None
+}
+
+pub(in crate::store) fn snapshot_id(_file: &Path) -> u64 {
+    0
 }

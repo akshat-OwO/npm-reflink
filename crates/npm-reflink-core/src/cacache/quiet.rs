@@ -3,7 +3,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use super::{pending::PendingChecks, used::CheckWait};
+use super::{
+    pending::{OwingInstall, PendingChecks},
+    used::CheckWait,
+};
 use crate::store::Store;
 
 const POLL: Duration = Duration::from_millis(100);
@@ -13,10 +16,17 @@ const OVERDUE: Duration = Duration::from_secs(10 * 60);
 const OVERDUE_SLICE: Duration = Duration::from_millis(50);
 const MERGE_FROM: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuietFor {
+    Checks,
+    Sync,
+}
+
 pub(super) struct QuietStore {
     store: Store,
     wait: CheckWait,
     last_use: Option<SystemTime>,
+    last_finish: SystemTime,
     looked: Instant,
     slice_ends: Option<Instant>,
     sliced_after: Option<SystemTime>,
@@ -28,6 +38,7 @@ impl QuietStore {
             store: store.clone(),
             wait,
             last_use: None,
+            last_finish: SystemTime::now(),
             looked: Instant::now(),
             slice_ends: None,
             sliced_after: None,
@@ -47,14 +58,32 @@ impl QuietStore {
         if !slice_is_over && self.store.last_use() == self.last_use {
             return Ok(());
         }
-        self.wait()
+        self.wait().map(drop)
     }
 
-    pub(super) fn wait(&mut self) -> io::Result<()> {
-        if self.wait.idle.is_zero() {
-            return Ok(());
+    pub(super) fn stop_if_used(&self) -> io::Result<()> {
+        self.store.ensure_not_being_deleted()?;
+        let is_used = self.store.is_in_use() || self.store.last_use() != self.last_use;
+        if is_used && !self.wait.idle_before_sync.is_zero() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+        Ok(())
+    }
+
+    pub(super) fn wait(&mut self) -> io::Result<QuietFor> {
         let pending = PendingChecks::of(self.store.root());
+        let wait = self.wait;
+        let needed = |owing: &[OwingInstall]| {
+            if owing.is_empty() {
+                (QuietFor::Sync, wait.idle_before_sync)
+            } else {
+                (QuietFor::Checks, wait.idle)
+            }
+        };
+        let (needed_for, idle) = needed(&pending.installs());
+        if idle.is_zero() {
+            return Ok(needed_for);
+        }
         let mut busy = None;
         loop {
             self.store.ensure_not_being_deleted()?;
@@ -76,10 +105,15 @@ impl QuietStore {
                 thread::sleep(POLL);
                 continue;
             }
+            let (needed_for, idle) = needed(&owing);
+            for install in owing.iter().filter(|install| install.finished <= now) {
+                self.last_finish = self.last_finish.max(install.finished);
+            }
             let quiet_for = owing
                 .iter()
                 .map(|install| install.finished)
                 .chain(self.last_use)
+                .chain((needed_for == QuietFor::Sync).then_some(self.last_finish))
                 .filter(|at| *at <= now)
                 .chain(busy)
                 .max()
@@ -89,12 +123,12 @@ impl QuietStore {
                 now.duration_since(install.since)
                     .is_ok_and(|age| age >= OVERDUE)
             });
-            let is_quiet = quiet_for >= self.wait.idle;
+            let is_quiet = quiet_for >= idle;
             let may_slice = overdue
                 && quiet_for >= POLL
                 && self.last_use.is_none_or(|at| self.sliced_after != Some(at));
             if !is_quiet && !may_slice {
-                let left = self.wait.idle.saturating_sub(quiet_for);
+                let left = idle.saturating_sub(quiet_for);
                 let longest = if overdue { POLL } else { LONGEST_SLEEP };
                 thread::sleep(left.min(longest));
             } else if self.store.is_in_use() {
@@ -104,7 +138,7 @@ impl QuietStore {
                 self.looked = Instant::now();
                 self.slice_ends = (!is_quiet).then(|| self.looked + OVERDUE_SLICE);
                 self.sliced_after = self.last_use;
-                return Ok(());
+                return Ok(needed_for);
             }
         }
     }

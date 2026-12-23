@@ -357,7 +357,18 @@ fn worker_serves_a_read_only_store() {
     assert_eq!(resp["ok"], true, "{resp}");
     worker.finish();
 
-    let set_mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    let sync_dir = store.join("v2/sync");
+    for file in fs::read_dir(&sync_dir).unwrap() {
+        fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    fs::write(sync_dir.join("boot-that-lost-power"), "").unwrap();
+
+    let set_mode = |mode| {
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let sync_mode = if mode == 0o755 { 0o755 } else { 0o555 };
+        fs::set_permissions(&sync_dir, fs::Permissions::from_mode(sync_mode)).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    };
     set_mode(0o555);
     if fs::write(store.join("probe"), b"").is_ok() {
         set_mode(0o755);

@@ -2,7 +2,7 @@ use std::{cell::RefCell, time::Duration};
 
 use super::{
     pending::{NpmProcess, OwedList, PendingChecks},
-    quiet::QuietStore,
+    quiet::{QuietFor, QuietStore},
     *,
 };
 use crate::{
@@ -23,6 +23,7 @@ pub struct UsedEntries {
 #[derive(Debug, Clone, Copy)]
 pub struct CheckWait {
     pub idle: Duration,
+    pub idle_before_sync: Duration,
     pub is_running: fn(&NpmProcess) -> bool,
 }
 
@@ -70,9 +71,20 @@ fn work_off(
     pending.resume();
     merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
-    while !pending.installs().is_empty() || *can_sync && store.has_unsynced_entries() {
-        quiet.borrow_mut().wait()?;
+    let mut has_checked_doubt = false;
+    while !pending.installs().is_empty()
+        || *can_sync && (has_checked_doubt || store.has_unsynced_entries())
+    {
+        let quiet_for = quiet.borrow_mut().wait()?;
         store.ensure_not_being_deleted()?;
+        if quiet_for == QuietFor::Sync {
+            match sync(store, &quiet)? {
+                SyncRound::Done => has_checked_doubt = false,
+                SyncRound::StoreInUse => std::thread::sleep(LOOK_AT_THE_LOCK_EVERY),
+                SyncRound::CannotLock => *can_sync = false,
+            }
+            continue;
+        }
         merge()?;
         let list = pending.claim_merged()?;
         let giving_way = Rc::clone(&quiet);
@@ -81,23 +93,31 @@ fn work_off(
         if filed.is_ok()
             && let Some(list) = &list
         {
+            has_checked_doubt |= store.is_in_doubt();
             check_list(store, list, failure);
         }
+        drop(pausing);
         store.ensure_not_being_deleted()?;
         filed?;
         if list.is_some() {
             pending.settle()?;
         }
-        let synced = store.sync_new_entries();
-        store.delete_unsynced_entries_set_aside();
-        drop(pausing);
-        match synced? {
-            SyncRound::Done => {}
-            SyncRound::StoreInUse => std::thread::sleep(LOOK_AT_THE_LOCK_EVERY),
-            SyncRound::CannotLock => *can_sync = false,
-        }
     }
     Ok(())
+}
+
+fn sync(store: &Store, quiet: &Rc<RefCell<QuietStore>>) -> io::Result<SyncRound> {
+    let watching = Rc::clone(quiet);
+    let stopping = pause::at_points(move || watching.borrow().stop_if_used());
+    let synced = store
+        .file_new_records()
+        .and_then(|_| store.sync_new_entries());
+    drop(stopping);
+    store.delete_unsynced_entries_set_aside();
+    match synced {
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(SyncRound::StoreInUse),
+        synced => synced,
+    }
 }
 
 fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) {

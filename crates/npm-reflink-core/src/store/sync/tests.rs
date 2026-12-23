@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use npm_reflink_testing::TempDir;
 
-use super::*;
+use super::{mark::Ground, *};
+use crate::store::sys::filesystem_kind;
 
 const BEFORE: &str = "11111111-aaaa";
 const AFTER: &str = "22222222-bbbb";
@@ -134,19 +135,56 @@ fn a_list_of_synced_entries_that_lost_contents_confirms_nothing() {
     }
 }
 
+fn restore_with_tar(from: &Path, to: &Path) {
+    let archive = to.with_extension("tar");
+    let tar = |args: &[&std::ffi::OsStr]| {
+        let status = std::process::Command::new("tar")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    tar(&[
+        "-cf".as_ref(),
+        archive.as_ref(),
+        "-C".as_ref(),
+        from.as_ref(),
+        ".".as_ref(),
+    ]);
+    fs::create_dir(to).unwrap();
+    tar(&[
+        "-xpf".as_ref(),
+        archive.as_ref(),
+        "-C".as_ref(),
+        to.as_ref(),
+    ]);
+}
+
 #[test]
-fn a_store_copied_with_its_times_is_not_taken_for_one_that_lost_power() {
+fn a_store_restored_from_an_archive_is_not_taken_for_one_that_lost_power() {
     let env = Env::new();
     publish(&env.store(Some(BEFORE)), 1);
-    let mark = env.sync_dir().join(format!("boot-{BEFORE}"));
-    let long_ago = SystemTime::now() - Duration::from_secs(60);
-    set_modified(&mark, long_ago);
+    let elsewhere = Env::new();
+    let restored = elsewhere.temp.path().join("restored");
+    restore_with_tar(env.temp.path(), &restored);
 
-    let elsewhere = env.store(Some(AFTER));
-    assert_eq!(unconfirmed(&elsewhere), [0; 0]);
-    assert!(elsewhere.has_unsynced_entries());
-    elsewhere.sync_new_entries().unwrap();
-    assert_eq!(env.marks(), [""; 0]);
+    let store = Store::new(&restored).in_boot(Some(AFTER));
+    assert_eq!(unconfirmed(&store), [0; 0]);
+    assert!(finds(&store, 1));
+    assert!(store.has_unsynced_entries());
+    store.sync_new_entries().unwrap();
+    assert!(!store.has_unsynced_entries());
+    remove_tree_force(&restored).unwrap();
+}
+
+#[test]
+fn a_mark_that_lost_its_contents_still_counts() {
+    for contents in [&b""[..], &[0; 40], b"12 3"] {
+        let env = Env::new();
+        publish(&env.store(Some(BEFORE)), 1);
+        fs::write(env.sync_dir().join(format!("boot-{BEFORE}")), contents).unwrap();
+        assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1], "{contents:?}");
+    }
 }
 
 #[test]
@@ -154,9 +192,92 @@ fn a_mark_copied_within_its_boot_is_made_anew_before_an_entry_relies_on_it() {
     let env = Env::new();
     publish(&env.store(Some(BEFORE)), 1);
     let mark = env.sync_dir().join(format!("boot-{BEFORE}"));
-    set_modified(&mark, SystemTime::now() - Duration::from_secs(60));
+    fs::rename(&mark, mark.with_extension("original")).unwrap();
+    fs::copy(mark.with_extension("original"), &mark).unwrap();
+    fs::remove_file(mark.with_extension("original")).unwrap();
+    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [0; 0], "a copy");
     publish(&env.store(Some(BEFORE)), 2);
     assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1, 2]);
+}
+
+#[test]
+fn a_store_that_another_machine_may_use_loses_no_entry_to_a_reboot() {
+    let env = Env::new();
+    let on = |boot, ground| Store::new(env.temp.path()).in_boot_on(Some(boot), ground);
+    let entry = publish(&on(BEFORE, Ground::MaybeShared), 1);
+    let other_machine = on(AFTER, Ground::MaybeShared);
+    assert!(finds(&other_machine, 1));
+    let host = on("33333333-cccc", Ground::TellsReboots);
+    assert!(finds(&host, 1), "the disk is in this machine");
+    assert!(entry.path().is_dir(), "an install may be copying from it");
+    assert_eq!(unconfirmed(&host), [0; 0]);
+}
+
+#[test]
+fn a_reader_on_another_machine_is_enough_to_leave_entries_alone() {
+    let env = Env::new();
+    let on = |boot, ground| Store::new(env.temp.path()).in_boot_on(Some(boot), ground);
+    publish(&on(BEFORE, Ground::TellsReboots), 1);
+    assert!(finds(&on("33333333-cccc", Ground::MaybeShared), 1));
+    assert!(finds(&on(AFTER, Ground::TellsReboots), 1));
+}
+
+#[test]
+fn a_store_in_an_image_layer_keeps_its_entries_in_every_new_container() {
+    let env = Env::new();
+    let on = |boot, ground| Store::new(env.temp.path()).in_boot_on(Some(boot), ground);
+    publish(&on(BEFORE, Ground::CannotTell), 1);
+    let container = on(AFTER, Ground::CannotTell);
+    assert!(finds(&container, 1));
+    assert_eq!(unconfirmed(&container), [0; 0]);
+}
+
+#[test]
+fn a_sync_without_a_mark_writes_nothing() {
+    let env = Env::new();
+    let store = env.store(Some(BEFORE));
+    publish(&store, 1);
+    fs::remove_dir_all(env.sync_dir()).unwrap();
+    assert_eq!(store.sync_new_entries().unwrap(), SyncRound::Done);
+    assert!(!env.sync_dir().exists(), "a store of an older version");
+
+    publish(&store, 2);
+    store.look_for_the_mark_again();
+    publish(&store, 3);
+    store.sync_new_entries().unwrap();
+    let written = || {
+        fs::metadata(env.sync_dir().join("confirmed"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = written();
+    store.sync_new_entries().unwrap();
+    assert_eq!(written(), before);
+}
+
+#[test]
+fn a_sync_that_cannot_see_every_entry_keeps_the_mark() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = Env::new();
+    let store = env.store(Some(BEFORE));
+    let entry = publish(&store, 1);
+    let shard = entry.path().parent().unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(shard, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
+    if fs::read_dir(shard).is_ok() {
+        set_mode(0o755);
+        return;
+    }
+    let rebooted = env.store(Some(AFTER));
+    let synced = rebooted.sync_new_entries();
+    set_mode(0o755);
+    assert!(synced.is_err());
+    assert_eq!(env.marks(), [format!("boot-{BEFORE}")]);
+    assert_eq!(unconfirmed(&rebooted), [1]);
 }
 
 #[test]
@@ -298,7 +419,7 @@ fn the_platform_names_this_boot_and_syncs_a_folder() {
     assert_eq!(this_boot(), Some(boot));
     let file = env.temp.path().join("new");
     fs::write(&file, "").unwrap();
-    assert!(!is_copy(&file));
     assert!(created_at(&file).is_some());
+    assert!(filesystem_kind(env.temp.path()).is_some());
     sync_filesystem_of(env.temp.path()).unwrap();
 }

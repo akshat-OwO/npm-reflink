@@ -24,6 +24,13 @@ pub(super) struct Doubt {
     set_aside: Option<TrashBatch>,
 }
 
+fn is_unwritable(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 impl Doubt {
     fn open_vouched(&self) -> io::Result<fs::File> {
         let file = fs::OpenOptions::new()
@@ -96,7 +103,7 @@ impl Store {
 
     fn follows_a_lost_boot(&self) -> bool {
         self.marks().map_or(true, |marks| {
-            marks.iter().any(|mark| mark.origin == Origin::AnotherBoot)
+            marks.iter().any(|mark| mark.origin == Origin::LostBoot)
         })
     }
 
@@ -104,15 +111,21 @@ impl Store {
         self.sync
             .doubt
             .get_or_init(|| {
+                let _ = self.note_if_maybe_shared();
                 let vouched = self.vouched_path()?;
-                self.follows_a_lost_boot().then(|| {
-                    Mutex::new(Doubt {
-                        vouched,
-                        trusted: self.confirmed(),
-                        read_up_to: 0,
-                        set_aside: None,
-                    })
-                })
+                if !self.follows_a_lost_boot() {
+                    return None;
+                }
+                let doubt = Doubt {
+                    vouched,
+                    trusted: self.confirmed(),
+                    read_up_to: 0,
+                    set_aside: None,
+                };
+                match doubt.open_vouched() {
+                    Err(err) if is_unwritable(&err) => None,
+                    _ => Some(Mutex::new(doubt)),
+                }
             })
             .as_ref()
     }

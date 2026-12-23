@@ -13,7 +13,11 @@ use super::{
     tests::{TestEnv, append_raw_tar_entry, finish_tar_gz, make_writable_recursive},
     *,
 };
-use crate::{integrity_lookup::Sha1Digest, pause, store::STORE_VERSION_DIR};
+use crate::{
+    integrity_lookup::Sha1Digest,
+    pause,
+    store::{STORE_VERSION_DIR, SYNC_DIR},
+};
 
 const IDLE: Duration = Duration::from_millis(200);
 const NEVER_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -24,6 +28,7 @@ const CONTENTS: &str = "module.exports = 1;\n";
 const fn once_idle_for(idle: Duration) -> CheckWait {
     CheckWait {
         idle,
+        idle_before_sync: idle,
         is_running: |_| false,
     }
 }
@@ -318,6 +323,7 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
 
     let wait = CheckWait {
         idle: IDLE,
+        idle_before_sync: IDLE,
         is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
     };
     let check = check_in_background(store, wait);
@@ -349,7 +355,11 @@ fn a_check_that_is_long_overdue_does_not_wait_for_a_quiet_store() {
     installed.damage();
     installed.owe("/app", None);
     installed.age_owed_checks(LONG_AGO);
-    let check = check_in_background(&installed.env.store, once_idle_for(NEVER_IDLE));
+    let wait = CheckWait {
+        idle_before_sync: Duration::ZERO,
+        ..once_idle_for(NEVER_IDLE)
+    };
+    let check = check_in_background(&installed.env.store, wait);
     assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(installed.is_sound());
 }
@@ -485,6 +495,54 @@ fn a_check_can_give_way_inside_a_large_file() {
         check(true) >= chunks * 2,
         "unpacking and hashing an old entry"
     );
+}
+
+#[test]
+fn a_check_after_installs_that_added_nothing_syncs_nothing() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let sync_dir = store.root().join(STORE_VERSION_DIR).join(SYNC_DIR);
+    let check = || {
+        installed.owe("/app", None);
+        check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    };
+    fs::remove_dir_all(&sync_dir).unwrap();
+    check();
+    assert!(!sync_dir.exists(), "a store of an older version");
+
+    fs::create_dir(&sync_dir).unwrap();
+    let confirmed = sync_dir.join("confirmed");
+    fs::write(&confirmed, "untouched").unwrap();
+    check();
+    assert_eq!(fs::read_to_string(&confirmed).unwrap(), "untouched");
+}
+
+#[test]
+fn a_sync_waits_for_a_longer_quiet_time_than_the_check_and_starts_over_after_an_install() {
+    const IDLE_BEFORE_SYNC: Duration = Duration::from_millis(1500);
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let sync_dir = store.root().join(STORE_VERSION_DIR).join(SYNC_DIR);
+    installed.damage();
+    installed.owe("/app", None);
+    let started = Instant::now();
+    let check = check_in_background(
+        store,
+        CheckWait {
+            idle_before_sync: IDLE_BEFORE_SYNC,
+            ..once_idle_for(IDLE)
+        },
+    );
+    let has_synced = || sync_dir.join("confirmed").exists();
+    wait_until("the check", || installed.is_sound());
+    std::thread::sleep(IDLE * 2);
+    assert!(!has_synced() || started.elapsed() >= IDLE_BEFORE_SYNC);
+
+    drop(Store::new(store.root()).read_guard().unwrap());
+    let used = store.last_use().unwrap();
+    assert!(check.recv_timeout(DEADLINE).unwrap());
+    assert!(has_synced());
+    assert!(used.elapsed().unwrap() >= IDLE_BEFORE_SYNC);
 }
 
 #[test]

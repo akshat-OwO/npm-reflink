@@ -1,5 +1,7 @@
 use std::{fs, io, path::Path, time::SystemTime};
 
+use super::FilesystemKind;
+
 // SAFETY: The declarations match the C ABI of Darwin's sys/acl.h and unistd.h. Both acl_t and
 // acl_entry_t are opaque pointers, and acl_get_entry writes one acl_entry_t.
 unsafe extern "C" {
@@ -93,4 +95,29 @@ pub(in crate::store) fn sync_filesystem_of(dir: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+pub(in crate::store) fn filesystem_kind(dir: &Path) -> Option<FilesystemKind> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let dir = fs::File::open(dir).ok()?;
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `dir.as_raw_fd()` is a valid open descriptor, and `found` is writable memory sized for
+    // one `struct statfs`.
+    let rc = unsafe { libc::fstatfs(dir.as_raw_fd(), found.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `fstatfs(2)` returned 0, so it initialized the whole struct.
+    let found = unsafe { found.assume_init() };
+    let name = found.f_fstypename.map(libc::c_char::cast_unsigned);
+    Some(if name.starts_with(b"apfs\0") {
+        FilesystemKind::Local
+    } else {
+        FilesystemKind::Other
+    })
+}
+
+pub(in crate::store) fn snapshot_id(_file: &Path) -> u64 {
+    0
 }

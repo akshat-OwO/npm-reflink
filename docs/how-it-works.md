@@ -194,10 +194,10 @@ What this leaves uncovered:
 
 A new file sits in memory for a while before the system writes it to the disk. If the machine loses power or crashes first, the file can come back empty or full of zeros, with the right name and size. npm doesn't wait for the disk either, but it checks each tarball's hash, so its next install recovers. npm-reflink would keep using the broken Store Entry ([ADR 0014](adr/0014-distrust-unsynced-entries-after-a-reboot.md)).
 
-- **An install doesn't wait for the disk.** Before the first new entry, it creates one empty file in `v2/sync`, named after the current boot. Installs that add nothing create nothing.
-- **The Entry Check's process syncs the store** once no install uses it. It then lists the entries that are safe in `v2/sync/confirmed` and removes the mark.
+- **An install doesn't wait for the disk.** Before the first new entry, it creates one small file in `v2/sync`, a mark named after the current boot. Installs that add nothing create nothing.
+- **The Entry Check's process syncs the store** once no install has used it for 60 seconds. By then the system has written most of it out by itself, so the sync doesn't slow an install that starts meanwhile. It then lists the entries that are safe in `v2/sync/confirmed` and removes the mark.
 - **After a reboot**, a mark from the earlier boot means that some entries were never synced. An install uses an entry only if it is on the list. It replaces any other entry it needs from npm's cache, or fetches it. An entry whose record has content hashes, such as a Built Store Entry, is compared with them first and kept if they match. That one install is slower, about as slow as a first install with a full npm cache. Entries it doesn't need stay as they are, and the next Entry Check compares them with npm's cache.
-- **A store from a CI cache or a copy** can hold a mark too. Its creation time is then later than its modification time, so npm-reflink sees that the mark describes another disk and ignores it.
+- **A store from a CI cache or a copy** can hold a mark too. The mark contains its own inode number and creation time, so npm-reflink sees that it's a copy and ignores it.
 
 What this leaves uncovered:
 
@@ -205,6 +205,7 @@ What this leaves uncovered:
 - A store that another tool copied or unpacked just before the power loss.
 - A disk that loses data it had reported as written.
 - `node_modules` itself. As with npm, what an install wrote right before a power loss can be damaged. Run `npm ci` again.
+- Stores for which npm-reflink can't tell a reboot of this machine: on network and shared drives, on every filesystem except ext4, XFS, Btrfs, tmpfs and APFS, and in a container's own filesystem. A Docker volume is protected, as long as its filesystem is one of these. Installs use every entry there. A store that a machine once used through a network or shared drive has the file `v2/sync/maybe-shared` and stays unprotected until you delete it.
 - Linux without `/proc`. npm-reflink can't tell one boot from the next there, so it uses every entry.
 
 ## Materialization
