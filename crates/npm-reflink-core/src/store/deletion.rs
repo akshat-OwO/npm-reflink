@@ -188,9 +188,13 @@ impl Store {
     }
 
     pub(super) fn ensure_damage_is_no_deletion(&self, entry: &StoreEntry) -> io::Result<()> {
-        let before = scan_tree(&entry.path);
+        let paths = || -> io::Result<Vec<PathBuf>> {
+            let found = scan_tree(&entry.path)?;
+            Ok(found.into_iter().map(|found| found.path).collect())
+        };
+        let before = paths();
         thread::sleep(DELETING_SHOWS_WITHIN);
-        let after = scan_tree(&entry.path);
+        let after = paths();
         let is_settled = matches!((before, after), (Ok(before), Ok(after)) if before == after);
         let was_moved_away = !is_real_dir(&entry.path);
         if !is_settled
