@@ -112,6 +112,83 @@ fn npm_install_prunes_extraneous_entries_and_saves_the_lockfile_without_them() {
 }
 
 #[test]
+fn npm_11_5_0_to_11_6_2_prune_the_peers_only_optional_packages_need() {
+    let entry = |name: &str, extra: Value| reg_entry_extra(name, "1.0.0", extra);
+    for (label, tool_needs, pruning) in [
+        (
+            "only an optional package",
+            json!({"dep": "1.0.0"}),
+            &["11.5.0", "11.5.2", "11.6.0", "11.6.1", "11.6.2"][..],
+        ),
+        (
+            "also a dev dependency",
+            json!({"dep": "1.0.0", "host": "1.0.0"}),
+            &[],
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let root = json!({
+            "name": "root", "version": "1.0.0",
+            "devDependencies": {"tool": "1.0.0"}, "optionalDependencies": {"plugin": "1.0.0"},
+        });
+        write_json(&dir.path().join("package.json"), &root);
+        let mut lock = json!({
+            "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": root,
+                "node_modules/dep": entry("dep", json!({"devOptional": true})),
+                "node_modules/host": entry("host", json!({
+                    "optional": true, "peer": true, "dependencies": {"dep": "1.0.0"},
+                })),
+                "node_modules/plugin": entry("plugin", json!({
+                    "optional": true, "peerDependencies": {"host": "*"},
+                })),
+                "node_modules/tool": entry("tool", json!({"dev": true, "dependencies": tool_needs})),
+            },
+        });
+        write_json(&dir.path().join("package-lock.json"), &lock);
+        let all: BTreeSet<String> = ["dep", "host", "plugin", "tool"]
+            .map(|name| format!("node_modules/{name}"))
+            .into();
+        let mut kept = all.clone();
+        kept.remove("node_modules/host");
+        lock["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove("node_modules/host");
+
+        for npm in [
+            "10.9.11", "11.4.2", "11.5.0", "11.5.2", "11.6.0", "11.6.1", "11.6.2", "11.6.3",
+            "12.2.3",
+        ] {
+            let ci = eval_with_npm(dir.path(), npm, &["ci"]);
+            assert_eq!(planned_paths(&ci), all, "npm {npm} ci, {label}");
+            let install = eval_with_npm(dir.path(), npm, &["install"]);
+            let prunes = pruning.contains(&npm);
+            assert_eq!(
+                planned_paths(&install),
+                *if prunes { &kept } else { &all },
+                "npm {npm} install, {label}"
+            );
+            let Eligibility::Eligible(plan) = install else {
+                unreachable!()
+            };
+            for save in [plan.lockfile_save, plan.noop_lockfile_save] {
+                let saved = save.map(|save| j(&save.contents));
+                if prunes {
+                    assert_eq!(saved.as_ref(), Some(&lock), "npm {npm}, {label}");
+                } else if let Some(saved) = saved {
+                    assert!(
+                        saved["packages"]["node_modules/host"].is_object(),
+                        "npm {npm}, {label}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn extraneous_entries_npm_handles_differently_fall_back() {
     let linked = TempDir::new().unwrap();
     write_extraneous_project(linked.path(), "install-strategy=linked\n");

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{fast_path::Deprecation, ideal_tree::FlagGraph};
+use crate::ideal_tree::FlagGraph;
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -163,7 +163,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let all_packages = packages;
     let PrunedView {
         lockfile: pruned_lockfile,
-        pruned_set,
+        mut pruned_set,
         left_out,
         orphaned_extraneous,
     } = prune_lockfile(
@@ -214,6 +214,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     };
     let FlaggedView {
         lockfile: flagged_lockfile,
+        optional_peers,
         recomputed_flags,
         calculated,
     } = lockfile_view(
@@ -246,6 +247,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
     };
 
+    let kept_graph = (!optional_peers.is_empty())
+        .then(|| build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps));
+    let graph = kept_graph.as_ref().unwrap_or(&graph);
+    pruned_set.extend(&optional_peers);
+
     let opt_os = effective.os.as_deref().unwrap_or(&platform.os);
     let opt_cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
     let opt_libc = match effective.libc.as_deref() {
@@ -254,7 +260,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         None => None,
     };
 
-    let optional_sets = OptionalSets::new(&graph, &workspace_paths, config);
+    let optional_sets = OptionalSets::new(graph, &workspace_paths, config);
     let skip_inputs = SkipInputs {
         packages,
         workspace_paths: &workspace_paths,
@@ -297,7 +303,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         host_checks,
         packages,
         workspace_paths: &workspace_paths,
-        graph: &graph,
+        graph,
         optional_sets: &optional_sets,
         bundles,
         inert: &inert,
@@ -319,23 +325,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step: std::cell::OnceCell::new(),
         skips_omitted_checks: std::cell::OnceCell::new(),
     };
-    let deprecations: BTreeMap<String, Deprecation> = packages
-        .iter()
-        .filter_map(|(loc, entry)| {
-            let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
-            let id = match &entry.version {
-                Some(version) => {
-                    let name = entry.name.as_deref();
-                    let name = name.unwrap_or_else(|| location_folder_name(loc));
-                    format!("{name}@{version}")
-                }
-                None => "undefined".to_owned(),
-            };
-            let message = message.to_owned();
-            Some((loc.as_ref().to_owned(), Deprecation { id, message }))
-        })
-        .collect();
-
+    let deprecations = deprecations_in(packages);
     let links = check_links(&context, &mut engine_eval, opt_os, opt_cpu, opt_libc);
     builder.plan_entries(&context, links, &mut engine_eval)?;
     let PlanBuilder {
@@ -414,7 +404,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         recomputed_flags,
         LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation),
         config,
-    );
+    )
+    .without(&optional_peers);
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
@@ -485,6 +476,7 @@ mod lockfile_view;
 use lockfile_view::*;
 
 mod entry;
+use entry::*;
 
 mod tarball;
 

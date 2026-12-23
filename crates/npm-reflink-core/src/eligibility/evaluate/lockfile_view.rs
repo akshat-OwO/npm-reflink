@@ -1,5 +1,8 @@
 use super::*;
-use crate::ideal_tree::{DepFlags, LazyFlagGraph};
+use crate::{
+    extraneous::is_at_or_below,
+    ideal_tree::{DepFlags, LazyFlagGraph},
+};
 
 pub(super) struct PrunedView<'a> {
     pub(super) lockfile: Option<Lockfile<'a>>,
@@ -60,8 +63,9 @@ pub(super) fn prune_lockfile<'a>(
     })
 }
 
-pub(super) struct FlaggedView<'a> {
+pub(super) struct FlaggedView<'p, 'a> {
     pub(super) lockfile: Option<Lockfile<'a>>,
+    pub(super) optional_peers: BTreeSet<&'p str>,
     pub(super) recomputed_flags: BTreeMap<String, DepFlags>,
     pub(super) calculated: Option<Vec<DepFlags>>,
 }
@@ -84,7 +88,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     left_out: &BTreeSet<&str>,
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
-) -> Result<FlaggedView<'a>, IneligibleReason> {
+) -> Result<FlaggedView<'p, 'a>, IneligibleReason> {
     let verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
         overridden,
@@ -93,6 +97,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     let mut flagged_lockfile: Option<Lockfile<'_>> = None;
     let mut recomputed_flags: BTreeMap<String, DepFlags> = BTreeMap::new();
     let mut calculated = None;
+    let mut optional_peers = BTreeSet::new();
     if !resolved_by_npm {
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
@@ -131,6 +136,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
                 changed,
                 calculated: all,
             } = recompute_dep_flags(sink, packages, flag_graph, recalculation)?;
+            optional_peers = pruned_optional_peers(config, recalculation, packages, all.as_deref());
             calculated = all;
             if !changed.is_empty() {
                 flagged_lockfile = Some(with_dep_flags(lockfile, packages, &changed));
@@ -141,10 +147,46 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             }
         }
     }
+    if !optional_peers.is_empty() {
+        let flagged = flagged_lockfile.as_ref().unwrap_or(lockfile);
+        let flagged_packages = flagged.packages.as_ref().unwrap_or(packages);
+        flagged_lockfile = Some(without_entries(flagged, flagged_packages, &optional_peers));
+        recomputed_flags.retain(|loc, _| !optional_peers.contains(loc.as_str()));
+    }
 
     Ok(FlaggedView {
         lockfile: flagged_lockfile,
+        optional_peers,
         recomputed_flags,
         calculated,
     })
+}
+
+fn pruned_optional_peers<'p>(
+    config: &NpmConfig,
+    recalculation: &FlagRecalculation<'_>,
+    packages: &'p Packages<'_>,
+    calculated: Option<&[DepFlags]>,
+) -> BTreeSet<&'p str> {
+    let Some(calculated) = calculated
+        .filter(|_| config.prunes_optional_peers() && recalculation.happens() == Some(true))
+    else {
+        return BTreeSet::new();
+    };
+    let optional_peers: Vec<&str> = packages
+        .iter()
+        .zip(calculated)
+        .filter(|((_, entry), flags)| {
+            flags.peer && flags.optional && !flags.extraneous && !entry.in_bundle
+        })
+        .map(|((loc, _), _)| loc.as_ref())
+        .collect();
+    if optional_peers.is_empty() {
+        return BTreeSet::new();
+    }
+    packages
+        .keys()
+        .map(AsRef::as_ref)
+        .filter(|loc| optional_peers.iter().any(|peer| is_at_or_below(loc, peer)))
+        .collect()
 }

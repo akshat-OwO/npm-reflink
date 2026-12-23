@@ -1,4 +1,24 @@
 use super::*;
+use crate::fast_path::Deprecation;
+
+pub(super) fn deprecations_in(packages: &Packages<'_>) -> BTreeMap<String, Deprecation> {
+    packages
+        .iter()
+        .filter_map(|(loc, entry)| {
+            let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
+            let id = match &entry.version {
+                Some(version) => {
+                    let name = entry.name.as_deref();
+                    let name = name.unwrap_or_else(|| location_folder_name(loc));
+                    format!("{name}@{version}")
+                }
+                None => "undefined".to_owned(),
+            };
+            let message = message.to_owned();
+            Some((loc.as_ref().to_owned(), Deprecation { id, message }))
+        })
+        .collect()
+}
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
     fn report_rejections_of_absent(

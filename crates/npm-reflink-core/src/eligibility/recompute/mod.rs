@@ -96,6 +96,17 @@ impl RecomputedFields {
         fields
     }
 
+    pub(in crate::eligibility) fn without(mut self, pruned: &BTreeSet<&str>) -> Self {
+        if !pruned.is_empty() {
+            let kept = |loc: &String| !pruned.contains(loc.as_str());
+            self.flags.retain(|loc, _| kept(loc));
+            self.normalized.retain(kept);
+            self.read_from_disk.retain(kept);
+            self.changed_by_loading.retain(|loc, _| kept(loc));
+        }
+        self
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.root_name.is_none() && self.locations().next().is_none()
     }
