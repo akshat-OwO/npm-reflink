@@ -394,19 +394,25 @@ fn a_build_is_read_before_npm_removes_an_optional_package_below_it() {
     });
     env.write_project(dir, &[&host], &[&host], json!({ "lock": nested }));
 
-    let out = env
-        .quiet_npm_path_cmd(dir)
-        .env(STALL, "reading-project:1000")
-        .output()
-        .unwrap();
-    assert_installed(&out, "npm ci with an optional package for a newer Node.js");
-    assert!(dir.join("node_modules/fixture-host/built.txt").exists());
-    assert!(!dir.join(below_host).join("fixture-plugin").exists());
-    assert_eq!(
-        env.built_entries(),
-        1,
-        "the package changed during the save"
-    );
+    for (name, value, saved) in [
+        (STALL, "reading-project", 0),
+        ("NPM_REFLINK_TEST_FAULT", "ingest-staged", 0),
+        ("NPM_REFLINK_TEST_FAULT", "ingest-staged=ENOSPC", 0),
+        (STALL, "reading-project:1000", 1),
+    ] {
+        let started = Instant::now();
+        let out = env
+            .quiet_npm_path_cmd(dir)
+            .env(name, value)
+            .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "3000")
+            .output()
+            .unwrap();
+        assert_installed(&out, value);
+        assert!(started.elapsed() < Duration::from_secs(30), "{value}");
+        assert!(dir.join("node_modules/fixture-host/built.txt").exists());
+        assert!(!dir.join(below_host).join("fixture-plugin").exists());
+        assert_eq!(env.built_entries(), saved, "{value}");
+    }
 }
 
 #[test]
