@@ -95,12 +95,12 @@ pub enum RecordState {
 
 #[derive(Debug, Default)]
 pub struct ContentHashes {
-    known: BTreeMap<PathBuf, ContentHash>,
+    by_path_bytes: BTreeMap<OsString, ContentHash>,
 }
 
 impl ContentHashes {
     pub(crate) fn insert(&mut self, path: PathBuf, hash: ContentHash) {
-        self.known.insert(path, hash);
+        self.by_path_bytes.insert(path.into_os_string(), hash);
     }
 }
 
@@ -122,7 +122,7 @@ impl EntryRecord {
                     mode,
                     size,
                     mtime,
-                    hash: match hashes.known.get(&path) {
+                    hash: match hashes.by_path_bytes.get(path.as_os_str()) {
                         Some(hash) => *hash,
                         None => tree::hash_file(&root.join(&path))?,
                     },
