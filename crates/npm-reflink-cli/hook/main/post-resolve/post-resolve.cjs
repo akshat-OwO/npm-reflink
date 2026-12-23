@@ -156,40 +156,6 @@ function postResolveReadBundles({ bundlers, result, installed, calcDepFlags }) {
   return changed;
 }
 
-function postResolveDropBelowBundled({ tree, result, installed }) {
-  const placed = postResolvePlaced(result);
-  const dropped = [...tree.inventory.values()].filter((node) => {
-    const location = postResolveLocation(node);
-    return (
-      postResolveIsNew(node) &&
-      postResolveComesFromBundle(node.parent) &&
-      !placed.has(location) &&
-      !installed[location]
-    );
-  });
-  for (const node of dropped) {
-    node.parent = null;
-  }
-  return dropped.length > 0;
-}
-
-function postResolveIsNew(node) {
-  return Boolean(node.package && node.package._from);
-}
-
-function postResolveComesFromBundle(node) {
-  if (!node || node.isTop || postResolveIsNew(node) || (node.resolved && !node.inBundle)) {
-    return false;
-  }
-  for (let bundler = node.parent; bundler && !bundler.isTop; bundler = bundler.parent) {
-    const { bundleDependencies } = bundler.package;
-    if (bundleDependencies && bundleDependencies.length > 0) {
-      return !bundler.inert;
-    }
-  }
-  return false;
-}
-
 function postResolveBundledNodes(bundler) {
   const nodes = [];
   const pending = [bundler];

@@ -53,6 +53,8 @@ async function tryPostResolve(x, r, arb, options) {
       return why_(why);
     }
     const bundlers = linked ? { unloaded: [], loaded: [] } : postResolveBundlers(tree);
+    const belowBundled = linked ? [] : postResolveBelowBundled(tree, installed);
+    const installedInBundles = await postResolveInstalledInBundles(arb, belowBundled, installed);
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));
@@ -135,6 +137,8 @@ async function tryPostResolve(x, r, arb, options) {
       audit,
       AuditReport,
       bundlers,
+      belowBundled,
+      installedInBundles,
       normalizeBin,
       pending,
     };
@@ -154,6 +158,8 @@ async function tryPostResolve(x, r, arb, options) {
     saveFormat,
     AuditReport,
     bundlers,
+    belowBundled,
+    installedInBundles,
     normalizeBin,
     pending,
   } = prepared;
@@ -197,7 +203,12 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
-  const bundlesPruned = postResolveDropBelowBundled({ tree, result, installed });
+  const bundlesPruned = postResolveDropBelowBundled({
+    belowBundled,
+    installed,
+    installedInBundles,
+    result,
+  });
   const bundlesRead =
     bundlers.loaded.length > 0 &&
     postResolveReadBundles({
