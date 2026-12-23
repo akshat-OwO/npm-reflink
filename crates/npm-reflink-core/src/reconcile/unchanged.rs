@@ -75,19 +75,8 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
                     entry.resolved.as_deref(),
                 )
         }
-        PlannedNodeKind::Bundled {
-            resolved,
-            integrity,
-            ..
-        } => {
-            !entry.link
-                && entry.version.as_deref() == node.version.as_deref()
-                && same_bits(
-                    integrity.as_deref(),
-                    entry.integrity.as_deref(),
-                    resolved.as_deref(),
-                    entry.resolved.as_deref(),
-                )
+        PlannedNodeKind::Bundled { .. } => {
+            !entry.link && entry.version.as_deref() == node.version.as_deref()
         }
     }
 }

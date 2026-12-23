@@ -110,20 +110,6 @@ export const RULES = [
     },
   },
   {
-    // The lockfiles get other flags than npm's on bundled packages, and `libc`, which npm 10 leaves out.
-    known: 254,
-    explains({ found, plain, npmMajor }) {
-      const packages = lockedPackages(plain);
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(\w+)"\]$/.exec(at) ?? [];
-          if (field === 'libc') return npmMajor === 10 && text.includes(': (absent) -> ');
-          return ['dev', 'optional', 'devOptional', 'peer'].includes(field) && packages[location]?.inBundle === true;
-        }),
-      );
-    },
-  },
-  {
     // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
     // flags. npm writes the ones it also saves in package-lock.json.
     known: 'old flags in the Hidden Lockfile',

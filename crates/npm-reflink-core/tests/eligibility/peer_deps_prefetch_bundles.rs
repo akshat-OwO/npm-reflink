@@ -251,13 +251,13 @@ fn bundled_dependencies_are_eligible_and_never_emit_false_missing_integrity() {
             && !by_path["node_modules/bundler-reg"].in_bundle
     );
     assert!(
-        matches!(&by_path["node_modules/bundler-reg/node_modules/inner-a"].kind, PlannedNodeKind::Bundled { bundler, resolved: None, integrity: None } if bundler == "node_modules/bundler-reg")
+        matches!(&by_path["node_modules/bundler-reg/node_modules/inner-a"].kind, PlannedNodeKind::Bundled { bundler } if bundler == "node_modules/bundler-reg")
     );
     assert!(
         matches!(&by_path["node_modules/bundler-reg/node_modules/inner-a/node_modules/deep-leaf"].kind, PlannedNodeKind::Bundled { bundler, .. } if bundler == "node_modules/bundler-reg")
     );
     assert!(
-        matches!(&by_path["node_modules/bundler-reg/node_modules/@demo/inner-b"].kind, PlannedNodeKind::Bundled { bundler, resolved: Some(_), integrity: Some(_) } if bundler == "node_modules/bundler-reg")
+        matches!(&by_path["node_modules/bundler-reg/node_modules/@demo/inner-b"].kind, PlannedNodeKind::Bundled { bundler } if bundler == "node_modules/bundler-reg")
     );
     assert!(
         matches!(&by_path["node_modules/bundler-git/node_modules/git-inner"].kind, PlannedNodeKind::Bundled { bundler, .. } if bundler == "node_modules/bundler-git")

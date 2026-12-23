@@ -16,6 +16,10 @@ pub struct DependencyMap<'a> {
 }
 
 impl DependencyMap<'_> {
+    pub(crate) fn is_written_empty(&self) -> bool {
+        self.entries.is_empty() && self.unsorted_names.is_some()
+    }
+
     pub(crate) fn names_as_written(&self) -> impl Iterator<Item = &str> {
         let sorted = match self.unsorted_names {
             Some(_) => 0,
@@ -112,8 +116,10 @@ impl<'de: 'a, 'a> Deserialize<'de> for DependencyMap<'a> {
                     entries.insert(name, spec);
                 }
                 Ok(DependencyMap {
+                    unsorted_names: unsorted
+                        .or_else(|| entries.is_empty().then(Vec::new))
+                        .map(Vec::into_boxed_slice),
                     entries,
-                    unsorted_names: unsorted.map(Vec::into_boxed_slice),
                 })
             }
         }

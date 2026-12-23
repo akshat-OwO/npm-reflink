@@ -62,6 +62,9 @@ mod npm_versions;
 mod resolution_wrappers;
 
 #[cfg(test)]
+mod bundled_entries;
+
+#[cfg(test)]
 #[cfg(unix)]
 mod prefetch_skips;
 

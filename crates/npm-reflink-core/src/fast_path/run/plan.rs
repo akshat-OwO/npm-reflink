@@ -286,7 +286,12 @@ pub(super) fn noop_or_in_place(
         let t_noop = Instant::now();
         let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
-        if let Some(entries_current) = tree_state
+        if tree_state.is_some_and(|tree| tree.installed_bundles_differ) {
+            ctx.plan
+                .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                .map_err(FastPathError::InstalledBundles)?;
+        }
+        if let Some(tree) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
                 opts,
                 &ctx.plan,
@@ -333,7 +338,7 @@ pub(super) fn noop_or_in_place(
                     &mut res,
                     materializer.umask(),
                     opts.post_resolve(),
-                    entries_current,
+                    tree.entries,
                 )? {
                     return Ok(ControlFlow::Break(
                         ctx.emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON),
@@ -345,7 +350,11 @@ pub(super) fn noop_or_in_place(
         if has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, required_nm_roots) {
             match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
                 Ok((delta, lock)) => {
-                    let full = ctx.plan.clone();
+                    let mut full = ctx.plan.clone();
+                    if delta.installed_bundles_differ() {
+                        full.use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                            .map_err(FastPathError::InstalledBundles)?;
+                    }
                     let keep = delta.staged();
                     ctx.plan
                         .nodes

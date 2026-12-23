@@ -13,6 +13,18 @@ pub enum FundingSources {
     Unchecked(Vec<String>),
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FundingField {
+    pub sources: FundingSources,
+    rewritten_on_save: bool,
+}
+
+impl FundingField {
+    pub(crate) fn needs_normalizing(&self) -> bool {
+        self.rewritten_on_save
+    }
+}
+
 impl FundingSources {
     fn and(self, other: Self) -> Self {
         match (self, other) {
@@ -52,10 +64,16 @@ fn is_plain_domain(host: &str) -> bool {
         && !host.to_ascii_lowercase().contains("xn--")
 }
 
-impl<'de> Deserialize<'de> for FundingSources {
+impl<'de> Deserialize<'de> for FundingField {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match Funding::deserialize(deserializer)? {
-            Funding::List(sources) | Funding::Source(sources) => sources,
+        let (sources, rewritten_on_save) = match Funding::deserialize(deserializer)? {
+            Funding::List(sources) | Funding::Source(sources) => (sources, false),
+            Funding::Url(sources) => (sources, true),
+            Funding::Empty(sources) => (sources, true),
+        };
+        Ok(Self {
+            sources,
+            rewritten_on_save,
         })
     }
 }
@@ -63,13 +81,15 @@ impl<'de> Deserialize<'de> for FundingSources {
 enum Funding {
     List(FundingSources),
     Source(FundingSources),
+    Url(FundingSources),
+    Empty(FundingSources),
 }
 
 impl Funding {
     fn into_source(self) -> FundingSources {
         match self {
-            Self::List(_) => FundingSources::Invalid,
-            Self::Source(source) => source,
+            Self::List(_) | Self::Empty(_) => FundingSources::Invalid,
+            Self::Source(source) | Self::Url(source) => source,
         }
     }
 }
@@ -86,27 +106,39 @@ impl<'de> Deserialize<'de> for Funding {
             }
 
             fn visit_str<E>(self, url: &str) -> Result<Self::Value, E> {
-                Ok(Funding::Source(FundingSources::of_url(url)))
+                Ok(Funding::Url(FundingSources::of_url(url)))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut source = FundingSources::Invalid;
+                let mut empty = true;
                 while let Some(key) = map.next_key::<String>()? {
+                    empty = false;
                     if key == "url" {
                         source = map.next_value::<Funding>()?.into_source();
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(Funding::Source(source))
+                Ok(if empty {
+                    Funding::Empty(source)
+                } else {
+                    Funding::Source(source)
+                })
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut sources = FundingSources::Valid;
+                let mut empty = true;
                 while let Some(item) = seq.next_element::<Funding>()? {
+                    empty = false;
                     sources = sources.and(item.into_source());
                 }
-                Ok(Funding::List(sources))
+                Ok(if empty {
+                    Funding::Empty(sources)
+                } else {
+                    Funding::List(sources)
+                })
             }
 
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -126,7 +158,7 @@ impl<'de> Deserialize<'de> for Funding {
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Funding::Source(FundingSources::Invalid))
+                Ok(Funding::Empty(FundingSources::Invalid))
             }
         }
 
