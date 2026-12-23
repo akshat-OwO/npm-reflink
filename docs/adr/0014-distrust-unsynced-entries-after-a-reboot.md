@@ -35,7 +35,7 @@ If the rename of an entry survives a power loss, so does the mark created before
 
 - **Linux:** `/proc/sys/kernel/random/boot_id`. Containers see the id of the host's kernel.
 - **macOS:** `kern.bootsessionuuid`.
-- **Unknown**, for example without `/proc`: an entry another process added is neither used nor touched. Its publisher could be using it at that moment. The package takes npm's path.
+- **Unknown**, for example on Linux without `/proc`: installs use every entry, as before this change. They can't tell a reboot from the next install, so any check would slow every install, not only the first one after a reboot. The mark is then `boot-unknown`. Entries are still synced, and a process that knows its boot distrusts what such a mark left behind.
 
 A mark is also "of another boot" when a store on a network drive is used by two machines. The second one then unpacks again what the first hasn't synced yet.
 

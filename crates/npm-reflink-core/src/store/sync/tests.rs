@@ -111,14 +111,6 @@ fn after_a_reboot_only_entries_that_were_never_synced_are_unconfirmed() {
 }
 
 #[test]
-fn a_boot_nobody_can_name_is_never_taken_for_this_one() {
-    let env = Env::new();
-    publish(&env.store(None), 1);
-    assert_eq!(unconfirmed(&env.store(None)), [1]);
-    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1]);
-}
-
-#[test]
 fn an_entry_published_again_is_unconfirmed_although_its_predecessor_was_synced() {
     let env = Env::new();
     let store = env.store(Some(BEFORE));
@@ -272,14 +264,22 @@ fn an_unsynced_entry_with_content_hashes_is_kept_if_they_match() {
 }
 
 #[test]
-fn without_a_boot_identity_other_processes_leave_unsynced_entries_alone() {
+fn a_system_that_cannot_name_its_boot_uses_every_entry_and_clears_no_doubt() {
     let env = Env::new();
-    let store = env.store(None);
-    publish(&store, 1);
-    assert!(finds(&store, 1), "its own entry");
-    let next_process = env.store(None);
-    assert!(!finds(&next_process, 1));
-    assert!(is_stored(&next_process, 1), "its publisher may be using it");
+    publish(&env.store(Some(BEFORE)), 1);
+    publish(&env.store(None), 2);
+    let unnamed = env.store(None);
+    assert!(finds(&unnamed, 1) && finds(&unnamed, 2));
+    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1, 2]);
+
+    assert_eq!(unnamed.sync_new_entries().unwrap(), SyncRound::Done);
+    assert_eq!(env.marks(), [format!("boot-{BEFORE}")]);
+    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1, 2]);
+
+    fs::remove_file(env.sync_dir().join(format!("boot-{BEFORE}"))).unwrap();
+    publish(&unnamed, 3);
+    assert_eq!(unnamed.sync_new_entries().unwrap(), SyncRound::Done);
+    assert_eq!(env.marks(), [""; 0], "installs on this system stay cheap");
 }
 
 fn set_modified(path: &Path, at: SystemTime) {

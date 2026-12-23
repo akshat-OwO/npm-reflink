@@ -18,12 +18,26 @@ pub(super) type Vouched = BTreeMap<EntryKey, EntryIdentity>;
 
 #[derive(Debug)]
 pub(super) struct Doubt {
+    vouched: PathBuf,
     trusted: Vouched,
     read_up_to: u64,
     set_aside: Option<TrashBatch>,
 }
 
 impl Doubt {
+    fn open_vouched(&self) -> io::Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&self.vouched)?;
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => file.lock()?,
+            Ok(()) | Err(TryLockError::Error(_)) => {}
+        }
+        Ok(file)
+    }
+
     fn trusts(&self, key: &EntryKey, identity: &EntryIdentity) -> bool {
         self.trusted.get(key) == Some(identity)
     }
@@ -90,8 +104,10 @@ impl Store {
         self.sync
             .doubt
             .get_or_init(|| {
+                let vouched = self.vouched_path()?;
                 self.follows_a_lost_boot().then(|| {
                     Mutex::new(Doubt {
+                        vouched,
                         trusted: self.confirmed(),
                         read_up_to: 0,
                         set_aside: None,
@@ -99,22 +115,6 @@ impl Store {
                 })
             })
             .as_ref()
-    }
-
-    fn open_vouched(&self) -> io::Result<Option<fs::File>> {
-        let Some(path) = self.vouched_path() else {
-            return Ok(None);
-        };
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(path)?;
-        match file.try_lock() {
-            Err(TryLockError::WouldBlock) => file.lock()?,
-            Ok(()) | Err(TryLockError::Error(_)) => {}
-        }
-        Ok(Some(file))
     }
 
     pub(in crate::store) fn announce(
@@ -127,13 +127,8 @@ impl Store {
                 return Ok(());
             };
             let mut doubt = locked(doubt);
-            match self.open_vouched()? {
-                Some(mut vouched) => doubt.vouch(&mut vouched, key, identity),
-                None => {
-                    doubt.trusted.insert(*key, identity);
-                    Ok(())
-                }
-            }
+            let mut vouched = doubt.open_vouched()?;
+            doubt.vouch(&mut vouched, key, identity)
         });
         announced.map_err(|source| self.sync_error(source))
     }
@@ -160,9 +155,7 @@ impl Store {
         if !self.follows_a_lost_boot() {
             return Ok(true);
         }
-        let Some(mut vouched) = self.open_vouched()? else {
-            return Ok(false);
-        };
+        let mut vouched = doubt.open_vouched()?;
         doubt.read_new_lines(&mut vouched)?;
         let identity = identity_of(entry);
         if let Some(identity) = identity {
@@ -207,6 +200,9 @@ impl Store {
     }
 
     pub(crate) fn confirm_the_rest(&self, unpack: UnpackAny<'_>) -> Result<(), StoreError> {
+        if !self.is_in_doubt() {
+            return Ok(());
+        }
         let mut failure = None;
         for key in self
             .unconfirmed_entries()
@@ -258,9 +254,7 @@ impl Store {
                 return Ok(());
             };
             let mut doubt = locked(doubt);
-            let Some(mut vouched) = self.open_vouched()? else {
-                return Ok(());
-            };
+            let mut vouched = doubt.open_vouched()?;
             let (Some(now), true) = (identity_of(&entry.path), identity_of(&entry.path) == found)
             else {
                 return Ok(());

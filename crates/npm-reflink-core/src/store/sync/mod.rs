@@ -202,13 +202,17 @@ impl Store {
         self.sync.boot.get_or_init(this_boot).as_deref()
     }
 
+    fn boot_or_unknown(&self) -> &str {
+        self.boot().unwrap_or(UNKNOWN_BOOT)
+    }
+
     pub(super) fn sync_dir(&self) -> PathBuf {
         self.root.join(STORE_VERSION_DIR).join(SYNC_DIR)
     }
 
     fn own_mark(&self) -> PathBuf {
-        let boot = self.boot().unwrap_or(UNKNOWN_BOOT);
-        self.sync_dir().join(format!("{MARK_PREFIX}{boot}"))
+        self.sync_dir()
+            .join(format!("{MARK_PREFIX}{}", self.boot_or_unknown()))
     }
 
     fn mark_unsynced(&self) -> io::Result<()> {
@@ -253,6 +257,7 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             found => found?,
         };
+        let own = self.boot_or_unknown();
         let mut marks = Vec::new();
         for file in found {
             let file = file?;
@@ -265,7 +270,7 @@ impl Store {
             };
             let boot = boot.strip_suffix(SYNCING_SUFFIX).unwrap_or(boot);
             let path = file.path();
-            let origin = if self.boot() == Some(boot) {
+            let origin = if own == boot {
                 Origin::ThisBoot
             } else if is_copy(&path) {
                 Origin::CopiedStore

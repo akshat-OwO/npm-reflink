@@ -204,7 +204,7 @@ What this leaves uncovered:
 - A store that another tool copied or unpacked just before the power loss.
 - A disk that loses data it had reported as written.
 - `node_modules` itself. As with npm, what an install wrote right before a power loss can be damaged. Run `npm ci` again.
-- On a system without `/proc`, npm-reflink can't tell one boot from the next. Installs then leave new entries of other installs alone, and npm unpacks those packages itself.
+- Linux without `/proc`. npm-reflink can't tell one boot from the next there, so it uses every entry.
 
 ## Materialization
 
