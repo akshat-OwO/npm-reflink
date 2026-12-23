@@ -29,10 +29,13 @@ impl IntegrityDirs {
         self.resolved_lockfile.is_some()
     }
 
-    pub(super) fn skips_by_npm(&self) -> Option<KnownSkips<'_>> {
+    pub(super) fn known_by_npm(&self) -> KnownPackages<'_> {
         let skipped = self.resolved_skips.as_deref().map(KnownSkips::ByNpm);
         let unsupported = self.resolved_unsupported.as_deref();
-        skipped.or_else(|| unsupported.map(KnownSkips::Unsupported))
+        KnownPackages {
+            skips: skipped.or_else(|| unsupported.map(KnownSkips::Unsupported)),
+            unpacked: None,
+        }
     }
 
     pub(super) fn lookup(
@@ -326,6 +329,7 @@ pub(crate) fn evaluate_lockfile_raw(
     home: Option<&Path>,
     dirs: &IntegrityDirs,
     skipped_while_unpacking: Option<&BTreeSet<String>>,
+    unpacked: &BTreeSet<String>,
 ) -> Result<Plan, IneligibleReason> {
     let lockfile =
         Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
@@ -345,9 +349,12 @@ pub(crate) fn evaluate_lockfile_raw(
         &mut FirstReason,
         &mut lookup,
         dirs.resolved_by_npm(),
-        skipped_while_unpacking
-            .map(KnownSkips::WhileUnpacking)
-            .or_else(|| dirs.skips_by_npm()),
+        KnownPackages {
+            skips: skipped_while_unpacking
+                .map(KnownSkips::WhileUnpacking)
+                .or(dirs.known_by_npm().skips),
+            unpacked: Some(unpacked),
+        },
     )
 }
 

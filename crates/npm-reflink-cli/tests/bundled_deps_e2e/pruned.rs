@@ -239,6 +239,34 @@ fn urls_that_only_a_bundled_package_satisfies_match_npm() {
     }
 }
 
+#[test]
+fn bundled_packages_for_another_platform_are_installed_as_npm_does() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    assert_installs_match_npm(
+        "a required package that only a tarball carries",
+        &[
+            Published {
+                name: "outer",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "inner": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                bundled: &[("inner", "1.0.0")],
+            },
+            Published {
+                name: "inner",
+                version: "1.0.0",
+                fields: json!({ "os": ["npm-reflink-nowhere"] }),
+                bundled: &[],
+            },
+        ],
+        &[(Step::Install, "status=done")],
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
