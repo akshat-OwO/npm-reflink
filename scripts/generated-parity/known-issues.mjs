@@ -693,7 +693,7 @@ export const RULES = [
   },
   {
     // With `overrides`, `npm ci` can reject a lockfile that npm wrote itself: it misses a package that a
-    // rule names, or one that such a package needs. npm-reflink installs what the lockfile lists.
+    // rule names, or one that some version of such a package needs. npm-reflink installs the lockfile.
     known: 'npm ci rejects its own lockfile',
     docs: ACCEPTED,
     explains({ found, plain, reflink, run, path: { status }, history, testCase }) {
@@ -704,10 +704,13 @@ export const RULES = [
         return { name, version };
       });
       const overrides = JSON.stringify(rootManifest(testCase, history).overrides ?? {});
-      const explained = new Set(complaints.map(({ name }) => name).filter((name) => name && overrides.includes(JSON.stringify(name))));
+      const { packages } = testCase;
+      const explained = new Set(Object.keys(packages).filter((name) => overrides.includes(JSON.stringify(name))));
       for (const name of explained) {
-        const { version } = complaints.find((complaint) => complaint.name === name) ?? {};
-        for (const needed of Object.keys(testCase.packages?.[name]?.[version]?.dependencies ?? {})) explained.add(needed);
+        const missing = complaints.find((complaint) => complaint.name === name)?.version;
+        for (const [version, { dependencies }] of Object.entries(packages[name] ?? {})) {
+          if (!missing || version === missing) for (const needed of Object.keys(dependencies ?? {})) explained.add(needed);
+        }
       }
       return complaints.length > 0 && complaints.every(({ name }) => explained.has(name)) ? [...found.keys()] : [];
     },
