@@ -269,7 +269,13 @@ fn first_missing_dependency<'g>(
                 !bundles(entry, dependency.name)
                     && (!dependency.optional
                         || *adds_optional.get_or_init(adds_missing_optional)
-                        || bundles_another_version(packages, location, entry, legacy_peer_deps))
+                        || (entry.has_bundle_dependencies()
+                            && bundles_another_version(
+                                packages,
+                                location,
+                                entry,
+                                legacy_peer_deps,
+                            )))
             })
             && npm_reaches(packages, graph, dependency.from, reached)
     })
