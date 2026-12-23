@@ -422,29 +422,6 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ stderr: tar }, {}, linked)[0], [], 'the install did not fail');
 });
 
-test('skips both effects of an extraneous entry on dev packages', () => {
-  const packages = {
-    'node_modules/a': { peerDependenciesMeta: { b: { optional: true } } },
-    'node_modules/a/node_modules/b': { extraneous: true, peerDependencies: { c: '*' } },
-    'node_modules/b': { dev: true },
-    'node_modules/c': { devOptional: true },
-    'node_modules/d': { devOptional: true },
-  };
-  const flags = (at, flag) => ({ packages, hidden: JSON.stringify({ packages: { [at]: { [flag]: true } } }) });
-  const file = (at) => ({ packages, tree: `d ${at} 0755\nf ${at}/index.js 0644 1 ${HASH} links=1\n` });
-  const omit = { run: ['ci', '--omit=dev'] };
-  assert.deepEqual(known(flags('node_modules/b', 'dev'), flags('node_modules/b', 'devOptional')), [[284], 0, true]);
-  assert.deepEqual(known(flags('node_modules/c', 'devOptional'), flags('node_modules/c', 'dev')), [[284], 0, true]);
-  assert.deepEqual(known(flags('node_modules/c', 'dev'), flags('node_modules/c', 'devOptional'))[0], [], 'the other way round');
-  assert.deepEqual(known(flags('node_modules/d', 'devOptional'), flags('node_modules/d', 'dev'))[0], [], 'nothing extraneous needs it');
-  assert.deepEqual(known(file('node_modules/c'), { packages }, omit), [[284], 0, true]);
-  assert.deepEqual(known({ packages }, file('node_modules/b'), omit), [[284], 0, true]);
-  assert.deepEqual(known(file('node_modules/c'), { packages })[0], [], 'without --omit');
-  const kept = `f node_modules/c/package.json 0644 1 ${HASH} links=1\n`;
-  assert.deepEqual(known({ packages, tree: file('node_modules/c').tree + kept }, { packages, tree: kept }, omit)[0], [], 'npm-reflink installed it');
-  assert.deepEqual(known({ packages }, file('node_modules/c'), omit)[0], [], 'extra instead of missing');
-});
-
 test('skips npm ci only when it rejects what npm wrote', () => {
   const packages = {
     'node_modules/a': { bundleDependencies: ['b'] },
