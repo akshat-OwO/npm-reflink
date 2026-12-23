@@ -60,6 +60,18 @@ const CASES = [
     steps: [step('ci'), step('install', set('dependencies', 'b', '1.0.0')), step('ci')],
   },
   {
+    // npm leaves out `packages/d/node_modules/a`, and the workspace gets `a` 1.1.0.
+    known: 'workspace copy of an overridden package',
+    npm: [11],
+    versions: ['11.3.0', '11.13.0'],
+    packages: { a: { '1.0.0': {}, '1.1.0': {} } },
+    files: {
+      'package.json': manifest({ dependencies: { a: '^1.0.0' }, workspaces: ['packages/*'], overrides: { a: { b: '1.0.0' } } }),
+      'packages/d/package.json': { name: 'd', version: '1.0.0', dependencies: { a: '1.0.0' } },
+    },
+    steps: [step('ci')],
+  },
+  {
     // npm creates an empty `node_modules/a/node_modules/b`. The Fast-Path doesn't.
     known: 'empty folder of an omitted package',
     npm: [11],
@@ -67,6 +79,18 @@ const CASES = [
     packages: { a: { '1.0.0': {}, '2.0.0': { optionalDependencies: { b: '1.0.0' } } }, b: { '1.0.0': {}, '2.0.0': {} } },
     files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, optionalDependencies: { b: '2.0.0' } }) },
     steps: [step('install --omit=optional'), step('install --omit=optional', set('dependencies', 'a', '2.0.0'))],
+  },
+  {
+    // npm leaves an empty `node_modules/a/node_modules`. npm-reflink replaces `a`.
+    known: 'empty folder of a package with a shared command on npm 10',
+    npm: [10],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '2.0.0' }, bin: { tool: 'a.js' } } },
+      b: { '1.0.0': { bin: { tool: 'b.js' } }, '2.0.0': {} },
+      c: { '1.0.0': { os: ['win32'], bundleDependencies: ['d'] } },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' }, optionalDependencies: { c: '1.0.0' } }) },
+    steps: [step('install'), step('install', set('dependencies', 'b', '2.0.0'))],
   },
   {
     // npm leaves `node_modules/.package-lock.json`. The Fast-Path deletes `node_modules`.
@@ -190,11 +214,15 @@ const CASES = [
     steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
-    // npm 10 warns that `b` 2.0.0 is deprecated, though it doesn't stay in `node_modules`.
+    // npm 10 warns that `b` 2.0.0 and `b` 3.0.0 are deprecated, though they don't stay in `node_modules`.
     known: 'deprecated package below a skipped one on npm 10',
     npm: [10],
-    packages: { a: { '1.0.0': { dependencies: { b: '2.0.0' }, os: ['win32'] } }, b: { '1.0.0': {}, '2.0.0': { deprecated: 'b 2.0.0 is old' } } },
-    files: { 'package.json': manifest({ dependencies: { b: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '2.0.0' }, os: ['win32'] } },
+      b: { '1.0.0': {}, '2.0.0': { deprecated: 'b 2.0.0 is old' }, '3.0.0': { deprecated: 'b 3.0.0 is old' } },
+      c: { '1.0.0': { dependencies: { b: '3.0.0' }, engines: { node: '>=99' } } },
+    },
+    files: { 'package.json': manifest({ dependencies: { b: '1.0.0' }, optionalDependencies: { a: '1.0.0', c: '1.0.0' } }) },
     steps: [step('ci')],
   },
   {

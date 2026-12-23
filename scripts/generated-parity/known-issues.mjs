@@ -65,23 +65,38 @@ function absentPackages(run) {
   return Object.keys(packages).filter((at) => at && !packages[at].link && !isInstalled(run, at));
 }
 
-/** Optional packages for another platform that npm left out. */
-function wrongPlatformPackages(run) {
+const isForOtherPlatform = ({ os, cpu, libc }) => Boolean(os || cpu || libc);
+
+/** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
+const excludesNode = ({ engines }) =>
+  Number(/^>=(\d+)$/.exec(engines?.node)?.[1] ?? 0) > Number(process.versions.node.split('.')[0]);
+
+/** Optional packages that npm left out because `excludes` says so: by default, those for another platform. */
+function excludedPackages(run, excludes = isForOtherPlatform) {
   const packages = lockedPackages(run);
-  return absentPackages(run).filter((at) => {
-    const { optional, os, cpu, libc } = packages[at];
-    return optional && (os || cpu || libc);
-  });
+  return absentPackages(run).filter((at) => packages[at].optional && excludes(packages[at]));
 }
 
-/** Optional packages for another platform that npm left out, and what only optional packages need. */
-function skippedPackages(run) {
+/** The packages of `excludedPackages`, and what only optional packages need. */
+function skippedPackages(run, excludes) {
   const packages = lockedPackages(run);
-  return new Set([...withDependencies(packages, wrongPlatformPackages(run))].filter((at) => packages[at].optional || packages[at].devOptional));
+  return new Set([...withDependencies(packages, excludedPackages(run, excludes))].filter((at) => packages[at].optional || packages[at].devOptional));
 }
+
+/** Whether npm may leave out this package because of the platform or its `engines`. */
+const maySkip = ({ optional, devOptional, os, cpu, libc, engines }) => Boolean((optional || devOptional) && (os || cpu || libc || engines));
 
 /** The name a package is installed under. */
 const packageName = (location) => location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
+
+/** Whether the registry has another package with a command of the one at `location`. */
+function sharesCommand({ packages: published }, packages, location) {
+  const own = packages[location].name ?? packageName(location);
+  return Object.entries(published).some(
+    ([name, versions]) =>
+      name !== own && Object.values(versions).some(({ bin }) => Object.keys(bin ?? {}).some((command) => command in packages[location].bin)),
+  );
+}
 
 /** Whether another package's tarball brings the one at `location`. npm doesn't always mark it `inBundle`. */
 const isBundled = (packages, location) =>
@@ -128,6 +143,12 @@ function emptyFolders(found, { tree }) {
 
 const omitted = (run, type) => run.includes(`--omit=${type}`);
 
+/** Whether the `--omit` options leave out a package with these lockfile flags. */
+const isOmitted = ({ dev, optional, devOptional, peer }, run) => {
+  const omits = (type) => omitted(run, type);
+  return (dev && omits('dev')) || (optional && omits('optional')) || (peer && omits('peer')) || (devOptional && omits('dev') && omits('optional'));
+};
+
 /** The file that a differing `.bin` link points to, or the `.bin` folder itself. */
 function binOwner(text) {
   const [, at, target] = /^[-+] [dl] (\S+)(?: -> (\S+)| \d+)$/.exec(text) ?? [];
@@ -152,6 +173,17 @@ function moreAdded(npm, ours) {
   const [before, after] = [npm, ours].map((text) => Number(ADDED.exec(text)?.[1] ?? 0));
   return after - before;
 }
+
+/** The "added" and "audited" counts of npm's summary, and the output without them. */
+const summaryCounts = (text) => ({
+  added: Number(ADDED.exec(text)?.[1] ?? 0),
+  audited: Number(/ audited (\d+)/.exec(text)?.[1] ?? 0),
+  rest: text
+    .replace(/^up to date(?:, )?/m, '')
+    .replace(ADDED, '')
+    .replace(/^and |(?<=, )and /gm, '')
+    .replace(/audited \d+ packages?/, 'audited'),
+});
 
 export const RULES = [
   {
@@ -239,6 +271,42 @@ export const RULES = [
       keysOf(emptyFolders(found, plain).filter(([, { path }]) => /^packages\/[^/]+\/node_modules(?:\/@[^/]+)?$/.test(path))),
   },
   {
+    // A root override that only has rules for the dependencies of a package. When a workspace needs
+    // another version of that package than the root has, npm leaves out the workspace's own copy.
+    known: 'workspace copy of an overridden package',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status }, npmVersion, run, history, workDir, testCase }) {
+      if (order(npmVersion, '11.3.0') < 0 || order(npmVersion, '11.14.0') >= 0) return [];
+      const packages = lockedPackages(plain);
+      const fitsRoot = (range, name) => !/^(?:npm:|latest$)/.test(range) && fits(range, packages[`node_modules/${name}`].version);
+      const ruled = Object.entries(rootManifest(testCase, history).overrides ?? {})
+        .filter(([name, rule]) => typeof rule === 'object' && !('.' in rule) && packages[`node_modules/${name}`])
+        .map(([name]) => name);
+      const copies = Object.keys(packages)
+        .filter((at) => at && !at.includes('node_modules/'))
+        .flatMap((folder) => {
+          const { dependencies, devDependencies, optionalDependencies } = packages[folder];
+          const ranges = { ...devDependencies, ...dependencies, ...optionalDependencies };
+          return ruled.filter((name) => ranges[name] && !fitsRoot(ranges[name], name)).map((name) => `${folder}/node_modules/${name}`);
+        })
+        .filter((at) => packages[at] && !isInstalled(plain, at) && isInstalled(reflink, at))
+        .filter((at) => !isOmitted(packages[at], run) && !maySkip(packages[at]));
+      const belongs = (file) => copies.some((at) => file === at || file.startsWith(`${at}/`));
+      const files = entriesOf(found, 'node_modules', 'bin-links').filter(([, { kind, path: file, text }]) => {
+        if (!text.startsWith('+ ')) return false;
+        if (kind === 'bin-links' && text.startsWith('+ l ')) return belongs(binOwner(text));
+        const isParent = copies.some((at) => at.startsWith(`${file}/`) || file === `${at.slice(0, at.indexOf('node_modules/'))}node_modules/.bin`);
+        return belongs(file) || (text.startsWith('+ d ') && isParent);
+      });
+      if (files.length === 0) return [];
+      const restored = Object.keys(packages).filter(belongs).length;
+      const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
+      const [before, after] = [['done', 'noop'].includes(status) ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const explained = before.rest === after.rest && ['added', 'audited'].every((count) => after[count] >= before[count] && after[count] - before[count] <= restored);
+      return keysOf([...files, ...(explained ? entriesOf(found, 'stdout') : [])]);
+    },
+  },
+  {
     // When npm 11.6.1 replaces a package, it moves back what was in the old folder's `node_modules`. It
     // takes a package that `--omit` leaves out for one of those, and creates its folder.
     known: 'empty folder of an omitted package',
@@ -246,18 +314,31 @@ export const RULES = [
     explains({ found, plain, npmVersion, run, history }) {
       if (npmVersion !== '11.6.1' || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
       const packages = lockedPackages(plain);
-      const omits = (type) => omitted(run, type);
       const leftOut = absentPackages(plain).filter((at) => {
-        const { dev, optional, devOptional, peer } = packages[at];
         const parent = at.slice(0, at.lastIndexOf('/node_modules/'));
-        return (
-          parent.includes('node_modules/') && packages[parent] && isInstalled(plain, parent) &&
-          ((dev && omits('dev')) || (optional && omits('optional')) || (peer && omits('peer')) || (devOptional && omits('dev') && omits('optional')))
-        );
+        return parent.includes('node_modules/') && packages[parent] && isInstalled(plain, parent) && isOmitted(packages[at], run);
       });
       const created = leftOut.map((at) => (packages[at].bundleDependencies ? `${at}/node_modules` : at));
       const belowParent = (path, at) => at === path || (at.startsWith(`${path}/`) && !isInstalled(plain, path));
       return keysOf(emptyFolders(found, plain).filter(([, { path }]) => created.some((at) => belowParent(path, at))));
+    },
+  },
+  {
+    // npm 10 compares the trees again when it skips a package that bundles something. By then it has moved
+    // away the command of a package it replaces, so another package with that command counts as changed.
+    // npm unpacks that one over its folder, npm-reflink into a new one without the emptied folders.
+    known: 'empty folder of a package with a shared command on npm 10',
+    docs: ACCEPTED,
+    explains({ found, plain, npmMajor, path, run, history, testCase }) {
+      if (npmMajor !== 10 || path.status !== 'done-after-resolve' || run[0] !== 'install') return [];
+      if (!history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      const packages = lockedPackages(plain);
+      if (![...skippedPackages(plain)].some((at) => packages[at].bundleDependencies && !isInstalled(plain, at))) return [];
+      const empty = emptyFolders(found, plain).filter(([, { path: folder }]) => {
+        const parent = folder.replace(/\/node_modules(?:\/@[^/]+)?$/, '');
+        return packages[parent]?.bin && isInstalled(plain, parent) && sharesCommand(testCase, packages, parent);
+      });
+      return empty.length === entriesOf(found, 'node_modules').length ? keysOf(empty) : [];
     },
   },
   {
@@ -402,11 +483,12 @@ export const RULES = [
   {
     // npm 10 downloads what a skipped optional package depends on, so it warns about it too.
     known: 'deprecated package below a skipped one on npm 10',
+    docs: ACCEPTED,
     explains({ found, plain, npmMajor }) {
       if (npmMajor !== 10) return [];
       const packages = lockedPackages(plain);
-      const warnings = [...skippedPackages(plain)]
-        .filter((location) => packages[location].deprecated)
+      const warnings = [...skippedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked))]
+        .filter((location) => packages[location].deprecated && !isInstalled(plain, location))
         .map((location) => {
           const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
           return `- npm warn deprecated ${name}@${packages[location].version}: ${packages[location].deprecated}`;

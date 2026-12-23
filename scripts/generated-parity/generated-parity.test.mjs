@@ -324,6 +324,61 @@ test('skips an empty folder only when it belongs to an omitted package', () => {
   for (const other of others) assert.deepEqual(known(run(optional, ...parents, at), run(optional), other)[0], [], JSON.stringify(other));
 });
 
+test('skips an empty folder on npm 10 only below a package with a command', () => {
+  const [at, skipped] = ['node_modules/a', 'node_modules/c'];
+  const file = `f ${at}/package.json 0644 1 ${HASH} links=1\n`;
+  const run = (folders, { bin = { tool: 'a.js' }, bundler = { bundleDependencies: ['d'] }, more = '' } = {}) => ({
+    packages: { [at]: { bin }, [skipped]: { optional: true, os: ['win32'], ...bundler } },
+    tree: `${file}${folders.map((folder) => `d ${folder} 0755\n`).join('')}${more}`,
+  });
+  const installed = { edits: [], run: ['install'], exit: 0 };
+  const packages = { a: { '1.0.0': { bin: { tool: 'a.js' } } }, b: { '1.0.0': { bin: { tool: 'b.js' } } } };
+  const update = { npmMajor: 10, status: 'done-after-resolve', run: ['install'], history: [installed, installed], packages };
+  const rule = ['empty folder of a package with a shared command on npm 10'];
+  const folders = [`${at}/node_modules`, `${at}/node_modules/@s`];
+  assert.deepEqual(known(run(folders), run([]), update), [rule, 0, true]);
+  assert.deepEqual(known(run(folders), run([]), { ...update, npmMajor: 11 })[0], [], 'npm 11');
+  assert.deepEqual(known(run(folders), run([]), { ...update, status: 'done' })[0], [], 'npm did not resolve it');
+  assert.deepEqual(known(run([], {}), run(folders), update)[0], [], 'npm-reflink has the folder');
+  assert.deepEqual(known(run(folders), run([]), { ...update, history: [installed] })[0], [], 'the first install');
+  assert.deepEqual(known(run(folders), run([]), { ...update, history: [{ ...installed, exit: 1 }, installed] })[0], [], 'the install before failed');
+  for (const other of [{}, { b: { '1.0.0': { bin: { other: 'b.js' } } } }]) {
+    assert.deepEqual(known(run(folders), run([]), { ...update, packages: { a: packages.a, ...other } })[0], [], 'no other package has the command');
+  }
+  for (const [without, why] of [[{ bin: null }, 'it has no command'], [{ bundler: {} }, 'the skipped package bundles nothing']]) {
+    assert.deepEqual(known(run(folders, without), run([], without), update)[0], [], why);
+  }
+  assert.deepEqual(known(run([...folders, `${at}/node_modules/b`]), run([]), update)[0], [], 'the folder of a package');
+  const extra = { more: `f ${at}/index.js 0644 1 ${HASH} links=1\n` };
+  assert.deepEqual(known(run(folders, extra), run([]), update)[0], [], 'a file is missing too');
+});
+
+test('skips a deprecation warning on npm 10 only below a skipped package', () => {
+  const compare = (npmMajor, excludes, warned = '2.0.0') => {
+    const packages = {
+      'node_modules/a': { version: '1.0.0', optional: true, dependencies: { b: '2.0.0' }, ...excludes },
+      'node_modules/a/node_modules/b': { version: '2.0.0', optional: true, deprecated: 'old' },
+    };
+    return known({ packages, stderr: `npm warn deprecated b@${warned}: old\n` }, { packages }, { npmMajor });
+  };
+  const rule = ['deprecated package below a skipped one on npm 10'];
+  for (const excludes of [{ os: ['win32'] }, { engines: { node: '>=99' } }]) {
+    assert.deepEqual(compare(10, excludes), [rule, 0, false]);
+    assert.deepEqual(compare(11, excludes)[0], [], 'npm 11');
+    assert.deepEqual(compare(10, excludes, '3.0.0')[0], [], 'another version');
+  }
+  assert.deepEqual(compare(10, { engines: { node: '>=1' } })[0], [], 'npm did not skip it');
+
+  const packages = {
+    'node_modules/a': { version: '1.0.0', optional: true, dependencies: { b: '1.0.0' }, engines: { node: '>=99' } },
+    'node_modules/b': { version: '1.0.0', optional: true, deprecated: 'old' },
+    'node_modules/c': { version: '1.0.0', optional: true, dependencies: { b: '1.0.0' } },
+  };
+  const tree = ['b', 'c'].map((name) => `f node_modules/${name}/package.json 0644 1 ${HASH} links=1\n`).join('');
+  const shared = known({ packages, tree, stderr: 'npm warn deprecated b@1.0.0: old\n' }, { packages, tree }, { npmMajor: 10 });
+  assert.deepEqual(shared[0], [], 'an installed package needs it too');
+});
+
 test('skips a package missing from a bundle only when it has a bundle itself', () => {
   const at = 'node_modules/a/node_modules/c';
   const run = (inBundle, added, { own = ['d'] } = {}) => ({
@@ -360,6 +415,54 @@ test('skips only the lockfile entries of what a skipped package bundles', () => 
   const dev = (at, flag) => ({ packages: { ...skipped, [at]: { dev: flag } }, tree });
   assert.deepEqual(known(dev('node_modules/c/node_modules/a'), dev('node_modules/c/node_modules/a', true), resolved), [[288], 0, true]);
   assert.deepEqual(known(dev('node_modules/d'), dev('node_modules/d', true), resolved)[0], [], 'no version of it bundles anything');
+});
+
+test('skips the copy that npm drops from a workspace, and no other', () => {
+  const project = (rule, range = '1.0.0') => ({
+    npmVersion: '11.10.0',
+    testCase: { files: { 'package.json': { overrides: { a: rule } } } },
+    packages: {
+      'node_modules/a': { version: '1.1.0' },
+      'node_modules/d': { link: true },
+      'packages/d': { version: '1.0.0', dependencies: { a: range, c: '1.0.0' } },
+      'packages/d/node_modules/a': { version: '1.0.0', bin: { a: 'cli.js' } },
+      'packages/d/node_modules/c': { version: '1.0.0' },
+    },
+  });
+  const file = (at) => `d ${at} 0755\nf ${at}/package.json 0644 1 ${HASH} links=1\n`;
+  const copy = `d packages/d/node_modules 0755\n${file('packages/d/node_modules/a')}${file('packages/d/node_modules/a/node_modules/b')}`;
+  const bins = 'd packages/d/node_modules/.bin 0755\nl packages/d/node_modules/.bin/a -> ../a/cli.js\n';
+  const check = ({ packages, ...run }, tree = copy + bins, extra = {}) =>
+    known({ packages, stdout: '\nadded 2 packages in 1s\n' }, { packages, stdout: '\nadded 3 packages in 1s\n', tree }, { ...run, ...extra });
+  assert.deepEqual(check(project({ b: '1.0.0' })), [['workspace copy of an overridden package'], 0, true]);
+  assert.deepEqual(check(project({ b: '1.0.0' }), copy + bins, { run: ['install'] })[0], ['workspace copy of an overridden package']);
+  for (const npmVersion of ['11.2.0', '11.14.0', '10.9.11']) {
+    assert.deepEqual(check(project({ b: '1.0.0' }), copy, { npmVersion })[0], [], npmVersion);
+  }
+  assert.deepEqual(check(project('1.0.0'))[0], [], 'the override sets a version');
+  assert.deepEqual(check(project({ '.': '1.0.0', b: '1.0.0' }))[0], [], 'so does this one');
+  assert.deepEqual(check(project({ b: '1.0.0' }, '^1.0.0'))[0], [], "the root's version fits");
+  assert.equal(check(project({ b: '1.0.0' }), copy + file('packages/d/node_modules/c'))[1], 2, 'another package');
+
+  const flagged = (entry) => {
+    const run = project({ b: '1.0.0' });
+    Object.assign(run.packages['packages/d/node_modules/a'], entry);
+    return run;
+  };
+  const omitDev = { run: ['ci', '--omit=dev'] };
+  assert.deepEqual(check(flagged({ dev: true }))[0], ['workspace copy of an overridden package']);
+  assert.deepEqual(check(flagged({ dev: true }), copy + bins, omitDev)[0], [], '--omit leaves it out');
+  assert.deepEqual(check(flagged({ optional: true, os: ['win32'] }))[0], [], 'it is for another platform');
+  assert.deepEqual(check(flagged({ optional: true, engines: { node: '>=99' } }))[0], [], 'its engines rule it out');
+  assert.deepEqual(check(project({ b: '1.0.0' }), 'd packages/d/node_modules 0755\n')[0], [], 'npm-reflink lacks the copy too');
+  const { packages, ...run } = project({ b: '1.0.0' });
+  const unexplained = (before, after) => known({ packages, stdout: before }, { packages, stdout: after, tree: copy + bins }, run)[1];
+  const summary = (text) => `\n${text} in 1s\n`;
+  assert.equal(unexplained(summary('up to date'), summary('added 1 package')), 0);
+  assert.equal(unexplained(summary('removed 2 packages'), summary('added 1 package, and removed 2 packages')), 0);
+  assert.equal(unexplained(summary('added 2 packages'), summary('removed 97 packages')), 2, 'removed');
+  assert.equal(unexplained(summary('added 2 packages'), summary('added 1 package')), 2, 'fewer');
+  assert.equal(unexplained(summary('added 2 packages'), summary('added 9 packages')), 2, 'more than the copy');
 });
 
 test('skips what older npm writes about packages it skipped', () => {

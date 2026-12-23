@@ -501,6 +501,15 @@ fn post_resolve_links_the_bins_npm_loaded_from_the_lockfile() {
     for (label, files, linked, resolves) in steps {
         for dir in [&vanilla, &hooked] {
             write_project(dir, files);
+            if let Ok(hidden) = fs::metadata(dir.join("node_modules/.package-lock.json"))
+                && resolves
+            {
+                let newer = hidden.modified().unwrap() + Duration::from_millis(20);
+                fs::File::open(dir.join("packages/renamed"))
+                    .unwrap()
+                    .set_modified(newer)
+                    .unwrap();
+            }
         }
         let plain = h.npm(&vanilla, false, &["install"]);
         let fast = h.npm(&hooked, true, &["install"]);
