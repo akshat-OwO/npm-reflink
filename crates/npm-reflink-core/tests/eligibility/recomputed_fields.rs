@@ -146,6 +146,14 @@ fn fields_npm_never_writes_empty_are_removed() {
         ("os", json!([])),
         ("bundleDependencies", json!([])),
         ("license", json!("")),
+        ("funding", json!(false)),
+        ("funding", json!(0)),
+        ("deprecated", json!("")),
+        ("deprecated", Value::Null),
+        ("deprecated", json!(false)),
+        ("deprecated", json!(-0.0)),
+        ("deprecated", json!([])),
+        ("deprecated", json!({})),
     ] {
         let changes = [("node_modules/host", field, Value::Null)];
         let project = entry(json!({field: empty}));
