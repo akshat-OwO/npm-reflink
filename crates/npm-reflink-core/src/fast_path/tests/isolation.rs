@@ -315,6 +315,7 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
+        missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),

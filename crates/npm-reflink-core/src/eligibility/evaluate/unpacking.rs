@@ -30,6 +30,26 @@ pub(super) fn in_dependency_bundle(packages: &Packages<'_>, loc: &str) -> bool {
     parent != loc && !parent.is_empty()
 }
 
+pub(crate) fn counted_as_bundled<'a>(
+    packages: &'a Packages<'a>,
+    legacy_peer_deps: bool,
+    mut locs: BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    let workspace_paths = BTreeSet::new();
+    let graph = build_lockfile_graph(packages, &workspace_paths, legacy_peer_deps);
+    locs.retain(|loc| {
+        npm_bundler(
+            packages,
+            &graph.edges_in,
+            &workspace_paths,
+            loc,
+            &mut BTreeSet::new(),
+        )
+        .is_some()
+    });
+    locs
+}
+
 pub(super) fn npm_bundler<'a>(
     packages: &'a Packages<'a>,
     edges_in: &EdgeMap<'a>,
