@@ -29,6 +29,7 @@ enum Layout {
     Hoisted,
     Nested,
     Bundled,
+    HoistedWithoutStoreEntry,
 }
 
 struct Project {
@@ -82,6 +83,9 @@ impl Fixture {
             (PACKAGE, write_package as fn(&Path)),
             (DEPENDENCY, write_dependency),
         ] {
+            if seed == DEPENDENCY && layout == Layout::HoistedWithoutStoreEntry {
+                continue;
+            }
             store
                 .ingest_with(&sri(seed), |staging| {
                     if seed == DEPENDENCY && layout == Layout::Bundled {
@@ -111,7 +115,7 @@ impl Fixture {
         let package = node_modules.join("pkg");
         write_package(&package);
         let dependency = match self.layout {
-            Layout::Hoisted => node_modules.join("dep"),
+            Layout::Hoisted | Layout::HoistedWithoutStoreEntry => node_modules.join("dep"),
             Layout::Nested => package.join("node_modules/dep"),
             Layout::Bundled => node_modules.join("bundler/node_modules/dep"),
         };
@@ -175,7 +179,12 @@ impl Fixture {
 
 #[test]
 fn a_link_to_a_dependency_is_restored_or_missed_whole() {
-    for layout in [Layout::Hoisted, Layout::Nested, Layout::Bundled] {
+    for layout in [
+        Layout::Hoisted,
+        Layout::Nested,
+        Layout::Bundled,
+        Layout::HoistedWithoutStoreEntry,
+    ] {
         let fixture = Fixture::new(layout);
         let built = fixture.project("built");
         link(
@@ -183,7 +192,7 @@ fn a_link_to_a_dependency_is_restored_or_missed_whole() {
             &built.package.join("bin/run"),
         );
         symlink("run", built.package.join("bin/alias")).unwrap();
-        assert_eq!(fixture.save(&built, true), "saved");
+        assert_eq!(fixture.save(&built, true), "saved", "{layout:?}");
 
         let restored = fixture.project("restored");
         assert_eq!(fixture.restore(&restored, true), "hit", "{layout:?}");

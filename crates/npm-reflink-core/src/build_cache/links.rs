@@ -75,7 +75,7 @@ pub(super) fn find_links(
         let Some((dependency, dependency_path, meta)) = owners.get(&id) else {
             continue;
         };
-        if !matches_store_entry(store, dependency, dependency_path, meta) {
+        if !may_be_as_published(store, dependency, dependency_path, meta) {
             return Err(format!(
                 "`{}` is linked to a file of {} that isn't as published",
                 path.display(),
@@ -93,14 +93,14 @@ pub(super) fn find_links(
     Ok(links)
 }
 
-fn matches_store_entry(
+fn may_be_as_published(
     store: &Store,
     dependency: &InstalledDependency,
     path: &Path,
     installed: &fs::Metadata,
 ) -> bool {
     let Some(entry) = store.lookup(&dependency.integrity) else {
-        return false;
+        return true;
     };
     let published = entry.path().join(&dependency.bundle_path).join(path);
     let Ok(meta) = fs::symlink_metadata(&published) else {
