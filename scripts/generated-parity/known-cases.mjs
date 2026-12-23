@@ -215,6 +215,21 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', null), set('dependencies', 'b', '1.0.0'), { remove: 'package-lock.json' })],
   },
   {
+    // The tarball of `a` lacks the `c` it should bundle. npm leaves `"peer": true` out for `b`, which `d`
+    // has as a peer dependency.
+    known: 'peer flag in the Hidden Lockfile',
+    npm: [11],
+    versions: ['11.6.1', '11.6.2'],
+    packages: {
+      a: { '0.3.1': { dependencies: { d: '~1.0.0' }, bundleDependencies: ['c'] }, '1.0.0': { dependencies: { 'd-alias': 'npm:d@^2.0.0' } } },
+      b: { '1.1.0': { dependencies: { d: '~2.0.0', c: '>=1.0.0 <9' } } },
+      c: { '0.3.0': {}, '1.0.0': {} },
+      d: { '1.0.0': { optionalDependencies: { a: '^1.0.0' } }, '2.0.0': { peerDependencies: { b: '1.1.0' } } },
+    },
+    files: { 'package.json': manifest({ devDependencies: { c: '^0.3.0' }, optionalDependencies: { a: '^0.3.1' } }) },
+    steps: [step('ci')],
+  },
+  {
     // npm says "added 4 packages" and npm-reflink says 3. The trees are the same. The skipped `d` needs
     // the package that is already there under the name `c-alias`.
     known: 'added count with linked',

@@ -167,8 +167,11 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
             let no_color = run_in_pty(&tty_cmd(&[], true)).unwrap();
             assert!(no_color.status.success());
             let no_color_raw = String::from_utf8_lossy(&no_color.stdout);
+            let without_redraws = no_color_raw
+                .replace("\u{1b}[2K", "")
+                .replace("\u{1b}[1A", "");
             assert!(
-                no_color_raw.contains("npm-reflink v") && !no_color_raw.contains("\u{1b}["),
+                without_redraws.contains("npm-reflink v") && !without_redraws.contains('\u{1b}'),
                 "NO_COLOR turns color off: {no_color_raw:?}"
             );
 
