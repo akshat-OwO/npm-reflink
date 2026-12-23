@@ -34,7 +34,7 @@ const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlag
     package: { version: '1.0.0' },
     inBundle: true,
     children: new Map(),
-    edgesOut: new Map([['outside', { to: outside }]]),
+    edgesOut: new Map(),
   };
   const bundler = {
     location: 'node_modules/bundler',
@@ -45,6 +45,7 @@ const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlag
   const was = written();
   const reported = postResolveReadBundles({
     bundlers: [bundler],
+    nodes: [bundler, inner, outside],
     result: { diff: { added: placed, changed: [] }, bundleFlags },
     installed,
     isOnDisk: () => isOnDisk,
