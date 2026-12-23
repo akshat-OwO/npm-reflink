@@ -311,7 +311,7 @@ fs.chmodSync(path.join(engine, 'helper'), 0o755);
             build_tgz(&[
                 (
                     "package.json",
-                    br#"{"name":"engine","version":"1.0.0"}"#,
+                    br#"{"name":"engine","version":"1.0.0","bin":"helper"}"#,
                     0o644,
                 ),
                 ("engine", program, 0o755),

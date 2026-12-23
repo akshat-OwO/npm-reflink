@@ -74,13 +74,7 @@ pub fn plan_build_candidates(
                 subtree,
             },
             node_modules: nested_node_modules(location, plan, planned_bins),
-            bins: planned_bins
-                .iter()
-                .filter(|bin| bin.node_path == location)
-                .map(|bin| bin.target_rel_in_pkg.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
+            bins: linked_bins(location, planned_bins),
             dependencies: direct
                 .into_iter()
                 .filter(|(_, target)| !runs.contains(target))
@@ -91,12 +85,23 @@ pub fn plan_build_candidates(
                         location: target.to_owned(),
                         integrity: integrity.to_owned(),
                         bundle_path: bundle_path.map(str::to_owned),
+                        bins: linked_bins(target, planned_bins),
                     })
                 })
                 .collect(),
         });
     }
     candidates
+}
+
+fn linked_bins(location: &str, planned_bins: &[PlannedBinLink]) -> Vec<String> {
+    planned_bins
+        .iter()
+        .filter(|bin| bin.node_path == location)
+        .map(|bin| bin.target_rel_in_pkg.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn published_in<'n>(

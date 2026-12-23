@@ -253,6 +253,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       : [];
   };
   const hasBins = (node) => binTargets(node.package).length > 0;
+  const linkedBins = (node) => (options.binLinks === false ? [] : binTargets(node.package));
 
   const candidates = [];
   for (const node of first) {
@@ -322,6 +323,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
             dir: path.resolve(dep.path),
             integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
             bundlePath,
+            bins: linkedBins(dep),
           };
         }),
       events: scriptEvents(node),

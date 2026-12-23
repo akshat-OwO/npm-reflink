@@ -9,6 +9,7 @@ pub struct InstalledDependency {
     pub dir: PathBuf,
     pub integrity: Integrity,
     pub bundle_path: PathBuf,
+    pub linked_bins: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,21 +67,23 @@ pub(super) fn check_dependencies_unchanged(
         if !unchanged {
             return Err(format!("the files of {} changed", dependency.name));
         }
-        let mut executable_changed = published
-            .iter()
-            .zip(&installed)
-            .filter(|((_, from), (_, meta))| is_executable(from) != is_executable(meta))
-            .map(|(_, (path, _))| path)
-            .peekable();
-        if executable_changed.peek().is_some() {
-            let bins = bin_targets(&dependency.dir);
-            if let Some(path) = executable_changed.find(|path| !bins.contains(path)) {
-                return Err(format!(
-                    "`{}` of {} has another execute bit",
-                    path.display(),
-                    dependency.name
-                ));
-            }
+        let made_executable_by_npm = |path: &Path, from: &fs::Metadata| {
+            !is_executable(from) && dependency.linked_bins.contains(path)
+        };
+        let changed_by_a_script =
+            published
+                .iter()
+                .zip(&installed)
+                .find(|((_, from), (path, meta))| {
+                    is_executable(from) != is_executable(meta)
+                        && !made_executable_by_npm(path, from)
+                });
+        if let Some((_, (path, _))) = changed_by_a_script {
+            return Err(format!(
+                "`{}` of {} has another execute bit",
+                path.display(),
+                dependency.name
+            ));
         }
     }
     Ok(())

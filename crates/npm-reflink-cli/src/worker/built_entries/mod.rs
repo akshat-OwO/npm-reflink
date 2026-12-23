@@ -139,6 +139,10 @@ fn parse_dependencies(request: &Value) -> Result<Vec<InstalledDependency>, Strin
                     .and_then(Value::as_str)
                     .map(Into::into)
                     .unwrap_or_default(),
+                linked_bins: parse_string_list(dependency, "bins")?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
             })
         })
         .collect()
