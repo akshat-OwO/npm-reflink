@@ -84,6 +84,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     workspace_paths: &BTreeSet<String>,
     graph: &LockfileGraph<'_>,
     flag_graph: &LazyFlagGraph<'g, 'p>,
+    unpruned: &UnprunedFlags<'_>,
     recalculation: &FlagRecalculation<'_>,
     left_out: &BTreeSet<&str>,
     overrides: Option<crate::overrides::VerifiedOverrides>,
@@ -135,7 +136,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             let GraphFlags {
                 changed,
                 calculated: all,
-            } = recompute_dep_flags(sink, packages, flag_graph, recalculation)?;
+            } = recompute_dep_flags(sink, packages, flag_graph, unpruned, recalculation)?;
             optional_peers = pruned_optional_peers(config, recalculation, packages, all.as_deref());
             calculated = all;
             if !changed.is_empty() {

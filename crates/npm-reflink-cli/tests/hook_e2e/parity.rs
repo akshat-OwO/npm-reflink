@@ -261,20 +261,22 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
                 "old-api",
                 r#","dependencies":{"nested-alias":"npm:old-nested@^1.0.0"}"#,
             ),
-            Some("Use new-api instead\n\n(See the migration guide)\r\n  npm i new-api"),
+            serde_json::json!(
+                "Use new-api instead\n\n(See the migration guide)\r\n  npm i new-api"
+            ),
         ),
         (
             "old-nested",
             pkg("old-nested", ""),
-            Some(
-                "old-nested is no longer maintained, see https://user:secret@example.com/x \u{1b}[2J",
+            serde_json::json!(
+                "old-nested is no longer maintained, see https://user:secret@example.com/x \u{1b}[2J"
             ),
         ),
-        ("fine", pkg("fine", ""), None),
+        ("no-reason", pkg("no-reason", ""), serde_json::json!([])),
         (
             "builder",
             pkg("builder", r#","scripts":{"install":"node -e 0"}"#),
-            None,
+            serde_json::Value::Null,
         ),
     ];
     let mut routes = BTreeMap::new();
@@ -286,7 +288,7 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
 
     let project = |with_scripts: bool| {
         let dir = TempDir::new().unwrap();
-        let mut deps = serde_json::json!({ "old-api": "^1.0.0", "fine": "^1.0.0" });
+        let mut deps = serde_json::json!({ "old-api": "^1.0.0", "no-reason": "^1.0.0" });
         let mut entries = serde_json::Map::new();
         for (name, (_, int), deprecated) in &packages {
             if *name == "builder" && !with_scripts {
@@ -305,8 +307,8 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
             if *name == "builder" {
                 entry["hasInstallScript"] = serde_json::json!(true);
             }
-            if let Some(message) = deprecated {
-                entry["deprecated"] = serde_json::json!(message);
+            if !deprecated.is_null() {
+                entry["deprecated"] = deprecated.clone();
             }
             let folder = if *name == "old-nested" {
                 entry["name"] = serde_json::json!(name);
@@ -373,6 +375,7 @@ fn hook_fast_path_prints_deprecation_warnings_like_npm() {
             "npm warn deprecated",
             "npm warn deprecated   npm i new-api",
             "npm warn deprecated (See the migration guide)",
+            "npm warn deprecated no-reason@1.0.0: ",
             "npm warn deprecated old-api@1.0.0: Use new-api instead",
         ];
         assert_eq!(

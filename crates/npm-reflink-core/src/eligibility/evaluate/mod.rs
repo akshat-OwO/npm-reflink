@@ -227,6 +227,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &workspace_paths,
         &graph,
         &flag_graph,
+        &UnprunedFlags::new(all_packages, &pruned_set, &edge_names),
         &recalculation,
         &left_out,
         overrides,
@@ -326,6 +327,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         skips_omitted_checks: std::cell::OnceCell::new(),
     };
     let deprecations = deprecations_in(packages);
+
     let links = check_links(&context, &mut engine_eval, opt_os, opt_cpu, opt_libc);
     builder.plan_entries(&context, links, &mut engine_eval)?;
     let PlanBuilder {

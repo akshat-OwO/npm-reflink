@@ -1,11 +1,13 @@
 mod bin;
 mod borrowed;
 mod dependency_map;
+mod deprecated;
 mod empty_fields;
 mod fields;
 mod funding;
 mod manifest;
 mod ordered_json;
+mod string_or_value;
 #[cfg(test)]
 mod tests;
 mod workspaces;
@@ -28,6 +30,7 @@ use self::{
 pub use self::{
     bin::{BinField, BinNormalization, classify_bin_field, normalize_bin_field},
     dependency_map::DependencyMap,
+    deprecated::DeprecatedField,
     empty_fields::PeerDependenciesMeta,
     fields::{BundleDependencies, EnginesField, LicenseField, StringOrList, WorkspacesField},
     funding::{FundingField, FundingSources},
@@ -266,12 +269,8 @@ pub struct LockfilePackage<'a> {
     )]
     pub npm_extension_applied: Option<serde_json::Value>,
 
-    #[serde(
-        default,
-        deserialize_with = "borrowed::tolerant_opt_cow",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub deprecated: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing)]
+    pub deprecated: DeprecatedField<'a>,
 }
 
 impl<'a> LockfilePackage<'a> {

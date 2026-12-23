@@ -1,9 +1,12 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
+
+use super::{borrowed::BorrowedCow, string_or_value::StringOrValue};
+use crate::js_text::js_string;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum FundingSources {
@@ -35,6 +38,14 @@ impl FundingSources {
                 Self::Unchecked(urls)
             }
         }
+    }
+
+    fn of_url_field(url: StringOrValue<'_>) -> Self {
+        let url = match url {
+            StringOrValue::String(url) => Some(url),
+            StringOrValue::Value(value) => js_string(&value).map(Cow::Owned),
+        };
+        url.map_or(Self::Invalid, |url| Self::of_url(&url))
     }
 
     fn of_url(url: &str) -> Self {
@@ -86,6 +97,14 @@ enum Funding {
 }
 
 impl Funding {
+    fn unfunded(is_truthy: bool) -> Self {
+        if is_truthy {
+            Self::Source(FundingSources::Invalid)
+        } else {
+            Self::Empty(FundingSources::Invalid)
+        }
+    }
+
     fn into_source(self) -> FundingSources {
         match self {
             Self::List(_) | Self::Empty(_) => FundingSources::Invalid,
@@ -112,10 +131,10 @@ impl<'de> Deserialize<'de> for Funding {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut source = FundingSources::Invalid;
                 let mut empty = true;
-                while let Some(key) = map.next_key::<String>()? {
+                while let Some(key) = map.next_key::<BorrowedCow<'de>>()? {
                     empty = false;
-                    if key == "url" {
-                        source = map.next_value::<Funding>()?.into_source();
+                    if key.0 == "url" {
+                        source = FundingSources::of_url_field(map.next_value()?);
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -141,20 +160,20 @@ impl<'de> Deserialize<'de> for Funding {
                 })
             }
 
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Funding::Source(FundingSources::Invalid))
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(Funding::unfunded(value))
             }
 
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Funding::Source(FundingSources::Invalid))
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(Funding::unfunded(value != 0))
             }
 
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Funding::Source(FundingSources::Invalid))
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(Funding::unfunded(value != 0))
             }
 
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Funding::Source(FundingSources::Invalid))
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(Funding::unfunded(value != 0.0))
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E> {

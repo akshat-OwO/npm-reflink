@@ -236,6 +236,7 @@ fn legacy_entry<'v>(lock: &'v mut Value, loc: &str) -> Option<&'v mut Map<String
 fn needs_normalizing(entry: &LockfilePackage<'_>, npm_records_libc: &dyn Fn() -> bool) -> bool {
     entry.has_empty_field()
         || entry.funding.needs_normalizing()
+        || entry.deprecated.needs_normalizing()
         || matches!(&entry.license, Some(LicenseField::Other(license)) if license_type(license).is_some())
         || (!entry.optional_dependencies.is_empty()
             && entry

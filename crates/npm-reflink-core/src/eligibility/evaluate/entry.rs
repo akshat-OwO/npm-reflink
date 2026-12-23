@@ -5,7 +5,7 @@ pub(super) fn deprecations_in(packages: &Packages<'_>) -> BTreeMap<String, Depre
     packages
         .iter()
         .filter_map(|(loc, entry)| {
-            let message = entry.deprecated.as_deref().filter(|m| !m.is_empty())?;
+            let message = entry.deprecated.message()?;
             let id = match &entry.version {
                 Some(version) => {
                     let name = entry.name.as_deref();
