@@ -185,6 +185,16 @@ pub(super) fn skipped_bundlers(
         .collect()
 }
 
+pub(super) fn forgets_skipped(
+    config: &NpmConfig,
+    inputs: &SkipInputs<'_, '_>,
+    skipped: &BTreeSet<&str>,
+) -> bool {
+    !skipped.is_empty()
+        && inputs.optional_sets.rule().skips_while_unpacking()
+        && !config.lists_skipped_packages()
+}
+
 pub(super) fn left_out_in_tree(
     inputs: &SkipInputs<'_, '_>,
     unpacks_before_omitting: &dyn Fn() -> bool,
