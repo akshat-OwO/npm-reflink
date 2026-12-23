@@ -129,6 +129,43 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
     );
 }
 
+#[test]
+fn skipped_packages_a_bundle_shadows_match_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let package = |name, version, fields| Published {
+        name,
+        version,
+        fields,
+        bundled: &[],
+    };
+    assert_installs_match_npm(
+        "only the bundler needs the skipped package",
+        &[
+            Published {
+                name: "outer",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "inner": "^1.0.0" },
+                    "optionalDependencies": { "leaf": "^1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                bundled: &[("inner", "1.0.0"), ("leaf", "2.0.0")],
+            },
+            package("inner", "1.0.0", json!({})),
+            package(
+                "leaf",
+                "1.0.0",
+                json!({ "os": ["npm-reflink-nowhere"], "dependencies": { "extra": "1.0.0" } }),
+            ),
+            package("leaf", "2.0.0", json!({})),
+            package("extra", "1.0.0", json!({})),
+        ],
+        &[(Step::Install, "status=done")],
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
