@@ -80,7 +80,8 @@ function options() {
 /** The cases to run, in order. Endless with --minutes and no --cases. */
 function* cases({ seed: seeds, case: file, known, base, cases: limit, minutes }) {
   if (file) {
-    yield JSON.parse(fs.readFileSync(file, 'utf8'));
+    const files = fs.statSync(file).isDirectory() ? fs.readdirSync(file).sort().map((name) => path.join(file, name)) : [file];
+    for (const one of files) yield JSON.parse(fs.readFileSync(one, 'utf8'));
     return;
   }
   if (known) yield* KNOWN_CASES;
