@@ -194,20 +194,21 @@ impl<S> PlanBuilder<'_, '_, S> {
         loc_str: &str,
     ) -> Vec<String> {
         let PlanContext {
-            graph,
+            optional_sets,
             inert,
-            workspace_paths,
             packages,
             effective,
             ..
         } = *ctx;
         let bundled_children_of = &ctx.bundles.bundled_children_of;
-        let mut set: BTreeSet<&str> = compute_optional_set(loc_str, graph, inert, workspace_paths)
+        let mut set: BTreeSet<&str> = optional_sets
+            .of(loc_str, inert)
             .into_iter()
             .filter(|p| {
-                packages
-                    .get(*p)
-                    .is_some_and(|e| !should_omit(e, &effective.omit))
+                !inert.contains(p)
+                    && packages
+                        .get(*p)
+                        .is_some_and(|e| !should_omit(e, &effective.omit))
             })
             .collect();
         let snapshot: Vec<&str> = set.iter().copied().collect();

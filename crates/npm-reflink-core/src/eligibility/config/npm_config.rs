@@ -216,6 +216,41 @@ impl NpmConfig {
             .map(|version| version >= (11, 11, 1))
     }
 
+    pub(crate) fn optional_set_rule(&self) -> OptionalSetRule {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.optional_set_rule(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(OptionalSetRule::of_version),
+        }
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn unpacks_before_omitting(&self) -> bool {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.unpacks_before_omitting(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(|version| version < (11, 6, 1)),
+        }
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn adds_missing_optional(&self) -> Option<bool> {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.adds_missing_optional(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(adds_missing_optional_since),
+        }
+    }
+
     pub(crate) fn node_constructor_normalizes_bin(&self) -> Option<bool> {
         if let Some(runtime) = self.runtime_probe() {
             return runtime.node_constructor_normalizes_bin();

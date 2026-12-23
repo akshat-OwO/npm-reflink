@@ -234,3 +234,63 @@ fn rejects_syntax_outside_the_supported_subset() {
         Some("1.2.3".into())
     );
 }
+
+#[test]
+fn the_quick_range_check_accepts_only_what_the_range_accepts() {
+    let versions = [
+        "0.0.0",
+        "0.0.3",
+        "0.0.4",
+        "0.2.3",
+        "0.2.4",
+        "0.3.0",
+        "1.0.0",
+        "1.2.2",
+        "1.2.3",
+        "1.2.10",
+        "1.3.0",
+        "2.0.0",
+        "1.2.3-0",
+        "1.2.3+b",
+        "1.2",
+        "1",
+        "0",
+        "0.0",
+        "0.2",
+        "1.2.3.4",
+        "1.",
+        "1.x",
+        "",
+        "v1.2.3",
+        "4294967296.0.0",
+        "123456789.0.0",
+    ];
+    let mut accepted = 0;
+    for floor in versions {
+        for spec in [
+            floor.to_owned(),
+            format!("^{floor}"),
+            format!("~{floor}"),
+            format!(">={floor}"),
+            format!(">= {floor}"),
+            format!(">{floor}"),
+            format!("<={floor}"),
+            format!("^^{floor}"),
+            format!(">={floor} <1.2.3"),
+            format!("{floor} - 1.2.3"),
+            format!("^9.0.0 || ^{floor}"),
+            format!("~{floor}||^9"),
+            format!("{floor} | 1.2.3"),
+        ] {
+            for version in versions {
+                if plainly_satisfies(version, &spec) {
+                    accepted += 1;
+                    let range = Range::parse(&spec).expect("a range");
+                    let version = Version::parse(version).expect("a version");
+                    assert!(range.test(&version), "{version:?} for `{spec}`");
+                }
+            }
+        }
+    }
+    assert!(accepted > 0);
+}

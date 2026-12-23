@@ -29,7 +29,6 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
         return;
     }
 
-    let npm_major = npm_major_version().unwrap_or(11);
     let scratch = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
@@ -234,14 +233,14 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
 
         let v_tree = snapshot_tree(&v_opt.path().join("node_modules"));
         let h_tree = snapshot_tree(&h_opt.path().join("node_modules"));
-        assert_trees_match_npm(&v_tree, &h_tree, npm_major < 11);
+        assert_trees_match_npm(&v_tree, &h_tree);
         let h_hidden =
             fs::read_to_string(h_opt.path().join("node_modules/.package-lock.json")).unwrap();
         assert!(h_hidden.starts_with(hidden_head), "{h_hidden:?}");
-        assert_eq!(
-            h_hidden,
-            fs::read_to_string(v_opt.path().join("node_modules/.package-lock.json")).unwrap(),
-            "Hidden Lockfile bytes differ after the optional failure"
+        assert_hidden_lockfiles_match_npm(
+            &fs::read(v_opt.path().join("node_modules/.package-lock.json")).unwrap(),
+            h_hidden.as_bytes(),
+            "after the optional failure",
         );
     }
 

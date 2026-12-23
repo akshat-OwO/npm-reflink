@@ -52,7 +52,7 @@ impl Comparator {
     }
 
     pub(super) fn is_null_set(&self) -> bool {
-        self.value() == "<0.0.0-0"
+        matches!(self, Self::Cmp { op: Op::Lt, version } if version.is_lowest())
     }
 
     pub(super) fn test(&self, v: &Version) -> bool {

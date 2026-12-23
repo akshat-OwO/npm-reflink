@@ -20,6 +20,7 @@ pub(super) const fn pkg(
 pub(super) struct Generation {
     pub(super) root: &'static [(&'static str, Pkg)],
     pub(super) workspace: &'static str,
+    pub(super) skipped: Option<&'static str>,
 }
 
 pub(super) const OLD: Generation = Generation {
@@ -34,6 +35,7 @@ pub(super) const OLD: Generation = Generation {
         ("node_modules/nested", pkg("nested", "3.0.0", None)),
     ],
     workspace: "1.0.0",
+    skipped: None,
 };
 
 pub(super) const NEW: Generation = Generation {
@@ -48,6 +50,7 @@ pub(super) const NEW: Generation = Generation {
         ("node_modules/zeta", pkg("zeta", "1.0.0", Some("keep"))),
     ],
     workspace: "2.0.0",
+    skipped: Some("@skipped/pkg"),
 };
 
 pub(super) struct Fixture {
@@ -63,6 +66,13 @@ pub(super) fn discard_project(dir: &Path) {
 impl Fixture {
     pub(super) fn new() -> Self {
         let tmp = TempDir::new().unwrap();
+        let npm_dir = tmp.path().join("lib/node_modules/npm");
+        fs::create_dir_all(&npm_dir).unwrap();
+        fs::write(
+            npm_dir.join("package.json"),
+            r#"{"name":"npm","version":"10.9.11"}"#,
+        )
+        .unwrap();
         let mut integrities = BTreeMap::new();
         let nested = [pkg("nested", "1.0.0", None), pkg("nested", "2.0.0", None)];
         for package in OLD
@@ -109,12 +119,15 @@ impl Fixture {
             .iter()
             .map(|(_, package)| (package.name, package.version))
             .collect();
-        let root = json!({
+        let mut root = json!({
             "name": "interrupted",
             "version": "1.0.0",
             "workspaces": ["packages/*"],
             "dependencies": deps,
         });
+        if let Some(skipped) = generation.skipped {
+            root["optionalDependencies"] = json!({ skipped: "1.0.0" });
+        }
         let workspace = json!({
             "name": "ws",
             "version": "1.0.0",
@@ -124,6 +137,18 @@ impl Fixture {
         packages.insert(String::new(), root.clone());
         for (location, package) in generation.root {
             packages.insert((*location).to_owned(), locked(package));
+        }
+        if let Some(skipped) = generation.skipped {
+            packages.insert(
+                format!("node_modules/{skipped}"),
+                json!({
+                    "version": "1.0.0",
+                    "resolved": format!("https://registry.npmjs.org/{skipped}/-/pkg-1.0.0.tgz"),
+                    "integrity": self.integrities[&("keep", "1.0.0")],
+                    "optional": true,
+                    "os": ["npm-reflink-nowhere"],
+                }),
+            );
         }
         packages.insert(
             "node_modules/ws".to_owned(),

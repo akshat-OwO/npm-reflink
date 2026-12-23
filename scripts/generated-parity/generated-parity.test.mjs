@@ -1,0 +1,365 @@
+// Tests for the parts that decide what a seed means, what a failure shrinks to and what is skipped.
+// They start no npm. Run: node --test scripts/generated-parity/generated-parity.test.mjs
+
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import test from 'node:test';
+import { gunzipSync } from 'node:zlib';
+import { compareRuns } from '../nightly-parity/compare.mjs';
+import { editManifest, generateCase } from './generate.mjs';
+import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
+import { RULES, splitKnown } from './known-issues.mjs';
+import { describeCase } from './project.mjs';
+import { Registry, tarball } from './registry.mjs';
+import { updateIssue } from './report.mjs';
+import { failsLike, shrink, signatureOf } from './shrink.mjs';
+import { renderSummary } from './summary.mjs';
+
+const WORK = '/work';
+const HASH = 'a'.repeat(64);
+
+test('a seed gives the same project and tarballs on every machine', () => {
+  // A new hash means every seed in an open report now names another project. Say so in the commit.
+  const digest = createHash('sha256');
+  for (let i = 0; i < 200; i += 1) {
+    const testCase = generateCase(`fixed-${i}`);
+    digest.update(JSON.stringify(testCase));
+    const [name] = Object.keys(testCase.packages);
+    digest.update(tarball(testCase.packages, name, Object.keys(testCase.packages[name])[0]));
+  }
+  assert.equal(digest.digest('hex'), '8465e2a4eee510ee5627a45315a01a3bdec41f574a6cf67592210774ba99a6e6');
+});
+
+test('generated projects have everything the generator promises', () => {
+  const missing = new Set([
+    'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', '"optional":true',
+    'overrides', 'workspaces', 'bundleDependencies', '"os"', '"cpu"', '"libc"', 'npm:', '-beta.1',
+    '"install-strategy":"linked"', '--omit=', '"remove":"node_modules"', '"remove":"packages/',
+  ]);
+  let colliding = 0;
+  for (let i = 0; i < 300; i += 1) {
+    const testCase = generateCase(`cover-${i}`);
+    const text = JSON.stringify(testCase);
+    for (const part of missing) if (text.includes(part)) missing.delete(part);
+    const bins = Object.values(testCase.packages).map((versions) => new Set(
+      Object.values(versions).flatMap(({ bin }) => (typeof bin === 'object' ? Object.keys(bin) : [])),
+    ));
+    if (bins.some((a, at) => bins.slice(at + 1).some((b) => [...a].some((bin) => b.has(bin))))) colliding += 1;
+    assert.equal(testCase.steps[0].run[0], 'ci');
+    assert.ok(testCase.steps.some(({ run }) => run[0] === 'install'), testCase.seed);
+  }
+  assert.deepEqual([...missing], []);
+  assert.ok(colliding > 30, `only ${colliding} projects have packages that claim the same bin`);
+});
+
+test('an edit sets, deletes and creates, and drops a section it empties', () => {
+  const manifest = { name: 'a', dependencies: { b: '1' } };
+  const cases = [
+    ['set', { key: ['dependencies', 'c'], value: '2' }, { name: 'a', dependencies: { b: '1', c: '2' } }],
+    ['new section', { key: ['devDependencies', 'c'], value: '2' }, { ...manifest, devDependencies: { c: '2' } }],
+    ['empties', { key: ['dependencies', 'b'], value: null }, { name: 'a' }],
+    ['delete key', { key: ['name'], value: null }, { dependencies: { b: '1' } }],
+    ['replace', { key: [], value: { name: 'z' } }, { name: 'z' }],
+  ];
+  for (const [name, edit, expected] of cases) assert.deepEqual(editManifest(manifest, edit), expected, name);
+  assert.deepEqual(manifest, { name: 'a', dependencies: { b: '1' } });
+});
+
+test('the registry serves what npm checks', async () => {
+  const packages = {
+    '@s/a': { '1.0.0': { bin: 'cli.js', scripts: { install: 'x' }, $bundled: { b: '1.0.0' } } },
+    b: { '1.0.0': { $bundled: { b: '1.0.0' } }, '2.0.0-beta.1': {} },
+  };
+  const registry = await new Registry().start();
+  try {
+    registry.serve({ packages, publicTarballs: false });
+    const get = (route, headers = {}) => fetch(new URL(route, registry.url), { headers });
+    const corgi = await get('@s%2fa', { accept: 'application/vnd.npm.install-v1+json' });
+    const { versions, 'dist-tags': tags } = await corgi.json();
+    assert.deepEqual([tags.latest, versions['1.0.0'].hasInstallScript, versions['1.0.0'].scripts], ['1.0.0', true, undefined]);
+    assert.equal((await (await get('b')).json())['dist-tags'].latest, '1.0.0');
+    const { dist } = versions['1.0.0'];
+    const bytes = Buffer.from(await (await fetch(dist.tarball)).arrayBuffer());
+    assert.equal(`sha512-${createHash('sha512').update(bytes).digest('base64')}`, dist.integrity);
+    const tar = gunzipSync(bytes).toString('latin1');
+    assert.ok(tar.includes('package/node_modules/b/package.json') && !tar.includes('b/node_modules/b'));
+    assert.equal((await get('missing')).status, 404);
+    registry.serve({ packages, publicTarballs: true });
+    const mirrored = (await (await get('b')).json()).versions['1.0.0'].dist.tarball;
+    assert.equal(mirrored, 'https://registry.npmjs.org/b/-/b-1.0.0.tgz');
+  } finally {
+    await registry.stop();
+  }
+});
+
+const failing = (run, text, kind = 'node_modules') => ({
+  status: 'different',
+  lockfile: null,
+  steps: [{ run, path: { status: 'done' }, known: [], differences: [{ kind, text, intermittent: false }] }],
+});
+
+test('a failure shrinks to what causes it and keeps its kind', async () => {
+  let testCase;
+  // The "bug": `npm install` with a dependency on a package that has a peer dependency.
+  const culprit = ({ packages, files }) =>
+    Object.keys(files['package.json'].dependencies ?? {}).find((name) =>
+      Object.values(packages[name] ?? {}).some(({ peerDependencies }) => peerDependencies),
+    );
+  const run = async (candidate) => {
+    if (candidate.steps.at(-1).run[0] !== 'install' || !culprit(candidate)) {
+      // Another failure must not replace the one being shrunk.
+      if (Object.keys(candidate.packages).length < 2) return failing(['install'], 'exit 0 -> 1', 'exit');
+      return { status: 'identical', steps: [] };
+    }
+    return failing(['install'], `- d node_modules/${culprit(candidate)} 0755`);
+  };
+  for (let i = 0; !testCase; i += 1) {
+    const candidate = generateCase(`shrink-${i}`);
+    candidate.steps = candidate.steps.filter(({ run: [command] }) => command === 'install').slice(0, 1);
+    if (culprit(candidate) && Object.keys(candidate.packages).length > 6) testCase = candidate;
+  }
+  const { testCase: small } = await shrink(testCase, await run(testCase), { run, deadline: Infinity });
+  assert.ok(culprit(small));
+  assert.equal(small.steps.length, 1);
+  assert.deepEqual(small.steps[0].edits, []);
+  assert.equal(Object.keys(small.packages).length, 2);
+  assert.deepEqual(Object.keys(small.files), ['package.json']);
+  assert.ok(JSON.stringify(small).length < JSON.stringify(testCase).length / 3);
+  assert.equal((await shrink(testCase, await run(testCase), { run, deadline: 0 })).testCase.seed, testCase.seed);
+});
+
+test('a signature names the kind of difference, not the project', () => {
+  const kind = (text, group) => signatureOf(failing(['ci'], text, group))[0];
+  const same = [
+    ['added 1 package, and audited 2 packages in <time>', 'added 7 packages, and audited 9 packages in <time>', 'stdout'],
+    ['- l node_modules/.bin/a -> ../a/x', '- l node_modules/.bin/b -> ../b/y', 'bin-links'],
+    ['x: ["packages"]["node_modules/a"]["dev"]: true -> (absent)', 'x: ["packages"]["node_modules/b"]["dev"]: (absent) -> true', 'package-lock'],
+  ];
+  for (const [a, b, group] of same) assert.equal(kind(a, group), kind(b, group), a);
+  const other = [
+    ['- d node_modules/a 0755', '+ d node_modules/a 0755', 'node_modules'],
+    ['x: ["packages"]["node_modules/a"]["dev"]: true -> (absent)', 'x: ["packages"]["node_modules/a"]["peer"]: true -> (absent)', 'package-lock'],
+    ['exit 0 -> 1', 'exit 1 -> 0', 'exit'],
+  ];
+  for (const [a, b, group] of other) assert.notEqual(kind(a, group), kind(b, group), a);
+});
+
+function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}' } = {}) {
+  const locks = { 'package-lock.json': JSON.stringify({ packages }), 'node_modules/.package-lock.json': hidden };
+  const digest = createHash('sha256').update(hidden).digest('hex');
+  return { exit, stdout, stderr, locks, tree: `f node_modules/.package-lock.json 0644 1 ${digest} links=1\n${tree}` };
+}
+
+function known(plain, reflink, { npmMajor = 11, status = 'done', reason = null, run = ['ci'], packages = {} } = {}) {
+  const { found } = compareRuns(install(plain), install(reflink), WORK);
+  assert.ok(found.size > 0, 'the case has a difference');
+  const { unknown, known: names, diverged } = splitKnown({
+    found,
+    plain: install(plain),
+    reflink: install(reflink),
+    path: { status, reason },
+    workDir: WORK,
+    npmMajor,
+    run,
+    testCase: { packages },
+  });
+  return [names, unknown.size, diverged];
+}
+
+test('skips exactly what a known difference explains', () => {
+  const audited = '\nadded 1 package, and audited 2 packages in 1s\n\nfound 0 vulnerabilities\n';
+  const funding = '\n1 package is looking for funding\n  run `npm fund` for details\n';
+  assert.deepEqual(known({ stdout: audited }, {}), [['no audit on the Fast-Path'], 0, false]);
+  assert.deepEqual(known({ stdout: audited }, {}, { status: 'done-after-resolve' })[0], [], 'npm resolved it');
+  assert.deepEqual(known({ stdout: audited.replace('added 1', 'added 2') }, {}).slice(0, 2), [['no audit on the Fast-Path'], 3], 'another count');
+  assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
+
+  const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
+  const packages = {
+    'node_modules/a': { dependencies: { c: '1' }, bundleDependencies: ['c'] },
+    'node_modules/a/node_modules/c': { inBundle: true },
+    'node_modules/b': { optional: true, os: ['win32'], dependencies: { c: '1' } },
+    'node_modules/c': { dependencies: { d: '1' } },
+    'node_modules/d': {},
+  };
+  const [bundler, extra] = [file('node_modules/a'), file('node_modules/c') + file('node_modules/d')];
+  const [without, withExtra] = [{ packages, tree: bundler }, { packages, tree: bundler + extra }];
+  const resolvedFirst = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(without, withExtra, resolvedFirst), [[250], 0, true]);
+  assert.deepEqual(known(without, withExtra, { ...resolvedFirst, npmMajor: 11 })[0], [], 'npm 10 only');
+  assert.deepEqual(known(without, withExtra, { ...resolvedFirst, status: 'done' })[0], [], 'with a lockfile');
+  assert.deepEqual(known(withExtra, without, resolvedFirst)[0], [], 'missing instead of extra');
+  const unbundled = { ...packages, 'node_modules/a/node_modules/c': undefined };
+  assert.deepEqual(known({ ...without, packages: unbundled }, { ...withExtra, packages: unbundled }, resolvedFirst)[0], [], 'no own copy');
+
+  const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
+  assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
+  assert.deepEqual(known(hidden({}), hidden({ version: '2' }))[0], []);
+  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }), { npmMajor: 10 }), [[254], 0, true]);
+  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }))[0], [], 'npm 10 only');
+
+  const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
+  const flagged = (dev, saved) => ({
+    packages: { 'node_modules/a': { dev: saved } },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': { dev } } }),
+  });
+  const [stale, fresh] = [flagged(true), flagged()];
+  assert.deepEqual(known(fresh, stale, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
+  assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
+
+  const spare = (extraneous, inBundle = true) => ({
+    packages: { 'node_modules/a': { inBundle } },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }),
+  });
+  assert.deepEqual(known(spare(true), spare(), resolved), [[271], 0, true]);
+  assert.deepEqual(known(spare(true, false), spare(undefined, false), resolved)[0], [], 'not bundled');
+
+  const claims = { packages: { 'node_modules/a': { optional: true, os: ['win32'], bin: { tool: 'cli.js' } } } };
+  const linked = (name) => ({ ...claims, tree: `l node_modules/.bin/${name} -> ../b/cli.js\n` });
+  assert.deepEqual(known(claims, linked('tool'), { npmMajor: 10 }), [['bin of a skipped package on npm 10'], 0, true]);
+  assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
+  assert.deepEqual(known(claims, linked('tool'))[0], [], 'npm 10 only');
+
+  const warnings = (...names) => ({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
+  const [early, late] = [warnings('tarball t', 'deprecated d', 'ERESOLVE e'), warnings('deprecated d', 'tarball t', 'ERESOLVE e')];
+  assert.deepEqual(known(early, late, { npmMajor: 10 }), [['order of tarball warnings'], 0, false]);
+  assert.deepEqual(known(early, warnings('tarball t', 'ERESOLVE e', 'deprecated d'), { npmMajor: 10 })[0], []);
+
+  const folder = 'd packages/a/node_modules 0755\n';
+  assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
+  assert.deepEqual(known({ tree: `${folder}d packages/a/node_modules/b 0755\n` }, {})[0], [], 'it was not empty');
+
+  const peer = (version) => ({ packages: { 'node_modules/b': { peer: true, optional: true, engines: { node: version } } } });
+  const present = { ...peer('>=99'), tree: file('node_modules/b') };
+  const removes = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
+  assert.deepEqual(known(present, peer('>=99'), removes), [[275], 0, true]);
+  assert.deepEqual(known(present, peer('>=99'), { ...removes, npmMajor: 11 })[0], [], 'npm 10 only');
+  assert.deepEqual(known({ ...present, ...peer('>=10') }, peer('>=10'), removes)[0], [], 'it supports this Node');
+});
+
+test('every rule has a project that shows it, and names its docs section', () => {
+  const rules = RULES.map(({ known: name }) => name);
+  assert.deepEqual(KNOWN_CASES.map(({ known: name }) => name).sort(), rules.sort());
+  const platforms = fs.readFileSync(new URL('../../docs/platforms.md', import.meta.url), 'utf8');
+  for (const { known: name, docs } of RULES) {
+    if (docs) assert.ok(platforms.includes(`### ${/"(.+)"/.exec(docs)[1]}\n`), `${name}: ${docs}`);
+  }
+  const inert = KNOWN_CASES.find(({ known: name }) => name === 'ideallyInert packages');
+  const applies = ['10.9.0', '11.2.9', '11.3.0', '11.6.1', '11.6.2', '11.10.0'].map((version) => appliesTo(inert, version));
+  assert.deepEqual(applies, [false, false, true, true, false, false]);
+});
+
+test('a known difference stops only when the comparison finished without it', () => {
+  const ran = (status, ...names) => ({ status, steps: [{ known: names }] });
+  assert.equal(hasStopped({ known: 254 }, ran('identical')), true);
+  assert.equal(hasStopped({ known: 254 }, ran('identical', 254)), false);
+  assert.equal(hasStopped({ known: 254 }, ran('skipped')), false);
+  assert.equal(hasStopped({ known: 254, timing: true }, ran('identical')), false);
+  assert.equal(hasStopped({}, ran('identical')), false);
+});
+
+test('a replay counts only when it fails like the original', () => {
+  const ran = (status, ...kinds) => ({
+    status,
+    steps: [{ run: ['ci'], path: { status: 'done' }, differences: kinds.map((kind) => ({ kind, text: 'exit 1 -> 0' })) }],
+  });
+  const original = ran('different', 'exit', 'stdout');
+  assert.equal(failsLike(original, ran('different', 'exit')), true);
+  assert.equal(failsLike(original, ran('different', 'stderr')), false);
+  assert.equal(failsLike(original, ran('different', 'exit', 'stderr')), false);
+  assert.equal(failsLike(original, ran('identical')), false);
+});
+
+const failure = (signature, size) => ({
+  signature: [signature],
+  size,
+  step: 1,
+  path: { status: 'done' },
+  description: 'registry:\n  a@1.0.0 {}',
+  differences: [{ kind: 'exit', text: 'exit 1 -> 0', intermittent: false }],
+  differenceCount: 1,
+});
+const step = (status, exit = 0) => ({ run: ['ci'], exit, path: { status }, known: [], differences: [] });
+
+test('the summary counts Fast-Path installs by npm and step, and shows each kind once', () => {
+  const text = renderSummary([
+    { seed: 's-1', npm: '11.1.0', status: 'identical', steps: [step('done'), step('fallback'), step('fallback', 1)] },
+    { seed: 's-2', npm: '11.1.0', status: 'different', steps: [step('done')], failure: failure('x', 9) },
+    { seed: 's-3', npm: '11.1.0', status: 'different', steps: [step('done')], failure: failure('x', 5) },
+  ]);
+  assert.match(text, /3 projects: \*\*1 identical, 2 different, 0 skipped\*\*/);
+  assert.match(text, /did 3 of the 4 installs that succeed with plain npm \(75%\)/);
+  assert.match(text, /\| 11\.1\.0 \| cold ci \| 3 \| 3 \| 100% \|/);
+  assert.match(text, /\| 11\.1\.0 \| ci \| 1 \| 0 \| 0% \| fallback 1 \|/);
+  assert.match(text, /seed s-3, npm 11\.1\.0/);
+  assert.match(text, /--npm 11\.1\.0 --seed s-3/);
+  assert.match(text, /Same kind of difference: s-2\./);
+  assert.doesNotMatch(text, /seed s-2, npm/);
+
+  const fell = (reason, publicTarballs) => ({
+    seed: 's-4', npm: '11.1.0', status: 'identical', publicTarballs,
+    steps: [{ ...step('fallback'), path: { status: 'fallback', reason } }],
+  });
+  const stopped = { stopped: 254, signature: ['#254 no longer differs'], size: 1, description: 'registry:' };
+  const more = renderSummary([
+    fell('cache-miss', true), fell('cache-miss', false), fell('existing-tree', false),
+    { seed: 'known-254', npm: '11.1.0', known: 254, status: 'stopped', steps: [step('done')], failure: stopped },
+  ]);
+  assert.match(more, /\| cache-miss \| yes \| 1 \|/);
+  assert.match(more, /\| cache-miss \| \*\*no\*\* \| 1 \|/);
+  assert.match(more, /\| existing-tree \| yes \| 1 \|/);
+  assert.match(more, /did 0 of the 3 installs/, 'a known case does not count for the share');
+  assert.match(more, /Of these, 1 check a known difference\. \*\*1\*\* no longer differ\./);
+  assert.match(more, /known-254, npm 11\.1\.0: #254 no longer differs/);
+});
+
+test('one issue collects what the nights find', async () => {
+  let issue = null;
+  const calls = [];
+  const api = async (method, route, body) => {
+    calls.push(`${method} ${route.split('?')[0]}`);
+    if (method === 'GET') {
+      const pasted = { number: 1, user: { login: 'someone' }, body: '<!-- generated-parity-state [] -->' };
+      return issue ? [pasted, issue] : [pasted];
+    }
+    if (route === '/issues') issue = { number: 7, user: { login: 'github-actions[bot]' }, ...body };
+    if (method === 'PATCH') Object.assign(issue, body);
+    return issue;
+  };
+  const night = (...signatures) =>
+    signatures.map((name) => ({ seed: name, npm: '11.1.0', status: 'different', steps: [], failure: failure(name, 1) }));
+  assert.equal(await updateIssue([], 'url', api), 'no differences');
+  assert.equal(await updateIssue(night('a -->'), 'url', api), 'opened #7');
+  assert.equal(await updateIssue(night('a -->'), 'url', api), 'updated #7: 0 new kinds');
+  assert.equal(await updateIssue(night('b'), 'url', api), 'updated #7: 1 new kinds');
+  assert.equal(await updateIssue(night('a -->'), 'url', api), 'updated #7: 0 new kinds');
+  assert.equal(calls.filter((call) => call.endsWith('/comments')).length, 1);
+  const many = night(...Array.from({ length: 400 }, (_, i) => `kind ${i} ${'x'.repeat(100)}`));
+  await updateIssue(many, 'url', api);
+  assert.ok(issue.body.length < 65_536, `${issue.body.length}`);
+  assert.match(issue.body, /more kinds didn't fit/);
+});
+
+test('a case reads as a project a person can rebuild', () => {
+  const text = describeCase({
+    npmrc: { 'install-strategy': 'linked' },
+    publicTarballs: false,
+    packages: { a: { '1.0.0': { bin: 'cli.js', $bundled: { b: '1.0.0' }, $binMode: 0o644 } } },
+    files: { 'package.json': { name: 'project' } },
+    steps: [{ edits: [{ file: 'package.json', key: ['dependencies', 'a'], value: '^1.0.0' }, { remove: 'node_modules' }], run: ['install'] }],
+  });
+  assert.equal(
+    text,
+    [
+      'registry:',
+      '  a@1.0.0 {"bin":"cli.js"}  (tarball bundles b@1.0.0; bin files have mode 0644)',
+      'project:',
+      '  .npmrc install-strategy=linked',
+      '  package.json {"name":"project"}',
+      'steps, with the package-lock.json that plain `npm install` writes and no node_modules:',
+      '  1. set package.json dependencies > a to ^1.0.0, then delete node_modules, then npm install',
+    ].join('\n'),
+  );
+});

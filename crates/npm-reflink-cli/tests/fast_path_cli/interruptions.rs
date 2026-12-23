@@ -246,7 +246,7 @@ fn for_each_case<T: Sync>(cases: &[T], run: impl Fn(usize, &T) -> Option<String>
     );
 }
 
-const STEPS: [&str; 30] = [
+const STEPS: [&str; 31] = [
     "bin-link-staged",
     "bin-linked",
     "dot-entry-moved",
@@ -265,6 +265,7 @@ const STEPS: [&str; 30] = [
     "old-tree-removed",
     "old-trees-discarded",
     "package-materialized",
+    "parent-dir-created",
     "rollback-aside",
     "rollback-exchanged",
     "rollback-put-back",
@@ -288,7 +289,14 @@ fn expected_trees(f: &Fixture) -> [Trees; 2] {
     f.install(&updated, "ci");
     f.write_generation(&updated, &NEW);
     assert_eq!(f.install(&updated, "install")["status"], "done");
-    [installed(&fresh), installed(&updated)]
+    let expected = [installed(&fresh), installed(&updated)];
+    for trees in &expected {
+        assert!(
+            trees[0].contains_key("@skipped") && !trees[0].contains_key("@skipped/pkg"),
+            "npm 10 keeps the empty folder of a skipped package"
+        );
+    }
+    expected
 }
 
 #[test]

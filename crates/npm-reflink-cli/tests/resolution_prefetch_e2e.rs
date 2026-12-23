@@ -44,7 +44,8 @@ fn incompressible(len: usize) -> Vec<u8> {
 
 #[cfg(test)]
 fn tarball_path(name: &str, version: &str) -> String {
-    format!("/{name}/-/{name}-{version}.tgz")
+    let base = name.rsplit('/').next().unwrap();
+    format!("/{name}/-/{base}-{version}.tgz")
 }
 
 #[cfg(test)]
@@ -55,7 +56,7 @@ fn versions() -> Vec<Version> {
             "1.0.0",
             json!({
                 "dependencies": { "shared": "^1.0.0", "pinned": "^1.0.0", "big-blob": "^1.0.0" },
-                "optionalDependencies": { "plat-only": "^1.0.0" },
+                "optionalDependencies": { "plat-only": "^1.0.0", "@plat/libc": "^1.0.0" },
                 "peerDependencies": { "peer-x": "^1.0.0" },
             }),
         ),
@@ -70,6 +71,15 @@ fn versions() -> Vec<Version> {
             "1.0.0",
             json!({
                 "os": ["npm-reflink-nowhere"],
+                "dependencies": { "plat-helper": "^1.0.0" },
+            }),
+        ),
+        version(
+            "@plat/libc",
+            "1.0.0",
+            json!({
+                "os": ["linux"],
+                "libc": ["npm-reflink-nowhere"],
                 "dependencies": { "plat-helper": "^1.0.0" },
             }),
         ),
@@ -149,7 +159,10 @@ impl Fixture {
                 packument["dist-tags"]["latest"] = json!(v.version);
             }
             for (name, packument) in packuments {
-                routes.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());
+                routes.insert(
+                    format!("/{}", name.replace('/', "%2f")),
+                    serde_json::to_vec(&packument).unwrap(),
+                );
             }
             move |path: &str, _head: &str| {
                 seen.lock().unwrap().push(path.to_owned());
@@ -298,16 +311,11 @@ fn extract_counts(err: &str) -> (usize, usize, usize) {
     (number("hits="), number(" ("), number("misses="))
 }
 
-fn assert_plat_helper(requests: &[String], err: &str) -> usize {
+fn assert_plat_helper(project: &Path, requests: &[String], err: &str) {
     let helper = tarball_path("plat-helper", "1.0.0");
+    let installed = project.join("node_modules/plat-helper").exists();
     let fetched = requests.iter().filter(|path| **path == helper).count();
-    if !active_npm_marks_inert_optionals() {
-        assert!(fetched <= 1, "{requests:?}\n{err}");
-        fetched
-    } else {
-        assert_eq!(fetched, 0, "{requests:?}\n{err}");
-        0
-    }
+    assert_eq!(fetched, usize::from(installed), "{requests:?}\n{err}");
 }
 
 #[test]
@@ -336,26 +344,14 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     let err = stderr_str(&out);
     let requests = fx.take_requests();
 
-    assert_eq!(
-        lockfile(&vanilla),
-        lockfile(&hooked),
-        "lockfile differs\n{err}"
-    );
     assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
     let hidden = fs::read(vanilla.join("node_modules/.package-lock.json")).unwrap();
     let hooked_hidden = fs::read(hooked.join("node_modules/.package-lock.json")).unwrap();
-    assert_eq!(hidden, hooked_hidden, "Hidden Lockfile\n{err}");
-    let installed = serde_json::from_slice::<Value>(&hidden).unwrap()["packages"]
-        .as_object()
-        .unwrap()
-        .len();
+    assert_hidden_lockfiles_match_npm(&hidden, &hooked_hidden, &err);
+    let installed = installed_hidden_packages(&hidden).len();
     let adopted = format!("prefetch session: adopted {installed} nodes staged early");
     assert!(err.contains(&adopted), "{adopted}\n{err}");
-    assert_trees_match_npm(
-        &snapshot_tree(&vanilla.join("node_modules")),
-        &snapshot_tree(&hooked.join("node_modules")),
-        true,
-    );
+    assert_project_parity(&vanilla, &hooked, &[], "a cold store");
     assert!(err.contains("resolution prefetch: started"), "{err}");
     let wrapped = err
         .lines()
@@ -373,16 +369,14 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
     for (path, n) in counts(&requests) {
         assert_eq!(n, 1, "{path} requested {n} times: {requests:?}\n{err}");
     }
-    let helper = tarball_path("plat-helper", "1.0.0");
-    let mut expected: Vec<&String> = vanilla_requests.iter().filter(|p| **p != helper).collect();
-    let mut actual: Vec<&String> = requests.iter().filter(|p| **p != helper).collect();
+    let mut expected: Vec<&String> = vanilla_requests.iter().collect();
+    let mut actual: Vec<&String> = requests.iter().collect();
     expected.sort();
     expected.dedup();
     actual.sort();
     assert_eq!(actual, expected, "{err}");
     assert!(!requests.contains(&tarball_path("pinned", "1.2.0")));
     assert!(!requests.contains(&tarball_path("plat-only", "1.0.0")));
-    assert_plat_helper(&requests, &err);
 
     assert_eq!(extract_counts(&err), (0, 0, 0), "{err}");
     assert!(
@@ -402,7 +396,7 @@ fn resolution_prefetch_matches_npm_on_cold_warm_and_add_installs() {
         requests.iter().all(|p| !p.ends_with(".tgz")),
         "{requests:?}\n{err}"
     );
-    assert_eq!(lockfile(&hooked), lockfile(&second));
+    assert_project_parity(&vanilla, &second, &[], "a warm store");
     let (hits, prefetched, misses) = extract_counts(&err);
     assert_eq!((prefetched, misses), (0, 0), "{err}");
     assert!(
@@ -498,9 +492,9 @@ fn a_locked_install_on_npms_path_prefetches_every_pinned_tarball() {
         assert_eq!(n, 1, "{path} requested {n} times\n{err}");
     }
     assert!(!requests.contains(&tarball_path("plat-only", "1.0.0")));
-    let helper_misses = assert_plat_helper(&requests, &err);
+    assert_plat_helper(&hooked, &requests, &err);
     let (hits, prefetched, misses) = extract_counts(&err);
-    assert_eq!(misses, helper_misses, "{err}");
+    assert_eq!(misses, 0, "{err}");
     assert!(hits > 0 && prefetched == hits, "{err}");
     assert!(
         err.contains("(1 streamed)"),
@@ -599,7 +593,7 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
     );
     assert!(err.contains("tarballs finally"), "{err}");
     assert!(err.contains("(0 streamed)"), "{err}");
-    assert_plat_helper(&requests, &err);
+    assert_plat_helper(&hooked, &requests, &err);
     assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
     assert_eq!(extract_counts(&err), (0, 0, 0), "{err}");
 }
@@ -692,9 +686,9 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     assert_ok(&out, "hooked npm ci --allow-remote=none");
     let err = stderr_str(&out);
     let requests = fx.take_requests();
-    let helper_misses = assert_plat_helper(&requests, &err);
+    assert_plat_helper(&locked, &requests, &err);
     let (hits, prefetched, misses) = extract_counts(&err);
-    assert_eq!(misses, helper_misses, "{err}");
+    assert_eq!(misses, 0, "{err}");
     assert!(hits > 0 && prefetched == hits, "{err}");
 
     if !active_npm_defines_allow_remote() {

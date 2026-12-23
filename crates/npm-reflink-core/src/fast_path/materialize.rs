@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
@@ -12,6 +13,7 @@ use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind, node_modules_depth},
     fast_path::{
         git::unresolved_git_node,
+        in_place::CreatedDirs,
         materializer::PackageMaterializer,
         metadata_ops,
         options::MaterializeTimings,
@@ -26,15 +28,37 @@ use crate::{
 pub(crate) fn collect_top_nm_roots(plan: &Plan) -> BTreeSet<String> {
     let mut roots = BTreeSet::new();
     roots.insert("node_modules".to_owned());
-    for node in &plan.nodes {
-        if let Some(idx) = node.path.find("/node_modules/") {
-            let prefix = &node.path[..idx];
+    let skipped = plan.skipped_parent_dirs.iter().map(|dir| format!("{dir}/"));
+    for path in plan
+        .nodes
+        .iter()
+        .map(|node| Cow::from(node.path.as_str()))
+        .chain(skipped.map(Cow::from))
+    {
+        if let Some(idx) = path.find("/node_modules/") {
+            let prefix = &path[..idx];
             if !has_node_modules_component(prefix) {
                 roots.insert(format!("{prefix}/node_modules"));
             }
         }
     }
     roots
+}
+
+pub(crate) fn create_skipped_parent_dirs(
+    cwd: &Path,
+    plan: &Plan,
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+    umask: Umask,
+) -> Result<(), FastPathError> {
+    let mut created = CreatedDirs::kept();
+    for dir in &plan.skipped_parent_dirs {
+        created.ensure(
+            &resolve_planned_in_staged(cwd, staged_nm_roots, dir)?,
+            umask,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn root_first(nm_roots: &BTreeSet<String>) -> impl Iterator<Item = &String> {

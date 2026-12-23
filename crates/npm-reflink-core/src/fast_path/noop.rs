@@ -5,6 +5,7 @@ use crate::{
     eligibility::{Plan, PlannedNodeKind, node_modules_depth},
     fast_path::{
         HIDDEN_LOCKFILE_FORMAT_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
+        in_place::CreatedDirs,
         materializer::PackageMaterializer,
         options::{FastPathOptions, PhaseTimings, debug_log},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, lock_error_fallback},
@@ -17,6 +18,7 @@ use crate::{
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
             script_package_for_node,
         },
+        store_access::touch_file_now,
     },
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileRewrite, en_locale_cmp,
@@ -286,6 +288,21 @@ pub(crate) fn link_noop_bins(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn restore_skipped_parent_dirs(
+    cwd: &Path,
+    plan: &Plan,
+    umask: Umask,
+) -> Result<(), FastPathError> {
+    let mut created = CreatedDirs::kept();
+    for dir in &plan.skipped_parent_dirs {
+        created.ensure(&cwd.join(dir), umask)?;
+    }
+    if created.dirs.is_empty() {
+        return Ok(());
+    }
+    touch_file_now(&cwd.join(HIDDEN_LOCKFILE_REL))
 }
 
 #[allow(

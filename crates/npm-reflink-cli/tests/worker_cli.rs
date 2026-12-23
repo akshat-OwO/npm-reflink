@@ -319,7 +319,7 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
     let resp = worker
         .call(&json!({"id": "e", "op": "extract", "integrity": copied.to_sri(), "dest": dest}));
     assert_eq!(resp["hit"], true, "{resp}");
-    assert_trees_match_npm(&snapshot_tree(&src), &snapshot_tree(&dest), false);
+    assert_trees_match_npm(&snapshot_tree(&src), &snapshot_tree(&dest));
     let resp = worker.call(&json!({"id": "f", "op": "extract", "integrity": nested.to_sri(), "dest": tmp.path().join("project/node_modules/nested")}));
     assert_eq!(resp["hit"], false, "{resp}");
 

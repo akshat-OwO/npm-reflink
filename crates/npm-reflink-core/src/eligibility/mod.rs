@@ -12,6 +12,7 @@ mod lockfile_graph;
 mod lockfile_paths;
 mod lockfile_save;
 mod manifest_sync;
+mod optional_set;
 mod plan;
 mod platform;
 mod project_dir;
@@ -45,8 +46,8 @@ pub use install_options::{IncludeType, InstallCommand, InstallStrategy, OmitType
 use links::*;
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
-    LockfileGraph, RawEdge, build_lockfile_graph, edge_specs, is_top_node, parent_resolve_dir,
-    resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
+    LockfileGraph, MissingDependency, RawEdge, build_lockfile_graph, edge_specs, is_top_node,
+    parent_resolve_dir, resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{
@@ -54,6 +55,7 @@ pub(crate) use lockfile_paths::{
 };
 use lockfile_save::*;
 use manifest_sync::*;
+use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
     DerivedIntegrity, Eligibility, IntegrityFetch, LockfileSave, Plan, PlannedNode,

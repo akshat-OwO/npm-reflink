@@ -135,43 +135,33 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
   return loaded;
 }
 
-function postResolveTreeFacts(tree, { linked = false } = {}) {
-  const inert = [];
+function postResolveTreeFacts(tree, { linked = false, skipped: nodes = new Set() } = {}) {
+  const skipped = [...nodes].map((node) => node.location.replace(/\\/g, '/'));
+  if (!linked) {
+    return { skipped };
+  }
   const manifestIntegrity = {};
   const depOrder = {};
   const flaggedInstallScript = [];
-  const compareKeys = linked ? lockfileKeyCompare(tree) : null;
+  const compareKeys = lockfileKeyCompare(tree);
   for (const node of tree.inventory.values()) {
     if (node === tree || node.isProjectRoot) {
       continue;
     }
     const location = node.location.replace(/\\/g, '/');
-    if (node.inert) {
-      inert.push(location);
-    }
     const integrity = !node.isLink && node.package && node.package._integrity;
-    if (linked && typeof integrity === 'string' && integrity) {
+    if (typeof integrity === 'string' && integrity) {
       manifestIntegrity[location] = integrity;
     }
-    const order =
-      linked && !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
+    const order = !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
     if (order) {
       depOrder[location] = order;
     }
-    if (
-      linked &&
-      !node.isLink &&
-      !node.isWorkspace &&
-      node.package &&
-      node.package.hasInstallScript
-    ) {
+    if (!node.isLink && !node.isWorkspace && node.package && node.package.hasInstallScript) {
       flaggedInstallScript.push(location);
     }
   }
-  if (!linked) {
-    return { inert };
-  }
-  const facts = { manifestIntegrity, inert };
+  const facts = { manifestIntegrity, skipped };
   if (Object.keys(depOrder).length > 0) {
     facts.depOrder = depOrder;
   }

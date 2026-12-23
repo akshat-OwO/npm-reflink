@@ -237,6 +237,7 @@ function attachPrefetchTarballs(p) {
     sameRegistry,
     considerTarball,
     queueLockedTarballs,
+    queueTarball,
     running,
     queue,
     startTarball,

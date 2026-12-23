@@ -442,8 +442,8 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
 
         let after_root = snapshot_tree(&project.path().join("node_modules"));
         let after_ws = snapshot_tree(&project.path().join("packages/pkg-b/node_modules"));
-        assert_trees_match_npm(&before_root, &after_root, false);
-        assert_trees_match_npm(&before_ws, &after_ws, false);
+        assert_trees_match_npm(&before_root, &after_root);
+        assert_trees_match_npm(&before_ws, &after_ws);
     } else if require_npm_parity() {
         panic!("`npm` not found but NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1");
     }
