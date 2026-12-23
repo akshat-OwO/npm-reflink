@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use super::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -82,7 +84,7 @@ pub(super) fn skipped_while_unpacking<'a>(
     unsupported: &[&'a str],
     lookup: &mut dyn IntegrityLookup,
 ) -> (BTreeSet<&'a str>, UnpackSkips) {
-    let bundles = unlisted_bundles(inputs, lookup);
+    let bundles = unlisted_bundles(inputs, unsupported, lookup);
     if bundles.is_empty() {
         let skipped = unsupported
             .iter()
@@ -243,13 +245,24 @@ fn bundlers_by_depth<'a>(inputs: &UnpackInputs<'_, 'a>) -> BTreeMap<usize, Vec<&
 
 fn unlisted_bundles<'a>(
     inputs: &UnpackInputs<'_, 'a>,
+    unsupported: &[&'a str],
     lookup: &mut dyn IntegrityLookup,
 ) -> BTreeMap<&'a str, Bundle> {
+    let tied = OnceCell::new();
+    let is_tied_to_skipped = |loc: &str| {
+        tied.get_or_init(|| {
+            let edges = inputs.optional_sets.edges();
+            tied_by_required_edges(edges, inputs.workspace_paths, unsupported)
+        })
+        .contains(loc)
+    };
     bundlers(inputs)
         .filter_map(|(loc, entry)| {
-            let inside = || packages_inside(inputs.packages, loc).map(|(_, entry)| entry.in_bundle);
-            let is_listed = inside().any(|in_bundle| in_bundle);
-            if is_listed && inside().all(|in_bundle| in_bundle) {
+            let inside = || packages_inside(inputs.packages, loc);
+            let is_listed = inside().any(|(_, entry)| entry.in_bundle);
+            let may_replace_tied =
+                || inside().any(|(loc, entry)| !entry.in_bundle && is_tied_to_skipped(loc));
+            if is_listed && !may_replace_tied() {
                 return None;
             }
             let bundle = read_bundle(inputs, lookup, loc, entry);
