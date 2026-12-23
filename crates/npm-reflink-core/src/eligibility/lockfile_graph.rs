@@ -197,6 +197,13 @@ pub(super) fn set_dep_candidate(candidate: &mut String, parent: &str, dep_name: 
     candidate.push_str(dep_name);
 }
 
+pub(super) fn outer_link_target<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    entry: &LockfilePackage<'_>,
+) -> Option<&'a str> {
+    resolve_link_target(packages, entry).filter(|target| !is_inside_node_modules(target))
+}
+
 pub(crate) fn resolve_link_target<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     entry: &LockfilePackage<'_>,

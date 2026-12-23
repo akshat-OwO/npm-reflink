@@ -483,7 +483,7 @@ impl<'t> UnpackedTree<'t> {
             if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str())
                 && !self.replaced.contains(loc.as_ref())
             {
-                return resolve_link_target(self.packages, entry).or(Some(loc.as_ref()));
+                return outer_link_target(self.packages, entry).or(Some(loc));
             }
             if parent.is_empty() {
                 return None;
