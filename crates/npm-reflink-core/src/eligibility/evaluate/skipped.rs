@@ -218,9 +218,13 @@ pub(super) fn forgets_skipped(
     inputs: &SkipInputs<'_, '_>,
     skipped: &BTreeSet<&str>,
 ) -> bool {
-    !skipped.is_empty()
-        && inputs.optional_sets.rule().skips_while_unpacking()
-        && !config.lists_skipped_packages()
+    let (edges_out, _) = inputs.optional_sets.edges();
+    let needs_a_kept_package = |loc: &&str| {
+        let targets = edges_out.get(loc).into_iter().flatten();
+        targets.into_iter().any(|(to, _)| !skipped.contains(to))
+    };
+    skipped.iter().any(needs_a_kept_package)
+        && !(inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages())
 }
 
 pub(super) fn left_out_in_tree(

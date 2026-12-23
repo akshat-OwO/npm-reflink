@@ -19,21 +19,17 @@ impl Plan {
     fn bundle_flags_differ(&self, installed: &Packages<'_>) -> bool {
         !self.recomputed.changed_by_loading.is_empty()
             || self.keeps_bundles(&NONE_REPLACED)
-                && self.nodes.iter().any(|node| {
-                    let Some(entry) = installed.get(node.path.as_str()) else {
-                        return true;
-                    };
-                    let recorded = DepFlags::of_entry(entry);
-                    if self.recomputed.forgets_skipped
-                        && (recorded.optional || recorded.dev_optional)
-                    {
-                        return true;
-                    }
-                    match self.recomputed.flags.get(&node.path) {
-                        Some(planned) => !planned.saves_like(recorded),
-                        None => !DepFlags::of_planned(node).saves_like(recorded),
-                    }
-                })
+                && (self.recomputed.forgets_skipped
+                    || self.nodes.iter().any(|node| {
+                        let Some(entry) = installed.get(node.path.as_str()) else {
+                            return true;
+                        };
+                        let recorded = DepFlags::of_entry(entry);
+                        match self.recomputed.flags.get(&node.path) {
+                            Some(planned) => !planned.saves_like(recorded),
+                            None => !DepFlags::of_planned(node).saves_like(recorded),
+                        }
+                    }))
     }
 
     fn bundled_nodes(&self) -> impl Iterator<Item = &PlannedNode> {
