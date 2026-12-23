@@ -95,6 +95,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         .map(|(idx, node)| (node.path.clone(), idx))
         .collect();
     let mut bundled: Vec<PlannedNode> = Vec::new();
+    plan.recomputed.flags.extend(replanned.recomputed.flags);
     for node in replanned.nodes {
         if let Some(existing) = index
             .get(&node.path)

@@ -1,0 +1,95 @@
+use super::*;
+
+#[test]
+fn reading_a_bundle_reports_a_change_only_when_npm_writes_one() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { postResolveReadBundles } = require(process.argv[1]);
+const arborist = path.dirname(
+  require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] }),
+);
+const Shrinkwrap = require(path.join(arborist, 'lib', 'shrinkwrap.js'));
+
+const FLAGS = ['extraneous', 'dev', 'optional', 'devOptional', 'peer'];
+const LOCATION = 'node_modules/bundler/node_modules/inner';
+const tarball = {
+  resolved: 'https://registry.npmjs.org/inner/-/inner-1.0.0.tgz',
+  integrity: 'sha512-AAAA',
+};
+const states = [];
+for (let bits = 0; bits < 2 ** FLAGS.length; bits++) {
+  const flags = Object.fromEntries(FLAGS.map((flag, i) => [flag, Boolean(bits & (1 << i))]));
+  states.push(flags, { ...flags, ...tarball });
+}
+const read = (before, { installed = {}, placed = [], bundleFlags, calcDepFlags }) => {
+  const inner = {
+    ...{ resolved: null, integrity: null, ...before },
+    location: LOCATION,
+    path: `/p/${LOCATION}`,
+    realpath: `/p/${LOCATION}`,
+    name: 'inner',
+    packageName: 'inner',
+    package: { version: '1.0.0' },
+    inBundle: true,
+    children: new Map(),
+  };
+  const bundler = { location: 'node_modules/bundler', children: new Map([['inner', inner]]) };
+  const written = () => JSON.stringify(Shrinkwrap.metaFromNode(inner, '/p'));
+  const was = written();
+  const reported = postResolveReadBundles({
+    bundlers: [bundler],
+    result: { diff: { added: placed, changed: [] }, bundleFlags },
+    installed,
+    calcDepFlags,
+  });
+  return { reported, differs: written() !== was, inner };
+};
+
+let kept = 0;
+for (const before of states) {
+  for (const after of states) {
+    const what = `${JSON.stringify(before)} -> ${JSON.stringify(after)}`;
+    const installed = { [LOCATION]: after };
+    const unchanged = read(before, { installed });
+    assert.equal(unchanged.reported, unchanged.differs, `installed ${what}`);
+    kept += unchanged.reported ? 0 : 1;
+    const { resolved, integrity, ...flags } = after;
+    const computed = read(before, { installed, bundleFlags: { [LOCATION]: flags } });
+    assert.equal(computed.reported, computed.differs, `computed ${what}`);
+    const placed = read(before, {
+      placed: ['node_modules/bundler'],
+      calcDepFlags: (bundler) => Object.assign(bundler.children.get('inner'), flags),
+    });
+    assert.equal(placed.reported, placed.differs, `placed ${what}`);
+  }
+}
+assert.ok(kept > states.length, 'states that differ only in what npm leaves out');
+
+const skipped = { dev: true, optional: true };
+const { reported, inner } = read(skipped, { installed: { [LOCATION]: skipped } });
+assert.deepEqual([reported, inner.devOptional], [false, true]);
+"#;
+
+    if !assert_npm_available() {
+        return;
+    }
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        assert!(
+            !require_npm_parity(),
+            "could not resolve the active npm directory"
+        );
+        return;
+    };
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .arg(&npm_dir)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "bundled entries test failed: {}",
+        stderr_str(&out),
+    );
+}

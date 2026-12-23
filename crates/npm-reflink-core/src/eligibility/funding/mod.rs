@@ -2,7 +2,7 @@
 mod tests;
 
 use super::*;
-use crate::{hidden_lockfile::en_locale_cmp, lockfile::FundingSources};
+use crate::lockfile::FundingSources;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundingCount {
@@ -42,50 +42,6 @@ struct FundingNode<'a> {
     absent: bool,
 }
 
-struct DeclaredDependencies<'a> {
-    peer: &'a DependencyMap<'a>,
-    peer_meta: &'a BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
-    prod: &'a DependencyMap<'a>,
-    optional: &'a DependencyMap<'a>,
-    dev: Option<&'a DependencyMap<'a>>,
-    legacy_peer_deps: bool,
-}
-
-impl<'a> DeclaredDependencies<'a> {
-    fn in_edge_order(self) -> impl Iterator<Item = &'a str> {
-        let Self {
-            peer,
-            peer_meta,
-            prod,
-            optional,
-            dev,
-            legacy_peer_deps,
-        } = self;
-        let in_dev = move |name: &str| dev.is_some_and(|dev| dev.contains_key(name));
-        let in_optional = move |name: &str| optional.contains_key(name) || in_dev(name);
-        let in_prod = move |name: &str| prod.contains_key(name) || in_optional(name);
-        let peers = move |wants_optional: bool| {
-            peer.names_as_written().filter(move |name| {
-                !legacy_peer_deps
-                    && !in_prod(name)
-                    && peer_meta.get(*name).is_some_and(|meta| meta.optional) == wants_optional
-            })
-        };
-        peers(false)
-            .chain(peers(true))
-            .chain(
-                prod.names_as_written()
-                    .filter(move |name| !in_optional(name)),
-            )
-            .chain(
-                optional
-                    .names_as_written()
-                    .filter(move |name| !in_dev(name)),
-            )
-            .chain(dev.into_iter().flat_map(DependencyMap::names_as_written))
-    }
-}
-
 impl<'a> FundingTree<'a> {
     pub(super) fn count(&self, is_absent: impl Fn(&str) -> bool) -> FundingCount {
         let nodes: Vec<FundingNode<'a>> = self
@@ -114,7 +70,7 @@ impl<'a> FundingTree<'a> {
         let mut stack = vec![root];
         while let Some(from) = stack.pop() {
             let workspaces = if from == root {
-                self.workspace_names_in_npm_order()
+                workspace_names_in_npm_order(self.manifests, self.workspace_paths)
             } else {
                 Vec::new()
             };
@@ -140,46 +96,9 @@ impl<'a> FundingTree<'a> {
     fn declared(&self, node: &FundingNode<'a>) -> DeclaredDependencies<'a> {
         let legacy_peer_deps = self.legacy_peer_deps;
         match node.manifest {
-            Some(manifest) => DeclaredDependencies {
-                peer: &manifest.peer_dependencies,
-                peer_meta: &manifest.peer_dependencies_meta,
-                prod: &manifest.dependencies,
-                optional: &manifest.optional_dependencies,
-                dev: Some(&manifest.dev_dependencies),
-                legacy_peer_deps,
-            },
-            None => DeclaredDependencies {
-                peer: &node.entry.peer_dependencies,
-                peer_meta: &node.entry.peer_dependencies_meta,
-                prod: &node.entry.dependencies,
-                optional: &node.entry.optional_dependencies,
-                dev: node.is_top.then_some(&node.entry.dev_dependencies),
-                legacy_peer_deps,
-            },
+            Some(manifest) => DeclaredDependencies::of_manifest(manifest, legacy_peer_deps),
+            None => DeclaredDependencies::of_entry(node.entry, node.is_top, legacy_peer_deps),
         }
-    }
-
-    fn workspace_names_in_npm_order(&self) -> Vec<&'a str> {
-        let mut unordered: Vec<(&str, &str)> = self
-            .manifests
-            .workspaces
-            .iter()
-            .filter(|(location, _)| self.workspace_paths.contains(location.as_str()))
-            .map(|(location, manifest)| {
-                let name = manifest.name.as_deref();
-                (
-                    location.as_str(),
-                    name.unwrap_or_else(|| location_folder_name(location)),
-                )
-            })
-            .collect();
-        unordered.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
-        if let Some(field) = &self.manifests.root.workspaces {
-            let raw: Vec<&str> = field.patterns().iter().map(Cow::as_ref).collect();
-            let patterns = parse_workspace_patterns(&raw);
-            unordered.sort_by_cached_key(|(location, _)| patterns.first_match(location));
-        }
-        unordered.into_iter().map(|(_, name)| name).collect()
     }
 }
 
@@ -202,7 +121,9 @@ impl<'a> FundingNode<'a> {
 
     fn funding(&self) -> &'a FundingSources {
         self.manifest
-            .map_or(&self.entry.funding, |manifest| &manifest.funding)
+            .map_or(&self.entry.funding.sources, |manifest| {
+                &manifest.funding.sources
+            })
     }
 }
 

@@ -79,28 +79,13 @@ fn npm_ci_takes_the_dependency_flags_npm_computes_from_npm_11_11_1() {
     );
 
     let (_d, rt) = npm_runtime_with_version("12.2.3");
-    let ev = evaluate_dir_with_integrity_dirs(
-        dir.path(),
-        None,
-        &owned_args(&["install"]),
-        linux_glibc(),
-        &empty_env(),
-        None,
-        Some(&rt),
-        &IntegrityDirs::default(),
-    );
-    assert!(
-        matches!(
-            ev.decision,
-            Eligibility::Ineligible(IneligibleReason::DependencyFlags { .. })
-        ) && ev.resolvable
-    );
-    let dirs = IntegrityDirs {
-        resolved_lockfile: Some(Arc::from(text.as_str())),
-        ..IntegrityDirs::default()
-    };
-    assert!(
-        evaluate_dir_with_integrity_dirs(
+    for resolved_lockfile in [None, Some(Arc::from(text.as_str()))] {
+        let resolved = resolved_lockfile.is_some();
+        let dirs = IntegrityDirs {
+            resolved_lockfile,
+            ..IntegrityDirs::default()
+        };
+        let ev = evaluate_dir_with_integrity_dirs(
             dir.path(),
             None,
             &owned_args(&["install"]),
@@ -108,11 +93,23 @@ fn npm_ci_takes_the_dependency_flags_npm_computes_from_npm_11_11_1() {
             &empty_env(),
             None,
             Some(&rt),
-            &dirs
-        )
-        .decision
-        .is_eligible()
-    );
+            &dirs,
+        );
+        let Eligibility::Eligible(plan) = ev.decision else {
+            panic!("{:?}", ev.decision)
+        };
+        if resolved {
+            assert!(plan.lockfile_save.is_none());
+            continue;
+        }
+        let saved = j(&plan.lockfile_save.as_ref().unwrap().contents);
+        let mut expected = j(&text);
+        for loc in DEV_BY_NPM {
+            expected["packages"][loc]["dev"] = json!(true);
+        }
+        assert_eq!(saved, expected);
+        assert_eq!(plan.noop_lockfile_save, plan.lockfile_save);
+    }
 }
 
 #[test]
@@ -146,11 +143,9 @@ fn an_invalid_workspace_edge_sends_the_install_to_npm() {
     ] {
         let d = TempDir::new().unwrap();
         write_dev_flag_project(d.path(), "^2.0.0", json!({"overrides": j(overrides)}));
-        assert!(eval_with_npm(d.path(), "12.2.3", &["ci"]).is_eligible());
-        assert!(matches!(
-            eval_with_npm(d.path(), "12.2.3", &["install"]),
-            Eligibility::Ineligible(IneligibleReason::DependencyFlags { .. })
-        ));
+        for command in ["ci", "install"] {
+            assert!(eval_with_npm(d.path(), "12.2.3", &[command]).is_eligible());
+        }
     }
 
     for overrides in [

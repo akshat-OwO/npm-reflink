@@ -1,4 +1,5 @@
 use super::*;
+use crate::ideal_tree::FlagWalk;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpmConfig {
@@ -289,6 +290,45 @@ impl NpmConfig {
         match known {
             Some(rule) => vec![rule],
             None => vec![PeerOptionalRule::Ignored, PeerOptionalRule::Counts],
+        }
+    }
+
+    fn version(&self) -> Option<(u32, u32, u32)> {
+        self.npm_version.as_deref().and_then(parse_npm_semver_str)
+    }
+
+    pub(crate) fn knows_npm_version(&self) -> bool {
+        self.version().is_some()
+    }
+
+    pub(crate) fn flag_walk(&self) -> FlagWalk {
+        let version = self.version();
+        if let Some(version) = version
+            && !((11, 0, 0)..(11, 6, 3)).contains(&version)
+        {
+            return flag_walk_of(version);
+        }
+        self.runtime_probe()
+            .and_then(|runtime| runtime.flag_walk())
+            .or_else(|| version.map(flag_walk_of))
+            .unwrap_or(FlagWalk::Queue)
+    }
+
+    pub(crate) fn ci_recalculates_flags(&self) -> Option<bool> {
+        match (self.ci_prunes_extraneous, self.npm_major) {
+            (None, Some(major)) if major != 11 => Some(major > 11),
+            _ => self.ci_prunes_extraneous(),
+        }
+    }
+
+    pub(crate) fn records_libc(&self) -> bool {
+        match self.npm_major {
+            Some(major) if major != 11 => major > 11,
+            _ => self
+                .runtime_probe()
+                .and_then(|runtime| runtime.records_libc())
+                .or_else(|| self.version().map(|version| version >= (11, 11, 0)))
+                .unwrap_or(true),
         }
     }
 

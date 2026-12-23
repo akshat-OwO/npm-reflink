@@ -25,6 +25,7 @@ pub struct Reconcile {
     pub rewritten: BTreeSet<String>,
     pub removed_uncounted: BTreeSet<String>,
     pub changed_then_removed: BTreeSet<String>,
+    pub installed_bundles_differ: bool,
 }
 
 impl Reconcile {
@@ -135,7 +136,10 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         .iter()
         .map(String::as_str)
         .collect();
-    let mut delta = Reconcile::default();
+    let mut delta = Reconcile {
+        installed_bundles_differ: plan.installed_bundles_differ(old),
+        ..Reconcile::default()
+    };
     for (loc, entry) in old {
         let loc = loc.as_ref();
         if desired.contains_key(loc) || workspace_targets.contains(loc) || orphans.contains(loc) {

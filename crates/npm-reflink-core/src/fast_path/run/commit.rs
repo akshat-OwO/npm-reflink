@@ -236,6 +236,7 @@ pub(super) fn finish(
     });
     let diff = opts.post_resolve().then(|| ResultDiff {
         added: counted.clone().map(|node| node.path.clone()).collect(),
+        gyp: plan.recomputed.gyp.iter().cloned().collect(),
         ..ResultDiff::default()
     });
     let added = counted.count();

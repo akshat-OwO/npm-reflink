@@ -30,7 +30,7 @@ const PKG_META_KEYS: [&str; 17] = [
     "workspaces",
 ];
 
-pub(super) fn js_truthy(val: &Value) -> bool {
+pub(crate) fn js_truthy(val: &Value) -> bool {
     match val {
         Value::Null => false,
         Value::Bool(b) => *b,
