@@ -267,6 +267,38 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         "optional": true,
         "os": ["npm-reflink-nowhere"],
     });
+    let bundler_beside_nowhere = serde_json::json!({
+        "dependencies": { "copy": "1.0.0" },
+        "optionalDependencies": { "beside": "1.0.0" },
+        "bundleDependencies": ["copy"],
+    });
+    let plain = serde_json::json!({});
+    let needs_beside = serde_json::json!({ "optionalDependencies": { "beside": "1.0.0" } });
+    let beside = serde_json::json!({
+        "version": "1.0.0",
+        "resolved": "https://registry.npmjs.org/beside/-/beside-1.0.0.tgz",
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+        "optional": true,
+        "os": ["npm-reflink-nowhere"],
+        "dependencies": { "below": "1.0.0" },
+    });
+    let nested_bundler = serde_json::json!({
+        "dependencies": { "bud": "1.0.0" },
+        "bundleDependencies": ["bud"],
+    });
+    let inside_beside = |fields: serde_json::Value| {
+        let mut entry = beside.clone();
+        entry.as_object_mut().unwrap().remove("os");
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        entry
+    };
+    let omitted_peer = inside_beside(serde_json::json!({ "peer": true }));
+    let inside_peer = inside_beside(serde_json::json!({}));
+    let unfit =
+        inside_beside(serde_json::json!({ "optional": false, "os": ["npm-reflink-nowhere"] }));
 
     let cases = [
         (
@@ -276,7 +308,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("copy", &nowhere, vec![]),
                 ("elsewhere", &elsewhere, vec![]),
             ],
-            None,
+            vec![],
             Some(vec![
                 "bundler",
                 "bundler/node_modules",
@@ -292,7 +324,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("copy", &nowhere, vec![]),
                 ("elsewhere", &elsewhere, vec![]),
             ],
-            None,
+            vec![],
             Some(vec![]),
         ),
         (
@@ -301,7 +333,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("bundler", &optional_bundler, vec![("copy", &needs_leaf)]),
                 ("leaf", &nowhere, vec![]),
             ],
-            None,
+            vec![],
             Some(vec![
                 "bundler",
                 "bundler/node_modules",
@@ -314,7 +346,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("bundler", &bundler, vec![("copy", &needs_leaf)]),
                 ("leaf", &nowhere, vec![]),
             ],
-            None,
+            vec![],
             None,
         ),
         (
@@ -324,13 +356,13 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 &bundler,
                 vec![("copy", &needs_bundler), ("leaf", &nowhere)],
             )],
-            None,
+            vec![],
             None,
         ),
         (
             "the lockfile lists the copy",
             vec![("bundler", &bundler, vec![("copy", &nowhere)])],
-            Some(("node_modules/bundler/node_modules/copy", &bundled_nowhere)),
+            vec![("node_modules/bundler/node_modules/copy", &bundled_nowhere)],
             Some(vec![
                 "bundler",
                 "bundler/node_modules",
@@ -338,6 +370,127 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 "bundler/node_modules/copy/package.json",
                 "bundler/package.json",
             ]),
+        ),
+        (
+            "the copy needs a skipped package beside it",
+            vec![
+                (
+                    "bundler",
+                    &bundler_beside_nowhere,
+                    vec![("copy", &needs_beside)],
+                ),
+                ("below", &plain, vec![]),
+            ],
+            vec![("node_modules/bundler/node_modules/beside", &beside)],
+            Some(vec![
+                "below",
+                "below/package.json",
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/beside",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "the copy does not need the skipped package beside it",
+            vec![
+                ("bundler", &bundler_beside_nowhere, vec![("copy", &plain)]),
+                ("below", &plain, vec![]),
+            ],
+            vec![("node_modules/bundler/node_modules/beside", &beside)],
+            Some(vec![
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "a package inside the skipped one has a bundle",
+            vec![
+                (
+                    "bundler",
+                    &bundler_beside_nowhere,
+                    vec![("copy", &needs_beside)],
+                ),
+                (
+                    "bundler/node_modules/beside/node_modules/nested",
+                    &nested_bundler,
+                    vec![("bud", &plain)],
+                ),
+                ("below", &plain, vec![]),
+            ],
+            vec![("node_modules/bundler/node_modules/beside", &beside)],
+            Some(vec![
+                "below",
+                "below/package.json",
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/beside",
+                "bundler/node_modules/beside/node_modules",
+                "bundler/node_modules/beside/node_modules/nested",
+                "bundler/node_modules/beside/node_modules/nested/node_modules",
+                "bundler/node_modules/beside/node_modules/nested/node_modules/bud",
+                "bundler/node_modules/beside/node_modules/nested/node_modules/bud/package.json",
+                "bundler/node_modules/beside/node_modules/nested/package.json",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "a package inside the skipped one is an omitted peer",
+            vec![
+                (
+                    "bundler",
+                    &bundler_beside_nowhere,
+                    vec![("copy", &needs_beside)],
+                ),
+                ("below", &plain, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/beside", &beside),
+                (
+                    "node_modules/bundler/node_modules/beside/node_modules/peer",
+                    &omitted_peer,
+                ),
+                (
+                    "node_modules/bundler/node_modules/beside/node_modules/peer/node_modules/unflagged",
+                    &inside_peer,
+                ),
+            ],
+            Some(vec![
+                "below",
+                "below/package.json",
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/beside",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "npm rejects a package inside the skipped one",
+            vec![
+                (
+                    "bundler",
+                    &bundler_beside_nowhere,
+                    vec![("copy", &needs_beside)],
+                ),
+                ("below", &plain, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/beside", &beside),
+                (
+                    "node_modules/bundler/node_modules/beside/node_modules/unfit",
+                    &unfit,
+                ),
+            ],
+            None,
         ),
     ];
     let runs = cases
@@ -356,8 +509,8 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         };
         let mut root = serde_json::json!({ "name": "bundles", "version": "1.0.0" });
         let mut entries = serde_json::json!({});
-        for (name, fields, copies) in packages {
-            let name = *name;
+        for (folder, fields, copies) in packages {
+            let name = folder.rsplit('/').next().unwrap();
             let own = manifest(name, fields);
             let copies: Vec<_> = copies
                 .iter()
@@ -387,7 +540,13 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             if !is_required {
                 entry["optional"] = true.into();
             }
-            entries[format!("node_modules/{name}")] = entry;
+            entries[format!("node_modules/{folder}")] = entry;
+            let needed_by_listed = listed
+                .iter()
+                .any(|(_, entry)| entry["dependencies"].get(name).is_some());
+            if needed_by_listed || *folder != name {
+                continue;
+            }
             let field = if is_required {
                 "dependencies"
             } else {
@@ -395,22 +554,19 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             };
             root[field][name] = "1.0.0".into();
         }
-        if let Some((location, entry)) = listed {
-            entries[*location] = (*entry).clone();
-        }
         write_json_file(&project.path().join("package.json"), &root);
         entries[""] = root;
-        write_json_file(
-            &project.path().join("package-lock.json"),
-            &serde_json::json!({
-                "name": "bundles",
-                "version": "1.0.0",
-                "lockfileVersion": 3,
-                "requires": true,
-                "packages": entries,
-            }),
-        );
-        for store in ["an empty store", "a warm store"] {
+        let run = |entries: &serde_json::Value| {
+            write_json_file(
+                &project.path().join("package-lock.json"),
+                &serde_json::json!({
+                    "name": "bundles",
+                    "version": "1.0.0",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": entries,
+                }),
+            );
             let opts = FastPathOptions {
                 npm_major: Some(10),
                 ..test_fast_path_opts(
@@ -419,10 +575,26 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                     fake_install.path(),
                     store_dir.path(),
                     cache_dir.path(),
-                    &["ci", "--no-audit"],
+                    &["ci", "--no-audit", "--omit=peer"],
                 )
             };
-            let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+            run_fast_path(&opts, &Materializer::new()).unwrap()
+        };
+        for (location, entry) in listed {
+            entries[*location] = (*entry).clone();
+        }
+        let mut accepted_entries = entries.clone();
+        for entry in accepted_entries.as_object_mut().unwrap().values_mut() {
+            if entry["optional"] == false {
+                entry.as_object_mut().unwrap().remove("os");
+            }
+        }
+        for store in ["an empty store", "a warm store"] {
+            if installed.is_none() && store == "a warm store" {
+                run(&accepted_entries);
+                let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
+            }
+            let result = run(&entries);
             let Some(installed) = installed else {
                 assert_eq!(
                     result.status,
