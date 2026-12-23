@@ -75,18 +75,22 @@ impl<'w, 'g, 'a: 'g> DepthWalk<'w, 'g, 'a> {
         }
     }
 
-    fn step(&mut self, node: usize) -> Vec<RawEdge<'g>> {
-        self.flags[node].extraneous = false;
-        for flag in [
-            Flag::Extraneous,
-            Flag::Dev,
-            Flag::Peer,
-            Flag::DevOptional,
-            Flag::Optional,
-        ] {
-            self.unset_parents(node, flag);
-        }
-        if self.graph.entries[node].link {
+    fn step(&mut self, mut node: usize) -> Vec<RawEdge<'g>> {
+        let mut passed_links = BTreeSet::new();
+        loop {
+            self.flags[node].extraneous = false;
+            for flag in [
+                Flag::Extraneous,
+                Flag::Dev,
+                Flag::Peer,
+                Flag::DevOptional,
+                Flag::Optional,
+            ] {
+                self.unset_parents(node, flag);
+            }
+            if !self.graph.entries[node].link {
+                break;
+            }
             let Some(target) = self.graph.link_target(node) else {
                 return Vec::new();
             };
@@ -94,7 +98,10 @@ impl<'w, 'g, 'a: 'g> DepthWalk<'w, 'g, 'a> {
                 extraneous: self.flags[target].extraneous,
                 ..self.flags[node]
             };
-            return self.step(target);
+            if self.graph.entries[target].link && !passed_links.insert(target) {
+                return Vec::new();
+            }
+            node = target;
         }
         let edges = self.edges_in_order(node);
         for edge in &edges {

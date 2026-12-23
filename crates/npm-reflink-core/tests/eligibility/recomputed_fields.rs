@@ -282,6 +282,81 @@ fn npm_ci_recomputes_flags_when_the_lockfile_reads_the_root_differently() {
     }
 }
 
+#[test]
+fn links_that_never_reach_a_package_are_left_to_npm() {
+    const A: &str = "node_modules/a";
+    const B: &str = "node_modules/b";
+    const C: &str = "node_modules/c";
+    const W: &str = "packages/w";
+    let link = |to: &str| json!({"resolved": to, "link": true});
+    let needs_a = || root_with(json!({"dependencies": {"a": "file:node_modules/a"}}));
+    let workspace = || root_with(json!({"workspaces": ["packages/*"]}));
+    for (root, packages) in [
+        (needs_a(), json!({A: link(A)})),
+        (needs_a(), json!({A: link(B), B: link(A)})),
+        (needs_a(), json!({A: link(B), B: link(C), C: link(B)})),
+        (workspace(), json!({"node_modules/w": link(W), W: link(W)})),
+    ] {
+        let project = Project::new(root, packages);
+        write_json(
+            &project.dir.path().join("packages/w/package.json"),
+            &json!({"name": "w", "version": "1.0.0"}),
+        );
+        for npm in ["10.8.0", NPM_10, "11.6.2", "11.6.3", NPM_12] {
+            for command in ["install", "ci"] {
+                let decision = eval_with_npm(project.dir.path(), npm, &[command]);
+                assert!(
+                    matches!(
+                        decision,
+                        Eligibility::Ineligible(
+                            IneligibleReason::NonWorkspaceLink { .. }
+                                | IneligibleReason::WorkspaceOutOfSync { .. }
+                        )
+                    ),
+                    "npm {npm} {command} {}: {decision:?}",
+                    project.lock["packages"]
+                );
+                let (_npm, runtime) = npm_runtime_with_version(npm);
+                let reasons = eval_all(project.dir.path(), &[command], Some(&runtime));
+                assert!(!reasons.is_empty(), "npm {npm} {command}");
+            }
+        }
+    }
+}
+
+#[test]
+fn long_and_deep_dependency_chains_fit_on_the_stack() {
+    let depends_on = |name: String| json!({"dependencies": {name: "1.0.0"}});
+    let mut packages = serde_json::Map::new();
+    let mut nested = "node_modules/n0".to_owned();
+    for i in 0..10_000 {
+        let name = format!("p{i}");
+        let entry = reg_entry_extra(&name, "1.0.0", depends_on(format!("p{}", i + 1)));
+        packages.insert(format!("node_modules/{name}"), entry);
+    }
+    packages.insert(
+        "node_modules/p10000".to_owned(),
+        reg_entry_extra("p10000", "1.0.0", json!({})),
+    );
+    for i in 0..300 {
+        let entry = reg_entry_extra(&format!("n{i}"), "1.0.0", depends_on(format!("n{}", i + 1)));
+        packages.insert(nested.clone(), entry);
+        nested = format!("{nested}/node_modules/n{}", i + 1);
+    }
+    packages.insert(nested, reg_entry_extra("n300", "1.0.0", json!({})));
+    let project = Project::new(
+        root_with(json!({"dependencies": {"n0": "1.0.0", "p0": "1.0.0"}})),
+        Value::Object(packages),
+    );
+    for npm in [NPM_10, NPM_12] {
+        assert_eq!(
+            project.plan(npm, &["install"]).lockfile_save,
+            None,
+            "npm {npm}"
+        );
+    }
+}
+
 fn bundling_project(section: &str, host_flags: Value, child: Value) -> Project {
     let mut host = reg_entry_extra(
         "host",
