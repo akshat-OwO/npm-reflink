@@ -39,6 +39,7 @@ function patchRunScript(x) {
       continue;
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
+      await x.buildsSaved;
       let packageIsolation = null;
       try {
         const cfg = npmConfig && npmConfig.config;

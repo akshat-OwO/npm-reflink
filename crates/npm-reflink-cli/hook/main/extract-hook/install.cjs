@@ -81,6 +81,7 @@ function installExtractHook(
   x.client = null;
   x.projectMutablePromise = null;
   x.activeBuild = null;
+  x.buildsSaved = null;
 
   const isolatedPrefixes = new Map();
   function isolateTreeOnce(prefix, opts) {

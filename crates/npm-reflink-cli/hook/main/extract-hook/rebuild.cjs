@@ -31,6 +31,7 @@ function patchArboristRebuild(x) {
   if (typeof originalRebuild !== 'function' || originalRebuild.npmReflinkRebuildHook) {
     return;
   }
+  const savesDuringReify = saveBuildsDuringReify(x, proto);
   let gate;
   let normalizeBin;
   const ctx = {
@@ -119,17 +120,45 @@ function patchArboristRebuild(x) {
       }
     };
     x.activeBuild = session;
+    let saving = false;
     try {
       await quietly('restore', () => session.serve());
       const result = await originalRebuild.call(this, args);
-      await quietly('save', () => session.save());
+      x.buildsSaved = quietly('save', () => session.save()).then(() => session.report());
+      saving = true;
       session.checkHits();
+      if (!savesDuringReify) {
+        await x.buildsSaved;
+      }
       return result;
     } finally {
       x.activeBuild = null;
-      session.report();
+      if (!saving) {
+        session.report();
+      }
     }
   };
   wrappedRebuild.npmReflinkRebuildHook = true;
   proto.rebuild = wrappedRebuild;
+}
+
+function saveBuildsDuringReify(x, proto) {
+  const undoBuild = Symbol.for('rollbackMoveBackRetiredUnchanged');
+  const { reify, [undoBuild]: originalUndo } = proto;
+  if (typeof reify !== 'function' || typeof originalUndo !== 'function') {
+    return false;
+  }
+  proto[undoBuild] = async function npmReflinkUndoBuild(...args) {
+    await x.buildsSaved;
+    return originalUndo.apply(this, args);
+  };
+  proto.reify = async function npmReflinkSavingReify(...args) {
+    try {
+      return await reify.apply(this, args);
+    } finally {
+      await x.buildsSaved;
+    }
+  };
+  proto.reify.npmReflinkReifyHook = true;
+  return true;
 }
