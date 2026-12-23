@@ -53,6 +53,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             packages,
             workspace_paths,
             inert,
+            missing_from_bundles,
             omission,
             cwd,
             manifests,
@@ -83,6 +84,9 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     })?;
                 }
                 self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
+                continue;
+            }
+            if missing_from_bundles.contains(loc_str) {
                 continue;
             }
 

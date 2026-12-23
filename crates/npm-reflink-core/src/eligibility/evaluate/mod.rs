@@ -13,6 +13,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) optional_sets: &'a OptionalSets<'a>,
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
+    pub(super) missing_from_bundles: &'a BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
@@ -303,6 +304,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         optional_sets: &optional_sets,
         bundles,
         inert: &inert,
+        missing_from_bundles: &unpack_skips.missing_from_bundles,
         omission: &omission,
         manifests,
         cwd,
@@ -341,13 +343,14 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let unpacks_first = std::cell::OnceCell::new();
     let unpacks_before_omitting =
         || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
-    let skipped_parent_dirs = skipped_parent_dirs(
+    let mut skipped_parent_dirs = skipped_parent_dirs(
         &skip_inputs,
         &unpacks_before_omitting,
         &inert,
         &omitted,
         &nodes,
     );
+    skipped_parent_dirs.extend(unpack_skips.missing_from_bundles.iter().cloned());
     let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
     let left_out_in_tree = if cmd == InstallCommand::Install {
         left_out_in_tree(&skip_inputs, &unpacks_before_omitting, &inert, &omitted)

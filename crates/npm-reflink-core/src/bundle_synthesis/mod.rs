@@ -106,6 +106,7 @@ pub(crate) fn synthesize_omitted_bundles(
         .iter()
         .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
         .map(|node| node.path.as_str())
+        .chain(plan.missing_from_bundles.iter().map(String::as_str))
         .collect();
     for (loc, discovered) in &found {
         if discovered.manifest.install_fields {

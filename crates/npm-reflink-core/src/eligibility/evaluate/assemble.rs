@@ -62,7 +62,7 @@ pub(super) fn assemble(
         mut recomputed,
         resolved_by_npm,
         inert,
-        unpack_skips,
+        mut unpack_skips,
         deprecations,
         funding,
         supports_dev_engines,
@@ -219,7 +219,7 @@ pub(super) fn assemble(
             .map(|loc| (*loc).to_owned())
             .collect(),
         skipped_parent_dirs,
-        missing_from_bundles: Vec::new(),
+        missing_from_bundles: std::mem::take(&mut unpack_skips.missing_from_bundles),
         skipped_bundlers,
         left_out_in_tree,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),

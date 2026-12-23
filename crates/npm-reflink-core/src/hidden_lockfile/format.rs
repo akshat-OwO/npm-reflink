@@ -109,17 +109,17 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         }
     }
 
-    for node in &plan.missing_from_bundles {
+    for loc in &plan.missing_from_bundles {
         let mut entry = copy_source_entry_preserving_or_normalizing_bin(
             source_packages,
-            &node.path,
+            loc,
             plan.node_constructor_normalizes_bin,
         )?;
         if let Some(obj) = entry.as_object_mut() {
             obj.insert("inBundle".to_owned(), Value::Bool(true));
-            plan.recomputed.apply(&node.path, obj);
+            plan.recomputed.apply(loc, obj);
         }
-        packages.insert(node.path.clone(), entry);
+        packages.insert(loc.clone(), entry);
     }
 
     for loc in &plan.orphaned_extraneous {
