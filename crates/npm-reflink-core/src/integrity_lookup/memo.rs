@@ -150,7 +150,7 @@ pub(crate) fn read_record(dir: &Path, rendered: &str) -> Option<String> {
     if stored_key != rendered {
         return None;
     }
-    Some(value.trim_end_matches('\n').to_owned())
+    value.strip_suffix('\n').map(str::to_owned)
 }
 
 pub(crate) fn write_record(dir: &Path, rendered: &str, value: &str) -> io::Result<()> {

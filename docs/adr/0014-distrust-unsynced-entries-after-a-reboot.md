@@ -1,0 +1,64 @@
+# Distrust Store Entries that weren't synced before a reboot
+
+npm-reflink writes a Store Entry, renames it into place and doesn't wait for the disk. After a power loss, the entry can be there while its files are empty or hold zeros. `Store::lookup` accepted it, so every later project got the damage ([#225](https://github.com/akshat-OwO/npm-reflink/issues/225)). The Entry Check ([ADR 0012](0012-check-store-entries-against-a-record.md)) only finds it after the first install used it, and only if a size or mtime differs.
+
+## Decisions
+
+- **Sync after npm exits.** `check-entries` syncs the store's filesystem once no install uses the store. Installs never wait for it.
+- **One mark per boot instead of a note per entry.** Before the first new entry is renamed into place, the install creates `v2/sync/boot-<boot id>`, an empty file. The name carries the information, because a name can survive a power loss when contents don't. Later installs in the same boot find the mark, until a sync removes it. An install that adds nothing doesn't create it.
+- **The list says what is safe, not what is missing.** After a sync, `v2/sync/confirmed` lists every entry that was there when the sync began. A list of unsynced entries could lose its end in the same power loss, and nobody would know. The confirmed list has a checksum and is synced before it replaces the old one, and only then the mark goes. A damaged list confirms nothing.
+- **An entry is identified by its inode number and creation time.** An entry that was deleted and added again is a new one, although its path is the same. The mtime can't tell, because installs set it to note the last use.
+- **After a reboot, check before use.** The user decided this on 2026-12-23: an install checks entries whose sync was never confirmed before it uses them, and that one install may be slower than v0.6.0. It covers only entries without a confirmed sync, only the ones the install needs, and only until they are confirmed once.
+- **Checking means unpacking again.** Records of unpacked entries have no content hashes, so a comparison would read the tarball anyway, and the entry from a cold disk on top. Setting the entry aside and unpacking it is less work, and it is the path an install already takes for a missing package. File sizes alone prove nothing: a file can have the right size and hold zeros. An entry whose record has hashes, such as a Built Store Entry, is compared with them, because running its scripts again costs more.
+- **The rest is settled in the background.** The next Entry Check compares the unconfirmed entries no install needed with npm's cache. It keeps the sound ones, replaces the others and drops those it can't compare. After its sync, the old mark goes.
+
+## The order of events
+
+1. The install creates the mark, then renames the entry into place.
+2. Later, `check-entries` renames the mark to `boot-<boot id>.syncing` while it holds the Store Lock alone. No install is running then, so none believes the mark is still there. An install that starts now creates a new one.
+3. It lists the entries, syncs, writes the confirmed list and deletes `boot-<boot id>.syncing`.
+
+A crash between any two steps leaves a mark. The next boot has another id, so the mark says that entries may be missing from the list.
+
+While a mark of another boot is left, each entry added in the new boot is noted in `v2/sync/vouched-<boot id>` before it is renamed into place. Otherwise the next process would distrust it too. This file needs no protection against a power loss: the boot after that ignores it. Setting aside happens under a lock on this file, so two installs can't take away each other's new entries.
+
+## What it relies on
+
+If the rename of an entry survives a power loss, so does the mark created before it.
+
+- **ext4, XFS and Btrfs** write metadata changes in order: ext4 through its journal, XFS through its log, Btrfs in whole transactions. ext4 without a journal gives no such promise.
+- **Btrfs** has one exception. `fsync` of a single file saves that file and its names ahead of the transaction. Nothing calls `fsync` on a file in a Store Entry, and projects on Btrfs could only do it through a hardlink.
+- **APFS** isn't documented in this detail. That it keeps the order is an assumption.
+- The disk must keep what it reported as written.
+
+## Which boot is it
+
+- **Linux:** `/proc/sys/kernel/random/boot_id`. Containers see the id of the host's kernel.
+- **macOS:** `kern.bootsessionuuid`.
+- **Unknown**, for example without `/proc`: an entry another process added is neither used nor touched. Its publisher could be using it at that moment. The package takes npm's path.
+
+A mark is also "of another boot" when a store on a network drive is used by two machines. The second one then unpacks again what the first hasn't synced yet.
+
+**Copied stores.** A CI cache saves the store when the job ends, often before the sync, so the restored store holds a mark. Distrusting it would make every such job slow for nothing, because the archive was read from memory, not from a disk that lost data. An archive restores the mark's mtime, but not its creation time. So a mark created more than a second after its mtime is a copy and is ignored. If the archive doesn't keep mtimes, the mark counts, and the job unpacks its packages again.
+
+## Other state an install trusts
+
+| State | After a power loss |
+| --- | --- |
+| Built Store Entries, prepared Git dependencies | Store Entries like the others. The mark covers them. |
+| `v2/records`, `v2/new-records` | Checksum per record. A record that was lost or cut off leaves an entry without a record, which is compared with the tarball. |
+| `v2/git`, `v2/integrity`, `v2/manifest-bins` | Each file repeats its key and ends with a newline. A file that is empty, cut off or has zeros is a miss. A Git Memo record whose entry is gone is a miss too. Before this change, a Git Memo record cut off right before its warnings still counted, without them. |
+| `v2/git` secret | Synced before it gets its name. |
+| Packument Index | The hook checks its key, the size of the packument and every field, and builds it again if anything is off. |
+| `v2/install-scripts` | A line counts only if it is whole. What it says about a tarball doesn't depend on the entry on the disk. |
+| `v2/pending-checks` | A list that can't be read is deleted. The next install that uses the entries owes the check again. |
+| `v2/repairs`, `v2/repair-notices` | Only messages. A line that can't be read is skipped. |
+| npm's cache | npm-reflink checks the hash of each tarball it reads there, as npm does. |
+
+## Considered options
+
+- **Sync during the install.** Rejected: it makes every cold install wait for the disk.
+- **Use the entry first and check it afterwards.** The first install after a power loss would be as fast as any other, but could install damaged files. The user chose the check.
+- **Set aside every unconfirmed entry at the first install.** Simpler, because no install has to look at single entries. Rejected: entries other projects need would be unpacked again although a background comparison can save them.
+- **Compare times instead of keeping a list**, so that entries changed after the mark was created are suspect. Rejected: the clock can jump back, for example right after a boot.
+- **`fsync` each new file.** Rejected for now: a `gutenberg` install adds tens of thousands.

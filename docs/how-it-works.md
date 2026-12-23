@@ -158,6 +158,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
 | `v2/records` | One Entry Record per Store Entry, under the same folder names as the entry. |
 | `v2/new-records` | Entry Records of new Store Entries, one after another in a single file, until the next Entry Check or `gc` files them in `v2/records`. |
+| `v2/sync` | Which Store Entries have reached the disk: a mark while there are new ones that may not have, and the list of those that have ([below](#store-entries-after-a-power-loss)). |
 | `v2/repairs` | The damaged Store Entries set aside so far, one JSON object per line. |
 | `v2/repair-notices` | Repairs no install has reported yet. |
 | `v2/integrity` | The integrity memo. |
@@ -187,6 +188,23 @@ What this leaves uncovered:
 - An edit that keeps a file's size and puts its mtime back goes unnoticed.
 - A store copied without its mtimes, for example with `cp -r`, can't be verified if npm's cache is gone. Its packages then count as damaged and are downloaded again.
 - Damage from before this release, in an entry whose tarball npm's cache no longer has. That includes every Built Store Entry.
+
+### Store Entries after a power loss
+
+A new file sits in memory for a while before the system writes it to the disk. If the machine loses power or crashes first, the file can come back empty or full of zeros, with the right name and size. npm doesn't wait for the disk either, but it checks each tarball's hash, so its next install recovers. npm-reflink would keep using the broken Store Entry ([ADR 0014](adr/0014-distrust-unsynced-entries-after-a-reboot.md)).
+
+- **An install doesn't wait for the disk.** Before the first new entry, it creates one empty file in `v2/sync`, named after the current boot. Installs that add nothing create nothing.
+- **The Entry Check's process syncs the store** once no install uses it. It then lists the entries that are safe in `v2/sync/confirmed` and removes the mark.
+- **After a reboot**, a mark from the earlier boot means that some entries were never synced. An install uses an entry only if it is on the list. It replaces any other entry it needs from npm's cache, or fetches it. An entry whose record has content hashes, such as a Built Store Entry, is compared with them first and kept if they match. That one install is slower, about as slow as a first install with a full npm cache. Entries it doesn't need stay as they are, and the next Entry Check compares them with npm's cache.
+- **A store from a CI cache or a copy** can hold a mark too. Its creation time is then later than its modification time, so npm-reflink sees that the mark describes another disk and ignores it.
+
+What this leaves uncovered:
+
+- Entries that npm-reflink 0.6.0 or older adds, which leave no mark.
+- A store that another tool copied or unpacked just before the power loss.
+- A disk that loses data it had reported as written.
+- `node_modules` itself. As with npm, what an install wrote right before a power loss can be damaged. Run `npm ci` again.
+- On a system without `/proc`, npm-reflink can't tell one boot from the next. Installs then leave new entries of other installs alone, and npm unpacks those packages itself.
 
 ## Materialization
 

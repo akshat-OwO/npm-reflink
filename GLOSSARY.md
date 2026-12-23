@@ -48,6 +48,10 @@ _Avoid_: manifest, checksum file, entry metadata
 Comparing each Store Entry an install used with its Entry Record, by `stat`, and by contents where an mtime differs. It runs once npm has exited and no install uses the store. Until then it is owed, and listed in `v2/pending-checks`.
 _Avoid_: verification, scan, audit
 
+**Confirmed Store Entry**:
+A Store Entry that `v2/sync/confirmed` lists because the Entry Check's process synced it to the disk. After a reboot, an install uses only confirmed entries as they are ([ADR 0014](docs/adr/0014-distrust-unsynced-entries-after-a-reboot.md)).
+_Avoid_: durable, flushed, committed entry
+
 **Repair**:
 Setting a damaged Store Entry aside, so that it is built again from npm's cache, the registry, or the dependency's own scripts.
 _Avoid_: heal, restore, fix-up
