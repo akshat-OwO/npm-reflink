@@ -35,11 +35,13 @@ Run [51205593613](https://github.com/akshat-OwO/npm-reflink/actions/runs/5120559
 
 What follows from the single file:
 
-- Several processes append to it at once, each with one write. A process killed inside that write, or a full disk, leaves part of a record. The check skips to the next whole one.
+- Several processes append to it at once, each with one write under a shared lock. The check renames the file, then waits for the exclusive lock before it reads, so it doesn't miss a record that is being written. An install never waits for the check: when it finds the file locked or deleted, it opens the new one.
+- A process killed inside its write, or a full disk, leaves part of a record. Each record has a checksum and its length in front, so the check skips to the next whole one. The entry whose record was cut off counts as having none.
 - A filed record's mtime is 1970, because nothing has compared the entry with it yet. So the check never takes filing for checking.
 - The record of a Built Store Entry goes straight to `v2/records`, because dropping builds must find all of them. There are few.
 - An install that can't append its record still succeeds. Its entry is then compared with the tarball, like one from an older build.
-- If no check ever runs, the file starts over once it is larger than 64 MiB.
+- If no check ever gets to run, as in containers that end with their install, the file grows only when an install adds a Store Entry, by about 2.6 KB each on `vscode`. Past 64 MiB installs stop adding to it. `gc` files the records too, then deletes those of entries that are gone.
+- v0.6.0 ignores both paths. Its `gc` leaves the records of the entries it deletes. When such an entry is added again, the new files' mtimes differ from the old record, so the check compares contents and refreshes the record.
 
 ## The check
 

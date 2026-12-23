@@ -147,7 +147,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/writable-packages` | Store Entries with npm's file modes. Used on macOS APFS, where Materialization clones whole directories ([ADR 0004](adr/0004-writable-store-entries-on-cow-stores.md)). |
 | `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
 | `v2/records` | One Entry Record per Store Entry, under the same folder names as the entry. |
-| `v2/new-records` | Entry Records of new Store Entries, one after another in a single file, until the next Entry Check files them in `v2/records`. |
+| `v2/new-records` | Entry Records of new Store Entries, one after another in a single file, until the next Entry Check or `gc` files them in `v2/records`. |
 | `v2/repairs` | The damaged Store Entries set aside so far, one JSON object per line. |
 | `v2/repair-notices` | Repairs no install has reported yet. |
 | `v2/integrity` | The integrity memo. |
