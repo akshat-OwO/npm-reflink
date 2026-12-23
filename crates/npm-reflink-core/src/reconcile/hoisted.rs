@@ -149,7 +149,7 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         }
         delta.removed.insert(loc.to_owned());
         if let Some(left_out) = plan.left_out_in_tree.get(loc) {
-            let list = if is_unchanged_left_out(entry, left_out) {
+            let list = if is_unchanged_left_out(cwd, loc, entry, left_out) {
                 &mut delta.removed_uncounted
             } else {
                 &mut delta.changed_then_removed

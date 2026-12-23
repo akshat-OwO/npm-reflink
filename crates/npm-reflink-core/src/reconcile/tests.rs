@@ -324,19 +324,32 @@ mod linked {
     #[test]
     fn packages_npm_leaves_out_but_keeps_in_its_tree_do_not_count_as_removed() {
         const GONE: &str = "node_modules/gone";
-        let left_out = |version: &str| LeftOutPackage {
+        let left_out = |version: &str, bin: &str| LeftOutPackage {
             version: Some(version.to_owned()),
             integrity: Some("sha512-AAAA".to_owned()),
             resolved: None,
+            bins: vec![bin.to_owned()],
         };
         for (case, in_tree, counted_removed, changed_then_removed) in [
             ("not in npm's tree", None, &[GONE][..], &[][..]),
-            ("same version", Some(left_out("1.0.0")), &[], &[]),
-            ("other version", Some(left_out("2.0.0")), &[], &[GONE]),
+            ("same version", Some(left_out("1.0.0", "gone")), &[], &[]),
+            (
+                "other version",
+                Some(left_out("2.0.0", "gone")),
+                &[],
+                &[GONE],
+            ),
+            (
+                "missing bin",
+                Some(left_out("1.0.0", "unlinked")),
+                &[],
+                &[GONE],
+            ),
         ] {
             let tmp = npm_reflink_testing::TempDir::new().unwrap();
             let dir = tmp.path();
             write_package(dir, GONE);
+            write_link(dir, "node_modules/.bin/gone", "node_modules/gone/cli.js");
             let hidden = serde_json::json!({
                 "name": "p",
                 "lockfileVersion": 3,

@@ -55,6 +55,7 @@ pub struct LeftOutPackage {
     pub version: Option<String>,
     pub integrity: Option<String>,
     pub resolved: Option<String>,
+    pub bins: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

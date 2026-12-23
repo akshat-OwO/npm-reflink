@@ -115,14 +115,6 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'b', null))],
   },
   {
-    // `a` 2.0.0 is for another platform. npm 10 says "changed 1 package", npm-reflink "removed 1".
-    known: 'summary of an update npm 10 skips',
-    npm: [10],
-    packages: { a: { '1.0.0': {}, '2.0.0': { os: ['win32'] } } },
-    files: { 'package.json': manifest({ optionalDependencies: { a: '1.0.0' } }) },
-    steps: [step('ci'), step('install', set('optionalDependencies', 'a', '2.0.0'))],
-  },
-  {
     // npm prints "tarball data for ws-d seems to be corrupted" before it says that `@one/kappa` is
     // deprecated, and npm-reflink after it. This is about timing, so it needs these exact packages.
     known: 'order of tarball warnings',

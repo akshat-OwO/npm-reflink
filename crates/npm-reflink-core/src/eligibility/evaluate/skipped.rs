@@ -123,6 +123,13 @@ pub(super) fn left_out_in_tree(
                     version: entry.version.as_deref().map(str::to_owned),
                     integrity: entry.integrity.as_deref().map(str::to_owned),
                     resolved: entry.resolved.as_deref().map(str::to_owned),
+                    bins: entry
+                        .normalized_bins(
+                            crate::hidden_lockfile::split_nm_dir_and_entry(loc)
+                                .map(|(_, name)| name),
+                        )
+                        .into_keys()
+                        .collect(),
                 },
             ))
         })

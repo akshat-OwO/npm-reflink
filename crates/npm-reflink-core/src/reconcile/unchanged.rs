@@ -93,6 +93,8 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
 }
 
 pub(super) fn is_unchanged_left_out(
+    cwd: &Path,
+    loc: &str,
     entry: &LockfilePackage<'_>,
     left_out: &LeftOutPackage,
 ) -> bool {
@@ -103,6 +105,12 @@ pub(super) fn is_unchanged_left_out(
             left_out.resolved.as_deref(),
             entry.resolved.as_deref(),
         )
+        && split_nm_dir_and_entry(loc).is_none_or(|(nm_dir, _)| {
+            left_out
+                .bins
+                .iter()
+                .all(|name| cwd.join(format!("{nm_dir}/.bin/{name}")).exists())
+        })
 }
 
 fn same_bits(
