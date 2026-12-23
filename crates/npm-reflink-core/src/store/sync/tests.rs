@@ -288,7 +288,8 @@ fn an_install_in_progress_keeps_its_mark() {
     let check = env.store(Some(BEFORE));
     let installing = store.read_guard().unwrap();
     assert_eq!(check.sync_new_entries().unwrap(), SyncRound::StoreInUse);
-    assert_eq!(env.marks(), [format!("boot-{BEFORE}")]);
+    publish(&store, 3);
+    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [1, 3]);
     drop(installing);
 
     assert_eq!(check.sync_new_entries().unwrap(), SyncRound::Done);
@@ -354,6 +355,47 @@ fn an_install_after_a_reboot_replaces_only_the_unsynced_entries_it_needs() {
         [2, 3],
         "another reboot before the sync"
     );
+}
+
+#[test]
+fn two_installs_that_replace_the_same_unsynced_entry_share_the_first_one() {
+    let env = Env::new();
+    publish(&env.store(Some(BEFORE)), 1);
+    let first = env.store(Some(AFTER));
+    let second = env.store(Some(AFTER));
+    let mut published = None;
+    let shared = second
+        .ingest_with(&Integrity::from_sha512_bytes([1; 64]), |dst| {
+            published = identity_of(publish(&first, 1).path());
+            fs::create_dir(dst)?;
+            fs::write(dst.join("index.js"), [1; 100])
+        })
+        .unwrap();
+    assert!(published.is_some());
+    assert_eq!(identity_of(shared.path()), published);
+    assert!(finds(&first, 1) && finds(&env.store(Some(AFTER)), 1));
+    assert_eq!(identity_of(shared.path()), published, "nobody set it aside");
+    assert_eq!(unconfirmed(&env.store(Some(AFTER))), [0; 0]);
+}
+
+#[test]
+fn an_install_goes_on_when_another_process_never_lets_go_of_the_vouched_list() {
+    let env = Env::new();
+    for seed in 1..=3 {
+        publish(&env.store(Some(BEFORE)), seed);
+    }
+    let vouched = fs::File::create(env.sync_dir().join(format!("vouched-{AFTER}"))).unwrap();
+    vouched.lock().unwrap();
+    let store = env.store(Some(AFTER));
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let used = [1, 2, 3].map(|seed| finds(&store, seed));
+        publish(&store, 4);
+        done.send((used, finds(&store, 4))).unwrap();
+    });
+    let result = finished.recv_timeout(Duration::from_secs(10));
+    assert_eq!(result, Ok(([true; 3], true)), "one wait, then as before");
+    drop(vouched);
 }
 
 #[test]

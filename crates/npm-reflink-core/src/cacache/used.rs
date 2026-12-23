@@ -80,6 +80,7 @@ fn work_off(
         if quiet_for == QuietFor::Sync {
             match sync(store, &quiet)? {
                 SyncRound::Done => has_checked_doubt = false,
+                SyncRound::StoreInUse if wait.idle_before_sync.is_zero() => *can_sync = false,
                 SyncRound::StoreInUse => std::thread::sleep(LOOK_AT_THE_LOCK_EVERY),
                 SyncRound::CannotLock => *can_sync = false,
             }

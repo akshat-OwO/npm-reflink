@@ -1,6 +1,7 @@
 use std::{
     fs::TryLockError,
     io::{Read as _, Seek as _, SeekFrom},
+    time::Instant,
 };
 
 use super::*;
@@ -11,17 +12,18 @@ use crate::store::{
 };
 
 const VOUCHED_PREFIX: &str = "vouched-";
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
+const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_millis(5);
 
 type UnpackAny<'a> = &'a dyn Fn(&Integrity, &Path, &mut ContentHashes) -> io::Result<bool>;
-
-pub(super) type Vouched = BTreeMap<EntryKey, EntryIdentity>;
 
 #[derive(Debug)]
 pub(super) struct Doubt {
     vouched: PathBuf,
-    trusted: Vouched,
+    trusted: Trusted,
     read_up_to: u64,
     set_aside: Option<TrashBatch>,
+    has_given_up: bool,
 }
 
 fn is_unwritable(err: &io::Error) -> bool {
@@ -33,20 +35,33 @@ fn is_unwritable(err: &io::Error) -> bool {
 
 impl Doubt {
     fn open_vouched(&self) -> io::Result<fs::File> {
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
-            .open(&self.vouched)?;
-        match file.try_lock() {
-            Err(TryLockError::WouldBlock) => file.lock()?,
-            Ok(()) | Err(TryLockError::Error(_)) => {}
+            .open(&self.vouched)
+    }
+
+    fn lock_vouched(&mut self) -> io::Result<Option<fs::File>> {
+        if self.has_given_up {
+            return Ok(None);
         }
-        Ok(file)
+        let file = self.open_vouched()?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) | Err(TryLockError::Error(_)) => return Ok(Some(file)),
+                Err(TryLockError::WouldBlock) if started.elapsed() >= LONGEST_WAIT => {
+                    self.has_given_up = true;
+                    return Ok(None);
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(LOOK_AT_THE_LOCK_EVERY),
+            }
+        }
     }
 
     fn trusts(&self, key: &EntryKey, identity: &EntryIdentity) -> bool {
-        self.trusted.get(key) == Some(identity)
+        self.trusted.contains(&(*key, *identity))
     }
 
     fn read_new_lines(&mut self, vouched: &mut fs::File) -> io::Result<()> {
@@ -65,7 +80,7 @@ impl Doubt {
         identity: EntryIdentity,
     ) -> io::Result<()> {
         vouched.write_all(line_of(key, &identity).as_bytes())?;
-        self.trusted.insert(*key, identity);
+        self.trusted.insert((*key, identity));
         Ok(())
     }
 }
@@ -76,7 +91,7 @@ impl Store {
         Some(self.sync_dir().join(format!("{VOUCHED_PREFIX}{boot}")))
     }
 
-    pub(super) fn vouched_for(&self) -> Vouched {
+    pub(super) fn vouched_for(&self) -> Trusted {
         self.vouched_path()
             .and_then(|path| fs::read_to_string(path).ok())
             .unwrap_or_default()
@@ -118,9 +133,10 @@ impl Store {
                 }
                 let doubt = Doubt {
                     vouched,
-                    trusted: self.confirmed(),
+                    trusted: self.confirmed().into_iter().collect(),
                     read_up_to: 0,
                     set_aside: None,
+                    has_given_up: false,
                 };
                 match doubt.open_vouched() {
                     Err(err) if is_unwritable(&err) => None,
@@ -140,7 +156,10 @@ impl Store {
                 return Ok(());
             };
             let mut doubt = locked(doubt);
-            let mut vouched = doubt.open_vouched()?;
+            let mut vouched = match doubt.lock_vouched()? {
+                Some(vouched) => vouched,
+                None => doubt.open_vouched()?,
+            };
             doubt.vouch(&mut vouched, key, identity)
         });
         announced.map_err(|source| self.sync_error(source))
@@ -168,17 +187,31 @@ impl Store {
         if !self.follows_a_lost_boot() {
             return Ok(true);
         }
-        let mut vouched = doubt.open_vouched()?;
+        let Some(mut vouched) = doubt.lock_vouched()? else {
+            return Ok(true);
+        };
         doubt.read_new_lines(&mut vouched)?;
-        let identity = identity_of(entry);
-        if let Some(identity) = identity {
-            if doubt.trusts(key, &identity) {
-                return Ok(true);
-            }
-            if self.has_recorded_contents(key, entry) {
-                doubt.vouch(&mut vouched, key, identity)?;
-                return Ok(true);
-            }
+        let found = identity_of(entry);
+        if found.is_some_and(|identity| doubt.trusts(key, &identity)) {
+            return Ok(true);
+        }
+        drop(vouched);
+        let is_sound = self.has_recorded_contents(key, entry);
+
+        let Some(mut vouched) = doubt.lock_vouched()? else {
+            return Ok(true);
+        };
+        doubt.read_new_lines(&mut vouched)?;
+        let now = identity_of(entry);
+        let Some(identity) = now else {
+            return Ok(false);
+        };
+        if doubt.trusts(key, &identity) {
+            return Ok(true);
+        }
+        if is_sound && now == found {
+            doubt.vouch(&mut vouched, key, identity)?;
+            return Ok(true);
         }
         self.set_unconfirmed_aside(doubt, entry)?;
         Ok(false)
@@ -267,7 +300,9 @@ impl Store {
                 return Ok(());
             };
             let mut doubt = locked(doubt);
-            let mut vouched = doubt.open_vouched()?;
+            let Some(mut vouched) = doubt.lock_vouched()? else {
+                return Ok(());
+            };
             let (Some(now), true) = (identity_of(&entry.path), identity_of(&entry.path) == found)
             else {
                 return Ok(());

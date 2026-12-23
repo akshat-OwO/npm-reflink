@@ -16,12 +16,17 @@ npm-reflink writes a Store Entry, renames it into place and doesn't wait for the
 ## The order of events
 
 1. The install creates the mark, then renames the entry into place.
-2. Later, `check-entries` renames the mark to `boot-<boot id>.syncing` while it holds the Store Lock alone. No install is running then, so none believes the mark is still there. An install that starts now creates a new one.
+2. Later, `check-entries` renames the mark to `boot-<boot id>.syncing` and then looks whether an install holds the Store Lock. If one does, it could have seen the mark under its old name, so the renamed mark stays and the sync tries again later. If none does, every install that starts from now on creates a new mark.
 3. It lists the entries, syncs, writes the confirmed list and deletes `boot-<boot id>.syncing`.
 
 A crash between any two steps leaves a mark. The next boot has another id, so the mark says that entries may be missing from the list. If an install starts while the sync is being prepared, the sync stops and waits for the next quiet time. If a folder can't be read, the mark stays.
 
-While a mark of another boot is left, each entry added in the new boot is noted in `v2/sync/vouched-<boot id>` before it is renamed into place. Otherwise the next process would distrust it too. This file needs no protection against a power loss: the boot after that ignores it. Setting aside happens under a lock on this file, so two installs can't take away each other's new entries.
+While a mark of another boot is left, each entry added in the new boot is noted in `v2/sync/vouched-<boot id>` before it is renamed into place. Otherwise the next process would distrust it too. This file needs no protection against a power loss: the boot after that ignores it. Setting aside happens under a lock on this file, so two installs can't take away each other's new entries. When two installs replace the same entry at once, both note theirs and one of them wins the rename, so every noted identity of a package counts, not only the last.
+
+## Nothing waits without an end
+
+- **An install never waits for the check.** The check looks at the Store Lock without holding it for any work.
+- **An install waits at most 2 seconds, once, for the lock on `vouched-<boot id>`.** Holders keep it for a few file operations and never while they compare contents. If it still isn't free, for example because the holder was suspended, the install uses the store as v0.6.0 did until it ends.
 
 ## What it relies on
 

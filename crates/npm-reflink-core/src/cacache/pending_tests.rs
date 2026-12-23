@@ -518,6 +518,18 @@ fn a_check_after_installs_that_added_nothing_syncs_nothing() {
 }
 
 #[test]
+fn a_check_an_install_waits_for_does_not_wait_for_that_install() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    installed.owe("/app", None);
+    let installing = store.read_guard().unwrap();
+    let check = check_in_background(&Store::new(store.root()), once_idle_for(Duration::ZERO));
+    assert_eq!(check.recv_timeout(Duration::from_secs(10)), Ok(true));
+    assert!(store.has_unsynced_entries(), "left to the next check");
+    drop(installing);
+}
+
+#[test]
 fn a_sync_waits_for_a_longer_quiet_time_than_the_check_and_starts_over_after_an_install() {
     const IDLE_BEFORE_SYNC: Duration = Duration::from_millis(1500);
     let installed = Installed::new();

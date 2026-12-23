@@ -43,13 +43,14 @@ pub(crate) enum SyncRound {
     CannotLock,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct EntryIdentity {
     inode: u64,
     created: Option<Duration>,
 }
 
 type Confirmed = BTreeMap<EntryKey, EntryIdentity>;
+type Trusted = BTreeSet<(EntryKey, EntryIdentity)>;
 type Present = BTreeMap<EntryKey, Option<EntryIdentity>>;
 
 #[cfg(unix)]
@@ -227,11 +228,13 @@ impl Store {
         if marks.iter().all(|mark| mark.origin != Origin::LostBoot) {
             return BTreeSet::new();
         }
-        let mut trusted = self.confirmed();
+        let mut trusted: Trusted = self.confirmed().into_iter().collect();
         trusted.extend(self.vouched_for());
         present
             .iter()
-            .filter(|(key, identity)| identity.is_none() || trusted.get(key) != identity.as_ref())
+            .filter(|(key, identity)| {
+                identity.is_none_or(|identity| !trusted.contains(&(**key, identity)))
+            })
             .map(|(key, _)| *key)
             .collect()
     }
@@ -249,11 +252,9 @@ impl Store {
         if !self.lock_path().exists() {
             return Ok(EvictLock::NoStore);
         }
-        let lock = self.try_evict_guard().map_err(io::Error::other)?;
-        if matches!(lock, EvictLock::Acquired(_)) {
-            self.rename_own_mark_to_syncing()?;
-        }
-        Ok(lock)
+        self.rename_own_mark_to_syncing()?;
+        fault::point("sync-claimed");
+        self.try_evict_guard().map_err(io::Error::other)
     }
 
     fn sync_filesystems(&self) -> io::Result<()> {
@@ -302,7 +303,6 @@ impl Store {
             EvictLock::Unsupported | EvictLock::NoStore => false,
             EvictLock::Busy => return Ok(SyncRound::StoreInUse),
         };
-        fault::point("sync-claimed");
         let marks = self.marks()?;
         let present = self.present()?;
         let unconfirmed = self.unconfirmed_among(&present, &marks);
