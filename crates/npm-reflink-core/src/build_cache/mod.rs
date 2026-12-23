@@ -30,6 +30,7 @@ use thiserror::Error;
 use crate::{
     bin_links::PlannedBinLink,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
+    extract::bin_targets,
     fast_path::{FsIdentity, PackageMaterializer, PlannedScript, fs_identity},
     git_cache::{
         CliLayer, GitKeyError, GitMemo, KeySecret, Toolchain, effective_config, hex_lower,

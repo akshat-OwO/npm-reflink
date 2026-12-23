@@ -56,11 +56,20 @@ fn write_package(dir: &Path) {
 }
 
 fn write_dependency(dir: &Path) {
-    write_file(&dir.join("package.json"), "{ }", 0o644);
+    write_file(
+        &dir.join("package.json"),
+        r#"{"name":"dep","bin":"NOTICE"}"#,
+        0o644,
+    );
+    write_file(&dir.join("NOTICE"), "a bin without the execute bit", 0o644);
     write_file(&dir.join("LICENSE"), "shared licence", 0o644);
     write_file(&dir.join("empty.c"), "", 0o644);
     write_file(&dir.join("bin/tool"), TOOL, 0o755);
     write_file(&dir.join("bin/cli"), "#!/usr/bin/env node\r\n", 0o755);
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn link(source: &Path, target: &Path) {
@@ -261,7 +270,7 @@ fn a_link_to_a_changed_dependency_file_is_not_saved() {
 #[test]
 fn a_build_that_changed_a_dependency_is_not_saved() {
     type Build = fn(&Project);
-    let cases: [(&str, Build); 4] = [
+    let cases: [(&str, Build); 6] = [
         ("moved a file out", |p| {
             fs::rename(p.dependency.join("bin/tool"), p.package.join("bin/run")).unwrap();
         }),
@@ -273,6 +282,12 @@ fn a_build_that_changed_a_dependency_is_not_saved() {
         }),
         ("changed a file", |p| {
             write_file(&p.dependency.join("LICENSE"), "patched", 0o644);
+        }),
+        ("made a file executable", |p| {
+            set_mode(&p.dependency.join("LICENSE"), 0o755);
+        }),
+        ("made a file not executable", |p| {
+            set_mode(&p.dependency.join("bin/tool"), 0o644);
         }),
     ];
     for layout in [Layout::Hoisted, Layout::Bundled] {
@@ -325,8 +340,8 @@ fn a_link_to_a_file_npm_made_executable_is_restored() {
     let fixture = Fixture::new(Layout::Hoisted);
     let project = |name| {
         let project = fixture.project(name);
-        let published = project.dependency.join("LICENSE");
-        fs::set_permissions(&published, fs::Permissions::from_mode(0o755)).unwrap();
+        let published = project.dependency.join("NOTICE");
+        set_mode(&published, 0o755);
         (published, project)
     };
     let (source, built) = project("built");

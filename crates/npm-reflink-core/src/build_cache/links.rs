@@ -66,6 +66,22 @@ pub(super) fn check_dependencies_unchanged(
         if !unchanged {
             return Err(format!("the files of {} changed", dependency.name));
         }
+        let mut executable_changed = published
+            .iter()
+            .zip(&installed)
+            .filter(|((_, from), (_, meta))| is_executable(from) != is_executable(meta))
+            .map(|(_, (path, _))| path)
+            .peekable();
+        if executable_changed.peek().is_some() {
+            let bins = bin_targets(&dependency.dir);
+            if let Some(path) = executable_changed.find(|path| !bins.contains(path)) {
+                return Err(format!(
+                    "`{}` of {} has another execute bit",
+                    path.display(),
+                    dependency.name
+                ));
+            }
+        }
     }
     Ok(())
 }
