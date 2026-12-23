@@ -15,25 +15,25 @@ fn packages_npm_expects_in_a_bundle_are_left_out() {
         (
             "the copy needs a package beside it",
             needs(&["own"]),
-            vec![("own", needs(&[]))],
+            vec![("own", serde_json::json!({}))],
             vec!["own"],
         ),
         (
             "the copy's peer is beside it",
             serde_json::json!({ "peerDependencies": { "own": "*" } }),
-            vec![("own", needs(&[]))],
+            vec![("own", serde_json::json!({}))],
             vec!["own"],
         ),
         (
             "the package beside it needs another one",
             needs(&["own"]),
-            vec![("own", needs(&["deep"])), ("deep", needs(&[]))],
+            vec![("own", needs(&["deep"])), ("deep", serde_json::json!({}))],
             vec!["deep", "own"],
         ),
         (
             "only the bundler needs the package",
-            needs(&[]),
-            vec![("own", needs(&[]))],
+            serde_json::json!({}),
+            vec![("own", serde_json::json!({}))],
             vec![],
         ),
     ];
@@ -117,6 +117,7 @@ fn packages_npm_expects_in_a_bundle_are_left_out() {
         for (name, _) in &beside {
             let loc = format!("node_modules/bundler/node_modules/{name}");
             let is_left_out = left_out.contains(name);
+            assert!(project.path().join(&loc).is_dir(), "{label}: {name}");
             let files = tree_paths(project.path(), &loc);
             let expected: &[&str] = if is_left_out { &[] } else { &["package.json"] };
             assert_eq!(files, expected, "{label}: {name}");
