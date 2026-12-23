@@ -40,6 +40,10 @@ pub trait IntegrityLookup {
     fn fetches_miss(&self) -> bool {
         false
     }
+
+    fn store_entry(&self, _integrity: &Integrity) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -73,6 +77,7 @@ impl LookupStats {
 
 #[derive(Debug, Clone)]
 pub struct LocalLookup {
+    store: Option<Store>,
     memo: Option<IntegrityMemo>,
     cacache_dir: Option<PathBuf>,
     fetch_misses: bool,
@@ -83,6 +88,7 @@ pub struct LocalLookup {
 impl LocalLookup {
     pub fn new(store_root: Option<&Path>, cacache_dir: Option<PathBuf>) -> Self {
         Self {
+            store: store_root.map(Store::new),
             memo: store_root.map(IntegrityMemo::new),
             cacache_dir,
             fetch_misses: false,
@@ -257,5 +263,10 @@ impl IntegrityLookup for LocalLookup {
 
     fn fetches_miss(&self) -> bool {
         self.fetch_misses && self.fetchable_miss
+    }
+
+    fn store_entry(&self, integrity: &Integrity) -> Option<PathBuf> {
+        let entry = self.store.as_ref()?.lookup(integrity)?;
+        Some(entry.path().to_owned())
     }
 }

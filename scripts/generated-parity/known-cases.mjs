@@ -19,22 +19,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 leaves out `c`, because only the skipped `b` needs it: `a` has its own copy. npm-reflink
-    // installs `c`. The first step puts it in the Package Store.
-    known: 250,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { c: '1.0.0' }, bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
-      b: { '1.0.0': { os: ['win32'], dependencies: { c: '1.0.0' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '1.0.0' }, optionalDependencies: { b: '1.0.0' } }) },
-    steps: [
-      step('ci'),
-      step('install', set('dependencies', 'c', null), { remove: 'node_modules' }, { remove: 'package-lock.json' }),
-    ],
-  },
-  {
     // `b` is no longer only a dev dependency. The Hidden Lockfile keeps `"dev": true` on it.
     known: 'old flags in the Hidden Lockfile',
     npm: [10, 11, 12],

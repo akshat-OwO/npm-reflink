@@ -39,6 +39,7 @@ use dep_flags::*;
 use dev_engines::*;
 use edge_order::*;
 use engines::*;
+pub(crate) use evaluate::UnpackSkips;
 use evaluate::*;
 pub use funding::FundingCount;
 use funding::*;
@@ -85,6 +86,7 @@ use registry::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    bundle_synthesis::bundled_lockfile,
     extraneous::BinDirStep,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,

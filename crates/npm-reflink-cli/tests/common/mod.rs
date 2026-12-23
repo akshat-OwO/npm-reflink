@@ -14,8 +14,13 @@ use std::{
 };
 
 use flate2::{Compression, write::GzEncoder};
-use npm_reflink_core::{cacache::content_path, store::Integrity};
+use npm_reflink_core::{
+    cacache::{content_path, sha1_content_path},
+    integrity_lookup::Sha1Digest,
+    store::Integrity,
+};
 use npm_reflink_testing::TempDir;
+use sha1::Sha1;
 use sha2::{Digest as _, Sha512};
 
 mod commands;

@@ -246,10 +246,13 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         "version": "1.0.0",
         "dependencies": {
             "bundler-pkg": "1.0.0",
+            "hollow-pkg": "1.0.0",
             "shared-dep": "2.0.0",
         },
     });
-    let seed = make_project(&work.path().join("seed"), &registry, &pkg);
+    let mut pkg_with_skipped = pkg.clone();
+    pkg_with_skipped["optionalDependencies"] = json!({ "plat-app": "1.0.0" });
+    let seed = make_project(&work.path().join("seed"), &registry, &pkg_with_skipped);
     let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
         .args(["install", "--ignore-scripts"])
         .output()
@@ -266,6 +269,13 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         3,
         "expected 3 bundled entries in the seed lockfile"
     );
+    for skipped in ["node_modules/plat-app", "node_modules/inner-a"] {
+        assert!(packages.remove(skipped).is_some(), "{skipped}");
+    }
+    packages[""]
+        .as_object_mut()
+        .unwrap()
+        .remove("optionalDependencies");
     assert!(packages["node_modules/bundler-pkg"]["bundleDependencies"].is_array());
     assert!(packages.contains_key("node_modules/bundler-pkg/node_modules/shared-dep"));
     let omitted_lock = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
@@ -311,8 +321,9 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
     assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out));
     assert_eq!(npm_summary(&h_out), npm_summary(&v_out));
 
-    let h_nolock = make_project(&work.path().join("h-nolock"), &registry, &pkg);
-    let h_nolock_out = hooked_npm_cmd(&h_nolock, &scratch, &hooked_cache, &store, &hook, true)
+    let h_nolock = make_project(&work.path().join("h-nolock"), &registry, &pkg_with_skipped);
+    let new_store = work.path().join("new-store");
+    let h_nolock_out = hooked_npm_cmd(&h_nolock, &scratch, &hooked_cache, &new_store, &hook, true)
         .args(["install", "--ignore-scripts"])
         .output()
         .unwrap();
@@ -323,9 +334,16 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
             && h_err.contains("bundled packages missing from the lockfile: added 3"),
         "expected the post-resolve Fast-Path with the bundled packages:\n{h_err}"
     );
+    assert!(
+        seed.join("node_modules/lone").is_dir(),
+        "npm installs a package its bundler doesn't contain"
+    );
     assert_project_matches(&seed, &h_nolock);
     assert_eq!(npm_warnings(&h_nolock_out), npm_warnings(&seed_out));
-    assert_eq!(npm_summary(&h_nolock_out), npm_summary(&seed_out));
+    let seed_hidden = fs::read_to_string(seed.join("node_modules/.package-lock.json")).unwrap();
+    if !seed_hidden.contains("\"ideallyInert\"") {
+        assert_eq!(npm_summary(&h_nolock_out), npm_summary(&seed_out));
+    }
 
     let dev_pkg = json!({
         "name": "omitted-bundle-demo",

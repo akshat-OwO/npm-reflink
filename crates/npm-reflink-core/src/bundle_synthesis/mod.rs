@@ -178,6 +178,31 @@ pub(crate) fn synthesize_omitted_bundles(
     }
 }
 
+pub(crate) fn bundled_lockfile(
+    bundler: &str,
+    dir: &Path,
+    is_bundled: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if fs::symlink_metadata(dir.join("npm-shrinkwrap.json")).is_ok() {
+        return None;
+    }
+    let packages: serde_json::Map<String, Value> = discover_bundled_packages(bundler, dir)
+        .ok()?
+        .into_iter()
+        .filter(|(loc, _)| is_bundled(loc))
+        .map(|(loc, pkg)| {
+            let discovered = Discovered {
+                bundler: bundler.to_owned(),
+                pkg,
+                manifest: ManifestFacts::default(),
+            };
+            let entry = entry_json(&loc, &discovered, None);
+            (loc, entry)
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({ "lockfileVersion": 3, "packages": packages })).ok()
+}
+
 struct Discovered {
     bundler: String,
     pkg: DiskBundledPkg,

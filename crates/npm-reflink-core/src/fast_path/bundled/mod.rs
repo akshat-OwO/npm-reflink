@@ -67,6 +67,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         Synthesis::Fallback(reason) => return Ok(Some(reason)),
         Synthesis::Lockfile(raw) => raw,
     };
+    let skipped = plan.skipped_while_unpacking(config);
     let replanned = match evaluate_lockfile_raw(
         &opts.cwd,
         "ci",
@@ -77,6 +78,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         &opts.env,
         opts.home.as_deref(),
         &opts.integrity_dirs(),
+        skipped.as_ref(),
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {

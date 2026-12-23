@@ -42,6 +42,7 @@ impl Eligibility {
             None,
             &mut FirstReason,
             &mut NoLookup,
+            false,
             None,
         ) {
             Ok(plan) => Self::Eligible(Box::new(plan)),
@@ -109,6 +110,8 @@ pub struct Plan {
     #[serde(skip)]
     pub inert: BTreeSet<String>,
     #[serde(skip)]
+    pub(crate) unpack_skips: UnpackSkips,
+    #[serde(skip)]
     pub deprecations: BTreeMap<String, crate::fast_path::Deprecation>,
     #[serde(skip)]
     pub funding: FundingCount,
@@ -142,6 +145,17 @@ pub struct Plan {
     pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
     pub(crate) workspace_entry_text: EntryTexts,
+}
+
+impl Plan {
+    pub(crate) fn skipped_while_unpacking(&self, config: &NpmConfig) -> Option<BTreeSet<String>> {
+        config.optional_set_rule().skips_while_unpacking().then(|| {
+            self.inert
+                .union(&self.unpack_skips.bundled)
+                .cloned()
+                .collect()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

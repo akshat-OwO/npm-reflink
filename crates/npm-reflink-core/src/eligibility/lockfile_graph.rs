@@ -1,8 +1,10 @@
 use super::*;
 
+pub(super) type EdgeMap<'a> = BTreeMap<&'a str, Vec<(&'a str, bool)>>;
+
 pub(crate) struct LockfileGraph<'a> {
-    pub(super) edges_out: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
-    pub(super) edges_in: BTreeMap<&'a str, Vec<(&'a str, bool)>>,
+    pub(super) edges_out: EdgeMap<'a>,
+    pub(super) edges_in: EdgeMap<'a>,
     pub(super) incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
     pub(crate) raw_edges: Vec<Vec<RawEdge<'a>>>,
     pub(crate) missing: Vec<MissingDependency<'a>>,
