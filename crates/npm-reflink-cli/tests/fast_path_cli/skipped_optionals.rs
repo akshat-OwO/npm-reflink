@@ -308,6 +308,12 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         "optional": true,
         "dependencies": { "helper": "1.0.0" },
     });
+    let plain_copy = serde_json::json!({ "version": "1.0.0", "inBundle": true, "optional": true });
+    let nowhere_needs_bundler = serde_json::json!({
+        "os": ["npm-reflink-nowhere"],
+        "dependencies": { "bundler": "1.0.0" },
+    });
+    let link_to_bundler = serde_json::json!({ "resolved": "node_modules/bundler", "link": true });
 
     let cases = [
         (
@@ -519,6 +525,26 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             ],
             vec![("node_modules/bundler/node_modules/copy", &listed_copy)],
             Err("optionalDependencies"),
+        ),
+        (
+            "a skipped package beside the copy links back to the bundler",
+            vec![
+                ("bundler", &bundler_beside_nowhere, vec![("copy", &plain)]),
+                (
+                    "bundler/node_modules/beside",
+                    &nowhere_needs_bundler,
+                    vec![],
+                ),
+                ("beside", &nowhere_needs_bundler, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/copy", &plain_copy),
+                (
+                    "node_modules/bundler/node_modules/beside/node_modules/bundler",
+                    &link_to_bundler,
+                ),
+            ],
+            Ok(vec![]),
         ),
     ];
     let runs = cases

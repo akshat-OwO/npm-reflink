@@ -64,7 +64,10 @@ impl<'a> OptionalSets<'a> {
     }
 
     pub(super) fn edges(&self) -> (&'a EdgeMap<'a>, &'a EdgeMap<'a>) {
-        (&self.graph.edges_out, &self.graph.edges_in)
+        match &self.graph.ending_at_inner_links {
+            Some(edges) => (&edges.0, &edges.1),
+            None => (&self.graph.edges_out, &self.graph.edges_in),
+        }
     }
 
     pub(super) fn of(&self, start: &'a str, skipped: &BTreeSet<&'a str>) -> BTreeSet<&'a str> {
