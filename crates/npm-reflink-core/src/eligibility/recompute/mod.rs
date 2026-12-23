@@ -108,6 +108,12 @@ impl RecomputedFields {
         self
     }
 
+    pub(crate) fn add_bundled(&mut self, replanned: Self) {
+        self.flags.extend(replanned.flags);
+        self.normalized.extend(replanned.normalized);
+        self.drops_libc |= replanned.drops_libc;
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.root_name.is_none() && self.locations().next().is_none()
     }

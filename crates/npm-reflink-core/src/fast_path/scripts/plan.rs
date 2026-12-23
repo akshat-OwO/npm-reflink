@@ -38,6 +38,7 @@ pub(crate) fn resolve_plan_scripts(
     store: &Store,
     policy: &Policy,
     npm_major: u32,
+    npm_records_libc: &dyn Fn() -> bool,
     fallback_on_lifecycle_api: bool,
 ) -> Result<ScriptPlanOutcome, FastPathError> {
     let mut dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
@@ -60,9 +61,13 @@ pub(crate) fn resolve_plan_scripts(
         }
     }
 
-    if let Some(reason) =
-        verify_bundled_store_entries(plan, lockfile_raw, &entry_by_path, &mut mutable_paths)
-    {
+    if let Some(reason) = verify_bundled_store_entries(
+        plan,
+        lockfile_raw,
+        &entry_by_path,
+        &mut mutable_paths,
+        npm_records_libc,
+    ) {
         return Ok(ScriptPlanOutcome::Fallback(reason));
     }
 

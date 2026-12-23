@@ -19,6 +19,7 @@ pub(crate) fn verify_bundled_store_entries(
     lockfile_raw: &str,
     entry_by_path: &BTreeMap<&str, &StoreEntry>,
     mutable_paths: &mut BTreeSet<String>,
+    npm_records_libc: &dyn Fn() -> bool,
 ) -> Option<String> {
     let mut expected_by_bundler: BTreeMap<&str, BTreeMap<&str, &PlannedNode>> = BTreeMap::new();
     let mut non_bundled_nested_parents: BTreeSet<&str> = BTreeSet::new();
@@ -170,7 +171,14 @@ pub(crate) fn verify_bundled_store_entries(
                 ));
             };
             let lock_meta = extract_shrinkwrap_pkg_meta(lock_entry_obj);
-            if disk.meta != lock_meta {
+            let mut disk_meta = disk.meta.clone();
+            if disk_meta.contains_key("libc")
+                && !lock_meta.contains_key("libc")
+                && !npm_records_libc()
+            {
+                disk_meta.remove("libc");
+            }
+            if disk_meta != lock_meta {
                 return Some(format!(
                     "{BUNDLED_MISMATCH_REASON}: bundled package `{child_loc}` metadata mismatch between Store Entry and lockfile"
                 ));

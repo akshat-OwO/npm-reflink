@@ -149,6 +149,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         lockfile_raw,
         &entry_by_path,
         &mut extra_mutable,
+        &|| true,
     );
     assert!(res.is_none(), "expected match, got: {res:?}");
     assert!(
@@ -162,6 +163,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         lockfile_raw,
         &entry_by_path,
         &mut extra_mutable_2,
+        &|| true,
     )
     .expect("expected version mismatch fallback");
     assert!(
@@ -179,6 +181,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         &stale_meta_lockfile,
         &entry_by_path,
         &mut extra_mutable_3,
+        &|| true,
     )
     .expect("expected metadata mismatch fallback");
     assert!(
