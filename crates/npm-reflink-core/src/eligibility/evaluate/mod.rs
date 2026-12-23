@@ -226,6 +226,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &workspace_paths,
         &graph,
         &flag_graph,
+        &UnprunedFlags::new(all_packages, &pruned_set, &edge_names),
         &recalculation,
         &left_out,
         overrides,
