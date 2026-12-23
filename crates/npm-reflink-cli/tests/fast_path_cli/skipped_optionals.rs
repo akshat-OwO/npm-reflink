@@ -1,3 +1,5 @@
+use std::{io::Write as _, process::Stdio};
+
 use super::*;
 
 #[test]
@@ -99,6 +101,58 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
             "{repeat}"
         );
     }
+
+    let hidden_path = project.path().join("node_modules/.package-lock.json");
+    let resolved = fs::read_to_string(project.path().join("package-lock.json")).unwrap();
+    fs::remove_dir(project.path().join("node_modules/@win")).unwrap();
+    fs::File::open(&hidden_path)
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+    let modified = || fs::metadata(&hidden_path).unwrap().modified().unwrap();
+    let before = modified();
+    let after_resolve = |grant: &str| {
+        let mut child = fast_path_cli_cmd(
+            project.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            scratch.path(),
+            Some((Path::new("node"), &npm_dir)),
+            &["--command", "install", "--resolved-lockfile-stdin"],
+            false,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let input = format!("{}\n{resolved}{grant}", resolved.len());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+    let asked = "{\"notice\":\"publishing\"}\n";
+    assert_eq!(after_resolve(""), (false, asked.to_owned()));
+    assert_eq!(
+        (tree_paths(project.path(), "node_modules"), modified()),
+        (vec![".package-lock.json".to_owned()], before),
+        "a refused no-op changes nothing"
+    );
+    let (ok, answer) = after_resolve("{\"publish\":true}\n");
+    let answer = answer.strip_prefix(asked).unwrap();
+    let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+    assert_eq!((ok, &answer["status"]), (true, &"noop".into()));
+    assert_eq!(
+        tree_paths(project.path(), "node_modules"),
+        nothing_installed
+    );
 
     let kept = entry(
         "kept",

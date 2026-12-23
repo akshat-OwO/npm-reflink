@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path, time::SystemTime};
 
 use super::{
     ExpectedEntry, HiddenEntries, NoopTree, has_any_non_dot_entry, integrity_matches,
@@ -9,6 +9,7 @@ use crate::{
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
+    reconcile::npm_rereads_the_same_tree,
 };
 
 pub(super) fn is_hoisted_tree_up_to_date(
@@ -159,6 +160,8 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
+    let checked_at = SystemTime::now();
+    let mut newer_workspace = false;
     for (&ws_target, &expected_ver) in &workspace_targets {
         let Some(ws_entry) = hidden_pkgs.get(ws_target) else {
             return false;
@@ -170,9 +173,10 @@ pub(super) fn is_hoisted_tree_up_to_date(
         let Ok(ws_meta) = fs::symlink_metadata(&ws_dir) else {
             return false;
         };
-        if !ws_meta.is_dir() || !mtime_not_newer(&ws_meta, lock_deadline) {
+        if !ws_meta.is_dir() {
             return false;
         }
+        newer_workspace |= !mtime_not_newer(&ws_meta, lock_deadline);
     }
 
     let mut expected_by_nm_dir: BTreeMap<String, BTreeMap<String, ExpectedEntry>> = BTreeMap::new();
@@ -286,9 +290,14 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
+    if newer_workspace && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan) {
+        return false;
+    }
+
     *tree = NoopTree {
         entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
         installed_bundles_differ: plan.installed_bundles_differ(hidden_pkgs),
+        reread_at: newer_workspace.then_some(checked_at),
     };
     true
 }

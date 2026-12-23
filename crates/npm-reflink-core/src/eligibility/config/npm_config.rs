@@ -314,6 +314,11 @@ impl NpmConfig {
             .unwrap_or(FlagWalk::Queue)
     }
 
+    pub(crate) fn prunes_optional_peers(&self) -> bool {
+        self.version()
+            .is_some_and(|version| ((11, 5, 0)..(11, 6, 3)).contains(&version))
+    }
+
     pub(crate) fn ci_recalculates_flags(&self) -> Option<bool> {
         match (self.ci_prunes_extraneous, self.npm_major) {
             (None, Some(major)) if major != 11 => Some(major > 11),

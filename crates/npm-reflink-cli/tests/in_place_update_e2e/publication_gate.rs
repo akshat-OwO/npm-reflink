@@ -337,46 +337,75 @@ fn post_resolve_run_publishes_only_once_granted() {
         .unwrap();
     fs::remove_file(dir.join("package-lock.json")).unwrap();
     let hidden_path = dir.join("node_modules/.package-lock.json");
-    let parsed_hidden: Value =
-        serde_json::from_str(&fs::read_to_string(&hidden_path).unwrap()).unwrap();
+    let installed_hidden = fs::read_to_string(&hidden_path).unwrap();
+    let parsed_hidden: Value = serde_json::from_str(&installed_hidden).unwrap();
     let compact_hidden = serde_json::to_string(&parsed_hidden).unwrap();
     fs::write(&hidden_path, &compact_hidden).unwrap();
-    let log = dir.with_extension("stderr");
-    let mut child = fast_path_cli_cmd(
-        &dir,
-        &h.tmp.path().join("store"),
-        &dir.with_extension("cache"),
-        h.tmp.path(),
-        Some((&node, &npm_dir)),
-        &["--command", "install", "--resolved-lockfile-stdin"],
-        true,
-    )
-    .env("HOME", h.tmp.path().join("home"))
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(fs::File::create(&log).unwrap())
-    .spawn()
-    .unwrap();
-    {
+    for grant in [false, true] {
+        let label = if grant {
+            "granted no-op"
+        } else {
+            "refused no-op"
+        };
+        let log = dir.with_extension("stderr");
+        let mut child = fast_path_cli_cmd(
+            &dir,
+            &h.tmp.path().join("store"),
+            &dir.with_extension("cache"),
+            h.tmp.path(),
+            Some((&node, &npm_dir)),
+            &["--command", "install", "--resolved-lockfile-stdin"],
+            true,
+        )
+        .env("HOME", h.tmp.path().join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         write!(stdin, "{}\n{old_lock}", old_lock.len()).unwrap();
         stdin.flush().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (asked, stdout) = read_or_kill(&mut child, stdout, &log, label, |mut stdout| {
+            let mut line = String::new();
+            stdout.read_line(&mut line)?;
+            Ok((line, stdout))
+        });
+        let stderr = || fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            asked,
+            "{\"notice\":\"publishing\"}\n",
+            "{label}: the run asks first:\n{}",
+            stderr()
+        );
+        assert_eq!(
+            fs::read_to_string(&hidden_path).unwrap(),
+            compact_hidden,
+            "{label}: the Hidden Lockfile stays as it was before the grant"
+        );
+        if grant {
+            stdin.write_all(b"{\"publish\":true}\n").unwrap();
+        }
+        drop(stdin);
+        let answer = read_or_kill(&mut child, stdout, &log, label, read_all);
+        let status = child.wait().unwrap();
+        let stderr = stderr();
+        let hidden = fs::read_to_string(&hidden_path).unwrap();
+        if grant {
+            assert!(status.success(), "{label}:\n{stderr}");
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["status"], "noop", "{label}:\n{stderr}");
+            assert_eq!(hidden, installed_hidden, "{label}: npm's format is back");
+        } else {
+            assert_eq!(status.code(), Some(1), "{label}:\n{stderr}");
+            assert_eq!(
+                (answer.as_str(), hidden),
+                ("", compact_hidden.clone()),
+                "{label}: the run ends without an answer or a write"
+            );
+        }
     }
-    let stdout = BufReader::new(child.stdout.take().unwrap());
-    let answer = read_or_kill(&mut child, stdout, &log, "noop-compact-hidden", read_all);
-    let status = child.wait().unwrap();
-    let stderr = fs::read_to_string(&log).unwrap_or_default();
-    assert!(status.success(), "noop-compact-hidden:\n{stderr}");
-    let parsed: Value = serde_json::from_str(&answer).unwrap();
-    assert_eq!(
-        parsed["status"], "fallback",
-        "noop-compact-hidden:\n{stderr}"
-    );
-    assert_eq!(
-        fs::read_to_string(&hidden_path).unwrap(),
-        compact_hidden,
-        "post-resolve no-op must not rewrite the Hidden Lockfile without a grant"
-    );
 }
 
 #[test]

@@ -32,7 +32,7 @@ pub(crate) fn distrust_hidden_lockfile(root_nm: &Path) -> Result<(), FastPathErr
     set_file_modified(&root_nm.join(HIDDEN_LOCKFILE_NAME), SystemTime::UNIX_EPOCH)
 }
 
-fn set_file_modified(path: &Path, modified: SystemTime) -> Result<(), FastPathError> {
+pub(crate) fn set_file_modified(path: &Path, modified: SystemTime) -> Result<(), FastPathError> {
     let file = fs::File::open(path).map_err(|source| FastPathError::Io {
         operation: "open",
         path: path.to_path_buf(),
