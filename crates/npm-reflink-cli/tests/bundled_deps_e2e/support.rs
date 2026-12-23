@@ -124,44 +124,112 @@ pub(super) fn start_bundled_registry() -> LocalTarballRegistry {
             "bin": { "scoped-bcli": "cli.js" },
         });
 
-        for (name, fields) in [
-            ("inner-a", json!({})),
-            ("lone", json!({})),
+        let mut versions: BTreeMap<&str, serde_json::Map<String, Value>> = BTreeMap::new();
+        for (spec, fields, copy) in [
+            ("inner-a@1.0.0", json!({}), None),
+            ("lone@1.0.0", json!({}), None),
             (
-                "hollow-pkg",
+                "hollow-pkg@1.0.0",
                 json!({
                     "dependencies": { "lone": "1.0.0" },
                     "optionalDependencies": { "plat-leaf": "1.0.0" },
                     "bundleDependencies": ["lone", "plat-leaf"],
                 }),
+                None,
             ),
-            ("plat-leaf", json!({ "os": ["npm-reflink-nowhere"] })),
             (
-                "plat-app",
+                "plat-leaf@1.0.0",
+                json!({ "os": ["npm-reflink-nowhere"] }),
+                None,
+            ),
+            (
+                "plat-app@1.0.0",
                 json!({
                     "os": ["npm-reflink-nowhere"],
                     "dependencies": { "inner-a": "1.0.0", "lone": "1.0.0" },
                 }),
+                None,
             ),
+            (
+                "nested-app@1.0.0",
+                json!({
+                    "dependencies": { "nested-inner": "1.0.0", "nested-leaf": "2.0.0" },
+                    "optionalDependencies": { "nested-plat": "1.0.0" },
+                    "bundleDependencies": ["nested-inner"],
+                }),
+                Some((
+                    "nested-inner",
+                    json!({ "optionalDependencies": { "nested-plat": "1.0.0" } }),
+                )),
+            ),
+            (
+                "nested-plat@1.0.0",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "nested-leaf": "1.0.0" },
+                }),
+                None,
+            ),
+            ("nested-plat@2.0.0", json!({}), None),
+            (
+                "nested-leaf@1.0.0",
+                json!({
+                    "dependencies": { "nested-bud": "1.0.0" },
+                    "bundleDependencies": ["nested-bud"],
+                }),
+                Some(("nested-bud", json!({}))),
+            ),
+            ("nested-leaf@2.0.0", json!({}), None),
+            (
+                "nested-inner@1.0.0",
+                json!({ "optionalDependencies": { "nested-plat": "1.0.0" } }),
+                None,
+            ),
+            ("nested-bud@1.0.0", json!({}), None),
         ] {
-            let mut manifest = json!({ "name": name, "version": "1.0.0", "license": "MIT" });
-            for (key, value) in fields.as_object().unwrap() {
-                manifest[key] = value.clone();
-            }
-            let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
-            let (tgz, integrity) = build_tgz(&[("package.json", &bytes, 0o644)]);
-            let tarball = format!("/{name}/-/{name}-1.0.0.tgz");
-            manifest["dist"] = json!({
+            let manifest = |spec: &str, fields: &Value| {
+                let (name, version) = spec.split_once('@').unwrap();
+                let mut manifest = json!({ "name": name, "version": version, "license": "MIT" });
+                for (key, value) in fields.as_object().unwrap() {
+                    manifest[key] = value.clone();
+                }
+                manifest
+            };
+            let (name, version) = spec.split_once('@').unwrap();
+            let mut published = manifest(spec, &fields);
+            let own = serde_json::to_vec_pretty(&published).unwrap();
+            let copy = copy.map(|(name, fields)| {
+                let copied = manifest(&format!("{name}@1.0.0"), &fields);
+                (
+                    format!("node_modules/{name}/package.json"),
+                    serde_json::to_vec_pretty(&copied).unwrap(),
+                )
+            });
+            let mut files = vec![("package.json", own.as_slice(), 0o644)];
+            files.extend(
+                copy.iter()
+                    .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), 0o644)),
+            );
+            let (tgz, integrity) = build_tgz(&files);
+            let tarball = format!("/{name}/-/{name}-{version}.tgz");
+            published["dist"] = json!({
                 "tarball": format!("{base}{tarball}"),
                 "integrity": integrity.to_sri(),
             });
             routes.insert(tarball, tgz);
+            versions
+                .entry(name)
+                .or_default()
+                .insert(version.to_owned(), published);
+        }
+        for (name, versions) in versions {
+            let latest = versions.keys().next_back().unwrap().clone();
             routes.insert(
                 format!("/{name}"),
                 serde_json::to_vec(&json!({
                     "name": name,
-                    "dist-tags": { "latest": "1.0.0" },
-                    "versions": { "1.0.0": manifest },
+                    "dist-tags": { "latest": latest },
+                    "versions": versions,
                 }))
                 .unwrap(),
             );

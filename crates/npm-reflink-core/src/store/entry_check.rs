@@ -67,7 +67,7 @@ impl Store {
                     .compare_entry(&entry, &record, ContentCheck::WhenStatDiffers)
                     .map_err(record_err)?;
                 if matches!(compared, Compared::NeedsTarball(_)) {
-                    if self.compare_with_tarball(&entry, used, unpack)? {
+                    if self.compare_with_tarball(&entry, Some(&record), used, unpack)? {
                         return Ok(());
                     }
                     compared = self
@@ -231,7 +231,7 @@ impl Store {
             path: self.entry_record_path(&integrity, kind),
             source,
         };
-        if self.compare_with_tarball(entry, used, unpack)? {
+        if self.compare_with_tarball(entry, None, used, unpack)? {
             return Ok(());
         }
         scan_tree(&entry.path)
@@ -251,6 +251,7 @@ impl Store {
     fn compare_with_tarball(
         &self,
         entry: &StoreEntry,
+        recorded: Option<&EntryRecord>,
         used: &Use<'_>,
         unpack: UnpackTarball<'_>,
     ) -> Result<bool, StoreError> {
@@ -278,13 +279,17 @@ impl Store {
         let expected = self.finalize_staged(&integrity, kind, &staging, |found| {
             EntryRecord::of_tree(integrity, Provenance::Ingested, &staging, found, &hashes)
         })?;
+        let undamaged = match recorded {
+            Some(recorded) => expected.with_execute_bits_of(recorded),
+            None => expected.clone(),
+        };
         let identity = fs_identity(&entry.path);
         let compared = self
-            .compare_entry(entry, &expected, ContentCheck::Always)
+            .compare_entry(entry, &undamaged, ContentCheck::Always)
             .map_err(record_err)?;
         let damage = match compared {
             Compared::Same => {
-                self.write_entry_record(&expected, kind)
+                self.write_entry_record(&undamaged, kind)
                     .map_err(record_err)?;
                 return Ok(true);
             }
