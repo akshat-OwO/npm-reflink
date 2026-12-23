@@ -172,6 +172,28 @@ pub(super) fn packages_inside<'a>(
         .take_while(move |(inside, _)| inside.starts_with(folder.as_str()))
 }
 
+pub(super) fn taken_out_with_skipped<'a>(
+    packages: &'a Packages<'a>,
+    skipped: &BTreeSet<&'a str>,
+    config: &NpmConfig,
+) -> BTreeSet<&'a str> {
+    let link_target = |loc: &&str| {
+        let link = packages.get(*loc).filter(|entry| entry.link)?;
+        resolve_link_target(packages, link).filter(|target| is_inside_node_modules(target))
+    };
+    let targets: BTreeSet<&str> = skipped.iter().filter_map(link_target).collect();
+    if targets.is_empty() || config.lists_skipped_packages() {
+        return BTreeSet::new();
+    }
+    targets
+        .into_iter()
+        .flat_map(|target| {
+            let inside = packages_inside(packages, target).map(|(loc, _)| loc);
+            std::iter::once(target).chain(inside)
+        })
+        .collect()
+}
+
 pub(super) fn skipped_bundlers(
     inputs: &SkipInputs<'_, '_>,
     skipped: &BTreeSet<&str>,
