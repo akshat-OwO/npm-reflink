@@ -216,6 +216,30 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/tests"
           NPM_REFLINK_TEST_NPM_VERSION="$npm_version" cargo nextest run --workspace --no-fail-fast
 
+      # The hook works out the name of a file in Node's module compile cache, which Node doesn't
+      # document. This test compares it with a cache that Node wrote.
+      - name: Install Node 22
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Check the compile cache of Node 22
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo nextest run -p npm-reflink-cli --test hook_e2e npm_modules_the_hook_loads_use_the_compile_cache_npm_filled
+
+      - name: Install Node 24
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check the compile cache of Node 24
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo nextest run -p npm-reflink-cli --test hook_e2e npm_modules_the_hook_loads_use_the_compile_cache_npm_filled
+
       # Apple's developer tools keep their own cache, xcrun_db, in the temp folder.
       - name: Check that the tests left nothing behind
         if: ${{ !cancelled() && steps.temp.outcome == 'success' }}
