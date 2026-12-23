@@ -101,7 +101,7 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
     for (const arm of shuffled(ARMS)) {
       sleep(500);
       for (const kind of ["warm", "empty-compile-cache"]) {
-        if (kind !== "warm") fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true });
+        if (kind !== "warm") fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
         const { ms, cpu } = npm(arm, timed);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
       }
