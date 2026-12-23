@@ -376,6 +376,28 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     assert!(noop_out.status.success());
     assert_eq!(parse_single_json_stdout(&noop_out)["status"], "noop");
 
+    let settled = fs::metadata(&hidden_lockfile).unwrap().modified().unwrap();
+    fs::write(project.path().join("packages/pkg-a/new.txt"), "new").unwrap();
+    fs::File::open(project.path().join("packages/pkg-a"))
+        .unwrap()
+        .set_modified(settled + Duration::from_secs(1))
+        .unwrap();
+    let new_file_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--ignore-scripts"],
+        false,
+    );
+    assert!(new_file_out.status.success());
+    assert_eq!(parse_single_json_stdout(&new_file_out)["status"], "noop");
+    assert!(
+        fs::metadata(&hidden_lockfile).unwrap().modified().unwrap() > settled,
+        "a no-op that read every installed package must mark the Hidden Lockfile as current"
+    );
+
     fs::remove_dir_all(project.path().join("node_modules")).unwrap();
     fs::remove_dir_all(project.path().join("packages/pkg-b/node_modules")).unwrap();
     fs::create_dir_all(project.path().join("node_modules/.cache")).unwrap();

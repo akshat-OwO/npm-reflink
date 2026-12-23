@@ -201,5 +201,60 @@ fn linked_in_place_update_relinks_a_workspace_as_npm_does() {
         ],
     );
     let two = h.workspace_files("gen-ws-two", &[("changer", "2.0.0"), ("added", "^1.0.0")]);
-    check_update_in(&h, Strategy::Linked, "linked-ws-one-to-two", &one, &two);
+    let (vanilla, hooked) =
+        check_update_in(&h, Strategy::Linked, "linked-ws-one-to-two", &one, &two);
+    if expect(Strategy::Linked) == Expect::InPlace {
+        check_range_edit(&h, "linked-ws-range", &vanilla, &hooked);
+    }
+}
+
+fn check_range_edit(h: &Harness, label: &str, vanilla: &Path, hooked: &Path) {
+    for dir in [vanilla, hooked] {
+        let manifest = dir.join("packages/ws/package.json");
+        let text = fs::read_to_string(&manifest).unwrap();
+        let edited = text.replace("\"added\": \"^1.0.0\"", "\"added\": \">=1.0.0 <2\"");
+        assert_ne!(edited, text, "{label}: the workspace needs a range to edit");
+        fs::write(manifest, edited).unwrap();
+    }
+    let plain = h.npm(vanilla, false, &["install"]);
+    let fast = h.npm(hooked, true, &["install"]);
+    let fast_stderr = String::from_utf8_lossy(&fast.stderr);
+    assert!(
+        fast_stderr.contains("post-resolve fast-path: status=noop"),
+        "{label}: npm's resolved tree is already installed:\n{fast_stderr}"
+    );
+    assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
+    assert_projects_match(vanilla, hooked);
+}
+
+#[test]
+fn workspace_edits_update_in_place_as_npm_does() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let one = h.workspace_files("gen-ws-one", &[("changer", "1.0.0"), ("gone", "^1.0.0")]);
+    let two = h.workspace_files("gen-ws-two", &[("changer", "2.0.0"), ("added", "^1.0.0")]);
+    let vanilla = h.dir("ws-vanilla");
+    let hooked = h.dir("ws-hooked");
+    let add_file = |name: &str| {
+        for dir in [&vanilla, &hooked] {
+            let hidden = fs::metadata(dir.join("node_modules/.package-lock.json")).unwrap();
+            let newer = hidden.modified().unwrap() + Duration::from_millis(20);
+            fs::write(dir.join("packages/ws").join(name), "new").unwrap();
+            fs::File::open(dir.join("packages/ws"))
+                .unwrap()
+                .set_modified(newer)
+                .unwrap();
+        }
+    };
+    for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
+        write_project(dir, &one);
+        h.npm(dir, is_hooked, &["ci"]);
+        add_build_output(dir);
+    }
+    add_file("before-update.txt");
+    check_next(&h, Strategy::Hoisted, "ws-update", &vanilla, &hooked, &two);
+    add_file("before-range-edit.txt");
+    check_range_edit(&h, "ws-range", &vanilla, &hooked);
 }

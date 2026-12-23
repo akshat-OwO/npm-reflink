@@ -281,7 +281,7 @@ pub(super) fn noop_or_in_place(
         let t_noop = Instant::now();
         let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
-        if let Some(entries_current) = tree_state
+        if let Some(tree) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
                 opts,
                 &ctx.plan,
@@ -327,8 +327,8 @@ pub(super) fn noop_or_in_place(
                     &ctx.manifests,
                     &mut res,
                     materializer.umask(),
-                    opts.post_resolve(),
-                    entries_current,
+                    tree,
+                    opts.post_resolve().then_some(materializer),
                 )? {
                     return Ok(ControlFlow::Break(
                         ctx.emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON),

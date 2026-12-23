@@ -94,7 +94,7 @@ pub(crate) fn revalidate_under_lock(
 ) -> Result<Option<FastPathResult>, FastPathError> {
     let is_install = plan.command == InstallCommand::Install;
     if is_install
-        && let Some(entries_current) = noop_tree_state(&opts.cwd, plan, manifests)
+        && let Some(tree) = noop_tree_state(&opts.cwd, plan, manifests)
         && let Some(mut res) = build_noop_or_fallback(
             opts,
             plan,
@@ -158,8 +158,8 @@ pub(crate) fn revalidate_under_lock(
                 manifests,
                 &mut res,
                 materializer.umask(),
-                opts.post_resolve(),
-                entries_current,
+                tree,
+                None,
             )? {
                 let elapsed = total_start.elapsed();
                 if opts.debug {

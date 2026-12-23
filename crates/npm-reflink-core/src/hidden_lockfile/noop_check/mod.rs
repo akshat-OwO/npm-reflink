@@ -20,19 +20,28 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
     noop_tree_state(cwd, plan, manifests).is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoopTree {
+    pub(crate) entries_current: bool,
+    pub(crate) reread_at: Option<SystemTime>,
+}
+
 pub(crate) fn noop_tree_state(
     cwd: &Path,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
-) -> Option<bool> {
-    let mut entries_current = true;
+) -> Option<NoopTree> {
+    let mut tree = NoopTree {
+        entries_current: true,
+        reread_at: None,
+    };
     let up_to_date = match plan.linked.as_ref() {
         Some(linked) => {
-            is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut entries_current)
+            is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut tree.entries_current)
         }
-        None => is_hoisted_tree_up_to_date(cwd, plan, manifests, &mut entries_current),
+        None => is_hoisted_tree_up_to_date(cwd, plan, manifests, &mut tree),
     };
-    up_to_date.then_some(entries_current)
+    up_to_date.then_some(tree)
 }
 
 pub(super) fn workspace_entries_current(hidden: &Lockfile<'_>, plan: &Plan) -> bool {
