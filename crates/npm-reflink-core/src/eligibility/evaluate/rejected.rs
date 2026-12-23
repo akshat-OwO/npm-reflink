@@ -5,6 +5,7 @@ pub(in crate::eligibility) struct HostChecks<'a> {
     pub(in crate::eligibility) platform: &'a Platform,
     pub(in crate::eligibility) libc: Option<&'a str>,
     pub(in crate::eligibility) engines: bool,
+    pub(in crate::eligibility) unpacked: Option<&'a BTreeSet<String>>,
 }
 
 struct Requirements<'r, 'a> {
@@ -47,6 +48,12 @@ impl HostChecks<'_> {
         let names_platform = entry.os.is_some() || entry.cpu.is_some() || entry.libc.is_some();
         let names_engines = self.engines && entry.engines.is_some();
         if entry.optional || entry.link || !(names_platform || names_engines) {
+            return Vec::new();
+        }
+        if self
+            .unpacked
+            .is_some_and(|unpacked| unpacked.contains(path))
+        {
             return Vec::new();
         }
         self.unmet(path, &entry.into(), engine_eval)
@@ -93,6 +100,7 @@ impl HostChecks<'_> {
             platform,
             libc: host_libc,
             engines: checks_engines,
+            ..
         } = *self;
         let Requirements {
             os,
