@@ -68,12 +68,12 @@ fn holds_a_lost_link(
     Ok(false)
 }
 
-pub(super) fn adopt(store: &Store, entry: &StoreEntry, id: &Integrity) -> Result<(), StoreError> {
+pub(crate) fn adopt(store: &Store, entry: &StoreEntry, id: &Integrity) -> Result<(), StoreError> {
     if entry.kind() == EntryKind::ReadOnly && store.publishes_writable_entries() {
         return Ok(());
     }
     store
-        .ingest_with(id, |staging| {
+        .ingest_build(id, |staging| {
             share_tree(entry.path(), staging)?;
             record_links(staging, &[])
         })

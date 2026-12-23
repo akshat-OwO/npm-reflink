@@ -1,4 +1,4 @@
-mod adopt;
+pub(crate) mod adopt;
 mod candidates;
 mod ingest;
 mod key;

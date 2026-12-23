@@ -603,3 +603,25 @@ fn new_records_are_filed_after_a_killed_check_and_behind_a_torn_one() {
         assert!(!log.exists(), "{case}");
     }
 }
+
+#[test]
+fn damage_also_drops_a_build_adopted_under_a_new_key() {
+    const OLD: Integrity = Integrity::from_sha512_bytes([0x24; 64]);
+    const NEW: Integrity = Integrity::from_sha512_bytes([0x25; 64]);
+    for (case, dir, kind) in stores() {
+        let store = open(&dir, kind);
+        let old = store.ingest_build(&OLD, fill).unwrap();
+        crate::build_cache::adopt::adopt(&store, &old, &NEW).unwrap();
+        assert!(store.lookup(&NEW).is_some(), "{case}");
+        let entry = ingest(&store, &INTEGRITY);
+        store.file_new_records().unwrap();
+        make_writable(&entry.path().join("lib"));
+        edit(&entry.path().join("lib/index.js"), "");
+        open(&dir, kind)
+            .check_entry(&INTEGRITY, kind, &used_now(), &not_cached)
+            .unwrap();
+        let after = open(&dir, kind);
+        assert!(after.lookup(&OLD).is_none(), "{case}");
+        assert!(after.lookup(&NEW).is_none(), "{case}");
+    }
+}
