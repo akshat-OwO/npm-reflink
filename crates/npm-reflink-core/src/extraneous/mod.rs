@@ -236,7 +236,7 @@ pub(crate) fn pruned_locations<'a>(
     Ok((pruned, orphans))
 }
 
-fn is_at_or_below(loc: &str, ancestor: &str) -> bool {
+pub(crate) fn is_at_or_below(loc: &str, ancestor: &str) -> bool {
     loc == ancestor
         || loc
             .strip_prefix(ancestor)
