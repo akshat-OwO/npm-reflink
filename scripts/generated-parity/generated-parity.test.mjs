@@ -249,9 +249,7 @@ test('skips exactly what a known difference explains', () => {
   const folder = 'd packages/a/node_modules 0755\n';
   assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
   assert.deepEqual(known({ tree: folder + file('packages/a/node_modules/b') }, {})[0], [], 'it was not empty');
-  const skippedFolder = { tree: 'd node_modules/a 0755\nd node_modules/a/node_modules 0755\n' };
-  assert.deepEqual(known(skippedFolder, {}, { npmVersion: '11.6.1' }), [['empty node_modules of a workspace'], 0, true]);
-  assert.deepEqual(known(skippedFolder, {})[0], [], 'npm no longer leaves it');
+  assert.deepEqual(known({ tree: 'd node_modules/a 0755\n' }, {}, { npmVersion: '11.6.1' })[0], [], 'not in a workspace');
 
   const peer = (version) => ({ packages: { 'node_modules/b': { peer: true, optional: true, engines: { node: version } } } });
   const present = { ...peer('>=99'), tree: file('node_modules/b') };
@@ -310,22 +308,49 @@ test('a rule for a bundled package leaves the other packages alone', () => {
   assert.deepEqual(known(bundles('c', 'b'), bundles('b'))[0], [], 'another list');
 });
 
+test('skips an empty folder only when it belongs to an omitted package', () => {
+  const [parent, at] = ['node_modules/a', 'node_modules/a/node_modules/@s/b'];
+  const tree = (...folders) => `f ${parent}/package.json 0644 1 ${HASH} links=1\n${folders.map((folder) => `d ${folder} 0755\n`).join('')}`;
+  const run = (flags, ...folders) => ({ packages: { [parent]: {}, [at]: flags }, tree: tree(...folders) });
+  const parents = [`${parent}/node_modules`, `${parent}/node_modules/@s`];
+  const before = { edits: [], run: ['install'], exit: 0 };
+  const update = (npmVersion, ...command) => ({ npmVersion, run: command, history: [before, { ...before, run: command }] });
+  const omit = update('11.6.1', 'install', '--omit=optional');
+  const rule = ['empty folder of an omitted package'];
+  const optional = { optional: true };
+  assert.deepEqual(known(run(optional, ...parents, at), run(optional), omit), [rule, 0, true]);
+  const bundler = { ...optional, bundleDependencies: ['c'] };
+  assert.deepEqual(known(run(bundler, ...parents, at, `${at}/node_modules`), run(bundler), omit), [rule, 0, true]);
+  assert.equal(known(run(optional, ...parents, at, `${parent}/node_modules/c`), run(optional), omit)[1], 1, 'an unrelated folder');
+  assert.equal(known(run(optional, ...parents, at, `${at}/node_modules`), run(optional), omit)[1], 1, 'it bundles nothing');
+  assert.deepEqual(known(run({}, ...parents, at), run({}), omit)[0], [], 'nothing omits it');
+  const others = [
+    update('11.6.0', 'install', '--omit=optional'),
+    update('11.6.2', 'install', '--omit=optional'),
+    update('11.6.1', 'ci', '--omit=optional'),
+    update('11.6.1', 'install', '--omit=dev'),
+    { ...omit, history: [before] },
+  ];
+  for (const other of others) assert.deepEqual(known(run(optional, ...parents, at), run(optional), other)[0], [], JSON.stringify(other));
+});
+
 test('skips a package missing from a bundle only when it has a bundle itself', () => {
   const at = 'node_modules/a/node_modules/c';
-  const run = (inBundle, added, { bundled = ['b'], own = ['d'] } = {}) => ({
-    packages: { 'node_modules/a': { bundleDependencies: bundled }, [at]: { inBundle: true, bundleDependencies: own } },
+  const run = (inBundle, added, { own = ['d'] } = {}) => ({
+    packages: { 'node_modules/a': { version: '1.0.0', bundleDependencies: ['b'] }, [at]: { inBundle: true, bundleDependencies: own } },
     hidden: JSON.stringify({ packages: { [at]: { inBundle } } }),
     stdout: `\nadded ${added} packages in 2s\n`,
   });
   const rule = ['package missing from a bundle, with a bundle of its own'];
-  const resolved = { status: 'done-after-resolve', run: ['install'] };
+  const inTarball = (...names) => ({ a: { '1.0.0': { $bundled: Object.fromEntries(names.map((name) => [name, '1.0.0'])) } } });
+  const resolved = { status: 'done-after-resolve', run: ['install'], packages: inTarball('b') };
   assert.deepEqual(known(run(true, 2), run(undefined, 3), resolved), [rule, 0, true]);
   assert.equal(known(run(true, 2), run(undefined, 4), resolved)[1], 2, 'two more than npm');
-  assert.deepEqual(known(run(true, 2), run(undefined, 3))[0], [], 'npm did not resolve it');
-  for (const other of [{ bundled: ['b', 'c'] }, { own: null }]) {
-    const plain = run(true, 2, other);
-    assert.deepEqual(known(plain, run(undefined, 3, other), resolved)[0], [], JSON.stringify(other));
-  }
+  assert.deepEqual(known(run(true, 2), run(undefined, 3), { packages: inTarball('b') })[0], [], 'npm did not resolve it');
+  assert.deepEqual(known(run(true, 2, { own: null }), run(undefined, 3, { own: null }), resolved)[0], [], 'it has no bundle');
+  const shipped = { ...resolved, packages: inTarball('b', 'c', 'd') };
+  assert.deepEqual(known(run(true, 2), run(undefined, 2), shipped).slice(0, 2), [[], 1], 'the tarball has it');
+  assert.deepEqual(known(run(true, 2), run(undefined, 3), shipped)[0], [], 'the tarball has it, with another count');
 });
 
 test('skips only the lockfile entries of what a skipped package bundles', () => {

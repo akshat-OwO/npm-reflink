@@ -122,6 +122,14 @@ function fits(range, version) {
   );
 }
 
+/** Differences in folders that npm has, without a file inside, and npm-reflink doesn't. */
+function emptyFolders(found, { tree }) {
+  const contents = tree.split('\n').filter((line) => !line.startsWith('d '));
+  return entriesOf(found, 'node_modules').filter(
+    ([, { path, text }]) => text.startsWith('- d ') && !contents.some((line) => line.includes(` ${path}/`)),
+  );
+}
+
 const omitted = (run, type) => run.includes(`--omit=${type}`);
 
 /** The file that a differing `.bin` link points to, or the `.bin` folder itself. */
@@ -228,20 +236,32 @@ export const RULES = [
     },
   },
   {
-    // npm keeps the folder of a workspace's `node_modules` when it has nothing to put there. Before
-    // 11.6.2 it can also leave the folder of a package it skipped.
+    // npm keeps the folder of a workspace's `node_modules` when it has nothing to put there.
     known: 'empty node_modules of a workspace',
     docs: ACCEPTED,
-    explains({ found, plain, npmVersion }) {
-      const contents = plain.tree.split('\n').filter((line) => !line.startsWith('d '));
-      const inWorkspace = /^packages\/[^/]+\/node_modules(?:\/@[^/]+)?$/;
-      return keysOf(
-        entriesOf(found, 'node_modules').filter(([, { text }]) => {
-          const folder = /^- d (\S+) /.exec(text)?.[1];
-          if (!folder || contents.some((line) => line.includes(` ${folder}/`))) return false;
-          return inWorkspace.test(folder) || (folder.startsWith('node_modules/') && order(npmVersion, '11.6.2') < 0);
-        }),
-      );
+    explains: ({ found, plain }) =>
+      keysOf(emptyFolders(found, plain).filter(([, { path }]) => /^packages\/[^/]+\/node_modules(?:\/@[^/]+)?$/.test(path))),
+  },
+  {
+    // When npm 11.6.1 replaces a package, it moves back what was in the old folder's `node_modules`. It
+    // takes a package that `--omit` leaves out for one of those, and creates its folder.
+    known: 'empty folder of an omitted package',
+    docs: ACCEPTED,
+    explains({ found, plain, npmVersion, run, history }) {
+      if (npmVersion !== '11.6.1' || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      const packages = lockedPackages(plain);
+      const omits = (type) => omitted(run, type);
+      const leftOut = absentPackages(plain).filter((at) => {
+        const { dev, optional, devOptional, peer } = packages[at];
+        const parent = at.slice(0, at.lastIndexOf('/node_modules/'));
+        return (
+          parent.includes('node_modules/') && packages[parent] && isInstalled(plain, parent) &&
+          ((dev && omits('dev')) || (optional && omits('optional')) || (peer && omits('peer')) || (devOptional && omits('dev') && omits('optional')))
+        );
+      });
+      const created = leftOut.map((at) => (packages[at].bundleDependencies ? `${at}/node_modules` : at));
+      const belowParent = (path, at) => at === path || (at.startsWith(`${path}/`) && !isInstalled(plain, path));
+      return keysOf(emptyFolders(found, plain).filter(([, { path }]) => created.some((at) => belowParent(path, at))));
     },
   },
   {
@@ -309,14 +329,16 @@ export const RULES = [
     // it. It installs one that has a bundle itself, but doesn't count it.
     known: 'package missing from a bundle, with a bundle of its own',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status }, workDir }) {
+    explains({ found, plain, reflink, path: { status }, workDir, testCase }) {
       if (status !== 'done-after-resolve') return [];
       const packages = lockedPackages(plain);
       const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
         const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
         if (!packages[location]?.inBundle || !packages[location].bundleDependencies || !text.endsWith(': true -> (absent)')) return false;
-        const bundler = packages[location.slice(0, location.lastIndexOf('/node_modules/'))];
-        return Boolean(bundler?.bundleDependencies) && ![bundler.bundleDependencies].flat().includes(packageName(location));
+        const parent = location.slice(0, location.lastIndexOf('/node_modules/'));
+        const { name = packageName(parent), version, bundleDependencies } = packages[parent] ?? {};
+        const { $bundled } = testCase.packages[name]?.[version] ?? {};
+        return Boolean(bundleDependencies && $bundled) && !Object.hasOwn($bundled, packageName(location));
       });
       const more = moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
       return keysOf(flags.length > 0 && more === flags.length ? [...flags, ...entriesOf(found, 'stdout')] : flags);

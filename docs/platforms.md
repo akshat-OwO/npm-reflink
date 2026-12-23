@@ -91,9 +91,9 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | --- | --- |
 | Before 11.6.2 | npm-reflink links a command that npm leaves out. When two packages provide the same command and one is skipped because it is for another platform or left out by `--omit`, older npm can create no link. npm-reflink links the installed package's command, as npm does since 11.6.2. |
 | Before 11.6.0 | npm-reflink replaces `${VAR?}` in `.npmrc` with an empty string when `VAR` isn't set, as npm does since 11.6.0. Older npm doesn't know this form and keeps the text, so it can read such a setting differently. |
-| Before 11.6.2 | npm can leave empty folders of packages it skipped in `node_modules`. npm-reflink leaves none. |
 | 11.3.0 to 11.6.1 | npm lists the optional packages it skipped in `node_modules/.package-lock.json`, most of them marked `ideallyInert`, and counts them in "added N packages". npm-reflink does neither. |
 | 11.5.0 to 11.6.2 | In some projects, a fresh `npm install` with npm drops optional packages for other platforms from `package-lock.json`. npm-reflink keeps them. |
+| 11.6.1 | When `npm install --omit=…` over an existing `node_modules` replaces a package, npm can create an empty folder in it for a dependency that `--omit` leaves out. npm-reflink doesn't. |
 | 11.6.1, 11.6.2 | `npm ci --omit=peer` can leave out a dependency of your project, when another package has it as a peer dependency. npm-reflink installs it. |
 | 11.6.2 | With workspaces and `overrides`, `npm ci` can leave out a package that a workspace needs. npm-reflink installs it. |
 | 11 and later | npm warns `gitignore-fallback` when it packs a Git dependency that has a `.gitignore` and no `.npmignore`. When npm-reflink 0.6.0 stored the dependency, a newer version reuses it without that warning until the dependency is prepared again, such as for a new commit or npm version. |

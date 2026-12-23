@@ -60,6 +60,15 @@ const CASES = [
     steps: [step('ci'), step('install', set('dependencies', 'b', '1.0.0')), step('ci')],
   },
   {
+    // npm creates an empty `node_modules/a/node_modules/b`. The Fast-Path doesn't.
+    known: 'empty folder of an omitted package',
+    npm: [11],
+    versions: ['11.6.1', '11.6.1'],
+    packages: { a: { '1.0.0': {}, '2.0.0': { optionalDependencies: { b: '1.0.0' } } }, b: { '1.0.0': {}, '2.0.0': {} } },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' }, optionalDependencies: { b: '2.0.0' } }) },
+    steps: [step('install --omit=optional'), step('install --omit=optional', set('dependencies', 'a', '2.0.0'))],
+  },
+  {
     // npm leaves `node_modules/.package-lock.json`. The Fast-Path deletes `node_modules`.
     known: 'node_modules of an empty install',
     npm: [10, 11, 12],
