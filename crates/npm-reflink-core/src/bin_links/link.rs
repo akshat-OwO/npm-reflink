@@ -8,13 +8,43 @@ pub fn materialize_bin_links(
     umask: Umask,
     workers: usize,
 ) -> Result<(), BinLinksError> {
-    let planned = plan_bin_links(plan)?;
-    let mut targets = TargetCache::before_swap(cwd, staged_nm_roots);
-    let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut links: Vec<(PathBuf, &str)> = Vec::with_capacity(planned.len());
-    let mut fix_targets: BTreeSet<PathBuf> = BTreeSet::new();
+    let (local_links, packages): (Vec<_>, Vec<_>) = plan_bin_links(plan)?
+        .into_iter()
+        .partition(|bin| bin.workspace_target.is_some());
+    let mut targets = TargetCache::before_swap(Staging {
+        cwd,
+        plan,
+        staged_nm_roots,
+    });
+    let mut fixed: BTreeSet<PathBuf> = BTreeSet::new();
+    for bins in [packages, local_links] {
+        link_staged_bins(
+            cwd,
+            &bins,
+            staged_nm_roots,
+            &mut targets,
+            &mut fixed,
+            umask,
+            workers,
+        )?;
+    }
+    Ok(())
+}
 
-    for bin in &planned {
+fn link_staged_bins(
+    cwd: &Path,
+    bins: &[PlannedBinLink],
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+    targets: &mut TargetCache<'_>,
+    fixed: &mut BTreeSet<PathBuf>,
+    umask: Umask,
+    workers: usize,
+) -> Result<(), BinLinksError> {
+    let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut links: Vec<(PathBuf, &str)> = Vec::with_capacity(bins.len());
+    let mut fix_targets: Vec<PathBuf> = Vec::new();
+
+    for bin in bins {
         let staged_link = resolve_in_staged(staged_nm_roots, &bin.link_rel_path)
             .ok_or_else(|| missing_staged_root_err(cwd, &bin.link_rel_path))?;
         let staged_bin_dir = resolve_in_staged(staged_nm_roots, &bin.bin_dir_rel)
@@ -34,7 +64,9 @@ pub fn materialize_bin_links(
 
         bin_dirs.insert(staged_bin_dir);
         links.push((staged_link, bin.symlink_target.as_str()));
-        fix_targets.insert(canonical_target);
+        if fixed.insert(canonical_target.clone()) {
+            fix_targets.push(canonical_target);
+        }
     }
 
     let bin_dirs: Vec<PathBuf> = bin_dirs.into_iter().collect();
@@ -52,7 +84,6 @@ pub fn materialize_bin_links(
         |(link, _)| link.as_path(),
         |(link, target)| create_file_symlink(Path::new(target), link),
     )?;
-    let fix_targets: Vec<PathBuf> = fix_targets.into_iter().collect();
     for_each_entry(&fix_targets, workers, PathBuf::as_path, |target| {
         fix_bin_target(target, umask)
     })

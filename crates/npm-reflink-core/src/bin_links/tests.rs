@@ -727,9 +727,9 @@ fn workspace_bin_into_node_modules_follows_the_staged_tree() {
         )
         .unwrap();
         symlink("../../node_modules/reg", workspace.join("dir")).unwrap();
-        symlink("../../node_modules/reg/gone.js", workspace.join("gone.js")).unwrap();
+        symlink("../../node_modules/.bin/reg", workspace.join("command")).unwrap();
 
-        let plan = make_plan(vec![PlannedNode {
+        let workspace_node = PlannedNode {
             path: "node_modules/a".to_owned(),
             name: "a".to_owned(),
             version: Some("1.0.0".to_owned()),
@@ -747,23 +747,54 @@ fn workspace_bin_into_node_modules_follows_the_staged_tree() {
             bins: BTreeMap::from([
                 ("file".to_owned(), "file.js".to_owned()),
                 ("dir".to_owned(), "dir/script.js".to_owned()),
-                ("gone".to_owned(), "gone.js".to_owned()),
+                ("command".to_owned(), "command".to_owned()),
+                ("unbuilt".to_owned(), "dist/unbuilt.js".to_owned()),
             ]),
-        }]);
+        };
+        let package_node = PlannedNode {
+            path: "node_modules/reg".to_owned(),
+            name: "reg".to_owned(),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-reg".to_owned(),
+                resolved: None,
+                derived: None,
+            },
+            bins: BTreeMap::from([("reg".to_owned(), "script.js".to_owned())]),
+            ..workspace_node.clone()
+        };
+        let plan = make_plan(vec![workspace_node, package_node]);
         let roots = BTreeMap::from([("node_modules".to_owned(), staged_nm.clone())]);
 
         materialize_bin_links(project, &plan, &roots, Umask::new(0o022), 2).unwrap();
 
-        for (name, target) in [("file", "../a/file.js"), ("dir", "../a/dir/script.js")] {
+        for (name, target) in [
+            ("file", "../a/file.js"),
+            ("dir", "../a/dir/script.js"),
+            ("command", "../a/command"),
+        ] {
             assert_eq!(
                 fs::read_link(staged_nm.join(".bin").join(name)).unwrap(),
                 Path::new(target)
             );
         }
-        assert!(fs::symlink_metadata(staged_nm.join(".bin/gone")).is_err());
+        assert!(fs::symlink_metadata(staged_nm.join(".bin/unbuilt")).is_err());
         assert_eq!(mode(&staged), 0o755);
         if replaces_a_tree {
             assert_eq!(mode(&live), 0o644, "the old tree stays as it was");
         }
+
+        let tool = project.join("tool.js");
+        fs::write(&tool, b"console.log('tool')\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::create_dir_all(workspace.join("node_modules/old")).unwrap();
+        symlink(&tool, workspace.join("node_modules/old/cli.js")).unwrap();
+        for lost in ["../../node_modules/reg/gone.js", "node_modules/old/cli.js"] {
+            fs::remove_dir_all(staged_nm.join(".bin")).unwrap();
+            fs::remove_file(workspace.join("file.js")).unwrap();
+            symlink(lost, workspace.join("file.js")).unwrap();
+            let err = materialize_bin_links(project, &plan, &roots, Umask::new(0o022), 2);
+            assert!(matches!(err, Err(BinLinksError::UnsafeTarget { .. })));
+        }
+        assert_eq!(mode(&tool), 0o644);
     }
 }

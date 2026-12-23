@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    eligibility::{Plan, PlannedNode, PlannedNodeKind, node_modules_depth},
+    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules, node_modules_depth},
     hidden_lockfile::{en_locale_cmp, join_posix, split_nm_dir_and_entry},
     umask::Umask,
 };
@@ -88,7 +88,7 @@ pub use link::{
 
 mod validate;
 use validate::{
-    TargetCache, missing_staged_root_err, validate_bin_name, validate_bin_rel_target,
+    Staging, TargetCache, missing_staged_root_err, validate_bin_name, validate_bin_rel_target,
     validate_relink,
 };
 pub(crate) use validate::{regular_file_in_package, relative_posix_path, resolve_in_staged};
