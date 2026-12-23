@@ -60,7 +60,7 @@ Run [51259369432](https://github.com/akshat-OwO/npm-reflink/actions/runs/5125936
 What this can't do:
 
 - It doesn't see contents that changed while size and mtime stayed the same. With hashes the check didn't either, because it doesn't read a file whose mtime matches.
-- A store copied without its mtimes, for example with `cp -r`, is unpacked once in the background if npm's cache is there, and fetched again if it isn't.
+- A store copied without its mtimes, for example with `cp -r` or `zip -X`, is unpacked once in the background if npm's cache is there, and fetched again if it isn't.
 - Work that wants to read every file of an entry (#225, #226) needs the tarball for entries without hashes.
 
 ### Why saving a build doesn't hash
@@ -69,7 +69,9 @@ npm waits until a build is saved, so that a container or CI job that ends with n
 
 The record written at the save has every size, mode and mtime. The first check compares those, hashes the files, compares again and adds the hashes only if nothing differed. Saving a build owes that check, as using one does. So damage between the save and the hash doesn't become the truth: a file whose size or mtime changed makes the check drop the build. Damage that keeps both stays unseen, as it does with hashes, because a check doesn't read a file whose mtime matches.
 
-A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped.
+A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped as with `cp -r`.
+
+A crash can leave zeros in a file whose size and mtime are right. Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
 
 ## The check
 

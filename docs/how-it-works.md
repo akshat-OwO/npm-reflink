@@ -185,7 +185,7 @@ npm checks a tarball's hash each time it reads its cache. npm-reflink does the s
 What this leaves uncovered:
 
 - **The first install that uses a damaged entry still gets the damage.** Plain npm would have recovered. So can every install that follows before the check has run, for example the later ones in a script that installs in several folders. The installs after the check get a sound copy.
-- On a CI runner or in a container that ends with the install, or within 5 seconds of it, the check doesn't run. If the store is kept, a later install's check makes up for it. The store stays usable. With a store restored from a CI cache, the check costs one `stat` per file as long as the archive keeps mtimes, to the second is enough. If it resets them, each run unpacks every package it used once more, in the background.
+- On a CI runner or in a container that ends with the install, or within 5 seconds of it, the check doesn't run. If the store is kept, a later install's check makes up for it. The store stays usable. With a store restored from a CI cache, the check costs one `stat` per file as long as the archive keeps mtimes, to the second is enough. If it resets them, as `cp -r` and `zip -X` do, each run unpacks every package it used once more, in the background, and builds that no check has seen yet are dropped, so their scripts run again.
 - A store npm-reflink can't write to, such as a read-only one. Nothing in it is repaired or reported.
 - An edit that keeps a file's size and puts its mtime back goes unnoticed.
 - A store copied without its mtimes, for example with `cp -r`, can't be verified if npm's cache is gone. Its packages then count as damaged and are downloaded again.
