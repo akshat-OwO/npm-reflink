@@ -55,6 +55,17 @@ A mark is also "of another boot" when a store on a network drive is used by two 
 | `v2/repairs`, `v2/repair-notices` | Only messages. A line that can't be read is skipped. |
 | npm's cache | npm-reflink checks the hash of each tarball it reads there, as npm does. |
 
+## What it costs
+
+The worst case is an install that trusts no entry at all and unpacks every package from npm's cache. Measured as `npm ci --ignore-scripts` of `gutenberg` with an empty store and a cold disk cache, medians of paired rounds:
+
+| System | No entry trusted | Plain npm, full npm cache | v0.6.0, full store |
+| --- | ---: | ---: | ---: |
+| [Linux, Btrfs](https://github.com/akshat-OwO/npm-reflink/actions/runs/51386038424), 29 rounds | 10.35 s | 34.5 s | 2.85 s |
+| [macOS, APFS](https://github.com/akshat-OwO/npm-reflink/actions/runs/51387523391), 15 rounds | 21.0 s | 45.7 s | 6.0 s |
+
+A repeat install that adds nothing creates no file and needs about 3,600 more instructions. The first install of a boot that adds packages creates one empty file and starts the check process: 3.3 million more instructions on 162 million with 400 packages.
+
 ## Considered options
 
 - **Sync during the install.** Rejected: it makes every cold install wait for the disk.
