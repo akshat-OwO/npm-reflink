@@ -267,6 +267,21 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         "optional": true,
         "os": ["npm-reflink-nowhere"],
     });
+    let bundler_beside_nowhere = serde_json::json!({
+        "dependencies": { "copy": "1.0.0" },
+        "optionalDependencies": { "beside": "1.0.0" },
+        "bundleDependencies": ["copy"],
+    });
+    let plain = serde_json::json!({});
+    let needs_beside = serde_json::json!({ "optionalDependencies": { "beside": "1.0.0" } });
+    let beside = serde_json::json!({
+        "version": "1.0.0",
+        "resolved": "https://registry.npmjs.org/beside/-/beside-1.0.0.tgz",
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+        "optional": true,
+        "os": ["npm-reflink-nowhere"],
+        "dependencies": { "below": "1.0.0" },
+    });
 
     let cases = [
         (
@@ -339,6 +354,43 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 "bundler/package.json",
             ]),
         ),
+        (
+            "the copy needs a skipped package beside it",
+            vec![
+                (
+                    "bundler",
+                    &bundler_beside_nowhere,
+                    vec![("copy", &needs_beside)],
+                ),
+                ("below", &plain, vec![]),
+            ],
+            Some(("node_modules/bundler/node_modules/beside", &beside)),
+            Some(vec![
+                "below",
+                "below/package.json",
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/beside",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
+        (
+            "the copy does not need the skipped package beside it",
+            vec![
+                ("bundler", &bundler_beside_nowhere, vec![("copy", &plain)]),
+                ("below", &plain, vec![]),
+            ],
+            Some(("node_modules/bundler/node_modules/beside", &beside)),
+            Some(vec![
+                "bundler",
+                "bundler/node_modules",
+                "bundler/node_modules/copy",
+                "bundler/node_modules/copy/package.json",
+                "bundler/package.json",
+            ]),
+        ),
     ];
     let runs = cases
         .iter()
@@ -388,6 +440,9 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 entry["optional"] = true.into();
             }
             entries[format!("node_modules/{name}")] = entry;
+            if listed.is_some_and(|(_, entry)| entry["dependencies"].get(name).is_some()) {
+                continue;
+            }
             let field = if is_required {
                 "dependencies"
             } else {

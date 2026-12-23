@@ -4,6 +4,7 @@ use super::*;
 pub(crate) struct UnpackSkips {
     pub(crate) bundled: BTreeSet<String>,
     pub(crate) unread_bundlers: BTreeSet<String>,
+    pub(crate) missing_from_bundles: BTreeSet<String>,
 }
 
 pub(super) struct UnpackInputs<'s, 'a> {
@@ -140,11 +141,19 @@ pub(super) fn skipped_while_unpacking<'a>(
             }
         }
     }
+    let mut never_checked: BTreeSet<&str> = BTreeSet::new();
     for loc in unsupported {
-        if !skipped.contains(loc) && !tree.required.contains(loc) {
+        if skipped.contains(loc) || tree.required.contains(loc) {
+            continue;
+        }
+        if tree.counts_as_bundled(loc) {
+            never_checked.insert(loc);
+            never_checked.extend(packages_inside(inputs.packages, loc).map(|(inside, _)| inside));
+        } else {
             skipped.extend(tree.optional_set(loc));
         }
     }
+    never_checked.retain(|loc| !skipped.contains(loc) && !is_below_any(loc, &skipped));
 
     unread.retain(|loc| !is_below_any(loc, &skipped));
     let below_skipped: Vec<&str> = tree
@@ -169,6 +178,7 @@ pub(super) fn skipped_while_unpacking<'a>(
     let skips = UnpackSkips {
         bundled,
         unread_bundlers: unread.into_iter().map(str::to_owned).collect(),
+        missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
     };
     (in_lockfile, skips)
 }
@@ -289,6 +299,17 @@ impl<'t> UnpackedTree<'t> {
             loc,
             &BTreeSet::new(),
         )
+    }
+
+    fn counts_as_bundled(&self, loc: &'t str) -> bool {
+        npm_bundler(
+            self.packages,
+            &self.edges_in,
+            self.workspace_paths,
+            loc,
+            &mut BTreeSet::new(),
+        )
+        .is_some_and(|bundler| !bundler.is_empty())
     }
 
     fn load_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
