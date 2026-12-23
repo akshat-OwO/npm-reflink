@@ -2,37 +2,35 @@ function postResolveIsNew(node) {
   return Boolean(node.package && node.package._from);
 }
 
-function postResolveBundlersAbove(node) {
-  const found = [];
-  for (let child = node.parent; child && !child.isTop; child = child.parent) {
-    const bundler = child.parent;
-    const { bundleDependencies } = (bundler && !bundler.isTop && bundler.package) || {};
-    if (bundleDependencies && bundleDependencies.length > 0 && !bundler.inert) {
-      found.push({ bundler, child });
-    }
-  }
-  return found;
-}
-
 function postResolveIsUnchanged(node, installed) {
   const current = installed[postResolveLocation(node)];
   return Boolean(current) && current.integrity === (node.integrity || undefined);
 }
 
-function postResolveBelowBundled(tree, { installed, options }) {
-  const omitted = new Set(omittedPackages(tree, options));
-  const replacesPackages = ({ bundler }) =>
-    !omitted.has(bundler) || postResolveIsUnchanged(bundler, installed);
-  const found = [];
-  for (const node of tree.inventory.values()) {
-    if (postResolveIsNew(node) && !installed[postResolveLocation(node)]) {
-      const above = postResolveBundlersAbove(node).filter(replacesPackages);
-      if (above.length > 0) {
-        found.push({ node, above });
+function postResolvePackagesBelow(node) {
+  const below = [...node.children.values()];
+  for (const child of below) {
+    below.push(...child.children.values());
+  }
+  return below;
+}
+
+function postResolveBelowBundled(bundlers, { installed, options }) {
+  const omits = omitsPackages(options);
+  const isUnpacked = (bundler) =>
+    !bundler.isTop &&
+    (!omits || !isOmittedPackage(bundler, options) || postResolveIsUnchanged(bundler, installed));
+  const above = new Map();
+  for (const bundler of Object.values(bundlers).flat().filter(isUnpacked)) {
+    for (const child of bundler.children.values()) {
+      for (const node of postResolvePackagesBelow(child)) {
+        if (postResolveIsNew(node) && !installed[postResolveLocation(node)]) {
+          above.set(node, [...(above.get(node) || []), { bundler, child }]);
+        }
       }
     }
   }
-  return found;
+  return [...above].map(([node, found]) => ({ node, above: found }));
 }
 
 async function postResolveInstalledInBundles(arb, belowBundled, installed) {

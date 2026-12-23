@@ -102,14 +102,19 @@ function installedOnlyBelowSkipped(skipped, options, ci) {
   );
 }
 
+function omitsPackages(options) {
+  return options.installStrategy !== 'linked' && (options.omit || []).length > 0;
+}
+
+function isOmittedPackage(node, options) {
+  return (node.top.isProjectRoot || node.top.isWorkspace) && omittedByOptions(node, options);
+}
+
 function omittedPackages(tree, options) {
-  if (options.installStrategy === 'linked' || !(options.omit || []).length) {
+  if (!omitsPackages(options)) {
     return [];
   }
-  return [...tree.inventory.values()].filter(
-    (node) =>
-      (node.top.isProjectRoot || node.top.isWorkspace) && omittedByOptions(node, options),
-  );
+  return [...tree.inventory.values()].filter((node) => isOmittedPackage(node, options));
 }
 
 function postResolveDetachAbsent(tree, { skipped, options, reifySource }) {

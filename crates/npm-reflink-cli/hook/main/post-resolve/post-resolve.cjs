@@ -96,6 +96,7 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
 function postResolveBundlers(tree) {
   const unloaded = [];
   const loaded = [];
+  const fromBundles = [];
   for (const node of tree.inventory.values()) {
     const bundled = node.package && node.package.bundleDependencies;
     if (node.isProjectRoot || node.inert || node.isLink || !bundled || !bundled.length) {
@@ -105,9 +106,11 @@ function postResolveBundlers(tree) {
       unloaded.push(node);
     } else if (!node.inBundle) {
       loaded.push(node);
+    } else {
+      fromBundles.push(node);
     }
   }
-  return { unloaded: unloaded.sort((a, b) => a.depth - b.depth), loaded };
+  return { unloaded: unloaded.sort((a, b) => a.depth - b.depth), loaded, fromBundles };
 }
 
 const POST_RESOLVE_FLAGS = ['extraneous', 'dev', 'optional', 'devOptional', 'peer'];
