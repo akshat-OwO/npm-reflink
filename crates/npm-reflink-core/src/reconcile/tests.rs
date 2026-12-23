@@ -537,7 +537,7 @@ mod linked {
                     "integrity": "sha512-AAAA",
                 },
                 "node_modules/ws": { "resolved": WS, "link": true },
-                WS: { "version": "1.0.0" },
+                WS: { "version": "1.0.0", "bin": { "ws": "cli.js" } },
             },
         });
         let manifests = ProjectManifests {
@@ -546,14 +546,30 @@ mod linked {
             root: Manifest::parse(r#"{"name":"p"}"#).unwrap().into_owned(),
             workspaces: BTreeMap::new(),
         };
-        let manifest = |text: &'static str| {
-            move |dir: &Path| fs::write(dir.join(KEPT).join("package.json"), text).unwrap()
+        let manifest_in = |rel: &'static str, text: &'static str| {
+            move |dir: &Path| fs::write(dir.join(rel).join("package.json"), text).unwrap()
         };
+        let manifest = |text| manifest_in(KEPT, text);
         let hidden_text = hidden.to_string();
         let locked_bits = hidden_text.replace("sha512-AAAA", "sha512-BBBB");
         type Edit = Box<dyn Fn(&Path)>;
-        let cases: [(&str, Edit, bool); 8] = [
+        let cases: [(&str, Edit, bool); 11] = [
             ("same packages", Box::new(|_| {}), true),
+            (
+                "same workspace bin, written differently",
+                Box::new(manifest_in(WS, r#"{"name":"ws","bin":{"ws":"./cli.js"}}"#)),
+                true,
+            ),
+            (
+                "other workspace bin",
+                Box::new(manifest_in(WS, r#"{"name":"ws","bin":"two.js"}"#)),
+                false,
+            ),
+            (
+                "no workspace bin",
+                Box::new(manifest_in(WS, r#"{"name":"ws"}"#)),
+                false,
+            ),
             (
                 "version npm cleans up",
                 Box::new(manifest(r#"{"name":"kept","version":"v1.0.0"}"#)),
@@ -599,6 +615,7 @@ mod linked {
             write_package(dir, WS);
             write_link(dir, "node_modules/ws", WS);
             manifest(r#"{"name":"kept","version":"1.0.0"}"#)(dir);
+            manifest_in(WS, r#"{"name":"ws","bin":"cli.js"}"#)(dir);
             fs::write(dir.join("package-lock.json"), &hidden_text).unwrap();
             fs::write(dir.join(HIDDEN_LOCKFILE_REL), &hidden_text).unwrap();
             let set_mtime = |rel: &str, time: SystemTime| {
