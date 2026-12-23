@@ -230,9 +230,9 @@ use repair::Checks;
 pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, RepairNotice, package_id};
 
 mod sync;
-pub use sync::SYNC_DIR;
 pub(crate) use sync::SyncRound;
 use sync::SyncState;
+pub use sync::{SKIP_SYNC_ENV, SYNC_DIR};
 
 mod trash;
 pub use trash::TrashBatch;
@@ -259,7 +259,3 @@ mod repair_tests;
 #[cfg(unix)]
 #[cfg(test)]
 mod deletion_tests;
-
-#[cfg(unix)]
-#[cfg(test)]
-mod sync_tests;

@@ -252,10 +252,7 @@ impl Store {
             }
         }
         crate::fault::point(phase.finalized());
-        self.mark_unsynced().map_err(|source| StoreError::Sync {
-            path: self.sync_dir(),
-            source,
-        })?;
+        self.announce(&(kind, *integrity), &staging_path)?;
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {

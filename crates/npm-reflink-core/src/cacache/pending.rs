@@ -234,6 +234,7 @@ impl PendingChecks {
         &self,
         is_stored: impl Fn(&EntryKey) -> bool,
         is_running: fn(&NpmProcess) -> bool,
+        needs_every_cache: bool,
     ) -> io::Result<()> {
         let mut merged = OwedList::default();
         let mut sources = Vec::new();
@@ -254,7 +255,9 @@ impl PendingChecks {
         }
         merged.entries.retain(|key, _| is_stored(key));
         let now = SystemTime::now();
-        merged.drop_idle_installs(|install| install.npm_is_running(now, is_running));
+        merged.drop_idle_installs(|install| {
+            needs_every_cache || install.npm_is_running(now, is_running)
+        });
         let target = self.dir.join(MERGED);
         if !merged.installs.is_empty() {
             self.write(MERGED, &merged)?;

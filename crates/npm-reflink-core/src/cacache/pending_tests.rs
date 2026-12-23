@@ -105,7 +105,7 @@ impl Installed {
 
     fn merge(&self) {
         self.pending()
-            .merge(|key| self.env.store.has_entry(key), |_| false)
+            .merge(|key| self.env.store.has_entry(key), |_| false, false)
             .unwrap();
     }
 
@@ -485,4 +485,59 @@ fn a_check_can_give_way_inside_a_large_file() {
         check(true) >= chunks * 2,
         "unpacking and hashing an old entry"
     );
+}
+
+#[test]
+fn a_check_after_a_reboot_settles_the_unsynced_entries_no_install_needed() {
+    for (case, lost, has_tarball) in [
+        ("sound", false, true),
+        ("contents lost", true, true),
+        ("sound, but nothing to compare it with", false, false),
+    ] {
+        let installed = Installed::new();
+        let ((kind, integrity), _) = installed.used.entries.first_key_value().unwrap();
+        let entry = installed.file.parent().unwrap();
+        if lost {
+            let written = fs::metadata(&installed.file).unwrap().modified().unwrap();
+            make_writable_recursive(entry).unwrap();
+            fs::write(&installed.file, vec![0; CONTENTS.len()]).unwrap();
+            fs::File::open(&installed.file)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            installed.seal_as_an_install_does();
+        }
+        if !has_tarball {
+            fs::remove_file(installed.env.bridge.content_path(integrity)).unwrap();
+        }
+        let rebooted = installed.env.store.clone().in_boot(Some("another-boot"));
+        drop(rebooted.read_guard().unwrap());
+        let owing = UsedEntries {
+            entries: BTreeMap::new(),
+            ..installed.used.clone()
+        };
+        owing
+            .owe_check(&InstallUse {
+                project: Path::new("/app"),
+                started: SystemTime::now(),
+                npm: None,
+            })
+            .unwrap();
+        check_pending(&rebooted, once_idle_for(Duration::ZERO)).unwrap();
+
+        assert_eq!(installed.is_sound(), has_tarball, "{case}");
+        let next = installed.env.store.clone().in_boot(Some("a-third-boot"));
+        assert_eq!(
+            next.lookup(integrity).map(|entry| entry.kind()),
+            has_tarball.then_some(*kind),
+            "{case}: confirmed and synced"
+        );
+        assert!(!next.is_in_doubt(), "{case}");
+        assert!(next.take_repair_notices().is_empty(), "{case}");
+        let left_over = fs::read_dir(rebooted.trash_dir())
+            .into_iter()
+            .flatten()
+            .count();
+        assert_eq!(left_over, 0, "{case}");
+    }
 }

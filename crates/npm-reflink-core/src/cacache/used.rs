@@ -8,7 +8,7 @@ use super::{
 use crate::{
     integrity_lookup::Sha1Digest,
     pause,
-    store::{EntryKey, SyncRound, Use},
+    store::{EntryKey, EntryKind, SyncRound, Use},
 };
 
 const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_millis(100);
@@ -59,7 +59,13 @@ fn work_off(
     failure: &mut Option<StoreError>,
     can_sync: &mut bool,
 ) -> io::Result<()> {
-    let merge = || pending.merge(|key| store.has_entry(key), wait.is_running);
+    let merge = || {
+        pending.merge(
+            |key| store.has_entry(key),
+            wait.is_running,
+            store.is_in_doubt(),
+        )
+    };
     store.make_record_folders()?;
     pending.resume();
     merge()?;
@@ -83,6 +89,7 @@ fn work_off(
             pending.settle()?;
         }
         let synced = store.sync_new_entries();
+        store.delete_unsynced_entries_set_aside();
         drop(pausing);
         match synced? {
             SyncRound::Done => {}
@@ -105,6 +112,16 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
                 .collect()
         })
         .collect();
+    let all_caches: Vec<CacacheBridge> = caches.iter().flatten().cloned().collect();
+    let confirmed = store.confirm_the_rest(&|integrity, staging, hashes| {
+        let sha1 = [EntryKind::ReadOnly, EntryKind::Writable]
+            .iter()
+            .find_map(|kind| list.entries.get(&(*kind, *integrity))?.sha1);
+        unpack_cached(&all_caches, *integrity, sha1, staging, hashes).map_err(io::Error::other)
+    });
+    if let Err(err) = confirmed {
+        failure.get_or_insert(err);
+    }
     let mut least_recent_first: Vec<_> = list
         .entries
         .iter()

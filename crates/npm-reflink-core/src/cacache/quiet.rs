@@ -59,7 +59,11 @@ impl QuietStore {
         loop {
             self.store.ensure_not_being_deleted()?;
             if pending.len() >= MERGE_FROM {
-                pending.merge(|key| self.store.has_entry(key), self.wait.is_running)?;
+                pending.merge(
+                    |key| self.store.has_entry(key),
+                    self.wait.is_running,
+                    self.store.is_in_doubt(),
+                )?;
             }
             self.last_use = self.store.last_use();
             let now = SystemTime::now();

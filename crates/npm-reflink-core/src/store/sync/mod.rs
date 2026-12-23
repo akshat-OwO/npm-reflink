@@ -10,6 +10,8 @@ use crate::{fault, pause, store_lock::EvictLock};
 
 pub const SYNC_DIR: &str = "sync";
 
+pub const SKIP_SYNC_ENV: &str = "NPM_REFLINK_TEST_SKIP_SYNC";
+
 const BOOT_ID_ENV: &str = "NPM_REFLINK_TEST_BOOT_ID";
 
 const CONFIRMED_FILE: &str = "confirmed";
@@ -17,12 +19,21 @@ const MARK_PREFIX: &str = "boot-";
 const UNKNOWN_BOOT: &str = "unknown";
 const SYNCING_SUFFIX: &str = ".syncing";
 const CHECKSUM_PREFIX: &str = "blake3-";
+const UNKNOWN_TIME: &str = "-";
 const COPIED_LATER_THAN: Duration = Duration::from_secs(1);
+
+mod doubt;
+use doubt::Doubt;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Default)]
 pub(super) struct SyncState {
     boot: OnceLock<Option<String>>,
     is_marked: Mutex<bool>,
+    doubt: OnceLock<Option<Mutex<Doubt>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +59,7 @@ struct Mark {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EntryIdentity {
     inode: u64,
-    created: Duration,
+    created: Option<Duration>,
 }
 
 type Confirmed = BTreeMap<EntryKey, EntryIdentity>;
@@ -60,7 +71,7 @@ fn identity_of(entry: &Path) -> Option<EntryIdentity> {
 
     Some(EntryIdentity {
         inode: fs::symlink_metadata(entry).ok()?.ino(),
-        created: created_at(entry)?.duration_since(UNIX_EPOCH).ok()?,
+        created: created_at(entry).and_then(|at| at.duration_since(UNIX_EPOCH).ok()),
     })
 }
 
@@ -95,17 +106,48 @@ fn this_boot() -> Option<String> {
     injected.or_else(boot_id).filter(|id| is_boot_id(id))
 }
 
+fn skips_the_disk() -> bool {
+    cfg!(test) || cfg!(debug_assertions) && std::env::var_os(SKIP_SYNC_ENV).is_some()
+}
+
+fn line_of((kind, integrity): &EntryKey, identity: &EntryIdentity) -> String {
+    let created = identity
+        .created
+        .map_or_else(|| UNKNOWN_TIME.to_owned(), |at| at.as_nanos().to_string());
+    format!(
+        "{} {} {} {created}\n",
+        kind.dir_name(),
+        integrity.to_sri(),
+        identity.inode
+    )
+}
+
+fn parse_line(line: &str) -> Option<(EntryKey, EntryIdentity)> {
+    let mut fields = line.split(' ');
+    let dir = fields.next()?;
+    let kind = [EntryKind::ReadOnly, EntryKind::Writable]
+        .into_iter()
+        .find(|kind| kind.dir_name() == dir)?;
+    let integrity = Integrity::parse(fields.next()?).ok()?;
+    let inode = fields.next()?.parse().ok()?;
+    let created = match fields.next()? {
+        UNKNOWN_TIME => None,
+        nanos => {
+            let nanos: u128 = nanos.parse().ok()?;
+            Some(Duration::new(
+                u64::try_from(nanos / 1_000_000_000).ok()?,
+                u32::try_from(nanos % 1_000_000_000).ok()?,
+            ))
+        }
+    };
+    Some(((kind, integrity), EntryIdentity { inode, created }))
+}
+
 fn render(confirmed: &Confirmed) -> String {
-    let mut out = String::with_capacity(confirmed.len() * 160);
-    for ((kind, integrity), identity) in confirmed {
-        out.push_str(&format!(
-            "{} {} {} {}\n",
-            kind.dir_name(),
-            integrity.to_sri(),
-            identity.inode,
-            identity.created.as_nanos()
-        ));
-    }
+    let mut out: String = confirmed
+        .iter()
+        .map(|(key, identity)| line_of(key, identity))
+        .collect();
     let checksum = blake3::hash(out.as_bytes()).to_hex();
     out.push_str(&format!("{CHECKSUM_PREFIX}{checksum}\n"));
     out
@@ -116,22 +158,7 @@ fn parse(text: &str) -> Option<Confirmed> {
     if checksum.strip_suffix('\n')? != blake3::hash(lines.as_bytes()).to_hex().as_str() {
         return None;
     }
-    let confirmed = |line: &str| {
-        let mut fields = line.split(' ');
-        let dir = fields.next()?;
-        let kind = [EntryKind::ReadOnly, EntryKind::Writable]
-            .into_iter()
-            .find(|kind| kind.dir_name() == dir)?;
-        let integrity = Integrity::parse(fields.next()?).ok()?;
-        let inode = fields.next()?.parse().ok()?;
-        let nanos: u128 = fields.next()?.parse().ok()?;
-        let created = Duration::new(
-            u64::try_from(nanos / 1_000_000_000).ok()?,
-            u32::try_from(nanos % 1_000_000_000).ok()?,
-        );
-        Some(((kind, integrity), EntryIdentity { inode, created }))
-    };
-    lines.lines().map(confirmed).collect()
+    lines.lines().map(parse_line).collect()
 }
 
 fn folders_in(dir: &Path) -> Vec<PathBuf> {
@@ -184,7 +211,7 @@ impl Store {
         self.sync_dir().join(format!("{MARK_PREFIX}{boot}"))
     }
 
-    pub(super) fn mark_unsynced(&self) -> io::Result<()> {
+    fn mark_unsynced(&self) -> io::Result<()> {
         let mut is_marked = locked(&self.sync.is_marked);
         if *is_marked {
             return Ok(());
@@ -282,16 +309,16 @@ impl Store {
         if marks.iter().all(|mark| mark.origin != Origin::AnotherBoot) {
             return BTreeSet::new();
         }
-        let confirmed = self.confirmed();
+        let mut trusted = self.confirmed();
+        trusted.extend(self.vouched_for());
         present
             .iter()
-            .filter(|(key, identity)| identity.is_none() || confirmed.get(key) != identity.as_ref())
+            .filter(|(key, identity)| identity.is_none() || trusted.get(key) != identity.as_ref())
             .map(|(key, _)| *key)
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn unconfirmed_entries(&self) -> io::Result<BTreeSet<EntryKey>> {
+    pub(super) fn unconfirmed_entries(&self) -> io::Result<BTreeSet<EntryKey>> {
         let marks = self.marks()?;
         if marks.iter().all(|mark| mark.origin != Origin::AnotherBoot) {
             return Ok(BTreeSet::new());
@@ -319,6 +346,9 @@ impl Store {
     }
 
     fn sync_filesystems(&self) -> io::Result<()> {
+        if skips_the_disk() {
+            return Ok(());
+        }
         let mut synced = BTreeSet::new();
         for dir in [
             self.sync_dir(),
@@ -366,6 +396,7 @@ impl Store {
             .into_iter()
             .filter(|(key, _)| !unconfirmed.contains(key))
             .filter_map(|(key, identity)| Some((key, identity?)))
+            .filter(|(_, identity)| identity.created.is_some())
             .collect();
         pause::point()?;
         self.sync_filesystems()?;
@@ -376,10 +407,14 @@ impl Store {
         }
         let own = self.own_mark();
         for mark in marks {
-            if mark.origin != Origin::AnotherBoot && mark.path != own {
+            let is_settled = mark.origin != Origin::AnotherBoot || unconfirmed.is_empty();
+            if is_settled && mark.path != own {
                 self.ensure_not_being_deleted()?;
                 fs::remove_file(&mark.path)?;
             }
+        }
+        if unconfirmed.is_empty() {
+            self.forget_vouched_for();
         }
         Ok(SyncRound::Done)
     }

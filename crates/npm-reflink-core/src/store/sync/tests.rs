@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use npm_reflink_testing::TempDir;
 
-use super::{sync::SyncRound, *};
+use super::*;
 
 const BEFORE: &str = "11111111-aaaa";
 const AFTER: &str = "22222222-bbbb";
@@ -103,8 +103,9 @@ fn after_a_reboot_only_entries_that_were_never_synced_are_unconfirmed() {
     publish(&rebooted, 4);
     assert_eq!(rebooted.sync_new_entries().unwrap(), SyncRound::Done);
     assert_eq!(env.marks(), [format!("boot-{BEFORE}")]);
-    assert!(
-        unconfirmed(&rebooted).contains(&3),
+    assert_eq!(
+        unconfirmed(&rebooted),
+        [3],
         "a sync says nothing about contents an earlier boot lost"
     );
 }
@@ -199,6 +200,88 @@ fn an_interrupted_sync_leaves_its_entries_unconfirmed() {
     assert_eq!(unconfirmed(&env.store(Some(AFTER))), [0; 0]);
 }
 
+fn is_stored(store: &Store, seed: u8) -> bool {
+    store
+        .entry_path(&Integrity::from_sha512_bytes([seed; 64]))
+        .is_dir()
+}
+
+fn finds(store: &Store, seed: u8) -> bool {
+    store
+        .lookup(&Integrity::from_sha512_bytes([seed; 64]))
+        .is_some()
+}
+
+#[test]
+fn an_install_after_a_reboot_replaces_only_the_unsynced_entries_it_needs() {
+    let env = Env::new();
+    let store = env.store(Some(BEFORE));
+    publish(&store, 1);
+    store.sync_new_entries().unwrap();
+    publish(&store, 2);
+    publish(&store, 3);
+
+    let rebooted = env.store(Some(AFTER));
+    assert!(finds(&rebooted, 1), "synced before the reboot");
+    assert!(!finds(&rebooted, 2), "never synced");
+    assert!(!is_stored(&rebooted, 2));
+    assert!(is_stored(&rebooted, 3), "not needed, so not touched");
+
+    let unpacked_again = publish(&rebooted, 2);
+    assert!(finds(&rebooted, 2));
+    let next_process = env.store(Some(AFTER));
+    assert!(finds(&next_process, 2), "published in this boot");
+    assert_eq!(
+        next_process.lookup(unpacked_again.integrity()).unwrap(),
+        unpacked_again
+    );
+    assert_eq!(unconfirmed(&next_process), [3]);
+    assert_eq!(
+        unconfirmed(&env.store(Some("33333333-cccc"))),
+        [2, 3],
+        "another reboot before the sync"
+    );
+}
+
+#[test]
+fn an_unsynced_entry_with_content_hashes_is_kept_if_they_match() {
+    for lost in [false, true] {
+        let env = Env::new();
+        let integrity = Integrity::from_sha512_bytes([7; 64]);
+        let build = env
+            .store(Some(BEFORE))
+            .ingest_build(&integrity, |dst| {
+                fs::create_dir(dst)?;
+                fs::write(dst.join("built.node"), [7; 100])
+            })
+            .unwrap();
+        if lost {
+            let file = build.path().join("built.node");
+            let written = fs::metadata(&file).unwrap().modified().unwrap();
+            remove_tree_force(build.path()).unwrap();
+            fs::create_dir(build.path()).unwrap();
+            fs::write(&file, [0; 100]).unwrap();
+            set_modified(&file, written);
+        }
+        for process in 1..=2 {
+            let rebooted = env.store(Some(AFTER));
+            assert_eq!(finds(&rebooted, 7), !lost, "lost={lost} process={process}");
+        }
+        assert_eq!(unconfirmed(&env.store(Some(AFTER))), [0; 0], "lost={lost}");
+    }
+}
+
+#[test]
+fn without_a_boot_identity_other_processes_leave_unsynced_entries_alone() {
+    let env = Env::new();
+    let store = env.store(None);
+    publish(&store, 1);
+    assert!(finds(&store, 1), "its own entry");
+    let next_process = env.store(None);
+    assert!(!finds(&next_process, 1));
+    assert!(is_stored(&next_process, 1), "its publisher may be using it");
+}
+
 fn set_modified(path: &Path, at: SystemTime) {
     fs::File::options()
         .write(true)
@@ -206,4 +289,16 @@ fn set_modified(path: &Path, at: SystemTime) {
         .unwrap()
         .set_modified(at)
         .unwrap();
+}
+
+#[test]
+fn the_platform_names_this_boot_and_syncs_a_folder() {
+    let env = Env::new();
+    let boot = this_boot().unwrap();
+    assert_eq!(this_boot(), Some(boot));
+    let file = env.temp.path().join("new");
+    fs::write(&file, "").unwrap();
+    assert!(!is_copy(&file));
+    assert!(created_at(&file).is_some());
+    sync_filesystem_of(env.temp.path()).unwrap();
 }

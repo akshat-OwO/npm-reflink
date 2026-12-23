@@ -10,7 +10,7 @@ use std::{
 use npm_reflink_core::{
     cacache::{CheckWait, InstallUse, NpmProcess, UsedEntries, check_pending},
     fast_path::set_used_entries_listener,
-    store::Store,
+    store::{SKIP_SYNC_ENV, Store},
 };
 use npm_reflink_fs::Materializer;
 
@@ -112,7 +112,11 @@ pub(crate) fn spawn_entry_check(
     let mut cmd = detached_command("check-entries", &used.store_root)?;
     npm_reflink_fs::keep_open_files_from_children();
     if waits_for_check {
-        return cmd.env(TEST_IDLE_ENV, "0").status().map(drop);
+        return cmd
+            .env(TEST_IDLE_ENV, "0")
+            .env(SKIP_SYNC_ENV, "1")
+            .status()
+            .map(drop);
     }
     cmd.spawn().map(drop)
 }
