@@ -245,7 +245,7 @@ fn many_repairs_make_one_warning_that_names_every_project() {
                 let notice = serde_json::json!({
                     "package": format!("p{at}@1.0.0"),
                     "integrity": format!("sha512-{at}"),
-                    "damage": "`index.js` changed permissions",
+                    "damage": "`index.js` changed contents",
                     "project": project,
                 });
                 format!("{notice}\n")
@@ -268,7 +268,7 @@ fn many_repairs_make_one_warning_that_names_every_project() {
                 .map(|at| {
                     format!(
                         "a damaged Package Store copy of p{at}@1.0.0: `index.js` changed \
-                         permissions. The last install in /app used it, so run `npm ci` there"
+                         contents. The last install in /app used it, so run `npm ci` there"
                     )
                 })
                 .collect()
@@ -279,5 +279,118 @@ fn many_repairs_make_one_warning_that_names_every_project() {
             )]
         };
         assert_eq!(warnings, expected, "{repairs} repairs: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_that_changes_modes_of_a_dependencys_files_damages_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const POSTINSTALL: &str = r"const fs = require('node:fs');
+const path = require('node:path');
+const engine = path.dirname(require.resolve('engine/package.json'));
+fs.rmSync('tool.exe', { force: true });
+fs.linkSync(path.join(engine, 'engine'), 'tool.exe');
+fs.chmodSync('tool.exe', 0o755);
+fs.chmodSync(path.join(engine, 'helper'), 0o755);
+";
+    if !assert_npm_available()
+        || skip_without_npm_lifecycle_api(
+            "a_script_that_changes_modes_of_a_dependencys_files_damages_nothing",
+        )
+    {
+        return;
+    }
+    let [scratch, cache, store] = [(); 3].map(|()| TempDir::new().unwrap());
+    let hook = write_isolated_hook(scratch.path());
+    let program = b"#!/bin/sh\nexit 0\n";
+    let packages = [
+        (
+            "engine",
+            build_tgz(&[
+                (
+                    "package.json",
+                    br#"{"name":"engine","version":"1.0.0"}"#,
+                    0o644,
+                ),
+                ("engine", program, 0o755),
+                ("helper", program, 0o644),
+            ]),
+        ),
+        (
+            "tool",
+            build_tgz(&[
+                (
+                    "package.json",
+                    br#"{"name":"tool","version":"1.0.0","dependencies":{"engine":"1.0.0"},"scripts":{"postinstall":"node postinstall.js"}}"#,
+                    0o644,
+                ),
+                ("postinstall.js", POSTINSTALL.as_bytes(), 0o644),
+            ]),
+        ),
+    ];
+    for (_, (tarball, integrity)) in &packages {
+        write_cacache_blob(cache.path(), integrity, tarball);
+    }
+    let [engine, tool] = packages.each_ref().map(|(name, (_, integrity))| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": integrity.to_sri()
+        })
+    });
+    let mut tool = tool;
+    tool["dependencies"] = serde_json::json!({ "engine": "1.0.0" });
+    tool["hasInstallScript"] = serde_json::json!(true);
+    let root = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "tool": "1.0.0" }
+    });
+    let mut manifest = root.clone();
+    manifest["allowScripts"] = serde_json::json!({ "tool": true });
+    let lockfile = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": { "": root, "node_modules/engine": engine, "node_modules/tool": tool }
+    });
+
+    let projects = [(); 2].map(|()| TempDir::new().unwrap());
+    for project in &projects {
+        write_json_file(&project.path().join("package.json"), &manifest);
+        write_json_file(&project.path().join("package-lock.json"), &lockfile);
+        let out = hooked_npm_cmd(
+            project.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook,
+            true,
+        )
+        .args(["ci", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+        assert_ok(&out, "npm ci");
+        let stderr = stderr_str(&out);
+        assert!(stderr.contains("fast-path status=done"), "{stderr}");
+        assert!(!stderr.contains("discarded"), "{stderr}");
+        assert!(!store.path().join("v2/repairs").exists());
+    }
+    for project in &projects {
+        for program in ["tool/tool.exe", "engine/engine", "engine/helper"] {
+            let path = project.path().join("node_modules").join(program);
+            assert!(Command::new(&path).status().unwrap().success(), "{program}");
+        }
+    }
+    for entry in store_entry_dirs(store.path()) {
+        let mode_of = |name: &str| {
+            fs::metadata(entry.join(name)).map(|meta| meta.permissions().mode() & 0o555)
+        };
+        if let (Ok(engine), Ok(helper)) = (mode_of("engine"), mode_of("helper")) {
+            assert_eq!((engine, helper), (0o555, 0o444));
+        }
     }
 }

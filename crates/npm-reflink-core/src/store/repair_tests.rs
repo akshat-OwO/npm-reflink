@@ -224,24 +224,120 @@ fn an_unpacked_entry_is_compared_with_its_tarball_only_when_an_mtime_differs() {
 
 #[cfg(unix)]
 #[test]
-fn changed_permissions_are_put_back_unless_a_project_shares_the_file() {
+fn a_changed_mode_is_put_back_quietly_and_no_project_loses_an_execute_bit() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set_mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let unread: UnpackTarball<'_> = &|_, _| Err(io::ErrorKind::PermissionDenied.into());
+    let cases: [(&str, u32, u32, bool, bool); 7] = [
+        ("write bit, shared", 0o755, 0o755, true, false),
+        ("write bit, not shared", 0o755, 0o755, false, false),
+        ("lost execute bit, shared", 0o755, 0o444, true, false),
+        ("unreadable, shared", 0o755, 0o000, true, false),
+        ("added execute bit, shared", 0o644, 0o755, true, true),
+        ("some execute bits, shared", 0o644, 0o744, true, true),
+        ("added execute bit, not shared", 0o644, 0o755, false, false),
+    ];
+    for (case, packed, changed, is_shared, keeps_its_own) in cases {
+        let fill_packed = |staging: &Path| {
+            fill(staging)?;
+            set_mode(&staging.join("lib/index.js"), packed);
+            Ok(())
+        };
+        let cached = |staging: &Path, _: &mut ContentHashes| fill_packed(staging).map(|()| true);
+        let tarballs: [(&str, UnpackTarball<'_>); 2] = [("cached", &cached), ("gone", &not_cached)];
+        for (tarball, unpack) in tarballs {
+            for (store_case, dir, kind) in stores() {
+                let case = format!("{case}, {tarball}, {store_case}");
+                let store = open(&dir, kind);
+                let entry = store
+                    .ingest_tarball(&INTEGRITY, |staging, _| fill_packed(staging))
+                    .unwrap();
+                store.file_new_records().unwrap();
+                let file = entry.path().join("lib/index.js");
+                let (published, folder) = (mode_of(&file), mode_of(&entry.path().join("lib")));
+                let shard = entry.path().parent().unwrap().to_path_buf();
+                let projects = TempDir::new().unwrap();
+                let linked = ["a", "b"].map(|name| projects.path().join(name));
+                if is_shared {
+                    for project in &linked {
+                        fs::hard_link(&file, project).unwrap();
+                    }
+                }
+                let inode = fs::metadata(&file).unwrap().ino();
+                set_mode(&file, changed);
+                set_mode(&entry.path().join("lib"), 0o700);
+
+                for unpack in [unpack, unread] {
+                    open(&dir, kind)
+                        .check_entry(&INTEGRITY, kind, &used_now(), unpack)
+                        .unwrap();
+                    assert_eq!(mode_of(&file), published, "{case}");
+                    assert_eq!(mode_of(&entry.path().join("lib")), folder, "{case}");
+                    assert_eq!(
+                        fs::metadata(&file).unwrap().ino() != inode,
+                        keeps_its_own,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&file).unwrap(),
+                        "module.exports = 1;\n",
+                        "{case}"
+                    );
+                }
+                for project in linked.iter().filter(|_| is_shared) {
+                    let expected = if keeps_its_own { changed } else { published };
+                    assert_eq!(mode_of(project), expected, "{case}");
+                }
+                let store = open(&dir, kind);
+                assert!(store.logged_repairs().is_empty(), "{case}");
+                assert!(store.take_repair_notices().is_empty(), "{case}");
+                assert_eq!(fs::read_dir(shard).unwrap().count(), 1, "{case}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_mode_does_not_hide_changed_contents() {
     use std::os::unix::fs::PermissionsExt as _;
 
     for (case, dir, kind) in stores() {
-        let file = ingest(&open(&dir, kind), &INTEGRITY)
-            .path()
-            .join("lib/index.js");
-        let mode = || fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-        let published = mode();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(after_check(&dir, kind), Some(kind), "{case}");
-        assert_eq!(mode(), published, "{case}");
-
+        let store = open(&dir, kind);
+        let entry = store
+            .ingest_tarball(&INTEGRITY, |staging, _| fill(staging))
+            .unwrap();
+        store.file_new_records().unwrap();
+        let file = entry.path().join("lib/index.js");
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
         let project = TempDir::new().unwrap();
         let linked = project.path().join("index.js");
         fs::hard_link(&file, &linked).unwrap();
         fs::set_permissions(&linked, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(after_check(&dir, kind), None, "{case}");
+        fs::write(&linked, "module.exports = 2;\n").unwrap();
+        fs::File::open(&linked)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        open(&dir, kind)
+            .check_entry(&INTEGRITY, kind, &used_now(), &cached)
+            .unwrap();
+        let repairs = open(&dir, kind).logged_repairs();
+        assert_eq!(repairs.len(), 1, "{case}");
+        assert_eq!(
+            repairs[0].repair.damage, "`lib/index.js` changed contents",
+            "{case}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "module.exports = 1;\n",
+            "{case}"
+        );
         assert_eq!(
             fs::metadata(&linked).unwrap().permissions().mode() & 0o777,
             0o755,
@@ -436,8 +532,10 @@ fn a_check_reads_no_contents_when_an_archive_cut_mtimes_to_whole_seconds() {
         let entry = ingest(&open(&dir, kind), &INTEGRITY);
         let file = entry.path().join("lib/index.js");
         let recorded = lib_mtime(&open(&dir, kind), kind);
+        let permissions = fs::metadata(&file).unwrap().permissions();
         make_writable(&file);
         fs::write(&file, "module.exports = 2;\n").unwrap();
+        fs::set_permissions(&file, permissions).unwrap();
         fs::File::open(&file)
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(recorded.secs.try_into().unwrap()))

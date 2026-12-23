@@ -228,6 +228,35 @@ pub(super) fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<
 }
 
 #[cfg(unix)]
+pub(super) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(unix)]
+pub(super) fn make_owner_writable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    set_mode(
+        path,
+        fs::symlink_metadata(path)?.permissions().mode() | 0o200,
+    )
+}
+
+#[cfg(not(unix))]
+pub(super) fn make_owner_writable(path: &Path) -> io::Result<()> {
+    ensure_dir_owner_writable(path)
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    let mut perms = fs::symlink_metadata(path)?.permissions();
+    perms.set_readonly(mode & 0o222 == 0);
+    fs::set_permissions(path, perms)
+}
+
+#[cfg(unix)]
 pub(super) fn is_dir_read_only(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
 

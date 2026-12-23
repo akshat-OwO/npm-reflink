@@ -2,6 +2,8 @@ use std::cmp::Ordering as Order;
 
 use super::*;
 
+const OWNER_READ: u32 = 0o400;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DamageKind {
     Missing,
@@ -10,7 +12,6 @@ pub enum DamageKind {
     Resized,
     Edited,
     Retargeted,
-    ModeChanged,
     Unverifiable,
     RecordUnreadable,
 }
@@ -39,7 +40,6 @@ impl fmt::Display for Damage {
             DamageKind::Resized => "changed size",
             DamageKind::Edited => "changed contents",
             DamageKind::Retargeted => "links to a different path",
-            DamageKind::ModeChanged => "changed permissions",
             DamageKind::Unverifiable => {
                 "has a new modification time and npm's cache no longer has the tarball to verify it"
             }
@@ -54,7 +54,15 @@ impl fmt::Display for Damage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::store) enum ContentCheck {
     WhenStatDiffers,
+    WhenMtimeDiffers,
     Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::store) struct WrongMode {
+    pub(in crate::store) recorded: u32,
+    pub(in crate::store) now: u32,
+    pub(in crate::store) is_shared: bool,
 }
 
 #[derive(Debug)]
@@ -71,7 +79,7 @@ impl EntryRecord {
         root: &Path,
         found: &[Found],
         contents: ContentCheck,
-        before_a_change: &dyn Fn() -> io::Result<()>,
+        restore_mode: &dyn Fn(&Path, WrongMode) -> io::Result<()>,
     ) -> io::Result<Compared> {
         if let Some(damage) = self.structural_damage(found) {
             return Ok(Compared::Damaged(damage));
@@ -83,8 +91,12 @@ impl EntryRecord {
                 (RecordedNode::Dir { mode }, FoundNode::Dir { mode: now_mode })
                     if mode != now_mode =>
                 {
-                    before_a_change()?;
-                    restore_mode(&path, *mode)?;
+                    let wrong = WrongMode {
+                        recorded: *mode,
+                        now: *now_mode,
+                        is_shared: false,
+                    };
+                    restore_mode(&path, wrong)?;
                 }
                 (
                     RecordedNode::File {
@@ -97,8 +109,21 @@ impl EntryRecord {
                         ..
                     },
                 ) => {
+                    if now_mode & OWNER_READ == 0 {
+                        let unreadable = WrongMode {
+                            recorded: now_mode | OWNER_READ,
+                            now: *now_mode,
+                            is_shared: *shared,
+                        };
+                        restore_mode(&path, unreadable)?;
+                    }
                     let unchanged = mtime.is_unchanged_at(*now_mtime);
-                    if contents == ContentCheck::Always || !unchanged {
+                    let is_trusted = match contents {
+                        ContentCheck::WhenStatDiffers => unchanged && mode == now_mode,
+                        ContentCheck::WhenMtimeDiffers => unchanged,
+                        ContentCheck::Always => false,
+                    };
+                    if !is_trusted {
                         let Some(hash) = hash else {
                             return Ok(Compared::NeedsTarball(recorded.path.clone()));
                         };
@@ -110,14 +135,12 @@ impl EntryRecord {
                         }
                     }
                     if mode != now_mode {
-                        if *shared {
-                            return Ok(Compared::Damaged(Damage::new(
-                                &recorded.path,
-                                DamageKind::ModeChanged,
-                            )));
-                        }
-                        before_a_change()?;
-                        restore_mode(&path, *mode)?;
+                        let wrong = WrongMode {
+                            recorded: *mode,
+                            now: *now_mode,
+                            is_shared: *shared,
+                        };
+                        restore_mode(&path, wrong)?;
                     }
                     if !unchanged {
                         let refreshed = refreshed.get_or_insert_with(|| self.clone());
@@ -165,18 +188,4 @@ impl EntryRecord {
         now.next()
             .map(|extra| Damage::new(&extra.path, DamageKind::Unexpected))
     }
-}
-
-#[cfg(unix)]
-fn restore_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn restore_mode(path: &Path, mode: u32) -> io::Result<()> {
-    let mut perms = fs::symlink_metadata(path)?.permissions();
-    perms.set_readonly(mode & 0o222 == 0);
-    fs::set_permissions(path, perms)
 }

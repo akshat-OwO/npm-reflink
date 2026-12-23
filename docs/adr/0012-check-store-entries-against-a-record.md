@@ -64,9 +64,13 @@ What this can't do:
 
 ## The check
 
-- It lists the entry and compares type, size, mode, mtime and symlink target with the record. It looks at contents only when an mtime differs. If they match, it writes the new mtime to the record. An mtime cut to whole seconds, as some archives store it, counts as unchanged.
+- It lists the entry and compares type, size, mode, mtime and symlink target with the record. It looks at contents only when the mtime or mode of a file differs. If they match, it writes the new mtime to the record. An mtime cut to whole seconds, as some archives store it, counts as unchanged.
 - `ctime` isn't used: each hardlink into a project changes it.
-- Wrong modes are put back when nothing else links to the file. If a project shares the inode, putting them back would change that project's file, so the entry counts as damaged and is replaced.
+- A changed mode alone isn't damage. A package's script or a tool can change it through a hardlink: `postinstall` of `opencode-ai` links the program of another package and makes it 0755. The first version counted that as damage, threw the sound entry away and told an unrelated project's user to run `npm ci`. Now the check compares the contents and corrects the mode without a warning. If npm's cache no longer has the tarball, an unchanged size and mtime is enough, as for every file whose mode is right.
+  - **Usually it sets the mode in place.** Projects that share the file get the store's mode back too, which is the mode an install gives them.
+  - **If that would take away an execute bit from a shared file, the store gets its own copy of the file instead,** and the projects keep theirs. `electron-builder` makes `7za` from `7zip-bin@5.2.0` executable, which is 0644 in the tarball, and runs it. Putting 0444 back would make that fail with `Permission denied`, seconds after an install or in the middle of a build. The copy is written next to the entry and renamed over its file, so an install that runs at the same time gets the old or the new one. It costs no space on Btrfs, XFS and APFS. On ext4 it takes the size of the file, and `chmod -R 755` on a whole store makes one such copy of every shared file that wasn't executable.
+  - Folders are never shared with a project, so their modes are always set in place.
+  - A script that changes a mode in every install causes at most one comparison per install, in the check. The first one unpacks the tarball and adds hashes to the record: about 3.6 s of CPU time for the 216 MB program `opencode-ai` links. Later ones only read the file whose mode is wrong: 0.14 s.
 - Setting aside renames the entry to a staging name and deletes it. If the renamed directory isn't the one that was checked, another process has replaced it, and it is put back.
 - Finding damage also drops every Built Store Entry, because a build made from the damaged files has a sound record of its own and the build key can't tell. A check drops them too when `v2/repairs` shows that another check repaired an entry its install used while that install ran. The scripts then run once more: a miss beats a wrong hit.
 - When a damaged writable entry was migrated from a read-only one, both are checked, or the next install would copy the damage again.
@@ -120,7 +124,7 @@ The check itself took 0.25 to 0.3 s, and 15 s after the first install on a store
 So the check stays out of the way of installs:
 
 - **It waits for a quiet store.** It starts once every npm that owes a check has exited, nothing holds the Store Lock, and no install has used the store for 5 s. The 5 s are chosen, not measured: long enough for a script that runs `npm ci` in one folder after another.
-- **It gives way.** An install that takes the Store Lock sets the mtime of `store.lock`, at most once a second. That write is best effort, so a read-only store installs as before. A running check looks at the mtime at least every 5 ms of work: between files, and between chunks of a file it hashes or unpacks. When it changed, the check stops where it is until the store is quiet again. It doesn't stop while it replaces a damaged entry, because an install would find that entry missing.
+- **It gives way.** An install that takes the Store Lock sets the mtime of `store.lock`, at most once a second. That write is best effort, so a read-only store installs as before. A running check looks at the mtime at least every 5 ms of work: between files, and between chunks of a file it hashes or unpacks. When it changed, the check stops where it is until the store is quiet again. It doesn't stop while it replaces a damaged entry, because an install would find that entry missing, or while it copies one shared file.
 - **One process waits.** It holds `v2/check.lock`. A process that finds the lock taken exits, and the holder works off every list in `v2/pending-checks/`. It exits when the store is deleted ([below](#deleting-the-store-during-a-check)).
 - **The lists stay small.** Each check process first merges them into one that names every entry once, with the last install that used it and the npm caches of the earlier ones, and drops entries `gc` has removed. So the merged list is never longer than the store has entries. If no check process lives long enough to merge, as on a machine that only runs short containers on a shared store, an install that finds 100 files there deletes the oldest until 50 are left. What those owed is forgotten until an install uses the entries again.
 - **Containers that share a store** see their own process ids, so a list names npm's PID namespace too. The check doesn't wait for an npm of another namespace to exit, only for the store to be quiet.
@@ -153,17 +157,17 @@ It also adds as few names as it can:
 
 Only the first sign proves a deletion. The other two can have another cause, such as a `chmod` of one entry. The check still ends, but it takes nothing back unless a lock or folder also goes missing within that second. Otherwise the records it had just filed would be lost, and an entry damaged since could be taken as sound.
 
-A store of 479 packages, deleted at evenly spread moments of a check. "Records in the log" is the state after a normal install. "No records" is a store from an older release, where the check compares every entry with its tarball. Each cell has the failed deletions. Part of the `gc` runs used an earlier version of the fix:
+A store of 479 packages, deleted at evenly spread moments of a check. "Records in the log" is the state after a normal install. "No records" is a store from an older release, where the check compares every entry with its tarball. Each cell has the failed deletions. The Btrfs `rm` rows are from run [51319296657](https://github.com/akshat-OwO/npm-reflink/actions/runs/51319296657). The other rows add up several versions of the fix:
 
 | Filesystem | Deletion | Records in the log: before | after | No records: before | after |
 | --- | --- | --- | --- | --- | --- |
-| Btrfs | `rm -rf` as root | 48 of 60 | 0 of 100 | 46 of 60 | 0 of 100 |
-| Btrfs | `chmod -R u+w`, then `rm -rf` | 59 of 60 | 0 of 150 | 55 of 60 | 0 of 150 |
-| APFS | `rm -rf` as root | 9 of 60 | 0 of 150 | 48 of 60 | 0 of 150 |
-| APFS | `rm -rf` | 14 of 60 | 0 of 150 | 25 of 60 | 1 of 150 |
+| Btrfs | `rm -rf` as root | 141 of 150 | 0 of 150 | 111 of 150 | 0 of 150 |
+| Btrfs | `chmod -R u+w`, then `rm -rf` | 134 of 150 | 0 of 150 | 143 of 150 | 0 of 150 |
+| APFS | `rm -rf` as root | 9 of 60 | 1 of 210 | 48 of 60 | 0 of 210 |
+| APFS | `rm -rf` | 14 of 60 | 0 of 210 | 25 of 60 | 1 of 210 |
 | both | `npm-reflink gc --older-than 0s` | 0 of 120 | 0 of 210 | 0 of 120 | 0 of 120 |
 
-**A small window is left.** `rm` can list a folder just after the check looked for signs and just before it writes there. That is the one failure in the 1,100 `rm` runs with the fix, on a shard folder of the records. Closing it would take a lock that `rm` doesn't know about. `rm` then fails once, and a second `rm` succeeds, because the check has ended. The user docs say so, and the scripts here that delete a store retry.
+**A small window is left.** `rm` can list a folder just after the check looked for signs and just before it writes there. Both failures with the fix are of this kind, each on a shard folder of the records. Closing it would take a lock that `rm` doesn't know about. `rm` then fails once, and a second `rm` succeeds, because the check has ended. The user docs say so, and the scripts here that delete a store retry.
 
 `gc` is safe: it deletes only entries it has renamed, and a check adds nothing to those. `disable` doesn't touch the store, and `reap-trash` deletes only from `v2/trash`, where a check writes nothing.
 
