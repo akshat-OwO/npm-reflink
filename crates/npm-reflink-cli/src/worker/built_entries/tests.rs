@@ -41,7 +41,9 @@ fn sri(seed: u8) -> Integrity {
 }
 
 fn write_file(path: &Path, body: &str, mode: u32) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(path, body).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
