@@ -1,4 +1,5 @@
 mod bundled_flags;
+mod missing;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -6,7 +7,8 @@ use std::{
     path::Path,
 };
 
-use bundled_flags::{DepFlags, calc_bundled_flags, pruned_shadow};
+use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadow};
+use missing::missing_from_bundles;
 use serde_json::Value;
 
 use crate::{
@@ -20,7 +22,10 @@ use crate::{
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Synthesis {
     Unchanged,
-    Lockfile(String),
+    Lockfile {
+        raw: String,
+        missing_from_bundles: BTreeSet<String>,
+    },
     Fallback(String),
 }
 
@@ -135,7 +140,7 @@ pub(crate) fn synthesize_omitted_bundles(
     let Ok(unflagged) = serde_json::to_string(&lock_json) else {
         return Synthesis::Unchanged;
     };
-    let flags = {
+    let (flags, missing) = {
         let Ok(augmented) = Lockfile::parse(&unflagged) else {
             return Synthesis::Unchanged;
         };
@@ -157,10 +162,20 @@ pub(crate) fn synthesize_omitted_bundles(
                 first.bundler
             ));
         }
-        flags
-            .into_iter()
-            .map(|(loc, flags)| (loc.to_owned(), flags))
-            .collect::<BTreeMap<String, DepFlags>>()
+        let missing = missing_from_bundles(
+            aug_packages,
+            &synth,
+            &bundlers,
+            &planned,
+            plan.legacy_peer_deps,
+        );
+        (
+            flags
+                .into_iter()
+                .map(|(loc, flags)| (loc.to_owned(), flags))
+                .collect::<BTreeMap<String, DepFlags>>(),
+            missing.into_iter().map(str::to_owned).collect(),
+        )
     };
 
     let Some(json_packages) = lock_json.get_mut("packages").and_then(Value::as_object_mut) else {
@@ -171,7 +186,10 @@ pub(crate) fn synthesize_omitted_bundles(
         json_packages.insert(loc.clone(), entry_json(loc, discovered, node_flags));
     }
     match serde_json::to_string(&lock_json) {
-        Ok(raw) => Synthesis::Lockfile(raw),
+        Ok(raw) => Synthesis::Lockfile {
+            raw,
+            missing_from_bundles: missing,
+        },
         Err(err) => fallback(format!(
             "cannot serialize the lockfile for `{first_loc}`: {err}"
         )),
