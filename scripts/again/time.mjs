@@ -100,8 +100,9 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
       sleep(500);
-      for (const kind of ["warm", "empty-compile-cache", "second-run", "third-run"]) {
+      for (const kind of ["warm", "empty-compile-cache", "second-run", "after-npm-ls"]) {
         if (kind === "empty-compile-cache") fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
+        if (kind === "after-npm-ls") npm(arm, "ls");
         const { ms, cpu } = npm(arm, timed);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
       }
