@@ -9,7 +9,7 @@ use crate::{
         materializer::PackageMaterializer,
         options::{FastPathOptions, PhaseTimings, debug_log},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, lock_error_fallback},
-        publish::replace_hidden_lockfile,
+        publish::{begin_publication, replace_hidden_lockfile},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
             LifecycleEvent, NodeScriptInfo, UnreviewedScript, make_unreviewed_entry,
@@ -337,6 +337,7 @@ pub(crate) fn sync_noop_hidden_lockfile(
                     .and_then(|meta| meta.modified())
                     .is_ok_and(|mtime| mtime < checked_at);
                 if older {
+                    begin_publication(cwd)?;
                     let _ = set_file_modified(&hidden_path, checked_at);
                 }
             }
@@ -356,6 +357,7 @@ pub(crate) fn sync_noop_hidden_lockfile(
         None => None,
     };
     if res.script_plan.is_empty() {
+        begin_publication(cwd)?;
         replace_hidden_lockfile(cwd, &expected, umask)?;
     } else {
         res.hidden_lockfile_save = Some(expected);
