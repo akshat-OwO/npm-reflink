@@ -47,14 +47,14 @@ impl QuietStore {
     }
 
     pub(super) fn give_way(&mut self) -> io::Result<()> {
+        if (self.wait.is_shutting_down)() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if self.looked.elapsed() < LOOK_AGAIN_AFTER {
             return Ok(());
         }
         self.looked = Instant::now();
         self.store.ensure_not_being_deleted()?;
-        if (self.wait.is_shutting_down)() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
         if self.wait.idle.is_zero() {
             return Ok(());
         }

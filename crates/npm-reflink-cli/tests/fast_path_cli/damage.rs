@@ -11,15 +11,15 @@ const VICTIM_FILES: &[(&str, &[u8], u32)] = &[
     ("bin/cli.js", b"#!/usr/bin/env node\n", 0o755),
 ];
 
-struct Sandbox {
+pub(super) struct Sandbox {
     scratch: TempDir,
-    store: TempDir,
+    pub(super) store: TempDir,
     cache: TempDir,
     integrity: Integrity,
 }
 
 impl Sandbox {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let cache = TempDir::new().unwrap();
         let (tgz, integrity) = build_tgz(VICTIM_FILES);
         write_cacache_blob(cache.path(), &integrity, &tgz);
@@ -37,7 +37,7 @@ impl Sandbox {
         entries.into_iter().next().unwrap()
     }
 
-    fn project(&self) -> TempDir {
+    pub(super) fn project(&self) -> TempDir {
         let project = TempDir::new().unwrap();
         write_json_file(
             &project.path().join("package.json"),
@@ -71,7 +71,7 @@ impl Sandbox {
         project
     }
 
-    fn fast_path(&self, project: &TempDir, extra: &[&str]) -> Command {
+    pub(super) fn fast_path(&self, project: &TempDir, extra: &[&str]) -> Command {
         let fake_node = self.scratch.path().join("bin/node");
         let fake_npm = self.scratch.path().join("lib/node_modules/npm");
         let mut args = extra.to_vec();
@@ -357,63 +357,6 @@ fn the_entry_check_runs_once_npm_has_exited() {
     });
     let (after, _) = sandbox.install(&[]);
     assert_eq!(installed(&after), pristine);
-}
-
-#[cfg(all(unix, debug_assertions))]
-fn end_waiting_check(store: &Path) {
-    let store = store.canonicalize().unwrap();
-    let pattern = format!("check-entries --store-dir {}", store.display());
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !store.join("v2/pending-checks/merged").exists() {
-        assert!(Instant::now() < deadline, "no check started");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let is_running = |signal: &str| {
-        let status = Command::new("pkill")
-            .args([signal, "-f", &pattern])
-            .status();
-        status.unwrap().success()
-    };
-    assert!(is_running("-TERM"), "no check waits");
-    while is_running("-0") {
-        assert!(Instant::now() < deadline, "the check goes on");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[cfg(all(unix, debug_assertions))]
-#[test]
-fn a_shutdown_lets_the_waiting_check_confirm_the_new_entries() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let tools = TempDir::new().unwrap();
-    let systemctl = tools.path().join("systemctl");
-    let path = format!(
-        "{}:{}",
-        tools.path().display(),
-        std::env::var("PATH").unwrap()
-    );
-    for (state, is_shutdown) in [("stopping", true), ("running", !cfg!(target_os = "linux"))] {
-        fs::write(&systemctl, format!("#!/bin/sh\necho {state}\n")).unwrap();
-        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
-        let sandbox = Sandbox::new();
-        let out = sandbox
-            .fast_path(&sandbox.project(), &[])
-            .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
-            .env(ENTRY_CHECK_IDLE_ENV, "600000")
-            .env("PATH", &path)
-            .output()
-            .unwrap();
-        assert_ok(&out, "fast-path run");
-        end_waiting_check(sandbox.store.path());
-        let sync_dir = sandbox.store.path().join("v2/sync");
-        assert_eq!(sync_dir.join("confirmed").exists(), is_shutdown, "{state}");
-        assert_eq!(
-            sync_dir.join("boot-this-boot").exists(),
-            !is_shutdown,
-            "{state}"
-        );
-    }
 }
 
 #[cfg(unix)]

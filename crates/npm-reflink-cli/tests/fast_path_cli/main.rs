@@ -39,6 +39,10 @@ mod publication;
 #[cfg(test)]
 mod concurrency;
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[cfg(test)]
+mod shutdown;
+
 #[cfg(test)]
 mod trash;
 

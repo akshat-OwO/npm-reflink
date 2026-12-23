@@ -148,6 +148,7 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 - The command takes `<store>/v2/check.lock`, or exits if another process holds it. The holder waits until each listed npm has exited, for up to an hour, and the store is quiet. It merges all files into `merged`, renames that to `checking` while it works, and deletes it afterwards.
 - Before it checks anything, it files the records in `<store>/v2/new-records` in `<store>/v2/records`. It moves the file to `v2/records/filing` first, so installs can start a new one. A record that was cut off is skipped.
 - Once no install has used the store for 60 seconds, it syncs the filesystem of the store if `<store>/v2/sync` holds a mark of this boot, `boot-<boot id>`. It renames the mark to `boot-<boot id>.syncing`, makes sure that no install holds the Store Lock, lists the entries, syncs, writes `confirmed` and deletes the mark.
+- On Linux, SIGTERM or SIGHUP makes it do that at once if `systemctl is-system-running` answers `stopping`. Checks that are still owed stay in `pending-checks`. Otherwise the signal ends it.
 - `<store>/v2/sync/confirmed` has one line per entry: `<directory under v2> <sha512 sri> <inode> <creation time in ns>`. Its last line is `blake3-` and the checksum of the lines above. While a mark of another boot is left, `vouched-<boot id>` lists the entries added or confirmed since the reboot in the same form, without a checksum.
 - If one of the install's entries was repaired since the install started, the check drops every Built Store Entry.
 
