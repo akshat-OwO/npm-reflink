@@ -112,18 +112,41 @@ impl Watched {
         if self.is_going {
             return true;
         }
-        self.is_going = self.locks.iter_mut().any(SeenFile::is_gone)
-            || self.folders.iter_mut().any(WatchedFolder::lost_a_folder)
-            || self.sealed_entry.as_deref().is_some_and(|entry| {
+        let was_unsealed = || {
+            self.sealed_entry.as_deref().is_some_and(|entry| {
                 is_just_unsealed(entry) && {
                     thread::sleep(PUBLISHING_TAKES);
                     is_just_unsealed(entry)
                 }
-            });
-        if self.is_going {
+            })
+        };
+        if was_unsealed() {
+            self.end_on_a_suspicion();
+        } else if self.lost_a_path() {
+            self.is_going = true;
             self.take_back_what_was_just_added();
         }
         self.is_going
+    }
+
+    fn lost_a_path(&mut self) -> bool {
+        self.locks.iter_mut().any(SeenFile::is_gone)
+            || self.folders.iter_mut().any(WatchedFolder::lost_a_folder)
+    }
+
+    fn end_on_a_suspicion(&mut self) {
+        self.is_going = true;
+        loop {
+            if self.lost_a_path() {
+                self.take_back_what_was_just_added();
+                return;
+            }
+            self.forget_what_was_added_earlier();
+            if self.added.is_empty() {
+                return;
+            }
+            thread::sleep(PUBLISHING_TAKES);
+        }
     }
 
     fn forget_what_was_added_earlier(&mut self) {
@@ -224,21 +247,20 @@ impl Store {
     }
 
     pub(super) fn ensure_damage_is_no_deletion(&self, entry: &StoreEntry) -> io::Result<()> {
-        let paths = || -> io::Result<Vec<PathBuf>> {
-            let found = scan_tree(&entry.path)?;
+        let paths = || -> Result<Vec<PathBuf>, io::ErrorKind> {
+            let found = scan_tree(&entry.path).map_err(|err| err.kind())?;
             Ok(found.into_iter().map(|found| found.path).collect())
         };
         let before = paths();
         thread::sleep(DELETING_SHOWS_WITHIN);
         let after = paths();
-        let is_settled = matches!((before, after), (Ok(before), Ok(after)) if before == after);
+        let is_settled = before == after && after != Err(io::ErrorKind::NotFound);
         let was_moved_away = !is_real_dir(&entry.path);
         if !is_settled
             && !was_moved_away
             && let Some(watched) = locked(&self.deletion.0).as_mut()
         {
-            watched.is_going = true;
-            watched.take_back_what_was_just_added();
+            watched.end_on_a_suspicion();
         }
         self.ensure_not_being_deleted()
     }

@@ -186,3 +186,87 @@ fn a_check_does_not_seal_folders_that_become_deletable_while_it_compares_them() 
         );
     }
 }
+
+#[test]
+fn an_unreadable_folder_in_one_entry_does_not_stop_the_check_of_others() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (case, dir, kind) in stores() {
+        let store = open(&dir, kind);
+        let entry = ingest(&store, &RECORDED);
+        ingest(&store, &UNRECORDED);
+        fs::remove_file(store.entry_record_path(&UNRECORDED, kind)).unwrap();
+        let lib = entry.path().join("lib");
+        let readable = fs::metadata(&lib).unwrap().permissions();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&lib).is_ok() {
+            fs::set_permissions(&lib, readable).unwrap();
+            continue;
+        }
+        let _lock = store.try_check_lock().unwrap();
+        let _watching = store.watch_for_deletion();
+
+        let check = |integrity| store.check_entry(integrity, kind, &used_now(), &cached);
+        let unreadable = check(&RECORDED);
+        fs::set_permissions(&lib, readable).unwrap();
+        assert!(unreadable.is_err(), "{case}");
+        check(&UNRECORDED).unwrap();
+        assert!(!store.is_being_deleted(), "{case}");
+        assert!(
+            store.entry_record_path(&UNRECORDED, kind).exists(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_entry_made_writable_while_records_are_filed_costs_no_record() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir, EntryKind::ReadOnly);
+    let [_, unsealed] =
+        [&LOGGED, &RECORDED].map(|integrity| store.ingest_with(integrity, fill).unwrap());
+    ensure_dir_owner_writable(unsealed.path()).unwrap();
+    let _lock = store.try_check_lock().unwrap();
+    let watching = store.watch_for_deletion();
+    assert!(store.file_new_records().is_err());
+    assert!(store.is_being_deleted());
+    drop(watching);
+
+    store.lookup(&RECORDED).unwrap();
+    let _watching = store.watch_for_deletion();
+    store.file_new_records().unwrap();
+    for integrity in [&LOGGED, &RECORDED] {
+        assert!(matches!(
+            store.entry_record(integrity, EntryKind::ReadOnly),
+            RecordState::Valid(_)
+        ));
+    }
+}
+
+#[test]
+fn a_check_that_suspects_a_deletion_takes_back_what_it_added_once_a_folder_goes() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir, EntryKind::ReadOnly);
+    let [_, unsealed, _] =
+        [&LOGGED, &RECORDED, &GONE].map(|integrity| store.ingest_with(integrity, fill).unwrap());
+    ensure_dir_owner_writable(unsealed.path()).unwrap();
+    let _lock = store.try_check_lock().unwrap();
+    let before = paths_below(dir.path());
+    let _watching = store.watch_for_deletion();
+
+    let filed = store.entry_record_path(&LOGGED, EntryKind::ReadOnly);
+    let shard = store.shard_dir(&GONE, EntryKind::ReadOnly);
+    let deleting = std::thread::spawn(move || {
+        while !filed.exists() {
+            std::thread::yield_now();
+        }
+        delete(&shard);
+    });
+    assert!(store.file_new_records().is_err());
+    deleting.join().unwrap();
+    let added: Vec<PathBuf> = paths_below(dir.path())
+        .difference(&before)
+        .cloned()
+        .collect();
+    assert_eq!(added, Vec::<PathBuf>::new());
+}

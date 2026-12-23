@@ -142,7 +142,7 @@ So a check looks for signs of a deletion before every write, and at least every 
 
 - `check.lock` or `store.lock` is gone, or a folder in `v2`, a shard folder of the entries or a shard folder of the records. npm-reflink never removes any of these.
 - The entry it works on was sealed and became writable within the last minute. That is the `chmod` a user needs before `rm`.
-- A damaged entry loses more paths within 0.1 s. A half-deleted entry looks damaged, so a check looks twice before it replaces one.
+- A damaged entry loses more paths within 0.1 s. A half-deleted entry looks damaged, so a check looks twice before it replaces one. An entry it can't read at all, twice for the same reason, is only that entry's error, and the check goes on with the others.
 
 It also adds as few names as it can:
 
@@ -150,6 +150,8 @@ It also adds as few names as it can:
 - It creates the folders under `v2/records` when it starts, before it waits, and moves the record log into `v2/records`. During a deletion, `v2` itself is the folder with the longest time between listing and removal.
 - It looks at the Store Lock without creating the file.
 - When it sees a deletion, it takes back the records and folders it added within the last second. `rm` is usually still busy with other folders then, so it finds them gone.
+
+Only the first sign proves a deletion. The other two can have another cause, such as a `chmod` of one entry. The check still ends, but it takes nothing back unless a lock or folder also goes missing within that second. Otherwise the records it had just filed would be lost, and an entry damaged since could be taken as sound.
 
 A store of 479 packages, deleted at evenly spread moments of a check. "Records in the log" is the state after a normal install. "No records" is a store from an older release, where the check compares every entry with its tarball. Each cell has the failed deletions. Part of the `gc` runs used an earlier version of the fix:
 
