@@ -14,6 +14,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
     pub(super) missing_from_bundles: &'a BTreeSet<String>,
+    pub(super) unread_bundlers: &'a BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
@@ -275,6 +276,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         known: known_skips,
         effective: &effective,
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
+        writer: LockfileWriter::new(cmd, &effective, resolved_by_npm, all_packages),
     };
     let (inert, unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
 
@@ -305,6 +307,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bundles,
         inert: &inert,
         missing_from_bundles: &unpack_skips.missing_from_bundles,
+        unread_bundlers: &unpack_skips.unread_bundlers,
         omission: &omission,
         manifests,
         cwd,
@@ -397,9 +400,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
+    let skipped_bundles = &unpack_skips.skipped_after_unpacking;
     let loads_bundles = effective.install_strategy != InstallStrategy::Linked
-        && !context.bundles.dep_bundler_of.is_empty();
-    let bundled = loads_bundles.then_some(&nodes[..]);
+        && !(context.bundles.dep_bundler_of.is_empty() && skipped_bundles.is_empty());
+    let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles));
     let mut recomputed = RecomputedFields::new(
         recorded_packages,
         recomputed_flags,
@@ -472,9 +476,11 @@ pub(super) use rejected::HostChecks;
 
 mod skipped;
 pub(crate) use skipped::KnownSkips;
+pub(super) use skipped::packages_inside;
 use skipped::*;
 
 mod unpacking;
+pub use unpacking::SkippedBundler;
 use unpacking::*;
 pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
 

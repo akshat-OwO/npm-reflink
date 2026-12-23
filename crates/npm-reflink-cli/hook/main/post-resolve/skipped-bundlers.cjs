@@ -1,0 +1,63 @@
+async function postResolveLoadBundle(arb, node, dir, resolved = new Set()) {
+  const loader = new arb.constructor({ ...arb.options, path: dir });
+  await loader.loadActual({
+    root: node,
+    transplantFilter: (child) => Boolean(child.package._id) && !resolved.has(child.name),
+  });
+}
+
+async function postResolveLoadShrinkwrap(arb, node, dir) {
+  const loader = new arb.constructor({ ...arb.options, path: dir });
+  await loader.loadVirtual({ root: node });
+}
+
+function postResolveResetContents(node) {
+  const contents = node.hasShrinkwrap
+    ? postResolvePackagesBelow(node)
+    : postResolveBundledNodes(node);
+  for (const child of contents) {
+    if (!node.hasShrinkwrap) {
+      child.resolved = null;
+      child.integrity = null;
+    }
+    for (const flag of POST_RESOLVE_FLAGS) {
+      child[flag] = true;
+    }
+  }
+}
+
+async function postResolveLoadSkippedBundles({ arb, tree, skipped, calcDepFlags }) {
+  const reached = Object.entries(skipped)
+    .map(([location, bundle]) => ({ node: tree.inventory.get(location), bundle }))
+    .filter(({ node }) => node)
+    .sort(
+      (a, b) =>
+        Number(b.node.hasShrinkwrap) - Number(a.node.hasShrinkwrap) || a.node.depth - b.node.depth,
+    );
+  if (reached.length === 0) {
+    return false;
+  }
+  const before = new Map(
+    [...tree.inventory.values()].map((node) => [node, postResolveRecorded(node)]),
+  );
+  for (const { node, bundle } of reached) {
+    if (!bundle.storeEntry) {
+      if (bundle.unpacks) {
+        postResolveResetContents(node);
+      }
+      calcDepFlags(node, false);
+      continue;
+    }
+    if (node.hasShrinkwrap) {
+      await postResolveLoadShrinkwrap(arb, node, bundle.storeEntry);
+    }
+    if (node.package.bundleDependencies && node.package.bundleDependencies.length > 0) {
+      await postResolveLoadBundle(arb, node, bundle.storeEntry);
+    }
+  }
+  const after = [...tree.inventory.values()];
+  return (
+    after.length !== before.size ||
+    after.some((node) => before.get(node) !== postResolveRecorded(node))
+  );
+}

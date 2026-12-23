@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     cacache::{CacacheBridge, UsedEntries},
-    eligibility::{InstallCommand, NpmConfig, Plan},
+    eligibility::{IneligibleReason, InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
         in_place::InPlace,
@@ -172,6 +172,12 @@ fn run_passes(
         let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
         let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
         ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
+        if !ctx.reads_bundles
+            && let Some(path) = ctx.plan.unpack_skips.unread_shrinkwrap.take()
+        {
+            let reason = IneligibleReason::NestedShrinkwrap { path };
+            return Ok(ctx.emit_fallback(&reason.to_string()));
+        }
         let only_bundlers =
             ctx.reads_bundles && !ctx.plan_only && ctx.updates_tree(&required_nm_roots);
         let in_place = if only_bundlers {
@@ -235,6 +241,7 @@ fn with_skipped(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult 
         && matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop)
     {
         result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
+        result.skipped_bundlers = ctx.plan.unpack_skips.skipped_after_unpacking.clone();
     }
     result
 }

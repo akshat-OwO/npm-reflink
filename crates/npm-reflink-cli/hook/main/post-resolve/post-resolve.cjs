@@ -207,12 +207,7 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
     if (node.root !== tree || !placed.has(postResolveLocation(node))) {
       continue;
     }
-    const resolved = new Set(node.children.keys());
-    const loader = new arb.constructor({ ...arb.options, path: node.path });
-    await loader.loadActual({
-      root: node,
-      transplantFilter: (child) => Boolean(child.package._id) && !resolved.has(child.name),
-    });
+    await postResolveLoadBundle(arb, node, node.path, new Set(node.children.keys()));
     loaded += 1;
   }
   return loaded;

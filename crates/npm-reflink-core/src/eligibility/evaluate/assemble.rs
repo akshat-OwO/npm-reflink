@@ -57,7 +57,7 @@ pub(super) fn assemble(
         packages,
         workspace_paths,
         all_packages,
-        pruned_set,
+        mut pruned_set,
         orphaned_extraneous,
         mut recomputed,
         resolved_by_npm,
@@ -106,6 +106,7 @@ pub(super) fn assemble(
         )
     };
 
+    pruned_set.retain(|loc| !unpack_skips.reads_back(loc));
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
     let needs_format =

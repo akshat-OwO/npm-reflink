@@ -89,12 +89,15 @@ function postResolveShadowed(bundlers) {
   return shadowed;
 }
 
-function postResolveDropShadowed(bundlers, result) {
+function postResolveDropShadowed({ unloaded, loaded }, skipped, result) {
   const placed = postResolvePlaced(result);
   const isPlaced = (node) => placed.has(postResolveLocation(node));
-  const dropped = [...postResolveShadowed(bundlers.filter(isPlaced))].filter(
-    (node) => !isPlaced(node),
-  );
+  const isSkipped = (node) => Boolean(skipped[postResolveLocation(node)]);
+  const unpacked = [
+    ...unloaded.filter((node) => isPlaced(node) || isSkipped(node)),
+    ...loaded.filter(isSkipped),
+  ];
+  const dropped = [...postResolveShadowed(unpacked)].filter((node) => !isPlaced(node));
   for (const node of dropped) {
     node.parent = null;
   }

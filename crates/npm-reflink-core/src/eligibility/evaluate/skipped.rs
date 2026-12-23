@@ -12,6 +12,7 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) known: Option<KnownSkips<'s>>,
     pub(super) effective: &'s EffectiveConfig,
     pub(super) kept_tree: Option<&'s Path>,
+    pub(super) writer: LockfileWriter<'a>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +37,7 @@ pub(super) fn skipped_packages<'a>(
         known,
         effective,
         kept_tree,
+        writer,
     } = *inputs;
     let (known_skips, known_unsupported) = match known {
         Some(KnownSkips::ByNpm(skips) | KnownSkips::WhileUnpacking(skips)) => (Some(skips), None),
@@ -136,10 +138,17 @@ pub(super) fn skipped_packages<'a>(
             omission,
             effective,
             kept_tree,
+            writer,
         },
         &unsupported,
         lookup,
     );
+    if let Some(UnlistedBundled { bundler, contents }) = skips.unlisted.take() {
+        sink.report(IneligibleReason::ManifestOutOfSync {
+            path: bundler,
+            detail: format!("npm unpacks this package before it skips it, and adds its {contents}"),
+        })?;
+    }
     let nested: Vec<&str> = skipped
         .iter()
         .flat_map(|loc| packages_inside(packages, loc))
@@ -155,7 +164,7 @@ pub(super) fn skipped_packages<'a>(
     Ok((skipped, skips))
 }
 
-pub(super) fn packages_inside<'a>(
+pub(in crate::eligibility) fn packages_inside<'a>(
     packages: &'a Packages<'a>,
     loc: &str,
 ) -> impl Iterator<Item = (&'a str, &'a LockfilePackage<'a>)> {

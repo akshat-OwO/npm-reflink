@@ -522,27 +522,9 @@ test('skips the bundled package that `--omit` deletes, and no other', () => {
   assert.equal(printed('removed 1 package', 'up to date'), 0);
   assert.equal(printed('removed 2 packages', 'up to date'), 2, 'more than npm deletes');
   assert.equal(printed('removed 1 package', 'added 1 package'), 2, 'another count');
+  assert.notEqual(printed('removed 1 package', 'up to date (unexpected output)'), 0, 'other text on the line');
   assert.deepEqual(names({ ...entry, extraneous: undefined, optional: true }), [], 'npm still knows who needs it');
   assert.deepEqual(names({ ...entry, inBundle: undefined }), [], 'not bundled');
-});
-
-test('skips only the lockfile entries of what a skipped package bundles', () => {
-  const skipped = {
-    'node_modules/a': { optional: true, os: ['win32'], bundleDependencies: ['b'] },
-    'node_modules/c': { bundleDependencies: ['b'] },
-  };
-  const tree = 'd node_modules/c 0755\n';
-  const lost = (at) => [{ packages: { ...skipped, [at]: { inBundle: true } }, tree }, { packages: skipped, tree }];
-  const resolved = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
-  assert.deepEqual(known(...lost('node_modules/a/node_modules/b'), resolved), [[288], 0, true]);
-  assert.deepEqual(known(...lost('node_modules/a/node_modules/b'), { ...resolved, npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known(...lost('node_modules/c/node_modules/b'), resolved)[0], [], 'installed');
-  const [npm, ours] = lost('node_modules/a/node_modules/b');
-  const fetched = { ...skipped, 'node_modules/a/node_modules/b': { resolved: 'b.tgz' } };
-  assert.deepEqual(known({ ...npm, packages: fetched }, ours, resolved)[0], [], 'from the registry');
-  const dev = (at, flag) => ({ packages: { ...skipped, [at]: { dev: flag } }, tree });
-  assert.deepEqual(known(dev('node_modules/c/node_modules/a'), dev('node_modules/c/node_modules/a', true), resolved), [[288], 0, true]);
-  assert.deepEqual(known(dev('node_modules/d'), dev('node_modules/d', true), resolved)[0], [], 'no version of it bundles anything');
 });
 
 test('skips the copy that npm drops from a workspace, and no other', () => {

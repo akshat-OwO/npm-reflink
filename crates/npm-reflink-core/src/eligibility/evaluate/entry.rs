@@ -54,6 +54,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             workspace_paths,
             inert,
             missing_from_bundles,
+            unread_bundlers,
             omission,
             cwd,
             manifests,
@@ -236,7 +237,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
 
             let mut blocked = false;
-            if entry.has_shrinkwrap {
+            if entry.has_shrinkwrap && !unread_bundlers.contains(loc_str) {
                 self.sink.report(IneligibleReason::NestedShrinkwrap {
                     path: loc_str.to_owned(),
                 })?;
