@@ -20,6 +20,10 @@ pub(super) struct RecordedLink {
 }
 
 impl RecordedLink {
+    pub(super) fn allows_mode(&self, path: &Path, meta: &fs::Metadata) -> bool {
+        self.path == path && is_store_read_only(meta)
+    }
+
     fn source(&self, dependencies: &[InstalledDependency]) -> Option<PathBuf> {
         let dependency = dependencies.iter().find(|d| d.name == self.dependency)?;
         let source = dependency.dir.join(&self.dependency_path);
@@ -191,6 +195,18 @@ fn is_executable(meta: &fs::Metadata) -> bool {
 
 #[cfg(not(unix))]
 fn is_executable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_store_read_only(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    matches!(meta.permissions().mode() & 0o7777, 0o444 | 0o555)
+}
+
+#[cfg(not(unix))]
+fn is_store_read_only(_meta: &fs::Metadata) -> bool {
     false
 }
 

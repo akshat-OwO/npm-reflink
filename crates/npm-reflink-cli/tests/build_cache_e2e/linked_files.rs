@@ -139,3 +139,31 @@ fn a_restored_build_keeps_its_hardlinks_to_a_dependency() {
     fs::set_permissions(&link, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(stored_tool(&env, &platform), stored, "a write and a chmod");
 }
+
+#[test]
+fn a_build_linked_to_a_store_file_is_saved() {
+    let test = "a_build_linked_to_a_store_file_is_saved";
+    if skip(test) {
+        return;
+    }
+    let (platform, linker) = (platform_pkg(), linker_pkg());
+    let env = Env::new(&[&platform, &linker]);
+    let project = TempDir::new().unwrap();
+    let dir = project.path();
+    env.write_project(dir, &[&linker], &[&linker, &platform], json!({}));
+    let out = env.hooked(dir);
+    assert_ok(&out, "cold Fast-Path");
+    assert!(is_linked(dir));
+    let stored = stored_tool(&env, &platform);
+    let out = env.hooked(dir);
+    assert_ok(&out, "warm Fast-Path");
+    assert_fast_path(&out, "warm Fast-Path");
+    assert_eq!(
+        env.log_lines(),
+        ["fixture-linker"],
+        "the script runs once:\n{}",
+        stderr_str(&out)
+    );
+    assert!(is_linked(dir));
+    assert_eq!(stored_tool(&env, &platform), stored);
+}

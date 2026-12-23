@@ -485,24 +485,24 @@ fn only_a_folder_a_hit_reproduces_is_saved() {
     set_mode(&pkg.join("build/Release/addon.node"), 0o755);
     symlink("Release/addon.node", pkg.join("build/link")).unwrap();
     let expected = vec!["dep".to_owned()];
-    assert_eq!(check_built_folder(&pkg, &expected, umask), Ok(()));
+    assert_eq!(check_built_folder(&pkg, &expected, &[], umask), Ok(()));
 
     fs::create_dir(pkg.join("node_modules/.cache")).unwrap();
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     fs::remove_dir(pkg.join("node_modules/.cache")).unwrap();
     set_mode(&pkg.join("package.json"), 0o600);
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     set_mode(&pkg.join("package.json"), 0o644);
     set_mode(&pkg.join("build"), 0o700);
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     set_mode(&pkg.join("build"), 0o755);
     symlink("/usr/bin/python3", pkg.join("build/python3")).unwrap();
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     fs::remove_file(pkg.join("build/python3")).unwrap();
     symlink("missing", pkg.join("build/dangling")).unwrap();
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     fs::remove_file(pkg.join("build/dangling")).unwrap();
-    assert_eq!(check_built_folder(&pkg, &expected, umask), Ok(()));
+    assert_eq!(check_built_folder(&pkg, &expected, &[], umask), Ok(()));
 }
 
 #[test]

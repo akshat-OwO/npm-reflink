@@ -1,5 +1,5 @@
 use super::{
-    links::{find_links, leave_out_links},
+    links::{RecordedLink, find_links, leave_out_links},
     *,
 };
 
@@ -19,12 +19,12 @@ pub fn ingest_built(
     dependencies: &[InstalledDependency],
     npm_umask: Umask,
 ) -> Result<BuildIngestOutcome, BuildCacheError> {
-    if let Err(reason) =
-        check_built_folder(src, node_modules, materializer.umask().union(npm_umask))
-    {
-        return Ok(BuildIngestOutcome::Skipped(reason));
-    }
-    let links = match find_links(store, src, dependencies) {
+    let umask = materializer.umask().union(npm_umask);
+    let checked = find_links(store, src, dependencies).and_then(|links| {
+        check_built_folder(src, node_modules, &links, umask)?;
+        Ok(links)
+    });
+    let links = match checked {
         Ok(links) => links,
         Err(reason) => return Ok(BuildIngestOutcome::Skipped(reason)),
     };
@@ -58,6 +58,7 @@ pub fn ingest_built(
 pub(super) fn check_built_folder(
     src: &Path,
     node_modules: &[String],
+    links: &[RecordedLink],
     umask: Umask,
 ) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|err| format!("cannot read the folder: {err}"))?;
@@ -70,7 +71,7 @@ pub(super) fn check_built_folder(
     if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected {
         return Err("its node_modules changed".to_owned());
     }
-    check_tree(src, Path::new(""), umask)
+    check_tree(src, Path::new(""), links, umask)
 }
 
 fn node_modules_entries(dir: &Path) -> Result<BTreeSet<String>, String> {
@@ -109,7 +110,7 @@ fn node_modules_entries(dir: &Path) -> Result<BTreeSet<String>, String> {
     Ok(entries)
 }
 
-fn check_tree(dir: &Path, rel: &Path, umask: Umask) -> Result<(), String> {
+fn check_tree(dir: &Path, rel: &Path, links: &[RecordedLink], umask: Umask) -> Result<(), String> {
     let entries =
         fs::read_dir(dir).map_err(|err| format!("cannot list `{}`: {err}", rel.display()))?;
     for entry in entries {
@@ -125,9 +126,11 @@ fn check_tree(dir: &Path, rel: &Path, umask: Umask) -> Result<(), String> {
         let file_type = meta.file_type();
         if file_type.is_dir() {
             check_mode(&path, &meta, umask)?;
-            check_tree(&path, &child_rel, umask)?;
+            check_tree(&path, &child_rel, links, umask)?;
         } else if file_type.is_file() {
-            check_mode(&path, &meta, umask)?;
+            if !links.iter().any(|link| link.allows_mode(&child_rel, &meta)) {
+                check_mode(&path, &meta, umask)?;
+            }
         } else if file_type.is_symlink() {
             let target = fs::read_link(&path)
                 .map_err(|err| format!("cannot read `{}`: {err}", child_rel.display()))?;

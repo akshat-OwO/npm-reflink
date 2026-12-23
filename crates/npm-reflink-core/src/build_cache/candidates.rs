@@ -43,7 +43,8 @@ pub fn plan_build_candidates(
         else {
             continue;
         };
-        let Some((subtree, direct)) = subtree_digest(plan, location, &nodes, packages, &runs) else {
+        let Some((subtree, direct)) = subtree_digest(plan, location, &nodes, packages, &runs)
+        else {
             continue;
         };
         let bin_target_missing = planned_bins.iter().any(|bin| {

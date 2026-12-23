@@ -93,8 +93,7 @@ pub fn extract_built(
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let id = key.entry_integrity(&secret);
-    let linkable_id =
-        (!dependencies.is_empty()).then(|| key.linkable_entry_integrity(&secret));
+    let linkable_id = (!dependencies.is_empty()).then(|| key.linkable_entry_integrity(&secret));
     let find = || {
         linkable_id
             .as_ref()

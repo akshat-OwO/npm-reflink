@@ -187,7 +187,9 @@ function buildCacheRequests(fs, worker, umask) {
       const execMode = 0o777 & ~process.umask();
       const changed = (entry.bins || []).find((file) => {
         try {
-          return (fs.statSync(file).mode & 0o777) !== execMode;
+          const { mode, nlink } = fs.statSync(file);
+          const linkedToStore = (mode & 0o777) === 0o555 && nlink > 1;
+          return (mode & 0o777) !== execMode && !linkedToStore;
         } catch {
           return true;
         }
