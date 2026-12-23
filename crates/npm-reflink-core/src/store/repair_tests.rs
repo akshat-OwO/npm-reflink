@@ -185,6 +185,11 @@ fn a_build_is_hashed_by_its_first_check_while_its_files_are_as_saved() {
                 assert_eq!(after_check(&dir, kind), None, "{case}: damage was recorded");
                 continue;
             }
+            let whole_seconds = u64::try_from(lib_mtime(&store, kind).secs).unwrap();
+            fs::File::open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(whole_seconds))
+                .unwrap();
             assert_eq!(after_check(&dir, kind), Some(kind), "{case}");
             let expected = [b"module.exports = 1;\n".as_slice(), PACKAGE_JSON.as_bytes()]
                 .map(|contents| Some(*blake3::hash(contents).as_bytes()));
