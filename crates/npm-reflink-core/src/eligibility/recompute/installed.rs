@@ -56,7 +56,7 @@ impl Plan {
         let tarballs = self.installed_tarballs(installed);
         let mut flags = BTreeMap::new();
         if self.bundle_flags_differ(installed) {
-            flags = self.installed_bundle_flags(hidden, &lockfile, manifests);
+            flags = self.installed_bundle_flags(cwd, hidden, &lockfile, manifests);
             flags.extend(std::mem::take(&mut self.recomputed.changed_by_loading));
         }
         if self.saves_lockfile {
@@ -104,6 +104,7 @@ impl Plan {
 
     fn installed_bundle_flags(
         &self,
+        cwd: &Path,
         hidden: Lockfile<'_>,
         lockfile: &Lockfile<'_>,
         manifests: &ProjectManifests<'_>,
@@ -129,6 +130,7 @@ impl Plan {
             });
         let edges = build_lockfile_graph(&packages, &workspace_paths, legacy_peer_deps).raw_edges;
         let edge_names = EdgeNames {
+            cwd: Some(cwd),
             manifests,
             workspace_paths: &workspace_paths,
             legacy_peer_deps,

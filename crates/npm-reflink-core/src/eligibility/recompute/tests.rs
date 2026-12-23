@@ -464,3 +464,50 @@ fn saved_by_install(
         ("what the hook puts on npm's tree", hook),
     ]
 }
+
+#[test]
+fn a_folder_outside_node_modules_is_walked_in_the_order_of_its_package_json() {
+    let child = |version: &str| with_fields(entry("child", json!({})), json!({"version": version}));
+    let needs = json!({"peerDependencies": {"host": "*"}});
+    let workspace = json!({"dependencies": {"child": "2.0.0"}, "workspaces": ["folders/*"]});
+    let link = json!({"dependencies": {"child": "2.0.0", "own": "file:folders/own"}});
+    for (kind, root) in [("workspace", workspace), ("linked folder", link)] {
+        let in_two_sections =
+            json!({"name": "project", "version": "1.0.0", "devDependencies": {"child": "2.0.0"}});
+        let root = with_fields(in_two_sections, root);
+        for (section, flags) in [
+            ("dependencies", &[][..]),
+            ("optionalDependencies", &["optional"][..]),
+        ] {
+            let sorted = json!({"name": "own", "version": "1.0.0", section: {"@one/needs": "1.0.0", "host": "1.0.0"}});
+            let lock = json!({
+                "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": {
+                    "": root,
+                    "folders/own": sorted,
+                    "node_modules/@one/needs": with_flags(entry("@one/needs", needs.clone()), flags),
+                    "node_modules/child": with_flags(child("2.0.0"), &["dev"]),
+                    HOST: with_flags(entry("host", json!({"dependencies": {"child": "1.0.0"}})), flags),
+                    "node_modules/host/node_modules/child": with_flags(child("1.0.0"), flags),
+                    "node_modules/own": {"resolved": "folders/own", "link": true},
+                },
+            });
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), "package.json", &root);
+            write(dir.path(), "package-lock.json", &lock);
+            write(dir.path(), "folders/own/package.json", &sorted);
+            let manifest = format!(
+                r#"{{"name":"own","version":"1.0.0","{section}":{{"host":"1.0.0","@one/needs":"1.0.0"}}}}"#
+            );
+            fs::write(dir.path().join("folders/own/package.json"), manifest).unwrap();
+            for command in ["install", "ci"] {
+                for npm in [NPM_10, "11.6.1", NPM_11_6_2, NPM_12] {
+                    let plan = planned(dir.path(), npm, command);
+                    let label = format!("npm {npm} {command}, {kind}, {section}");
+                    assert!(plan.recomputed.is_empty(), "{label}: {:?}", plan.recomputed);
+                    assert!(plan.nodes.iter().any(|node| node.path == HOST), "{label}");
+                }
+            }
+        }
+    }
+}
