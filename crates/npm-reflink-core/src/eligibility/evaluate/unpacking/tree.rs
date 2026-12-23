@@ -5,6 +5,7 @@ pub(super) struct UnpackedTree<'t> {
     workspace_paths: &'t BTreeSet<String>,
     legacy_peer_deps: bool,
     pub(super) loaded: BTreeMap<&'t str, &'t LockfilePackage<'t>>,
+    replaced: BTreeSet<&'t str>,
     pub(super) required: BTreeSet<&'t str>,
     edges_out: EdgeMap<'t>,
     edges_in: EdgeMap<'t>,
@@ -18,6 +19,7 @@ impl<'t> UnpackedTree<'t> {
             workspace_paths: inputs.workspace_paths,
             legacy_peer_deps: inputs.effective.legacy_peer_deps,
             loaded: BTreeMap::new(),
+            replaced: BTreeSet::new(),
             required: BTreeSet::new(),
             edges_out: edges_out.clone(),
             edges_in: edges_in.clone(),
@@ -46,8 +48,23 @@ impl<'t> UnpackedTree<'t> {
     }
 
     pub(super) fn load_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
+        self.remove_replaced(bundler, bundle);
         self.keep_bundle(bundler, bundle);
         self.require_dependencies(bundler);
+    }
+
+    fn remove_replaced(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
+        let copies: BTreeSet<&str> = bundle.keys().map(AsRef::as_ref).collect();
+        let replaced: Vec<&str> = packages_inside(self.packages, bundler)
+            .map(|(loc, _)| loc)
+            .filter(|loc| !copies.contains(loc) && is_below_any(loc, &copies))
+            .collect();
+        for loc in replaced {
+            for (to, _) in self.edges_out.remove(loc).unwrap_or_default() {
+                self.unlink(loc, to);
+            }
+            self.replaced.insert(loc);
+        }
     }
 
     pub(super) fn keep_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
@@ -116,7 +133,7 @@ impl<'t> UnpackedTree<'t> {
             .map(|(loc, entry)| (loc.as_ref(), entry))
             .into_iter()
             .chain(packages_inside(self.packages, bundler))
-            .filter(|(_, entry)| !entry.link)
+            .filter(|(loc, entry)| !entry.link && !self.replaced.contains(loc))
             .collect()
     }
 
@@ -155,7 +172,9 @@ impl<'t> UnpackedTree<'t> {
             if let Some((loc, _)) = self.loaded.get_key_value(candidate.as_str()) {
                 return Some(loc);
             }
-            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str()) {
+            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str())
+                && !self.replaced.contains(loc.as_ref())
+            {
                 return resolve_link_target(self.packages, entry).or(Some(loc.as_ref()));
             }
             if parent.is_empty() {

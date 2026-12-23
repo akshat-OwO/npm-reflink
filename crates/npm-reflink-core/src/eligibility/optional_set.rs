@@ -121,6 +121,34 @@ pub(super) fn optional_set<'t>(
     set
 }
 
+pub(super) fn tied_by_required_edges<'t>(
+    (edges_out, edges_in): (&EdgeMap<'t>, &EdgeMap<'t>),
+    workspace_paths: &BTreeSet<String>,
+    starts: &[&'t str],
+) -> BTreeSet<&'t str> {
+    let mut tied: BTreeSet<&str> = starts
+        .iter()
+        .flat_map(|start| required_dependents(edges_in, workspace_paths, start))
+        .collect();
+    let mut expand: Vec<&str> = tied.iter().copied().collect();
+    while let Some(from) = expand.pop() {
+        for &(to, is_optional) in edges_out.get(from).into_iter().flatten() {
+            if !is_optional && tied.insert(to) {
+                expand.push(to);
+            }
+        }
+    }
+    let direct_dependents: Vec<&str> = tied
+        .iter()
+        .filter_map(|to| edges_in.get(to))
+        .flatten()
+        .filter(|(_, is_optional)| !is_optional)
+        .map(|(from, _)| *from)
+        .collect();
+    tied.extend(direct_dependents);
+    tied
+}
+
 fn required_dependents<'t>(
     edges_in: &EdgeMap<'t>,
     workspace_paths: &BTreeSet<String>,

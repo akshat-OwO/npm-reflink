@@ -147,7 +147,7 @@ pub(super) fn skipped_while_unpacking<'a>(
     lookup: &mut dyn IntegrityLookup,
 ) -> (BTreeSet<&'a str>, UnpackSkips) {
     let as_listed = skipped_with_listed_bundles(inputs, unsupported);
-    let bundles = unlisted_bundles(inputs, &as_listed.1, lookup);
+    let bundles = unlisted_bundles(inputs, unsupported, &as_listed.1, lookup);
     if bundles.is_empty() {
         return as_listed;
     }

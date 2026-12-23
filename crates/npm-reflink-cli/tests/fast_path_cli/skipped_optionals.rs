@@ -300,6 +300,34 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
     let unfit =
         inside_beside(serde_json::json!({ "optional": false, "os": ["npm-reflink-nowhere"] }));
 
+    let needs_helper = serde_json::json!({ "dependencies": { "helper": "1.0.0" } });
+    let needs_deep = serde_json::json!({ "dependencies": { "deep": "1.0.0" } });
+    let listed_copy = serde_json::json!({
+        "version": "1.0.0",
+        "inBundle": true,
+        "optional": true,
+        "dependencies": { "helper": "1.0.0" },
+    });
+
+    let needs_fork = serde_json::json!({ "optionalDependencies": { "fork": "1.0.0" } });
+    let elsewhere_needs_bundler = serde_json::json!({
+        "os": ["npm-reflink-nowhere"],
+        "dependencies": { "bundler": "1.0.0" },
+    });
+    let listed_needs_fork = serde_json::json!({
+        "version": "1.0.0",
+        "inBundle": true,
+        "optional": true,
+        "optionalDependencies": { "fork": "1.0.0" },
+    });
+    let listed_fork = serde_json::json!({
+        "version": "1.0.0",
+        "resolved": "https://registry.npmjs.org/fork/-/fork-1.0.0.tgz",
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+        "inBundle": true,
+        "optional": true,
+    });
+
     let cases = [
         (
             "the tarball has the copy",
@@ -309,7 +337,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("elsewhere", &elsewhere, vec![]),
             ],
             vec![],
-            Some(vec![
+            Ok(vec![
                 "bundler",
                 "bundler/node_modules",
                 "bundler/node_modules/copy",
@@ -325,7 +353,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("elsewhere", &elsewhere, vec![]),
             ],
             vec![],
-            Some(vec![]),
+            Ok(vec![]),
         ),
         (
             "the copy needs a skipped package",
@@ -334,7 +362,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("leaf", &nowhere, vec![]),
             ],
             vec![],
-            Some(vec![
+            Ok(vec![
                 "bundler",
                 "bundler/node_modules",
                 "bundler/package.json",
@@ -347,7 +375,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("leaf", &nowhere, vec![]),
             ],
             vec![],
-            None,
+            Err("dependencies"),
         ),
         (
             "a copy depends on its bundler",
@@ -357,13 +385,13 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 vec![("copy", &needs_bundler), ("leaf", &nowhere)],
             )],
             vec![],
-            None,
+            Err("dependencies"),
         ),
         (
             "the lockfile lists the copy",
             vec![("bundler", &bundler, vec![("copy", &nowhere)])],
             vec![("node_modules/bundler/node_modules/copy", &bundled_nowhere)],
-            Some(vec![
+            Ok(vec![
                 "bundler",
                 "bundler/node_modules",
                 "bundler/node_modules/copy",
@@ -382,7 +410,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("below", &plain, vec![]),
             ],
             vec![("node_modules/bundler/node_modules/beside", &beside)],
-            Some(vec![
+            Ok(vec![
                 "below",
                 "below/package.json",
                 "bundler",
@@ -400,7 +428,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("below", &plain, vec![]),
             ],
             vec![("node_modules/bundler/node_modules/beside", &beside)],
-            Some(vec![
+            Ok(vec![
                 "bundler",
                 "bundler/node_modules",
                 "bundler/node_modules/copy",
@@ -424,7 +452,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 ("below", &plain, vec![]),
             ],
             vec![("node_modules/bundler/node_modules/beside", &beside)],
-            Some(vec![
+            Ok(vec![
                 "below",
                 "below/package.json",
                 "bundler",
@@ -462,7 +490,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                     &inside_peer,
                 ),
             ],
-            Some(vec![
+            Ok(vec![
                 "below",
                 "below/package.json",
                 "bundler",
@@ -490,7 +518,42 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                     &unfit,
                 ),
             ],
-            None,
+            Err("dependencies"),
+        ),
+        (
+            "the tarball replaces the package that needs a skipped one",
+            vec![
+                (
+                    "bundler",
+                    &bundler,
+                    vec![("copy", &needs_helper), ("helper", &needs_deep)],
+                ),
+                ("bundler/node_modules/helper", &needs_deep, vec![]),
+                (
+                    "bundler/node_modules/helper/node_modules/deep",
+                    &needs_leaf,
+                    vec![],
+                ),
+                ("bundler/node_modules/leaf", &nowhere, vec![]),
+            ],
+            vec![("node_modules/bundler/node_modules/copy", &listed_copy)],
+            Err("optionalDependencies"),
+        ),
+        (
+            "the tarball replaces a listed copy from the registry",
+            vec![
+                (
+                    "bundler",
+                    &bundler,
+                    vec![("copy", &needs_fork), ("fork", &needs_bundler)],
+                ),
+                ("elsewhere", &elsewhere_needs_bundler, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/copy", &listed_needs_fork),
+                ("node_modules/bundler/node_modules/fork", &listed_fork),
+            ],
+            Err("optionalDependencies"),
         ),
     ];
     let runs = cases
@@ -536,7 +599,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             } else {
                 integrity.to_sri().into()
             };
-            let is_required = name == "bundler" && installed.is_none();
+            let is_required = name == "bundler" && *installed == Err("dependencies");
             if !is_required {
                 entry["optional"] = true.into();
             }
@@ -544,7 +607,11 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             let needed_by_listed = listed
                 .iter()
                 .any(|(_, entry)| entry["dependencies"].get(name).is_some());
-            if needed_by_listed || *folder != name {
+            let is_bundler_of_another = name == "bundler"
+                && packages
+                    .iter()
+                    .any(|(_, fields, _)| fields["dependencies"].get(name).is_some());
+            if needed_by_listed || is_bundler_of_another || *folder != name {
                 continue;
             }
             let field = if is_required {
@@ -590,12 +657,12 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             }
         }
         for store in ["an empty store", "a warm store"] {
-            if installed.is_none() && store == "a warm store" {
+            if installed.is_err() && store == "a warm store" {
                 run(&accepted_entries);
                 let _ = std::fs::remove_dir_all(project.path().join("node_modules"));
             }
             let result = run(&entries);
-            let Some(installed) = installed else {
+            let Ok(installed) = installed else {
                 assert_eq!(
                     result.status,
                     FastPathStatus::Fallback,

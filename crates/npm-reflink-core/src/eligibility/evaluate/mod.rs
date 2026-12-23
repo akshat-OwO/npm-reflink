@@ -53,7 +53,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
     resolved_by_npm: bool,
-    known_skips: Option<KnownSkips<'_>>,
+    known: KnownPackages<'_>,
 ) -> Result<Plan, IneligibleReason> {
     let cmd = match InstallCommand::parse(command) {
         Some(cmd) => cmd,
@@ -273,7 +273,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         optional_sets: &optional_sets,
         omission: &omission,
         host: (opt_os, opt_cpu, opt_libc),
-        known: known_skips,
+        known: known.skips,
         effective: &effective,
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
         writer: LockfileWriter::new(cmd, &effective, resolved_by_npm, all_packages),
@@ -284,6 +284,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         platform,
         libc: host_libc,
         engines: effective.engine_strict || effective.engine_strict_configured,
+        unpacked: known.unpacked,
     };
     host_checks.report_rejected_projects(
         sink,
@@ -471,9 +472,9 @@ mod rejected;
 pub(super) use rejected::HostChecks;
 
 mod skipped;
-pub(crate) use skipped::KnownSkips;
 pub(super) use skipped::packages_inside;
 use skipped::*;
+pub(crate) use skipped::{KnownPackages, KnownSkips};
 
 mod unpacking;
 pub use unpacking::SkippedBundler;

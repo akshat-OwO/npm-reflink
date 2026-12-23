@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use super::*;
 use crate::overrides::registry_spec_valid;
 
@@ -10,6 +12,7 @@ pub(super) enum Bundle {
 
 pub(super) fn unlisted_bundles<'a>(
     inputs: &UnpackInputs<'_, 'a>,
+    unsupported: &[&'a str],
     as_listed: &UnpackSkips,
     lookup: &mut dyn IntegrityLookup,
 ) -> BTreeMap<&'a str, Bundle> {
@@ -20,9 +23,31 @@ pub(super) fn unlisted_bundles<'a>(
                 .get(bundler)
                 .is_some_and(|skipped| skipped.unpacks)
     };
+    let tied = OnceCell::new();
+    let is_tied_to_skipped = |loc: &str| {
+        tied.get_or_init(|| {
+            let edges = inputs.optional_sets.edges();
+            tied_by_required_edges(edges, inputs.workspace_paths, unsupported)
+        })
+        .contains(loc)
+    };
+    let may_replace_tied = |bundler: &str| {
+        !unsupported.contains(&bundler)
+            && packages_inside(inputs.packages, bundler).any(|(loc, entry)| match entry.in_bundle {
+                true => entry.resolved.is_some() && is_tied_to_skipped(bundler),
+                false => is_tied_to_skipped(loc),
+            })
+    };
     bundlers(inputs)
-        .filter(|(loc, entry)| may_gain_entries(loc) || !lists_bundle(inputs, loc, entry))
-        .map(|(loc, entry)| (loc, read_bundle(inputs, lookup, loc, entry)))
+        .filter_map(|(loc, entry)| {
+            let is_complete = !may_gain_entries(loc) && lists_bundle(inputs, loc, entry);
+            if is_complete && !may_replace_tied(loc) {
+                return None;
+            }
+            let bundle = read_bundle(inputs, lookup, loc, entry);
+            let adds_nothing = is_complete && matches!(bundle, Bundle::OnDisk(_));
+            (!adds_nothing).then_some((loc, bundle))
+        })
         .collect()
 }
 

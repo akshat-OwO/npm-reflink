@@ -15,6 +15,12 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) writer: LockfileWriter<'a>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct KnownPackages<'s> {
+    pub(crate) skips: Option<KnownSkips<'s>>,
+    pub(crate) unpacked: Option<&'s BTreeSet<String>>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum KnownSkips<'s> {
     ByNpm(&'s BTreeSet<String>),
@@ -173,6 +179,28 @@ pub(in crate::eligibility) fn packages_inside<'a>(
         .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
         .map(|(inside, entry)| (inside.as_ref(), entry))
         .take_while(move |(inside, _)| inside.starts_with(folder.as_str()))
+}
+
+pub(super) fn taken_out_with_skipped<'a>(
+    packages: &'a Packages<'a>,
+    skipped: &BTreeSet<&'a str>,
+    config: &NpmConfig,
+) -> BTreeSet<&'a str> {
+    let link_target = |loc: &&str| {
+        let link = packages.get(*loc).filter(|entry| entry.link)?;
+        resolve_link_target(packages, link).filter(|target| is_inside_node_modules(target))
+    };
+    let targets: BTreeSet<&str> = skipped.iter().filter_map(link_target).collect();
+    if targets.is_empty() || config.lists_skipped_packages() {
+        return BTreeSet::new();
+    }
+    targets
+        .into_iter()
+        .flat_map(|target| {
+            let inside = packages_inside(packages, target).map(|(loc, _)| loc);
+            std::iter::once(target).chain(inside)
+        })
+        .collect()
 }
 
 pub(super) fn skipped_bundlers(
