@@ -148,7 +148,7 @@ pub(super) fn skipped_while_unpacking<'a>(
         }
         if tree.counts_as_bundled(loc) {
             never_checked.insert(loc);
-            never_checked.extend(packages_inside(inputs.packages, loc).map(|(inside, _)| inside));
+            never_checked.extend(emptied_with(inputs, loc));
         } else {
             skipped.extend(tree.optional_set(loc));
         }
@@ -181,6 +181,26 @@ pub(super) fn skipped_while_unpacking<'a>(
         missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
     };
     (in_lockfile, skips)
+}
+
+fn emptied_with<'a>(
+    inputs: &UnpackInputs<'_, 'a>,
+    never_checked: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let packages = inputs.packages;
+    let comes_with_nested_bundler = move |loc: &str, entry: &LockfilePackage<'_>| {
+        let mut bundler = loc;
+        while bundler != never_checked && packages.get(bundler).is_some_and(|entry| entry.in_bundle)
+        {
+            bundler = parent_resolve_dir(bundler);
+        }
+        entry.has_bundle_dependencies() || (bundler != loc && bundler != never_checked)
+    };
+    packages_inside(packages, never_checked)
+        .filter(move |(loc, entry)| {
+            !should_omit(entry, inputs.omit) && !comes_with_nested_bundler(loc, entry)
+        })
+        .map(|(loc, _)| loc)
 }
 
 fn is_below_any(loc: &str, skipped: &BTreeSet<&str>) -> bool {

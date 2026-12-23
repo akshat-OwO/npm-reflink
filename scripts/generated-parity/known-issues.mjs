@@ -403,7 +403,7 @@ export const RULES = [
   },
   {
     // npm marks a package as bundled when a bundled one next to it needs it, even if the tarball lacks
-    // it. It installs one that has a bundle itself, but doesn't count it.
+    // it, and so the packages inside it. It installs one that has a bundle itself, but doesn't count it.
     known: 'package missing from a bundle, with a bundle of its own',
     docs: ACCEPTED,
     explains({ found, plain, reflink, path: { status }, workDir, testCase }) {
@@ -412,10 +412,14 @@ export const RULES = [
       const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
         const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
         if (!packages[location]?.inBundle || !packages[location].bundleDependencies || !text.endsWith(': true -> (absent)')) return false;
-        const parent = location.slice(0, location.lastIndexOf('/node_modules/'));
-        const { name = packageName(parent), version, bundleDependencies } = packages[parent] ?? {};
-        const { $bundled } = testCase.packages[name]?.[version] ?? {};
-        return Boolean(bundleDependencies && $bundled) && !Object.hasOwn($bundled, packageName(location));
+        for (let inside = location; inside.includes('/node_modules/'); ) {
+          const parent = inside.slice(0, inside.lastIndexOf('/node_modules/'));
+          const { name = packageName(parent), version, bundleDependencies } = packages[parent] ?? {};
+          const { $bundled } = testCase.packages[name]?.[version] ?? {};
+          if (bundleDependencies && $bundled) return !Object.hasOwn($bundled, packageName(inside));
+          inside = parent;
+        }
+        return false;
       });
       const more = moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
       return keysOf(flags.length > 0 && more === flags.length ? [...flags, ...entriesOf(found, 'stdout')] : flags);
