@@ -12,6 +12,7 @@ use std::{
     fs,
     io::{self, BufRead as _},
     path::{Path, PathBuf},
+    thread,
 };
 
 pub use candidates::plan_build_candidates;

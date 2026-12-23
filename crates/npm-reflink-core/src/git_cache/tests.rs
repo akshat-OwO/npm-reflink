@@ -1,3 +1,6 @@
+use std::{sync::Barrier, thread};
+
+use npm_reflink_testing::TempDir;
 use serde_json::json;
 
 use super::*;
@@ -314,4 +317,28 @@ fn records_from_0_6_0_are_reused_and_new_ones_stay_readable_there() {
     let rendered = new.render().unwrap();
     assert_eq!(Integrity::parse(&rendered).unwrap(), integrity);
     assert_eq!(GitRecord::parse(&rendered), Some(new));
+}
+
+#[test]
+fn secrets_created_at_the_same_time_are_one_secret() {
+    for _ in 0..20 {
+        let store = TempDir::new().unwrap();
+        let start = Barrier::new(8);
+        let created: Vec<KeySecret> = thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        GitMemo::new(store.path()).secret_or_create().unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        let kept = GitMemo::new(store.path()).secret().unwrap().unwrap();
+        assert!(created.iter().all(|secret| *secret == kept));
+    }
 }

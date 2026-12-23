@@ -2,6 +2,8 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use npm_reflink_core::{
@@ -413,4 +415,39 @@ fn only_an_older_entry_that_lost_a_link_misses() {
             "{case}: an older release still finds its own entry"
         );
     }
+}
+
+#[test]
+fn a_miss_creates_the_key_secret_before_the_save_needs_it() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let project = fixture.project("a");
+    let secret = fixture.dir.path().join("store/v2/git/hmac-key");
+    assert!(!secret.exists());
+    assert_eq!(fixture.restore(&project, true), "not-recorded");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !secret.exists() {
+        assert!(Instant::now() < deadline, "no key secret after a miss");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let created = fs::read(&secret).unwrap();
+    assert_eq!(fixture.save(&project, true), "saved");
+    assert_eq!(fs::read(&secret).unwrap(), created);
+    assert_eq!(fixture.restore(&fixture.project("b"), true), "hit");
+}
+
+#[test]
+fn a_store_that_cannot_hold_a_key_secret_only_loses_the_save() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let project = fixture.project("a");
+    let secrets = fixture.dir.path().join("store/v2/git");
+    fs::create_dir_all(&secrets).unwrap();
+    set_mode(&secrets, 0o555);
+    if fs::write(secrets.join("probe"), "").is_ok() {
+        return;
+    }
+    assert_eq!(fixture.restore(&project, true), "not-recorded");
+    assert_eq!(fixture.save(&project, true), Value::Null);
+    assert_eq!(fs::read_dir(&secrets).unwrap().count(), 0);
+    set_mode(&secrets, 0o755);
+    assert_eq!(fixture.save(&project, true), "saved");
 }

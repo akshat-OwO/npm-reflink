@@ -107,7 +107,7 @@ It saves the package folder `src`, after its install scripts ran, as the Built S
 
 With `dependencies`, a file of `src` that is the same file (device and inode) as a file of a dependency is an empty file in the entry. Its path, the dependency, the path there, the size and the mode go into `node_modules/.npm-reflink-links.json` inside the entry. If the dependency's file has other contents than in its Store Entry, the build is skipped. It is also skipped when a dependency's files, by path and size, differ from its Store Entry, because a restore can't repeat that change. The one byte that npm removes from a Windows shebang line doesn't count. A build is also skipped when a file of a dependency gained or lost its execute bit, unless the dependency's `package.json` names it as a bin, because npm makes bins executable itself. Such an entry has another key than one saved without `dependencies`, so a release that doesn't know the record never finds it.
 
-`build-*` requests validate `key` before they touch the store. `build-extract` writes nothing without a Built Store Entry, and `build-ingest` checks `src` before it creates the store's key secret, so a skipped request writes nothing either.
+`build-*` requests validate `key` before they touch the store. Without a Built Store Entry, `build-extract` writes only the store's key secret, if the store has none. It answers first and creates the secret while the script runs, because that waits for the disk and `build-ingest` needs it next. `build-ingest` checks `src` before it writes, so a skipped request writes nothing.
 
 ### `isolate-tree`
 
