@@ -110,7 +110,7 @@ const CASES = [
   },
   {
     // npm leaves an empty `node_modules/a/node_modules`. npm-reflink replaces `a`.
-    known: 'empty folder of a package with a shared command on npm 10',
+    known: 'package with a shared command before npm 11.6.2',
     npm: [10],
     packages: {
       a: { '1.0.0': { dependencies: { b: '2.0.0' }, bin: { tool: 'a.js' } } },
@@ -186,6 +186,33 @@ const CASES = [
       'packages/w/package.json': { name: 'w', version: '1.0.0', dependencies: { c: '1.0.0' } },
     },
     steps: [step('install'), step('install', set('dependencies', 'a', '1.0.0', 'packages/w/package.json'))],
+  },
+  {
+    // `a` 1.0.0 moves in package-lock.json, not in `.store`. Only npm then writes its integrity in the
+    // Hidden Lockfile, and the next install drops it.
+    known: 'integrity in the Hidden Lockfile with linked',
+    npm: [11, 12],
+    except: ['11.0.0', '11.7.0'],
+    npmrc: { 'install-strategy': 'linked' },
+    packages: { a: { '1.0.0': {}, '2.0.0': {} } },
+    files: {
+      'package.json': manifest({ workspaces: ['packages/*'] }),
+      'packages/b/package.json': { name: 'b', version: '1.0.0', dependencies: { a: '1.0.0' } },
+    },
+    steps: [step('ci'), step('install --omit=optional', set('optionalDependencies', 'a', '2.0.0'))],
+  },
+  {
+    // npm still lists `a` in the Hidden Lockfile. Its folder in `.store` is gone.
+    known: 'removed package in the Hidden Lockfile with linked',
+    npm: [11, 12],
+    except: ['11.0.0', '11.7.0'],
+    npmrc: { 'install-strategy': 'linked' },
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
+    steps: [step('install'), step('install', set('dependencies', 'a', null), set('dependencies', 'b', '1.0.0'), { remove: 'package-lock.json' })],
   },
   {
     // The tarball of `a` lacks the `c` that its bundled `b` needs. npm says "added 2 packages", and
