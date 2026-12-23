@@ -324,6 +324,33 @@ test('skips an empty folder only when it belongs to an omitted package', () => {
   for (const other of others) assert.deepEqual(known(run(optional, ...parents, at), run(optional), other)[0], [], JSON.stringify(other));
 });
 
+test('skips the packages of an omitted link that npm installs again', () => {
+  const at = 'lk/node_modules/a';
+  const tree = `f ${at}/package.json 0644 1 ${HASH} links=1\n`;
+  const packages = { 'node_modules/lk': { link: true, resolved: 'lk' }, lk: { dev: true }, [at]: { dev: true } };
+  const summary = (text) => `\n${text} in 1s\n`;
+  const before = { edits: [], run: ['ci'], exit: 0 };
+  const runs = (npmVersion, ...run) => ({ npmVersion, status: 'noop', run, history: [before, { ...before, run }] });
+  const omit = runs('11.17.0', 'install', '--omit=dev');
+  const check = (options, { files = tree, locked = packages, npm = 'added 1 package' } = {}) =>
+    known({ packages: locked, tree: files, stdout: summary(npm) }, { packages: locked, tree: files, stdout: summary('up to date') }, options)[0];
+  assert.deepEqual(check(omit), ['packages of an omitted link']);
+  const audited = (text) => ({ packages, tree, stdout: summary(`${text} audited 6 packages`) });
+  assert.deepEqual(known(audited('added 1 package, and'), audited('up to date,'), { ...omit, reason: 'npm resolved it' })[0], ['packages of an omitted link']);
+  assert.deepEqual(check(omit, { npm: 'added 2 packages' }), [], 'more than the folder has');
+  assert.deepEqual(check(omit, { npm: 'removed 1 package' }), [], 'another count');
+  assert.deepEqual(check(omit, { files: '' }), [], 'neither installed them');
+  assert.deepEqual(check(omit, { locked: { ...packages, lk: {} } }), [], 'nothing omits the link');
+  const others = [
+    runs('11.18.0', 'install', '--omit=dev'),
+    runs('11.17.0', 'ci', '--omit=dev'),
+    runs('11.17.0', 'install', '--omit=optional'),
+    { ...omit, status: 'done' },
+    { ...omit, history: [before] },
+  ];
+  for (const other of others) assert.deepEqual(check(other), [], JSON.stringify(other));
+});
+
 test('skips an empty folder on npm 10 only below a package with a command', () => {
   const [at, skipped] = ['node_modules/a', 'node_modules/c'];
   const file = `f ${at}/package.json 0644 1 ${HASH} links=1\n`;

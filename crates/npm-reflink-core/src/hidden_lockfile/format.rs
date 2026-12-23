@@ -79,6 +79,9 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     let mut workspace_targets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     for node in &plan.nodes {
+        if plan.unlisted.contains(&node.path) {
+            continue;
+        }
         match &node.kind {
             PlannedNodeKind::Link { link_target } => {
                 let mut link_obj = Map::new();

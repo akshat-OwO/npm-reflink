@@ -29,6 +29,10 @@ pub(super) fn adds_missing_optional_since(version: (u32, u32, u32)) -> bool {
     version >= (11, 6, 2)
 }
 
+pub(super) fn installs_inside_omitted_in(version: (u32, u32, u32)) -> bool {
+    version == (11, 6, 1)
+}
+
 pub(super) fn flag_walk_of(version: (u32, u32, u32)) -> FlagWalk {
     match version {
         (11, 6, 1 | 2) => FlagWalk::DepthMarkingPeers,
@@ -151,13 +155,23 @@ impl NpmRuntime {
     }
 
     pub(crate) fn unpacks_before_omitting(&self) -> Option<bool> {
+        self.arborist_diff()
+            .map(|diff| !diff.contains("shouldOmit"))
+            .or_else(|| self.npm_semver().map(|version| version < (11, 6, 1)))
+    }
+
+    pub(crate) fn installs_inside_omitted(&self) -> Option<bool> {
+        self.arborist_diff()
+            .map(|diff| diff.contains("omitted.add("))
+            .or_else(|| self.npm_semver().map(installs_inside_omitted_in))
+    }
+
+    fn arborist_diff(&self) -> Option<String> {
         fs::read_to_string(
             self.npm_dir
                 .join("node_modules/@npmcli/arborist/lib/diff.js"),
         )
         .ok()
-        .map(|diff| !diff.contains("shouldOmit"))
-        .or_else(|| self.npm_semver().map(|version| version < (11, 6, 1)))
     }
 
     pub(crate) fn top_bin_dir_step(&self) -> Option<BinDirStep> {
