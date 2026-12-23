@@ -198,8 +198,9 @@ fn an_unchanged_bundle_gets_its_tarball_fields_from_the_installed_tree() {
         (&both, &other),
     ] {
         for npm in case.npm {
-            for (file, lockfile) in saved_lockfiles(&case, npm, [locked.clone(), installed.clone()])
-            {
+            let [package_lock, hidden, _] =
+                saved_lockfiles(&case, npm, [locked.clone(), installed.clone()]);
+            for (file, lockfile) in [package_lock, hidden] {
                 for field in ["resolved", "integrity"] {
                     assert_eq!(
                         lockfile["packages"][INNER].get(field),

@@ -402,6 +402,11 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
             ("package-lock.json", "peer", json!(true)),
             ("package-lock.json", "integrity", lock_integrity.clone()),
             ("node_modules/.package-lock.json", "dev", json!(true)),
+            (
+                "node_modules/.package-lock.json",
+                "resolved",
+                json!("https://registry.npmjs.org/installed/-/installed-1.0.0.tgz"),
+            ),
         ] {
             let path = dir.join(file);
             let mut lock: Value =
