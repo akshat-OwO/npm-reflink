@@ -386,8 +386,8 @@ test('skips the packages of an omitted link that npm installs again', () => {
 test('skips an empty folder on npm 10 only below a package with a command', () => {
   const [at, skipped] = ['node_modules/a', 'node_modules/c'];
   const file = `f ${at}/package.json 0644 1 ${HASH} links=1\n`;
-  const run = (folders, { bin = { tool: 'a.js' }, bundler = { bundleDependencies: ['d'] }, more = '' } = {}) => ({
-    packages: { [at]: { bin }, [skipped]: { optional: true, os: ['win32'], ...bundler } },
+  const run = (folders, { bin = { tool: 'a.js' }, bundler = { bundleDependencies: ['d'] }, more = '', sharing = { 'node_modules/b': {} } } = {}) => ({
+    packages: { ...sharing, [at]: { bin }, [skipped]: { optional: true, os: ['win32'], ...bundler } },
     tree: `${file}${folders.map((folder) => `d ${folder} 0755\n`).join('')}${more}`,
   });
   const installed = { edits: [], run: ['install'], exit: 0 };
@@ -404,15 +404,15 @@ test('skips an empty folder on npm 10 only below a package with a command', () =
   for (const other of [{}, { b: { '1.0.0': { bin: { other: 'b.js' } } } }]) {
     assert.deepEqual(known(run(folders), run([]), { ...update, packages: { a: packages.a, ...other } })[0], [], 'no other package has the command');
   }
-  for (const [without, why] of [[{ bin: null }, 'it has no command'], [{ bundler: {} }, 'the skipped package bundles nothing']]) {
-    assert.deepEqual(known(run(folders, without), run([], without), update)[0], [], why);
+  for (const [what, value] of [['bin', null], ['bundler', {}], ['sharing', {}]]) {
+    assert.deepEqual(known(run(folders, { [what]: value }), run([], { [what]: value }), update)[0], [], `without ${what}`);
   }
   assert.deepEqual(known(run([...folders, `${at}/node_modules/b`]), run([]), update)[0], [], 'the folder of a package');
   const extra = { more: `f ${at}/index.js 0644 1 ${HASH} links=1\n` };
   assert.deepEqual(known(run(folders, extra), run([]), update)[0], [], 'a file is missing too');
   const says = (summary) => ({ ...run([]), stdout: `\n${summary} in 2s\n` });
   assert.deepEqual(known(says('changed 2 packages'), says('changed 1 package'), update), [rule, 0, false]);
-  assert.deepEqual(known(says('changed 3 packages'), says('changed 1 package'), update)[0], [], 'only one package shares a command');
+  for (const [npm, ours] of [[3, 1], [1, 0]]) assert.deepEqual(known(says(`changed ${npm} packages`), says(ours ? 'changed 1 package' : 'up to date'), update)[0], []);
   const older = { ...update, npmMajor: 11, npmVersion: '11.6.1' };
   assert.deepEqual(known(says('changed 2 packages'), says('changed 1 package'), older)[0], rule);
   assert.deepEqual(known(says('added 1 package, and changed 2 packages'), says('changed 1 package'), older)[0], [], 'npm lists no skipped package');
@@ -424,19 +424,19 @@ test('skips what npm writes about linked packages in the Hidden Lockfile, and no
   const packages = { 'node_modules/a': { version: '1.0.0', integrity: 'sha512-a' } };
   const lists = (entries, tree = '') => ({ packages, tree, hidden: JSON.stringify({ packages: entries }) });
   const installed = { edits: [], run: ['install'], exit: 0 };
-  const testCase = { npmrc: { 'install-strategy': 'linked' } };
+  const testCase = { npmrc: { 'install-strategy': 'linked' }, packages: { a: { '1.0.0': { bundleDependencies: ['b'] }, '2.0.0': {} } } };
   const resolved = { status: 'noop', reason: 'out of sync', run: ['install'], history: [installed, installed], testCase };
-  const adds = (integrity) => [lists({ [at]: { version: '1.0.0', integrity } }), lists({ [at]: { version: '1.0.0' } })];
+  const adds = (integrity, version = '1.0.0') => [lists({ [at]: { version, integrity } }), lists({ [at]: { version } })];
   const integrityRule = ['integrity in the Hidden Lockfile with linked'];
   assert.deepEqual(known(...adds('sha512-a'), resolved), [integrityRule, 0, true]);
-  assert.deepEqual(known(...adds('sha512-b'), resolved)[0], [], 'not the integrity in package-lock.json');
+  for (const other of [['sha512-b'], ['sha512-a', '2.0.0']]) assert.deepEqual(known(...adds(...other), resolved)[0], [], 'not that package in package-lock.json');
   for (const other of [{ reason: null }, { testCase: {} }]) assert.deepEqual(known(...adds('sha512-a'), { ...resolved, ...other })[0], []);
 
   const removedRule = ['removed package in the Hidden Lockfile with linked'];
-  const keeps = (tree) => [lists({ [at]: { version: '1.0.0' } }, tree), lists({}, tree)];
+  const keeps = (tree, version = '1.0.0') => [lists({ [at]: { version } }, tree), lists({}, tree)];
   assert.deepEqual(known(...keeps(''), resolved), [removedRule, 0, true]);
   assert.deepEqual(known(...keeps(`d ${at} 0755\n`), resolved)[0], [], 'the package is still there');
-  for (const other of [{ history: [installed] }, { testCase: {} }]) assert.deepEqual(known(...keeps(''), { ...resolved, ...other })[0], []);
+  for (const other of [{ history: [installed] }, { testCase: {} }, { npmMajor: 10 }, { version: '2.0.0' }]) assert.deepEqual(known(...keeps('', other.version), { ...resolved, ...other })[0], []);
 });
 
 test('skips a deprecation warning on npm 10 only below a skipped package', () => {

@@ -89,12 +89,14 @@ const maySkip = ({ optional, devOptional, os, cpu, libc, engines }) => Boolean((
 /** The name a package is installed under. */
 const packageName = (location) => location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
 
-/** Whether the registry has another package with a command of the one at `location`. */
+/** Whether another package in the lockfile has, in any version, a command of the one at `location`. */
 function sharesCommand({ packages: published }, packages, location) {
-  const own = packages[location].name ?? packageName(location);
+  const nameOf = (at) => packages[at].name ?? packageName(at);
+  const others = new Set(Object.keys(packages).filter((at) => at.includes('node_modules/')).map(nameOf));
+  others.delete(nameOf(location));
   return Object.entries(published).some(
     ([name, versions]) =>
-      name !== own && Object.values(versions).some(({ bin }) => Object.keys(bin ?? {}).some((command) => command in packages[location].bin)),
+      others.has(name) && Object.values(versions).some(({ bin }) => Object.keys(bin ?? {}).some((command) => command in packages[location].bin)),
   );
 }
 
@@ -362,6 +364,7 @@ export const RULES = [
       });
       const [before, after] = [plain, reflink].map((side) => summaryCounts(outputOf(side, workDir)));
       const counted =
+        after.changed > 0 &&
         after.changed < before.changed &&
         growsBy(after.changed, before.changed, sharing.length) &&
         growsBy(after.added, before.added, inertPackages(plain).length) &&
@@ -456,26 +459,36 @@ export const RULES = [
     docs: ACCEPTED,
     explains({ found, plain, path, testCase }) {
       if (path.status !== 'noop' || !path.reason || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
-      const locked = Object.values(lockedPackages(plain)).map(({ integrity }) => integrity);
+      const hidden = lockedPackages(plain, 'node_modules/.package-lock.json');
+      const idOf = (packages, at) => `${packages[at].name ?? packageName(at)}@${packages[at].version} ${packages[at].integrity}`;
+      const packages = lockedPackages(plain);
+      const locked = new Set(Object.keys(packages).map((at) => idOf(packages, at)));
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          if (!/^\["packages"\]\["node_modules\/\.store\/[^"]+"\]\["integrity"\]$/.test(at)) return false;
-          return locked.includes(/: "([^"]+)" -> \(absent\)$/.exec(text)?.[1]);
+          const location = /^\["packages"\]\["(node_modules\/\.store\/[^"]+)"\]\["integrity"\]$/.exec(at)?.[1];
+          return hidden[location] && text.endsWith(' -> (absent)') && locked.has(idOf(hidden, location));
         }),
       );
     },
   },
   {
-    // With `linked`, npm can keep listing a package that had a bundle after it deleted it.
+    // With `linked`, npm 11 and later can keep listing a package that had a bundle after it deleted it.
     known: 'removed package in the Hidden Lockfile with linked',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, history, testCase }) {
-      if (testCase.npmrc?.['install-strategy'] !== 'linked' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+    explains({ found, plain, reflink, npmMajor, history, testCase }) {
+      if (npmMajor < 11 || testCase.npmrc?.['install-strategy'] !== 'linked' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
       const isThere = ({ tree }, at) => tree.includes(`d ${at} `);
+      const hidden = lockedPackages(plain, 'node_modules/.package-lock.json');
+      const hadBundle = (folder) =>
+        Object.keys(hidden).some((at) => {
+          const name = at.startsWith(`${folder}/node_modules/`) && (hidden[at].name ?? packageName(at));
+          return name && testCase.packages[name]?.[hidden[at].version]?.bundleDependencies;
+        });
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
           const location = /^\["packages"\]\["(node_modules\/\.store\/[^"]+)"\]$/.exec(at)?.[1];
-          return location && text.endsWith(' -> (absent)') && !isThere(plain, location) && !isThere(reflink, location);
+          if (!location || !text.endsWith(' -> (absent)') || isThere(plain, location) || isThere(reflink, location)) return false;
+          return hadBundle(location.split('/').slice(0, 3).join('/'));
         }),
       );
     },
