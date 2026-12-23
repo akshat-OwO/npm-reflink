@@ -43,7 +43,7 @@ impl Eligibility {
             &mut FirstReason,
             &mut NoLookup,
             false,
-            None,
+            KnownPackages::default(),
         ) {
             Ok(plan) => Self::Eligible(Box::new(plan)),
             Err(reason) => Self::Ineligible(reason),

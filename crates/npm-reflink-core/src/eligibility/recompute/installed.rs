@@ -55,9 +55,14 @@ impl Plan {
         };
         let tarballs = self.installed_tarballs(installed);
         let mut flags = BTreeMap::new();
+        let mut outside_bundles = BTreeMap::new();
         if self.bundle_flags_differ(installed) {
-            flags = self.installed_bundle_flags(cwd, hidden, &lockfile, manifests);
-            flags.extend(std::mem::take(&mut self.recomputed.changed_by_loading));
+            let bundled;
+            (bundled, outside_bundles) =
+                self.installed_bundle_flags(cwd, hidden, &lockfile, manifests);
+            flags = std::mem::take(&mut self.recomputed.changed_by_loading);
+            flags.extend(bundled);
+            flags.extend(outside_bundles.clone());
         }
         if self.saves_lockfile {
             let installed = RecomputedFields {
@@ -79,6 +84,7 @@ impl Plan {
         }
         self.recomputed.flags.extend(flags.clone());
         self.recomputed.installed_bundles = flags;
+        self.recomputed.changed_outside_bundles = outside_bundles;
         self.recomputed.installed_tarballs = tarballs;
         self.recomputed.installed_tarballs.retain(|loc, installed| {
             self.recomputed.read_from_disk.remove(loc);
@@ -108,13 +114,13 @@ impl Plan {
         hidden: Lockfile<'_>,
         lockfile: &Lockfile<'_>,
         manifests: &ProjectManifests<'_>,
-    ) -> BTreeMap<String, DepFlags> {
+    ) -> (BTreeMap<String, DepFlags>, BTreeMap<String, DepFlags>) {
         let (Some(walk), Some(mut packages), Some(current)) = (
             self.recomputed.bundle_walk,
             hidden.packages,
             &lockfile.packages,
         ) else {
-            return BTreeMap::new();
+            return Default::default();
         };
         for (loc, entry) in current {
             if !is_inside_node_modules(loc) {
@@ -147,7 +153,7 @@ impl Plan {
             .filter_map(|node| Some((node.path.clone(), flags[graph.index_of(&node.path)?])))
             .collect();
         if !self.recomputed.forgets_skipped || self.skipped_bundlers.is_empty() {
-            return installed;
+            return (installed, BTreeMap::new());
         }
         self.walked_from_skipped_bundlers(installed, current.clone(), &edge_names, walk)
     }
@@ -158,8 +164,13 @@ impl Plan {
         mut packages: Packages<'_>,
         edge_names: &EdgeNames<'_>,
         walk: FlagWalk,
-    ) -> BTreeMap<String, DepFlags> {
-        for (loc, flags) in self.recomputed.flags.iter().chain(&bundled) {
+    ) -> (BTreeMap<String, DepFlags>, BTreeMap<String, DepFlags>) {
+        let known = [
+            &self.recomputed.flags,
+            &self.recomputed.changed_by_loading,
+            &bundled,
+        ];
+        for (loc, flags) in known.into_iter().flatten() {
             if let Some(entry) = packages.get_mut(loc.as_str()) {
                 flags.apply(entry);
             }
@@ -170,8 +181,8 @@ impl Plan {
             build_lockfile_graph(&packages, workspace_paths, self.legacy_peer_deps).raw_edges;
         let names_in_order = |loc, entry| edge_names.of(loc, entry);
         let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
-        let recorded = graph.recorded(walk);
-        let mut flags = recorded.clone();
+        let before = graph.recorded(walk);
+        let mut flags = before.clone();
         let mut bundlers: Vec<&String> = self.skipped_bundlers.iter().collect();
         bundlers.sort_by_key(|loc| node_modules_depth(loc));
         for bundler in bundlers {
@@ -179,14 +190,17 @@ impl Plan {
                 graph.calc_loaded(bundler, &[], &mut flags, walk);
             }
         }
+        let mut outside_bundles = BTreeMap::new();
         for loc in packages.keys().filter(|loc| is_inside_node_modules(loc)) {
             let Some(at) = graph.index_of(loc) else {
                 continue;
             };
-            if bundled.contains_key(loc.as_ref()) || !flags[at].saves_like(recorded[at]) {
-                bundled.insert(loc.to_string(), flags[at]);
+            if let Some(bundled) = bundled.get_mut(loc.as_ref()) {
+                *bundled = flags[at];
+            } else if !flags[at].saves_like(before[at]) {
+                outside_bundles.insert(loc.to_string(), flags[at]);
             }
         }
-        bundled
+        (bundled, outside_bundles)
     }
 }

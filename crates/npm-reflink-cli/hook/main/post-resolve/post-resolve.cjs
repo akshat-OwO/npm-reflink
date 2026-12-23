@@ -132,9 +132,9 @@ function postResolveSetFlags(node, flags) {
 
 function postResolveFlagsOutsideBundles(result, tree) {
   let changed = false;
-  for (const [location, flags] of Object.entries((result && result.bundleFlags) || {})) {
+  for (const [location, flags] of Object.entries((result && result.flagsOutsideBundles) || {})) {
     const node = tree.inventory.get(location);
-    if (!node || node.inBundle) {
+    if (!node) {
       continue;
     }
     const before = postResolveRecorded(node);
