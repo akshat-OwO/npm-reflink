@@ -221,15 +221,16 @@ impl Store {
         self.write_record_checked_at(record, kind, SystemTime::now())
     }
 
-    pub(super) fn record_like_the_original(&self, integrity: &Integrity) -> io::Result<()> {
-        match self.entry_record(integrity, EntryKind::ReadOnly) {
-            RecordState::Valid(record) => self.write_record_checked_at(
-                &record.with_modes_of(EntryKind::Writable),
-                EntryKind::Writable,
-                UNIX_EPOCH,
-            ),
-            RecordState::Absent | RecordState::Unreadable => Ok(()),
-        }
+    pub(super) fn record_like_the_original(
+        &self,
+        integrity: &Integrity,
+    ) -> io::Result<RecordState> {
+        let RecordState::Valid(record) = self.entry_record(integrity, EntryKind::ReadOnly) else {
+            return Ok(RecordState::Absent);
+        };
+        let record = record.with_modes_of(EntryKind::Writable);
+        self.write_record_checked_at(&record, EntryKind::Writable, UNIX_EPOCH)?;
+        Ok(RecordState::Valid(record))
     }
 
     fn write_record_checked_at(
