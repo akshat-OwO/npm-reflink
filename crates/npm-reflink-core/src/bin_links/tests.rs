@@ -32,6 +32,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
         skipped_bundlers: Default::default(),
+        left_out_in_tree: Default::default(),
         inert: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),

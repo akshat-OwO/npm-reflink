@@ -358,7 +358,9 @@ function postResolveDiff(result, tree) {
   const entry = (action, ideal, actual) => ({ action, ideal, actual, children: [] });
   const children = [
     ...list('added').map((loc) => entry('ADD', nodeFor(loc), null)),
-    ...list('changed').map((loc) => entry('CHANGE', nodeFor(loc), left(loc))),
+    ...[...list('changed'), ...list('changedThenRemoved')].map((loc) =>
+      entry('CHANGE', nodeFor(loc), left(loc)),
+    ),
     ...list('removed').map((loc) => entry('REMOVE', null, left(loc))),
   ];
   return {

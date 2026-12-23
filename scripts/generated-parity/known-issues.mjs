@@ -288,22 +288,6 @@ export const RULES = [
     },
   },
   {
-    // On npm 10, an update to a version that npm skips says "changed". npm-reflink says "removed".
-    known: 'summary of an update npm 10 skips',
-    explains({ found, plain, reflink, npmMajor, path, workDir }) {
-      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
-      const summary = ({ stdout }) => {
-        const text = normalizeOutput(stdout, workDir).join('\n');
-        const [removed, changed] = ['removed', 'changed'].map((word) => Number(new RegExp(`\\b${word} (\\d+) `).exec(text)?.[1] ?? 0));
-        return { removed, changed, rest: text.replace(/(?:, |\b)(?:removed|changed) \d+ packages?(?:, and|,)?/g, '') };
-      };
-      const [npm, ours] = [summary(plain), summary(reflink)];
-      const moved = npm.changed - ours.changed;
-      const explained = moved > 0 && moved === ours.removed - npm.removed && moved <= skippedPackages(plain).size;
-      return explained && ours.rest === npm.rest ? keysOf(entriesOf(found, 'stdout')) : [];
-    },
-  },
-  {
     // npm prints both kinds of warning while it extracts packages, and the Extract Hook is faster.
     known: 'order of tarball warnings',
     explains({ found, plain, reflink, npmMajor, workDir }) {
