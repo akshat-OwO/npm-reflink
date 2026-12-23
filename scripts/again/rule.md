@@ -39,3 +39,9 @@ Question: with the hook turning on npm's compile cache before it loads npm's mod
 - 4 setups with 15 rounds each. A block is half a second of pause, one `warm` install, then one `empty-compile-cache` install, before which the arm's compile cache is deleted.
 
 What counts as slower is the rule at the top, for `cache` - `plain` in each scenario, npm version and kind. `cache` - `main` and `cache` - `v060` are reported the same way: the change must not be slower than either in any of them.
+
+# Fourth run: the table for the decision on #322, written before its data
+
+`tag:install` and `peer:install` on ext4 with npm 11.21.3, 5 setups with 20 rounds each. Arms: `plain`, `plain-again`, `v060`, `main`, and `cache`, which here is #322 plus the compile cache change. #322 now also reads ranges with leading zeros, so `peer` should no longer reach npm there.
+
+What counts as slower is the rule at the top, for `cache` - `plain`.

@@ -21,9 +21,11 @@ for name in sys.argv[1:]:
                 cells.setdefault(one["setup"], {}).setdefault(one["round"], {})[one["arm"]] = one
         rounds = [r for s in cells.values() for r in s.values()]
         print(f"\n{data['name']} {kind}: {len(rounds)} rounds, {len(cells)} setups")
-        for arm in ("plain", "plain-again", "main", "cache", "v060"):
+        arms = list(rounds[0])
+        builds = sorted(a for a in arms if not a.startswith("plain"))
+        for arm in ["plain", "plain-again", *builds]:
             print(f"  {arm:12} median {st.median(r[arm]['ms'] for r in rounds):.1f} ms, cpu mean {st.mean(r[arm]['cpu'] for r in rounds):.0f} ms")
-        for arm, base in (("plain-again", "plain"), ("main", "plain"), ("cache", "plain"), ("cache", "main"), ("cache", "v060")):
+        for arm, base in [("plain-again", "plain"), *((b, "plain") for b in builds), *((a, b) for a in builds for b in builds if a < b)]:
             setups = [[r[arm]["ms"] - r[base]["ms"] for r in s.values()] for s in cells.values()]
             flat = [d for s in setups for d in s]
             low, high = interval(setups)

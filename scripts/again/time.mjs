@@ -7,7 +7,7 @@ import { writeProject } from "../generated-parity/project.mjs";
 const [work, bins, scenario, out, setupsText = "4", roundsText = "15"] = process.argv.slice(2);
 const [name, timed] = scenario.split(":");
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
-const BINARY = { plain: null, "plain-again": null, main: "main", cache: "cache", v060: "v060" };
+const BINARY = { plain: null, "plain-again": null, ...Object.fromEntries(fs.readdirSync(bins).sort().map((label) => [label, label])) };
 const ARMS = Object.keys(BINARY);
 const result = { name: scenario, installs: [], states: {} };
 const root = path.join(work, name);

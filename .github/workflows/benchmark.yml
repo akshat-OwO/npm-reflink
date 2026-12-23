@@ -5,6 +5,9 @@ on:
       main: { type: string, required: true }
       cache: { type: string, required: true }
       npm: { type: string, default: '["10.9.11","11.21.3","12.2.3"]' }
+      scenarios: { type: string, default: "fallback:install peer:install mid:install mid:ci" }
+      setups: { type: string, default: "4" }
+      rounds: { type: string, default: "15" }
 permissions:
   contents: read
 jobs:
@@ -46,8 +49,8 @@ jobs:
           work="$(scripts/bench-ci/mount-fs.sh ext4)"
           findmnt -no FSTYPE --target "$work"
           mkdir -p "$RUNNER_TEMP/out"
-          for scenario in fallback:install peer:install mid:install mid:ci; do
-            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$scenario" "$RUNNER_TEMP/out/${scenario/:/-}.json"
+          for scenario in ${{ inputs.scenarios }}; do
+            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$scenario" "$RUNNER_TEMP/out/${scenario/:/-}.json" "${{ inputs.setups }}" "${{ inputs.rounds }}"
           done
           python3 scripts/again/judge.py "$RUNNER_TEMP"/out/*.json | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
