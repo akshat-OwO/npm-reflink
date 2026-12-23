@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{pending::PendingChecks, used::CheckWait};
-use crate::{store::Store, store_lock::EvictLock};
+use crate::store::Store;
 
 const POLL: Duration = Duration::from_millis(100);
 const LONGEST_SLEEP: Duration = Duration::from_secs(1);
@@ -35,10 +35,14 @@ impl QuietStore {
     }
 
     pub(super) fn give_way(&mut self) -> io::Result<()> {
-        if self.wait.idle.is_zero() || self.looked.elapsed() < LOOK_AGAIN_AFTER {
+        if self.looked.elapsed() < LOOK_AGAIN_AFTER {
             return Ok(());
         }
         self.looked = Instant::now();
+        self.store.ensure_not_being_deleted()?;
+        if self.wait.idle.is_zero() {
+            return Ok(());
+        }
         let slice_is_over = self.slice_ends.is_some_and(|ends| ends <= self.looked);
         if !slice_is_over && self.store.last_use() == self.last_use {
             return Ok(());
@@ -53,9 +57,7 @@ impl QuietStore {
         let pending = PendingChecks::of(self.store.root());
         let mut busy = None;
         loop {
-            if !self.store.has_check_lock() {
-                return Err(io::ErrorKind::NotFound.into());
-            }
+            self.store.ensure_not_being_deleted()?;
             if pending.len() >= MERGE_FROM {
                 pending.merge(|key| self.store.has_entry(key), self.wait.is_running)?;
             }
@@ -91,7 +93,7 @@ impl QuietStore {
                 let left = self.wait.idle.saturating_sub(quiet_for);
                 let longest = if overdue { POLL } else { LONGEST_SLEEP };
                 thread::sleep(left.min(longest));
-            } else if matches!(self.store.try_evict_guard(), Ok(EvictLock::Busy)) {
+            } else if self.store.is_in_use() {
                 busy = Some(now);
                 thread::sleep(POLL);
             } else {

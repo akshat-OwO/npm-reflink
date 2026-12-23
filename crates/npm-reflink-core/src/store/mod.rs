@@ -101,6 +101,7 @@ pub struct Store {
     writable_entries: Arc<OnceLock<bool>>,
     git_memo_integrities: Arc<OnceLock<BTreeSet<Integrity>>>,
     checks: Arc<Checks>,
+    deletion: Arc<DeletionWatch>,
     pub(crate) marked_in_use: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
@@ -127,6 +128,7 @@ impl Store {
             writable_entries: Arc::default(),
             git_memo_integrities: Arc::default(),
             checks: Arc::default(),
+            deletion: Arc::default(),
             marked_in_use: Arc::default(),
             held_read_lock: Arc::default(),
         }
@@ -219,6 +221,9 @@ pub use record::{
 mod entry_check;
 pub(crate) use entry_check::Use;
 
+mod deletion;
+use deletion::DeletionWatch;
+
 mod repair;
 use repair::Checks;
 pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, RepairNotice, package_id};
@@ -244,3 +249,7 @@ mod tests;
 
 #[cfg(test)]
 mod repair_tests;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod deletion_tests;

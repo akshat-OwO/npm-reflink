@@ -5,7 +5,7 @@ use crate::{pause, store::install_scripts::no_follow};
 
 pub const NEW_RECORDS_FILE: &str = "new-records";
 
-const FILING: &str = "new-records.filing";
+const FILING: &str = "filing";
 const FRAME: &[u8; 8] = b"nr-frame";
 const FRAME_HEADER_LEN: usize = FRAME.len() + 1 + size_of::<u32>();
 const READ_ONLY: u8 = b'r';
@@ -102,7 +102,11 @@ impl Store {
     }
 
     pub(crate) fn file_new_records(&self) -> io::Result<()> {
-        let filing = self.root.join(STORE_VERSION_DIR).join(FILING);
+        if !self.new_records_path().exists() && !self.filing_path().exists() {
+            return Ok(());
+        }
+        self.make_record_folders()?;
+        let filing = self.filing_path();
         loop {
             let mut log = match fs::File::open(&filing) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -119,12 +123,21 @@ impl Store {
             log.read_to_end(&mut bytes)?;
             for (kind, record) in (Frames { rest: &bytes }) {
                 pause::point()?;
-                if self.has_entry(&(kind, record.integrity)) {
+                let key = (kind, record.integrity);
+                self.turn_to(&key)?;
+                if self.has_entry(&key) {
                     self.write_record_checked_at(&record, kind, UNIX_EPOCH)?;
                 }
             }
             fs::remove_file(&filing)?;
         }
+    }
+
+    fn filing_path(&self) -> PathBuf {
+        self.root
+            .join(STORE_VERSION_DIR)
+            .join(RECORDS_DIR)
+            .join(FILING)
     }
 
     pub(in crate::store) fn new_records_path(&self) -> PathBuf {

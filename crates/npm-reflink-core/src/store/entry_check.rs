@@ -32,22 +32,23 @@ impl Store {
         used: &Use<'_>,
         unpack: UnpackTarball<'_>,
     ) -> Result<(), StoreError> {
+        let record_path = self.entry_record_path(integrity, kind);
+        let record_err = |source| StoreError::Record {
+            integrity: *integrity,
+            path: record_path.clone(),
+            source,
+        };
+        self.turn_to(&(kind, *integrity)).map_err(record_err)?;
         let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
         let started = SystemTime::now();
-        let record_path = self.entry_record_path(integrity, kind);
         let checked_since_use = self
             .last_checked(&(kind, *integrity))
             .is_some_and(|checked| checked >= used.before && checked <= started);
         if checked_since_use {
             return Ok(());
         }
-        let record_err = |source| StoreError::Record {
-            integrity: *integrity,
-            path: record_path.clone(),
-            source,
-        };
         let recorded = match self.entry_record(integrity, kind) {
             RecordState::Absent if kind == EntryKind::Writable => self
                 .record_like_the_original(integrity)
@@ -61,10 +62,8 @@ impl Store {
                 Some(Damage::new(Path::new(""), DamageKind::RecordUnreadable))
             }
             RecordState::Valid(record) => {
-                let compared = scan_tree(&entry.path)
-                    .and_then(|found| {
-                        record.compare(&entry.path, &found, ContentCheck::WhenStatDiffers)
-                    })
+                let compared = self
+                    .compare_entry(&entry, &record, ContentCheck::WhenStatDiffers)
                     .map_err(record_err)?;
                 match compared {
                     Compared::Same => None,
@@ -103,6 +102,20 @@ impl Store {
             self.check_entry(integrity, EntryKind::ReadOnly, used, unpack)?;
         }
         Ok(())
+    }
+
+    fn compare_entry(
+        &self,
+        entry: &StoreEntry,
+        record: &EntryRecord,
+        contents: ContentCheck,
+    ) -> io::Result<Compared> {
+        let compared =
+            scan_tree(&entry.path).and_then(|found| record.compare(&entry.path, &found, contents));
+        if matches!(compared, Err(_) | Ok(Compared::Damaged(_))) {
+            self.ensure_damage_is_no_deletion(entry)?;
+        }
+        compared
     }
 
     fn rebuild(
@@ -168,6 +181,9 @@ impl Store {
                     let is_record = path
                         .extension()
                         .is_some_and(|extension| extension == ENTRY_RECORD_EXTENSION);
+                    if self.is_being_deleted() {
+                        return;
+                    }
                     if is_record
                         && let Some(record) = EntryRecord::read(&path)
                         && record.provenance == Provenance::Built
@@ -234,6 +250,7 @@ impl Store {
             path: self.entry_record_path(&integrity, kind),
             source,
         };
+        self.ensure_not_being_deleted().map_err(record_err)?;
         let staging = self.unique_staging_path(&integrity, kind);
         let mut guard = StagingGuard::new(staging.clone());
         let mut hashes = ContentHashes::default();
@@ -249,9 +266,8 @@ impl Store {
             EntryRecord::of_tree(integrity, Provenance::Ingested, &staging, found, &hashes)
         })?;
         let identity = fs_identity(&entry.path);
-        let found = scan_tree(&entry.path).map_err(record_err)?;
-        let compared = expected
-            .compare(&entry.path, &found, ContentCheck::Always)
+        let compared = self
+            .compare_entry(entry, &expected, ContentCheck::Always)
             .map_err(record_err)?;
         let damage = match compared {
             Compared::Same => {

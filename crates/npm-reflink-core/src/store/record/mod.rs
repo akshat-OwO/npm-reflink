@@ -233,6 +233,13 @@ impl Store {
         Ok(RecordState::Valid(record))
     }
 
+    pub(crate) fn make_record_folders(&self) -> io::Result<()> {
+        self.ensure_not_being_deleted()?;
+        ensure_folder(&self.root.join(STORE_VERSION_DIR).join(RECORDS_DIR))?;
+        ensure_folder(&self.records_dir_of(EntryKind::ReadOnly))?;
+        ensure_folder(&self.records_dir_of(EntryKind::Writable))
+    }
+
     fn write_record_checked_at(
         &self,
         record: &EntryRecord,
@@ -242,10 +249,19 @@ impl Store {
         let path = self.entry_record_path(&record.integrity, kind);
         let staging = self.unique_staging_path(&record.integrity, kind);
         let staged = path.with_file_name(staging.file_name().unwrap_or_default());
-        if let Some(shard) = path.parent() {
-            fs::create_dir_all(shard)?;
-        }
         let bytes = format::encode(record)?;
+        self.ensure_not_being_deleted()?;
+        if let Some(shard) = path.parent() {
+            match ensure_folder(shard) {
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound && !self.is_watched_for_deletion() =>
+                {
+                    self.make_record_folders()?;
+                    ensure_folder(shard)?;
+                }
+                made => made?,
+            }
+        }
         let written = fs::File::create(&staged)
             .and_then(|mut file| {
                 file.write_all(&bytes)?;
@@ -256,6 +272,13 @@ impl Store {
             let _ = fs::remove_file(&staged);
         }
         written
+    }
+}
+
+fn ensure_folder(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
     }
 }
 

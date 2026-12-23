@@ -8,10 +8,8 @@ use super::{
 use crate::{
     integrity_lookup::Sha1Digest,
     pause,
-    store::{EntryKey, STORE_VERSION_DIR, Use},
+    store::{EntryKey, Use},
 };
-
-const CHECK_LOCK_FILE: &str = "check.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedEntries {
@@ -33,9 +31,12 @@ pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError>
         let Some(lock) = store.try_check_lock() else {
             break;
         };
+        let watching = store.watch_for_deletion();
         let checked = work_off(store, &pending, wait, &mut failure);
+        let is_being_deleted = store.is_being_deleted();
+        drop(watching);
         drop(lock);
-        if !store.has_check_lock() {
+        if is_being_deleted {
             return Ok(());
         }
         checked.map_err(|source| StoreError::Lock {
@@ -53,11 +54,13 @@ fn work_off(
     failure: &mut Option<StoreError>,
 ) -> io::Result<()> {
     let merge = || pending.merge(|key| store.has_entry(key), wait.is_running);
+    store.make_record_folders()?;
     pending.resume();
     merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
     while !pending.installs().is_empty() {
         quiet.borrow_mut().wait()?;
+        store.ensure_not_being_deleted()?;
         merge()?;
         let Some(list) = pending.claim_merged()? else {
             return Ok(());
@@ -69,9 +72,7 @@ fn work_off(
             check_list(store, &list, failure);
         }
         drop(pausing);
-        if !store.has_check_lock() {
-            return Ok(());
-        }
+        store.ensure_not_being_deleted()?;
         filed?;
         pending.settle()?;
     }
@@ -109,7 +110,7 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
         let checked = store.check_entry(integrity, *kind, &used, &|staging, hashes| {
             unpack_cached(caches, *integrity, owed.sha1, staging, hashes).map_err(io::Error::other)
         });
-        if !store.has_check_lock() {
+        if store.is_being_deleted() {
             return;
         }
         if let Err(err) = checked {
@@ -127,14 +128,6 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
 }
 
 impl Store {
-    fn check_lock_path(&self) -> PathBuf {
-        self.root().join(STORE_VERSION_DIR).join(CHECK_LOCK_FILE)
-    }
-
-    pub(super) fn has_check_lock(&self) -> bool {
-        self.check_lock_path().is_file()
-    }
-
     pub(crate) fn try_check_lock(&self) -> Option<fs::File> {
         let lock = fs::OpenOptions::new()
             .write(true)

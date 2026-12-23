@@ -14,6 +14,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR SCRIPT_PATH
+# shellcheck source=scripts/remove-tree.sh
+source "${SCRIPT_DIR}/remove-tree.sh"
 
 readonly DEFAULT_WORK_DIR="${NPM_REFLINK_BENCH_DIR:-/tmp/npm-reflink-bench}"
 readonly LIMA_MOUNTS=("/mnt/btrfs" "/mnt/xfs" "/mnt/ext4")
@@ -197,16 +199,6 @@ repo_commit() {
       exit 1
       ;;
   esac
-}
-
-# Deletes a directory tree the harness created. npm-reflink Store Entries are
-# read-only, so restore owner write permission first. `chmod -R` does not
-# follow symlinks met during the walk, so nothing outside the tree changes.
-remove_tree() {
-  local dir="$1"
-  [ -e "$dir" ] || return 0
-  chmod -R u+w "$dir" 2>/dev/null || true
-  rm -rf "$dir"
 }
 
 require_cmd() {

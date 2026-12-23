@@ -140,11 +140,7 @@ impl Store {
         )
     }
 
-    fn ensure_shard_dir(
-        &self,
-        integrity: &Integrity,
-        kind: EntryKind,
-    ) -> Result<PathBuf, StoreError> {
+    fn ensure_shard_dir(&self, integrity: &Integrity, kind: EntryKind) -> Result<(), StoreError> {
         let version_dir = self.root.join(STORE_VERSION_DIR);
         let entries_dir = self.entries_dir_of(kind);
         let shard_dir = self.shard_dir(integrity, kind);
@@ -178,7 +174,28 @@ impl Store {
         for dir in [&version_dir, &entries_dir, &shard_dir] {
             ensure_not_symlink(dir)?;
         }
-        Ok(shard_dir)
+        Ok(())
+    }
+
+    fn ensure_shard_is_left(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+    ) -> Result<(), StoreError> {
+        let shard_dir = self.shard_dir(integrity, kind);
+        self.ensure_not_being_deleted()
+            .and_then(|()| {
+                if is_real_dir(&shard_dir) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            })
+            .map_err(|source| StoreError::CreateDir {
+                integrity: *integrity,
+                path: shard_dir,
+                source,
+            })
     }
 
     pub(super) fn publish_staged(
@@ -190,7 +207,10 @@ impl Store {
         stage: impl FnOnce(&Path) -> Result<StagedContents, StoreError>,
     ) -> Result<StoreEntry, StoreError> {
         let final_path = self.entry_path_of(integrity, kind);
-        self.ensure_shard_dir(integrity, kind)?;
+        match record_to {
+            RecordTo::Log => self.ensure_shard_dir(integrity, kind)?,
+            RecordTo::Folder => self.ensure_shard_is_left(integrity, kind)?,
+        }
 
         let staging_path = self.unique_staging_path(integrity, kind);
         let mut guard = StagingGuard::new(staging_path.clone());

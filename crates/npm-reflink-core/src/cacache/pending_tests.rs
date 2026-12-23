@@ -61,6 +61,13 @@ impl Installed {
     fn damage(&self) {
         make_writable_recursive(self.file.parent().unwrap()).unwrap();
         fs::remove_file(&self.file).unwrap();
+        self.seal_as_an_install_does();
+    }
+
+    fn seal_as_an_install_does(&self) {
+        for (_, integrity) in self.used.entries.keys() {
+            self.env.store.lookup(integrity).unwrap();
+        }
     }
 
     fn is_sound(&self) -> bool {
@@ -265,7 +272,9 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
     let store = &installed.env.store;
     installed.owe("/first", None);
     let first = check_in_background(store, once_idle_for(Duration::from_secs(2)));
-    wait_until("the first check to wait", || store.has_check_lock());
+    wait_until("the first check to wait", || {
+        store.check_lock_path().is_file()
+    });
     installed.damage();
     installed.owe("/second", None);
 

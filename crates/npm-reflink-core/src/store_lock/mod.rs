@@ -108,6 +108,18 @@ impl Store {
         }
     }
 
+    pub(crate) fn is_in_use(&self) -> bool {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.lock_path())
+            .or_else(|_| File::open(self.lock_path()));
+        [lock.ok(), open_root_for_lock(self.root())]
+            .into_iter()
+            .flatten()
+            .any(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    }
+
     pub fn try_evict_guard(&self) -> Result<EvictLock, StoreError> {
         let path = self.lock_path();
         match fs::metadata(self.root()) {

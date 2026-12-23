@@ -47,7 +47,7 @@ pub(super) struct Checks {
     builds_dropped: AtomicBool,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -112,6 +112,9 @@ impl Store {
         damage: &Damage,
         project: &Path,
     ) -> bool {
+        if self.is_being_deleted() {
+            return false;
+        }
         if !self.checks.builds_dropped.swap(true, Ordering::Relaxed) {
             self.drop_builds_except(Some(&entry.integrity));
         }
@@ -136,14 +139,16 @@ impl Store {
             integrity: entry.integrity.to_sri(),
             damage: damage.to_string(),
         };
-        let _ = self.log_repair(&repair);
-        let _ = append_line(
-            &self.repair_notice_path(),
-            &RepairNotice {
-                repair,
-                project: project.to_path_buf(),
-            },
-        );
+        if !self.is_being_deleted() {
+            let _ = self.log_repair(&repair);
+            let _ = append_line(
+                &self.repair_notice_path(),
+                &RepairNotice {
+                    repair,
+                    project: project.to_path_buf(),
+                },
+            );
+        }
         crate::fault::point("check-set-aside");
         let _ = remove_tree_force(&aside);
         true

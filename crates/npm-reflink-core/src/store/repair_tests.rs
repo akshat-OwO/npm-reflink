@@ -18,7 +18,7 @@ impl TreeCopier for WritableCopier {
     }
 }
 
-fn fill(staging: &Path) -> io::Result<()> {
+pub(super) fn fill(staging: &Path) -> io::Result<()> {
     fs::create_dir_all(staging.join("lib"))?;
     fs::write(
         staging.join("package.json"),
@@ -27,7 +27,7 @@ fn fill(staging: &Path) -> io::Result<()> {
     fs::write(staging.join("lib/index.js"), "module.exports = 1;\n")
 }
 
-fn cached(staging: &Path, _hashes: &mut ContentHashes) -> io::Result<bool> {
+pub(super) fn cached(staging: &Path, _hashes: &mut ContentHashes) -> io::Result<bool> {
     fill(staging).map(|()| true)
 }
 
@@ -40,7 +40,7 @@ fn edit(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
-fn stores() -> [(&'static str, TempDir, EntryKind); 2] {
+pub(super) fn stores() -> [(&'static str, TempDir, EntryKind); 2] {
     [
         (
             "read-only store",
@@ -55,20 +55,20 @@ fn stores() -> [(&'static str, TempDir, EntryKind); 2] {
     ]
 }
 
-fn open(dir: &TempDir, kind: EntryKind) -> Store {
+pub(super) fn open(dir: &TempDir, kind: EntryKind) -> Store {
     match kind {
         EntryKind::ReadOnly => Store::new(dir.path()),
         EntryKind::Writable => Store::with_copier(dir.path(), WritableCopier),
     }
 }
 
-fn ingest(store: &Store, integrity: &Integrity) -> StoreEntry {
+pub(super) fn ingest(store: &Store, integrity: &Integrity) -> StoreEntry {
     let entry = store.ingest_with(integrity, fill).unwrap();
     store.file_new_records().unwrap();
     entry
 }
 
-fn used_now() -> Use<'static> {
+pub(super) fn used_now() -> Use<'static> {
     Use {
         project: Path::new("/app"),
         before: SystemTime::now(),
@@ -495,7 +495,8 @@ fn new_records_are_filed_after_a_killed_check_and_behind_a_torn_one() {
         let log = store.new_records_path();
         let first = store.ingest_with(&INTEGRITY, fill).unwrap();
         let whole = fs::read(&log).unwrap();
-        fs::rename(&log, log.with_extension("filing")).unwrap();
+        store.make_record_folders().unwrap();
+        fs::rename(&log, dir.path().join("v2/records/filing")).unwrap();
         fs::write(&log, &whole[..whole.len() / 2]).unwrap();
         let second = store.ingest_with(&OTHER, fill).unwrap();
         for entry in [&first, &second] {
