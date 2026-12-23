@@ -38,3 +38,27 @@ pub(super) fn missing_from_bundles<'a>(
     }
     counted_as_bundled(packages, legacy_peer_deps, beside_copies)
 }
+
+pub(super) fn downloaded_again<'a>(
+    packages: &'a Packages<'a>,
+    copies: &BTreeSet<&'a str>,
+    legacy_peer_deps: bool,
+) -> Option<&'a str> {
+    let lacks_its_bundle: BTreeSet<&str> = copies
+        .iter()
+        .copied()
+        .filter(|loc| {
+            packages.get(*loc).is_some_and(|entry| {
+                entry
+                    .normalized_bundle_dependencies()
+                    .iter()
+                    .any(|name| !copies.contains(format!("{loc}/node_modules/{name}").as_str()))
+            })
+        })
+        .collect();
+    if lacks_its_bundle.is_empty() {
+        return None;
+    }
+    let bundled = counted_as_bundled(packages, legacy_peer_deps, lacks_its_bundle.clone());
+    lacks_its_bundle.difference(&bundled).next().copied()
+}
