@@ -17,6 +17,7 @@ build-cache/key.cjs
 build-cache/extract-hook-build.cjs
 npm-patches/isolated-reifier.cjs
 npm-patches/js-source.cjs
+npm-patches/compile-cache.cjs
 npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
 post-resolve/bundled-entries.cjs

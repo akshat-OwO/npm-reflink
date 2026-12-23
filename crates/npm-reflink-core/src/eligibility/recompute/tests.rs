@@ -2,8 +2,12 @@ use npm_reflink_testing::TempDir;
 use serde_json::json;
 
 use super::*;
-use crate::hidden_lockfile::{
-    HIDDEN_LOCKFILE_REL, HiddenBinMode, format_hidden_lockfile_with_mode,
+use crate::{
+    hidden_lockfile::{
+        HIDDEN_LOCKFILE_REL, HiddenBinMode, format_hidden_lockfile_with_mode,
+        split_nm_dir_and_entry,
+    },
+    store::Store,
 };
 
 const NPM_10: &str = "10.9.11";
@@ -185,17 +189,51 @@ fn an_unchanged_bundle_is_extraneous_when_only_a_skipped_package_needs_it() {
     });
     let mut skipped_bundles_too = packages.clone();
     skipped_bundles_too["node_modules/skipped"]["bundleDependencies"] = json!(["host"]);
+    let mut bundler_goes_too = packages.clone();
+    bundler_goes_too["node_modules/skipped"]["dependencies"] = json!({"holder": "1.0.0"});
+    bundler_goes_too["node_modules/holder"] = package(
+        "holder",
+        json!({"optional": true, "bundleDependencies": ["host"], "dependencies": {"host": "1.0.0"}}),
+    );
+    bundler_goes_too["node_modules/holder/node_modules/host"] =
+        json!({"version": "1.0.0", "inBundle": true, "optional": true});
+    let mut holder_has_another = bundler_goes_too.clone();
+    holder_has_another["node_modules/holder"]["bundleDependencies"] = json!(["other"]);
+    holder_has_another["node_modules/holder"]["dependencies"] = json!({"other": "1.0.0"});
+    holder_has_another["node_modules/holder/node_modules/other"] = holder_has_another
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/holder/node_modules/host")
+        .unwrap();
     for (skipped, packages, npm, expected) in [
         ("plain", &packages, NPM_10, "extraneous"),
         ("plain", &packages, "11.2.0", "extraneous"),
         ("plain", &packages, "11.6.1", "optional"),
         ("a bundler", &skipped_bundles_too, NPM_10, "optional"),
         ("a bundler", &skipped_bundles_too, "11.2.0", "optional"),
+        (
+            "above a bundle with the same host",
+            &bundler_goes_too,
+            NPM_10,
+            "optional",
+        ),
+        (
+            "above a bundle with the same host",
+            &bundler_goes_too,
+            "11.2.0",
+            "optional",
+        ),
+        (
+            "above another bundle",
+            &holder_has_another,
+            NPM_10,
+            "extraneous",
+        ),
     ] {
         let mut installed = packages.clone();
-        for missing in ["", "node_modules/skipped"] {
-            installed.as_object_mut().unwrap().remove(missing);
-        }
+        installed.as_object_mut().unwrap().retain(|loc, _| {
+            !loc.is_empty() && !loc.contains("/skipped") && !loc.contains("/holder")
+        });
         let dir = TempDir::new().unwrap();
         write(dir.path(), "package.json", &root);
         for (file, lockfile) in saved_by_install(dir.path(), npm, [packages.clone(), installed]) {
@@ -476,10 +514,29 @@ fn saved_by_install(
     [packages, installed]: [Value; 2],
 ) -> Vec<(&'static str, Value)> {
     let lock = |packages| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
+    let store = Store::new(dir.join("store"));
+    for (loc, entry) in packages.as_object().unwrap() {
+        if let Some((_, bundled)) = split_nm_dir_and_entry(loc)
+            && entry["inBundle"] == json!(true)
+            && installed[loc].is_null()
+        {
+            let bundler = &packages[parent_resolve_dir(loc)];
+            let integrity: Integrity = bundler["integrity"].as_str().unwrap().parse().unwrap();
+            write(
+                &store.entry_path(&integrity),
+                &format!("node_modules/{bundled}/package.json"),
+                &json!({"name": bundled, "version": entry["version"]}),
+            );
+        }
+    }
     write(dir, "package-lock.json", &lock(packages));
     write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
 
-    let mut plan = planned(dir, npm, "install");
+    let dirs = IntegrityDirs {
+        store_dir: Some(store.root().to_owned()),
+        ..IntegrityDirs::default()
+    };
+    let mut plan = planned_with(dir, npm, "install", &dirs);
     let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
     let manifests = ProjectManifests::load_from_dir(dir).unwrap();
     let installed = fs::read_to_string(dir.join(HIDDEN_LOCKFILE_REL)).unwrap();

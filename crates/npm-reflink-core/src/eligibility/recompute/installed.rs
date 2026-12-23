@@ -185,11 +185,14 @@ impl Plan {
         let mut flags = before.clone();
         let mut bundlers: Vec<&String> = self.unpack_skips.skipped_after_unpacking.keys().collect();
         bundlers.sort_by_key(|loc| node_modules_depth(loc));
-        for bundler in bundlers {
-            if let Some(bundler) = graph.index_of(bundler) {
-                graph.calc_loaded(bundler, &[], &mut flags, walk);
-            }
+        let bundlers: Vec<usize> = bundlers
+            .into_iter()
+            .filter_map(|loc| graph.index_of(loc))
+            .collect();
+        for &bundler in &bundlers {
+            graph.calc_loaded(bundler, &[], &mut flags, walk);
         }
+        graph.keep_needed_shadows(&bundlers, &mut flags);
         packages
             .keys()
             .filter(|loc| is_inside_node_modules(loc))

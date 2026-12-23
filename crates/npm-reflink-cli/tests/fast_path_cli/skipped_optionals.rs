@@ -308,18 +308,16 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         "optional": true,
         "dependencies": { "helper": "1.0.0" },
     });
-
-    let needs_fork = serde_json::json!({ "optionalDependencies": { "fork": "1.0.0" } });
-    let elsewhere_needs_bundler = serde_json::json!({
+    let plain_copy = serde_json::json!({ "version": "1.0.0", "inBundle": true, "optional": true });
+    let nowhere_needs_bundler = serde_json::json!({
         "os": ["npm-reflink-nowhere"],
         "dependencies": { "bundler": "1.0.0" },
     });
-    let listed_needs_fork = serde_json::json!({
-        "version": "1.0.0",
-        "inBundle": true,
-        "optional": true,
-        "optionalDependencies": { "fork": "1.0.0" },
-    });
+    let link_to_bundler = serde_json::json!({ "resolved": "node_modules/bundler", "link": true });
+
+    let needs_fork = serde_json::json!({ "optionalDependencies": { "fork": "1.0.0" } });
+    let mut listed_needs_fork = plain_copy.clone();
+    listed_needs_fork["optionalDependencies"] = needs_fork["optionalDependencies"].clone();
     let listed_fork = serde_json::json!({
         "version": "1.0.0",
         "resolved": "https://registry.npmjs.org/fork/-/fork-1.0.0.tgz",
@@ -547,13 +545,33 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                     &bundler,
                     vec![("copy", &needs_fork), ("fork", &needs_bundler)],
                 ),
-                ("elsewhere", &elsewhere_needs_bundler, vec![]),
+                ("elsewhere", &nowhere_needs_bundler, vec![]),
             ],
             vec![
                 ("node_modules/bundler/node_modules/copy", &listed_needs_fork),
                 ("node_modules/bundler/node_modules/fork", &listed_fork),
             ],
             Err("optionalDependencies"),
+        ),
+        (
+            "a skipped package beside the copy links back to the bundler",
+            vec![
+                ("bundler", &bundler_beside_nowhere, vec![("copy", &plain)]),
+                (
+                    "bundler/node_modules/beside",
+                    &nowhere_needs_bundler,
+                    vec![],
+                ),
+                ("beside", &nowhere_needs_bundler, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/copy", &plain_copy),
+                (
+                    "node_modules/bundler/node_modules/beside/node_modules/bundler",
+                    &link_to_bundler,
+                ),
+            ],
+            Ok(vec![]),
         ),
     ];
     let runs = cases

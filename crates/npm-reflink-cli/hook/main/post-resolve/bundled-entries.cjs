@@ -77,16 +77,18 @@ function postResolveShadowed(bundlers) {
       }
     }
   }
+  const needed = new Set();
   let before;
   do {
     before = shadowed.size;
     for (const node of shadowed) {
       if ([...node.edgesIn].some(({ from }) => !shadowed.has(from))) {
         shadowed.delete(node);
+        needed.add(node);
       }
     }
   } while (shadowed.size < before);
-  return shadowed;
+  return { shadowed, needed };
 }
 
 function postResolveDropShadowed({ unloaded, loaded }, skipped, result) {
@@ -97,9 +99,14 @@ function postResolveDropShadowed({ unloaded, loaded }, skipped, result) {
     ...unloaded.filter((node) => isPlaced(node) || isSkipped(node)),
     ...loaded.filter(isSkipped),
   ];
-  const dropped = [...postResolveShadowed(unpacked)].filter((node) => !isPlaced(node));
+  const { shadowed, needed } = postResolveShadowed(unpacked);
+  const dropped = [...shadowed].filter((node) => !isPlaced(node));
   for (const node of dropped) {
     node.parent = null;
   }
-  return dropped.length > 0;
+  const kept = [...needed].filter((node) => node.extraneous);
+  for (const node of kept) {
+    node.extraneous = false;
+  }
+  return dropped.length > 0 || kept.length > 0;
 }

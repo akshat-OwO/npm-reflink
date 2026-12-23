@@ -216,6 +216,7 @@ async function tryPostResolve(x, r, arb, options) {
   const readBundles = (loaded) =>
     postResolveReadBundles({
       bundlers: loaded,
+      nodes: tree.inventory.values(),
       result,
       installed,
       isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
@@ -236,8 +237,8 @@ async function tryPostResolve(x, r, arb, options) {
   if (bundlers.unloaded.length > 0) {
     bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
   }
-  const shadowedDropped = postResolveDropShadowed(bundlers, skippedBundlers, result);
-  if (AuditReport && (bundlers.unloaded.length > 0 || skippedLoaded || shadowedDropped)) {
+  const shadowsChanged = postResolveDropShadowed(bundlers, skippedBundlers, result);
+  if (AuditReport && (bundlers.unloaded.length > 0 || skippedLoaded || shadowsChanged)) {
     audit = AuditReport.load(tree, { ...arb.options });
   }
   const treeChanged =
@@ -245,7 +246,7 @@ async function tryPostResolve(x, r, arb, options) {
     gypMarked ||
     bundlesPruned ||
     skippedLoaded ||
-    shadowedDropped ||
+    shadowsChanged ||
     keptRead ||
     placedRead ||
     bundlesLoaded > 0;
