@@ -189,6 +189,10 @@ fn run_passes(
                 ControlFlow::Break(result) => return Ok(with_skipped(&ctx, result)),
             }
         };
+        let read_for_lockfile = std::mem::take(&mut ctx.plan.unpack_skips.read_for_lockfile);
+        if ctx.reads_bundles {
+            ctx.plan.nodes.extend(read_for_lockfile);
+        }
 
         let store = match opened {
             Some(opened) => &opened.store,

@@ -89,3 +89,47 @@ fn installed_version(dir: &Path) -> Option<String> {
     let manifest = fs::read(dir.join("package.json")).ok()?;
     serde_json::from_slice::<Installed>(&manifest).ok()?.version
 }
+
+pub(super) fn shrinkwrapped_packages(package: &str, dir: &Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Shrinkwrap {
+        packages: Option<BTreeMap<String, Entry>>,
+        #[serde(default)]
+        dependencies: BTreeMap<String, Dependency>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        link: bool,
+    }
+    #[derive(Deserialize)]
+    struct Dependency {
+        #[serde(default)]
+        dependencies: BTreeMap<String, Dependency>,
+    }
+    fn collect(parent: &str, tree: &BTreeMap<String, Dependency>, found: &mut Vec<String>) {
+        for (name, dependency) in tree {
+            let loc = format!("{parent}/node_modules/{name}");
+            collect(&loc, &dependency.dependencies, found);
+            found.push(loc);
+        }
+    }
+    let shrinkwrap = fs::read(dir.join("npm-shrinkwrap.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Shrinkwrap>(&raw).ok());
+    let mut found = Vec::new();
+    match shrinkwrap {
+        Some(Shrinkwrap {
+            packages: Some(packages),
+            ..
+        }) => found.extend(
+            packages
+                .into_iter()
+                .filter(|(loc, entry)| loc.starts_with("node_modules/") && !entry.link)
+                .map(|(loc, _)| format!("{package}/{loc}")),
+        ),
+        Some(Shrinkwrap { dependencies, .. }) => collect(package, &dependencies, &mut found),
+        None => {}
+    }
+    found
+}

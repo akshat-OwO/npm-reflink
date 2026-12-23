@@ -11,6 +11,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) bundled: BTreeSet<String>,
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) unread_shrinkwrap: Option<String>,
+    pub(crate) read_for_lockfile: Vec<PlannedNode>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
     pub(crate) skipped_after_unpacking: BTreeMap<String, SkippedBundler>,
     pub(super) unlisted: Option<UnlistedBundled>,
@@ -61,6 +62,19 @@ impl UnpackSkips {
                 skipped.unpacks && loc != bundler && is_at_or_below(loc, bundler)
             })
     }
+}
+
+pub(super) fn set_aside_skipped(
+    nodes: Vec<PlannedNode>,
+    unread_bundlers: &BTreeSet<String>,
+    inert: &BTreeSet<&str>,
+) -> (Vec<PlannedNode>, Vec<PlannedNode>) {
+    if unread_bundlers.is_empty() {
+        return (Vec::new(), nodes);
+    }
+    nodes
+        .into_iter()
+        .partition(|node| inert.contains(node.path.as_str()))
 }
 
 pub(super) struct UnpackInputs<'s, 'a> {
@@ -232,31 +246,29 @@ pub(super) fn skipped_while_unpacking<'a>(
         })
         .collect();
     let unlisted = match inputs.writer {
-        LockfileWriter::FastPath { recorded } => skipped_after_unpacking
-            .iter()
-            .filter(|(_, skipped)| skipped.store_entry.is_some())
-            .find_map(|(bundler, _)| {
+        LockfileWriter::FastPath { recorded } => {
+            skipped_after_unpacking.iter().find_map(|(loc, skipped)| {
+                let dir = skipped.store_entry.as_deref()?;
                 let is_unlisted = |loc: &str| !loc.is_empty() && !recorded.contains_key(loc);
-                let bundled = packages_in(bundler)
+                let bundled = packages_in(loc)
                     .into_iter()
                     .flat_map(|found| found.keys().map(AsRef::as_ref))
-                    .find(|loc| is_unlisted(loc));
-                let lacks_shrinkwrap = || {
-                    recorded
-                        .get(bundler.as_str())
-                        .is_some_and(|entry| entry.has_shrinkwrap)
-                        && packages_inside(recorded, bundler).next().is_none()
-                };
-                let contents = match bundled {
-                    Some(loc) => format!("bundled `{loc}`"),
-                    None if lacks_shrinkwrap() => "shrinkwrap".to_owned(),
-                    None => return None,
-                };
+                    .find(|loc| is_unlisted(loc))
+                    .map(|loc| format!("bundled `{loc}`"));
+                let has_shrinkwrap = recorded.get(loc.as_str())?.has_shrinkwrap;
+                let contents = bundled.or_else(|| {
+                    has_shrinkwrap
+                        .then(|| shrinkwrapped_packages(loc, dir))?
+                        .into_iter()
+                        .find(|loc| is_unlisted(loc))
+                        .map(|loc| format!("`{loc}` from its shrinkwrap"))
+                })?;
                 Some(UnlistedBundled {
-                    bundler: bundler.clone(),
+                    bundler: loc.clone(),
                     contents,
                 })
-            }),
+            })
+        }
         LockfileWriter::Nobody | LockfileWriter::Npm => None,
     };
     let mut in_lockfile = BTreeSet::new();
@@ -290,6 +302,7 @@ pub(super) fn skipped_while_unpacking<'a>(
         missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
         skipped_after_unpacking,
         unlisted,
+        ..UnpackSkips::default()
     };
     (in_lockfile, skips)
 }

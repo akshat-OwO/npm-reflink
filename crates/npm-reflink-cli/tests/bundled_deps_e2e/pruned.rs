@@ -180,66 +180,87 @@ fn npm_10_loads_the_bundles_of_packages_it_skips() {
     if !assert_npm_available() || npm_major_version() != Some(10) {
         return;
     }
-    let package = |name, fields| Published {
+    let package = |name, version, fields| Published {
         name,
-        version: "1.0.0",
+        version,
         fields,
         bundled: &[],
     };
-    let shrinkwrap = json!({
-        "name": "shrunk",
-        "version": "1.0.0",
-        "lockfileVersion": 3,
-        "packages": {
-            "": { "name": "shrunk", "version": "1.0.0", "dependencies": { "inner": "1.0.0" } },
-            "node_modules/inner": { "version": "1.0.0" },
-        },
-    });
-    let mut shrunk = json!({ "dependencies": { "inner": "1.0.0" } });
-    shrunk[SHRINKWRAP] = shrinkwrap;
+    let bundler = |name| Published {
+        name,
+        version: "1.0.0",
+        fields: json!({
+            "dependencies": { "inner": "1.0.0" },
+            "bundleDependencies": ["inner"],
+        }),
+        bundled: &[("inner", "1.0.0"), ("unneeded", "1.0.0")],
+    };
+    let shrinkwrapped = |name, mut fields: Value, contents: Value| {
+        let mut packages = json!({ "": { "name": name, "version": "1.0.0" } });
+        packages[""]["dependencies"] = fields["dependencies"].clone();
+        for (location, entry) in contents.as_object().unwrap() {
+            packages[location] = entry.clone();
+        }
+        fields[SHRINKWRAP] = json!({
+            "name": name,
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": packages,
+        });
+        package(name, "1.0.0", fields)
+    };
     let published = [
         package(
             "outer",
-            json!({ "optionalDependencies": { "blocked": "1.0.0" } }),
+            "1.0.0",
+            json!({
+                "dependencies": { "nested": "2.0.0" },
+                "optionalDependencies": { "blocked": "1.0.0" },
+            }),
         ),
         package(
             "blocked",
+            "1.0.0",
             json!({
                 "os": ["npm-reflink-nowhere"],
-                "dependencies": { "bundler": "1.0.0", "shrunk": "1.0.0" },
+                "dependencies": {
+                    "bundler": "1.0.0", "nested": "1.0.0", "shrunk": "1.0.0", "hollow": "1.0.0",
+                },
             }),
         ),
-        Published {
-            name: "bundler",
-            version: "1.0.0",
-            fields: json!({
-                "dependencies": { "inner": "1.0.0" },
-                "bundleDependencies": ["inner"],
-            }),
-            bundled: &[("inner", "1.0.0"), ("unneeded", "1.0.0")],
-        },
-        package("shrunk", shrunk),
-        package("inner", json!({})),
-        package("unneeded", json!({})),
-        package("extra", json!({})),
+        bundler("bundler"),
+        bundler("nested"),
+        package("nested", "2.0.0", json!({})),
+        shrinkwrapped(
+            "shrunk",
+            json!({ "dependencies": { "inner": "1.0.0" } }),
+            json!({ "node_modules/inner": { "version": "1.0.0" } }),
+        ),
+        shrinkwrapped("hollow", json!({ "dependencies": {} }), json!({})),
+        package("inner", "1.0.0", json!({})),
+        package("unneeded", "1.0.0", json!({})),
+        package("extra", "1.0.0", json!({})),
     ];
     assert_installs_match_npm(
         "npm resolves the tree",
         &published,
         &[
             (Step::Install, "status=done"),
+            (Step::Repeat, "status=noop"),
             (Step::Ci, "status=done"),
             (Step::Add("extra"), "status=done"),
         ],
     );
-    assert_installs_match_npm(
-        "a newer npm wrote the lockfile",
-        &published,
-        &[
-            (Step::LockWithoutExtraneous, "status=done"),
-            (Step::Ci, "status=done"),
-        ],
-    );
+    for skipped in ["shrunk", "blocked/node_modules/nested"] {
+        assert_installs_match_npm(
+            &format!("the lockfile lacks what {skipped} contains"),
+            &published,
+            &[
+                (Step::LockWithoutContentsOf(skipped), "status=done"),
+                (Step::Repeat, "status=noop"),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -273,10 +294,11 @@ fn npm_10_leaves_libc_of_bundled_packages_out_of_its_lockfiles() {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
-    LockWithoutExtraneous,
+    LockWithoutContentsOf(&'static str),
     Install,
     LockWithNpmThenOmitDev,
     Reinstall,
+    Repeat,
     Ci,
     Add(&'static str),
 }
@@ -307,6 +329,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         }
         let (command, fast_path) = match step {
             Step::Ci => ("ci", "[npm-reflink] fast-path"),
+            Step::Repeat => ("install", "[npm-reflink] fast-path"),
             _ => ("install", "post-resolve fast-path:"),
         };
         let mut args = vec![command];
@@ -327,7 +350,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         }
         if matches!(
             step,
-            Step::LockWithNpm | Step::LockWithoutExtraneous | Step::LockWithNpmThenOmitDev
+            Step::LockWithNpm | Step::LockWithoutContentsOf(_) | Step::LockWithNpmThenOmitDev
         ) {
             let seed = make_project(&work.path().join("seed"), &registry, &pkg);
             let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
@@ -336,8 +359,8 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 .unwrap();
             assert_ok(&seed_out, &case);
             let mut lockfile = fs::read(seed.join("package-lock.json")).unwrap();
-            if matches!(step, Step::LockWithoutExtraneous) {
-                lockfile = without_extraneous(&lockfile, &case);
+            if let Step::LockWithoutContentsOf(package) = step {
+                lockfile = lockfile_without_contents_of(package, &lockfile, &case);
             }
             for project in [&vanilla, &hooked] {
                 fs::write(project.join("package-lock.json"), &lockfile).unwrap();
@@ -362,16 +385,22 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             "{case}: {}",
             stderr_str(&h_out)
         );
+        assert!(
+            !matches!(step, Step::Repeat) || !stderr_str(&h_out).contains("hook fallback:"),
+            "{case} let npm resolve again: {}",
+            stderr_str(&h_out)
+        );
         assert_saves_match(&case, &vanilla, &hooked);
     }
 }
 
-fn without_extraneous(lockfile: &[u8], case: &str) -> Vec<u8> {
+fn lockfile_without_contents_of(package: &str, lockfile: &[u8], case: &str) -> Vec<u8> {
     let mut lockfile: Value = serde_json::from_slice(lockfile).unwrap();
     let packages = lockfile["packages"].as_object_mut().unwrap();
     let listed = packages.len();
-    packages.retain(|_, entry| entry["extraneous"] != true);
-    assert_eq!(packages.len(), listed - 1, "{case}");
+    let contents = format!("node_modules/{package}/node_modules/");
+    packages.retain(|location, _| !location.starts_with(&contents));
+    assert!(packages.len() < listed, "{case}");
     serde_json::to_vec_pretty(&lockfile).unwrap()
 }
 

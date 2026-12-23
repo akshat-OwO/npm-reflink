@@ -278,7 +278,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
         writer: LockfileWriter::new(cmd, &effective, resolved_by_npm, all_packages),
     };
-    let (inert, unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
+    let (inert, mut unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
 
     let host_checks = HostChecks {
         platform,
@@ -343,6 +343,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
+    let (read_for_lockfile, nodes) =
+        set_aside_skipped(nodes, &unpack_skips.unread_bundlers, &inert);
+    unpack_skips.read_for_lockfile = read_for_lockfile;
     let unpacks_first = std::cell::OnceCell::new();
     let unpacks_before_omitting =
         || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
@@ -383,14 +386,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
     }
 
-    let mut by_depth: Vec<(usize, PlannedNode)> = nodes
-        .into_iter()
-        .map(|node| (node_modules_depth(&node.path), node))
-        .collect();
-    by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
-        a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
-    });
-    let nodes: Vec<PlannedNode> = by_depth.into_iter().map(|(_, node)| node).collect();
+    let nodes = by_depth(nodes);
 
     let bins = classify_bins(
         sink,

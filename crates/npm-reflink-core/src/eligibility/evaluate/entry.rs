@@ -85,7 +85,9 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     })?;
                 }
                 self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
-                continue;
+                if !unread_bundlers.contains(loc_str) {
+                    continue;
+                }
             }
             if missing_from_bundles.contains(loc_str) {
                 continue;

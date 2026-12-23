@@ -304,3 +304,14 @@ fn rewritten_root_name(
     };
     (lockfile.name.as_deref() != Some(name.as_ref())).then(|| name.into_owned())
 }
+
+pub(super) fn by_depth(nodes: Vec<PlannedNode>) -> Vec<PlannedNode> {
+    let mut by_depth: Vec<(usize, PlannedNode)> = nodes
+        .into_iter()
+        .map(|node| (node_modules_depth(&node.path), node))
+        .collect();
+    by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
+        a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
+    });
+    by_depth.into_iter().map(|(_, node)| node).collect()
+}
