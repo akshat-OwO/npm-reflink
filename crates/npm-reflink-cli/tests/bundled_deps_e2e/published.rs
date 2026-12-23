@@ -7,6 +7,8 @@ pub(super) struct Published {
     pub(super) bundled: &'static [(&'static str, &'static str)],
 }
 
+pub(super) const REGISTRY: &str = "{registry}";
+
 pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let mut routes = BTreeMap::new();
@@ -17,7 +19,7 @@ pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
         let mut packuments: BTreeMap<&str, Value> = BTreeMap::new();
         for package in published {
             let (name, version) = (package.name, package.version);
-            let mut files = vec![("package.json".to_owned(), manifest_bytes(package))];
+            let mut files = vec![("package.json".to_owned(), manifest_bytes(package, base))];
             for (inner, inner_version) in package.bundled {
                 let inner = published
                     .iter()
@@ -25,7 +27,7 @@ pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
                     .unwrap();
                 files.push((
                     format!("node_modules/{}/package.json", inner.name),
-                    manifest_bytes(inner),
+                    manifest_bytes(inner, base),
                 ));
             }
             let files: Vec<(&str, &[u8], u32)> = files
@@ -34,7 +36,7 @@ pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
                 .collect();
             let (tgz, integrity) = build_tgz(&files);
             let tarball = format!("/{name}/-/{name}-{version}.tgz");
-            let mut meta = manifest(package);
+            let mut meta: Value = serde_json::from_slice(&manifest_bytes(package, base)).unwrap();
             meta["dist"] = json!({
                 "tarball": format!("{base}{tarball}"),
                 "integrity": integrity.to_sri(),
@@ -65,6 +67,9 @@ fn manifest(package: &Published) -> Value {
     manifest
 }
 
-fn manifest_bytes(package: &Published) -> Vec<u8> {
-    serde_json::to_vec_pretty(&manifest(package)).unwrap()
+fn manifest_bytes(package: &Published, base: &str) -> Vec<u8> {
+    serde_json::to_string_pretty(&manifest(package))
+        .unwrap()
+        .replace(REGISTRY, base)
+        .into_bytes()
 }

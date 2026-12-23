@@ -129,9 +129,120 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
     );
 }
 
+#[test]
+fn a_tag_that_only_a_bundled_package_satisfies_matches_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let package = |name, version, fields| Published {
+        name,
+        version,
+        fields,
+        bundled: &[],
+    };
+    assert_installs_match_npm(
+        "npm resolves the tag again on every install",
+        &[
+            package(
+                "outer",
+                "1.0.0",
+                json!({ "optionalDependencies": { "user": "*" } }),
+            ),
+            package(
+                "outer",
+                "1.1.0",
+                json!({ "optionalDependencies": { "user": "^1.0.0" } }),
+            ),
+            package(
+                "user",
+                "1.0.0",
+                json!({ "dependencies": { "inner": "*", "outer": "latest", "leaf": "1.0.0" } }),
+            ),
+            Published {
+                name: "inner",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "outer": "1.1.0 || 1.0.0" },
+                    "bundleDependencies": ["outer"],
+                }),
+                bundled: &[("outer", "1.1.0"), ("user", "1.0.0"), ("leaf", "1.0.0")],
+            },
+            package("leaf", "1.0.0", json!({})),
+        ],
+        &[
+            (Step::LockWithNpmThenCi, "status=fallback"),
+            (Step::Install, "status=done"),
+            (Step::Install, "status=noop"),
+        ],
+    );
+}
+
+#[test]
+fn urls_that_only_a_bundled_package_satisfies_match_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() || !git_available() {
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let repo = fs::canonicalize(work.path()).unwrap().join("part");
+    fs::create_dir_all(&repo).unwrap();
+    let part = json!({ "name": "part", "version": "1.0.0", "license": "MIT" });
+    fs::write(repo.join("package.json"), part.to_string()).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    let plain = |name| Published {
+        name,
+        version: "1.0.0",
+        fields: json!({}),
+        bundled: &[],
+    };
+    for (case, name, spec) in [
+        (
+            "a tarball URL",
+            "leaf",
+            format!("{REGISTRY}/leaf/-/leaf-1.0.0.tgz"),
+        ),
+        (
+            "a Git URL",
+            "part",
+            format!("git+file://{}#{sha}", repo.display()),
+        ),
+    ] {
+        assert_installs_match_npm(
+            case,
+            &[
+                Published {
+                    name: "outer",
+                    version: "1.0.0",
+                    fields: json!({
+                        "dependencies": { "user": "1.0.0" },
+                        "bundleDependencies": ["user"],
+                    }),
+                    bundled: &[("user", "1.0.0"), ("leaf", "1.0.0"), ("part", "1.0.0")],
+                },
+                Published {
+                    name: "user",
+                    version: "1.0.0",
+                    fields: json!({ "dependencies": { name: spec } }),
+                    bundled: &[],
+                },
+                plain("leaf"),
+                plain("part"),
+            ],
+            &[
+                (Step::LockWithNpmThenCi, "status=fallback"),
+                (Step::Install, "status=done"),
+                (Step::Install, "status=noop"),
+            ],
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
+    LockWithNpmThenCi,
     Install,
     LockWithNpmThenOmitDev,
     Reinstall,
@@ -154,15 +265,26 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         "version": "1.0.0",
         "dependencies": { "outer": "^1.0.0" },
     });
-    let vanilla = make_project(&work.path().join("vanilla"), &registry, &pkg);
-    let hooked = make_project(&work.path().join("hooked"), &registry, &pkg);
+    let make_project = |name: &str, pkg: &Value| {
+        let project = make_project(&work.path().join(name), &registry, pkg);
+        let mut npmrc = fs::read_to_string(project.join(".npmrc")).unwrap();
+        npmrc.push_str("allow-git=all\nallow-remote=all\n");
+        fs::write(project.join(".npmrc"), npmrc).unwrap();
+        project
+    };
+    let vanilla = make_project("vanilla", &pkg);
+    let hooked = make_project("hooked", &pkg);
 
     for (index, (step, path)) in steps.iter().enumerate() {
         let case = format!("{case}, step {index}: {step:?}");
         if let Step::Add(name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
-        let mut args = vec!["install"];
+        let (command, fast_path) = match step {
+            Step::LockWithNpmThenCi => ("ci", "[npm-reflink] fast-path"),
+            _ => ("install", "post-resolve fast-path:"),
+        };
+        let mut args = vec![command];
         if matches!(step, Step::LockWithNpmThenOmitDev) {
             pkg["devDependencies"] = pkg["dependencies"].take();
             pkg["dependencies"] = json!({ "extra": "1.0.0" });
@@ -178,8 +300,11 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();
             }
         }
-        if matches!(step, Step::LockWithNpm | Step::LockWithNpmThenOmitDev) {
-            let seed = make_project(&work.path().join("seed"), &registry, &pkg);
+        if matches!(
+            step,
+            Step::LockWithNpm | Step::LockWithNpmThenCi | Step::LockWithNpmThenOmitDev
+        ) {
+            let seed = make_project("seed", &pkg);
             let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
                 .arg("install")
                 .output()
@@ -208,7 +333,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             assert_eq!(npm_summary(&h_out), npm_summary(&v_out), "{case}");
         }
         assert!(
-            stderr_str(&h_out).contains(&format!("post-resolve fast-path: {path}")),
+            stderr_str(&h_out).contains(&format!("{fast_path} {path}")),
             "{case}: {}",
             stderr_str(&h_out)
         );
