@@ -56,7 +56,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     if bundler_dirs.is_empty() {
         return Ok(None);
     }
-    let (synthesized, missing) = match synthesize_omitted_bundles(
+    let (synthesized, unpacked, missing) = match synthesize_omitted_bundles(
         plan,
         lockfile_raw,
         &bundler_dirs,
@@ -67,8 +67,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         Synthesis::Fallback(reason) => return Ok(Some(reason)),
         Synthesis::Lockfile {
             raw,
+            unpacked,
             missing_from_bundles,
-        } => (raw, missing_from_bundles),
+        } => (raw, unpacked, missing_from_bundles),
     };
     let skipped = plan.skipped_while_unpacking(config);
     let replanned = match evaluate_lockfile_raw(
@@ -82,6 +83,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         opts.home.as_deref(),
         &opts.integrity_dirs(),
         skipped.as_ref(),
+        &unpacked,
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {

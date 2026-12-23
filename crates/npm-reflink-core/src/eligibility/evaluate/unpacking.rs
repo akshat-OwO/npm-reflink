@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use super::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,7 +85,7 @@ pub(super) fn skipped_while_unpacking<'a>(
     unsupported: &[&'a str],
     lookup: &mut dyn IntegrityLookup,
 ) -> (BTreeSet<&'a str>, UnpackSkips) {
-    let bundles = unlisted_bundles(inputs, lookup);
+    let bundles = unlisted_bundles(inputs, unsupported, lookup);
     if bundles.is_empty() {
         let skipped = unsupported
             .iter()
@@ -245,11 +247,30 @@ fn bundlers_by_depth<'a>(inputs: &UnpackInputs<'_, 'a>) -> BTreeMap<usize, Vec<&
 
 fn unlisted_bundles<'a>(
     inputs: &UnpackInputs<'_, 'a>,
+    unsupported: &[&'a str],
     lookup: &mut dyn IntegrityLookup,
 ) -> BTreeMap<&'a str, Bundle> {
+    let tied = OnceCell::new();
+    let is_tied_to_skipped = |loc: &str| {
+        tied.get_or_init(|| {
+            let edges = inputs.optional_sets.edges();
+            tied_by_required_edges(edges, inputs.workspace_paths, unsupported)
+        })
+        .contains(loc)
+    };
     bundlers(inputs)
-        .filter(|(loc, _)| !packages_inside(inputs.packages, loc).any(|(_, entry)| entry.in_bundle))
-        .map(|(loc, entry)| (loc, read_bundle(inputs, lookup, loc, entry)))
+        .filter_map(|(loc, entry)| {
+            let inside = || packages_inside(inputs.packages, loc);
+            let is_listed = inside().any(|(_, entry)| entry.in_bundle);
+            let may_replace_tied =
+                || inside().any(|(loc, entry)| !entry.in_bundle && is_tied_to_skipped(loc));
+            if is_listed && !may_replace_tied() {
+                return None;
+            }
+            let bundle = read_bundle(inputs, lookup, loc, entry);
+            let adds_nothing = is_listed && matches!(bundle, Bundle::OnDisk(_));
+            (!adds_nothing).then_some((loc, bundle))
+        })
         .collect()
 }
 
@@ -294,6 +315,7 @@ struct UnpackedTree<'t> {
     workspace_paths: &'t BTreeSet<String>,
     legacy_peer_deps: bool,
     loaded: BTreeMap<&'t str, &'t LockfilePackage<'t>>,
+    replaced: BTreeSet<&'t str>,
     required: BTreeSet<&'t str>,
     edges_out: EdgeMap<'t>,
     edges_in: EdgeMap<'t>,
@@ -307,6 +329,7 @@ impl<'t> UnpackedTree<'t> {
             workspace_paths: inputs.workspace_paths,
             legacy_peer_deps: inputs.effective.legacy_peer_deps,
             loaded: BTreeMap::new(),
+            replaced: BTreeSet::new(),
             required: BTreeSet::new(),
             edges_out: edges_out.clone(),
             edges_in: edges_in.clone(),
@@ -335,8 +358,23 @@ impl<'t> UnpackedTree<'t> {
     }
 
     fn load_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
+        self.remove_replaced(bundler, bundle);
         self.keep_bundle(bundler, bundle);
         self.require_dependencies(bundler);
+    }
+
+    fn remove_replaced(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
+        let copies: BTreeSet<&str> = bundle.keys().map(AsRef::as_ref).collect();
+        let replaced: Vec<&str> = packages_inside(self.packages, bundler)
+            .map(|(loc, _)| loc)
+            .filter(|loc| !copies.contains(loc) && is_below_any(loc, &copies))
+            .collect();
+        for loc in replaced {
+            for (to, _) in self.edges_out.remove(loc).unwrap_or_default() {
+                self.unlink(loc, to);
+            }
+            self.replaced.insert(loc);
+        }
     }
 
     fn keep_bundle(&mut self, bundler: &'t str, bundle: &'t Packages<'t>) {
@@ -405,7 +443,7 @@ impl<'t> UnpackedTree<'t> {
             .map(|(loc, entry)| (loc.as_ref(), entry))
             .into_iter()
             .chain(packages_inside(self.packages, bundler))
-            .filter(|(_, entry)| !entry.link)
+            .filter(|(loc, entry)| !entry.link && !self.replaced.contains(loc))
             .collect()
     }
 
@@ -444,8 +482,10 @@ impl<'t> UnpackedTree<'t> {
             if let Some((loc, _)) = self.loaded.get_key_value(candidate.as_str()) {
                 return Some(loc);
             }
-            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str()) {
-                return resolve_link_target(self.packages, entry).or(Some(loc.as_ref()));
+            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str())
+                && !self.replaced.contains(loc.as_ref())
+            {
+                return outer_link_target(self.packages, entry).or(Some(loc));
             }
             if parent.is_empty() {
                 return None;

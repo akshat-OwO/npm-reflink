@@ -301,6 +301,7 @@ pub(super) fn check_links<'a>(
                 platform,
                 libc: host_libc,
                 engines: check_required_engines,
+                ..
             },
         cwd,
         lockfile_raw,

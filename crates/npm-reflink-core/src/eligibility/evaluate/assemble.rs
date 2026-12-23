@@ -238,7 +238,9 @@ pub(super) fn assemble(
         unlisted: omission
             .unlisted
             .iter()
-            .map(|loc| (*loc).to_owned())
+            .copied()
+            .chain(taken_out_with_skipped(packages, &inert, config))
+            .map(str::to_owned)
             .collect(),
         skipped_parent_dirs,
         missing_from_bundles: std::mem::take(&mut unpack_skips.missing_from_bundles),

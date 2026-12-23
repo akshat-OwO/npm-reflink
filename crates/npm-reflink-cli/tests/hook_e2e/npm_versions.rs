@@ -205,3 +205,139 @@ process.exit(0);
         assert!(stderr.contains(&part), "missing `{part}`: {stderr}");
     }
 }
+
+#[test]
+fn npm_modules_the_hook_loads_use_the_compile_cache_npm_filled() {
+    const PACOTE: &str = r"
+globalThis.atHookLoad = require('node:module').getCompileCacheDir?.() ?? null;
+";
+    const NPM_CLI: &str = r"
+require('../lib/cli.js');
+if (process.argv[2] === 'ls') require('@npmcli/arborist');
+const inNpm = require('node:module').getCompileCacheDir?.() ?? null;
+const { atHookLoad = 'pacote not loaded' } = globalThis;
+const { NODE_COMPILE_CACHE: env = null } = process.env;
+process.stdout.write(JSON.stringify({ atHookLoad, inNpm, env }));
+";
+    const NPM_TURNS_IT_ON: &str = r"
+try {
+  const { enableCompileCache } = require('node:module')
+  if (enableCompileCache) {
+    enableCompileCache()
+  }
+} catch (e) {}
+";
+    let scratch = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let npm = scratch.path().join("npm");
+    let cli = npm.join("bin/npm-cli.js");
+    let pacote = npm.join("node_modules/pacote");
+    let arborist = npm.join("node_modules/@npmcli/arborist/lib");
+    for dir in [&npm.join("bin"), &npm.join("lib"), &pacote, &arborist] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(&cli, NPM_CLI).unwrap();
+    fs::write(pacote.join("index.js"), PACOTE).unwrap();
+    write_json_file(
+        &npm.join("node_modules/@npmcli/arborist/package.json"),
+        &serde_json::json!({ "name": "@npmcli/arborist", "main": "lib/index.js" }),
+    );
+    let [major, minor, patch] = npm_reflink_core::npm_support::MINIMUM_NPM_VERSION;
+    write_json_file(
+        &npm.join("package.json"),
+        &serde_json::json!({ "name": "npm", "version": format!("{major}.{minor}.{patch}") }),
+    );
+
+    let own = scratch.path().join("own-cache");
+    let own = own.to_str().unwrap();
+    let with_folder = NPM_TURNS_IT_ON.replace("Cache()", "Cache('elsewhere')");
+    let commented_out = "// enableCompileCache()\n/* enableCompileCache() */\n";
+    let never = [false; 4];
+    for (index, (case, lib_cli, env, used)) in [
+        (
+            "npm turns it on",
+            NPM_TURNS_IT_ON,
+            None,
+            [false, false, true, false],
+        ),
+        (
+            "the user names a folder",
+            NPM_TURNS_IT_ON,
+            Some(("NODE_COMPILE_CACHE", own)),
+            [true; 4],
+        ),
+        (
+            "the user turns it off",
+            NPM_TURNS_IT_ON,
+            Some(("NODE_DISABLE_COMPILE_CACHE", "1")),
+            never,
+        ),
+        ("npm doesn't know it", "", None, never),
+        ("npm only mentions it", commented_out, None, never),
+        ("npm names a folder", &with_folder, None, never),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tmp = scratch.path().join(format!("tmp-{index}"));
+        fs::create_dir(&tmp).unwrap();
+        fs::write(npm.join("lib/cli.js"), lib_cli).unwrap();
+        let install_npm = || fs::write(arborist.join("index.js"), "").unwrap();
+        install_npm();
+        let node = |hook: Option<&Path>, command: &str| {
+            let mut cmd = Command::new("node");
+            if let Some(hook) = hook {
+                cmd.arg("--require").arg(hook);
+            }
+            cmd.arg(&cli)
+                .arg(command)
+                .current_dir(scratch.path())
+                .env("TMPDIR", &tmp)
+                .env("TEMP", &tmp)
+                .env("TMP", &tmp)
+                .env("NPM_REFLINK_BIN", scratch.path().join("no-binary"))
+                .env("NPM_REFLINK_DIR", scratch.path().join("store"));
+            for name in [
+                "NODE_OPTIONS",
+                "NODE_COMPILE_CACHE",
+                "NODE_DISABLE_COMPILE_CACHE",
+                "NPM_REFLINK",
+                "NPM_REFLINK_ACTIVE_DIRS",
+            ] {
+                cmd.env_remove(name);
+            }
+            let out = cmd.envs(env).output().unwrap();
+            assert!(out.status.success(), "{case}: {}", stderr_str(&out));
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let own_folder = env.filter(|(name, _)| *name == "NODE_COMPILE_CACHE");
+        let cache_states = [
+            "empty",
+            "without the installer",
+            "filled",
+            "of an older npm",
+        ];
+        for (cache, used) in cache_states.into_iter().zip(used) {
+            match cache {
+                "filled" => drop(node(None, "ls")),
+                "of an older npm" => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    install_npm();
+                }
+                _ => {}
+            }
+            let seen = node(Some(&hook_path), "rebuild");
+            if used {
+                assert!(seen["inNpm"].is_string(), "{case}, cache {cache}: {seen}");
+                assert_eq!(seen["atHookLoad"], seen["inNpm"], "{case}, cache {cache}");
+            } else {
+                assert!(
+                    seen["atHookLoad"].is_null(),
+                    "{case}, cache {cache}: {seen}"
+                );
+            }
+            let folder = own_folder.map(|(_, dir)| dir);
+            assert_eq!(seen["env"].as_str(), folder, "{case}, cache {cache}");
+        }
+    }
+}
