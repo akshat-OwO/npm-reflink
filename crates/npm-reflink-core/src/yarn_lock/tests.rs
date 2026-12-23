@@ -87,3 +87,33 @@ fn yarn_lock_reads_as_npm_writes_it() {
 
     assert_eq!(written, WRITTEN_BY_NPM);
 }
+
+#[test]
+fn a_package_below_a_missing_one_depends_on_what_is_above_it() {
+    let lockfile = r#"{"lockfileVersion":3,"packages":{
+"":{"dependencies":{"a":"^4.0.0","b":"^5.0.0"}},
+"node_modules/a":{"version":"4.0.0"},
+"node_modules/b":{"version":"5.0.0","dependencies":{"a":"^4.0.2"}},
+"node_modules/gone/node_modules/a":{"version":"1.0.0","extraneous":true},
+"node_modules/gone/node_modules/b":{"version":"1.0.0","extraneous":true,"dependencies":{"a":"^1.0.0"}}}}
+"#;
+    let packages = Lockfile::parse(lockfile).unwrap().packages.unwrap();
+
+    let written = format_yarn_lock(
+        Path::new("/project"),
+        &packages,
+        &Packages::new(),
+        &BTreeSet::new(),
+        false,
+        &OverriddenEdges::new(),
+    );
+
+    let entries: Vec<&str> = written.split("\n\n").skip(1).map(str::trim).collect();
+    assert_eq!(
+        entries,
+        [
+            "a@^1.0.0, a@^4.0.0, a@^4.0.2:\n  version \"4.0.0\"",
+            "b@^5.0.0:\n  version \"5.0.0\"\n  dependencies:\n    a \"^4.0.2\"",
+        ]
+    );
+}

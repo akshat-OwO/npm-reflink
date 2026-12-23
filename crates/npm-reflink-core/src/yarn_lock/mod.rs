@@ -15,7 +15,10 @@ use self::{
     root_entry::root_entry,
 };
 use crate::{
-    eligibility::{InstallCommand, InstallStrategy, Plan, build_lockfile_graph, normalize_relpath},
+    eligibility::{
+        InstallCommand, InstallStrategy, Plan, build_lockfile_graph, normalize_relpath,
+        parent_resolve_dir,
+    },
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, en_locale_cmp},
     lockfile::{Lockfile, LockfilePackage, ProjectManifests},
     overrides::OverriddenEdges,
@@ -134,13 +137,37 @@ fn incoming_specs<'a>(
             let spec = overridden
                 .get(&((*from).to_owned(), edge.name.to_owned()))
                 .map_or(edge.spec, String::as_str);
-            specs
-                .entry(locs[edge.to])
-                .or_default()
-                .push(Cow::Borrowed(spec));
+            if let Some(to) = below_known_packages(packages, locs[edge.to], edge.name) {
+                specs.entry(to).or_default().push(Cow::Borrowed(spec));
+            }
         }
     }
     specs
+}
+
+fn below_known_packages<'a>(
+    packages: &'a Packages<'a>,
+    nearest: &'a str,
+    name: &str,
+) -> Option<&'a str> {
+    let mut found = nearest;
+    let mut folder = parent_resolve_dir(found);
+    while !folder.is_empty() && !packages.contains_key(folder) {
+        found = loop {
+            if folder.is_empty() {
+                return None;
+            }
+            folder = parent_resolve_dir(folder);
+            let candidate = match folder {
+                "" => format!("node_modules/{name}"),
+                _ => format!("{folder}/node_modules/{name}"),
+            };
+            if let Some((loc, _)) = packages.get_key_value(candidate.as_str()) {
+                break loc;
+            }
+        };
+    }
+    Some(found)
 }
 
 fn breadth_first<'a>(packages: &'a Packages<'a>) -> Vec<&'a str> {
