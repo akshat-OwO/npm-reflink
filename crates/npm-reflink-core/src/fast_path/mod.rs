@@ -21,7 +21,8 @@ mod store_access;
 mod tests;
 
 pub(crate) use bundled::{
-    DiskBundledPkg, extract_shrinkwrap_pkg_meta, verify::discover_bundled_packages,
+    DiskBundledPkg, extract_shrinkwrap_pkg_meta, is_truthy_meta_value,
+    verify::discover_bundled_packages,
 };
 pub use git::{
     GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,

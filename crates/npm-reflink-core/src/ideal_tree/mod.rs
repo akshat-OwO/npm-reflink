@@ -1,3 +1,4 @@
+mod depth_flags;
 mod flags;
 use std::{
     borrow::Cow,
@@ -5,14 +6,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-pub(crate) use flags::{DepFlags, calc_dep_flags};
+pub(crate) use flags::{DepFlags, FlagGraph, FlagWalk, LazyFlagGraph};
 
 use crate::{
     eligibility::{
         LockfileGraph, MissingDependency, RawEdge, edge_specs, is_top_node, normalize_relpath,
         parent_resolve_dir, resolve_link_target, resolve_raw_dep_location,
     },
-    extraneous::PeerOptionalRule,
     lockfile::{BundleDependencies, LockfilePackage},
     npm_semver::plainly_satisfies,
     overrides::registry_spec_valid,

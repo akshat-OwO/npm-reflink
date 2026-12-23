@@ -124,6 +124,8 @@ pub struct Plan {
     #[serde(skip)]
     pub lockfile_save: Option<Box<LockfileSave>>,
     #[serde(skip)]
+    pub(crate) saves_lockfile: bool,
+    #[serde(skip)]
     pub noop_lockfile_save: Option<Box<LockfileSave>>,
     #[serde(skip)]
     pub has_unnormalized_bins: bool,
@@ -140,7 +142,7 @@ pub struct Plan {
     #[serde(skip)]
     pub(crate) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
     #[serde(skip)]
-    pub(crate) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    pub(crate) recomputed: RecomputedFields,
     #[serde(skip)]
     pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
@@ -196,6 +198,7 @@ pub(crate) enum LockfileSaveReason {
     ExtraneousPrune,
     NormalizedBin,
     TopEntry,
+    Recomputed,
     #[default]
     FormatMismatch,
 }
@@ -207,6 +210,16 @@ pub struct LockfileSave {
     pub contents: String,
     #[serde(skip)]
     pub(crate) reason: LockfileSaveReason,
+}
+
+impl LockfileSave {
+    pub(in crate::eligibility) fn of_recomputed() -> Self {
+        Self {
+            file: "package-lock.json".to_owned(),
+            contents: String::new(),
+            reason: LockfileSaveReason::Recomputed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +249,56 @@ impl Plan {
     }
 
     pub fn in_place_lockfile_save(
+        &self,
+        lockfile_raw: &str,
+        materialized: &BTreeSet<&str>,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<Option<LockfileSave>, String> {
+        let gyp = RecomputedFields {
+            gyp: self.recomputed.gyp.clone(),
+            ..RecomputedFields::default()
+        };
+        let save = self.in_place_bin_save(lockfile_raw, materialized, format)?;
+        if gyp.is_empty() || !self.saves_lockfile {
+            return Ok(save);
+        }
+        let base = save
+            .as_ref()
+            .map_or(lockfile_raw, |save| save.contents.as_str());
+        Ok(Some(LockfileSave {
+            contents: gyp.rewrite_lockfile(base, format)?,
+            ..save.unwrap_or_else(LockfileSave::of_recomputed)
+        }))
+    }
+
+    pub(crate) fn save_gyp_packages(
+        &mut self,
+        gyp: &BTreeSet<String>,
+        lockfile_raw: &str,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<(), String> {
+        let gyp = RecomputedFields {
+            gyp: gyp.clone(),
+            ..RecomputedFields::default()
+        };
+        if self.saves_lockfile && !gyp.is_empty() {
+            let mut save = self
+                .lockfile_save
+                .take()
+                .unwrap_or_else(|| Box::new(LockfileSave::of_recomputed()));
+            let base = if save.contents.is_empty() {
+                lockfile_raw
+            } else {
+                save.contents.as_str()
+            };
+            save.contents = gyp.rewrite_lockfile(base, format)?;
+            self.lockfile_save = Some(save);
+        }
+        self.recomputed.gyp = gyp.gyp;
+        Ok(())
+    }
+
+    fn in_place_bin_save(
         &self,
         lockfile_raw: &str,
         materialized: &BTreeSet<&str>,

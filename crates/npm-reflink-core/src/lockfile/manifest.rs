@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BinField, BundleDependencies, DependencyMap, EnginesField, FundingSources, LockfileError,
+    BinField, BundleDependencies, DependencyMap, EnginesField, FundingField, LockfileError,
     OrderedJson, PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, normalize_bin_field,
     workspaces::discover_workspace_dirs,
 };
@@ -49,7 +49,7 @@ pub struct Manifest<'a> {
     pub peer_dependencies_meta: BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
 
     #[serde(default, skip_serializing)]
-    pub funding: FundingSources,
+    pub funding: FundingField,
 
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,

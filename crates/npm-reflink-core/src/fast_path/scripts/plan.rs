@@ -44,6 +44,7 @@ pub(crate) fn resolve_plan_scripts(
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
     let mut mutable_paths: BTreeSet<String> = BTreeSet::new();
+    let mut gyp: BTreeSet<String> = BTreeSet::new();
 
     let mut entry_by_path: BTreeMap<&str, &StoreEntry> = BTreeMap::new();
     for node in &plan.nodes {
@@ -78,8 +79,11 @@ pub(crate) fn resolve_plan_scripts(
                         })?;
                 let entry_dir = entry.path();
                 let has_binding_gyp = entry_dir.join("binding.gyp").is_file();
-                if !node.mutable && !has_binding_gyp {
-                    continue;
+                if !node.mutable {
+                    if !has_binding_gyp {
+                        continue;
+                    }
+                    gyp.insert(node.path.clone());
                 }
 
                 let listed = read_pkg_install_scripts(
@@ -164,6 +168,9 @@ pub(crate) fn resolve_plan_scripts(
                 let events = read_pkg_install_scripts(&pkg_dir, false);
                 if events.is_empty() {
                     continue;
+                }
+                if !node.mutable {
+                    gyp.insert(node.path.clone());
                 }
                 let script_pkg = script_package_for_node(node, true);
                 match policy.decide(&script_pkg) {
@@ -255,6 +262,7 @@ pub(crate) fn resolve_plan_scripts(
         bin_phases,
         unreviewed_scripts,
         mutable_paths,
+        gyp,
         planned_bins,
     }))
 }

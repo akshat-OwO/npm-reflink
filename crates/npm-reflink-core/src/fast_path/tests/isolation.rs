@@ -333,7 +333,8 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         materialize_bin_edits: BTreeMap::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
-        recomputed_flags: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
     };

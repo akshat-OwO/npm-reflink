@@ -99,9 +99,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                     let normalize = matches!(node.kind, PlannedNodeKind::Bundled { .. })
                         || bin_mode.normalizes(plan, node);
                     apply_hidden_entry_bin(obj, &node.bins, normalize);
-                    if let Some(flags) = plan.recomputed_flags.get(&node.path) {
-                        flags.write_json(obj);
-                    }
+                    plan.recomputed.apply(&node.path, obj);
                 }
                 packages.insert(node.path.clone(), entry);
             }
@@ -116,19 +114,20 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         )?;
         if let Some(obj) = entry.as_object_mut() {
             obj.insert("inBundle".to_owned(), Value::Bool(true));
-            if let Some(flags) = plan.recomputed_flags.get(&node.path) {
-                flags.write_json(obj);
-            }
+            plan.recomputed.apply(&node.path, obj);
         }
         packages.insert(node.path.clone(), entry);
     }
 
     for loc in &plan.orphaned_extraneous {
-        let entry = copy_source_entry_preserving_or_normalizing_bin(
+        let mut entry = copy_source_entry_preserving_or_normalizing_bin(
             source_packages,
             loc,
             plan.node_constructor_normalizes_bin,
         )?;
+        if let Some(obj) = entry.as_object_mut() {
+            plan.recomputed.apply(loc, obj);
+        }
         packages.insert(loc.clone(), entry);
     }
 
@@ -168,8 +167,8 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                 plan.node_constructor_normalizes_bin,
             )?,
         };
-        if let (Some(flags), Some(obj)) = (plan.recomputed_flags.get(loc), entry.as_object_mut()) {
-            flags.write_json(obj);
+        if let Some(obj) = entry.as_object_mut() {
+            plan.recomputed.apply(loc, obj);
         }
         packages.insert(loc.clone(), entry);
     }
@@ -177,9 +176,11 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = Map::new();
-    if let Some(name) = source_obj
-        .get("name")
-        .and_then(Value::as_str)
+    if let Some(name) = plan
+        .recomputed
+        .root_name
+        .as_deref()
+        .or_else(|| source_obj.get("name").and_then(Value::as_str))
         .or(manifests.root.name.as_deref())
     {
         root.insert("name".to_owned(), Value::String(name.to_owned()));
@@ -188,6 +189,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         .get("version")
         .and_then(Value::as_str)
         .or(manifests.root.version.as_deref())
+        .filter(|version| !version.is_empty())
     {
         root.insert("version".to_owned(), Value::String(version.to_owned()));
     }
@@ -294,6 +296,7 @@ fn format_linked_hidden_lockfile(
                     .ok_or_else(|| HiddenLockfileError::MissingSourceEntry {
                         key: src_key.to_owned(),
                     })?;
+                let src_obj = plan.recomputed.applied(src_key, src_obj);
                 let mut entry = Map::new();
                 let install_script = linked.store_install_script.get(&node.path).copied();
                 for &key in LINKED_STORE_PKG_KEYS {

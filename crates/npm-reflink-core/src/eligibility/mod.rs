@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod dep_flags;
 mod dev_engines;
+mod edge_order;
 mod engines;
 mod evaluate;
 mod funding;
@@ -17,6 +18,7 @@ mod plan;
 mod platform;
 mod project_dir;
 mod reason;
+mod recompute;
 mod registry;
 
 #[cfg(test)]
@@ -35,6 +37,7 @@ use cli::*;
 pub use config::*;
 use dep_flags::*;
 use dev_engines::*;
+use edge_order::*;
 use engines::*;
 use evaluate::*;
 pub(crate) use evaluate::{UnpackSkips, counted_as_bundled};
@@ -76,6 +79,8 @@ pub(crate) use project_dir::{
 };
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};
+pub(crate) use recompute::RecomputedFields;
+use recompute::*;
 pub(crate) use registry::dist_tarball_fetch_url;
 use registry::*;
 use serde::{Deserialize, Serialize};

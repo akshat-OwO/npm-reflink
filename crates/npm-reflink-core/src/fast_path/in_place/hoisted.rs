@@ -310,6 +310,7 @@ pub(crate) fn publish_in_place(
             changed: delta.changed.iter().cloned().collect(),
             changed_then_removed: delta.changed_then_removed.iter().cloned().collect(),
             removed: delta.counted_removed().cloned().collect(),
+            gyp: full.recomputed.gyp.iter().cloned().collect(),
         });
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());

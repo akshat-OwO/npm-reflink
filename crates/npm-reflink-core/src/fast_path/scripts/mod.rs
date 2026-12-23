@@ -217,7 +217,7 @@ pub(crate) fn script_package_for_node(
     let (resolved, is_workspace) = match &node.kind {
         PlannedNodeKind::Package { resolved, .. } => (resolved.as_deref(), false),
         PlannedNodeKind::Git { resolved, .. } => (Some(resolved.as_str()), false),
-        PlannedNodeKind::Bundled { resolved, .. } => (resolved.as_deref(), false),
+        PlannedNodeKind::Bundled { .. } => (None, false),
         PlannedNodeKind::Link { .. } => (None, true),
     };
     ScriptPackage {
@@ -237,6 +237,7 @@ pub(crate) struct ResolvedPlanScripts {
     pub(crate) bin_phases: Vec<BinPhase>,
     pub(crate) unreviewed_scripts: Vec<UnreviewedScript>,
     pub(crate) mutable_paths: BTreeSet<String>,
+    pub(crate) gyp: BTreeSet<String>,
     pub(crate) planned_bins: Vec<PlannedBinLink>,
 }
 
