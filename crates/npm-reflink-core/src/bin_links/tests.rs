@@ -5,7 +5,7 @@ use npm_reflink_testing::TempDir;
 use super::*;
 use crate::eligibility::{InstallCommand, InstallStrategy, Platform};
 
-fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
+pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
     Plan {
         command: InstallCommand::Ci,
         lockfile_version: 3,
@@ -339,7 +339,7 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
     roots.insert("node_modules".to_owned(), staged_nm.clone());
 
     let umask = Umask::new(0o027);
-    let err = materialize_bin_links(tmp.path(), &evil_plan, &roots, umask, 1).unwrap_err();
+    let err = materialize_bin_links(tmp.path(), &evil_plan, &roots, &[], umask, 1).unwrap_err();
     assert!(matches!(err, BinLinksError::UnsafeTarget { .. }), "{err}");
 
     let good_dir = staged_nm.join("good");
@@ -371,7 +371,7 @@ fn materialize_rejects_symlink_escaping_package_and_fixes_crlf_hashbang() {
         optional_set: Vec::new(),
         bins: good_bins,
     }]);
-    materialize_bin_links(tmp.path(), &good_plan, &roots, umask, 1).unwrap();
+    materialize_bin_links(tmp.path(), &good_plan, &roots, &[], umask, 1).unwrap();
 
     let content = fs::read(&cli_path).unwrap();
     assert_eq!(content, b"#!/usr/bin/env node\nconsole.log('ok')\r\n");
@@ -437,7 +437,15 @@ fn materialize_links_every_store_consumer_of_a_shared_bin_in_parallel() {
     let mut roots = BTreeMap::new();
     roots.insert("node_modules".to_owned(), staged_nm.clone());
 
-    materialize_bin_links(tmp.path(), &make_plan(nodes), &roots, Umask::new(0o022), 4).unwrap();
+    materialize_bin_links(
+        tmp.path(),
+        &make_plan(nodes),
+        &roots,
+        &[],
+        Umask::new(0o022),
+        4,
+    )
+    .unwrap();
 
     for consumer in &consumers {
         let bin_dir = staged_nm.join(format!(".store/{consumer}/node_modules/.bin"));
@@ -463,4 +471,239 @@ fn materialize_links_every_store_consumer_of_a_shared_bin_in_parallel() {
         fs::metadata(&cli_path).unwrap().permissions().mode() & 0o777,
         0o755
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_link_symlink_bins_follow_target_and_registry_and_store_links_stay_confined() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let external = tmp.path().join("external");
+    let ws_a = project.join("packages/a");
+    let ws_b = project.join("packages/b");
+    let staged_nm = project.join("node_modules.tmp");
+    let reg_pkg = staged_nm.join("reg");
+    let store_pkg = staged_nm.join(".store/s@1/node_modules/s");
+    for dir in [&ws_a, &ws_b, &external, &reg_pkg, &store_pkg] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let tool_in_project = project.join("tool.js");
+    fs::write(
+        &tool_in_project,
+        b"#!/usr/bin/env node\r\nconsole.log('in')\r\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool_in_project, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let tool_outside = external.join("ext.js");
+    fs::write(
+        &tool_outside,
+        b"#!/usr/bin/env node\r\nconsole.log('out')\r\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool_outside, fs::Permissions::from_mode(0o644)).unwrap();
+
+    symlink("../../tool.js", ws_a.join("cli.js")).unwrap();
+    symlink("../../tool.js", ws_b.join("alias.js")).unwrap();
+    symlink(&tool_outside, ws_a.join("ext.js")).unwrap();
+    symlink(&tool_in_project, reg_pkg.join("escape.js")).unwrap();
+    symlink(&tool_in_project, store_pkg.join("escape.js")).unwrap();
+
+    let reg_real = reg_pkg.join("real.js");
+    fs::write(&reg_real, b"#!/usr/bin/env node\r\nconsole.log('reg')\r\n").unwrap();
+    fs::set_permissions(&reg_real, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink("real.js", reg_pkg.join("a-alias.js")).unwrap();
+
+    let link_node = |node_path: &str, target: &str, bins: &[(&str, &str)]| PlannedNode {
+        path: node_path.to_owned(),
+        name: node_path.rsplit('/').next().unwrap().to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Link {
+            link_target: target.to_owned(),
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins: bins
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    };
+    let mut plan = make_plan(vec![
+        link_node(
+            "node_modules/a",
+            "packages/a",
+            &[("a", "cli.js"), ("ext", "ext.js")],
+        ),
+        link_node("node_modules/b", "packages/b", &[("b", "alias.js")]),
+        PlannedNode {
+            path: "node_modules/reg".to_owned(),
+            name: "reg".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            kind: PlannedNodeKind::Package {
+                integrity: "sha512-r".to_owned(),
+                resolved: Some("https://registry.npmjs.org/reg/-/reg-1.0.0.tgz".to_owned()),
+                derived: None,
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: false,
+            dev: false,
+            peer: false,
+            dev_optional: false,
+            optional_set: Vec::new(),
+            bins: BTreeMap::from([
+                ("aaa-alias".to_owned(), "a-alias.js".to_owned()),
+                ("zzz-real".to_owned(), "real.js".to_owned()),
+            ]),
+        },
+    ]);
+    let mut roots = BTreeMap::new();
+    roots.insert("node_modules".to_owned(), staged_nm.clone());
+    let umask = Umask::new(0o022);
+
+    materialize_bin_links(&project, &plan, &roots, &[], umask, 2).unwrap();
+
+    for (name, target) in [
+        ("a", "../a/cli.js"),
+        ("ext", "../a/ext.js"),
+        ("b", "../b/alias.js"),
+        ("aaa-alias", "../reg/a-alias.js"),
+        ("zzz-real", "../reg/real.js"),
+    ] {
+        assert_eq!(
+            fs::read_link(staged_nm.join(".bin").join(name)).unwrap(),
+            PathBuf::from(target)
+        );
+    }
+    assert_eq!(
+        fs::read_link(ws_a.join("cli.js")).unwrap(),
+        PathBuf::from("../../tool.js")
+    );
+    assert_eq!(
+        fs::read_link(ws_b.join("alias.js")).unwrap(),
+        PathBuf::from("../../tool.js")
+    );
+    assert_eq!(fs::read_link(ws_a.join("ext.js")).unwrap(), tool_outside);
+    assert_eq!(
+        fs::read_link(reg_pkg.join("a-alias.js")).unwrap(),
+        PathBuf::from("real.js")
+    );
+    for (file, expected) in [
+        (
+            &tool_in_project,
+            &b"#!/usr/bin/env node\nconsole.log('in')\r\n"[..],
+        ),
+        (
+            &tool_outside,
+            &b"#!/usr/bin/env node\nconsole.log('out')\r\n"[..],
+        ),
+        (
+            &reg_real,
+            &b"#!/usr/bin/env node\nconsole.log('reg')\r\n"[..],
+        ),
+    ] {
+        assert_eq!(fs::read(file).unwrap(), expected);
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    let nm_live = project.join("node_modules");
+    fs::create_dir_all(&nm_live).unwrap();
+    symlink("../packages/a", nm_live.join("a")).unwrap();
+    fs::write(
+        &tool_in_project,
+        b"#!/usr/bin/env node\r\nconsole.log('re')\r\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool_in_project, fs::Permissions::from_mode(0o644)).unwrap();
+    let ws_bin = PlannedBinLink {
+        link_rel_path: "node_modules/.bin/a".to_owned(),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: "../a/cli.js".to_owned(),
+        node_path: "node_modules/a".to_owned(),
+        target_rel_in_pkg: "cli.js".to_owned(),
+        workspace_target: Some("packages/a".to_owned()),
+        store_target: None,
+    };
+    assert_eq!(
+        bins_to_relink(&project, std::slice::from_ref(&ws_bin))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        relink_bins(&project, std::slice::from_ref(&ws_bin), umask).unwrap(),
+        1
+    );
+    assert_eq!(
+        fs::read_link(ws_a.join("cli.js")).unwrap(),
+        PathBuf::from("../../tool.js")
+    );
+    assert_eq!(
+        fs::read(&tool_in_project).unwrap(),
+        b"#!/usr/bin/env node\nconsole.log('re')\r\n"
+    );
+    assert_eq!(
+        fs::metadata(&tool_in_project).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    fs::write(
+        &tool_in_project,
+        b"#!/usr/bin/env node\r\nconsole.log('fx')\r\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool_in_project, fs::Permissions::from_mode(0o644)).unwrap();
+    fix_bin_targets(&project, std::slice::from_ref(&ws_bin), umask).unwrap();
+    assert_eq!(
+        fs::read_link(ws_a.join("cli.js")).unwrap(),
+        PathBuf::from("../../tool.js")
+    );
+    assert_eq!(
+        fs::read(&tool_in_project).unwrap(),
+        b"#!/usr/bin/env node\nconsole.log('fx')\r\n"
+    );
+
+    plan.nodes = vec![link_node(
+        "node_modules/s",
+        "node_modules/.store/s@1/node_modules/s",
+        &[("s", "escape.js")],
+    )];
+    let store_err = materialize_bin_links(&project, &plan, &roots, &[], umask, 1).unwrap_err();
+    assert!(
+        matches!(store_err, BinLinksError::UnsafeTarget { .. }),
+        "{store_err}"
+    );
+
+    let store_bin = PlannedBinLink {
+        link_rel_path: "node_modules/.bin/s".to_owned(),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: "../s/escape.js".to_owned(),
+        node_path: "node_modules/s".to_owned(),
+        target_rel_in_pkg: "escape.js".to_owned(),
+        workspace_target: None,
+        store_target: Some("node_modules/.store/s@1/node_modules/s".to_owned()),
+    };
+    let live_store_pkg = nm_live.join(".store/s@1/node_modules/s");
+    fs::create_dir_all(&live_store_pkg).unwrap();
+    symlink(&tool_in_project, live_store_pkg.join("escape.js")).unwrap();
+    assert!(matches!(
+        bins_to_relink(&project, std::slice::from_ref(&store_bin)),
+        Err(BinLinksError::UnsafeTarget { .. })
+    ));
+    assert!(matches!(
+        fix_bin_targets(&project, std::slice::from_ref(&store_bin), umask),
+        Err(BinLinksError::UnsafeTarget { .. })
+    ));
 }
