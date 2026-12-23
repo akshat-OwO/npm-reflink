@@ -102,6 +102,9 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                     let normalize = matches!(node.kind, PlannedNodeKind::Bundled { .. })
                         || bin_mode.normalizes(plan, node);
                     apply_hidden_entry_bin(obj, &node.bins, normalize);
+                    if plan.unpack_skips.missing_bundlers.contains(&node.path) {
+                        obj.insert("inBundle".to_owned(), Value::Bool(true));
+                    }
                     plan.recomputed.apply(&node.path, obj);
                 }
                 packages.insert(node.path.clone(), entry);

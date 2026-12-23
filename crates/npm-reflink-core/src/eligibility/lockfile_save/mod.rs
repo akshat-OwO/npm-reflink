@@ -47,7 +47,7 @@ pub(super) fn outdated_format(
     pruned: &BTreeSet<&str>,
 ) -> Option<OutdatedFormat> {
     let saved = match configured {
-        Some(text) => match u32::try_from(parse_leading_int(text)?).ok()? {
+        Some(text) => match text.parse::<u32>().ok()? {
             saved if saved == version || saved == 3 => saved,
             _ => {
                 return Some(OutdatedFormat::LeftToNpm(format!(
@@ -82,8 +82,8 @@ pub(super) fn outdated_format(
     ))
 }
 
-pub(super) fn is_refused_lockfile_version(configured: &str) -> bool {
-    !matches!(parse_leading_int(configured), Some(1..=3))
+pub(super) fn is_invalid_lockfile_version(configured: &str) -> bool {
+    !matches!(configured, "1" | "2" | "3")
 }
 
 pub(super) struct SaveInputs<'s> {

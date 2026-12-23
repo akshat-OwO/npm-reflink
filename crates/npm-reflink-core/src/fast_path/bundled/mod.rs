@@ -116,13 +116,18 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             bundled.len()
         ));
     }
-    let (missing, installed): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.nodes)
+    let (left_out, installed): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.nodes)
         .into_iter()
         .partition(|node| missing.contains(&node.path) && !node.has_bundle_dependencies);
-    let missing: Vec<String> = missing.into_iter().map(|node| node.path).collect();
+    let bundlers = installed
+        .iter()
+        .filter(|node| missing.contains(&node.path))
+        .map(|node| node.path.clone());
+    plan.unpack_skips.missing_bundlers.extend(bundlers);
+    let left_out: Vec<String> = left_out.into_iter().map(|node| node.path).collect();
     plan.nodes = installed;
-    plan.skipped_parent_dirs.extend(missing.iter().cloned());
-    plan.missing_from_bundles.extend(missing);
+    plan.skipped_parent_dirs.extend(left_out.iter().cloned());
+    plan.missing_from_bundles.extend(left_out);
     plan.nodes.extend(bundled);
     plan.nodes.sort_by(|a, b| {
         node_modules_depth(&a.path)

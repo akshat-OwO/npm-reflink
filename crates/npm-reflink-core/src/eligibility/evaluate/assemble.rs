@@ -136,10 +136,10 @@ pub(super) fn assemble(
     if let Some(version) = effective
         .lockfile_version
         .as_deref()
-        .filter(|version| is_refused_lockfile_version(version))
+        .filter(|version| is_invalid_lockfile_version(version))
     {
         sink.report(IneligibleReason::LockfileFormatMismatch {
-            detail: format!("npm refuses `lockfile-version={version}`"),
+            detail: format!("npm doesn't accept `lockfile-version={version}`"),
         })?;
     }
     let outdated_format = if saves_lockfile && !resolved_by_npm {

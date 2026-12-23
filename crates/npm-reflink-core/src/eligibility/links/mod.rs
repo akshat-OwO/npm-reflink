@@ -126,39 +126,11 @@ fn validate_non_workspace_link<'e>(
     let Some(cwd) = cwd else {
         return Err(reject());
     };
-    let Ok(canon_root) = std::fs::canonicalize(cwd) else {
+    let Some((manifest_path, raw_manifest)) = read_local_manifest(cwd, target) else {
         return Err(reject());
     };
-    let mut cur = cwd.to_path_buf();
-    for seg in target.split('/') {
-        cur.push(seg);
-        let Ok(canon_seg) = std::fs::canonicalize(&cur) else {
-            return Err(reject());
-        };
-        if !canon_seg.starts_with(&canon_root) {
-            return Err(reject());
-        }
-    }
-    let Ok(canon_target) = std::fs::canonicalize(&cur) else {
-        return Err(reject());
-    };
-    let Ok(target_meta) = std::fs::metadata(&cur) else {
-        return Err(reject());
-    };
-    if !target_meta.is_dir() {
-        return Err(reject());
-    }
-
-    let manifest_path = cur.join("package.json");
-    let Ok(canon_manifest) = std::fs::canonicalize(&manifest_path) else {
-        return Err(reject());
-    };
-    if !canon_manifest.starts_with(&canon_root)
-        || !std::fs::metadata(&manifest_path).is_ok_and(|m| m.is_file())
-    {
-        return Err(reject());
-    }
-    let Ok(raw_manifest) = std::fs::read_to_string(&manifest_path) else {
+    let folder = cwd.join(target);
+    let Ok(canon_target) = fs::canonicalize(&folder) else {
         return Err(reject());
     };
     let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
@@ -275,7 +247,7 @@ fn validate_non_workspace_link<'e>(
         let has_manifest_script = crate::lockfile::INSTALL_LIFECYCLE_SCRIPT_EVENTS
             .iter()
             .any(|ev| target_manifest.scripts.contains_key(*ev));
-        let has_gyp = cur.join("binding.gyp").is_file()
+        let has_gyp = folder.join("binding.gyp").is_file()
             && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
         if target_entry.has_install_script || has_manifest_script || has_gyp {
             return Err(reject());
@@ -419,3 +391,24 @@ pub(super) fn check_links<'a>(
 
 mod target_sync;
 pub(super) use target_sync::*;
+
+pub(super) fn read_local_manifest(cwd: &Path, folder: &str) -> Option<(PathBuf, String)> {
+    let canon_root = fs::canonicalize(cwd).ok()?;
+    let is_inside = |path: &Path| fs::canonicalize(path).is_ok_and(|p| p.starts_with(&canon_root));
+    let mut path = cwd.to_path_buf();
+    for segment in folder.split('/') {
+        path.push(segment);
+        if !is_inside(&path) {
+            return None;
+        }
+    }
+    if !path.is_dir() {
+        return None;
+    }
+    path.push("package.json");
+    if !is_inside(&path) || !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    Some((path, raw))
+}

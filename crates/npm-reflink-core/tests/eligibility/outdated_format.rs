@@ -55,7 +55,7 @@ impl Project {
             for argv in [&["install"][..], &["install", "--no-save"], &["ci"]] {
                 let decision = eval_with_npm(self.dir.path(), npm, argv);
                 assert!(
-                    matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains(&format!("npm refuses `lockfile-version={version}`"))),
+                    matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains(&format!("npm doesn't accept `lockfile-version={version}`"))),
                     "npm {npm} {argv:?}: {decision:?}"
                 );
             }
@@ -169,8 +169,8 @@ fn npm_install_leaves_a_lockfile_with_a_rebuilt_legacy_tree_to_npm() {
 }
 
 #[test]
-fn npm_refuses_an_invalid_lockfile_version() {
-    for version in ["latest", "4", "0", "-3"] {
+fn an_invalid_lockfile_version_is_left_to_npm() {
+    for version in ["latest", "4", "0", "-3", "3x", "03", "2.5"] {
         Project::with_a(3, unchanged)
             .npmrc(&format!("lockfile-version={version}\n"))
             .assert_refused(version);
@@ -182,12 +182,7 @@ fn npm_install_keeps_the_fast_path_for_a_format_npm_writes() {
     for version in [2, 3] {
         Project::with_a(version, unchanged).assert_stays();
         Project::new(version, json!({}), unchanged).assert_stays();
-        for npmrc in [
-            version.to_string(),
-            format!("0{version}"),
-            format!("{version}.5"),
-            "null".to_owned(),
-        ] {
+        for npmrc in [version.to_string(), "null".to_owned()] {
             Project::with_a(version, unchanged)
                 .npmrc(&format!("lockfile-version={npmrc}\n"))
                 .assert_stays();
