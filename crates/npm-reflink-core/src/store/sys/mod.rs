@@ -1,8 +1,18 @@
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod other;
+#[cfg(unix)]
 mod unix;
+#[cfg(target_os = "linux")]
+pub(super) use linux::{boot_id, created_at, sync_filesystem_of};
 #[cfg(target_os = "macos")]
-pub(super) use macos::verify_no_directory_acl;
+pub(super) use macos::{boot_id, created_at, sync_filesystem_of, verify_no_directory_acl};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) use other::{boot_id, created_at, sync_filesystem_of};
+#[cfg(unix)]
 pub(super) use unix::effective_uid;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(super) use unix::verify_no_directory_acl;

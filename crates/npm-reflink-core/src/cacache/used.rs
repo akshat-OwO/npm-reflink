@@ -8,8 +8,10 @@ use super::{
 use crate::{
     integrity_lookup::Sha1Digest,
     pause,
-    store::{EntryKey, Use},
+    store::{EntryKey, SyncRound, Use},
 };
+
+const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedEntries {
@@ -27,12 +29,15 @@ pub struct CheckWait {
 pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError> {
     let pending = PendingChecks::of(store.root());
     let mut failure = None;
-    while !pending.installs().is_empty() {
+    let mut can_sync = true;
+    let owes_work =
+        |can_sync| !pending.installs().is_empty() || can_sync && store.has_unsynced_entries();
+    while owes_work(can_sync) {
         let Some(lock) = store.try_check_lock() else {
             break;
         };
         let watching = store.watch_for_deletion();
-        let checked = work_off(store, &pending, wait, &mut failure);
+        let checked = work_off(store, &pending, wait, &mut failure, &mut can_sync);
         let is_being_deleted = store.is_being_deleted();
         drop(watching);
         drop(lock);
@@ -52,29 +57,38 @@ fn work_off(
     pending: &PendingChecks,
     wait: CheckWait,
     failure: &mut Option<StoreError>,
+    can_sync: &mut bool,
 ) -> io::Result<()> {
     let merge = || pending.merge(|key| store.has_entry(key), wait.is_running);
     store.make_record_folders()?;
     pending.resume();
     merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
-    while !pending.installs().is_empty() {
+    while !pending.installs().is_empty() || *can_sync && store.has_unsynced_entries() {
         quiet.borrow_mut().wait()?;
         store.ensure_not_being_deleted()?;
         merge()?;
-        let Some(list) = pending.claim_merged()? else {
-            return Ok(());
-        };
+        let list = pending.claim_merged()?;
         let giving_way = Rc::clone(&quiet);
         let pausing = pause::at_points(move || giving_way.borrow_mut().give_way());
         let filed = store.file_new_records();
-        if filed.is_ok() {
-            check_list(store, &list, failure);
+        if filed.is_ok()
+            && let Some(list) = &list
+        {
+            check_list(store, list, failure);
         }
-        drop(pausing);
         store.ensure_not_being_deleted()?;
         filed?;
-        pending.settle()?;
+        if list.is_some() {
+            pending.settle()?;
+        }
+        let synced = store.sync_new_entries();
+        drop(pausing);
+        match synced? {
+            SyncRound::Done => {}
+            SyncRound::StoreInUse => std::thread::sleep(LOOK_AT_THE_LOCK_EVERY),
+            SyncRound::CannotLock => *can_sync = false,
+        }
     }
     Ok(())
 }
@@ -145,7 +159,8 @@ impl Store {
 impl CacacheBridge {
     pub fn take_used(&self) -> Option<UsedEntries> {
         let entries = self.store().take_used();
-        (!entries.is_empty()).then(|| UsedEntries {
+        let has_published = self.store().take_published();
+        (has_published || !entries.is_empty()).then(|| UsedEntries {
             store_root: self.store().root().to_path_buf(),
             cacache_dir: self.cacache_dir().to_path_buf(),
             entries,

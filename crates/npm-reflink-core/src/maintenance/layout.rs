@@ -117,7 +117,7 @@ fn scan_entries_dir(
                 }
                 continue;
             }
-            let Some(integrity) = integrity_from_hex(shard_name, name) else {
+            let Some(integrity) = Integrity::from_hex(shard_name, name) else {
                 continue;
             };
             let meta = match fs::symlink_metadata(&path) {
@@ -158,7 +158,7 @@ fn scan_records_dir(
                 layout.staging.extend(staging_dir(path)?);
             } else if let Some((rest, ENTRY_RECORD_EXTENSION)) = name.split_once('.')
                 && is_lower_hex(shard_name, SHARD_LEN)
-                && let Some(integrity) = integrity_from_hex(shard_name, rest)
+                && let Some(integrity) = Integrity::from_hex(shard_name, rest)
             {
                 layout.records.push(EntryRecordFile {
                     path,
@@ -206,7 +206,7 @@ fn scan_packument_dir(packument_dir: &Path, layout: &mut Layout) -> Result<(), M
                 }
                 continue;
             }
-            if integrity_from_hex(shard_name, name).is_none() {
+            if Integrity::from_hex(shard_name, name).is_none() {
                 continue;
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -276,27 +276,6 @@ fn sorted_children(dir: &Path) -> Result<Vec<(OsString, PathBuf, fs::FileType)>,
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn integrity_from_hex(shard: &str, rest: &str) -> Option<Integrity> {
-    if !is_lower_hex(rest, SHA512_HEX_LEN - SHARD_LEN) {
-        return None;
-    }
-    let hex: Vec<u8> = shard.bytes().chain(rest.bytes()).collect();
-    let mut digest = [0u8; SHA512_HEX_LEN / 2];
-    let (pairs, _) = hex.as_chunks::<2>();
-    for (slot, [hi, lo]) in digest.iter_mut().zip(pairs) {
-        *slot = (hex_value(*hi)? << 4) | hex_value(*lo)?;
-    }
-    Some(Integrity::from_sha512_bytes(digest))
-}
-
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(unix)]

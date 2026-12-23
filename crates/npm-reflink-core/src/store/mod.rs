@@ -102,6 +102,7 @@ pub struct Store {
     git_memo_integrities: Arc<OnceLock<BTreeSet<Integrity>>>,
     checks: Arc<Checks>,
     deletion: Arc<DeletionWatch>,
+    sync: Arc<SyncState>,
     pub(crate) marked_in_use: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
@@ -129,6 +130,7 @@ impl Store {
             git_memo_integrities: Arc::default(),
             checks: Arc::default(),
             deletion: Arc::default(),
+            sync: Arc::default(),
             marked_in_use: Arc::default(),
             held_read_lock: Arc::default(),
         }
@@ -189,7 +191,6 @@ impl Store {
     }
 }
 
-#[cfg(unix)]
 #[allow(
     unsafe_code,
     reason = "platform FFI for store ownership and ACL checks"
@@ -228,6 +229,11 @@ mod repair;
 use repair::Checks;
 pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, RepairNotice, package_id};
 
+mod sync;
+pub use sync::SYNC_DIR;
+pub(crate) use sync::SyncRound;
+use sync::SyncState;
+
 mod trash;
 pub use trash::TrashBatch;
 
@@ -253,3 +259,7 @@ mod repair_tests;
 #[cfg(unix)]
 #[cfg(test)]
 mod deletion_tests;
+
+#[cfg(unix)]
+#[cfg(test)]
+mod sync_tests;

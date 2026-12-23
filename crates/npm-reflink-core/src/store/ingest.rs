@@ -252,10 +252,15 @@ impl Store {
             }
         }
         crate::fault::point(phase.finalized());
+        self.mark_unsynced().map_err(|source| StoreError::Sync {
+            path: self.sync_dir(),
+            source,
+        })?;
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {
                 guard.disarm();
+                self.note_published();
                 if kind == EntryKind::ReadOnly {
                     ensure_dir_read_only(&final_path, *integrity)?;
                 }
