@@ -48,6 +48,23 @@ impl Setup {
     }
 }
 
+fn holding_a_file_open(cmd: &Command, file: &Path) -> Command {
+    let mut holding = Command::new("bash");
+    holding
+        .args(["-c", "file=$1; shift; exec \"$@\" 99<\"$file\"", "bash"])
+        .arg(file)
+        .arg(cmd.get_program())
+        .args(cmd.get_args())
+        .current_dir(cmd.get_current_dir().unwrap());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => holding.env(name, value),
+            None => holding.env_remove(name),
+        };
+    }
+    holding
+}
+
 fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
@@ -94,8 +111,7 @@ fn one_check_waits_after_many_installs_and_holds_nothing_of_npms() {
         let store = setup.store.path().to_path_buf();
         assert_ok(&setup.ci(&[]).output().unwrap(), "first npm ci");
         for _ in 0..3 {
-            let child = setup
-                .ci(&[])
+            let child = holding_a_file_open(&setup.ci(&[]), &setup.hook)
                 .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
                 .env(ENTRY_CHECK_IDLE_ENV, "600000")
                 .env("NPM_REFLINK_FAST_PATH", fast_path)
@@ -127,10 +143,11 @@ fn one_check_waits_after_many_installs_and_holds_nothing_of_npms() {
             waiting_checks(&store).len() == 1
         });
         #[cfg(target_os = "linux")]
-        for pid in waiting_checks(&store) {
-            let held = files_held_outside(&store, &pid);
-            assert!(held.is_empty(), "fast_path={fast_path}: {held:?}");
-        }
+        wait_until("the check to let go of what npm had open", || {
+            waiting_checks(&store)
+                .iter()
+                .all(|pid| files_held_outside(&store, pid).is_empty())
+        });
         npm_reflink_testing::remove_tree(&store).unwrap();
         fs::create_dir(&store).unwrap();
         wait_until("the check to end with its store", || {

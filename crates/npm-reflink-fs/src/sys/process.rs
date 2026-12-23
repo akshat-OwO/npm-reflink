@@ -30,3 +30,26 @@ pub(crate) fn close_on_exec(fd: u32) {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn close_on_exec(_fd: u32) {}
+
+#[cfg(unix)]
+pub(crate) fn close_inherited_files() {
+    const FIRST_AFTER_STDERR: i32 = 3;
+    let open: Vec<i32> = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|fd| fd.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd >= FIRST_AFTER_STDERR)
+        .collect();
+    for fd in open {
+        // SAFETY: `close(2)` takes an integer. The caller runs this before the process opens a file
+        // of its own, so no Rust value owns any of these descriptors. The one that listed them is
+        // already closed, and closing it again only fails with `EBADF`.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn close_inherited_files() {}

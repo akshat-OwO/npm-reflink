@@ -42,6 +42,10 @@ pub fn run_in_background() {
     sys::process::lower_priority();
 }
 
+pub fn close_inherited_files() {
+    sys::process::close_inherited_files();
+}
+
 pub fn keep_from_children(fd: u32) {
     sys::process::close_on_exec(fd);
 }
