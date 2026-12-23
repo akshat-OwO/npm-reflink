@@ -394,6 +394,10 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
         }
       }
     },
+    contains(paths) {
+      const dirs = candidates.map((entry) => `${entry.dir}${path.sep}`);
+      return [...paths].some((inner) => dirs.some((dir) => inner.startsWith(dir)));
+    },
     published: requests.published,
     report: requests.report,
   };

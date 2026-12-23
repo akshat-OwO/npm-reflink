@@ -349,6 +349,67 @@ fn a_build_is_read_before_a_failed_optional_dependency_is_removed() {
 }
 
 #[test]
+fn a_build_is_read_before_npm_removes_an_optional_package_below_it() {
+    if skip("a_build_is_read_before_npm_removes_an_optional_package_below_it") {
+        return;
+    }
+    let too_new = pkg(
+        "fixture-too-new",
+        "1.0.0",
+        json!({ "engines": { "node": ">=99" } }),
+        &[("index.js", b"module.exports = 1;\n", 0o644)],
+        json!({ "optional": true, "engines": { "node": ">=99" } }),
+    );
+    let plugin = pkg(
+        "fixture-plugin",
+        "1.0.0",
+        json!({ "dependencies": { "fixture-too-new": "^1.0.0" } }),
+        &[("index.js", b"module.exports = 1;\n", 0o644)],
+        json!({ "optional": true, "dependencies": { "fixture-too-new": "^1.0.0" } }),
+    );
+    let host = pkg(
+        "fixture-host",
+        "1.0.0",
+        json!({
+            "optionalDependencies": { "fixture-plugin": "^1.0.0" },
+            "scripts": { "postinstall": "node build.js" }
+        }),
+        &[(
+            "build.js",
+            b"require('node:fs').writeFileSync('built.txt', 'built');\n",
+            0o644,
+        )],
+        json!({
+            "hasInstallScript": true,
+            "optionalDependencies": { "fixture-plugin": "^1.0.0" }
+        }),
+    );
+    let env = Env::new(&[&too_new, &plugin, &host]);
+    let project = TempDir::new().unwrap();
+    let dir = project.path();
+    let below_host = "node_modules/fixture-host/node_modules";
+    let nested = json!({
+        format!("{below_host}/fixture-plugin"): env.lock_entry(&plugin),
+        format!("{below_host}/fixture-too-new"): env.lock_entry(&too_new),
+    });
+    env.write_project(dir, &[&host], &[&host], json!({ "lock": nested }));
+
+    let out = env
+        .quiet_npm_path_cmd(dir)
+        .env(STALL, "reading-project:1000")
+        .output()
+        .unwrap();
+    assert_installed(&out, "npm ci with an optional package for a newer Node.js");
+    assert!(dir.join("node_modules/fixture-host/built.txt").exists());
+    assert!(!dir.join(below_host).join("fixture-plugin").exists());
+    assert_eq!(
+        env.built_entries(),
+        1,
+        "the package changed during the save"
+    );
+}
+
+#[test]
 fn a_save_that_hangs_or_dies_changes_nothing_for_npm() {
     if skip("a_save_that_hangs_or_dies_changes_nothing_for_npm") {
         return;

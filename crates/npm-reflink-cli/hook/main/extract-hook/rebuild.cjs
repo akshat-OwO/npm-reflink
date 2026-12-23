@@ -148,13 +148,21 @@ async function buildsPublished(x) {
 
 function saveBuildsDuringReify(x, proto) {
   const undoBuild = Symbol.for('rollbackMoveBackRetiredUnchanged');
-  const { reify, [undoBuild]: originalUndo } = proto;
-  if (typeof reify !== 'function' || typeof originalUndo !== 'function') {
+  const removeTrash = Symbol.for('removeTrash');
+  const { reify, [undoBuild]: originalUndo, [removeTrash]: originalRemoveTrash } = proto;
+  if ([reify, originalUndo, originalRemoveTrash].some((method) => typeof method !== 'function')) {
     return false;
   }
   proto[undoBuild] = async function npmReflinkUndoBuild(...args) {
     await x.buildsRead;
     return originalUndo.apply(this, args);
+  };
+  proto[removeTrash] = async function npmReflinkRemoveTrash(...args) {
+    const trash = this[Symbol.for('trashList')];
+    if (!(trash instanceof Set) || x.buildSessions.some((session) => session.contains(trash))) {
+      await x.buildsRead;
+    }
+    return originalRemoveTrash.apply(this, args);
   };
   proto.reify = async function npmReflinkSavingReify(...args) {
     try {
