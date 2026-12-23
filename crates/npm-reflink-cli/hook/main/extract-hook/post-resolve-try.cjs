@@ -197,6 +197,7 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
+  const bundlesPruned = postResolveDropBelowBundled({ tree, result, installed });
   const bundlesRead =
     bundlers.loaded.length > 0 &&
     postResolveReadBundles({
@@ -212,16 +213,14 @@ async function tryPostResolve(x, r, arb, options) {
       audit = AuditReport.load(tree, { ...arb.options });
     }
   }
+  const treeChanged =
+    binsChanged || gypMarked || bundlesPruned || bundlesRead || bundlesLoaded > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]
       : arb.options.usePackageLock;
   if (options.save !== false && usePackageLock) {
-    await saveLockfileText(
-      tree.meta,
-      { format: saveFormat },
-      binsChanged || gypMarked || bundlesRead || bundlesLoaded > 0 ? null : lockJson,
-    );
+    await saveLockfileText(tree.meta, { format: saveFormat }, treeChanged ? null : lockJson);
   }
   arb.diff = postResolveDiff(result, tree);
   arb.auditReport = audit ? await audit : null;

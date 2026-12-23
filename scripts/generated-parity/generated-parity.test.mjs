@@ -471,22 +471,20 @@ test('skips npm ci only when it rejects what npm wrote', () => {
   assert.deepEqual(known(...missing, { testCase, history: [{ ...ci, edits: [{ ...drop.edits[0], value: { x: '2.0.0' } }] }] })[0], [], 'npm did not write it');
 });
 
-test('skips only the lockfile entry and flags of #298, #299 and #300', () => {
-  const saved = (packages) => ({ packages, hidden: '{}' });
-  const bundle = {
-    'node_modules/a': { bundleDependencies: ['b'], optional: true },
-    'node_modules/a/node_modules/b': { inBundle: true, optionalDependencies: { c: '2' } },
-  };
-  const adds = ({ version = '2.0.0', ...entry }, at = 'node_modules/a/node_modules/b/node_modules/c') => saved({ ...bundle, [at]: { version, ...entry } });
+test('skips the damaged lockfile warning only for a tree with a bundle that npm resolved', () => {
+  const warning = ['invalid or damaged lockfile detected', 'please re-try this operation once it completes'];
+  const run = (packages, lines = []) => ({ packages, stderr: lines.map((line) => `npm warn reify ${line}\n`).join('') });
+  const bundled = { 'node_modules/a/node_modules/b': { inBundle: true } };
   const resolved = { status: 'done-after-resolve', run: ['install'] };
-  assert.deepEqual(known(saved(bundle), adds({ optional: true, os: ['win32'] }), resolved), [[298], 0, true]);
-  assert.deepEqual(known(saved(bundle), adds({}), resolved)[0], [], 'not optional');
-  assert.deepEqual(known(saved(bundle), adds({ optional: true, version: '1.0.0' }), resolved)[0], [], 'the wrong version');
-  assert.deepEqual(known(saved(bundle), adds({ optional: true, os: ['win32'] }, 'node_modules/c'), resolved)[0], [], 'not below the bundle');
+  assert.deepEqual(known(run(bundled, warning), run(bundled), resolved), [['damaged lockfile warning'], 0, false]);
+  assert.deepEqual(known(run(bundled), run(bundled, warning), resolved)[0], [], 'only npm-reflink warns');
+  assert.deepEqual(known(run({}, warning), run({}), resolved)[0], [], 'no bundle');
+  assert.deepEqual(known(run(bundled, warning), run(bundled), { ...resolved, status: 'done' })[0], [], 'npm did not resolve');
+});
 
-  const installed = { ...adds({ optional: true }), tree: `f node_modules/a/node_modules/b/node_modules/c/package.json 0644 1 ${HASH} links=1\n` };
-  assert.ok(!known(saved(bundle), installed, resolved)[0].includes(298), 'npm-reflink installed it');
-
+test('skips only the flags and packages of #299 and #300', () => {
+  const saved = (packages) => ({ packages, hidden: '{}' });
+  const resolved = { status: 'done-after-resolve', run: ['install'] };
   const flag = (optional, bundler = { optional: true }) => {
     const child = { inBundle: true, optional };
     return saved({ 'node_modules/a': { bundleDependencies: ['b'], ...bundler }, 'node_modules/a/node_modules/b': child });

@@ -611,30 +611,15 @@ export const RULES = [
     },
   },
   {
-    // A tarball ships a package with a dependency in the wrong version. npm-reflink saves the right
-    // version in package-lock.json when npm skips it, and `inBundle` on what is next to it. npm saves
-    // neither, and can warn about its own lockfile.
-    known: 298,
-    explains({ found, plain, reflink, path: { status } }) {
-      if (!['done-after-resolve', 'noop'].includes(status)) return [];
-      const [packages, ours] = [plain, reflink].map((run) => lockedPackages(run));
-      const absent = new Set(absentPackages(reflink));
-      const parentOf = (at) => at.slice(0, at.lastIndexOf('/node_modules/'));
-      const entries = entriesOf(found, 'package-lock').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        if (!ours[location]?.optional || !absent.has(location) || !text.includes(': (absent) -> ')) return false;
-        const { dependencies, optionalDependencies } = packages[parentOf(location)] ?? {};
-        const range = { ...dependencies, ...optionalDependencies }[packageName(location)];
-        return range !== undefined && fits(range, ours[location].version) && isBundled(packages, parentOf(location));
-      });
-      if (entries.length === 0) return [];
-      const bundlers = entries.map(([, { at }]) => parentOf(parentOf(/^\["packages"\]\["([^"]+)"\]$/.exec(at)[1])));
-      const flags = entriesOf(found, 'package-lock').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
-        return location && isBundled(packages, location) && bundlers.includes(parentOf(location)) && text.endsWith(': (absent) -> true');
-      });
+    // Until 11.6.1, npm takes its own new lockfile for damaged when it can't tell where a package from
+    // a bundle comes from. npm-reflink installs the same tree without the warning.
+    known: 'damaged lockfile warning',
+    docs: ACCEPTED,
+    explains({ found, plain, path: { status } }) {
+      const packages = lockedPackages(plain);
+      if (status !== 'done-after-resolve' || !Object.keys(packages).some((at) => isBundled(packages, at))) return [];
       const damaged = /^- npm warn reify (?:invalid or damaged lockfile detected|please re-try this operation|so that the damage can|a fresh install with no lockfile)/;
-      return keysOf([...entries, ...flags, ...entriesOf(found, 'stderr').filter(([, { text }]) => damaged.test(text))]);
+      return keysOf(entriesOf(found, 'stderr').filter(([, { text }]) => damaged.test(text)));
     },
   },
   {
