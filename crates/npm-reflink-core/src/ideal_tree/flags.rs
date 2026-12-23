@@ -39,6 +39,17 @@ impl DepFlags {
         }
     }
 
+    fn left_by(walk: FlagWalk, entry: &LockfilePackage<'_>) -> Self {
+        let recorded = Self::of_entry(entry);
+        match walk {
+            FlagWalk::Queue => recorded,
+            FlagWalk::Depth | FlagWalk::DepthMarkingPeers => Self {
+                dev_optional: recorded.dev_optional || recorded.dev || recorded.optional,
+                ..recorded
+            },
+        }
+    }
+
     pub(crate) fn of_planned(node: &PlannedNode) -> Self {
         Self {
             dev: node.dev,
@@ -201,7 +212,7 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
             .or_else(|| self.index_of(&normalize_relpath(raw)))
     }
 
-    pub(crate) fn recorded(&self) -> Vec<DepFlags> {
+    pub(crate) fn recorded(&self, walk: FlagWalk) -> Vec<DepFlags> {
         self.locs
             .iter()
             .zip(&self.entries)
@@ -209,7 +220,7 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
                 if loc.is_empty() {
                     DepFlags::NONE
                 } else {
-                    DepFlags::of_entry(entry)
+                    DepFlags::left_by(walk, entry)
                 }
             })
             .collect()
@@ -225,7 +236,7 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
     }
 
     pub(crate) fn calc_recorded(&self, walk: FlagWalk) -> Vec<DepFlags> {
-        let mut flags = self.recorded();
+        let mut flags = self.recorded(walk);
         if let Some(root) = self.root {
             for (at, flags) in flags.iter_mut().enumerate() {
                 if at != root {
