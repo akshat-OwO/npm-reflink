@@ -65,19 +65,18 @@ function absentPackages(run) {
   return Object.keys(packages).filter((at) => at && !packages[at].link && !isInstalled(run, at));
 }
 
-/** Optional packages for another platform that npm left out. */
-function wrongPlatformPackages(run) {
+const isForOtherPlatform = ({ os, cpu, libc }) => Boolean(os || cpu || libc);
+
+/** Optional packages that npm left out because `excludes` says so: by default, those for another platform. */
+function excludedPackages(run, excludes = isForOtherPlatform) {
   const packages = lockedPackages(run);
-  return absentPackages(run).filter((at) => {
-    const { optional, os, cpu, libc } = packages[at];
-    return optional && (os || cpu || libc);
-  });
+  return absentPackages(run).filter((at) => packages[at].optional && excludes(packages[at]));
 }
 
-/** Optional packages for another platform that npm left out, and what only optional packages need. */
-function skippedPackages(run) {
+/** The packages of `excludedPackages`, and what only optional packages need. */
+function skippedPackages(run, excludes) {
   const packages = lockedPackages(run);
-  return new Set([...withDependencies(packages, wrongPlatformPackages(run))].filter((at) => packages[at].optional || packages[at].devOptional));
+  return new Set([...withDependencies(packages, excludedPackages(run, excludes))].filter((at) => packages[at].optional || packages[at].devOptional));
 }
 
 /** The name a package is installed under. */
@@ -265,6 +264,23 @@ export const RULES = [
     },
   },
   {
+    // npm 10 compares the trees again when it skips a package that bundles something. By then it has moved
+    // away the command of a package it replaces, so another package with that command counts as changed.
+    // npm unpacks that one over its folder, npm-reflink into a new one without the emptied folders.
+    known: 'empty folder of a package with a shared command on npm 10',
+    docs: ACCEPTED,
+    explains({ found, plain, npmMajor, path, run }) {
+      if (npmMajor !== 10 || path.status !== 'done-after-resolve' || run[0] !== 'install') return [];
+      const packages = lockedPackages(plain);
+      if (![...skippedPackages(plain)].some((at) => packages[at].bundleDependencies && !isInstalled(plain, at))) return [];
+      const empty = emptyFolders(found, plain).filter(([, { path: folder }]) => {
+        const parent = folder.replace(/\/node_modules(?:\/@[^/]+)?$/, '');
+        return packages[parent]?.bin && isInstalled(plain, parent);
+      });
+      return empty.length === entriesOf(found, 'node_modules').length ? keysOf(empty) : [];
+    },
+  },
+  {
     // An install without a single package leaves `node_modules` with an empty Hidden Lockfile, if the
     // folder was there. The Fast-Path leaves neither.
     known: 'node_modules of an empty install',
@@ -428,10 +444,11 @@ export const RULES = [
   {
     // npm 10 downloads what a skipped optional package depends on, so it warns about it too.
     known: 'deprecated package below a skipped one on npm 10',
+    docs: ACCEPTED,
     explains({ found, plain, npmMajor }) {
       if (npmMajor !== 10) return [];
       const packages = lockedPackages(plain);
-      const warnings = [...skippedPackages(plain)]
+      const warnings = [...skippedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked))]
         .filter((location) => packages[location].deprecated)
         .map((location) => {
           const name = packages[location].name ?? location.slice(location.lastIndexOf('node_modules/') + 'node_modules/'.length);
