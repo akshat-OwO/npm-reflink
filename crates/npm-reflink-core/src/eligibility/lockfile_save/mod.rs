@@ -98,7 +98,9 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             path: first.clone(),
             detail,
         },
-        LockfileSaveReason::FormatMismatch => IneligibleReason::LockfileFormatMismatch { detail },
+        LockfileSaveReason::FormatMismatch | LockfileSaveReason::Recomputed => {
+            IneligibleReason::LockfileFormatMismatch { detail }
+        }
     };
     let action_desc = match save_reason {
         LockfileSaveReason::ExtraneousPrune => "saves `package-lock.json` without it",
@@ -106,7 +108,7 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         LockfileSaveReason::TopEntry => {
             "saves `package-lock.json` with this entry from `package.json`"
         }
-        LockfileSaveReason::FormatMismatch => {
+        LockfileSaveReason::FormatMismatch | LockfileSaveReason::Recomputed => {
             "re-saves `package-lock.json` in `package.json`'s format"
         }
     };
@@ -150,7 +152,7 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         let Some(root_pkg) = root_pkg else {
             return Some((String::new(), "its `package.json` can't be read".to_owned()));
         };
-        if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg, cwd) {
+        if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg) {
             return Some((String::new(), why));
         }
         if needs_format {
@@ -284,6 +286,40 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
     };
 
     Ok(LockfileSaves { fresh, noop })
+}
+
+pub(super) fn save_recomputed(
+    saves: &mut LockfileSaves,
+    inputs: &SaveInputs<'_>,
+    recomputed: &RecomputedFields,
+    effective: &EffectiveConfig,
+) {
+    let keeps_version = effective
+        .lockfile_version
+        .as_deref()
+        .is_none_or(|v| v == inputs.lockfile_version.to_string());
+    let (Some(raw), Some(true), true) = (inputs.raw, effective.save, keeps_version) else {
+        return;
+    };
+    let format = &inputs.manifests.root_format;
+    let rewrite = |save: Option<&LockfileSave>| {
+        let base = save.map_or(raw, |save| save.contents.as_str());
+        let contents = recomputed.rewrite_lockfile(base, format).ok()?;
+        Some(Box::new(LockfileSave {
+            file: "package-lock.json".to_owned(),
+            contents,
+            reason: save.map_or(LockfileSaveReason::Recomputed, |save| save.reason),
+        }))
+    };
+    let noop = rewrite(saves.noop.as_deref());
+    let fresh = if saves.fresh == saves.noop {
+        noop.clone()
+    } else {
+        rewrite(saves.fresh.as_deref())
+    };
+    if noop.is_some() && fresh.is_some() {
+        *saves = LockfileSaves { fresh, noop };
+    }
 }
 
 pub(super) fn without_entries<'a>(

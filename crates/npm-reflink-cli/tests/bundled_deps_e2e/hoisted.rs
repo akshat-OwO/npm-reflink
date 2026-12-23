@@ -391,4 +391,60 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         "{}",
         stderr_str(&noop)
     );
+
+    let lock_integrity = lock["packages"]["node_modules/bundler-pkg"]["integrity"].clone();
+    let pretty = |value: &Value| format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+    let edit = |dir: &Path, range: &str| {
+        let mut pkg = pkg.clone();
+        pkg["dependencies"]["shared-dep"] = json!(range);
+        fs::write(dir.join("package.json"), pretty(&pkg)).unwrap();
+        for (file, field, value) in [
+            ("package-lock.json", "peer", json!(true)),
+            ("package-lock.json", "integrity", lock_integrity.clone()),
+            ("node_modules/.package-lock.json", "dev", json!(true)),
+        ] {
+            let path = dir.join(file);
+            let mut lock: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            for entry in lock["packages"].as_object_mut().unwrap().values_mut() {
+                if entry.get("inBundle") == Some(&json!(true)) {
+                    entry[field] = value.clone();
+                }
+            }
+            fs::write(&path, pretty(&lock)).unwrap();
+        }
+    };
+    for (case, range, unpacks_bundler) in [
+        ("unchanged bundler", "^2.0.0", false),
+        ("unpacked bundler", "~2.0.0", true),
+    ] {
+        for dir in [&vanilla, &hooked] {
+            edit(dir, range);
+            if unpacks_bundler {
+                fs::remove_dir_all(dir.join("node_modules")).unwrap();
+            }
+        }
+        let args = ["install", "--ignore-scripts"];
+        let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&v_out, case);
+        let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&h_out, case);
+        let h_err = stderr_str(&h_out);
+        assert!(
+            h_err.contains("post-resolve fast-path: status="),
+            "{case}: {h_err}"
+        );
+        if unpacks_bundler {
+            assert_project_matches(&vanilla, &hooked);
+        } else {
+            let saved = |dir: &Path| fs::read_to_string(dir.join("package-lock.json")).unwrap();
+            assert_eq!(saved(&hooked), saved(&vanilla), "{case}");
+        }
+    }
 }

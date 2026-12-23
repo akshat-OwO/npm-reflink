@@ -272,7 +272,7 @@ pub(crate) fn publish_linked_in_place(
         result.diff = Some(ResultDiff {
             added: delta.added.iter().cloned().collect(),
             changed: delta.changed.iter().cloned().collect(),
-            removed: Vec::new(),
+            ..ResultDiff::default()
         });
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());

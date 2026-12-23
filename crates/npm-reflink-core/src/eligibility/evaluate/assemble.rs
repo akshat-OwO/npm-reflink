@@ -16,7 +16,8 @@ pub(super) struct Assembly<'a> {
     pub(super) all_packages: &'a Packages<'a>,
     pub(super) pruned_set: BTreeSet<&'a str>,
     pub(super) orphaned_extraneous: Vec<String>,
-    pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    pub(super) recomputed: RecomputedFields,
+    pub(super) resolved_by_npm: bool,
     pub(super) inert: BTreeSet<&'a str>,
     pub(super) deprecations: BTreeMap<String, Deprecation>,
     pub(super) funding: FundingCount,
@@ -55,7 +56,8 @@ pub(super) fn assemble(
         all_packages,
         pruned_set,
         orphaned_extraneous,
-        recomputed_flags,
+        mut recomputed,
+        resolved_by_npm,
         inert,
         deprecations,
         funding,
@@ -116,29 +118,33 @@ pub(super) fn assemble(
         ),
         TopEntryRewrites::default,
     )?;
-    let saves = if cmd == InstallCommand::Install
+    if saves_lockfile && !resolved_by_npm {
+        recomputed.root_name = rewritten_root_name(lockfile, manifests, cwd);
+    }
+    let entry_edits = if saves_lockfile {
+        top_entries.clone()
+    } else {
+        BTreeMap::new()
+    };
+    let save_inputs = || SaveInputs {
+        raw: lockfile_raw,
+        lockfile_version,
+        cwd,
+        manifests,
+        needs_format,
+        entry_edits: &entry_edits,
+        unmodeled: &unmodeled,
+    };
+    let mut saves = if cmd == InstallCommand::Install
         && (has_extraneous_prune
             || !fresh_bin_edits.is_empty()
             || !always_bin_edits.is_empty()
             || (saves_lockfile && !top_entries.is_empty())
             || needs_format)
     {
-        let entry_edits = if saves_lockfile {
-            top_entries.clone()
-        } else {
-            BTreeMap::new()
-        };
         saved_lockfile_pair(
             sink,
-            SaveInputs {
-                raw: lockfile_raw,
-                lockfile_version,
-                cwd,
-                manifests,
-                needs_format,
-                entry_edits: &entry_edits,
-                unmodeled: &unmodeled,
-            },
+            save_inputs(),
             &pruned_set,
             &fresh_bin_edits,
             &always_bin_edits,
@@ -169,6 +175,10 @@ pub(super) fn assemble(
         } else {
             BTreeMap::new()
         };
+
+    if saves_lockfile && !resolved_by_npm && !recomputed.is_empty() {
+        save_recomputed(&mut saves, &save_inputs(), &recomputed, &effective);
+    }
 
     let plan = Plan {
         command: cmd,
@@ -202,6 +212,7 @@ pub(super) fn assemble(
         engine_warnings,
         config_warnings: effective.config_warnings,
         lockfile_save: saves.fresh,
+        saves_lockfile: saves_lockfile && !resolved_by_npm && effective.save == Some(true),
         noop_lockfile_save: saves.noop,
         has_unnormalized_bins,
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
@@ -210,7 +221,7 @@ pub(super) fn assemble(
         materialize_bin_edits,
         link_target_bins,
         workspace_link_bins,
-        recomputed_flags,
+        recomputed,
         top_entries,
         workspace_entry_text,
     };
@@ -261,4 +272,17 @@ pub(super) fn assemble(
     } else {
         Ok(plan)
     }
+}
+
+fn rewritten_root_name(
+    lockfile: &Lockfile<'_>,
+    manifests: &ProjectManifests<'_>,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let declared = manifests.root.name.as_deref().filter(|n| !n.is_empty());
+    let name = match declared {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Owned(crate::extraneous::name_from_folder(cwd?)?),
+    };
+    (lockfile.name.as_deref() != Some(name.as_ref())).then(|| name.into_owned())
 }

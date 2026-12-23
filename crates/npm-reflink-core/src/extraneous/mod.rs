@@ -13,9 +13,11 @@ pub(crate) use top_entry::raw::json_tokens_eq;
 
 use self::json_scan::{Member, object_members, skip_ws};
 pub(crate) use self::{
-    lockfile_edit::{edit_lockfile_bins, edit_lockfile_entries, root_header_rewrite},
+    lockfile_edit::{
+        edit_lockfile_bins, edit_lockfile_entries, name_from_folder, root_header_rewrite,
+    },
     top_entry::{
-        BinDir, BinDirStep, TopEntry, top_entry_from_disk, top_entry_unchanged,
+        BinDir, BinDirStep, TopEntry, js_truthy, top_entry_from_disk, top_entry_unchanged,
         workspace_declares_bin,
     },
 };

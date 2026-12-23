@@ -1,0 +1,298 @@
+use super::*;
+
+const NPM_10: &str = "10.9.11";
+const NPM_12: &str = "12.2.3";
+
+struct Project {
+    dir: TempDir,
+    lock: Value,
+}
+
+impl Project {
+    fn new(root: Value, packages: Value) -> Self {
+        let dir = TempDir::new().unwrap();
+        write_json(&dir.path().join("package.json"), &root);
+        let mut lock = json!({
+            "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {"": root},
+        });
+        lock["packages"]
+            .as_object_mut()
+            .unwrap()
+            .extend(packages.as_object().unwrap().clone());
+        let project = Self { dir, lock };
+        project.write_lockfile();
+        project
+    }
+
+    fn write_lockfile(&self) {
+        write_json(&self.dir.path().join("package-lock.json"), &self.lock);
+    }
+
+    fn plan(&self, npm: &str, argv: &[&str]) -> Box<Plan> {
+        match eval_with_npm(self.dir.path(), npm, argv) {
+            Eligibility::Eligible(plan) => plan,
+            other => panic!("npm {npm} {argv:?}: {other:?}"),
+        }
+    }
+
+    fn hidden(&self, npm: &str, argv: &[&str]) -> Value {
+        let manifests = ProjectManifests::load_from_dir(self.dir.path()).unwrap();
+        let raw = fs::read_to_string(self.dir.path().join("package-lock.json")).unwrap();
+        j(&format_hidden_lockfile(&raw, &self.plan(npm, argv), &manifests).unwrap())
+    }
+
+    fn assert_recomputes(&self, npm: &str, changes: &[(&str, &str, Value)]) {
+        let mut expected = self.lock.clone();
+        for (loc, field, value) in changes {
+            set_or_remove(&mut expected["packages"][*loc], field, value);
+        }
+        let plan = self.plan(npm, &["install"]);
+        let saved = plan
+            .lockfile_save
+            .as_ref()
+            .map_or_else(|| self.lock.clone(), |save| j(&save.contents));
+        assert_eq!(saved, expected, "npm {npm} install");
+        assert_eq!(plan.noop_lockfile_save, plan.lockfile_save);
+        self.assert_hidden(npm, "install", changes);
+    }
+
+    fn assert_hidden(&self, npm: &str, command: &str, changes: &[(&str, &str, Value)]) {
+        let hidden = self.hidden(npm, &[command]);
+        for (loc, field, value) in changes {
+            assert_eq!(
+                hidden["packages"][loc].get(field),
+                Some(value).filter(|v| !v.is_null()),
+                "npm {npm} {command}: {loc} {field}"
+            );
+        }
+        assert!(self.plan(npm, &["ci"]).lockfile_save.is_none());
+    }
+}
+
+fn set_or_remove(entry: &mut Value, field: &str, value: &Value) {
+    let entry = entry.as_object_mut().unwrap();
+    if value.is_null() {
+        entry.remove(field);
+    } else {
+        entry.insert(field.to_owned(), value.clone());
+    }
+}
+
+fn root_with(fields: Value) -> Value {
+    let mut root = json!({"name": "project", "version": "1.0.0"});
+    root.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    root
+}
+
+#[test]
+fn package_fields_are_saved_as_npm_normalizes_them() {
+    let both = json!({"helper": "1.0.0", "other": "1.0.0"});
+    let project = Project::new(
+        root_with(json!({"dependencies": {"host": "1.0.0"}})),
+        json!({
+            "node_modules/helper": reg_entry_extra("helper", "1.0.0", json!({"funding": [], "optional": true})),
+            "node_modules/host": reg_entry_extra("host", "1.0.0", json!({
+                "dependencies": both,
+                "funding": "https://example.com/host",
+                "license": {"type": "MIT", "url": "https://example.com/license"},
+                "optionalDependencies": {"helper": "1.0.0"},
+            })),
+            "node_modules/other": reg_entry("other", "1.0.0"),
+        }),
+    );
+    let changes = [
+        ("node_modules/helper", "funding", Value::Null),
+        (
+            "node_modules/host",
+            "dependencies",
+            json!({"other": "1.0.0"}),
+        ),
+        (
+            "node_modules/host",
+            "funding",
+            json!({"url": "https://example.com/host"}),
+        ),
+        ("node_modules/host", "license", json!("MIT")),
+    ];
+    for npm in [NPM_10, NPM_12] {
+        project.assert_recomputes(npm, &changes);
+        project.assert_hidden(npm, "ci", &changes);
+        assert!(
+            project
+                .plan(npm, &["install", "--no-save"])
+                .lockfile_save
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn libc_is_saved_only_by_an_npm_that_records_it() {
+    let project = Project::new(
+        root_with(json!({"dependencies": {"host": "1.0.0"}})),
+        json!({
+            "node_modules/host": reg_entry_extra("host", "1.0.0", json!({"libc": ["glibc"], "os": ["linux"]})),
+        }),
+    );
+    for (npm, libc) in [
+        ("10.8.0", Value::Null),
+        ("11.10.1", Value::Null),
+        ("11.11.0", json!(["glibc"])),
+        (NPM_12, json!(["glibc"])),
+    ] {
+        let changes = [("node_modules/host", "libc", libc)];
+        project.assert_recomputes(npm, &changes);
+        project.assert_hidden(npm, "ci", &changes);
+    }
+}
+
+#[test]
+fn the_root_name_and_version_come_from_package_json() {
+    let mut project = Project::new(json!({"version": ""}), json!({}));
+    project.lock["name"] = json!("original");
+    set_or_remove(&mut project.lock, "version", &Value::Null);
+    set_or_remove(&mut project.lock["packages"][""], "version", &Value::Null);
+    project.write_lockfile();
+    let folder = project.dir.path().file_name().unwrap().to_str().unwrap();
+    for (command, name) in [("install", folder), ("ci", "original")] {
+        let hidden = project.hidden(NPM_12, &[command]);
+        assert_eq!(hidden["name"], name);
+        assert_eq!(hidden.get("version"), None);
+    }
+    let plan = project.plan(NPM_12, &["install"]);
+    assert_eq!(j(&plan.lockfile_save.unwrap().contents)["name"], folder);
+}
+
+fn project_with_a_dependency_reached_twice(root: Value) -> Project {
+    let mut fields = json!({"dependencies": {"b": "1.0.0"}, "devDependencies": {"a": "1.0.0"}});
+    fields
+        .as_object_mut()
+        .unwrap()
+        .extend(root.as_object().unwrap().clone());
+    Project::new(
+        root_with(fields),
+        json!({
+            "node_modules/a": reg_entry_extra("a", "1.0.0", json!({"dependencies": {"r": "1.0.0"}, "dev": true})),
+            "node_modules/b": reg_entry_extra("b", "1.0.0", json!({"optionalDependencies": {"q": "1.0.0"}})),
+            "node_modules/q": reg_entry_extra("q", "1.0.0", json!({"dependencies": {"r": "1.0.0"}, "optional": true})),
+            "node_modules/r": reg_entry_extra("r", "1.0.0", json!({"devOptional": true, "optionalDependencies": {"x": "1.0.0"}})),
+            "node_modules/x": reg_entry_extra("x", "1.0.0", json!({"optional": true})),
+        }),
+    )
+}
+
+#[test]
+fn npm_before_11_6_3_leaves_dev_on_an_optional_dependency_it_reached_through_dev_first() {
+    let project = project_with_a_dependency_reached_twice(json!({}));
+    for (npm, dev) in [
+        ("10.8.0", json!(true)),
+        ("11.6.2", json!(true)),
+        ("11.6.3", Value::Null),
+        (NPM_12, Value::Null),
+    ] {
+        project.assert_recomputes(npm, &[("node_modules/x", "dev", dev)]);
+        project.assert_hidden(npm, "ci", &[("node_modules/x", "dev", Value::Null)]);
+    }
+}
+
+#[test]
+fn npm_ci_recomputes_flags_when_the_lockfile_reads_the_root_differently() {
+    for (workspaces, dev) in [("packages/w", Value::Null), ("packages/w/", json!(true))] {
+        let mut project =
+            project_with_a_dependency_reached_twice(json!({"workspaces": [workspaces]}));
+        write_json(
+            &project.dir.path().join("packages/w/package.json"),
+            &json!({"name": "w", "version": "1.0.0"}),
+        );
+        let packages = project.lock["packages"].as_object_mut().unwrap();
+        packages.insert(
+            "node_modules/w".to_owned(),
+            json!({"resolved": "packages/w", "link": true}),
+        );
+        packages.insert("packages/w".to_owned(), json!({"version": "1.0.0"}));
+        project.write_lockfile();
+        project.assert_hidden(NPM_10, "ci", &[("node_modules/x", "dev", dev)]);
+        project.assert_hidden(NPM_12, "ci", &[("node_modules/x", "dev", Value::Null)]);
+    }
+}
+
+fn bundling_project(section: &str, host_flags: Value, child: Value) -> Project {
+    let mut host = reg_entry_extra(
+        "host",
+        "1.0.0",
+        json!({"bundleDependencies": ["child"], "dependencies": {"child": "1.0.0"}}),
+    );
+    host.as_object_mut()
+        .unwrap()
+        .extend(host_flags.as_object().unwrap().clone());
+    let mut bundled = json!({"version": "1.0.0", "inBundle": true});
+    bundled
+        .as_object_mut()
+        .unwrap()
+        .extend(child.as_object().unwrap().clone());
+    Project::new(
+        root_with(json!({section: {"host": "1.0.0"}})),
+        json!({"node_modules/host": host, "node_modules/host/node_modules/child": bundled}),
+    )
+}
+
+#[test]
+fn bundled_packages_are_saved_as_npm_reads_them_from_the_unpacked_bundler() {
+    const CHILD: &str = "node_modules/host/node_modules/child";
+    let from_registry = json!({"resolved": "https://registry.npmjs.org/child/-/child-1.0.0.tgz", "integrity": ZERO_SRI});
+    for (section, host_flags, child, changes) in [
+        (
+            "dependencies",
+            json!({}),
+            from_registry,
+            vec![
+                (CHILD, "resolved", Value::Null),
+                (CHILD, "integrity", Value::Null),
+            ],
+        ),
+        (
+            "dependencies",
+            json!({}),
+            json!({"peer": true}),
+            vec![(CHILD, "peer", Value::Null)],
+        ),
+        (
+            "optionalDependencies",
+            json!({"optional": true}),
+            json!({}),
+            vec![(CHILD, "optional", json!(true))],
+        ),
+    ] {
+        let project = bundling_project(section, host_flags, child);
+        for npm in [NPM_10, "11.21.3"] {
+            project.assert_recomputes(npm, &changes);
+            project.assert_hidden(npm, "ci", &changes);
+        }
+    }
+}
+
+#[test]
+fn the_legacy_dependencies_of_a_v2_lockfile_get_the_same_flags() {
+    let mut project = bundling_project(
+        "optionalDependencies",
+        json!({"optional": true}),
+        json!({"resolved": "https://registry.npmjs.org/child/-/child-1.0.0.tgz"}),
+    );
+    project.lock["lockfileVersion"] = json!(2);
+    project.lock["dependencies"] = json!({
+        "host": reg_entry_extra("host", "1.0.0", json!({
+            "optional": true,
+            "requires": {"child": "1.0.0"},
+            "dependencies": {"child": {"version": "1.0.0", "bundled": true, "resolved": "https://registry.npmjs.org/child/-/child-1.0.0.tgz"}},
+        })),
+    });
+    project.write_lockfile();
+    let saved = project.plan(NPM_10, &["install"]).lockfile_save.unwrap();
+    assert_eq!(
+        j(&saved.contents)["dependencies"]["host"]["dependencies"]["child"],
+        json!({"version": "1.0.0", "bundled": true, "optional": true})
+    );
+}

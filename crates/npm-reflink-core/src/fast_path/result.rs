@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, io, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,6 +24,7 @@ use crate::{
     },
     git_cache::PackWarning,
     hidden_lockfile::HiddenLockfileError,
+    ideal_tree::DepFlags,
     json_format::JsonFormat,
     progress,
     store::StoreError,
@@ -40,6 +46,9 @@ pub enum FastPathError {
 
     #[error("missing Store Entry for `{integrity}` at `{path}`")]
     MissingStoreEntry { integrity: String, path: PathBuf },
+
+    #[error("the flags of the installed bundled packages: {0}")]
+    InstalledFlags(String),
 
     #[error("failed to materialize `{package}` from `{src}` to `{dst}`: {source}")]
     Materialize {
@@ -194,6 +203,8 @@ pub struct FastPathResult {
     pub post_resolve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ResultDiff>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) bundle_flags: BTreeMap<String, DepFlags>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +213,8 @@ pub struct ResultDiff {
     pub added: Vec<String>,
     pub changed: Vec<String>,
     pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gyp: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -262,6 +275,7 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
+            bundle_flags: plan.recomputed.installed_bundles.clone(),
         }
     }
 
@@ -313,6 +327,7 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
+            bundle_flags: plan.recomputed.installed_bundles.clone(),
         }
     }
 
@@ -358,6 +373,7 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
+            bundle_flags: BTreeMap::new(),
         }
     }
 

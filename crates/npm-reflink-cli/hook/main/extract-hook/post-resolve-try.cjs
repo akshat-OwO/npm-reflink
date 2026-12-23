@@ -50,7 +50,7 @@ async function tryPostResolve(x, r, arb, options) {
     if (why) {
       return why_(why);
     }
-    const bundlers = linked ? [] : postResolveUnloadedBundlers(tree);
+    const bundlers = linked ? { unloaded: [], loaded: [] } : postResolveBundlers(tree);
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));
@@ -119,7 +119,7 @@ async function tryPostResolve(x, r, arb, options) {
     if (arb.options.audit !== false) {
       try {
         AuditReport = require(path.join(arboristLib, 'audit-report.js'));
-        if (bundlers.length === 0) {
+        if (bundlers.unloaded.length === 0) {
           audit = AuditReport.load(tree, { ...arb.options });
           audit.catch(() => {});
         }
@@ -197,9 +197,18 @@ async function tryPostResolve(x, r, arb, options) {
     }
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
+  const gypMarked = postResolveMarkGyp(result, tree);
+  const bundlesRead =
+    bundlers.loaded.length > 0 &&
+    postResolveReadBundles({
+      bundlers: bundlers.loaded,
+      result,
+      hiddenText,
+      calcDepFlags: require(path.join(arboristLib, 'calc-dep-flags.js')),
+    });
   let bundlesLoaded = 0;
-  if (bundlers.length > 0) {
-    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers, result);
+  if (bundlers.unloaded.length > 0) {
+    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
     if (AuditReport) {
       audit = AuditReport.load(tree, { ...arb.options });
     }
@@ -212,7 +221,7 @@ async function tryPostResolve(x, r, arb, options) {
     await saveLockfileText(
       tree.meta,
       { format: saveFormat },
-      binsChanged || bundlesLoaded > 0 ? null : lockJson,
+      binsChanged || gypMarked || bundlesRead || bundlesLoaded > 0 ? null : lockJson,
     );
   }
   arb.diff = postResolveDiff(result, tree);

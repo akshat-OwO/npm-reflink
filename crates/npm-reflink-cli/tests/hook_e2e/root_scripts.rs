@@ -573,6 +573,19 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
         "rebuilt"
     );
 
+    let hidden_lockfile =
+        |dir: &Path| fs::read_to_string(dir.join("node_modules/.package-lock.json")).unwrap();
+    let installed: serde_json::Value =
+        serde_json::from_str(&hidden_lockfile(v_proj.path())).unwrap();
+    assert_eq!(
+        installed["packages"]["node_modules/gyp-dep"]["hasInstallScript"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        hidden_lockfile(h_proj.path()),
+        hidden_lockfile(v_proj.path())
+    );
+
     assert!(
         String::from_utf8_lossy(&h_out.stdout).contains("FG_MARKER:dep_a"),
         "expected dep stdout streamed with --foreground-scripts"
@@ -583,12 +596,22 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
     );
 
     fs::write(&h_log, "").unwrap();
+    fs::remove_dir_all(h_proj.path().join("node_modules")).unwrap();
+    let lock_path = h_proj.path().join("package-lock.json");
+    let read_lock = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap()
+    };
+    let mut saved = read_lock();
+    for location in ["", "node_modules/gyp-dep", "packages/ws-a"] {
+        saved["packages"][location]["hasInstallScript"] = serde_json::json!(true);
+    }
     let h_bg_out = hook_cmd(h_proj.path(), false)
         .env("ORDER_LOG", &h_log)
-        .args(["ci", "--no-audit", "--no-fund"])
+        .args(["install", "--no-audit", "--no-fund"])
         .output()
         .unwrap();
     assert!(h_bg_out.status.success());
+    assert_eq!(read_lock(), saved);
     let bg_stdout = String::from_utf8_lossy(&h_bg_out.stdout);
     assert!(
         !bg_stdout.contains("FG_MARKER:dep_a"),

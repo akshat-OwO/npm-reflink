@@ -98,8 +98,6 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
                 version: Some(child_version.to_owned()),
                 kind: PlannedNodeKind::Bundled {
                     bundler: "node_modules/host".to_owned(),
-                    resolved: None,
-                    integrity: None,
                 },
                 optional: false,
                 dev: false,
@@ -132,7 +130,8 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         materialize_bin_edits: BTreeMap::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
-        recomputed_flags: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
     };
@@ -289,7 +288,8 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         materialize_bin_edits: BTreeMap::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
-        recomputed_flags: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
     };

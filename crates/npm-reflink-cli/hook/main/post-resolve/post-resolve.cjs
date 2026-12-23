@@ -93,35 +93,112 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
   return null;
 }
 
-function postResolveUnloadedBundlers(tree) {
-  const bundlers = [];
+function postResolveBundlers(tree) {
+  const unloaded = [];
+  const loaded = [];
   for (const node of tree.inventory.values()) {
     const bundled = node.package && node.package.bundleDependencies;
     if (node.isProjectRoot || node.inert || node.isLink || !bundled || !bundled.length) {
       continue;
     }
-    let loaded = false;
-    for (const child of node.children.values()) {
-      if (child.inBundle) {
-        loaded = true;
-        break;
-      }
-    }
-    if (!loaded) {
-      bundlers.push(node);
+    if (![...node.children.values()].some((child) => child.inBundle)) {
+      unloaded.push(node);
+    } else if (!node.inBundle) {
+      loaded.push(node);
     }
   }
-  return bundlers.sort((a, b) => a.depth - b.depth);
+  return { unloaded: unloaded.sort((a, b) => a.depth - b.depth), loaded };
+}
+
+const POST_RESOLVE_FLAGS = ['extraneous', 'dev', 'optional', 'devOptional', 'peer'];
+
+function postResolveReadBundles({ bundlers, result, hiddenText, calcDepFlags }) {
+  const placed = postResolvePlaced(result);
+  const computed = (result && result.bundleFlags) || {};
+  let installed = null;
+  let changed = false;
+  for (const bundler of bundlers) {
+    const children = postResolveBundledNodes(bundler);
+    const recorded = (node) =>
+      JSON.stringify([
+        node.resolved || null,
+        node.integrity || null,
+        ...POST_RESOLVE_FLAGS.map((flag) => Boolean(node[flag])),
+      ]);
+    const before = children.map(recorded);
+    if (placed.has(postResolveLocation(bundler))) {
+      for (const node of children) {
+        node.resolved = null;
+        node.integrity = null;
+        for (const flag of POST_RESOLVE_FLAGS) {
+          node[flag] = true;
+        }
+      }
+      calcDepFlags(bundler, false);
+    } else {
+      installed ??= JSON.parse(hiddenText || '{}').packages || {};
+      for (const node of children) {
+        const entry = installed[postResolveLocation(node)];
+        if (!entry) {
+          continue;
+        }
+        node.resolved = entry.resolved || null;
+        node.integrity = entry.integrity || null;
+        const flags = computed[postResolveLocation(node)] || entry;
+        for (const flag of POST_RESOLVE_FLAGS) {
+          node[flag] = Boolean(flags[flag]);
+        }
+        node.devOptional ||= node.dev || node.optional;
+      }
+    }
+    changed ||= children.some((node, i) => recorded(node) !== before[i]);
+  }
+  return changed;
+}
+
+function postResolveBundledNodes(bundler) {
+  const nodes = [];
+  const pending = [bundler];
+  while (pending.length > 0) {
+    for (const child of pending.pop().children.values()) {
+      if (child.inBundle) {
+        nodes.push(child);
+        pending.push(child);
+      }
+    }
+  }
+  return nodes;
+}
+
+function postResolveLocation(node) {
+  return node.location.replace(/\\/g, '/');
+}
+
+function postResolvePlaced(result) {
+  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  return new Set(
+    ['added', 'changed'].flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])),
+  );
+}
+
+function postResolveMarkGyp(result, tree) {
+  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
+  let changed = false;
+  for (const location of Array.isArray(lists.gyp) ? lists.gyp : []) {
+    const node = tree.inventory.get(location);
+    if (node && node.package && !node.package.hasInstallScript) {
+      node.package.hasInstallScript = true;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 async function postResolveLoadBundles(arb, tree, bundlers, result) {
-  const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
-  const placed = new Set(
-    ['added', 'changed'].flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])),
-  );
+  const placed = postResolvePlaced(result);
   let loaded = 0;
   for (const node of bundlers) {
-    if (node.root !== tree || !placed.has(node.location.replace(/\\/g, '/'))) {
+    if (node.root !== tree || !placed.has(postResolveLocation(node))) {
       continue;
     }
     const resolved = new Set(node.children.keys());

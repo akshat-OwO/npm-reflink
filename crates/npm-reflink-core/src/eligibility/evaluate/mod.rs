@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_path::Deprecation;
+use crate::{fast_path::Deprecation, ideal_tree::FlagGraph};
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -154,6 +154,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         || None,
     )?;
 
+    let root_differs = || {
+        root_differs_from_lockfile(
+            root_lock,
+            manifests,
+            &workspace_paths,
+            effective.legacy_peer_deps,
+        )
+    };
+    let recalculation = FlagRecalculation::new(cmd, config, &root_differs);
+
     let all_packages = packages;
     let PrunedView {
         lockfile: pruned_lockfile,
@@ -162,12 +172,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         orphaned_extraneous,
     } = prune_lockfile(
         sink,
-        cmd,
         config,
         &effective,
         lockfile,
         packages,
         &workspace_paths,
+        &recalculation,
     )?;
     let (lockfile, packages, root_lock) = match pruned_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
@@ -189,9 +199,27 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
+    let edge_names = EdgeNames {
+        manifests,
+        workspace_paths: &workspace_paths,
+        legacy_peer_deps: effective.legacy_peer_deps,
+    };
+    let names_in_order = |loc, entry| edge_names.of(loc, entry);
+    let built_flag_graph = std::cell::OnceCell::new();
+    let flag_graph = || {
+        built_flag_graph.get_or_init(|| {
+            FlagGraph::new(
+                packages,
+                &graph.raw_edges,
+                &workspace_paths,
+                &names_in_order,
+            )
+        })
+    };
     let FlaggedView {
         lockfile: flagged_lockfile,
         recomputed_flags,
+        calculated,
     } = lockfile_view(
         sink,
         cmd,
@@ -201,10 +229,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         packages,
         &workspace_paths,
         &graph,
+        &flag_graph,
+        &recalculation,
         &left_out,
         overrides,
         resolved.is_some(),
     )?;
+    let recorded_packages = packages;
     let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
         None => (lockfile, packages, root_lock),
         Some(flagged) => {
@@ -363,6 +394,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
+    let bundled = (!context.bundles.dep_bundler_of.is_empty()).then_some(&nodes[..]);
+    let recomputed = RecomputedFields::new(
+        recorded_packages,
+        recomputed_flags,
+        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation),
+        config,
+    );
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
@@ -381,7 +419,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             all_packages,
             pruned_set,
             orphaned_extraneous,
-            recomputed_flags,
+            recomputed,
+            resolved_by_npm: resolved.is_some(),
             inert,
             deprecations,
             funding,

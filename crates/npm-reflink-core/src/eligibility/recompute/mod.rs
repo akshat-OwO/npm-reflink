@@ -1,0 +1,240 @@
+mod bundled;
+mod installed;
+mod recalculation;
+#[cfg(test)]
+mod tests;
+
+use std::cell::OnceCell;
+
+use serde_json::{Map, Value};
+
+pub(super) use self::{bundled::*, recalculation::*};
+use super::{evaluate::Packages, *};
+use crate::{
+    extraneous::js_truthy,
+    fast_path::is_truthy_meta_value,
+    hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
+    ideal_tree::{DepFlags, FlagWalk},
+    json_format::JsonFormat,
+    lockfile::LicenseField,
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RecomputedFields {
+    pub(crate) flags: BTreeMap<String, DepFlags>,
+    pub(crate) normalized: BTreeSet<String>,
+    pub(crate) drops_libc: bool,
+    pub(crate) read_from_disk: BTreeSet<String>,
+    pub(crate) gyp: BTreeSet<String>,
+    pub(crate) root_name: Option<String>,
+    pub(crate) bundle_walk: Option<FlagWalk>,
+    pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
+    pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
+}
+
+const TARBALL_FIELDS: [&str; 2] = ["resolved", "integrity"];
+
+const PACKAGE_FIELDS: [&str; 17] = [
+    "version",
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "license",
+    "hasInstallScript",
+    "bin",
+    "deprecated",
+    "workspaces",
+];
+
+impl RecomputedFields {
+    pub(in crate::eligibility) fn new(
+        packages: &Packages<'_>,
+        flags: BTreeMap<String, DepFlags>,
+        bundles: LoadedBundles<'_, '_>,
+        config: &NpmConfig,
+    ) -> Self {
+        let mut fields = Self {
+            flags,
+            ..Self::default()
+        };
+        bundles.record(packages, &mut fields);
+        let records_libc = OnceCell::new();
+        fields.record_unnormalized(packages, &|| {
+            *records_libc.get_or_init(|| config.records_libc())
+        });
+        fields
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.root_name.is_none() && self.locations().next().is_none()
+    }
+
+    fn locations(&self) -> impl Iterator<Item = &str> {
+        self.flags
+            .keys()
+            .chain(&self.normalized)
+            .chain(&self.read_from_disk)
+            .chain(&self.gyp)
+            .map(String::as_str)
+    }
+
+    fn touches(&self, loc: &str) -> bool {
+        self.flags.contains_key(loc)
+            || self.normalized.contains(loc)
+            || self.read_from_disk.contains(loc)
+            || self.gyp.contains(loc)
+    }
+
+    fn record_unnormalized(
+        &mut self,
+        packages: &Packages<'_>,
+        npm_records_libc: &dyn Fn() -> bool,
+    ) {
+        for (loc, entry) in packages {
+            if needs_normalizing(entry, npm_records_libc) && is_inside_node_modules(loc) {
+                self.normalized.insert(loc.to_string());
+            }
+        }
+        self.drops_libc = !self.normalized.is_empty() && !npm_records_libc();
+    }
+
+    pub(crate) fn apply(&self, loc: &str, entry: &mut Map<String, Value>) {
+        if self.normalized.contains(loc) {
+            normalize_entry(entry, self.drops_libc);
+        }
+        if self.read_from_disk.contains(loc) {
+            for field in TARBALL_FIELDS {
+                entry.remove(field);
+            }
+        }
+        if self.gyp.contains(loc) {
+            entry.insert("hasInstallScript".to_owned(), Value::Bool(true));
+        }
+        if let Some(flags) = self.flags.get(loc) {
+            flags.write_json(entry);
+        }
+    }
+
+    pub(crate) fn applied<'e>(
+        &self,
+        loc: &str,
+        entry: &'e Map<String, Value>,
+    ) -> Cow<'e, Map<String, Value>> {
+        let mut entry = Cow::Borrowed(entry);
+        if self.touches(loc) {
+            self.apply(loc, entry.to_mut());
+        }
+        entry
+    }
+
+    pub(crate) fn rewrite_lockfile(
+        &self,
+        raw: &str,
+        format: &JsonFormat,
+    ) -> Result<String, String> {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let mut lock: Value = serde_json::from_str(raw)
+            .map_err(|err| format!("the lockfile could not be parsed: {err}"))?;
+        self.apply_to_lockfile(&mut lock)?;
+        stringify_nice(&lock, SW_KEY_ORDER, format).map_err(|err| err.to_string())
+    }
+
+    fn apply_to_lockfile(&self, lock: &mut Value) -> Result<(), String> {
+        if let Some(name) = &self.root_name {
+            lock.as_object_mut()
+                .ok_or("the lockfile is not an object")?
+                .insert("name".to_owned(), Value::String(name.clone()));
+        }
+        let locations: BTreeSet<&str> = self.locations().collect();
+        for loc in &locations {
+            let entry = lock
+                .get_mut("packages")
+                .and_then(|packages| packages.get_mut(*loc))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the lockfile has no entry `{loc}`"))?;
+            self.apply(loc, entry);
+        }
+        for loc in &locations {
+            if let Some(legacy) = legacy_entry(lock, loc) {
+                self.apply_to_legacy(loc, legacy);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_to_legacy(&self, loc: &str, entry: &mut Map<String, Value>) {
+        if self.read_from_disk.contains(loc) {
+            for field in TARBALL_FIELDS {
+                entry.remove(field);
+            }
+        }
+        if let Some(flags) = self.flags.get(loc) {
+            flags.write_json(entry);
+        }
+    }
+}
+
+fn legacy_entry<'v>(lock: &'v mut Value, loc: &str) -> Option<&'v mut Map<String, Value>> {
+    let mut at = lock.as_object_mut()?;
+    for name in loc.strip_prefix("node_modules/")?.split("/node_modules/") {
+        at = at.get_mut("dependencies")?.get_mut(name)?.as_object_mut()?;
+    }
+    Some(at)
+}
+
+fn needs_normalizing(entry: &LockfilePackage<'_>, npm_records_libc: &dyn Fn() -> bool) -> bool {
+    entry.funding.needs_normalizing()
+        || matches!(&entry.license, Some(LicenseField::Other(license)) if license_type(license).is_some())
+        || (!entry.optional_dependencies.is_empty()
+            && entry
+                .optional_dependencies
+                .keys()
+                .any(|name| entry.dependencies.contains_key(name)))
+        || (entry.libc.is_some() && !npm_records_libc())
+}
+
+fn normalize_entry(entry: &mut Map<String, Value>, drops_libc: bool) {
+    if let Some(Value::Object(optional)) = entry.get("optionalDependencies") {
+        let optional: Vec<String> = optional.keys().cloned().collect();
+        if let Some(Value::Object(dependencies)) = entry.get_mut("dependencies") {
+            for name in &optional {
+                dependencies.remove(name);
+            }
+        }
+    }
+    if let Some(funding) = entry.get_mut("funding")
+        && funding.as_str().is_some_and(|url| !url.is_empty())
+    {
+        let url = funding.take();
+        *funding = Value::Object(Map::from_iter([("url".to_owned(), url)]));
+    }
+    if let Some(license) = entry.get("license").and_then(license_type).cloned() {
+        entry.insert("license".to_owned(), license);
+    }
+    if drops_libc {
+        entry.remove("libc");
+    }
+    for field in PACKAGE_FIELDS {
+        if entry
+            .get(field)
+            .is_some_and(|value| !is_truthy_meta_value(value))
+        {
+            entry.remove(field);
+        }
+    }
+}
+
+fn license_type(license: &Value) -> Option<&Value> {
+    license
+        .as_object()?
+        .get("type")
+        .filter(|kind| js_truthy(kind))
+}

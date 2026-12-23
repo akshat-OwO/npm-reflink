@@ -32,6 +32,10 @@ pub(crate) enum InPlaceDelta {
 }
 
 impl InPlaceDelta {
+    pub(crate) fn bundle_flags_differ(&self) -> bool {
+        matches!(self, Self::Hoisted(delta) if delta.bundle_flags_differ)
+    }
+
     pub(crate) fn staged(&self) -> BTreeSet<&str> {
         match self {
             Self::Hoisted(delta) => delta.staged(),

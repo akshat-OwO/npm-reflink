@@ -1,6 +1,10 @@
-use super::*;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use super::{depth_flags::DepthWalk, *};
+use crate::eligibility::PlannedNode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DepFlags {
     pub dev: bool,
     pub optional: bool,
@@ -10,14 +14,14 @@ pub(crate) struct DepFlags {
 }
 
 impl DepFlags {
-    const ALL: Self = Self {
+    pub(super) const ALL: Self = Self {
         dev: true,
         optional: true,
         dev_optional: true,
         peer: true,
         extraneous: true,
     };
-    const NONE: Self = Self {
+    pub(super) const NONE: Self = Self {
         dev: false,
         optional: false,
         dev_optional: false,
@@ -33,6 +37,33 @@ impl DepFlags {
             peer: entry.peer,
             extraneous: entry.extraneous,
         }
+    }
+
+    pub(crate) fn of_planned(node: &PlannedNode) -> Self {
+        Self {
+            dev: node.dev,
+            optional: node.optional,
+            dev_optional: node.dev_optional,
+            peer: node.peer,
+            extraneous: false,
+        }
+    }
+
+    pub(crate) fn saves_like(self, other: Self) -> bool {
+        let saved = |flags: Self| {
+            if flags.extraneous {
+                Self {
+                    extraneous: true,
+                    ..Self::NONE
+                }
+            } else {
+                Self {
+                    dev_optional: flags.dev_optional && !flags.dev && !flags.optional,
+                    ..flags
+                }
+            }
+        };
+        saved(self) == saved(other)
     }
 
     pub(crate) fn apply(self, entry: &mut LockfilePackage<'_>) {
@@ -69,156 +100,237 @@ impl DepFlags {
     }
 }
 
-pub(crate) fn calc_dep_flags<'a>(
-    packages: &'a Packages<'a>,
-    raw_edges: &[Vec<RawEdge<'_>>],
-    workspace_paths: &BTreeSet<String>,
-    rule: PeerOptionalRule,
-) -> Vec<DepFlags> {
-    let locs: Vec<&'a str> = packages.keys().map(AsRef::as_ref).collect();
-    let entries: Vec<&'a LockfilePackage<'a>> = packages.values().collect();
-    let index_of = |loc: &str| locs.binary_search(&loc).ok();
-    let mut flags: Vec<DepFlags> = locs
-        .iter()
-        .map(|loc| {
-            if loc.is_empty() {
-                DepFlags::NONE
-            } else {
-                DepFlags::ALL
-            }
-        })
-        .collect();
-    let parents: Vec<Option<usize>> = locs
-        .iter()
-        .map(|loc| {
-            let parent = parent_resolve_dir(loc);
-            if loc.is_empty() || parent.is_empty() {
-                None
-            } else {
-                index_of(parent)
-            }
-        })
-        .collect();
-    let mut workspace_links: BTreeMap<&'a str, usize> = BTreeMap::new();
-    for (i, (&loc, entry)) in locs.iter().zip(&entries).enumerate() {
-        let Some(name) = loc.strip_prefix("node_modules/") else {
-            continue;
-        };
-        if entry.link
-            && !name.contains("/node_modules/")
-            && entry
-                .resolved
-                .as_deref()
-                .is_some_and(|t| workspace_paths.contains(&normalize_relpath(t)))
-        {
-            workspace_links.insert(name, i);
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlagWalk {
+    Queue,
+    Depth,
+    DepthMarkingPeers,
+}
 
-    let root_edges: Vec<RawEdge<'_>> = index_of("")
-        .map(|root| {
-            workspace_links
-                .iter()
-                .map(|(&name, &to)| RawEdge {
-                    name,
-                    spec: "*",
-                    to,
-                    dev: false,
-                    optional: false,
-                    peer: false,
-                })
-                .chain(
-                    raw_edges[root]
-                        .iter()
-                        .filter(|edge| !workspace_links.contains_key(edge.name))
-                        .copied(),
-                )
-                .collect()
-        })
-        .unwrap_or_default();
+pub(crate) type EdgeNames<'g> = dyn Fn(&'g str, &'g LockfilePackage<'g>) -> Vec<&'g str> + 'g;
 
-    let mut seen = vec![false; locs.len()];
-    let mut queue: Vec<usize> = index_of("").into_iter().collect();
-    while let Some(i) = queue.pop() {
-        seen[i] = true;
-        let node = flags[i];
-        if !node.extraneous {
-            let mut cur = parents[i];
-            while let Some(p) = cur {
-                if !flags[p].extraneous {
-                    break;
+pub(crate) type LazyFlagGraph<'g, 'a> = dyn Fn() -> &'g FlagGraph<'g, 'a> + 'g;
+
+pub(crate) struct FlagGraph<'g, 'a> {
+    pub(super) locs: Vec<&'a str>,
+    pub(super) entries: Vec<&'a LockfilePackage<'a>>,
+    pub(super) parents: Vec<Option<usize>>,
+    raw_edges: &'g [Vec<RawEdge<'g>>],
+    root: Option<usize>,
+    root_edges: Vec<RawEdge<'g>>,
+    pub(super) names_in_order: &'g EdgeNames<'g>,
+}
+
+impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
+    pub(crate) fn new(
+        packages: &'a Packages<'a>,
+        raw_edges: &'g [Vec<RawEdge<'g>>],
+        workspace_paths: &BTreeSet<String>,
+        names_in_order: &'g EdgeNames<'g>,
+    ) -> Self {
+        let locs: Vec<&'a str> = packages.keys().map(AsRef::as_ref).collect();
+        let entries: Vec<&'a LockfilePackage<'a>> = packages.values().collect();
+        let parents: Vec<Option<usize>> = locs
+            .iter()
+            .map(|loc| {
+                let parent = parent_resolve_dir(loc);
+                if loc.is_empty() || parent.is_empty() {
+                    None
+                } else {
+                    locs.binary_search(&parent).ok()
                 }
-                flags[p].extraneous = false;
-                cur = parents[p];
-            }
-        }
-
-        let entry = entries[i];
-        if entry.link {
-            let Some(t) = entry
-                .resolved
-                .as_deref()
-                .and_then(|raw| index_of(raw).or_else(|| index_of(&normalize_relpath(raw))))
-            else {
+            })
+            .collect();
+        let mut workspace_links: BTreeMap<&'g str, usize> = BTreeMap::new();
+        for (i, (&loc, entry)) in locs.iter().zip(&entries).enumerate() {
+            let Some(name) = loc.strip_prefix("node_modules/") else {
                 continue;
             };
-            let to = &mut flags[t];
-            let before = *to;
-            to.dev &= node.dev;
-            to.optional &= node.optional;
-            to.dev_optional &= node.dev_optional;
-            to.peer &= node.peer;
-            to.extraneous &= node.extraneous;
-            if *to != before || !seen[t] {
-                queue.push(t);
-            }
-            continue;
-        }
-
-        let node_edges = if locs[i].is_empty() {
-            &root_edges
-        } else {
-            &raw_edges[i]
-        };
-        for edge in node_edges {
-            let to = &mut flags[edge.to];
-            let before = *to;
-            let keeps_extraneous = rule == PeerOptionalRule::Ignored && edge.peer && edge.optional;
-            if to.extraneous && !node.extraneous && !keeps_extraneous {
-                to.extraneous = false;
-            }
-            if to.dev && !node.dev && !edge.dev {
-                to.dev = false;
-            }
-            if to.optional && !node.optional && !edge.optional {
-                to.optional = false;
-            }
-            if to.dev_optional
-                && !node.dev_optional
-                && !node.dev
-                && !node.optional
-                && !edge.dev
-                && !edge.optional
+            if entry.link
+                && !name.contains("/node_modules/")
+                && entry
+                    .resolved
+                    .as_deref()
+                    .is_some_and(|t| workspace_paths.contains(&normalize_relpath(t)))
             {
-                to.dev_optional = false;
+                workspace_links.insert(name, i);
             }
-            if to.peer && !node.peer && !edge.peer {
-                to.peer = false;
-            }
-            if *to != before {
-                queue.push(edge.to);
-            }
+        }
+        let root = locs.binary_search(&"").ok();
+        let mut root_edges: Vec<RawEdge<'g>> = root
+            .map(|root| {
+                raw_edges[root]
+                    .iter()
+                    .filter(|edge| !workspace_links.contains_key(edge.name))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        root_edges.extend(workspace_links.iter().map(|(&name, &to)| RawEdge {
+            name,
+            spec: "*",
+            to,
+            dev: false,
+            optional: false,
+            peer: false,
+        }));
+        root_edges.sort_unstable_by_key(|edge| edge.name);
+        Self {
+            locs,
+            entries,
+            parents,
+            raw_edges,
+            root,
+            root_edges,
+            names_in_order,
         }
     }
 
-    flags
-        .into_iter()
-        .zip(seen)
-        .map(|(mut f, seen)| {
-            if seen && f.dev_optional && (f.dev || f.optional) {
+    pub(crate) fn index_of(&self, loc: &str) -> Option<usize> {
+        self.locs.binary_search(&loc).ok()
+    }
+
+    pub(super) fn edges(&self, node: usize) -> &[RawEdge<'g>] {
+        if self.root == Some(node) {
+            &self.root_edges
+        } else {
+            &self.raw_edges[node]
+        }
+    }
+
+    pub(super) fn link_target(&self, node: usize) -> Option<usize> {
+        let raw = self.entries[node].resolved.as_deref()?;
+        self.index_of(raw)
+            .or_else(|| self.index_of(&normalize_relpath(raw)))
+    }
+
+    pub(crate) fn recorded(&self) -> Vec<DepFlags> {
+        self.locs
+            .iter()
+            .zip(&self.entries)
+            .map(|(loc, entry)| {
+                if loc.is_empty() {
+                    DepFlags::NONE
+                } else {
+                    DepFlags::of_entry(entry)
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn calc(&self, walk: FlagWalk) -> Vec<DepFlags> {
+        let mut flags = vec![DepFlags::ALL; self.locs.len()];
+        if let Some(root) = self.root {
+            flags[root] = DepFlags::NONE;
+            self.unset_from(root, &mut flags, walk);
+        }
+        flags
+    }
+
+    pub(crate) fn calc_recorded(&self, walk: FlagWalk) -> Vec<DepFlags> {
+        let mut flags = self.recorded();
+        if let Some(root) = self.root {
+            for (at, flags) in flags.iter_mut().enumerate() {
+                if at != root {
+                    flags.extraneous = true;
+                    flags.dev_optional |= flags.dev || flags.optional;
+                }
+            }
+            self.unset_from(root, &mut flags, walk);
+        }
+        flags
+    }
+
+    pub(crate) fn calc_loaded(
+        &self,
+        bundler: usize,
+        loaded: &[usize],
+        flags: &mut [DepFlags],
+        walk: FlagWalk,
+    ) {
+        for &node in loaded {
+            flags[node] = DepFlags::ALL;
+        }
+        self.unset_from(bundler, flags, walk);
+    }
+
+    fn unset_from(&self, start: usize, flags: &mut [DepFlags], walk: FlagWalk) {
+        match walk {
+            FlagWalk::Queue => self.unset_by_queue(start, flags),
+            FlagWalk::Depth => DepthWalk::new(self, flags, false).run(start),
+            FlagWalk::DepthMarkingPeers => DepthWalk::new(self, flags, true).run(start),
+        }
+    }
+
+    fn unset_by_queue(&self, start: usize, flags: &mut [DepFlags]) {
+        let mut seen = vec![false; self.locs.len()];
+        let mut queue: Vec<usize> = vec![start];
+        while let Some(i) = queue.pop() {
+            seen[i] = true;
+            let node = flags[i];
+            if !node.extraneous {
+                let mut cur = self.parents[i];
+                while let Some(p) = cur {
+                    if !flags[p].extraneous {
+                        break;
+                    }
+                    flags[p].extraneous = false;
+                    cur = self.parents[p];
+                }
+            }
+
+            if self.entries[i].link {
+                let Some(t) = self.link_target(i) else {
+                    continue;
+                };
+                let to = &mut flags[t];
+                let before = *to;
+                to.dev &= node.dev;
+                to.optional &= node.optional;
+                to.dev_optional &= node.dev_optional;
+                to.peer &= node.peer;
+                to.extraneous &= node.extraneous;
+                if *to != before || !seen[t] {
+                    queue.push(t);
+                }
+                continue;
+            }
+
+            for edge in self.edges(i) {
+                let to = &mut flags[edge.to];
+                let before = *to;
+                if to.extraneous && !node.extraneous && !(edge.peer && edge.optional) {
+                    to.extraneous = false;
+                }
+                if to.dev && !node.dev && !edge.dev {
+                    to.dev = false;
+                }
+                if to.optional && !node.optional && !edge.optional {
+                    to.optional = false;
+                }
+                if to.dev_optional
+                    && !node.dev_optional
+                    && !node.dev
+                    && !node.optional
+                    && !edge.dev
+                    && !edge.optional
+                {
+                    to.dev_optional = false;
+                }
+                if to.peer && !node.peer && !edge.peer {
+                    to.peer = false;
+                }
+                if *to != before {
+                    queue.push(edge.to);
+                }
+            }
+        }
+
+        for (i, seen) in seen.into_iter().enumerate() {
+            let f = &mut flags[i];
+            if seen && i != start && f.dev_optional && (f.dev || f.optional) {
                 f.dev_optional = false;
             }
-            f
-        })
-        .collect()
+        }
+    }
 }

@@ -76,10 +76,6 @@ pub enum PlannedNodeKind {
     },
     Bundled {
         bundler: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resolved: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        integrity: Option<String>,
     },
 }
 

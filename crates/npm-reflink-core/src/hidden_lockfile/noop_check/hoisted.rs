@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 use super::{
-    ExpectedEntry, has_any_non_dot_entry, integrity_matches, is_empty_tree_up_to_date,
-    mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries, workspace_entries_current,
+    ExpectedEntry, HiddenEntries, NoopTree, has_any_non_dot_entry, integrity_matches,
+    is_empty_tree_up_to_date, mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
@@ -15,7 +15,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     cwd: &Path,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
-    entries_current: &mut bool,
+    tree: &mut NoopTree,
 ) -> bool {
     if plan.nodes.is_empty() && plan.skipped_parent_dirs.is_empty() {
         return is_empty_tree_up_to_date(cwd, manifests);
@@ -62,10 +62,12 @@ pub(super) fn is_hoisted_tree_up_to_date(
     }
 
     let mut workspace_targets: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut flags_built_gyp = false;
     for node in &plan.nodes {
         let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
             return false;
         };
+        flags_built_gyp |= entry.has_install_script && !node.mutable;
         match &node.kind {
             PlannedNodeKind::Package {
                 integrity,
@@ -107,16 +109,10 @@ pub(super) fn is_hoisted_tree_up_to_date(
                     return false;
                 }
             }
-            PlannedNodeKind::Bundled {
-                resolved,
-                integrity,
-                ..
-            } => {
+            PlannedNodeKind::Bundled { .. } => {
                 if entry.link
                     || !entry.in_bundle
                     || entry.version.as_deref() != node.version.as_deref()
-                    || entry.resolved.as_deref() != resolved.as_deref()
-                    || entry.integrity.as_deref() != integrity.as_deref()
                     || entry.normalized_bins(Some(&node.name)) != node.bins
                 {
                     return false;
@@ -290,6 +286,9 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
-    *entries_current = workspace_entries_current(&hidden, plan);
+    *tree = NoopTree {
+        entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
+        bundle_flags_differ: plan.bundle_flags_differ(hidden_pkgs),
+    };
     true
 }

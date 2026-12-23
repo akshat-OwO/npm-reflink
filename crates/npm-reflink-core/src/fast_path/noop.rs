@@ -21,7 +21,7 @@ use crate::{
         store_access::touch_file_now,
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileRewrite, en_locale_cmp,
+        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, en_locale_cmp,
         format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
         rewrite_hidden_lockfile_format,
     },
@@ -317,11 +317,15 @@ pub(crate) fn sync_noop_hidden_lockfile(
     res: &mut FastPathResult,
     umask: Umask,
     post_resolve: bool,
-    entries_current: bool,
+    hidden_entries: HiddenEntries,
 ) -> Result<bool, FastPathError> {
     if (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
-        && entries_current
+        && match hidden_entries {
+            HiddenEntries::Current => post_resolve || plan.recomputed.is_empty(),
+            HiddenEntries::FlagsBuiltGyp => post_resolve,
+            HiddenEntries::Stale => false,
+        }
     {
         return Ok(true);
     }

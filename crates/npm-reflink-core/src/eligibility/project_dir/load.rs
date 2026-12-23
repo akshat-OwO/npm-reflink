@@ -173,6 +173,15 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                                      entries from `package.json`, and it can't be written: {err}"
                                 ),
                             },
+                            LockfileSaveReason::Recomputed => {
+                                IneligibleReason::LockfileFormatMismatch {
+                                    detail: format!(
+                                        "`npm install` re-saves `{}` with fields it recomputes, \
+                                         and it can't be written: {err}",
+                                        lock_path.display()
+                                    ),
+                                }
+                            }
                             LockfileSaveReason::FormatMismatch => {
                                 IneligibleReason::LockfileFormatMismatch {
                                     detail: format!(
