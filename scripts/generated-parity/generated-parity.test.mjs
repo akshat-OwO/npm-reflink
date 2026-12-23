@@ -161,6 +161,38 @@ test('a project that npm deletes ends the comparison, not the run', async (t) =>
   }
 });
 
+test('repeats npm 10 more often when a bundle holds another bundle', async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-parity-'));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const nested = { a: { '1.0.0': { bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } }, b: { '1.0.0': { bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } } };
+  const flat = { a: nested.a, b: { '1.0.0': {} } };
+  // Plain npm leaves out a file, except in its `rare`-th run.
+  const compare = async (rare, { packages = nested, npmMajor = 10, exit = 0 } = {}) => {
+    let plainRuns = 0;
+    const sandbox = {
+      workDir,
+      checkout: path.join(workDir, 'project'),
+      logs: path.join(workDir, 'logs'),
+      tmp: path.join(workDir, 'tmp'),
+      remove: async (...names) => names.forEach((name) => fs.rmSync(path.join(workDir, name), { recursive: true, force: true })),
+      npmIn: async ({ dir, hook }) => {
+        if (dir.startsWith('npm')) plainRuns += 1;
+        const isRare = !hook && plainRuns === rare;
+        const extra = hook || isRare ? 'f node_modules/c/index.js 0644 1 a links=1\n' : '';
+        return { exit: isRare ? exit : 0, stdout: '', stderr: hook ? '[npm-reflink] fast-path status=done\n' : '', tree: `f package.json 0644 1 a links=1\n${extra}`, locks: {} };
+      },
+    };
+    const testCase = { packages, npmrc: {}, files: { 'package.json': { name: 'project' } }, steps: [{ edits: [], run: ['ci'] }] };
+    const { status } = await new CaseRunner({ sandbox, registry: { serve() {} }, npmVersion: `${npmMajor}.0.0`, npmMajor }).run(testCase);
+    return [status, plainRuns];
+  };
+  assert.deepEqual(await compare(12), ['identical', 12], 'stops once plain npm did the same');
+  assert.deepEqual(await compare(Infinity), ['different', 32], 'plain npm never does');
+  for (const rare of [2, 12]) assert.deepEqual(await compare(rare, { exit: 'timeout' }), ['different', 32], 'a run cut short proves nothing');
+  assert.deepEqual(await compare(12, { npmMajor: 11 }), ['different', 2]);
+  assert.deepEqual(await compare(12, { packages: flat }), ['different', 2]);
+});
+
 test('a signature names the kind of difference, not the project', () => {
   const kind = (text, group) => signatureOf(failing(['ci'], text, group))[0];
   const same = [

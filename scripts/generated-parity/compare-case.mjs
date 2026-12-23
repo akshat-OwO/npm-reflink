@@ -9,7 +9,19 @@ import { applyEdits, writeProject } from './project.mjs';
 const PLAIN = { dir: 'npm', hook: false };
 const REFLINK = { dir: 'reflink', hook: true };
 
+// npm 10 sometimes leaves out a package three bundles deep: 3 of 40 installs of one project had it.
+// One repeat rarely shows that. After 30, nine in ten such differences have shown up.
+const NESTED_BUNDLE_REPEATS = 30;
+
 const changesFiles = ({ kind }) => !['stdout', 'stderr'].includes(kind);
+
+/** Whether a tarball in the registry bundles a package that has a bundle of its own. */
+export function hasNestedBundle({ packages = {} }) {
+  const versions = Object.values(packages).flatMap((of) => Object.values(of));
+  return versions.some(({ $bundled = {} }) =>
+    Object.entries($bundled).some(([name, version]) => packages[name]?.[version]?.bundleDependencies),
+  );
+}
 
 export class CaseRunner {
   /** `control` runs plain npm on both sides, to show what the harness itself makes different. */
@@ -38,16 +50,16 @@ export class CaseRunner {
 
   /**
    * Every step on one side, on one checkout, from an empty npm cache and Package Store. Ends early
-   * when npm deletes the project.
+   * when npm deletes the project, or after `count` steps.
    */
-  async #play(testCase, lockfile, side, again = false) {
+  async #play(testCase, lockfile, side, { again = false, count = Infinity } = {}) {
     const { sandbox } = this;
     const dir = again ? `${side.dir}-again` : side.dir;
     await sandbox.remove('project', dir);
     writeProject(sandbox.checkout, testCase);
     if (lockfile) fs.writeFileSync(path.join(sandbox.checkout, 'package-lock.json'), lockfile);
     const runs = [];
-    for (const [index, { edits, run }] of testCase.steps.entries()) {
+    for (const [index, { edits, run }] of testCase.steps.slice(0, count).entries()) {
       await applyEdits(sandbox.checkout, edits, (name) => sandbox.remove(path.join('project', name)));
       runs.push(
         await sandbox.npmIn({ ...side, dir, debug: !again }, sandbox.checkout, {
@@ -59,6 +71,17 @@ export class CaseRunner {
       if (!fs.existsSync(sandbox.checkout)) break;
     }
     return runs;
+  }
+
+  /**
+   * What differs from plain npm's `first` run of a step in repeated `runs`. Nothing when one of them
+   * was cut short up to there: what it hadn't installed yet is not a difference npm has with itself.
+   */
+  #plainDifferences(first, runs, index) {
+    const played = runs.slice(0, index + 1);
+    const wasCutShort = (run) => run.exit === 'timeout' || inconclusive(run, { plain: true });
+    if (played.length <= index || played.some(wasCutShort)) return new Map();
+    return compareRuns(first, played[index], this.sandbox.workDir).found;
   }
 
   /**
@@ -106,14 +129,23 @@ export class CaseRunner {
       }
       if (unknown.size > 0 && repeat) {
         repeated ??= {
-          plain: await this.#play(testCase, lockfile, PLAIN, true),
-          reflink: await this.#play(testCase, lockfile, this.other, true),
+          plain: await this.#play(testCase, lockfile, PLAIN, { again: true }),
+          reflink: await this.#play(testCase, lockfile, this.other, { again: true }),
         };
       }
       // When npm deletes the project earlier in a repeated run, that run has no such step to compare.
       if (unknown.size > 0 && repeated?.plain[index] && repeated.reflink[index]) {
-        const plainRepeat = compareRuns(plain[index], repeated.plain[index], sandbox.workDir).found;
-        const settled = settle(unknown, plainRepeat, compare(index, repeated.reflink[index]).unknown);
+        const plainRepeat = this.#plainDifferences(plain[index], repeated.plain, index);
+        const reflinkRepeat = compare(index, repeated.reflink[index]).unknown;
+        let settled = settle(unknown, plainRepeat, reflinkRepeat);
+        const more = this.npmMajor === 10 && hasNestedBundle(testCase) ? NESTED_BUNDLE_REPEATS : 0;
+        for (let i = 0; settled.differences.length > 0 && i < more; i += 1) {
+          const runs = await this.#play(testCase, lockfile, PLAIN, { again: true, count: index + 1 });
+          for (const [key, difference] of this.#plainDifferences(plain[index], runs, index)) {
+            plainRepeat.set(key, difference);
+          }
+          settled = settle(unknown, plainRepeat, reflinkRepeat);
+        }
         result.differences.push(...settled.differences);
         result.discarded = settled.discarded;
       } else {
