@@ -107,15 +107,7 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
             before: install.finished,
         };
         let checked = store.check_entry(integrity, *kind, &used, &|staging, hashes| {
-            for bridge in caches {
-                if bridge
-                    .unpack_cached(*integrity, owed.sha1, staging, hashes)
-                    .map_err(io::Error::other)?
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            unpack_cached(caches, *integrity, owed.sha1, staging, hashes).map_err(io::Error::other)
         });
         if !store.has_check_lock() {
             return;
@@ -166,25 +158,31 @@ impl CacacheBridge {
             entries,
         })
     }
+}
 
-    fn unpack_cached(
-        &self,
-        integrity: Integrity,
-        sha1: Option<Sha1Digest>,
-        staging: &Path,
-        hashes: &mut ContentHashes,
-    ) -> Result<bool, CacacheError> {
-        let alias = sha1.map(|sha1| sha1_content_path(self.cacache_dir(), &sha1.0));
-        for path in std::iter::once(self.content_path(&integrity)).chain(alias) {
-            match VerifiedBlob::open(integrity, &path) {
-                Ok(Some(blob)) => {
-                    blob.unpack(staging, integrity, hashes)?;
-                    return Ok(true);
-                }
-                Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => {}
-                Err(err) => return Err(err),
+fn unpack_cached(
+    caches: &[CacacheBridge],
+    integrity: Integrity,
+    sha1: Option<Sha1Digest>,
+    staging: &Path,
+    hashes: &mut ContentHashes,
+) -> Result<bool, CacacheError> {
+    let mut unreadable = None;
+    let places = caches.iter().flat_map(|cache| {
+        let alias = sha1.map(|sha1| sha1_content_path(cache.cacache_dir(), &sha1.0));
+        std::iter::once(cache.content_path(&integrity)).chain(alias)
+    });
+    for path in places {
+        match VerifiedBlob::open(integrity, &path) {
+            Ok(Some(blob)) => {
+                blob.unpack(staging, integrity, hashes)?;
+                return Ok(true);
+            }
+            Ok(None) | Err(CacacheError::IntegrityMismatch { .. }) => {}
+            Err(err) => {
+                unreadable.get_or_insert(err);
             }
         }
-        Ok(false)
     }
+    unreadable.map_or(Ok(false), Err)
 }

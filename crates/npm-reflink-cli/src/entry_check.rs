@@ -21,7 +21,6 @@ const TEST_IDLE_ENV: &str = "NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS";
 const IDLE_BEFORE_CHECK: Duration = Duration::from_secs(5);
 
 pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
-    npm_reflink_fs::close_inherited_files();
     npm_reflink_fs::run_in_background();
     let store = Store::with_copier(&args.store_dir, Materializer::new());
     let wait = CheckWait {
@@ -111,6 +110,7 @@ pub(crate) fn spawn_entry_check(
         npm: npm.filter(|_| !waits_for_check),
     })?;
     let mut cmd = detached_command("check-entries", &used.store_root)?;
+    npm_reflink_fs::keep_open_files_from_children();
     if waits_for_check {
         return cmd.env(TEST_IDLE_ENV, "0").status().map(drop);
     }

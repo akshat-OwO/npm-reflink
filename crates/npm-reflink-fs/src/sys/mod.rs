@@ -12,7 +12,7 @@ pub(crate) mod linux;
 
 #[allow(
     unsafe_code,
-    reason = "FFI for setpriority(2), and for fcntl(2) and close(2) on descriptors named by number"
+    reason = "FFI for setpriority(2) and fcntl(2) on descriptors named by number"
 )]
 pub(crate) mod process;
 

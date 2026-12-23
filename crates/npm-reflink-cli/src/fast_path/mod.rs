@@ -37,9 +37,6 @@ use crate::{
 pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     let npm = npm_process();
     let started = SystemTime::now();
-    if let Some(fd) = args.progress_fd {
-        npm_reflink_fs::keep_from_children(fd);
-    }
     let git = if args.git_keys_stdin {
         let mut raw = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut raw) {

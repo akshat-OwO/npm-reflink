@@ -42,12 +42,8 @@ pub fn run_in_background() {
     sys::process::lower_priority();
 }
 
-pub fn close_inherited_files() {
-    sys::process::close_inherited_files();
-}
-
-pub fn keep_from_children(fd: u32) {
-    sys::process::close_on_exec(fd);
+pub fn keep_open_files_from_children() {
+    sys::process::close_open_files_on_exec();
 }
 
 const INGESTION_UMASK: Umask = Umask::new(0o066);

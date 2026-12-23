@@ -176,15 +176,18 @@ fn the_tarball_is_found_in_any_cache_an_owing_install_used() {
     fs::remove_file(installed.env.store.entry_record_path(&integrity, kind)).unwrap();
     installed.damage();
     installed.owe("/cached", None);
-    for project in ["/other", "/another"] {
-        installed.used.cacache_dir = installed.env.store.root().join(project.trim_matches('/'));
+    let caches = npm_reflink_testing::TempDir::new().unwrap();
+    for project in ["empty", "unreadable"] {
+        installed.used.cacache_dir = caches.path().join(project);
         installed.owe(project, None);
         installed.merge();
     }
+    let blob = content_path(&caches.path().join("unreadable"), &integrity);
+    fs::create_dir_all(blob).unwrap();
 
     check_pending(&installed.env.store, once_idle_for(Duration::ZERO)).unwrap();
 
-    assert!(installed.is_sound(), "the damage was adopted");
+    assert!(installed.is_sound());
 }
 
 #[test]
