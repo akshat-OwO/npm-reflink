@@ -14,6 +14,12 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) kept_tree: Option<&'s Path>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct KnownPackages<'s> {
+    pub(crate) skips: Option<KnownSkips<'s>>,
+    pub(crate) unpacked: Option<&'s BTreeSet<String>>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum KnownSkips<'s> {
     ByNpm(&'s BTreeSet<String>),
