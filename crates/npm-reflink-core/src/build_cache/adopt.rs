@@ -91,7 +91,8 @@ fn share_tree(src: &Path, dst: &Path) -> io::Result<()> {
         } else if file_type.is_symlink() {
             create_symlink(&fs::read_link(entry.path())?, &target)?;
         } else {
-            fs::hard_link(entry.path(), &target)?;
+            fs::hard_link(entry.path(), &target)
+                .or_else(|_| fs::copy(entry.path(), &target).map(drop))?;
         }
     }
     Ok(())
