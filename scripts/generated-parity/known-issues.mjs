@@ -705,12 +705,12 @@ export const RULES = [
       });
       const overrides = JSON.stringify(rootManifest(testCase, history).overrides ?? {});
       const { packages } = testCase;
+      const locked = Object.entries(lockedPackages(reflink)).map(([at, { name = packageName(at), version }]) => ({ name, version }));
       const explained = new Set(Object.keys(packages).filter((name) => overrides.includes(JSON.stringify(name))));
       for (const name of explained) {
-        const missing = complaints.find((complaint) => complaint.name === name)?.version;
-        for (const [version, { dependencies }] of Object.entries(packages[name] ?? {})) {
-          if (!missing || version === missing) for (const needed of Object.keys(dependencies ?? {})) explained.add(needed);
-        }
+        const isIt = (one) => one.name === name && one.version;
+        const versions = complaints.some(isIt) ? complaints.filter(isIt) : locked.filter(isIt);
+        for (const { version } of versions) for (const needed of Object.keys(packages[name]?.[version]?.dependencies ?? {})) explained.add(needed);
       }
       return complaints.length > 0 && complaints.every(({ name }) => explained.has(name)) ? [...found.keys()] : [];
     },

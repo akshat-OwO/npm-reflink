@@ -648,6 +648,9 @@ test('skips npm ci only when it rejects what npm wrote for an override', () => {
   assert.deepEqual(known(rejects('x@'), installed, { testCase }), explained);
   assert.deepEqual(known(rejects('z@1.0.0', '@s/y@1.0.0', 'x@1.0.0'), installed, { testCase }), explained, 'what the package needs');
   assert.deepEqual(known(rejects('x@2.0.0', '@s/y@1.0.0'), installed, { testCase })[0], [], 'another version needs it');
+  const locks = (version) => ({ ...installed, packages: { 'node_modules/x': { version } } });
+  assert.deepEqual(known(rejects('@s/y@1.0.0'), locks('1.0.0'), { testCase }), explained, 'what the locked version needs');
+  assert.deepEqual(known(rejects('@s/y@1.0.0'), locks('2.0.0'), { testCase })[0], [], 'only a version nobody uses needs it');
   assert.deepEqual(known(rejects('x@1.0.0'), installed)[0], [], 'no override');
   const drop = { edits: [{ file: 'package.json', key: ['overrides'], value: null }], run: ['install'], exit: 0 };
   const ci = { edits: [], run: ['ci'], exit: 1 };
