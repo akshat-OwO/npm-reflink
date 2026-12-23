@@ -133,7 +133,9 @@ Dependencies with `preinstall`, `install`, or `postinstall` scripts often redo t
 
 A restored build skips anything the script did outside its own package folder. For example, Cypress and Puppeteer download a browser into `~/.cache` from `postinstall`.
 
-If you delete that cache, run the package's own install command, such as `npx cypress install`, or set `NPM_REFLINK_BUILD_CACHE=0`.
+A build whose script changed the files of a direct dependency isn't saved, so its script runs every time. `bun` is one: its script moves the binary out of its platform package.
+
+If you delete such a browser cache, run the package's own install command, such as `npx cypress install`, or set `NPM_REFLINK_BUILD_CACHE=0`.
 
 ## Git dependencies
 

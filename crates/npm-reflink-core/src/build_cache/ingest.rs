@@ -1,5 +1,5 @@
 use super::{
-    links::{RecordedLink, find_links, record_links},
+    links::{RecordedLink, check_dependencies_unchanged, find_links, record_links},
     *,
 };
 
@@ -20,10 +20,12 @@ pub fn ingest_built(
     npm_umask: Umask,
 ) -> Result<BuildIngestOutcome, BuildCacheError> {
     let umask = materializer.umask().union(npm_umask);
-    let checked = find_links(store, src, dependencies).and_then(|links| {
-        check_built_folder(src, node_modules, &links, umask)?;
-        Ok(links)
-    });
+    let checked = check_dependencies_unchanged(store, dependencies)
+        .and_then(|()| find_links(store, src, dependencies))
+        .and_then(|links| {
+            check_built_folder(src, node_modules, &links, umask)?;
+            Ok(links)
+        });
     let links = match checked {
         Ok(links) => links,
         Err(reason) => return Ok(BuildIngestOutcome::Skipped(reason)),

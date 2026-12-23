@@ -1,6 +1,7 @@
 use super::*;
 
 const LINK_RECORD: &str = ".npm-reflink-links.json";
+const CARRIAGE_RETURN_NPM_REMOVES: u64 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledDependency {
@@ -43,6 +44,36 @@ fn stays_inside(path: &Path) -> bool {
         .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
+pub(super) fn check_dependencies_unchanged(
+    store: &Store,
+    dependencies: &[InstalledDependency],
+) -> Result<(), String> {
+    for dependency in dependencies {
+        let Some(entry) = store.lookup(&dependency.integrity) else {
+            continue;
+        };
+        let published = list_files(&entry.path().join(&dependency.bundle_path))?;
+        let installed = list_files(&dependency.dir)?;
+        let unchanged = published.len() == installed.len()
+            && published
+                .iter()
+                .zip(&installed)
+                .all(|((published, from), (installed, meta))| {
+                    let removed = from.len().checked_sub(meta.len());
+                    published == installed
+                        && removed.is_some_and(|bytes| bytes <= CARRIAGE_RETURN_NPM_REMOVES)
+                });
+        if !unchanged {
+            return Err(format!("the files of {} changed", dependency.name));
+        }
+    }
+    Ok(())
+}
+
+fn list_files(dir: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, String> {
+    package_files(dir).map_err(|err| format!("cannot list `{}`: {err}", dir.display()))
+}
+
 pub(super) fn find_links(
     store: &Store,
     src: &Path,
@@ -51,10 +82,7 @@ pub(super) fn find_links(
     if dependencies.is_empty() {
         return Ok(Vec::new());
     }
-    let list = |dir: &Path| {
-        package_files(dir).map_err(|err| format!("cannot list `{}`: {err}", dir.display()))
-    };
-    let shared: Vec<_> = list(src)?
+    let shared: Vec<_> = list_files(src)?
         .into_iter()
         .filter_map(|(path, meta)| Some((path, shared_file_id(&meta)?)))
         .collect();
@@ -64,7 +92,7 @@ pub(super) fn find_links(
     let mut owners: BTreeMap<(u64, u64), (&InstalledDependency, PathBuf, fs::Metadata)> =
         BTreeMap::new();
     for dependency in dependencies {
-        for (path, meta) in list(&dependency.dir)? {
+        for (path, meta) in list_files(&dependency.dir)? {
             if let Some(id) = shared_file_id(&meta) {
                 owners.entry(id).or_insert((dependency, path, meta));
             }

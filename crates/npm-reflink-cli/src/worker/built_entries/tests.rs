@@ -60,6 +60,7 @@ fn write_dependency(dir: &Path) {
     write_file(&dir.join("LICENSE"), "shared licence", 0o644);
     write_file(&dir.join("empty.c"), "", 0o644);
     write_file(&dir.join("bin/tool"), TOOL, 0o755);
+    write_file(&dir.join("bin/cli"), "#!/usr/bin/env node\r\n", 0o755);
 }
 
 fn link(source: &Path, target: &Path) {
@@ -88,11 +89,11 @@ impl Fixture {
             }
             store
                 .ingest_with(&sri(seed), |staging| {
-                    if seed == DEPENDENCY && layout == Layout::Bundled {
-                        write(&staging.join("node_modules/dep"));
-                    } else {
-                        write(staging);
-                    }
+                    let dir = match (seed, layout) {
+                        (DEPENDENCY, Layout::Bundled) => staging.join("node_modules/dep"),
+                        _ => staging.to_path_buf(),
+                    };
+                    write(&dir);
                     Ok(())
                 })
                 .unwrap();
@@ -255,6 +256,45 @@ fn a_link_to_a_changed_dependency_file_is_not_saved() {
     write_file(&tool, "edited tool", 0o755);
     link(&tool, &built.package.join("bin/run"));
     assert_eq!(fixture.save(&built, true), "skipped");
+}
+
+#[test]
+fn a_build_that_changed_a_dependency_is_not_saved() {
+    type Build = fn(&Project);
+    let cases: [(&str, Build); 4] = [
+        ("moved a file out", |p| {
+            fs::rename(p.dependency.join("bin/tool"), p.package.join("bin/run")).unwrap();
+        }),
+        ("removed a file", |p| {
+            fs::remove_file(p.dependency.join("LICENSE")).unwrap();
+        }),
+        ("added a file", |p| {
+            write_file(&p.dependency.join("build/stamp"), "", 0o644);
+        }),
+        ("changed a file", |p| {
+            write_file(&p.dependency.join("LICENSE"), "patched", 0o644);
+        }),
+    ];
+    for layout in [Layout::Hoisted, Layout::Bundled] {
+        for (case, build) in cases {
+            let fixture = Fixture::new(layout);
+            let built = fixture.project("built");
+            build(&built);
+            assert_eq!(fixture.save(&built, true), "skipped", "{layout:?}: {case}");
+        }
+    }
+}
+
+#[test]
+fn a_dependency_bin_npm_fixed_counts_as_unchanged() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let built = fixture.project("built");
+    write_file(
+        &built.dependency.join("bin/cli"),
+        "#!/usr/bin/env node\n",
+        0o755,
+    );
+    assert_eq!(fixture.save(&built, true), "saved");
 }
 
 #[test]
