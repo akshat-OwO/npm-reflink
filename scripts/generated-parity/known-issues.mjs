@@ -106,6 +106,12 @@ const isBundled = (packages, location) =>
   (!packages[location].resolved &&
     Object.keys(packages).some((at) => packages[at].bundleDependencies && location.startsWith(`${at}/node_modules/`)));
 
+/** Edits to a package.json that no finished `npm install` before this step has saved in the lockfile. */
+function unsavedEdits(history) {
+  const saved = history.slice(0, -1).findLastIndex(({ run, exit }) => run[0] === 'install' && exit === 0);
+  return history.slice(saved + 1).flatMap(({ edits }) => edits.filter(({ file }) => file));
+}
+
 /** The root package.json at this step. */
 const rootManifest = ({ files = {} }, history) =>
   history
@@ -683,6 +689,27 @@ export const RULES = [
           return npm !== undefined && at.endsWith('["bundleDependencies"]') && sorted(npm) === sorted(ours);
         }),
       );
+    },
+  },
+  {
+    // With `overrides`, `npm ci` can reject a lockfile that npm wrote itself: it misses a package that a
+    // rule names, or one that such a package needs. npm-reflink installs what the lockfile lists.
+    known: 'npm ci rejects its own lockfile',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, run, path: { status }, history, testCase }) {
+      if (run[0] !== 'ci' || status !== 'done' || plain.exit !== 1 || reflink.exit !== 0) return [];
+      if (!plain.stderr.includes('npm error code EUSAGE') || unsavedEdits(history).length > 0) return [];
+      const complaints = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): (.*)$/gm)].map(([, text]) => {
+        const [, name, version] = /^(@?[^@\s]+)@(\S*) from lock file$/.exec(text) ?? [];
+        return { name, version };
+      });
+      const overrides = JSON.stringify(rootManifest(testCase, history).overrides ?? {});
+      const explained = new Set(complaints.map(({ name }) => name).filter((name) => name && overrides.includes(JSON.stringify(name))));
+      for (const name of explained) {
+        const { version } = complaints.find((complaint) => complaint.name === name) ?? {};
+        for (const needed of Object.keys(testCase.packages?.[name]?.[version]?.dependencies ?? {})) explained.add(needed);
+      }
+      return complaints.length > 0 && complaints.every(({ name }) => explained.has(name)) ? [...found.keys()] : [];
     },
   },
   {

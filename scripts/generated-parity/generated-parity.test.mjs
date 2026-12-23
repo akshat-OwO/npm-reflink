@@ -635,6 +635,27 @@ test('adds up the skipped and the bundled packages that npm counts', () => {
   assert.ok(known(adds(6, skipped), adds(3, {}))[1] > 0, 'one more than both');
 });
 
+test('skips npm ci only when it rejects what npm wrote for an override', () => {
+  const rejects = (...missing) => ({
+    exit: 1,
+    stdout: '',
+    stderr: ['npm error code EUSAGE', ...missing.map((id) => `npm error Missing: ${id} from lock file`), ''].join('\n'),
+  });
+  const installed = { tree: 'd node_modules/a 0755\n' };
+  const packages = { x: { '1.0.0': { dependencies: { '@s/y': '1.0.0' } }, '2.0.0': {} }, '@s/y': { '1.0.0': { dependencies: { z: '1.0.0' } } } };
+  const testCase = { packages, files: { 'package.json': { overrides: { a: { x: '1.0.0' } } } } };
+  const explained = [['npm ci rejects its own lockfile'], 0, true];
+  assert.deepEqual(known(rejects('x@'), installed, { testCase }), explained);
+  assert.deepEqual(known(rejects('z@1.0.0', '@s/y@1.0.0', 'x@1.0.0'), installed, { testCase }), explained, 'what the package needs');
+  assert.deepEqual(known(rejects('x@2.0.0', '@s/y@1.0.0'), installed, { testCase })[0], [], 'another version needs it');
+  assert.deepEqual(known(rejects('x@1.0.0'), installed)[0], [], 'no override');
+  const drop = { edits: [{ file: 'package.json', key: ['overrides'], value: null }], run: ['install'], exit: 0 };
+  const ci = { edits: [], run: ['ci'], exit: 1 };
+  assert.deepEqual(known(rejects('x@'), installed, { testCase, history: [drop, ci] })[0], [], 'the override is gone');
+  const changed = { ...ci, edits: [{ ...drop.edits[0], value: { x: '2.0.0' } }] };
+  assert.deepEqual(known(rejects('x@'), installed, { testCase, history: [changed] })[0], [], 'npm did not write it');
+});
+
 test('skips the damaged lockfile warning only for a tree with a bundle that npm resolved', () => {
   const warning = ['invalid or damaged lockfile detected', 'please re-try this operation once it completes'];
   const run = (packages, lines = []) => ({ packages, stderr: lines.map((line) => `npm warn reify ${line}\n`).join('') });
