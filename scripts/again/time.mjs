@@ -6,7 +6,7 @@ import { writeProject } from "../generated-parity/project.mjs";
 
 const [work, bins, name, out, setupsText = "5", roundsText = "20"] = process.argv.slice(2);
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
-const BINARY = { plain: null, "plain-again": null, fix: "fix", v060: "v060" };
+const BINARY = { plain: null, "plain-again": null, fix: "fix", early: "fix" };
 const ARMS = Object.keys(BINARY);
 const result = { name, installs: [], states: {} };
 const root = path.join(work, name);
@@ -38,7 +38,7 @@ function npm(arm, command, extra = {}) {
     npm_config_audit: "false",
     npm_config_fund: "false",
     npm_config_update_notifier: "false",
-    ...(BINARY[arm] ? { NODE_OPTIONS: `--require "${hooks[arm]}"`, NPM_REFLINK_DIR: at(arm, "store") } : {}),
+    ...(BINARY[arm] ? { NODE_OPTIONS: `${arm === "early" ? `--require "${new URL("early.cjs", import.meta.url).pathname}" ` : ""}--require "${hooks[arm]}"`, NPM_REFLINK_DIR: at(arm, "store") } : {}),
     ...extra,
   };
   const before = childCpu();

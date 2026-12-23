@@ -19,3 +19,7 @@ Per round `fix` - `plain` and `plain-again` - `plain`, for each project and each
 - **Doesn't count:** the interval of the control lies more than 1% of `plain` away from zero. Then that case is measured again.
 
 `fix` - `v060` is reported the same way. In `tag`, v0.6.0 leaves the wrong packages installed, so it isn't a fair comparison there. In `peer`, both do the same work.
+
+# Second run, written before its data
+
+The first run found `fix` slower in both projects. Most of the extra instructions come from loading npm's modules before npm's `lib/cli.js` turns on Node's compile cache. The arm `v060` makes way for `early`: the same binary and hook as `fix`, with the cache turned on by a file loaded before the hook. It shows what turning it on there would save. The rule above applies to `early` - `plain`, and `early` - `fix` is reported the same way.
