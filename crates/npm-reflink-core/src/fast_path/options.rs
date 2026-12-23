@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::{
     eligibility::{IntegrityDirs, NpmRuntime, Platform},
     fast_path::{DEBUG_ENV, git::GitKeys, result::FastPathStatus},
+    lockfile::{BinField, name_from_folder, normalize_bin_field},
 };
 
 #[derive(Debug, Clone)]
@@ -41,11 +42,12 @@ pub struct ResolvedLockfile {
     pub skipped: Option<Arc<BTreeSet<String>>>,
     pub unsupported: Option<Arc<BTreeSet<String>>>,
     pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
+    pub link_bins: Arc<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ResolvedTreeFacts {
+struct ResolvedTreeFacts<'a> {
     #[serde(default)]
     manifest_integrity: BTreeMap<String, String>,
     #[serde(default)]
@@ -56,6 +58,8 @@ struct ResolvedTreeFacts {
     unsupported: Option<BTreeSet<String>>,
     #[serde(default)]
     dep_order: BTreeMap<String, crate::linked::ManifestKeyOrder>,
+    #[serde(default, borrow)]
+    link_bins: BTreeMap<String, BinField<'a>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +72,14 @@ impl ResolvedLockfile {
             Some((text, facts)) => (text, serde_json::from_str(facts)?),
             None => (raw, ResolvedTreeFacts::default()),
         };
+        let link_bins = facts
+            .link_bins
+            .into_iter()
+            .map(|(loc, bin)| {
+                let bins = normalize_bin_field(&bin, name_from_folder(&loc).as_deref());
+                (loc, bins)
+            })
+            .collect();
         Ok(Self {
             text: Arc::from(text),
             manifest_integrity: facts.manifest_integrity,
@@ -75,6 +87,7 @@ impl ResolvedLockfile {
             skipped: facts.skipped.map(Arc::new),
             unsupported: facts.unsupported.map(Arc::new),
             dep_order: Arc::new(facts.dep_order),
+            link_bins: Arc::new(link_bins),
         })
     }
 }
@@ -99,6 +112,10 @@ impl FastPathOptions {
                 .resolved_lockfile
                 .as_ref()
                 .and_then(|r| r.unsupported.clone()),
+            resolved_link_bins: self
+                .resolved_lockfile
+                .as_ref()
+                .map(|r| Arc::clone(&r.link_bins)),
         }
     }
 

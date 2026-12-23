@@ -250,16 +250,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known({ tree: folder }, {}), [['empty node_modules of a workspace'], 0, true]);
   assert.deepEqual(known({ tree: folder + file('packages/a/node_modules/b') }, {})[0], [], 'it was not empty');
   assert.deepEqual(known({ tree: 'd node_modules/a 0755\n' }, {}, { npmVersion: '11.6.1' })[0], [], 'not in a workspace');
-
-  const peer = (version) => ({ packages: { 'node_modules/b': { peer: true, optional: true, engines: { node: version } } } });
-  const present = { ...peer('>=99'), tree: file('node_modules/b') };
-  const removes = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
-  assert.deepEqual(known(present, peer('>=99'), removes), [[275], 0, true]);
-  assert.deepEqual(known(present, peer('>=99'), { ...removes, npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known({ ...present, ...peer('>=10') }, peer('>=10'), removes)[0], [], 'it supports this Node');
-  const nested = (target) => ({ ...present, tree: `d node_modules/b/node_modules/.bin 0755\nl node_modules/b/node_modules/.bin/run -> ../${target}/run.js\n` });
-  assert.deepEqual(known(nested('c'), peer('>=99'), removes), [[275], 0, true]);
-  assert.equal(known(nested('../../d'), peer('>=99'), removes)[1], 1, 'a link to another package');
 });
 
 test('a rule for a bundled package leaves the other packages alone', () => {
@@ -409,25 +399,6 @@ test('skips only the lockfile entries of what a skipped package bundles', () => 
   const dev = (at, flag) => ({ packages: { ...skipped, [at]: { dev: flag } }, tree });
   assert.deepEqual(known(dev('node_modules/c/node_modules/a'), dev('node_modules/c/node_modules/a', true), resolved), [[288], 0, true]);
   assert.deepEqual(known(dev('node_modules/d'), dev('node_modules/d', true), resolved)[0], [], 'no version of it bundles anything');
-});
-
-test('skips the new command of a workspace, and no other', () => {
-  const testCase = {
-    files: { 'package.json': {}, 'packages/a/package.json': { name: 'ws-a' }, 'packages/b/package.json': { name: 'ws-b' } },
-  };
-  const bin = { edits: [{ file: 'packages/a/package.json', key: ['bin'], value: 'cli.js' }], run: ['install'], exit: 0 };
-  const nothing = { edits: [], run: ['install'], exit: 0 };
-  const linked = (name) => ({ tree: `d node_modules/.bin 0755\nl node_modules/.bin/${name} -> ../${name}/cli.js\n` });
-  const run = { status: 'done-after-resolve', run: ['install'], testCase, history: [bin] };
-  assert.deepEqual(known({}, linked('ws-a'), run), [[291], 0, true]);
-  assert.deepEqual(known({}, linked('ws-b'), run)[0], [], 'its bin did not change');
-  const says = (text) => ({ stdout: `\n${text} in 1s\n` });
-  assert.deepEqual(known(says('changed 1 package'), says('up to date'), run), [[291], 0, false]);
-  assert.deepEqual(known(says('changed 1 package'), says('up to date'), { ...run, history: [nothing] })[0], [], 'no bin changed yet');
-  assert.deepEqual(known({}, linked('ws-a'), { ...run, history: [bin, nothing] })[0], [], 'the last install saved it');
-  assert.deepEqual(known({}, linked('ws-a'), { ...run, history: [{ ...bin, run: ['ci'] }, nothing] })[0], [291], 'npm ci saves nothing');
-  assert.deepEqual(known(says('changed 2 packages'), says('up to date'), run)[0], [], 'one workspace has a new bin');
-  assert.deepEqual(known({}, linked('ws-a'), { ...run, status: 'done', run: ['ci'] })[0], [], 'npm ci links it');
 });
 
 test('skips what older npm writes about packages it skipped', () => {

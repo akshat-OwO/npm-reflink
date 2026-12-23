@@ -611,22 +611,12 @@ mod linked {
         let hidden_text = hidden.to_string();
         let locked_bits = hidden_text.replace("sha512-AAAA", "sha512-BBBB");
         type Edit = Box<dyn Fn(&Path)>;
-        let cases: [(&str, Edit, bool); 11] = [
+        let cases: [(&str, Edit, bool); 9] = [
             ("same packages", Box::new(|_| {}), true),
-            (
-                "same workspace bin, written differently",
-                Box::new(manifest_in(WS, r#"{"name":"ws","bin":{"ws":"./cli.js"}}"#)),
-                true,
-            ),
             (
                 "other workspace bin",
                 Box::new(manifest_in(WS, r#"{"name":"ws","bin":"two.js"}"#)),
-                false,
-            ),
-            (
-                "no workspace bin",
-                Box::new(manifest_in(WS, r#"{"name":"ws"}"#)),
-                false,
+                true,
             ),
             (
                 "version npm cleans up",

@@ -6,9 +6,10 @@ mod reread;
 mod tests;
 mod unchanged;
 
-pub(crate) use self::reread::npm_rereads_the_same_tree;
 use self::{
-    hidden_lockfile_trust::{TreeTrust, lexical_normalize, tree_trust},
+    hidden_lockfile_trust::{
+        TreeTrust, installed_packages, lexical_normalize, read_hidden_lockfile, tree_trust,
+    },
     unchanged::{
         bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out, touches_bundle,
     },
@@ -17,3 +18,4 @@ pub use self::{
     hoisted::{Reconcile, plan_reconcile},
     linked::{LinkedReconcile, plan_linked_reconcile, stale_bins},
 };
+pub(crate) use self::{reread::npm_rereads_the_same_tree, unchanged::unchanged_in_tree};

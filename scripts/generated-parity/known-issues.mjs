@@ -67,6 +67,10 @@ function absentPackages(run) {
 
 const isForOtherPlatform = ({ os, cpu, libc }) => Boolean(os || cpu || libc);
 
+/** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
+const excludesNode = ({ engines }) =>
+  Number(/^>=(\d+)$/.exec(engines?.node)?.[1] ?? 0) > Number(process.versions.node.split('.')[0]);
+
 /** Optional packages that npm left out because `excludes` says so: by default, those for another platform. */
 function excludedPackages(run, excludes = isForOtherPlatform) {
   const packages = lockedPackages(run);
@@ -100,10 +104,6 @@ const rootManifest = ({ files = {} }, history) =>
     .flatMap(({ edits }) => edits)
     .filter(({ file }) => file === 'package.json')
     .reduce(editManifest, files['package.json'] ?? {});
-
-/** Whether `engines` excludes the running Node. Only for `>=<major>`, the form the generator writes. */
-const excludesNode = ({ engines }) =>
-  Number(/^>=(\d+)$/.exec(engines?.node)?.[1] ?? 0) > Number(process.versions.node.split('.')[0]);
 
 /** Whether `version` fits `range`. Only for the forms the generator writes. */
 function fits(range, version) {
@@ -361,28 +361,6 @@ export const RULES = [
     },
   },
   {
-    // On npm 10, `npm install` removes packages that became optional, such as an optional peer, when one
-    // of them doesn't support this Node. npm keeps them.
-    known: 275,
-    explains({ found, plain, reflink, npmMajor, path }) {
-      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
-      const packages = lockedPackages(plain);
-      const optional = (at) => packages[at].optional;
-      const unsupported = Object.keys(packages).filter(
-        (at) => optional(at) && [...withDependencies(packages, [at])].some((needed) => excludesNode(packages[needed])),
-      );
-      const kept = [...withDependencies(packages, unsupported)].filter((at) => optional(at) && !isInstalled(reflink, at));
-      const inside = (path) => kept.some((at) => path === at || path.startsWith(`${at}/`));
-      const files = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
-        if (kind === 'bin-links') return text.startsWith('- ') && inside(binOwner(text));
-        const locked = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
-        return locked ? inside(locked) && text.endsWith(' -> (absent)') : text.startsWith('- ') && inside(file);
-      });
-      if (files.length === 0) return [];
-      return keysOf([...files, ...entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text))]);
-    },
-  },
-  {
     // npm prints both kinds of warning while it extracts packages, and the Extract Hook is faster.
     known: 'order of tarball warnings',
     explains({ found, plain, reflink, npmMajor, workDir, testCase }) {
@@ -506,32 +484,6 @@ export const RULES = [
           return bundlers.some((bundler) => location.startsWith(`${bundler}/node_modules/`));
         }),
       );
-    },
-  },
-  {
-    // `npm install` links a workspace's changed `bin`. npm still links the old one, and the new one in
-    // the next install.
-    known: 291,
-    explains({ found, plain, reflink, path: { status }, run, history, testCase }) {
-      if (!['done-after-resolve', 'noop'].includes(status) || run[0] !== 'install') return [];
-      const edits = unsavedEdits(history);
-      const changed = Object.entries(testCase.files ?? {})
-        .filter(([file]) => edits.some((edit) => edit.file === file && edit.key[0] === 'bin'))
-        .map(([file, { name }]) => ({ folder: path.posix.dirname(file), name }))
-        .filter(({ folder }) => folder !== '.');
-      const targets = ({ name, folder }) => [`../${name}/`, `../${folder}/`];
-      const files = entriesOf(found, 'bin-links', 'project-files').filter(([, { kind, text }]) =>
-        changed.some((workspace) =>
-          kind === 'bin-links'
-            ? targets(workspace).some((target) => text.includes(` ${target}`))
-            : text.startsWith(`~ ${workspace.folder}/`) && text.endsWith(': mode 0644 -> 0755'),
-        ),
-      );
-      const [npm, ours] = [plain, reflink].map(({ stdout }) => Number(/\bchanged (\d+) package/.exec(stdout)?.[1] ?? 0));
-      if (files.length === 0 && !(npm > ours && npm - ours <= changed.length)) return [];
-      const folder = entriesOf(found, 'bin-links').filter(([, { text }]) => /^\+ d (?:\S+\/)?node_modules\/\.bin 0755$/.test(text));
-      const counts = entriesOf(found, 'stdout').filter(([, { text }]) => COUNTS.test(text));
-      return keysOf([...files, ...folder, ...counts]);
     },
   },
   {

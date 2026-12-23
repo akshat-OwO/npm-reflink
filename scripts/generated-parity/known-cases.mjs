@@ -98,17 +98,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 keeps `b`, an optional peer of `a`. npm-reflink removes it.
-    known: 275,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { peerDependencies: { b: '*' }, peerDependenciesMeta: { b: { optional: true } } } },
-      b: { '1.0.0': { engines: { node: '>=99' } } },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
-    steps: [step('install'), step('install', set('dependencies', 'b', null))],
-  },
-  {
     // npm prints "tarball data for ws-d seems to be corrupted" before it says that `@one/kappa` is
     // deprecated, and npm-reflink after it. This is about timing, so it needs these exact packages.
     known: 'order of tarball warnings',
@@ -282,20 +271,6 @@ const CASES = [
     },
     files: { 'package.json': manifest({}) },
     steps: [step('install', set('optionalDependencies', 'a', '1.0.0'))],
-  },
-  {
-    // The workspace gets its first command. npm links it in the next install.
-    known: 291,
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': {} } },
-    files: {
-      'package.json': manifest({ workspaces: ['packages/*'] }),
-      'packages/a/package.json': { name: 'ws-a', version: '1.0.0' },
-    },
-    steps: [
-      step('ci', { file: 'packages/a/package.json', key: ['bin'], value: 'cli.js' }),
-      step('install', set('dependencies', 'a', '1.0.0')),
-    ],
   },
   {
     // npm says that the bundled `d` is deprecated. `b` needs a newer `c` than the one in the bundle.
