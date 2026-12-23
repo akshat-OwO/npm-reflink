@@ -256,5 +256,10 @@ fn workspace_edits_update_in_place_as_npm_does() {
     add_file("before-update.txt");
     check_next(&h, Strategy::Hoisted, "ws-update", &vanilla, &hooked, &two);
     add_file("before-range-edit.txt");
+    for dir in [&vanilla, &hooked] {
+        let manifest = dir.join("package.json");
+        let tabs = fs::read_to_string(&manifest).unwrap().replace("  ", "\t");
+        fs::write(manifest, tabs).unwrap();
+    }
     check_range_edit(&h, "ws-range", &vanilla, &hooked);
 }

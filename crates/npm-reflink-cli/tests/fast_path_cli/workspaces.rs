@@ -398,6 +398,45 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
         "a no-op that read every installed package must mark the Hidden Lockfile as current"
     );
 
+    let manifest_path = project.path().join("package.json");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let tabs = serde_json::to_string_pretty(&value)
+        .unwrap()
+        .replace("  ", "\t");
+    fs::write(&manifest_path, tabs).unwrap();
+    let modified = |rel: &str| {
+        fs::metadata(project.path().join(rel))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    fs::File::open(project.path().join("packages/pkg-a"))
+        .unwrap()
+        .set_modified(modified("node_modules/.package-lock.json") + Duration::from_secs(1))
+        .unwrap();
+    let new_format_out = run_fast_path_cli(
+        project.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        scratch.path(),
+        fake_rt,
+        &["--command", "install", "--", "--ignore-scripts"],
+        false,
+    );
+    assert!(new_format_out.status.success());
+    assert_eq!(parse_single_json_stdout(&new_format_out)["status"], "noop");
+    assert!(
+        fs::read_to_string(&hidden_lockfile)
+            .unwrap()
+            .starts_with("{\n\t\"")
+    );
+    assert!(
+        modified("node_modules/.package-lock.json") >= modified("node_modules"),
+        "a rewritten Hidden Lockfile must stay newer than node_modules"
+    );
+    fs::write(&manifest_path, manifest).unwrap();
+
     fs::remove_dir_all(project.path().join("node_modules")).unwrap();
     fs::remove_dir_all(project.path().join("packages/pkg-b/node_modules")).unwrap();
     fs::create_dir_all(project.path().join("node_modules/.cache")).unwrap();

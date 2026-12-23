@@ -199,6 +199,7 @@ pub(crate) fn build_noop_or_fallback(
 
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),
+        Ok(true) if opts.post_resolve() => Ok(()),
         Ok(true) => {
             let guard = match lock_with {
                 Some(materializer) => {
@@ -307,7 +308,8 @@ pub(crate) fn sync_noop_hidden_lockfile(
 ) -> Result<bool, FastPathError> {
     let text_current = (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
-        && tree.entries_current;
+        && tree.entries_current
+        && !hidden_lockfile_needs_format(cwd, plan, manifests)?;
     if text_current && tree.reread_at.is_none() {
         return Ok(true);
     }
@@ -331,7 +333,12 @@ pub(crate) fn sync_noop_hidden_lockfile(
             None => {}
             Some(_) if !res.script_plan.is_empty() => res.hidden_lockfile_save = Some(expected),
             Some(checked_at) => {
-                let _ = set_file_modified(&hidden_path, checked_at);
+                let older = fs::metadata(&hidden_path)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|mtime| mtime < checked_at);
+                if older {
+                    let _ = set_file_modified(&hidden_path, checked_at);
+                }
             }
         }
         return Ok(true);
