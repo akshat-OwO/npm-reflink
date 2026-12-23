@@ -1,0 +1,91 @@
+{
+  "seed": "51397274395.1-246",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "mu_1": {
+      "0.3.0": {
+        "optionalDependencies": {
+          "gamma": "^2.0.0"
+        }
+      },
+      "1.1.0": {
+        "dependencies": {
+          "@one/kappa": "0.3.0"
+        }
+      }
+    },
+    "nu": {
+      "0.3.0": {},
+      "2.1.0": {
+        "engines": {
+          "node": ">=99"
+        }
+      }
+    },
+    "gamma": {
+      "0.3.0": {
+        "dependencies": {
+          "@two/beta": "2.1.0"
+        },
+        "bundleDependencies": [
+          "@two/beta"
+        ],
+        "$bundled": {
+          "@two/beta": "2.1.0",
+          "mu_1": "1.1.0"
+        }
+      }
+    },
+    "@two/beta": {
+      "2.1.0": {
+        "dependencies": {
+          "mu_1": "~1.1.0",
+          "@one/kappa": "^1.1.0"
+        }
+      }
+    },
+    "@one/kappa": {
+      "0.3.0": {
+        "dependencies": {
+          "nu": "~2.1.0"
+        }
+      },
+      "1.1.0": {
+        "optionalDependencies": {
+          "gamma": "^0.3.0"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "nu": "^0.3.0"
+      },
+      "devDependencies": {
+        "mu_1": "2.0.0 || 0.3.0"
+      },
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "packages/a/package.json": {
+      "name": "ws-a",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@two/beta": "^2.1.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}
