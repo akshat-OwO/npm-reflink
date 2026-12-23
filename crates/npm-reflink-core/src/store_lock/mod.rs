@@ -3,11 +3,14 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::store::{Store, StoreError};
 
 pub const STORE_LOCK_FILE: &str = "store.lock";
+
+const MARK_IN_USE_AT_MOST_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 #[must_use = "the store lock is released as soon as the guard is dropped"]
@@ -55,6 +58,21 @@ impl Store {
         Ok(guard)
     }
 
+    pub(crate) fn last_use(&self) -> Option<SystemTime> {
+        fs::metadata(self.lock_path()).ok()?.modified().ok()
+    }
+
+    fn mark_in_use(&self, lock: &File) {
+        let mut marked = self
+            .marked_in_use
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if marked.is_none_or(|at| at.elapsed() >= MARK_IN_USE_AT_MOST_EVERY) {
+            *marked = Some(Instant::now());
+            let _ = lock.set_modified(SystemTime::now());
+        }
+    }
+
     fn read_guard_uncached(&self) -> Result<StoreReadGuard, StoreError> {
         let path = self.lock_path();
         let lock_err = |source| StoreError::Lock {
@@ -68,7 +86,10 @@ impl Store {
             return Err(lock_err(err));
         }
         let file = match open_lock_file(&path) {
-            Ok(file) => file,
+            Ok(file) => {
+                self.mark_in_use(&file);
+                file
+            }
             Err(err) if is_unwritable(&err) => match File::open(&path) {
                 Ok(file) => file,
                 Err(err) if is_unwritable(&err) => {
@@ -85,6 +106,18 @@ impl Store {
             Err(err) if is_lock_unsupported(&err) => Ok(StoreReadGuard { file: None }),
             Err(source) => Err(lock_err(source)),
         }
+    }
+
+    pub(crate) fn is_in_use(&self) -> bool {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.lock_path())
+            .or_else(|_| File::open(self.lock_path()));
+        [lock.ok(), open_root_for_lock(self.root())]
+            .into_iter()
+            .flatten()
+            .any(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
     }
 
     pub fn try_evict_guard(&self) -> Result<EvictLock, StoreError> {

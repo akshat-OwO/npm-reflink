@@ -1,6 +1,13 @@
-use std::{collections::BTreeSet, ops::ControlFlow, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeSet,
+    ops::ControlFlow,
+    path::PathBuf,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::Instant,
+};
 
 use crate::{
+    cacache::{CacacheBridge, UsedEntries},
     eligibility::{InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
@@ -10,7 +17,7 @@ use crate::{
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
         result::{FastPathError, FastPathResult, FastPathStatus},
-        store_access::open_store,
+        store_access::{open_cacache_bridge, open_store},
     },
     lockfile::ProjectManifests,
     policy::Policy,
@@ -97,8 +104,66 @@ pub(super) enum Pass {
 pub(crate) fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
+    session: Option<&mut dyn GitSession>,
+    early: Option<&mut EarlyStaging<'_>>,
+) -> Result<FastPathResult, FastPathError> {
+    let mut opened = None;
+    let installed = run_passes(opts, materializer, session, early, &mut opened);
+    let Some(OpenedStore { store, bridge }) = opened else {
+        return installed;
+    };
+    let used = bridge.and_then(|bridge| bridge.take_used());
+    let mut result = match installed {
+        Ok(result) => result,
+        Err(err) => {
+            *failed_run().lock().unwrap_or_else(PoisonError::into_inner) = used;
+            return Err(err);
+        }
+    };
+    result.repaired = store.take_repair_notices();
+    result.used_entries = used;
+    Ok(result)
+}
+
+struct OpenedStore {
+    store: Store,
+    bridge: Option<CacacheBridge>,
+}
+
+type UsedEntriesListener = Box<dyn Fn(UsedEntries) + Send + Sync>;
+
+static USED_ENTRIES_LISTENER: OnceLock<UsedEntriesListener> = OnceLock::new();
+
+pub fn set_used_entries_listener(listener: UsedEntriesListener) -> bool {
+    USED_ENTRIES_LISTENER.set(listener).is_ok()
+}
+
+fn tell_used_entries_listener(bridge: Option<&CacacheBridge>) {
+    if let Some(listener) = USED_ENTRIES_LISTENER.get()
+        && let Some(used) = bridge.and_then(CacacheBridge::take_used)
+    {
+        listener(used);
+    }
+}
+
+fn failed_run() -> &'static Mutex<Option<UsedEntries>> {
+    static USED: Mutex<Option<UsedEntries>> = Mutex::new(None);
+    &USED
+}
+
+pub fn take_entries_a_failed_run_used() -> Option<UsedEntries> {
+    failed_run()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+fn run_passes(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
     mut session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
+    opened: &mut Option<OpenedStore>,
 ) -> Result<FastPathResult, FastPathError> {
     let mut pass = Pass::First;
     let mut unread_before: BTreeSet<String> = BTreeSet::new();
@@ -119,10 +184,17 @@ pub(crate) fn run_fast_path_inner(
             }
         };
 
-        let store = open_store(opts, materializer.tree_copier())?;
+        let store = match opened {
+            Some(opened) => &opened.store,
+            None => {
+                let store = open_store(opts, materializer.tree_copier())?;
+                let bridge = open_cacache_bridge(store.clone(), opts, &ctx.config).ok();
+                &opened.insert(OpenedStore { store, bridge }).store
+            }
+        };
         let mut ensured = proceed!(rounds::ensure_store_entries(
             &mut ctx,
-            &store,
+            store,
             &required_nm_roots,
             in_place.is_none() && !only_bundlers,
             match &mut session {
@@ -145,7 +217,7 @@ pub(crate) fn run_fast_path_inner(
         let pack_warnings = std::mem::take(&mut ensured.pack_warnings);
         let mut result = install_from_store(
             &mut ctx,
-            &store,
+            store,
             ensured,
             &required_nm_roots,
             in_place,
@@ -215,6 +287,7 @@ fn install_from_store(
         return stage::publish_empty_plan(ctx, store, required_nm_roots);
     }
 
+    tell_used_entries_listener(bridge.as_ref());
     let stage::Staged {
         mut staging_guard,
         entries,

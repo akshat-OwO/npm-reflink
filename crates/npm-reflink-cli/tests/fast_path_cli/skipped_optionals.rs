@@ -296,6 +296,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         entry
     };
     let omitted_peer = inside_beside(serde_json::json!({ "peer": true }));
+    let inside_peer = inside_beside(serde_json::json!({}));
     let unfit =
         inside_beside(serde_json::json!({ "optional": false, "os": ["npm-reflink-nowhere"] }));
 
@@ -455,6 +456,10 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 (
                     "node_modules/bundler/node_modules/beside/node_modules/peer",
                     &omitted_peer,
+                ),
+                (
+                    "node_modules/bundler/node_modules/beside/node_modules/peer/node_modules/unflagged",
+                    &inside_peer,
                 ),
             ],
             Some(vec![

@@ -2,6 +2,8 @@
 // published. Run: node --test scripts/nightly-parity/nightly-parity.test.mjs
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -271,6 +273,33 @@ test('deleting a checkout leaves the Package Store files it links to unchanged',
   } finally {
     await sandbox.remove('.');
   }
+});
+
+test('deletes a store while an Entry Check still adds read-only folders to it', async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-parity-test-'));
+  const sandbox = new Sandbox({ workDir, bin: 'npm-reflink' });
+  const version = path.join(sandbox.workDir, 'store', 'v2');
+  fs.mkdirSync(path.join(version, 'packages'), { recursive: true });
+  fs.writeFileSync(path.join(version, 'check.lock'), '');
+  const check = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    for (let i = 0; fs.existsSync('check.lock'); i += 1) {
+      try {
+        fs.mkdirSync('packages/' + i);
+        fs.writeFileSync('packages/' + i + '/file', 'x');
+        fs.chmodSync('packages/' + i, 0o555);
+      } catch {}
+      if (i === 20) console.log('busy');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  `], { cwd: version, stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => check.kill());
+  const ended = once(check, 'exit');
+  await once(check.stdout, 'data');
+  await sandbox.remove('store');
+  assert.equal(fs.existsSync(path.join(sandbox.workDir, 'store')), false);
+  await ended;
+  await sandbox.remove('.');
 });
 
 test('opens one issue, updates it, and closes it when nothing is left', async () => {

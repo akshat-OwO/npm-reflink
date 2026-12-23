@@ -66,7 +66,7 @@ impl Store {
     fn adopt(&self, legacy: &StoreEntry) -> Option<StoreEntry> {
         let integrity = legacy.integrity;
         let kind = legacy.kind;
-        self.publish_staged(&integrity, kind, Phase::Migrate, |staging| {
+        self.publish_staged(&integrity, kind, Phase::Migrate, RecordTo::Log, |staging| {
             self.copier
                 .copy_entry(&legacy.path, staging)
                 .map_err(|source| StoreError::CopyTree {
@@ -74,7 +74,8 @@ impl Store {
                     src: legacy.path.clone(),
                     dst: staging.to_path_buf(),
                     source,
-                })
+                })?;
+            Ok(StagedContents::Unknown)
         })
         .ok()
     }

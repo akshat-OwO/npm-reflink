@@ -30,7 +30,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
     ) -> Result<(), IneligibleReason> {
         let rejections = ctx.host_checks.rejections(loc, entry, engine_eval);
         if rejections.is_empty()
-            || (should_omit(entry, &ctx.effective.omit)
+            || (ctx.omission.is_by_flags(loc)
                 && *self
                     .skips_omitted_checks
                     .get_or_init(|| ctx.config.skips_omitted_engine_checks()))
@@ -54,7 +54,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             workspace_paths,
             inert,
             missing_from_bundles,
-            effective,
+            omission,
             cwd,
             manifests,
             config,
@@ -90,10 +90,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 continue;
             }
 
-            let link_target_entry = resolved_link_target(entry, packages);
-            let omit_entry = link_target_entry.unwrap_or(entry);
-
-            if should_omit(omit_entry, &effective.omit) {
+            if omission.contains(loc_str) {
                 if let Some(reason) = omitted_link_errors.remove(loc_str) {
                     self.sink.report(reason)?;
                     continue;

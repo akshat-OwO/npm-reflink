@@ -96,6 +96,12 @@ fn gc_older_than_reads_the_throttled_last_use() {
     );
     assert_eq!(dry_run(Duration::ZERO), vec![integrity(1), integrity(2)]);
 
+    let record = |seed| store.entry_record_path(&integrity(seed), EntryKind::ReadOnly);
+    store.file_new_records().unwrap();
+    fs::create_dir_all(record(9).parent().unwrap()).unwrap();
+    fs::copy(record(1), record(9)).unwrap();
+    ingest(&store, 5, "just installed");
+    assert!(!record(5).exists());
     let report = collect_garbage(
         &store,
         &GcOptions {
@@ -109,6 +115,11 @@ fn gc_older_than_reads_the_throttled_last_use() {
     assert_eq!(report.removed.len(), 1);
     assert!(!throttled.path().exists());
     assert!(rewritten.path().is_dir());
+    assert!(!record(1).exists(), "an evicted entry leaves no record");
+    assert!(record(2).is_file());
+    assert!(!record(9).exists(), "a record without an entry goes too");
+    assert!(record(5).is_file(), "gc files the records installs logged");
+    assert!(!store.root().join("v2/new-records").exists());
 }
 
 #[test]
@@ -249,8 +260,7 @@ fn retire_entry_restores_touched_entry_and_reseals_it() {
         }
 
         let shard = entry.path().parent().unwrap();
-        let shard_entries: Vec<_> = fs::read_dir(shard).unwrap().collect();
-        assert_eq!(shard_entries.len(), 1);
+        assert_eq!(sorted_real_dirs(shard).unwrap().len(), 1);
 
         set_mtime(entry.path(), old_time);
         let tombstone = retire_entry(&info, cutoff).unwrap().unwrap();

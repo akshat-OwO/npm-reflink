@@ -79,6 +79,9 @@ function startFinish(
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
       writeEngineWarnings(npmDir, engineWarnings, colorNow);
+      flushStoreRepairs((message) => {
+        writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
+      });
     }
     const writePackWarnings = () => {
       if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {

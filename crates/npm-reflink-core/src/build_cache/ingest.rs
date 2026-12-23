@@ -29,7 +29,7 @@ pub fn ingest_built(
         let _ = store.touch(&entry);
         return Ok(BuildIngestOutcome::Present);
     }
-    store.ingest_with(&id, |dst| {
+    store.ingest_build(&id, |dst| {
         materializer.copy_for_ingestion(src, dst)?;
         let nested = dst.join("node_modules");
         if fs::symlink_metadata(&nested).is_ok() {

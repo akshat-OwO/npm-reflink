@@ -1,8 +1,12 @@
-use std::{fmt::Write as _, path::PathBuf};
+use std::{
+    fmt::Write as _,
+    path::PathBuf,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use npm_reflink_core::{
     maintenance::{EntryInfo, StoreUsage, usage},
-    store::Store,
+    store::{LoggedRepair, Store},
 };
 
 use super::{
@@ -16,12 +20,14 @@ pub struct Status {
     store_root: PathBuf,
     store_exists: bool,
     usage: StoreUsage,
+    repairs: Vec<LoggedRepair>,
     hook: HookState,
 }
 
 pub fn gather(env: &AdminEnv) -> Result<Status, AdminError> {
     let store_root = env.store_root();
-    let usage = usage(&Store::new(&store_root)).map_err(|source| AdminError::Store {
+    let store = Store::new(&store_root);
+    let usage = usage(&store).map_err(|source| AdminError::Store {
         root: store_root.clone(),
         source,
     })?;
@@ -29,6 +35,7 @@ pub fn gather(env: &AdminEnv) -> Result<Status, AdminError> {
         store_exists: store_root.is_dir(),
         store_root,
         usage,
+        repairs: store.logged_repairs(),
         hook: HookState::detect(
             env.var("NODE_OPTIONS"),
             env.var("NPM_REFLINK"),
@@ -65,6 +72,23 @@ pub fn render(env: &AdminEnv, status: &Status) -> String {
         if let (Some(oldest), Some(newest)) = (&u.oldest, &u.newest) {
             let _ = writeln!(out, "Oldest:   {}", describe_entry(oldest));
             let _ = writeln!(out, "Newest:   {}", describe_entry(newest));
+        }
+        if let Some(last) = status.repairs.last() {
+            let _ = writeln!(
+                out,
+                "Repairs:  {} (last: {} on {}, {})",
+                status.repairs.len(),
+                last.repair
+                    .package
+                    .as_deref()
+                    .unwrap_or(&last.repair.integrity),
+                format_utc(
+                    UNIX_EPOCH
+                        .checked_add(Duration::from_secs(last.at))
+                        .unwrap_or(UNIX_EPOCH)
+                ),
+                last.repair.damage,
+            );
         }
     }
     let hook = env.display(&env.hook_path());

@@ -1,14 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    process::{Command as ProcessCommand, ExitCode, Stdio},
-};
+use std::{collections::BTreeMap, process::ExitCode};
 
 use npm_reflink_core::{
     fast_path::{DeferredTrash, SYNC_DELETE_ENV},
     store::Store,
 };
 
-use crate::{cli::ReapTrashArgs, stdio::errln};
+use crate::{cli::ReapTrashArgs, detached::detached_command, stdio::errln};
 
 pub(crate) fn run_reap_trash_cmd(args: ReapTrashArgs) -> ExitCode {
     let store = Store::new(&args.store_dir);
@@ -38,32 +35,8 @@ pub(crate) fn spawn_or_reap_trash(trash: &DeferredTrash) {
     if trash.entries.is_empty() {
         return;
     }
-    let spawned = std::path::absolute(&trash.store_root).and_then(|store_root| {
-        let exe = std::env::current_exe()?;
-        let mut cmd = ProcessCommand::new(exe);
-        cmd.arg("reap-trash")
-            .arg("--store-dir")
-            .arg(&store_root)
-            .arg("--")
-            .args(&trash.entries)
-            .current_dir(&store_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            cmd.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        }
-        cmd.spawn()
-    });
+    let spawned = detached_command("reap-trash", &trash.store_root)
+        .and_then(|mut cmd| cmd.arg("--").args(&trash.entries).spawn());
     if spawned.is_err() {
         let store = Store::new(&trash.store_root);
         for entry in &trash.entries {

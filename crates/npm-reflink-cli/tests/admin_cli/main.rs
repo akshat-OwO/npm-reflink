@@ -317,7 +317,18 @@ fn status_and_gc_use_npm_reflink_dir() {
         .unwrap();
     let vars = [("NPM_REFLINK_DIR", store.as_path())];
 
+    fs::write(
+        store.join("v2/repairs"),
+        "{\"at\":1700000000,\"package\":\"old-pkg@1.0.0\",\"integrity\":\"sha512-x\",\
+         \"damage\":\"`index.js` is missing\"}\nnot a repair\n",
+    )
+    .unwrap();
     let status = sb.ok(&["status"], &vars);
+    assert!(
+        status.contains("Repairs:  1 (last: old-pkg@1.0.0 on 2023-11-14"),
+        "{status}"
+    );
+    assert!(status.contains("`index.js` is missing)"), "{status}");
     assert!(
         status.starts_with("Store:    ~/store\nEntries:  1\n"),
         "{status}"

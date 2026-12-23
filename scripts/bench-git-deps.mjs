@@ -96,17 +96,9 @@ function parseArgs(argv) {
   return opts;
 }
 
-// Deletes a tree whose directories may be read-only (Store Entries).
+// Deletes a tree whose directories may be read-only (Store Entries). An Entry Check that outlived
+// npm may add a file meanwhile. It ends once it sees the store go, so try again.
 function removeTree(target) {
-  if (!fs.existsSync(target)) {
-    return;
-  }
-  try {
-    fs.rmSync(target, { recursive: true, force: true });
-    return;
-  } catch {
-    // Fall through: make every directory writable first.
-  }
   const writable = (p) => {
     const st = fs.lstatSync(p);
     if (!st.isDirectory()) {
@@ -117,8 +109,21 @@ function removeTree(target) {
       writable(path.join(p, name));
     }
   };
-  writable(target);
-  fs.rmSync(target, { recursive: true, force: true });
+  for (let attempt = 1; fs.existsSync(target); attempt += 1) {
+    try {
+      if (attempt > 1) {
+        writable(target);
+      }
+      fs.rmSync(target, { recursive: true, force: true });
+    } catch (error) {
+      if (attempt === 10) {
+        throw error;
+      }
+      if (attempt > 1) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      }
+    }
+  }
 }
 
 function run(cmd, args, options = {}) {

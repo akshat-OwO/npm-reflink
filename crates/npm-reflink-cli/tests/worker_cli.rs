@@ -30,6 +30,7 @@ impl Worker {
             .arg(store)
             .arg("--cacache-dir")
             .arg(cacache)
+            .env(WAIT_FOR_ENTRY_CHECK_ENV, "1")
             .env_remove("NPM_REFLINK_DEBUG");
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -236,8 +237,21 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
         assert_eq!(nlink(&nm.join("scripted/build.js")), 1);
         assert_store_published(&store);
     }
-
     worker.finish();
+
+    forget_entry_records(&store);
+    let mut worker = Worker::spawn(&store, &cache.join("_cacache"));
+    let resp = worker.call(
+        &json!({"id": 1, "op": "extract", "integrity": plain.to_sri(), "dest": nm.join("late")}),
+    );
+    assert_eq!(resp["hit"], true, "{resp}");
+    assert_eq!(resp["checksEntries"], true, "{resp}");
+    worker.finish();
+    assert_eq!(
+        entry_records(&store).len(),
+        1,
+        "only the entry the install used gets a record"
+    );
 }
 
 #[test]

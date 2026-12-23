@@ -1,4 +1,4 @@
-use super::*;
+use super::{record::EntryRecord, *};
 
 impl Store {
     pub fn publishes_writable_entries(&self) -> bool {
@@ -24,7 +24,9 @@ impl Store {
             });
         }
 
-        self.ingest_with_source(integrity, Some(src), |dst| self.copier.copy_tree(src, dst))
+        self.ingest_with_source(integrity, Provenance::Ingested, Some(src), |dst, _| {
+            self.copier.copy_tree(src, dst)
+        })
     }
 
     pub fn ingest_with(
@@ -32,14 +34,34 @@ impl Store {
         integrity: &Integrity,
         fill: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
-        self.ingest_with_source(integrity, None, fill)
+        self.ingest_with_source(integrity, Provenance::Ingested, None, |dst, _| fill(dst))
+    }
+
+    pub(crate) fn ingest_build(
+        &self,
+        integrity: &Integrity,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        self.ingest_with_source(integrity, Provenance::Built, None, |dst, _| fill(dst))
+    }
+
+    pub(crate) fn ingest_tarball(
+        &self,
+        integrity: &Integrity,
+        unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        self.ingest_with_source(integrity, Provenance::Ingested, None, |dst, hashes| {
+            *hashes = ContentHashes::LeftToTheTarball;
+            unpack(dst, hashes)
+        })
     }
 
     fn ingest_with_source(
         &self,
         integrity: &Integrity,
+        provenance: Provenance,
         src: Option<&Path>,
-        fill: impl FnOnce(&Path) -> io::Result<()>,
+        fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
         if let Some(existing) = self.lookup(integrity) {
             return Ok(existing);
@@ -50,7 +72,19 @@ impl Store {
         } else {
             EntryKind::ReadOnly
         };
-        self.publish_staged(integrity, kind, Phase::Ingest, |staging_path| {
+        self.ingest_as(integrity, kind, provenance, RecordTo::Log, src, fill)
+    }
+
+    pub(super) fn ingest_as(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        provenance: Provenance,
+        record_to: RecordTo,
+        src: Option<&Path>,
+        fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+    ) -> Result<StoreEntry, StoreError> {
+        self.publish_staged(integrity, kind, Phase::Ingest, record_to, |staging_path| {
             let stage_err = |source: io::Error| match src {
                 Some(src_path) => StoreError::CopyTree {
                     integrity: *integrity,
@@ -64,14 +98,15 @@ impl Store {
                     source,
                 },
             };
-            fill(staging_path).map_err(stage_err)?;
+            let mut hashes = ContentHashes::default();
+            fill(staging_path, &mut hashes).map_err(stage_err)?;
             if !is_real_dir(staging_path) {
                 return Err(stage_err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "staging callback did not create a directory",
                 )));
             }
-            Ok(())
+            Ok(StagedContents::Filled(provenance, hashes))
         })
     }
 
@@ -83,23 +118,29 @@ impl Store {
             return Ok(existing);
         }
         let integrity = entry.integrity;
-        self.publish_staged(&integrity, EntryKind::Writable, Phase::Migrate, |staging| {
-            self.copier
-                .copy_entry(&entry.path, staging)
-                .map_err(|source| StoreError::CopyTree {
-                    integrity,
-                    src: entry.path.clone(),
-                    dst: staging.to_path_buf(),
-                    source,
+        self.publish_staged(
+            &integrity,
+            EntryKind::Writable,
+            Phase::Migrate,
+            RecordTo::Log,
+            |staging| {
+                self.copier
+                    .copy_entry(&entry.path, staging)
+                    .map_err(|source| StoreError::CopyTree {
+                        integrity,
+                        src: entry.path.clone(),
+                        dst: staging.to_path_buf(),
+                        source,
+                    })?;
+                Ok(match self.entry_record(&integrity, entry.kind) {
+                    RecordState::Valid(record) => StagedContents::Copied(record),
+                    RecordState::Absent | RecordState::Unreadable => StagedContents::Unknown,
                 })
-        })
+            },
+        )
     }
 
-    fn ensure_shard_dir(
-        &self,
-        integrity: &Integrity,
-        kind: EntryKind,
-    ) -> Result<PathBuf, StoreError> {
+    fn ensure_shard_dir(&self, integrity: &Integrity, kind: EntryKind) -> Result<(), StoreError> {
         let version_dir = self.root.join(STORE_VERSION_DIR);
         let entries_dir = self.entries_dir_of(kind);
         let shard_dir = self.shard_dir(integrity, kind);
@@ -133,7 +174,28 @@ impl Store {
         for dir in [&version_dir, &entries_dir, &shard_dir] {
             ensure_not_symlink(dir)?;
         }
-        Ok(shard_dir)
+        Ok(())
+    }
+
+    fn ensure_shard_is_left(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+    ) -> Result<(), StoreError> {
+        let shard_dir = self.shard_dir(integrity, kind);
+        self.ensure_not_being_deleted()
+            .and_then(|()| {
+                if is_real_dir(&shard_dir) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            })
+            .map_err(|source| StoreError::CreateDir {
+                integrity: *integrity,
+                path: shard_dir,
+                source,
+            })
     }
 
     pub(super) fn publish_staged(
@@ -141,30 +203,54 @@ impl Store {
         integrity: &Integrity,
         kind: EntryKind,
         phase: Phase,
-        stage: impl FnOnce(&Path) -> Result<(), StoreError>,
+        record_to: RecordTo,
+        stage: impl FnOnce(&Path) -> Result<StagedContents, StoreError>,
     ) -> Result<StoreEntry, StoreError> {
         let final_path = self.entry_path_of(integrity, kind);
-        self.ensure_shard_dir(integrity, kind)?;
+        match record_to {
+            RecordTo::Log => self.ensure_shard_dir(integrity, kind)?,
+            RecordTo::Folder => self.ensure_shard_is_left(integrity, kind)?,
+        }
 
         let staging_path = self.unique_staging_path(integrity, kind);
         let mut guard = StagingGuard::new(staging_path.clone());
-        stage(&staging_path)?;
+        let contents = stage(&staging_path)?;
         crate::fault::step(phase.staged(), || Ok(())).map_err(|source| StoreError::Stage {
             integrity: *integrity,
             dst: staging_path.clone(),
             source,
         })?;
 
-        finalize_staged_tree(&staging_path, *integrity, kind)?;
-        let set_root = match kind {
-            EntryKind::Writable => set_dir_writable_entry_mode(&staging_path),
-            EntryKind::ReadOnly => ensure_dir_owner_writable(&staging_path),
-        };
-        set_root.map_err(|source| StoreError::SetPermissions {
-            integrity: *integrity,
-            path: staging_path.clone(),
-            source,
+        let record = self.finalize_staged(integrity, kind, &staging_path, |found| {
+            Ok(match contents {
+                StagedContents::Filled(provenance, hashes) => Some(EntryRecord::of_tree(
+                    *integrity,
+                    provenance,
+                    &staging_path,
+                    found,
+                    &hashes,
+                )?),
+                StagedContents::Copied(record) => Some(record.with_modes_of(kind)),
+                StagedContents::Unknown => None,
+            })
         })?;
+        if let Some(record) = &record {
+            let is_logged = record_to == RecordTo::Log && record.provenance != Provenance::Built;
+            let recorded = crate::fault::step("entry-recorded", || {
+                if is_logged {
+                    self.log_new_record(record, kind)
+                } else {
+                    self.write_entry_record(record, kind)
+                }
+            });
+            if !is_logged {
+                recorded.map_err(|source| StoreError::Record {
+                    integrity: *integrity,
+                    path: self.entry_record_path(integrity, kind),
+                    source,
+                })?;
+            }
+        }
         crate::fault::point(phase.finalized());
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
@@ -173,12 +259,16 @@ impl Store {
                 if kind == EntryKind::ReadOnly {
                     ensure_dir_read_only(&final_path, *integrity)?;
                 }
-                Ok(StoreEntry {
+                let entry = StoreEntry {
                     integrity: *integrity,
                     path: final_path,
                     kind,
                     last_used: None,
-                })
+                };
+                if phase == Phase::Ingest {
+                    self.note_ingested(&entry);
+                }
+                Ok(entry)
             }
             Err(err) if is_rename_race_error(&err) => {
                 if let Some(existing) = self.lookup_kind(integrity, kind) {
@@ -206,7 +296,31 @@ impl Store {
         }
     }
 
-    fn unique_staging_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
+    pub(super) fn finalize_staged<T>(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+        staging: &Path,
+        record: impl FnOnce(Vec<Found>) -> io::Result<T>,
+    ) -> Result<T, StoreError> {
+        let found = finalize_staged_tree(staging, *integrity, kind)?;
+        let set_root = match kind {
+            EntryKind::Writable => set_dir_writable_entry_mode(staging),
+            EntryKind::ReadOnly => ensure_dir_owner_writable(staging),
+        };
+        set_root.map_err(|source| StoreError::SetPermissions {
+            integrity: *integrity,
+            path: staging.to_path_buf(),
+            source,
+        })?;
+        record(found).map_err(|source| StoreError::Record {
+            integrity: *integrity,
+            path: self.entry_record_path(integrity, kind),
+            source,
+        })
+    }
+
+    pub(super) fn unique_staging_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
         let hex = integrity.hex();
         let hex16 = &hex[..16];
         let pid = std::process::id();
@@ -217,6 +331,19 @@ impl Store {
         let name = format!("{STAGING_PREFIX}{hex16}-{pid}-{nanos:08x}{seq:08x}");
         self.shard_dir(integrity, kind).join(name)
     }
+}
+
+#[derive(Debug)]
+pub(super) enum StagedContents {
+    Filled(Provenance, ContentHashes),
+    Copied(EntryRecord),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordTo {
+    Log,
+    Folder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,16 +377,16 @@ fn is_rename_race_error(err: &io::Error) -> bool {
     )
 }
 
-struct StagingGuard {
+pub(super) struct StagingGuard {
     path: Option<PathBuf>,
 }
 
 impl StagingGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.path = None;
     }
 

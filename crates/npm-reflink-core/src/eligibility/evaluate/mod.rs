@@ -14,6 +14,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
     pub(super) missing_from_bundles: &'a BTreeSet<String>,
+    pub(super) omission: &'a Omission<'a>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) lockfile_raw: Option<&'a str>,
@@ -263,11 +264,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     };
 
     let optional_sets = OptionalSets::new(graph, &workspace_paths, config);
+    let omission = Omission::new(packages, &workspace_paths, &effective.omit, config);
     let skip_inputs = SkipInputs {
         packages,
         workspace_paths: &workspace_paths,
         optional_sets: &optional_sets,
-        omit: &effective.omit,
+        omission: &omission,
         host: (opt_os, opt_cpu, opt_libc),
         known: known_skips,
         effective: &effective,
@@ -289,15 +291,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &mut engine_eval,
     )?;
 
-    let bundles = index_bundles(
-        sink,
-        packages,
-        root_lock,
-        manifests,
-        &workspace_paths,
-        &inert,
-        &effective,
-    )?;
+    let bundles = index_bundles(sink, &skip_inputs, root_lock, manifests, &inert)?;
     let context = PlanContext {
         cmd,
         effective: &effective,
@@ -310,6 +304,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bundles,
         inert: &inert,
         missing_from_bundles: &unpack_skips.missing_from_bundles,
+        omission: &omission,
         manifests,
         cwd,
         lockfile_raw,
@@ -445,6 +440,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             registry_manifests,
             integrity_fetches,
             omitted,
+            omission: &omission,
             skipped_parent_dirs,
             skipped_bundlers,
             left_out_in_tree,

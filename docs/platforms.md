@@ -73,13 +73,14 @@ These send an install to npm's normal path, with the Extract Hook, before `node_
 | Limitation | What to do |
 | --- | --- |
 | npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there. See [IDEs and CI](usage.md#ides-and-ci). |
-| Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. So can a package's install script run outside npm after an install that skipped it, such as `node node_modules/esbuild/install.js`. | Set `NPM_REFLINK_HARDLINKS=0`, or run the script with `npm rebuild <package>`. |
+| Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. So can a package's install script run outside npm after an install that skipped it, such as `node node_modules/esbuild/install.js`. If you or a script make such a file writable, it can become read-only again after a later install, in this or another project. An execute bit you or a tool adds stays, and later projects get it too: once `electron-builder` has made `7za` from `7zip-bin` executable in one project, it is `0555` or `0755` in the next, where npm gives `0644`. | Set `NPM_REFLINK_HARDLINKS=0`, or run the script with `npm rebuild <package>`. |
 | An install straight from `package-lock.json` doesn't run npm's audit, so npm's "audited N packages" and "found N vulnerabilities" lines are missing. A Fast-Path Install after npm resolves the tree, such as one without a lockfile, still audits. | Run `npm audit`, or `npm ci --audit`, which hands the install to npm. Set `audit=true` in `.npmrc` to do that on every install. |
 | With `--prefer-online`, npm-reflink reuses local tarballs even if the registry would now reject the request. | Run plain npm without the hook to check registry access. |
 | With `--timing`, the timing file and stderr cover only the steps npm runs. | Run plain npm without the hook to measure phases the Fast-Path replaces. |
 | A cold install with a lockfile and empty caches still downloads every tarball, so it gains less than a warm one: up to 1.3× faster than npm. | None. The large gains come from the second install on. |
 | An install that resolves the dependency graph (no lockfile, `npm install <pkg>`, `npm update`) still runs npm's resolver. Resolution Prefetch makes it 1.2× to 4× faster than npm, and a cold one comes close to pnpm. With a warm cache, pnpm and bun stay faster. | Commit `package-lock.json` and use `npm ci` where you can. |
 | A restored built dependency skips what its scripts wrote outside the package, such as the browser Cypress or Puppeteer downloads into `~/.cache`. | Run the package's own install command, or set `NPM_REFLINK_BUILD_CACHE=0`. |
+| The first install that uses a damaged Store Entry installs the damage, where npm would recover. npm-reflink checks the entries once no install has used the store for 5 seconds, so installs before that can get the damage too, and a container that ends sooner isn't checked. Later installs get a sound copy. | Run `npm ci` again in the project the [warning](usage.md#damaged-packages-in-the-store) names. |
 | A store on another filesystem than your projects means copies, not clones or hardlinks. | Set `NPM_REFLINK_DIR` to a folder on the same filesystem as your projects. |
 | `npm-reflink doctor --benchmark` doesn't run on projects with workspaces or `file:` and `link:` dependencies. | None. |
 
@@ -89,7 +90,9 @@ In these cases a detail of the install differs from npm's. They are rare and non
 
 | npm | Difference |
 | --- | --- |
+| Before 11.18.0 | When `--omit` leaves out a `file:` package whose folder has a `node_modules` of its own, each `npm install` installs the packages in it again and counts them in "added N packages". When they are already there, npm-reflink leaves them as they are and says `up to date`. |
 | Before 11.6.2 | npm-reflink links a command that npm leaves out. When two packages provide the same command and one is skipped because it is for another platform or left out by `--omit`, older npm can create no link. npm-reflink links the installed package's command, as npm does since 11.6.2. |
+| Before 11.6.2 | When a bundled package needs another version of a package in its bundle, npm can warn "invalid or damaged lockfile detected" about the lockfile it is writing. npm-reflink installs the same packages without that warning. |
 | Before 11.6.0 | npm-reflink replaces `${VAR?}` in `.npmrc` with an empty string when `VAR` isn't set, as npm does since 11.6.0. Older npm doesn't know this form and keeps the text, so it can read such a setting differently. |
 | 10 | npm warns that a package is deprecated even when only a skipped optional package needs it, so it isn't installed. npm-reflink doesn't warn about it. |
 | 10 | When your project has a skipped optional package with `bundleDependencies`, `npm install` can leave an empty `node_modules` folder in a package whose dependency moved, if another package had a command of the same name. npm-reflink leaves no such folder. |

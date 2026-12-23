@@ -72,6 +72,18 @@ const CASES = [
     steps: [step('ci')],
   },
   {
+    // npm installs `lk/node_modules/a` again and prints "added 1 package". npm-reflink prints "up to date".
+    known: 'packages of an omitted link',
+    npm: [10, 11],
+    versions: ['10.8.0', '11.17.0'],
+    packages: { a: { '1.0.0': {}, '2.0.0': {} } },
+    files: {
+      'package.json': manifest({ dependencies: { a: '2.0.0' }, devDependencies: { lk: 'file:lk' } }),
+      'lk/package.json': { name: 'lk', version: '1.0.0', dependencies: { a: '1.0.0' } },
+    },
+    steps: [step('install --omit=dev'), step('install --omit=dev')],
+  },
+  {
     // npm creates an empty `node_modules/a/node_modules/b`. The Fast-Path doesn't.
     known: 'empty folder of an omitted package',
     npm: [11],
@@ -331,18 +343,20 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // `c` needs an optional `d` for another platform, and the bundle has an older `d`. npm-reflink
-    // saves `d@2.0.0` in package-lock.json.
-    known: 298,
-    npm: [11, 12],
-    except: ['11.0.0', '11.6.1'],
+    // `a` bundles `c`, which needs the `a` that bundles it, and `b`, which needs a newer `a`.
+    known: 'damaged lockfile warning',
+    npm: [10, 11],
+    versions: ['10.8.0', '11.6.1'],
     packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0', c: '1.0.0', d: '1.0.0' } } },
-      b: { '1.0.0': { optionalDependencies: { c: '1.0.0', d: '1.0.0' } } },
-      c: { '1.0.0': { optionalDependencies: { d: '2.0.0' } } },
-      d: { '1.0.0': {}, '2.0.0': { os: ['win32'] } },
+      a: {
+        '1.0.0': { dependencies: { d: '1.0.0' }, optionalDependencies: { b: '1.0.0' }, bundleDependencies: true, $bundled: { b: '1.0.0', c: '1.0.0' } },
+        '1.1.0': { optionalDependencies: { b: '~1.0.0' } },
+      },
+      b: { '1.0.0': { dependencies: { a: '^1.1.0', c: '^1.0.0' } } },
+      c: { '1.0.0': { dependencies: { a: '1.0.0' }, engines: { node: '>=99' } } },
+      d: { '1.2.3': {} },
     },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
+    files: { 'package.json': manifest({ dependencies: { a: '^1.0.0' } }) },
     steps: [step('install')],
   },
   {

@@ -88,6 +88,7 @@ pub fn extract_built(
         entry
     };
     let _ = store.touch(&entry);
+    store.note_used([&entry]);
 
     if fs::symlink_metadata(staging).is_ok() {
         return Err(BuildCacheError::Io {

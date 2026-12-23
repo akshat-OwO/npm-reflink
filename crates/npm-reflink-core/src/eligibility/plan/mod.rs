@@ -102,6 +102,8 @@ pub struct Plan {
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
     #[serde(skip)]
+    pub(crate) unlisted: BTreeSet<String>,
+    #[serde(skip)]
     pub skipped_parent_dirs: BTreeSet<String>,
     #[serde(skip)]
     pub missing_from_bundles: BTreeSet<String>,

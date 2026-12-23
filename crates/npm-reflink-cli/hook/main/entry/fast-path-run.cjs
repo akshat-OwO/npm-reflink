@@ -21,6 +21,7 @@ function attachFastPathRun(h) {
     if (!parsedResult || typeof parsedResult !== 'object') {
       return { error: 'non-object JSON response' };
     }
+    noteStoreRepairs(parsedResult);
     return { result: parsedResult };
   };
 

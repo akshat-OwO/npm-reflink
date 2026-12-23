@@ -1,4 +1,7 @@
 use super::*;
+use crate::pause;
+
+const DIGEST_CHUNK: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifiedContent {
@@ -90,7 +93,16 @@ pub(super) fn verify_digest_bytes(
     expected: Integrity,
     blob_path: &Path,
 ) -> Result<(), CacacheError> {
-    let digest: [u8; 64] = Sha512::digest(bytes).into();
+    let mut hasher = Sha512::new();
+    for chunk in bytes.chunks(DIGEST_CHUNK) {
+        pause::point().map_err(|source| CacacheError::ReadContent {
+            integrity: expected,
+            path: blob_path.to_path_buf(),
+            source,
+        })?;
+        hasher.update(chunk);
+    }
+    let digest: [u8; 64] = hasher.finalize().into();
     let actual = Integrity::from_sha512_bytes(digest);
     if actual != expected {
         return Err(CacacheError::IntegrityMismatch {
@@ -111,8 +123,8 @@ pub(super) fn verify_digest_stream(
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = file
-            .read(&mut buf)
+        let n = pause::point()
+            .and_then(|()| file.read(&mut buf))
             .map_err(|source| CacacheError::ReadContent {
                 integrity: expected,
                 path: blob_path.to_path_buf(),

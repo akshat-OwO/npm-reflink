@@ -19,6 +19,11 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
             }
         }
     };
+    if !opts.dry_run
+        && let Some(_lock) = store.try_check_lock()
+    {
+        let _ = store.file_new_records();
+    }
     let layout = scan(store)?;
     let retention = if opts.older_than.is_zero() {
         Duration::ZERO
@@ -93,6 +98,13 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
 
     if !opts.dry_run {
         let _ = store.retain_install_scripts(&present);
+        for record in &layout.records {
+            let entry = store.entry_path_of(&record.integrity, record.kind);
+            if matches!(fs::symlink_metadata(entry), Err(err) if err.kind() == io::ErrorKind::NotFound)
+            {
+                let _ = fs::remove_file(&record.path);
+            }
+        }
     }
     drop(evict_guard);
 

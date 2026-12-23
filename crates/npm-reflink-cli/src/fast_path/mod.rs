@@ -9,12 +9,13 @@ use std::{
     path::Path,
     process::ExitCode,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use npm_reflink_core::fast_path::{
     FastPathOptions, GitKeys, PublicationOutcome, ResolvedLockfile, is_debug_enabled_in,
     publication_outcome, run_fast_path, run_fast_path_with_git_session,
-    run_fast_path_with_prefetch_session, set_publication_listener,
+    run_fast_path_with_prefetch_session, set_publication_listener, take_entries_a_failed_run_used,
 };
 use npm_reflink_fs::Materializer;
 
@@ -26,6 +27,7 @@ use self::{
 };
 use crate::{
     cli::FastPathArgs,
+    entry_check::{ChecksStarting, npm_process, spawn_entry_check},
     hook, progress,
     runtime_env::resolve_runtime_env,
     stdio::{errln, print_out},
@@ -33,6 +35,8 @@ use crate::{
 };
 
 pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
+    let npm = npm_process();
+    let started = SystemTime::now();
     let git = if args.git_keys_stdin {
         let mut raw = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut raw) {
@@ -144,6 +148,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         resolved_lockfile,
     };
 
+    let checks_starting = ChecksStarting::while_installing(&opts.cwd, started, npm.as_ref());
     let mut materializer = Materializer::new();
     if post_resolve
         && prefetch_session.is_none()
@@ -176,6 +181,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     } else {
         run_fast_path(&opts, &materializer)
     };
+    checks_starting.finish();
     let report = display.map(progress::TtyProgress::finish);
     if let Some(refresh) = hook_refresh {
         let _ = refresh.join();
@@ -185,6 +191,9 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             result.progress_report = report;
             if let Some(trash) = &result.deferred_trash {
                 spawn_or_reap_trash(trash);
+            }
+            if let Some(used) = &result.used_entries {
+                let _ = spawn_entry_check(used, &opts.cwd, started, npm.as_ref());
             }
             match serde_json::to_string(&result) {
                 Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
@@ -196,6 +205,9 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         }
         Err(err) => {
             errln!("npm-reflink fast-path internal error: {err}");
+            if let Some(used) = take_entries_a_failed_run_used() {
+                let _ = spawn_entry_check(&used, &opts.cwd, started, npm.as_ref());
+            }
             if post_resolve {
                 match publication_outcome() {
                     PublicationOutcome::RolledBack => {
