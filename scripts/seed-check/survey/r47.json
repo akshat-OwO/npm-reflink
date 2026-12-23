@@ -1,0 +1,83 @@
+{
+  "seed": "51435507451.1-47",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "alpha": {
+      "2.0.0": {
+        "dependencies": {
+          "nu": "latest",
+          "mu_1": "^1.0.0",
+          "@one/alpha": "1.1.0"
+        }
+      }
+    },
+    "mu_1": {
+      "1.0.0": {
+        "peerDependencies": {
+          "alpha": ">=1 || >=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "alpha": {
+            "optional": true
+          }
+        }
+      }
+    },
+    "nu": {
+      "1.0.0": {
+        "dependencies": {
+          "alpha": "*"
+        }
+      }
+    },
+    "@one/alpha": {
+      "1.1.0": {
+        "dependencies": {
+          "alpha": "*"
+        },
+        "bundleDependencies": true,
+        "$bundled": {
+          "alpha": "2.0.0",
+          "nu": "1.0.0",
+          "mu_1": "1.0.0"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "@one/alpha": "^1.1.0"
+      },
+      "devDependencies": {
+        "alpha": "2.0.0 || 1.2.3"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "ci"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "devDependencies",
+            "alpha"
+          ],
+          "value": null
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

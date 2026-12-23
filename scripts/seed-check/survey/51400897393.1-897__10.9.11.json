@@ -1,0 +1,202 @@
+{
+  "seed": "51400897393.1-897",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "beta": {
+      "2.1.0": {
+        "dependencies": {
+          "@one/kappa": "~2.0.0"
+        }
+      }
+    },
+    "epsilon": {
+      "2.0.0": {
+        "optionalDependencies": {
+          "lambda.js": "0.3.0"
+        }
+      }
+    },
+    "nu": {
+      "0.3.0": {
+        "dependencies": {
+          "alpha-alias": "npm:alpha@1.x"
+        },
+        "bin": {
+          "run": "bin/run.js"
+        }
+      }
+    },
+    "@one/kappa": {
+      "2.0.0": {
+        "dependencies": {
+          "delta-alias": "npm:delta@^1.1.0"
+        },
+        "peerDependencies": {
+          "@one/alpha": ">=0.3.0"
+        }
+      }
+    },
+    "mu_1": {
+      "1.1.0": {
+        "bin": {
+          "run": "bin/run.js"
+        }
+      }
+    },
+    "lambda.js": {
+      "0.3.0": {
+        "dependencies": {
+          "delta": "1.2.3"
+        },
+        "os": [
+          "win32"
+        ]
+      },
+      "1.2.3": {
+        "dependencies": {
+          "@one/alpha": "^3.0.0-beta.1",
+          "alpha": "^1.2.3"
+        }
+      }
+    },
+    "delta": {
+      "1.2.3": {
+        "dependencies": {
+          "zeta-js": "^0.3.1",
+          "alpha": "0.3.1"
+        }
+      },
+      "2.1.0": {}
+    },
+    "alpha": {
+      "0.3.1": {
+        "dependencies": {
+          "zeta-js": "0.3.0"
+        },
+        "peerDependencies": {
+          "delta": "2.1.0"
+        }
+      },
+      "1.2.3": {
+        "dependencies": {
+          "zeta-js": "1.2.3 || 0.3.0",
+          "@one/alpha": "~1.0.0"
+        }
+      },
+      "2.1.0": {}
+    },
+    "zeta-js": {
+      "0.3.0": {
+        "dependencies": {
+          "@one/alpha": "3.0.0-beta.1"
+        }
+      },
+      "0.3.1": {
+        "dependencies": {
+          "@one/alpha": "1.0"
+        },
+        "bundleDependencies": [
+          "@one/alpha"
+        ],
+        "$bundled": {
+          "@one/alpha": "1.0.0"
+        }
+      },
+      "1.1.0": {
+        "dependencies": {
+          "@one/alpha": "1.0"
+        },
+        "funding": "https://example.com/a"
+      },
+      "1.2.3": {
+        "dependencies": {
+          "@one/alpha": "*"
+        },
+        "optionalDependencies": {
+          "lambda.js": "1.2"
+        },
+        "bin": {
+          "run": "bin/run.js",
+          "alpha": "bin/alpha.js"
+        }
+      }
+    },
+    "@one/alpha": {
+      "0.3.1": {
+        "peerDependencies": {
+          "mu_1": ">=1 || >=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "mu_1": {
+            "optional": true
+          }
+        },
+        "bin": "cli.js"
+      },
+      "1.0.0": {
+        "peerDependencies": {
+          "@one/kappa": "*",
+          "nu": ">=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "@one/kappa": {
+            "optional": true
+          }
+        },
+        "bin": {
+          "tool": "bin/tool.js"
+        },
+        "$binMode": 420
+      },
+      "3.0.0-beta.1": {
+        "optionalDependencies": {
+          "lambda.js": "0.3.0"
+        },
+        "bin": {
+          "run": "bin/run.js"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "beta": "2.x",
+        "epsilon": "~2.0.0",
+        "mu_1": "^0.3.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "install"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "dependencies",
+            "mu_1"
+          ],
+          "value": "^1.1.0"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    },
+    {
+      "edits": [],
+      "run": [
+        "ci"
+      ]
+    }
+  ]
+}

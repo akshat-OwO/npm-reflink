@@ -1,0 +1,95 @@
+{
+  "seed": "51403574759.1-153",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "nu": {
+      "1.2.3": {
+        "peerDependencies": {
+          "beta": ">=0.3.0"
+        }
+      }
+    },
+    "lambda.js": {
+      "2.0.0": {
+        "dependencies": {
+          "@one/kappa": "~2.1.0"
+        },
+        "bundleDependencies": [
+          "@one/kappa",
+          "beta"
+        ],
+        "$bundled": {
+          "@one/kappa": "2.1.0"
+        }
+      }
+    },
+    "mu_1": {
+      "0.3.1": {
+        "dependencies": {
+          "beta": "^1.2.3"
+        },
+        "os": [
+          "darwin"
+        ]
+      }
+    },
+    "@one/kappa": {
+      "2.1.0": {
+        "optionalDependencies": {
+          "mu_1": "^0.3.0"
+        }
+      }
+    },
+    "beta": {
+      "1.2.3": {
+        "optionalDependencies": {
+          "lambda.js": "^2.0.0"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "beta": "~1.2.3",
+        "@one/kappa": "^2.1.0"
+      },
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "packages/a/package.json": {
+      "name": "ws-a",
+      "version": "1.0.0",
+      "devDependencies": {
+        "nu": "latest"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "ci"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "dependencies",
+            "beta"
+          ],
+          "value": null
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "seed": "51400278496.1-246",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "@one/kappa": {
+      "2.0.0": {
+        "dependencies": {
+          "gamma": "^3.0.0-beta.1"
+        }
+      }
+    },
+    "delta": {
+      "0.3.0": {},
+      "1.2.3": {
+        "optionalDependencies": {
+          "@one/kappa": "^2.0.0"
+        }
+      }
+    },
+    "gamma": {
+      "3.0.0-beta.1": {
+        "peerDependencies": {
+          "delta": "^0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "delta": {
+            "optional": true
+          }
+        },
+        "bundleDependencies": [
+          "alpha"
+        ]
+      }
+    },
+    "@one/alpha": {
+      "1.1.0": {
+        "optionalDependencies": {
+          "@one/kappa": "2.x"
+        }
+      }
+    },
+    "alpha": {
+      "0.3.1": {}
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "@one/alpha": "~1.1.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "devDependencies",
+            "delta"
+          ],
+          "value": "^1.2.3"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

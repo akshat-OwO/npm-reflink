@@ -1,0 +1,95 @@
+{
+  "seed": "51400897393.1-1189",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "epsilon": {
+      "2.0.0": {
+        "peerDependencies": {
+          "gamma": ">=1 || >=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "gamma": {
+            "optional": true
+          }
+        }
+      }
+    },
+    "@two/beta": {
+      "0.3.1": {}
+    },
+    "beta": {
+      "0.3.0": {
+        "dependencies": {
+          "gamma": "^1.0.0"
+        }
+      }
+    },
+    "gamma": {
+      "1.0.0": {
+        "dependencies": {
+          "zeta-js": "^0.3.0"
+        }
+      }
+    },
+    "zeta-js": {
+      "0.3.0": {
+        "dependencies": {
+          "delta": "0.x"
+        },
+        "bundleDependencies": [
+          "delta"
+        ],
+        "$bundled": {
+          "delta": "0.3.0"
+        }
+      }
+    },
+    "delta": {
+      "0.3.0": {}
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "epsilon": "2.0",
+        "@two/beta": "^0.3.1"
+      },
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "packages/a/package.json": {
+      "name": "ws-a",
+      "version": "1.0.0",
+      "devDependencies": {
+        "beta": "0.3.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "ci"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "dependencies",
+            "@two/beta"
+          ],
+          "value": "0.3.1"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

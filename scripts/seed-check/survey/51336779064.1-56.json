@@ -1,0 +1,70 @@
+{
+  "seed": "51336779064.1-56",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "nu": {
+      "0.3.1": {}
+    },
+    "delta": {
+      "0.3.1": {
+        "dependencies": {
+          "@one/kappa": "~1.1.0"
+        },
+        "bundleDependencies": true
+      }
+    },
+    "@one/kappa": {
+      "1.1.0": {
+        "peerDependencies": {
+          "nu": ">=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "nu": {
+            "optional": true
+          }
+        }
+      }
+    },
+    "zeta-js": {
+      "2.1.0": {
+        "optionalDependencies": {
+          "delta": "0.x"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "zeta-js": "~2.1.0"
+      },
+      "devDependencies": {
+        "nu": "0.3.1",
+        "@one/kappa": ">=1.0.0"
+      },
+      "optionalDependencies": {
+        "delta": "0.3.1"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "optionalDependencies",
+            "delta"
+          ],
+          "value": null
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

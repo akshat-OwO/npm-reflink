@@ -1,0 +1,237 @@
+{
+ "seed": "51356305006.1-125",
+ "npmrc": {},
+ "publicTarballs": false,
+ "packages": {
+  "alpha": {
+   "0.3.1": {
+    "dependencies": {
+     "gamma": "^2.0.0",
+     "@two/beta": "^1.1.0",
+     "@one/alpha": "~2.1.0"
+    },
+    "bundleDependencies": [
+     "gamma",
+     "@two/beta",
+     "@one/alpha"
+    ],
+    "$bundled": {
+     "gamma": "2.0.0",
+     "@two/beta": "1.1.0",
+     "@one/alpha": "2.1.0",
+     "lambda.js": "1.2.3"
+    }
+   },
+   "1.0.0": {
+    "bin": {
+     "beta": "bin/beta.js"
+    },
+    "deprecated": "alpha 1.0.0 is old"
+   },
+   "1.2.3": {
+    "dependencies": {
+     "gamma-alias": "npm:gamma@*"
+    },
+    "optionalDependencies": {
+     "lambda.js": ""
+    }
+   },
+   "2.1.0": {
+    "dependencies": {
+     "gamma": "^2.0.0",
+     "@two/beta": "~1.0.0",
+     "@one/alpha": "~2.1.0"
+    }
+   }
+  },
+  "@one/alpha": {
+   "0.3.1": {
+    "dependencies": {
+     "@two/beta": "^0.3.0"
+    },
+    "bin": {
+     "alpha": "bin/alpha.js"
+    },
+    "$binMode": 420
+   },
+   "1.1.0": {
+    "dependencies": {
+     "gamma": "^1.0.0",
+     "@two/beta": "^0.3.0"
+    }
+   },
+   "2.0.0": {
+    "dependencies": {
+     "gamma": "2.0.0",
+     "@two/beta": "^1.1.0"
+    },
+    "optionalDependencies": {
+     "zeta-js": "^0.3.0"
+    }
+   },
+   "2.1.0": {
+    "optionalDependencies": {
+     "lambda.js": "1.2.3"
+    },
+    "peerDependencies": {
+     "alpha": ">=1 || >=0.3.0"
+    }
+   },
+   "3.0.0-beta.1": {
+    "dependencies": {
+     "@two/beta": "^1.0.0",
+     "gamma": "1.x"
+    }
+   }
+  },
+  "lambda.js": {
+   "1.0.0": {
+    "dependencies": {
+     "gamma": "^2.0.0"
+    },
+    "os": [
+     "!linux"
+    ]
+   },
+   "1.1.0": {
+    "bin": "cli.js",
+    "os": [
+     "!win32"
+    ]
+   },
+   "1.2.3": {
+    "dependencies": {
+     "@two/beta": "~1.0.0"
+    },
+    "os": [
+     "!win32"
+    ]
+   }
+  },
+  "gamma": {
+   "1.0.0": {
+    "dependencies": {
+     "@two/beta": "*"
+    },
+    "scripts": {
+     "install": "node index.js"
+    }
+   },
+   "2.0.0": {}
+  },
+  "zeta-js": {
+   "0.3.0": {
+    "dependencies": {
+     "@two/beta": ""
+    },
+    "os": [
+     "!win32"
+    ]
+   },
+   "1.1.0": {
+    "dependencies": {
+     "@two/beta": "0.3.0"
+    },
+    "bin": {
+     "alpha": "bin/alpha.js",
+     "run": "bin/run.js"
+    },
+    "$binMode": 420,
+    "os": [
+     "win32"
+    ]
+   },
+   "2.1.0": {
+    "dependencies": {
+     "@two/beta": "1.0.0"
+    },
+    "bin": "cli.js",
+    "$binMode": 420,
+    "os": [
+     "linux"
+    ],
+    "libc": [
+     "musl"
+    ]
+   }
+  },
+  "@two/beta": {
+   "0.3.0": {
+    "optionalDependencies": {
+     "lambda.js": "~1.0.0"
+    },
+    "bin": "cli.js"
+   },
+   "1.0.0": {
+    "funding": {
+     "url": "https://example.com/b"
+    }
+   },
+   "1.1.0": {
+    "funding": {
+     "url": "https://example.com/b"
+    }
+   },
+   "2.0.0": {
+    "optionalDependencies": {
+     "lambda.js": "1.1.0"
+    }
+   }
+  }
+ },
+ "files": {
+  "package.json": {
+   "name": "project",
+   "version": "1.0.0",
+   "dependencies": {
+    "gamma": "1.x",
+    "@two/beta": "^1.0.0"
+   },
+   "optionalDependencies": {
+    "lambda.js": "^1.1.0"
+   },
+   "workspaces": [
+    "packages/*"
+   ]
+  },
+  "packages/a/package.json": {
+   "name": "ws-a",
+   "version": "1.0.0",
+   "dependencies": {
+    "alpha": "^2.1.0",
+    "@one/alpha": "^2.0.0",
+    "@two/beta": ">=2.0.0"
+   },
+   "bin": "cli.js"
+  }
+ },
+ "steps": [
+  {
+   "edits": [],
+   "run": [
+    "ci"
+   ]
+  },
+  {
+   "edits": [],
+   "run": [
+    "ci"
+   ]
+  },
+  {
+   "edits": [
+    {
+     "file": "package.json",
+     "key": [
+      "optionalDependencies",
+      "lambda.js"
+     ],
+     "value": "^1.1.0"
+    }
+   ],
+   "run": [
+    "install"
+   ]
+  }
+ ]
+}

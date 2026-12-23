@@ -1,0 +1,56 @@
+{
+  "seed": "51434689987.1-92",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "@one/kappa": {
+      "1.2.3": {
+        "dependencies": {
+          "mu_1": "1.0.0 || 2.1.0"
+        },
+        "optionalDependencies": {
+          "delta": "^1.1.0"
+        },
+        "bundleDependencies": [
+          "mu_1"
+        ],
+        "$bundled": {
+          "mu_1": "2.1.0"
+        }
+      }
+    },
+    "alpha": {
+      "1.1.0": {
+        "optionalDependencies": {
+          "delta": "2.0.0"
+        }
+      }
+    },
+    "delta": {
+      "2.0.0": {}
+    },
+    "mu_1": {
+      "2.1.0": {}
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "@one/kappa": "^1.1.0"
+      },
+      "devDependencies": {
+        "alpha": "^1.0.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

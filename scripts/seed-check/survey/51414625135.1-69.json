@@ -1,0 +1,88 @@
+{
+  "seed": "51414625135.1-69",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "delta": {
+      "2.1.0": {
+        "dependencies": {
+          "@one/kappa": "^2.1.0"
+        }
+      }
+    },
+    "@one/kappa": {
+      "2.1.0": {
+        "dependencies": {
+          "zeta-js": "~0.3.0"
+        },
+        "bundleDependencies": [
+          "zeta-js"
+        ],
+        "$bundled": {
+          "zeta-js": "0.3.0"
+        }
+      }
+    },
+    "zeta-js": {
+      "0.3.0": {},
+      "1.2.3": {
+        "peerDependencies": {
+          "delta": ">=1 || >=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "delta": {
+            "optional": true
+          }
+        }
+      }
+    },
+    "beta": {
+      "2.1.0": {}
+    },
+    "lambda.js": {
+      "0.3.0": {
+        "peerDependencies": {
+          "delta": ">=0.3.0"
+        },
+        "os": [
+          "!linux"
+        ]
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "devDependencies": {
+        "zeta-js": "1.2.3"
+      },
+      "optionalDependencies": {
+        "lambda.js": "^0.3.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "ci"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "dependencies",
+            "beta"
+          ],
+          "value": ">=2.1.0 <9"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

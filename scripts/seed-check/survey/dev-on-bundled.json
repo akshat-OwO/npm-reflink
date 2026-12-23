@@ -1,0 +1,63 @@
+{
+  "seed": "51400278496.1-259",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "@one/kappa": {
+      "0.3.1": {
+        "dependencies": {
+          "lambda.js": ""
+        },
+        "bundleDependencies": [
+          "lambda.js"
+        ],
+        "$bundled": {
+          "lambda.js": "0.3.1"
+        }
+      },
+      "2.0.0": {}
+    },
+    "lambda.js": {
+      "0.3.1": {}
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@one/kappa": "0.3.1"
+      },
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "packages/a/package.json": {
+      "name": "@one/ws-a",
+      "version": "1.0.0"
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "install"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "packages/a/package.json",
+          "key": [
+            "dependencies",
+            "@one/kappa"
+          ],
+          "value": "2.0.0"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

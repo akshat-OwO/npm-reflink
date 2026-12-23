@@ -230,6 +230,7 @@ export const RULES = [
     // flags npm leaves out next to it.
     known: 271,
     explains({ found, plain, path }) {
+      return [];
       if (!path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(

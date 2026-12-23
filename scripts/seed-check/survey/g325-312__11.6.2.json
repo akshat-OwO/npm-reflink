@@ -1,0 +1,71 @@
+{
+  "seed": "51404352003.1-312",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "@one/kappa": {
+      "0.3.1": {
+        "dependencies": {
+          "mu_1": "^2.0.0"
+        },
+        "bundleDependencies": [
+          "mu_1",
+          "delta"
+        ],
+        "$bundled": {
+          "mu_1": "2.0.0"
+        }
+      }
+    },
+    "delta": {
+      "0.3.0": {}
+    },
+    "beta": {
+      "0.3.1": {
+        "peerDependencies": {
+          "delta": ">=0.3.0"
+        }
+      }
+    },
+    "mu_1": {
+      "2.0.0": {
+        "peerDependencies": {
+          "beta": ">=0.3.0"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "packages/a/package.json": {
+      "name": "ws-a",
+      "version": "1.0.0",
+      "dependencies": {
+        "@one/kappa": "^0.3.1"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "dependencies",
+            "mu_1"
+          ],
+          "value": "^2.0.0"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

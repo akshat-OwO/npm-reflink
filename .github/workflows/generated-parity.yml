@@ -17,7 +17,7 @@ on:
       npm:
         description: "npm versions or dist-tags that take turns, space-separated"
         type: string
-        default: "10 11.6.1 11 latest"
+        default: "10 11 latest"
       seed:
         description: "Only the project of this seed, on every npm. Empty uses fresh seeds."
         type: string
@@ -40,6 +40,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         run: rustup toolchain install --profile minimal
@@ -53,32 +54,34 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Build release binary
-        run: cargo build --release --locked -p npm-reflink-cli
-
-      # The base of the seeds is the run's ID, so a run's log is enough to repeat it.
-      - name: Compare generated projects
+      - name: Build main and the fix
         env:
-          MINUTES: ${{ inputs.minutes || '40' }}
-          NPM: ${{ inputs.npm || '10 11.6.1 11 latest' }}
-          SEED: ${{ inputs.seed }}
-          BASE: ${{ github.run_id }}.${{ github.run_attempt }}
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ inputs.seed }}
         run: |
           set -euo pipefail
-          args=(--out "$RUNNER_TEMP/results" --jobs 4)
-          read -ra versions <<< "$NPM"
-          for version in "${versions[@]}"; do args+=(--npm "$version"); done
-          if [ -n "$SEED" ]; then
-            args+=(--seed "$SEED")
-          else
-            args+=(--known --base "$BASE" --minutes "$MINUTES")
-          fi
-          status=0
-          node scripts/generated-parity/run.mjs "${args[@]}" || status=$?
-          if [ -f "$RUNNER_TEMP/results/summary.md" ]; then
-            cat "$RUNNER_TEMP/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$status"
+          B="$RUNNER_TEMP/w/bin"; mkdir -p "$B"
+          cargo build --release --locked -p npm-reflink-cli
+          cp target/release/npm-reflink "$B/main"
+          case "$KIND" in
+            flags) F=t3/bundle-peer-flags ;;
+            skipped|timing) F=t3/skipped-in-installed-tree ;;
+          esac
+          git fetch -q origin "$F"
+          git worktree add -q --detach "$RUNNER_TEMP/fix" FETCH_HEAD
+          (cd "$RUNNER_TEMP/fix" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-fix" cargo build --release --locked -p npm-reflink-cli)
+          cp "$RUNNER_TEMP/target-fix/release/npm-reflink" "$B/fix"
+          cmp -s "$B/main" "$B/fix" && { echo "same binaries"; exit 1; }
+          gh release download v0.6.0 -p npm-reflink-x86_64-unknown-linux-gnu.tar.gz -D "$RUNNER_TEMP/v060"
+          tar -xzf "$RUNNER_TEMP"/v060/*.tar.gz -C "$RUNNER_TEMP/v060"
+          cp "$(find "$RUNNER_TEMP/v060" -type f -name npm-reflink | head -1)" "$B/v060"
+          "$B/v060" --version
+
+      - name: Compare the cases
+        env:
+          KIND: ${{ inputs.seed }}
+          VERSIONS: ${{ inputs.npm }}
+        run: bash scripts/seed-check/run.sh
 
       - name: Upload results
         if: always()
@@ -88,39 +91,3 @@ jobs:
           path: ${{ runner.temp }}/results
           if-no-files-found: ignore
           retention-days: 30
-
-  # Only this job can write issues, and it runs nothing the other one produced.
-  report:
-    name: report
-    needs: compare
-    if: ${{ !cancelled() && needs.compare.result == 'failure' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Download results
-        uses: actions/download-artifact@v8
-        with:
-          name: results
-          path: ${{ runner.temp }}/results
-
-      - name: Update the issue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          ISSUE: ${{ github.ref == 'refs/heads/main' && inputs.seed == '' && 'update' || 'print' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          if [ ! -f "$RUNNER_TEMP/results/results.json" ]; then
-            echo "The run ended before it had results. See the compare job."
-            exit 0
-          fi
-          node scripts/generated-parity/report.mjs --results "$RUNNER_TEMP/results/results.json" \
-            --run-url "$RUN_URL" --issue "$ISSUE" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,86 @@
+{
+  "seed": "51466305282.1-270",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "gamma": {
+      "1.2.3": {
+        "dependencies": {
+          "delta": ">=2.0.0"
+        },
+        "bundleDependencies": [
+          "delta"
+        ],
+        "$bundled": {
+          "delta": "2.0.0"
+        }
+      }
+    },
+    "delta": {
+      "0.3.1": {
+        "dependencies": {
+          "epsilon": "^0.3.1"
+        }
+      },
+      "2.0.0": {}
+    },
+    "epsilon": {
+      "0.3.1": {
+        "peerDependencies": {
+          "gamma": ">=0.3.0"
+        },
+        "peerDependenciesMeta": {
+          "gamma": {
+            "optional": true
+          }
+        }
+      }
+    },
+    "alpha": {
+      "2.0.0": {}
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "delta": "0.3.1",
+        "alpha": "2.0.0"
+      },
+      "workspaces": [
+        "packages/*"
+      ]
+    },
+    "packages/a/package.json": {
+      "name": "ws-a",
+      "version": "1.0.0",
+      "devDependencies": {
+        "gamma": "1.2.3"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "dependencies",
+            "alpha"
+          ],
+          "value": null
+        }
+      ],
+      "run": [
+        "ci"
+      ]
+    },
+    {
+      "edits": [],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "seed": "51400897393.1-967",
+  "npmrc": {},
+  "publicTarballs": false,
+  "packages": {
+    "@one/kappa": {
+      "2.1.0": {
+        "peerDependencies": {
+          "mu_1": "0.x"
+        },
+        "peerDependenciesMeta": {
+          "mu_1": {
+            "optional": true
+          }
+        }
+      }
+    },
+    "mu_1": {
+      "0.3.0": {
+        "dependencies": {
+          "@two/beta": "2.0"
+        },
+        "bundleDependencies": true,
+        "$bundled": {
+          "@two/beta": "2.0.0"
+        }
+      }
+    },
+    "epsilon": {
+      "2.1.0": {
+        "dependencies": {
+          "@two/beta": "^2.1.0"
+        },
+        "os": [
+          "win32"
+        ]
+      }
+    },
+    "@two/beta": {
+      "2.0.0": {},
+      "2.1.0": {
+        "peerDependencies": {
+          "mu_1": ">=0.3.0"
+        }
+      }
+    }
+  },
+  "files": {
+    "package.json": {
+      "name": "project",
+      "version": "1.0.0",
+      "dependencies": {
+        "@one/kappa": "^2.1.0"
+      },
+      "optionalDependencies": {
+        "epsilon": "^2.1.0"
+      }
+    }
+  },
+  "steps": [
+    {
+      "edits": [],
+      "run": [
+        "ci"
+      ]
+    },
+    {
+      "edits": [
+        {
+          "file": "package.json",
+          "key": [
+            "optionalDependencies",
+            "epsilon"
+          ],
+          "value": "2.1.0"
+        }
+      ],
+      "run": [
+        "install"
+      ]
+    }
+  ]
+}
