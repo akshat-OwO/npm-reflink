@@ -293,14 +293,13 @@ pub(crate) fn publish_in_place(
         ));
         timings.emit_debug(FastPathStatus::Done, None, elapsed);
     }
-    let mut result = FastPathResult::done(
-        &full,
-        delta.added.len(),
-        elapsed,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    );
+    let added = delta
+        .added
+        .iter()
+        .filter(|loc| !full.unlisted.contains(*loc))
+        .count();
+    let mut result =
+        FastPathResult::done(&full, added, elapsed, Vec::new(), Vec::new(), Vec::new());
     result.removed = removed;
     result.changed = changed;
     result.lockfile_save = lockfile_save;

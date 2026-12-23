@@ -232,7 +232,7 @@ pub(super) fn finish(
     let counted = plan.nodes.iter().filter(|node| match node.kind {
         PlannedNodeKind::Bundled { .. } => false,
         PlannedNodeKind::Link { .. } => !plan.is_linked(),
-        _ => true,
+        _ => !plan.unlisted.contains(&node.path),
     });
     let diff = opts.post_resolve().then(|| ResultDiff {
         added: counted.clone().map(|node| node.path.clone()).collect(),

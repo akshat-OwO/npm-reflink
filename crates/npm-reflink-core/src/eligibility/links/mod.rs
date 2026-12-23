@@ -321,6 +321,7 @@ pub(super) fn check_links<'a>(
         packages,
         workspace_paths,
         inert,
+        omission,
         effective,
         graph,
         host_checks:
@@ -362,7 +363,7 @@ pub(super) fn check_links<'a>(
         let Some((target_key, target_entry)) = packages.get_key_value(target.as_str()) else {
             continue;
         };
-        if should_omit(target_entry, &effective.omit) {
+        if omission.contains(loc_str) {
             match check_omitted_link_target_sync(loc_str, &target, target_entry, cwd) {
                 Ok(()) => meta_checks.push((loc_str, target, true)),
                 Err(reason) => {
