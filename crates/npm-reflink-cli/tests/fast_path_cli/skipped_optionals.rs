@@ -60,7 +60,7 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
             }),
         );
     };
-    let run = |command: &str| {
+    let run_with = |args: &[&str]| {
         let opts = FastPathOptions {
             npm_major: Some(10),
             ..test_fast_path_opts(
@@ -69,10 +69,13 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
                 fake_install.path(),
                 store_dir.path(),
                 cache_dir.path(),
-                &[command, "--no-audit"],
+                args,
             )
         };
-        let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+        run_fast_path(&opts, &Materializer::new()).unwrap()
+    };
+    let run = |command: &str| {
+        let result = run_with(&[command, "--no-audit"]);
         (result.status, result.reason)
     };
 
@@ -128,6 +131,32 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
     assert_eq!(tree_paths(project.path(), "node_modules"), kept_paths);
     assert_eq!(run("ci"), (FastPathStatus::Done, None));
     assert_eq!(tree_paths(project.path(), "node_modules"), kept_paths);
+
+    let mut dev_only = kept;
+    dev_only["dev"] = true.into();
+    let mut dev_nested = skipped("nested");
+    dev_nested["dev"] = true.into();
+    write_project(
+        serde_json::json!({
+            "devDependencies": { "kept": "1.0.0" },
+            "optionalDependencies": { "@win/tool": "1.0.0" },
+        }),
+        serde_json::json!({
+            "node_modules/@win/tool": skipped("@win/tool"),
+            "node_modules/kept": dev_only,
+            "node_modules/kept/node_modules/nested": dev_nested,
+        }),
+    );
+    let omitted = run_with(&["install", "--omit=dev", "--no-audit"]);
+    assert_eq!(
+        (omitted.status, omitted.reason),
+        (FastPathStatus::Done, None)
+    );
+    assert_eq!((omitted.changed, omitted.removed), (0, 0));
+    assert_eq!(
+        tree_paths(project.path(), "node_modules"),
+        nothing_installed
+    );
 
     let workspace = serde_json::json!({
         "name": "w",

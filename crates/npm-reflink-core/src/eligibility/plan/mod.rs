@@ -51,6 +51,14 @@ impl Eligibility {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOutPackage {
+    pub version: Option<String>,
+    pub integrity: Option<String>,
+    pub resolved: Option<String>,
+    pub bins: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub command: InstallCommand,
@@ -97,6 +105,8 @@ pub struct Plan {
     pub skipped_parent_dirs: BTreeSet<String>,
     #[serde(skip)]
     pub skipped_bundlers: BTreeSet<String>,
+    #[serde(skip)]
+    pub left_out_in_tree: BTreeMap<String, LeftOutPackage>,
     #[serde(skip)]
     pub inert: BTreeSet<String>,
     #[serde(skip)]

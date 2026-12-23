@@ -283,6 +283,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
         skipped_bundlers: Default::default(),
+        left_out_in_tree: Default::default(),
         inert: Default::default(),
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
