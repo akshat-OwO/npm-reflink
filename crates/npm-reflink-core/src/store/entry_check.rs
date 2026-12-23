@@ -75,7 +75,12 @@ impl Store {
                         .map_err(record_err)?;
                 }
                 match compared {
-                    Compared::Same => None,
+                    Compared::Same => {
+                        if record.awaits_hashes() {
+                            self.add_hashes(&entry, &record).map_err(record_err)?;
+                        }
+                        None
+                    }
                     Compared::SameContents(refreshed) => {
                         self.write_entry_record(&refreshed, kind)
                             .map_err(record_err)?;
@@ -104,6 +109,15 @@ impl Store {
         }
         if kind == EntryKind::Writable {
             self.check_entry(integrity, EntryKind::ReadOnly, used, unpack)?;
+        }
+        Ok(())
+    }
+
+    fn add_hashes(&self, entry: &StoreEntry, record: &EntryRecord) -> io::Result<()> {
+        let hashed = record.clone().with_hashes_of(&entry.path)?;
+        let still = self.compare_entry(entry, record, ContentCheck::WhenStatDiffers)?;
+        if matches!(still, Compared::Same) {
+            self.write_entry_record(&hashed, entry.kind)?;
         }
         Ok(())
     }
