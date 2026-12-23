@@ -16,6 +16,7 @@ module.exports = {
   canonicalJson,
   createWorkerClient,
   resultDeprecations,
+  writeDeprecations,
   patchIsolatedReifierSource,
   GETKEY_TEXTS,
   reifyIgnoresLinkedActualChildren,
