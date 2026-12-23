@@ -72,6 +72,18 @@ const CASES = [
     steps: [step('ci')],
   },
   {
+    // npm installs `lk/node_modules/a` again and prints "added 1 package". npm-reflink prints "up to date".
+    known: 'packages of an omitted link',
+    npm: [10, 11],
+    versions: ['10.8.0', '11.17.0'],
+    packages: { a: { '1.0.0': {}, '2.0.0': {} } },
+    files: {
+      'package.json': manifest({ dependencies: { a: '2.0.0' }, devDependencies: { lk: 'file:lk' } }),
+      'lk/package.json': { name: 'lk', version: '1.0.0', dependencies: { a: '1.0.0' } },
+    },
+    steps: [step('install --omit=dev'), step('install --omit=dev')],
+  },
+  {
     // npm creates an empty `node_modules/a/node_modules/b`. The Fast-Path doesn't.
     known: 'empty folder of an omitted package',
     npm: [11],

@@ -342,6 +342,25 @@ export const RULES = [
     },
   },
   {
+    // npm before 11.18.0 finds the folder of a `file:` package that `--omit` leaves out only through its
+    // link, so it doesn't trust the Hidden Lockfile. It installs that folder's own packages every time.
+    known: 'packages of an omitted link',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status, reason }, npmVersion, run, history, workDir }) {
+      if (order(npmVersion, '11.18.0') >= 0 || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      if (status !== 'noop') return [];
+      const packages = lockedPackages(plain);
+      const folders = Object.values(packages).flatMap(({ link, resolved }) => (link && packages[resolved] && isOmitted(packages[resolved], run) ? [resolved] : []));
+      const own = Object.keys(packages).filter(
+        (at) => folders.some((folder) => at.startsWith(`${folder}/node_modules/`)) && isInstalled(plain, at) && isInstalled(reflink, at),
+      );
+      const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
+      const [before, after] = [reason ? npm : withoutAudit(npm), ours].map(summaryCounts);
+      const again = before.added - after.added;
+      return before.rest === after.rest && before.audited === after.audited && again > 0 && again <= own.length ? keysOf(entriesOf(found, 'stdout')) : [];
+    },
+  },
+  {
     // An install without a single package leaves `node_modules` with an empty Hidden Lockfile, if the
     // folder was there. The Fast-Path leaves neither.
     known: 'node_modules of an empty install',
