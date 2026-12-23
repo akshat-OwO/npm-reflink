@@ -269,12 +269,12 @@ pub(crate) fn publish_in_place(
     let _ = touch_file_now(&hidden_path);
     timings.swap += t_commit.elapsed();
     drop(_lock);
+    let changed = delta.changed.len() + delta.changed_then_removed.len();
+    let removed = delta.counted_removed().count();
     progress::done(progress::StepKind::Link, || {
         format!(
-            "Updated node_modules · {} added, {} changed, {} removed",
-            delta.added.len(),
-            delta.changed.len(),
-            delta.removed.len()
+            "Updated node_modules · {} added, {changed} changed, {removed} removed",
+            delta.added.len()
         )
     });
 
@@ -301,14 +301,15 @@ pub(crate) fn publish_in_place(
         Vec::new(),
         Vec::new(),
     );
-    result.removed = delta.removed.len();
-    result.changed = delta.changed.len();
+    result.removed = removed;
+    result.changed = changed;
     result.lockfile_save = lockfile_save;
     if opts.post_resolve() {
         result.diff = Some(ResultDiff {
             added: delta.added.iter().cloned().collect(),
             changed: delta.changed.iter().cloned().collect(),
-            removed: delta.removed.iter().cloned().collect(),
+            changed_then_removed: delta.changed_then_removed.iter().cloned().collect(),
+            removed: delta.counted_removed().cloned().collect(),
         });
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());

@@ -4,7 +4,10 @@ use std::{
     path::Path,
 };
 
-use super::{assert_no_newer, bins_in_place, check_plan_supported, is_unchanged, touches_bundle};
+use super::{
+    assert_no_newer, bins_in_place, check_plan_supported, is_unchanged, is_unchanged_left_out,
+    touches_bundle,
+};
 use crate::{
     bin_links::plan_bin_links,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
@@ -20,9 +23,17 @@ pub struct Reconcile {
     pub retired_bins: BTreeSet<String>,
     pub relinked: BTreeSet<String>,
     pub rewritten: BTreeSet<String>,
+    pub removed_uncounted: BTreeSet<String>,
+    pub changed_then_removed: BTreeSet<String>,
 }
 
 impl Reconcile {
+    pub fn counted_removed(&self) -> impl Iterator<Item = &String> {
+        self.removed.iter().filter(|loc| {
+            !self.removed_uncounted.contains(*loc) && !self.changed_then_removed.contains(*loc)
+        })
+    }
+
     pub fn materialized(&self) -> BTreeSet<&str> {
         self.added
             .iter()
@@ -137,6 +148,14 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
             return Err(format!("link `{loc}` is no longer in the tree"));
         }
         delta.removed.insert(loc.to_owned());
+        if let Some(left_out) = plan.left_out_in_tree.get(loc) {
+            let list = if is_unchanged_left_out(entry, left_out) {
+                &mut delta.removed_uncounted
+            } else {
+                &mut delta.changed_then_removed
+            };
+            list.insert(loc.to_owned());
+        }
     }
     for target in &workspace_targets {
         if !old.contains_key(*target) {

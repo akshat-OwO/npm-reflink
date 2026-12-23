@@ -9,7 +9,7 @@ use super::{
     *,
 };
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind},
+    eligibility::{InstallCommand, LeftOutPackage, Plan, PlannedNode, PlannedNodeKind},
     hidden_lockfile::HIDDEN_LOCKFILE_REL,
     lockfile::Lockfile,
 };
@@ -143,6 +143,7 @@ mod linked {
             omitted: Default::default(),
             skipped_parent_dirs: Default::default(),
             skipped_bundlers: Default::default(),
+            left_out_in_tree: Default::default(),
             inert: Default::default(),
             deprecations: BTreeMap::new(),
             funding: crate::eligibility::FundingCount::default(),
@@ -317,6 +318,49 @@ mod linked {
                 assert_eq!(delta.changed, strings(&["node_modules/a"]));
                 assert!(delta.added.is_empty() && delta.removed.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn packages_npm_leaves_out_but_keeps_in_its_tree_do_not_count_as_removed() {
+        const GONE: &str = "node_modules/gone";
+        let left_out = |version: &str| LeftOutPackage {
+            version: Some(version.to_owned()),
+            integrity: Some("sha512-AAAA".to_owned()),
+            resolved: None,
+        };
+        for (case, in_tree, counted_removed, changed_then_removed) in [
+            ("not in npm's tree", None, &[GONE][..], &[][..]),
+            ("same version", Some(left_out("1.0.0")), &[], &[]),
+            ("other version", Some(left_out("2.0.0")), &[], &[GONE]),
+        ] {
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
+            let dir = tmp.path();
+            write_package(dir, GONE);
+            let hidden = serde_json::json!({
+                "name": "p",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": { GONE: { "version": "1.0.0", "integrity": "sha512-AAAA" } },
+            });
+            fs::write(dir.join(HIDDEN_LOCKFILE_REL), hidden.to_string()).unwrap();
+            let mut hoisted = plan();
+            hoisted.install_strategy = InstallStrategy::Hoisted;
+            hoisted.linked = None;
+            hoisted.nodes = Vec::new();
+            hoisted.left_out_in_tree = in_tree
+                .map(|package| (GONE.to_owned(), package))
+                .into_iter()
+                .collect();
+            let delta = plan_reconcile(dir, &hoisted).unwrap();
+            assert_eq!(delta.removed, strings(&[GONE]), "{case}");
+            let counted: BTreeSet<String> = delta.counted_removed().cloned().collect();
+            assert_eq!(counted, strings(counted_removed), "{case}");
+            assert_eq!(
+                delta.changed_then_removed,
+                strings(changed_then_removed),
+                "{case}"
+            );
         }
     }
 

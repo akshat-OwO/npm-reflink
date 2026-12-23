@@ -100,9 +100,38 @@ pub(super) fn skipped_bundlers(
         .collect()
 }
 
+pub(super) fn left_out_in_tree(
+    inputs: &SkipInputs<'_, '_>,
+    unpacks_before_omitting: &dyn Fn() -> bool,
+    skipped: &BTreeSet<&str>,
+    omitted: &BTreeSet<String>,
+) -> BTreeMap<String, LeftOutPackage> {
+    let mut left_out: BTreeSet<&str> = BTreeSet::new();
+    if !skipped.is_empty() && inputs.optional_sets.rule().skips_while_unpacking() {
+        left_out.extend(skipped);
+    }
+    if !omitted.is_empty() && unpacks_before_omitting() {
+        left_out.extend(omitted.iter().map(String::as_str));
+    }
+    left_out
+        .into_iter()
+        .filter_map(|loc| {
+            let entry = inputs.packages.get(loc)?;
+            Some((
+                loc.to_owned(),
+                LeftOutPackage {
+                    version: entry.version.as_deref().map(str::to_owned),
+                    integrity: entry.integrity.as_deref().map(str::to_owned),
+                    resolved: entry.resolved.as_deref().map(str::to_owned),
+                },
+            ))
+        })
+        .collect()
+}
+
 pub(super) fn skipped_parent_dirs(
     inputs: &SkipInputs<'_, '_>,
-    config: &NpmConfig,
+    unpacks_before_omitting: &dyn Fn() -> bool,
     skipped: &BTreeSet<&str>,
     omitted: &BTreeSet<String>,
     nodes: &[PlannedNode],
@@ -112,7 +141,7 @@ pub(super) fn skipped_parent_dirs(
         left_out.extend(skipped);
     }
     if !omitted.is_empty() || (!left_out.is_empty() && !inputs.omit.is_empty()) {
-        if config.unpacks_before_omitting() {
+        if unpacks_before_omitting() {
             left_out.extend(omitted.iter().map(String::as_str));
         } else {
             left_out.retain(|loc| {
