@@ -69,7 +69,7 @@ npm waits until a build is saved, so that a container or CI job that ends with n
 
 The record written at the save has every size, mode and mtime. The first check compares those, hashes the files, compares again and adds the hashes only if nothing differed. Saving a build owes that check, as using one does. So damage between the save and the hash doesn't become the truth: a file whose size or mtime changed makes the check drop the build. Damage that keeps both stays unseen, as it does with hashes, because a check doesn't read a file whose mtime matches.
 
-A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it.
+A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped.
 
 ## The check
 
