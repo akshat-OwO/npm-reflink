@@ -236,6 +236,9 @@ test('skips exactly what a known difference explains', () => {
   });
   assert.deepEqual(known(spare(true), spare(), resolved), [[271], 0, true]);
   assert.deepEqual(known(spare(true, false), spare(undefined, false), resolved)[0], [], 'not bundled');
+  const saved = (flags) => ({ packages: { 'node_modules/a': { inBundle: true, ...flags } } });
+  assert.deepEqual(known(saved({ extraneous: true }), saved({ optional: true }), resolved), [[271], 0, true]);
+  assert.deepEqual(known(saved({}), saved({ optional: true }), resolved)[0], [], 'something needs it');
 
   const claims = { packages: { 'node_modules/a': { optional: true, os: ['win32'], bin: { tool: 'cli.js' } } } };
   const linked = (name) => ({ ...claims, tree: `l node_modules/.bin/${name} -> ../b/cli.js\n` });

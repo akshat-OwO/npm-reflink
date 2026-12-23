@@ -226,15 +226,17 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
+    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`, and get the
+    // flags npm leaves out next to it.
     known: 271,
     explains({ found, plain, path }) {
       if (!path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(
         entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["extraneous"\]$/.exec(at)?.[1];
-          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(extraneous|dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
+          if (packages[location]?.inBundle !== true) return false;
+          return field === 'extraneous' ? text.endsWith(': true -> (absent)') : packages[location].extraneous && text.endsWith(': (absent) -> true');
         }),
       );
     },
