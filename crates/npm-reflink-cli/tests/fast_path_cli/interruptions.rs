@@ -246,7 +246,7 @@ fn for_each_case<T: Sync>(cases: &[T], run: impl Fn(usize, &T) -> Option<String>
     );
 }
 
-const STEPS: [&str; 31] = [
+const STEPS: [&str; 32] = [
     "bin-link-staged",
     "bin-linked",
     "dot-entry-moved",

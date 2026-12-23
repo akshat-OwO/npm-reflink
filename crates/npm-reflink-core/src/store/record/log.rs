@@ -1,3 +1,5 @@
+use std::io::Read as _;
+
 use super::{format::Decoded, *};
 use crate::{pause, store::install_scripts::no_follow};
 
@@ -10,7 +12,7 @@ const READ_ONLY: u8 = b'r';
 const WRITABLE: u8 = b'w';
 const LONGEST_LOG: u64 = 64 * 1024 * 1024;
 
-fn frame(record: &EntryRecord, kind: EntryKind) -> io::Result<Vec<u8>> {
+pub(super) fn frame(record: &EntryRecord, kind: EntryKind) -> io::Result<Vec<u8>> {
     let body = format::encode(record)?;
     let len = u32::try_from(body.len()).map_err(io::Error::other)?;
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + body.len());
@@ -39,8 +41,8 @@ fn whole_frame(bytes: &[u8]) -> Option<(EntryKind, EntryRecord, &[u8])> {
     }
 }
 
-struct Frames<'a> {
-    rest: &'a [u8],
+pub(super) struct Frames<'a> {
+    pub(super) rest: &'a [u8],
 }
 
 impl Iterator for Frames<'_> {
@@ -62,24 +64,47 @@ impl Iterator for Frames<'_> {
     }
 }
 
+#[cfg(unix)]
+fn is_deleted(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    meta.nlink() == 0
+}
+
+#[cfg(not(unix))]
+fn is_deleted(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 impl Store {
     pub(in crate::store) fn log_new_record(
         &self,
         record: &EntryRecord,
         kind: EntryKind,
     ) -> io::Result<()> {
-        let mut log = no_follow(fs::OpenOptions::new().append(true).create(true))
-            .open(self.new_records_path())?;
-        if log.metadata()?.len() > LONGEST_LOG {
-            log.set_len(0)?;
+        let frame = frame(record, kind)?;
+        loop {
+            let mut log = no_follow(fs::OpenOptions::new().append(true).create(true))
+                .open(self.new_records_path())?;
+            if matches!(log.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+                std::thread::yield_now();
+                continue;
+            }
+            let meta = log.metadata()?;
+            if is_deleted(&meta) {
+                continue;
+            }
+            if meta.len() > LONGEST_LOG {
+                return Ok(());
+            }
+            return log.write_all(&frame);
         }
-        log.write_all(&frame(record, kind)?)
     }
 
     pub(crate) fn file_new_records(&self) -> io::Result<()> {
         let filing = self.root.join(STORE_VERSION_DIR).join(FILING);
         loop {
-            let bytes = match fs::read(&filing) {
+            let mut log = match fs::File::open(&filing) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     match fs::rename(self.new_records_path(), &filing) {
                         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -87,8 +112,11 @@ impl Store {
                         Ok(()) => continue,
                     }
                 }
-                read => read?,
+                opened => opened?,
             };
+            let _ = log.lock();
+            let mut bytes = Vec::new();
+            log.read_to_end(&mut bytes)?;
             for (kind, record) in (Frames { rest: &bytes }) {
                 pause::point()?;
                 if self.has_entry(&(kind, record.integrity)) {

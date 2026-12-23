@@ -409,7 +409,6 @@ fn partial_cache_prefetches_only_missing_packages() {
         assert_trees_match_npm(
             &vanilla_tree,
             &snapshot_tree(&repaired.join("node_modules")),
-            true,
         );
     }
 }

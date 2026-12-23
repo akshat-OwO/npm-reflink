@@ -100,6 +100,8 @@ fn gc_older_than_reads_the_throttled_last_use() {
     store.file_new_records().unwrap();
     fs::create_dir_all(record(9).parent().unwrap()).unwrap();
     fs::copy(record(1), record(9)).unwrap();
+    ingest(&store, 5, "just installed");
+    assert!(!record(5).exists());
     let report = collect_garbage(
         &store,
         &GcOptions {
@@ -116,6 +118,8 @@ fn gc_older_than_reads_the_throttled_last_use() {
     assert!(!record(1).exists(), "an evicted entry leaves no record");
     assert!(record(2).is_file());
     assert!(!record(9).exists(), "a record without an entry goes too");
+    assert!(record(5).is_file(), "gc files the records installs logged");
+    assert!(!store.root().join("v2/new-records").exists());
 }
 
 #[test]

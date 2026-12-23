@@ -19,6 +19,11 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
             }
         }
     };
+    if !opts.dry_run
+        && let Some(_lock) = store.try_check_lock()
+    {
+        let _ = store.file_new_records();
+    }
     let layout = scan(store)?;
     let retention = if opts.older_than.is_zero() {
         Duration::ZERO

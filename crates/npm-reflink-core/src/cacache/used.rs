@@ -132,7 +132,7 @@ impl Store {
         self.check_lock_path().is_file()
     }
 
-    pub(super) fn try_check_lock(&self) -> Option<fs::File> {
+    pub(crate) fn try_check_lock(&self) -> Option<fs::File> {
         let lock = fs::OpenOptions::new()
             .write(true)
             .create(true)

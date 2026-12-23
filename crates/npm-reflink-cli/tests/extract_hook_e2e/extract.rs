@@ -78,11 +78,7 @@ fn extract_hook_ingests_new_packages_then_serves_them_and_matches_vanilla_instal
             fs::canonicalize(&damaged).unwrap().display()
         );
         assert_eq!(log.matches(&warning).count(), 1, "{log}");
-        assert_trees_match_npm(
-            &installed,
-            &snapshot_tree(&repaired.join("node_modules")),
-            true,
-        );
+        assert_trees_match_npm(&installed, &snapshot_tree(&repaired.join("node_modules")));
         assert_store_pristine(&h.store);
     }
 }
