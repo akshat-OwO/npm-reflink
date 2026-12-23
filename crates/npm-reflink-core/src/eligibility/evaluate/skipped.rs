@@ -9,7 +9,7 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) omit: &'s BTreeSet<OmitType>,
     pub(super) host: (&'s str, &'s str, Option<&'s str>),
     pub(super) known: Option<KnownSkips<'s>>,
-    pub(super) legacy_peer_deps: bool,
+    pub(super) effective: &'s EffectiveConfig,
     pub(super) kept_tree: Option<&'s Path>,
 }
 
@@ -24,7 +24,7 @@ pub(super) fn skipped_packages<'a>(
     sink: &mut impl ReasonSink,
     inputs: &SkipInputs<'_, 'a>,
     engine_eval: &mut EngineEvaluator<'_>,
-    lookup: &dyn IntegrityLookup,
+    lookup: &mut dyn IntegrityLookup,
 ) -> Result<(BTreeSet<&'a str>, UnpackSkips), IneligibleReason> {
     let SkipInputs {
         packages,
@@ -33,7 +33,7 @@ pub(super) fn skipped_packages<'a>(
         omit,
         host: (os, cpu, libc),
         known,
-        legacy_peer_deps,
+        effective,
         kept_tree,
     } = *inputs;
     let (known_skips, known_unsupported) = match known {
@@ -102,11 +102,11 @@ pub(super) fn skipped_packages<'a>(
             workspace_paths,
             optional_sets,
             omit,
-            legacy_peer_deps,
+            effective,
             kept_tree,
-            lookup,
         },
         &unsupported,
+        lookup,
     );
     let nested: Vec<&str> = skipped
         .iter()

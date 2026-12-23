@@ -11,9 +11,8 @@ pub(super) struct UnpackInputs<'s, 'a> {
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) optional_sets: &'s OptionalSets<'a>,
     pub(super) omit: &'s BTreeSet<OmitType>,
-    pub(super) legacy_peer_deps: bool,
+    pub(super) effective: &'s EffectiveConfig,
     pub(super) kept_tree: Option<&'s Path>,
-    pub(super) lookup: &'s dyn IntegrityLookup,
 }
 
 enum Bundle {
@@ -34,8 +33,9 @@ pub(super) fn in_dependency_bundle(packages: &Packages<'_>, loc: &str) -> bool {
 pub(super) fn skipped_while_unpacking<'a>(
     inputs: &UnpackInputs<'_, 'a>,
     unsupported: &[&'a str],
+    lookup: &mut dyn IntegrityLookup,
 ) -> (BTreeSet<&'a str>, UnpackSkips) {
-    let bundles = unlisted_bundles(inputs);
+    let bundles = unlisted_bundles(inputs, lookup);
     if bundles.is_empty() {
         let skipped = unsupported
             .iter()
@@ -165,14 +165,22 @@ fn bundlers_by_depth<'a>(inputs: &UnpackInputs<'_, 'a>) -> BTreeMap<usize, Vec<&
     by_depth
 }
 
-fn unlisted_bundles<'a>(inputs: &UnpackInputs<'_, 'a>) -> BTreeMap<&'a str, Bundle> {
+fn unlisted_bundles<'a>(
+    inputs: &UnpackInputs<'_, 'a>,
+    lookup: &mut dyn IntegrityLookup,
+) -> BTreeMap<&'a str, Bundle> {
     bundlers(inputs)
         .filter(|(loc, _)| !packages_inside(inputs.packages, loc).any(|(_, entry)| entry.in_bundle))
-        .map(|(loc, entry)| (loc, read_bundle(inputs, loc, entry)))
+        .map(|(loc, entry)| (loc, read_bundle(inputs, lookup, loc, entry)))
         .collect()
 }
 
-fn read_bundle(inputs: &UnpackInputs<'_, '_>, loc: &str, entry: &LockfilePackage<'_>) -> Bundle {
+fn read_bundle(
+    inputs: &UnpackInputs<'_, '_>,
+    lookup: &mut dyn IntegrityLookup,
+    loc: &str,
+    entry: &LockfilePackage<'_>,
+) -> Bundle {
     if let Some(cwd) = inputs.kept_tree {
         let dir = cwd.join(loc);
         if entry.version.is_some() && installed_version(&dir).as_deref() == entry.version.as_deref()
@@ -183,14 +191,10 @@ fn read_bundle(inputs: &UnpackInputs<'_, '_>, loc: &str, entry: &LockfilePackage
             };
         }
     }
-    let Some(integrity) = entry
-        .integrity
-        .as_deref()
-        .and_then(|integrity| Integrity::parse(integrity).ok())
-    else {
+    let Some(integrity) = tarball::tarball_integrity(entry, loc, inputs.effective, lookup) else {
         return Bundle::Unknown;
     };
-    match inputs.lookup.store_entry(&integrity) {
+    match lookup.store_entry(&integrity) {
         None => Bundle::Unread,
         Some(dir) => {
             bundled_lockfile(loc, &dir, |_| true).map_or(Bundle::Unknown, Bundle::Extracted)
@@ -223,7 +227,7 @@ impl<'t> UnpackedTree<'t> {
         Self {
             packages: inputs.packages,
             workspace_paths: inputs.workspace_paths,
-            legacy_peer_deps: inputs.legacy_peer_deps,
+            legacy_peer_deps: inputs.effective.legacy_peer_deps,
             loaded: BTreeMap::new(),
             required: BTreeSet::new(),
             edges_out: edges_out.clone(),

@@ -248,7 +248,10 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             ]),
         ),
     ];
-    for (label, packages, listed, installed) in cases {
+    let runs = cases
+        .iter()
+        .flat_map(|case| [(case, "sha512"), (case, "sha1")]);
+    for ((label, packages, listed, installed), algorithm) in runs {
         let project = TempDir::new().unwrap();
         let scratch = TempDir::new().unwrap();
         let store_dir = TempDir::new().unwrap();
@@ -261,7 +264,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         };
         let mut root = serde_json::json!({ "name": "bundles", "version": "1.0.0" });
         let mut entries = serde_json::json!({});
-        for (name, fields, copy) in packages {
+        for &(name, fields, copy) in packages {
             let own = manifest(name, fields);
             let copy = copy.map(|fields| manifest("copy", fields));
             let mut files = vec![("package.json", own.as_slice(), 0o644)];
@@ -274,7 +277,11 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             entry["version"] = "1.0.0".into();
             entry["resolved"] =
                 format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz").into();
-            entry["integrity"] = integrity.to_sri().into();
+            entry["integrity"] = if algorithm == "sha1" {
+                write_sha1_cacache_blob(cache_dir.path(), &tgz).into()
+            } else {
+                integrity.to_sri().into()
+            };
             let is_required = name == "bundler" && installed.is_none();
             if !is_required {
                 entry["optional"] = true.into();
@@ -288,7 +295,7 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             root[field][name] = "1.0.0".into();
         }
         if let Some((location, entry)) = listed {
-            entries[location] = entry.clone();
+            entries[*location] = (*entry).clone();
         }
         write_json_file(&project.path().join("package.json"), &root);
         entries[""] = root;
@@ -315,19 +322,23 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
                 )
             };
             let result = run_fast_path(&opts, &Materializer::new()).unwrap();
-            let Some(installed) = &installed else {
-                assert_eq!(result.status, FastPathStatus::Fallback, "{label}, {store}");
+            let Some(installed) = installed else {
+                assert_eq!(
+                    result.status,
+                    FastPathStatus::Fallback,
+                    "{label}, {algorithm}, {store}"
+                );
                 assert!(!project.path().join("node_modules").exists());
                 continue;
             };
             assert_eq!(
                 (result.status, result.reason),
                 (FastPathStatus::Done, None),
-                "{label}, {store}"
+                "{label}, {algorithm}, {store}"
             );
             let mut paths = tree_paths(project.path(), "node_modules");
             paths.retain(|path| path != ".package-lock.json");
-            assert_eq!(&paths, installed, "{label}, {store}");
+            assert_eq!(&paths, installed, "{label}, {algorithm}, {store}");
         }
     }
 }

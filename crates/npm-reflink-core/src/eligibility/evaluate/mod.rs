@@ -231,7 +231,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         omit: &effective.omit,
         host: (opt_os, opt_cpu, opt_libc),
         known: known_skips,
-        legacy_peer_deps: effective.legacy_peer_deps,
+        effective: &effective,
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
     };
     let (inert, unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;

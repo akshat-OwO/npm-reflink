@@ -1,5 +1,38 @@
 use super::*;
 
+pub(super) fn tarball_integrity(
+    entry: &LockfilePackage<'_>,
+    loc: &str,
+    effective: &EffectiveConfig,
+    lookup: &mut dyn IntegrityLookup,
+) -> Option<Integrity> {
+    let listed = entry.integrity.as_deref().filter(|raw| !raw.is_empty());
+    let sha1 = match listed {
+        Some(raw) => match Integrity::parse(raw) {
+            Ok(integrity) => return Some(integrity),
+            Err(_) => Some(Sha1Digest::parse_sri_only(raw)?),
+        },
+        None => None,
+    };
+    let pkg_name = entry
+        .name
+        .as_deref()
+        .unwrap_or_else(|| location_folder_name(loc));
+    let resolved = entry.resolved.as_deref();
+    if resolved.is_some_and(|url| !url.starts_with("http")) {
+        return None;
+    }
+    let found = lookup.lookup(&IntegrityRequest {
+        path: loc,
+        version: entry.version.as_deref(),
+        tarball_url: resolved.map(|url| tarball_fetch_url(url, effective)),
+        sha1,
+        packument_url: packument_url(pkg_name, effective),
+        rewrite: tarball_rewrite(effective),
+    });
+    found.ok().map(|found| found.sha512)
+}
+
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
     fn miss(
         &mut self,
