@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use super::RunCtx;
+use super::{Pass, RunCtx};
 use crate::{
     cacache::CacacheBridge,
     eligibility::PlannedNodeKind,
@@ -60,7 +60,7 @@ pub(super) fn ensure_store_entries(
     let mut prepared: BTreeSet<String> = BTreeSet::new();
     let mut store_guard = None;
     let mut bridge: Option<CacacheBridge> = None;
-    let mut store_reported = false;
+    let mut store_reported = ctx.pass == Pass::WithBundles;
     let (integrities, pack_warnings) = loop {
         let t_git = Instant::now();
         let git = resolve_git_nodes(opts, git_keys.as_ref(), &ctx.plan, store, opts.prefetch);
@@ -239,6 +239,7 @@ pub(super) fn ensure_store_entries(
                     early.discard();
                 }
             }
+            answer.reads_bundles = ctx.reads_bundles;
             return Ok(ControlFlow::Break(answer));
         };
         probed |= !answer.git_probe.is_empty();

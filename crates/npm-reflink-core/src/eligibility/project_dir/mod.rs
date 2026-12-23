@@ -20,13 +20,18 @@ pub struct IntegrityDirs {
     pub resolved_lockfile: Option<Arc<str>>,
     pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
     pub resolved_skips: Option<Arc<BTreeSet<String>>>,
+    pub resolved_unsupported: Option<Arc<BTreeSet<String>>>,
 }
 
 impl IntegrityDirs {
-    pub(super) fn resolved_by_npm(&self) -> Option<ResolvedByNpm<'_>> {
-        self.resolved_lockfile.as_ref().map(|_| ResolvedByNpm {
-            skipped: self.resolved_skips.as_deref(),
-        })
+    pub(super) fn resolved_by_npm(&self) -> bool {
+        self.resolved_lockfile.is_some()
+    }
+
+    pub(super) fn skips_by_npm(&self) -> Option<KnownSkips<'_>> {
+        let skipped = self.resolved_skips.as_deref().map(KnownSkips::ByNpm);
+        let unsupported = self.resolved_unsupported.as_deref();
+        skipped.or_else(|| unsupported.map(KnownSkips::Unsupported))
     }
 
     pub(super) fn lookup(
@@ -319,6 +324,7 @@ pub(crate) fn evaluate_lockfile_raw(
     env: &BTreeMap<String, String>,
     home: Option<&Path>,
     dirs: &IntegrityDirs,
+    skipped_while_unpacking: Option<&BTreeSet<String>>,
 ) -> Result<Plan, IneligibleReason> {
     let lockfile =
         Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
@@ -338,6 +344,9 @@ pub(crate) fn evaluate_lockfile_raw(
         &mut FirstReason,
         &mut lookup,
         dirs.resolved_by_npm(),
+        skipped_while_unpacking
+            .map(KnownSkips::WhileUnpacking)
+            .or_else(|| dirs.skips_by_npm()),
     )
 }
 

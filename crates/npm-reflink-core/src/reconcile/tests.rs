@@ -145,6 +145,7 @@ mod linked {
             skipped_bundlers: Default::default(),
             left_out_in_tree: Default::default(),
             inert: Default::default(),
+            unpack_skips: Default::default(),
             deprecations: BTreeMap::new(),
             funding: crate::eligibility::FundingCount::default(),
             engine_warnings: Vec::new(),

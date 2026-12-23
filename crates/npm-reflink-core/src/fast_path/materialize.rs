@@ -21,7 +21,7 @@ use crate::{
         result::FastPathError,
     },
     fault, progress,
-    store::{EntryKind, Integrity, Store, StoreEntry},
+    store::{EntryKind, Integrity, Store, StoreEntry, remove_tree_force},
     umask::Umask,
 };
 
@@ -265,6 +265,17 @@ pub(crate) fn materialize_plan_nodes(
         )?;
         if let (Some(t), Some(start)) = (timings.as_mut(), start) {
             t.symlinks += start.elapsed();
+        }
+    }
+
+    for skipped in &plan.unpack_skips.bundled {
+        let copy = resolve_planned_in_staged(cwd, staged_nm_roots, skipped)?;
+        if fs::symlink_metadata(&copy).is_ok() {
+            remove_tree_force(&copy).map_err(|source| FastPathError::Io {
+                operation: "remove_skipped_copy",
+                path: copy.clone(),
+                source,
+            })?;
         }
     }
 

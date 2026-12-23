@@ -21,22 +21,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // npm 10 leaves out `c`, because only the skipped `b` needs it: `a` has its own copy. npm-reflink
-    // installs `c`. The first step puts it in the Package Store.
-    known: 250,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { c: '1.0.0' }, bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
-      b: { '1.0.0': { os: ['win32'], dependencies: { c: '1.0.0' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '1.0.0' }, optionalDependencies: { b: '1.0.0' } }) },
-    steps: [
-      step('ci'),
-      step('install', set('dependencies', 'c', null), { remove: 'node_modules' }, { remove: 'package-lock.json' }),
-    ],
-  },
-  {
     // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
     // and `c`. npm-reflink also puts it on `d`, which `c` bundles, in package-lock.json.
     known: 254,
@@ -343,10 +327,23 @@ const CASES = [
     steps: [step('ci')],
   },
   {
+    // The skipped `a` bundles `b`, which has the root's `c` as a peer. npm marks `c` as `peer`.
+    known: 'peer flag on npm 11.6.1 and 11.6.2',
+    npm: [11],
+    versions: ['11.6.1', '11.6.2'],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, libc: ['musl'], bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': { peerDependencies: { c: '*' } } },
+      c: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
+    steps: [step('ci')],
+  },
+  {
     // `c` needs an optional `d` for another platform, and the bundle has an older `d`. npm-reflink
     // saves `d@2.0.0` in package-lock.json.
     known: 298,
-    npm: [10, 11, 12],
+    npm: [11, 12],
     except: ['11.0.0', '11.6.1'],
     packages: {
       a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0', c: '1.0.0', d: '1.0.0' } } },
