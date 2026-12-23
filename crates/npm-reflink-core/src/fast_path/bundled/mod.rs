@@ -56,7 +56,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     if bundler_dirs.is_empty() {
         return Ok(None);
     }
-    let synthesized = match synthesize_omitted_bundles(
+    let (synthesized, missing) = match synthesize_omitted_bundles(
         plan,
         lockfile_raw,
         &bundler_dirs,
@@ -65,7 +65,10 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     ) {
         Synthesis::Unchanged => return Ok(None),
         Synthesis::Fallback(reason) => return Ok(Some(reason)),
-        Synthesis::Lockfile(raw) => raw,
+        Synthesis::Lockfile {
+            raw,
+            missing_from_bundles,
+        } => (raw, missing_from_bundles),
     };
     let skipped = plan.skipped_while_unpacking(config);
     let replanned = match evaluate_lockfile_raw(
@@ -112,6 +115,13 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             bundled.len()
         ));
     }
+    let (missing, installed): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.nodes)
+        .into_iter()
+        .partition(|node| missing.contains(&node.path) && !node.has_bundle_dependencies);
+    plan.nodes = installed;
+    plan.skipped_parent_dirs
+        .extend(missing.iter().map(|node| node.path.clone()));
+    plan.missing_from_bundles = missing;
     plan.nodes.extend(bundled);
     plan.nodes.sort_by(|a, b| {
         node_modules_depth(&a.path)

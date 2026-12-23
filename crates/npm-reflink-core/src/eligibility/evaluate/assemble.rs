@@ -199,6 +199,7 @@ pub(super) fn assemble(
         integrity_fetches,
         omitted,
         skipped_parent_dirs,
+        missing_from_bundles: Vec::new(),
         skipped_bundlers,
         left_out_in_tree,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),

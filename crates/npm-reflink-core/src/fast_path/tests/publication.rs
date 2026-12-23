@@ -81,6 +81,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
+        missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),

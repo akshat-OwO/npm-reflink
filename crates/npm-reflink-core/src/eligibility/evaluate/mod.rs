@@ -437,8 +437,8 @@ pub(crate) use skipped::KnownSkips;
 use skipped::*;
 
 mod unpacking;
-pub(crate) use unpacking::UnpackSkips;
 use unpacking::*;
+pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
 
 mod lockfile_view;
 use lockfile_view::*;

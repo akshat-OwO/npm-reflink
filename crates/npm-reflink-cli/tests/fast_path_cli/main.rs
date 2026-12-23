@@ -25,6 +25,9 @@ use common::*;
 mod support;
 
 #[cfg(test)]
+mod bundles;
+
+#[cfg(test)]
 mod fallback;
 
 #[cfg(test)]

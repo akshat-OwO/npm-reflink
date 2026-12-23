@@ -31,6 +31,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
         skipped_parent_dirs: Default::default(),
+        missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),

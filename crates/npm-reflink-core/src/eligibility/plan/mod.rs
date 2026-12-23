@@ -104,6 +104,8 @@ pub struct Plan {
     #[serde(skip)]
     pub skipped_parent_dirs: BTreeSet<String>,
     #[serde(skip)]
+    pub missing_from_bundles: Vec<PlannedNode>,
+    #[serde(skip)]
     pub skipped_bundlers: BTreeSet<String>,
     #[serde(skip)]
     pub left_out_in_tree: BTreeMap<String, LeftOutPackage>,
