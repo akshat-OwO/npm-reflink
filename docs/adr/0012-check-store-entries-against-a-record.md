@@ -151,9 +151,17 @@ It also adds as few names as it can:
 - It looks at the Store Lock without creating the file.
 - When it sees a deletion, it takes back the records and folders it added within the last second. `rm` is usually still busy with other folders then, so it finds them gone.
 
-LOOPRESULTS
+A store of 479 packages, deleted at evenly spread moments of a check. "Records in the log" is the state after a normal install. "No records" is a store from an older release, where the check compares every entry with its tarball. Each cell has the failed deletions. Part of the `gc` runs used an earlier version of the fix:
 
-**A small window is left.** `rm` can list a folder just after the check looked for signs and just before it writes there. Closing it would take a lock that `rm` doesn't know about. `rm` then fails once, and a second `rm` succeeds, because the check has ended. The user docs say so, and the scripts here that delete a store retry.
+| Filesystem | Deletion | Records in the log: before | after | No records: before | after |
+| --- | --- | --- | --- | --- | --- |
+| Btrfs | `rm -rf` as root | 48 of 60 | 0 of 100 | 46 of 60 | 0 of 100 |
+| Btrfs | `chmod -R u+w`, then `rm -rf` | 59 of 60 | 0 of 150 | 55 of 60 | 0 of 150 |
+| APFS | `rm -rf` as root | 9 of 60 | 0 of 150 | 48 of 60 | 0 of 150 |
+| APFS | `rm -rf` | 14 of 60 | 0 of 150 | 25 of 60 | 1 of 150 |
+| both | `npm-reflink gc --older-than 0s` | 0 of 120 | 0 of 210 | 0 of 120 | 0 of 120 |
+
+**A small window is left.** `rm` can list a folder just after the check looked for signs and just before it writes there. That is the one failure in the 1,100 `rm` runs with the fix, on a shard folder of the records. Closing it would take a lock that `rm` doesn't know about. `rm` then fails once, and a second `rm` succeeds, because the check has ended. The user docs say so, and the scripts here that delete a store retry.
 
 `gc` is safe: it deletes only entries it has renamed, and a check adds nothing to those. `disable` doesn't touch the store, and `reap-trash` deletes only from `v2/trash`, where a check writes nothing.
 
