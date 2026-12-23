@@ -132,3 +132,34 @@ fn a_check_leaves_an_entry_writable_that_was_just_made_deletable() {
     let _watching = store.watch_for_deletion();
     check().unwrap();
 }
+
+#[test]
+fn a_check_does_not_seal_folders_that_become_deletable_while_it_compares_them() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir, EntryKind::ReadOnly);
+    let entry = ingest(&store, &RECORDED);
+    let _lock = store.try_check_lock().unwrap();
+    let _watching = store.watch_for_deletion();
+
+    let lib = entry.path().join("lib");
+    let chmod_ran = Cell::new(false);
+    let folders = [entry.path().to_path_buf(), lib.clone()];
+    let chmod = pause::at_points(move || {
+        if !chmod_ran.replace(true) {
+            folders
+                .iter()
+                .try_for_each(|folder| ensure_dir_owner_writable(folder))?;
+        }
+        Ok(())
+    });
+    let checked = store.check_entry(&RECORDED, EntryKind::ReadOnly, &used_now(), &cached);
+    drop(chmod);
+    assert!(checked.is_err());
+    for folder in [entry.path(), &lib] {
+        assert!(
+            !is_dir_read_only(&fs::symlink_metadata(folder).unwrap()),
+            "`rm` can't empty `{}`",
+            folder.display()
+        );
+    }
+}

@@ -71,6 +71,7 @@ impl EntryRecord {
         root: &Path,
         found: &[Found],
         contents: ContentCheck,
+        before_a_change: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<Compared> {
         if let Some(damage) = self.structural_damage(found) {
             return Ok(Compared::Damaged(damage));
@@ -82,6 +83,7 @@ impl EntryRecord {
                 (RecordedNode::Dir { mode }, FoundNode::Dir { mode: now_mode })
                     if mode != now_mode =>
                 {
+                    before_a_change()?;
                     restore_mode(&path, *mode)?;
                 }
                 (
@@ -114,6 +116,7 @@ impl EntryRecord {
                                 DamageKind::ModeChanged,
                             )));
                         }
+                        before_a_change()?;
                         restore_mode(&path, *mode)?;
                     }
                     if !unchanged {

@@ -110,8 +110,11 @@ impl Store {
         record: &EntryRecord,
         contents: ContentCheck,
     ) -> io::Result<Compared> {
-        let compared =
-            scan_tree(&entry.path).and_then(|found| record.compare(&entry.path, &found, contents));
+        let compared = scan_tree(&entry.path).and_then(|found| {
+            record.compare(&entry.path, &found, contents, &|| {
+                self.ensure_not_being_deleted()
+            })
+        });
         if matches!(compared, Err(_) | Ok(Compared::Damaged(_))) {
             self.ensure_damage_is_no_deletion(entry)?;
         }
@@ -262,6 +265,7 @@ impl Store {
         if !unpacked {
             return Ok(false);
         }
+        self.ensure_not_being_deleted().map_err(record_err)?;
         let expected = self.finalize_staged(&integrity, kind, &staging, |found| {
             EntryRecord::of_tree(integrity, Provenance::Ingested, &staging, found, &hashes)
         })?;
