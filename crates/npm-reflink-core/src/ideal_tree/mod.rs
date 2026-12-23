@@ -51,6 +51,16 @@ pub(crate) struct ProblemEdge {
     pub detail: String,
 }
 
+fn npm_accepts(
+    at: &str,
+    entry: &LockfilePackage<'_>,
+    spec: &str,
+    installed_as: &LockfilePackage<'_>,
+) -> Option<bool> {
+    registry_spec_valid(at, entry, spec)
+        .or_else(|| installed_as.resolved.is_none().then_some(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn edge_problem<'a>(
     packages: &'a Packages<'a>,
@@ -86,7 +96,7 @@ fn edge_problem<'a>(
     let verdict = if overrides {
         Some(true)
     } else {
-        registry_spec_valid(target, target_entry, spec)
+        npm_accepts(target, target_entry, spec, raw_entry)
     };
     let valid = !peer_local && verdict.unwrap_or(peer.is_none());
     if valid || (peer_optional && trusts_peer_optional()) {
@@ -296,9 +306,7 @@ fn bundles_another_version(
             };
             let peer = !legacy_peer_deps && effective_peer(entry, name, false).is_some();
             let in_range = packages.get(at).is_none_or(|bundled| {
-                bundled.link
-                    || registry_spec_valid(at, bundled, spec)
-                        .unwrap_or_else(|| bundled.resolved.is_some())
+                bundled.link || npm_accepts(at, bundled, spec, bundled) != Some(false)
             });
             !in_range || (peer && parent_resolve_dir(at) == location)
         })
@@ -324,7 +332,7 @@ fn first_invalid_dependency(
                 continue;
             }
             let in_range = !target.link
-                && registry_spec_valid(locations[edge.to], target, edge.spec) != Some(false);
+                && npm_accepts(locations[edge.to], target, edge.spec, target) != Some(false);
             if in_range {
                 continue;
             }

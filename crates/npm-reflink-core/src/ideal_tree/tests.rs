@@ -45,7 +45,10 @@ fn workspace_lock(spec: &str, nested_version: &str) -> String {
             "node_modules/a": { "resolved": "packages/a", "link": true },
             "node_modules/x": { "version": "1.2.0" },
             "packages/a": { "version": "1.0.0", "devDependencies": { "x": spec } },
-            "packages/a/node_modules/x": { "version": nested_version },
+            "packages/a/node_modules/x": {
+                "version": nested_version,
+                "resolved": format!("https://registry.npmjs.org/x/-/x-{nested_version}.tgz")
+            },
             "node_modules/deep": { "version": "1.0.0", "dependencies": { "x": "^9.0.0" } }
         }
     })
@@ -68,7 +71,10 @@ fn peer_lock(host_extra: serde_json::Value, lib_loc: Option<&str>, lib: &str) ->
         "node_modules/host": host
     });
     if let Some(loc) = lib_loc {
-        packages[loc] = serde_json::json!({ "version": lib });
+        packages[loc] = serde_json::json!({
+            "version": lib,
+            "resolved": format!("https://registry.npmjs.org/lib/-/lib-{lib}.tgz")
+        });
     }
     serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
 }
@@ -180,6 +186,10 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
             "packages/a": { "version": "1.0.0" },
             "node_modules/mid": { "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
             "node_modules/other": { "version": "1.0.0" },
+            "node_modules/tagged": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/tagged/-/tagged-1.0.0.tgz"
+            },
             "node_modules/host": host
         });
         packages[reaches]["dependencies"]["mid"] = serde_json::json!("1.0.0");
@@ -237,11 +247,78 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
             lock(
                 none.clone(),
                 root,
+                host(serde_json::json!({ "dependencies": { "tagged": "github:owner/tagged" } })),
+            ),
+            None,
+        ),
+        (
+            "a tag on a package that the same package bundles",
+            lock(
+                none.clone(),
+                root,
                 host(serde_json::json!({
-                    "dependencies": { "mid": "latest", "other": "github:owner/other" }
+                    "dependencies": { "other": "latest" }, "bundleDependencies": ["other"]
                 })),
             ),
             None,
+        ),
+        (
+            "a tag that only a workspace reaches",
+            lock(
+                none.clone(),
+                "packages/a",
+                host(serde_json::json!({ "dependencies": { "other": "latest" } })),
+            ),
+            None,
+        ),
+        (
+            "a tag on a linked package",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "dependencies": { "a": "latest" } })),
+            ),
+            None,
+        ),
+        (
+            "a tag of a package npm skips on this platform",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({
+                    "optional": true, "os": ["none"], "dependencies": { "other": "latest" }
+                })),
+            ),
+            from_host("other"),
+        ),
+        (
+            "a tag on a package from a tarball",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "dependencies": { "tagged": "latest" } })),
+            ),
+            None,
+        ),
+        (
+            "a tag on a package that only a bundle has",
+            lock(
+                none.clone(),
+                root,
+                host(serde_json::json!({ "dependencies": { "other": "latest" } })),
+            ),
+            from_host("other"),
+        ),
+        (
+            "an aliased tag on a package that only a bundle has",
+            lock(
+                none.clone(),
+                root,
+                host(
+                    serde_json::json!({ "optionalDependencies": { "other": "npm:other@next-1" } }),
+                ),
+            ),
+            from_host("other"),
         ),
         (
             "the bundled package has another version",
@@ -303,13 +380,16 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
     ] {
         assert_eq!(found_at(problem(&lock, &[], false)), expected, "{case}");
     }
-    let wrong = lock(
-        none,
-        root,
-        host(serde_json::json!({ "dependencies": { "other": "^2.0.0" } })),
-    );
     let overridden = [("node_modules/host", "other")];
-    assert_eq!(problem(&wrong, &overridden, false), None, "overridden");
+    for spec in ["^2.0.0", "latest"] {
+        let fields = serde_json::json!({ "dependencies": { "other": spec } });
+        let wrong = lock(none.clone(), root, host(fields));
+        assert_eq!(
+            problem(&wrong, &overridden, false),
+            None,
+            "overridden {spec}"
+        );
+    }
 }
 
 #[test]
