@@ -406,6 +406,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         config,
     )
     .without(&optional_peers);
+    recomputed.forgets_skipped = loads_bundles && forgets_skipped(config, &skip_inputs, &inert);
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }

@@ -20,8 +20,6 @@ pub(super) fn check_kept_extraneous<S: ReasonSink>(
         }
         let detail = if strategy == InstallStrategy::Linked {
             "this npm lists it in the Hidden Lockfile of a `linked` install without installing it"
-        } else if entry.in_bundle {
-            "this npm installs it as a bundled dependency"
         } else if entry.link {
             "this npm installs it as a link"
         } else {

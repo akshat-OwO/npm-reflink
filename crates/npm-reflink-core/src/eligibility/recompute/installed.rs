@@ -22,6 +22,11 @@ impl Plan {
                         return true;
                     };
                     let recorded = DepFlags::of_entry(entry);
+                    if self.recomputed.forgets_skipped
+                        && (recorded.optional || recorded.dev_optional)
+                    {
+                        return true;
+                    }
                     match self.recomputed.flags.get(&node.path) {
                         Some(planned) => !planned.saves_like(recorded),
                         None => !DepFlags::of_planned(node).saves_like(recorded),

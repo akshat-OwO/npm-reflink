@@ -170,6 +170,40 @@ fn an_unchanged_bundle_gets_its_flags_from_the_installed_tree() {
 }
 
 #[test]
+fn an_unchanged_bundle_is_extraneous_when_only_a_skipped_package_needs_it() {
+    let root = json!({"name": "project", "dependencies": {"needs": "1.0.0"}});
+    let packages = json!({
+        "": root,
+        HOST: package("host", json!({
+            "optional": true, "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        })),
+        INNER: {"version": "1.0.0", "inBundle": true, "optional": true},
+        "node_modules/needs": package("needs", json!({"optionalDependencies": {"skipped": "1.0.0"}})),
+        "node_modules/skipped": package("skipped", json!({
+            "optional": true, "os": ["win32"], "optionalDependencies": {"host": "1.0.0"},
+        })),
+    });
+    let mut installed = packages.clone();
+    for missing in ["", "node_modules/skipped"] {
+        installed.as_object_mut().unwrap().remove(missing);
+    }
+    for (npm, expected) in [
+        (NPM_10, "extraneous"),
+        ("11.2.0", "extraneous"),
+        ("11.6.1", "optional"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "package.json", &root);
+        for (file, lockfile) in
+            saved_by_install(dir.path(), npm, [packages.clone(), installed.clone()])
+        {
+            assert_eq!(flags(&lockfile, INNER), [expected], "npm {npm}, {file}");
+            assert_eq!(flags(&lockfile, HOST), ["optional"], "npm {npm}, {file}");
+        }
+    }
+}
+
+#[test]
 fn an_unchanged_bundle_leaves_the_flags_of_its_bundler() {
     let case = Case {
         label: "npm 11.6.2 marks each target of a peer dependency",
@@ -345,6 +379,19 @@ fn flags(lockfile: &Value, loc: &str) -> Vec<String> {
         .collect()
 }
 
+fn package(name: &str, extra: Value) -> Value {
+    let mut entry = json!({
+        "version": "1.0.0",
+        "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+    });
+    entry
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    entry
+}
+
 fn saved_lockfiles(
     case: &Case,
     npm: &str,
@@ -354,18 +401,6 @@ fn saved_lockfiles(
     let dir = dir.path();
     let mut root = case.root.clone();
     root["name"] = json!("project");
-    let package = |name: &str, extra: Value| {
-        let mut entry = json!({
-            "version": "1.0.0",
-            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
-            "integrity": format!("sha512-{}==", "A".repeat(86)),
-        });
-        entry
-            .as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        entry
-    };
     let host = package(
         "host",
         json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}}),
@@ -392,6 +427,14 @@ fn saved_lockfiles(
             .unwrap()
             .remove("node_modules/peers");
     }
+    saved_by_install(dir, npm, [packages, installed])
+}
+
+fn saved_by_install(
+    dir: &Path,
+    npm: &str,
+    [packages, installed]: [Value; 2],
+) -> [(&'static str, Value); 3] {
     let lock = |packages| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
     write(dir, "package-lock.json", &lock(packages));
     write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
