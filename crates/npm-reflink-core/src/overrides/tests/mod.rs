@@ -733,6 +733,13 @@ fn registry_spec_valid_keeps_literal_star_apart_from_wildcard_ranges() {
         ("npm:t@ * ", "TTT"),
         ("npm:t@>=3.0.0 || insiders", "FFT"),
         ("npm:t@>=2.0.0-rc.0 || insiders", "FTT"),
+        ("^01.0.0 <2", "TFF"),
+        ("01.0.0", "TFF"),
+        ("1.00.0", "TFF"),
+        ("^10.0.0 || >=01 <05", "TFT"),
+        ("01 - 04", "TFT"),
+        ("^04.03.0 || insiders", "FFT"),
+        ("npm:t@^01.0.0", "TFF"),
     ] {
         for (version, expected) in ["1.0.0", "2.0.0-rc.1", "4.3.3"]
             .into_iter()
