@@ -272,6 +272,7 @@ pub(crate) fn publish_linked_in_place(
         result.diff = Some(ResultDiff {
             added: delta.added.iter().cloned().collect(),
             changed: delta.changed.iter().cloned().collect(),
+            changed_then_removed: Vec::new(),
             removed: Vec::new(),
         });
     }

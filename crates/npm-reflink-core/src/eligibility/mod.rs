@@ -36,6 +36,7 @@ pub use config::*;
 use dep_flags::*;
 use dev_engines::*;
 use engines::*;
+pub(crate) use evaluate::UnpackSkips;
 use evaluate::*;
 pub use funding::FundingCount;
 use funding::*;
@@ -58,7 +59,7 @@ use manifest_sync::*;
 use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
-    DerivedIntegrity, Eligibility, IntegrityFetch, LockfileSave, Plan, PlannedNode,
+    DerivedIntegrity, Eligibility, IntegrityFetch, LeftOutPackage, LockfileSave, Plan, PlannedNode,
     PlannedNodeKind, PrefetchSpec, RegistryManifest,
 };
 pub(crate) use plan::{
@@ -80,6 +81,7 @@ use registry::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    bundle_synthesis::bundled_lockfile,
     extraneous::BinDirStep,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,

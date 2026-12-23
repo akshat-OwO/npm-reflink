@@ -135,10 +135,12 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
   return loaded;
 }
 
-function postResolveTreeFacts(tree, { linked = false, skipped: nodes = new Set() } = {}) {
-  const skipped = [...nodes].map((node) => node.location.replace(/\\/g, '/'));
+function postResolveTreeFacts(tree, { linked = false, ...context }) {
+  const skips = npmMarksSkipped(tree)
+    ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
+    : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
   if (!linked) {
-    return { skipped };
+    return skips;
   }
   const manifestIntegrity = {};
   const depOrder = {};
@@ -161,7 +163,7 @@ function postResolveTreeFacts(tree, { linked = false, skipped: nodes = new Set()
       flaggedInstallScript.push(location);
     }
   }
-  const facts = { manifestIntegrity, skipped };
+  const facts = { manifestIntegrity, ...skips };
   if (Object.keys(depOrder).length > 0) {
     facts.depOrder = depOrder;
   }
@@ -358,7 +360,9 @@ function postResolveDiff(result, tree) {
   const entry = (action, ideal, actual) => ({ action, ideal, actual, children: [] });
   const children = [
     ...list('added').map((loc) => entry('ADD', nodeFor(loc), null)),
-    ...list('changed').map((loc) => entry('CHANGE', nodeFor(loc), left(loc))),
+    ...[...list('changed'), ...list('changedThenRemoved')].map((loc) =>
+      entry('CHANGE', nodeFor(loc), left(loc)),
+    ),
     ...list('removed').map((loc) => entry('REMOVE', null, left(loc))),
   ];
   return {

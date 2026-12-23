@@ -72,6 +72,7 @@ impl Project {
             resolved_lockfile: None,
             resolved_key_orders: None,
             resolved_skips: None,
+            resolved_unsupported: None,
         }
     }
 

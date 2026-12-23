@@ -104,6 +104,9 @@ function runPostResolve(x, r, input, pending = new Map()) {
         end();
         return;
       }
+      if (opening.readsBundles) {
+        waits.push(...pending.values());
+      }
       const waitStart = Date.now();
       debugLog(
         `post-resolve fast-path: staging while ${waits.length} of ${pending.size}` +

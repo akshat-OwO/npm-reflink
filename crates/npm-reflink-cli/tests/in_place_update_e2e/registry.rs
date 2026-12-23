@@ -41,6 +41,12 @@ const PACKAGES: &[Pkg] = &[
         bin: None,
     },
     Pkg {
+        name: "@gone/pkg",
+        version: "2.0.0",
+        deps: &[],
+        bin: None,
+    },
+    Pkg {
         name: "added",
         version: "1.0.0",
         deps: &[],
@@ -127,7 +133,7 @@ const PACKAGES: &[Pkg] = &[
     Pkg {
         name: FOREIGN,
         version: "1.0.0",
-        deps: &[],
+        deps: &[("gone", "^1.0.0"), ("@gone/pkg", "^2.0.0")],
         bin: None,
     },
     Pkg {

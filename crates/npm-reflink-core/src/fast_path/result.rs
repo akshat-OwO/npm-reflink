@@ -198,6 +198,10 @@ pub struct FastPathResult {
     pub post_resolve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ResultDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_bundles: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +209,8 @@ pub struct FastPathResult {
 pub struct ResultDiff {
     pub added: Vec<String>,
     pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_then_removed: Vec<String>,
     pub removed: Vec<String>,
 }
 
@@ -268,6 +274,8 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
+            skipped: None,
+            reads_bundles: false,
         }
     }
 
@@ -321,6 +329,8 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
+            skipped: None,
+            reads_bundles: false,
         }
     }
 
@@ -368,6 +378,8 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             diff: None,
+            skipped: None,
+            reads_bundles: false,
         }
     }
 

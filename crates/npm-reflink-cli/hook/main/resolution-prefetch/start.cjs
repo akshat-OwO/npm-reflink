@@ -114,8 +114,8 @@ function startResolutionPrefetch(ctx, arb, options) {
     };
     try {
       const { arboristLib } = ctx;
-      const skipped = skippedPackages(tree, { arboristLib, options: opts, path });
-      for (const node of installedOnlyBelowSkipped(skipped, opts)) {
+      const skipped = packagesNotDownloaded(tree, { arboristLib, options: opts, path, ci });
+      for (const node of installedOnlyBelowSkipped(skipped, opts, ci)) {
         if (/^https?:/.test(node.resolved || '') && !alreadyInstalled(node)) {
           queueTarball(
             node.packageName,

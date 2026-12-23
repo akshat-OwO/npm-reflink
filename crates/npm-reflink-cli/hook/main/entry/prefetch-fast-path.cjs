@@ -91,7 +91,7 @@ function attachPrefetchFastPath(h) {
         }
         downloaded += requests.length;
         rounds += 1;
-        const cacheOnly = requests.some((req) => req.cacheOnly);
+        const mayNeedMore = answer.readsBundles || requests.some((req) => req.cacheOnly);
         if (following && session.ended) {
           following = false;
           debugLog(`prefetch: session ended early (${session.failure}), running` +
@@ -105,7 +105,7 @@ function attachPrefetchFastPath(h) {
           }
           const runStart = Date.now();
           running = true;
-          session.send(cacheOnly ? { fetched: true, cacheOnly: true } : { fetched: true });
+          session.send(mayNeedMore ? { fetched: true, cacheOnly: true } : { fetched: true });
           const stopForwarding = forwardInterrupts(session);
           res = await session.next();
           stopForwarding();
@@ -116,7 +116,7 @@ function attachPrefetchFastPath(h) {
             debugLog(`timeline fast-path start=${runStart} end=${Date.now()} status=${runStatus}`);
           }
         } else {
-          res = runFastPath(cacheOnly ? prefetchArgs : []);
+          res = runFastPath(mayNeedMore ? prefetchArgs : []);
         }
         if (!res.result) {
           return { fallback: res.error || res.spawnError };
@@ -134,7 +134,7 @@ function attachPrefetchFastPath(h) {
           }
           return { result: res.result, warnings: [], downloaded };
         }
-        if (cacheOnly && status === 'prefetch') {
+        if (mayNeedMore && status === 'prefetch') {
           answer = res.result;
           continue;
         }
