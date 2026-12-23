@@ -285,7 +285,7 @@ fn many_repairs_make_one_warning_that_names_every_project() {
 #[cfg(unix)]
 #[test]
 fn a_script_that_changes_modes_of_a_dependencys_files_damages_nothing() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     const POSTINSTALL: &str = r"const fs = require('node:fs');
 const path = require('node:path');
@@ -358,7 +358,7 @@ fs.chmodSync(path.join(engine, 'helper'), 0o755);
         "packages": { "": root, "node_modules/engine": engine, "node_modules/tool": tool }
     });
 
-    let projects = [(); 2].map(|()| TempDir::new().unwrap());
+    let projects = [(); 3].map(|()| TempDir::new().unwrap());
     for project in &projects {
         write_json_file(&project.path().join("package.json"), &manifest);
         write_json_file(&project.path().join("package-lock.json"), &lockfile);
@@ -379,18 +379,29 @@ fs.chmodSync(path.join(engine, 'helper'), 0o755);
         assert!(!stderr.contains("discarded"), "{stderr}");
         assert!(!store.path().join("v2/repairs").exists());
     }
-    for project in &projects {
-        for program in ["tool/tool.exe", "engine/engine", "engine/helper"] {
+    let manifest_of_engine = projects[0].path().join("node_modules/engine/package.json");
+    let projects_share_files = fs::metadata(manifest_of_engine).unwrap().nlink() > 1;
+    for (at, project) in projects.iter().enumerate() {
+        let mut programs = vec!["tool/tool.exe", "engine/engine"];
+        if at == 0 || projects_share_files {
+            programs.push("engine/helper");
+        }
+        for program in programs {
             let path = project.path().join("node_modules").join(program);
-            assert!(Command::new(&path).status().unwrap().success(), "{program}");
+            let status = Command::new(&path).status();
+            assert!(
+                status.as_ref().is_ok_and(std::process::ExitStatus::success),
+                "{program} in project {at}: {status:?}"
+            );
         }
     }
+    let helper_mode = if projects_share_files { 0o555 } else { 0o444 };
     for entry in store_entry_dirs(store.path()) {
         let mode_of = |name: &str| {
             fs::metadata(entry.join(name)).map(|meta| meta.permissions().mode() & 0o555)
         };
         if let (Ok(engine), Ok(helper)) = (mode_of("engine"), mode_of("helper")) {
-            assert_eq!((engine, helper), (0o555, 0o444));
+            assert_eq!((engine, helper), (0o555, helper_mode));
         }
     }
 }

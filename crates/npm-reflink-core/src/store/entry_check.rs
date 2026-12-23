@@ -1,8 +1,8 @@
 use super::{
     entry::open_for_set_times,
     ingest::StagingGuard,
-    modes::{make_owner_writable, set_mode},
-    record::{Compared, ContentCheck, Damage, DamageKind, EntryRecord, WrongMode, scan_tree},
+    modes::set_mode_and_keep_execute_bits,
+    record::{Compared, ContentCheck, Damage, DamageKind, EntryRecord, scan_tree},
     *,
 };
 use crate::{fast_path::fs_identity, pause};
@@ -115,8 +115,8 @@ impl Store {
         contents: ContentCheck,
     ) -> io::Result<Compared> {
         let compared = scan_tree(&entry.path).and_then(|found| {
-            record.compare(&entry.path, &found, contents, &|path, wrong| {
-                self.restore_mode(entry, path, wrong)
+            record.compare(&entry.path, &found, contents, &|path, mode| {
+                self.restore_mode(path, mode)
             })
         });
         if matches!(compared, Err(_) | Ok(Compared::Damaged(_))) {
@@ -125,33 +125,9 @@ impl Store {
         compared
     }
 
-    fn restore_mode(&self, entry: &StoreEntry, path: &Path, wrong: WrongMode) -> io::Result<()> {
-        const EXECUTE: u32 = 0o111;
-
+    fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         self.ensure_not_being_deleted()?;
-        let would_stop_programs = wrong.now & !wrong.recorded & EXECUTE != 0;
-        if wrong.is_shared && would_stop_programs {
-            return self.stop_sharing(entry, path, wrong.recorded);
-        }
-        set_mode(path, wrong.recorded)
-    }
-
-    fn stop_sharing(&self, entry: &StoreEntry, file: &Path, mode: u32) -> io::Result<()> {
-        let staging = self.unique_staging_path(&entry.integrity, entry.kind);
-        let mut guard = StagingGuard::new(staging.clone());
-        let modified = fs::symlink_metadata(file)?.modified()?;
-        fs::copy(file, &staging)?;
-        open_for_set_times(&staging)?.set_modified(modified)?;
-        set_mode(&staging, mode)?;
-        self.ensure_not_being_deleted()?;
-        let folder = file.parent().unwrap_or(&entry.path);
-        let folder_permissions = fs::symlink_metadata(folder)?.permissions();
-        make_owner_writable(folder)?;
-        let renamed = fs::rename(&staging, file);
-        fs::set_permissions(folder, folder_permissions)?;
-        renamed?;
-        guard.disarm();
-        Ok(())
+        set_mode_and_keep_execute_bits(path, mode)
     }
 
     fn rebuild(

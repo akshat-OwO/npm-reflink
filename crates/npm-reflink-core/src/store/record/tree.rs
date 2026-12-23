@@ -11,18 +11,9 @@ pub(in crate::store) struct Found {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::store) enum FoundNode {
-    Dir {
-        mode: u32,
-    },
-    File {
-        mode: u32,
-        size: u64,
-        mtime: Mtime,
-        shared: bool,
-    },
-    Symlink {
-        target: PathBuf,
-    },
+    Dir { mode: u32 },
+    File { mode: u32, size: u64, mtime: Mtime },
+    Symlink { target: PathBuf },
     Special,
 }
 
@@ -32,7 +23,6 @@ impl FoundNode {
             mode,
             size: meta.len(),
             mtime: Mtime::of(meta)?,
-            shared: has_other_links(meta),
         })
     }
 }
@@ -114,16 +104,4 @@ fn recorded_mode(meta: &fs::Metadata) -> u32 {
     } else {
         entry_file_mode(0, kind)
     }
-}
-
-#[cfg(unix)]
-fn has_other_links(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    meta.nlink() > 1
-}
-
-#[cfg(not(unix))]
-fn has_other_links(_meta: &fs::Metadata) -> bool {
-    true
 }

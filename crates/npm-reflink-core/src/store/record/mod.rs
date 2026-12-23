@@ -11,7 +11,7 @@ mod format;
 mod log;
 mod tree;
 
-pub(super) use check::{Compared, ContentCheck, WrongMode};
+pub(super) use check::{Compared, ContentCheck};
 pub use check::{Damage, DamageKind};
 pub use log::NEW_RECORDS_FILE;
 pub(super) use tree::{Found, FoundNode, scan_tree};

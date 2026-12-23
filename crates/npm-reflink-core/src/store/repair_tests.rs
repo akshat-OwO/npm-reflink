@@ -224,7 +224,7 @@ fn an_unpacked_entry_is_compared_with_its_tarball_only_when_an_mtime_differs() {
 
 #[cfg(unix)]
 #[test]
-fn a_changed_mode_is_put_back_quietly_and_no_project_loses_an_execute_bit() {
+fn a_changed_mode_is_put_back_quietly_but_an_added_execute_bit_stays() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -232,16 +232,14 @@ fn a_changed_mode_is_put_back_quietly_and_no_project_loses_an_execute_bit() {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
     let unread: UnpackTarball<'_> = &|_, _| Err(io::ErrorKind::PermissionDenied.into());
-    let cases: [(&str, u32, u32, bool, bool); 7] = [
-        ("write bit, shared", 0o755, 0o755, true, false),
-        ("write bit, not shared", 0o755, 0o755, false, false),
-        ("lost execute bit, shared", 0o755, 0o444, true, false),
-        ("unreadable, shared", 0o755, 0o000, true, false),
-        ("added execute bit, shared", 0o644, 0o755, true, true),
-        ("some execute bits, shared", 0o644, 0o744, true, true),
-        ("added execute bit, not shared", 0o644, 0o755, false, false),
+    let cases = [
+        ("write bit", 0o755, 0o755, 0),
+        ("lost execute bit", 0o755, 0o444, 0),
+        ("unreadable", 0o755, 0o000, 0),
+        ("added execute bit", 0o644, 0o755, 0o111),
+        ("some execute bits", 0o644, 0o744, 0o100),
     ];
-    for (case, packed, changed, is_shared, keeps_its_own) in cases {
+    for (case, packed, changed, added) in cases {
         let fill_packed = |staging: &Path| {
             fill(staging)?;
             set_mode(&staging.join("lib/index.js"), packed);
@@ -262,10 +260,8 @@ fn a_changed_mode_is_put_back_quietly_and_no_project_loses_an_execute_bit() {
                 let shard = entry.path().parent().unwrap().to_path_buf();
                 let projects = TempDir::new().unwrap();
                 let linked = ["a", "b"].map(|name| projects.path().join(name));
-                if is_shared {
-                    for project in &linked {
-                        fs::hard_link(&file, project).unwrap();
-                    }
+                for project in &linked {
+                    fs::hard_link(&file, project).unwrap();
                 }
                 let inode = fs::metadata(&file).unwrap().ino();
                 set_mode(&file, changed);
@@ -275,22 +271,14 @@ fn a_changed_mode_is_put_back_quietly_and_no_project_loses_an_execute_bit() {
                     open(&dir, kind)
                         .check_entry(&INTEGRITY, kind, &used_now(), unpack)
                         .unwrap();
-                    assert_eq!(mode_of(&file), published, "{case}");
+                    assert_eq!(mode_of(&file), published | added, "{case}");
                     assert_eq!(mode_of(&entry.path().join("lib")), folder, "{case}");
-                    assert_eq!(
-                        fs::metadata(&file).unwrap().ino() != inode,
-                        keeps_its_own,
-                        "{case}"
-                    );
+                    assert_eq!(fs::metadata(&file).unwrap().ino(), inode, "{case}");
                     assert_eq!(
                         fs::read_to_string(&file).unwrap(),
                         "module.exports = 1;\n",
                         "{case}"
                     );
-                }
-                for project in linked.iter().filter(|_| is_shared) {
-                    let expected = if keeps_its_own { changed } else { published };
-                    assert_eq!(mode_of(project), expected, "{case}");
                 }
                 let store = open(&dir, kind);
                 assert!(store.logged_repairs().is_empty(), "{case}");

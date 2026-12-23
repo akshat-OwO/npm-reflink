@@ -3,6 +3,7 @@ use std::cmp::Ordering as Order;
 use super::*;
 
 const OWNER_READ: u32 = 0o400;
+const EXECUTE: u32 = 0o111;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DamageKind {
@@ -58,13 +59,6 @@ pub(in crate::store) enum ContentCheck {
     Always,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::store) struct WrongMode {
-    pub(in crate::store) recorded: u32,
-    pub(in crate::store) now: u32,
-    pub(in crate::store) is_shared: bool,
-}
-
 #[derive(Debug)]
 pub(in crate::store) enum Compared {
     Same,
@@ -79,7 +73,7 @@ impl EntryRecord {
         root: &Path,
         found: &[Found],
         contents: ContentCheck,
-        restore_mode: &dyn Fn(&Path, WrongMode) -> io::Result<()>,
+        restore_mode: &dyn Fn(&Path, u32) -> io::Result<()>,
     ) -> io::Result<Compared> {
         if let Some(damage) = self.structural_damage(found) {
             return Ok(Compared::Damaged(damage));
@@ -91,12 +85,7 @@ impl EntryRecord {
                 (RecordedNode::Dir { mode }, FoundNode::Dir { mode: now_mode })
                     if mode != now_mode =>
                 {
-                    let wrong = WrongMode {
-                        recorded: *mode,
-                        now: *now_mode,
-                        is_shared: false,
-                    };
-                    restore_mode(&path, wrong)?;
+                    restore_mode(&path, *mode)?;
                 }
                 (
                     RecordedNode::File {
@@ -105,17 +94,11 @@ impl EntryRecord {
                     FoundNode::File {
                         mode: now_mode,
                         mtime: now_mtime,
-                        shared,
                         ..
                     },
                 ) => {
                     if now_mode & OWNER_READ == 0 {
-                        let unreadable = WrongMode {
-                            recorded: now_mode | OWNER_READ,
-                            now: *now_mode,
-                            is_shared: *shared,
-                        };
-                        restore_mode(&path, unreadable)?;
+                        restore_mode(&path, now_mode | OWNER_READ)?;
                     }
                     let unchanged = mtime.is_unchanged_at(*now_mtime);
                     let is_trusted = match contents {
@@ -134,21 +117,18 @@ impl EntryRecord {
                             )));
                         }
                     }
-                    if mode != now_mode {
-                        let wrong = WrongMode {
-                            recorded: *mode,
-                            now: *now_mode,
-                            is_shared: *shared,
-                        };
-                        restore_mode(&path, wrong)?;
+                    let with_added_execute_bits = mode | (now_mode & EXECUTE);
+                    if with_added_execute_bits != *now_mode {
+                        restore_mode(&path, with_added_execute_bits)?;
                     }
-                    if !unchanged {
+                    if !unchanged || with_added_execute_bits != *mode {
                         let refreshed = refreshed.get_or_insert_with(|| self.clone());
                         if let Some(RecordedPath {
-                            node: RecordedNode::File { mtime, .. },
+                            node: RecordedNode::File { mode, mtime, .. },
                             ..
                         }) = refreshed.paths.get_mut(at)
                         {
+                            *mode = with_added_execute_bits;
                             *mtime = *now_mtime;
                         }
                     }
