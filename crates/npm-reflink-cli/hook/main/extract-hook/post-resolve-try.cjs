@@ -203,6 +203,7 @@ async function tryPostResolve(x, r, arb, options) {
       bundlers: bundlers.loaded,
       result,
       installed,
+      isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
       calcDepFlags: require(path.join(arboristLib, 'calc-dep-flags.js')),
     });
   let bundlesLoaded = 0;
