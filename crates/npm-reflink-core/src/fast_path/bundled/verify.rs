@@ -171,14 +171,14 @@ pub(crate) fn verify_bundled_store_entries(
                 ));
             };
             let lock_meta = extract_shrinkwrap_pkg_meta(lock_entry_obj);
-            let mut disk_meta = disk.meta.clone();
-            if disk_meta.contains_key("libc")
+            let npm_drops_libc = disk.meta.contains_key("libc")
                 && !lock_meta.contains_key("libc")
-                && !npm_records_libc()
-            {
-                disk_meta.remove("libc");
-            }
-            if disk_meta != lock_meta {
+                && !npm_records_libc();
+            let recorded = disk
+                .meta
+                .iter()
+                .filter(|(key, _)| !(npm_drops_libc && **key == "libc"));
+            if !recorded.eq(&lock_meta) {
                 return Some(format!(
                     "{BUNDLED_MISMATCH_REASON}: bundled package `{child_loc}` metadata mismatch between Store Entry and lockfile"
                 ));
