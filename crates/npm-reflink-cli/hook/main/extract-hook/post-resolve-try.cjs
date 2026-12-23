@@ -213,6 +213,17 @@ async function tryPostResolve(x, r, arb, options) {
   });
   const calcDepFlags = (...args) =>
     require(path.join(arboristLib, 'calc-dep-flags.js'))(...args);
+  const readBundles = (loaded) =>
+    postResolveReadBundles({
+      bundlers: loaded,
+      result,
+      installed,
+      isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
+      calcDepFlags,
+    });
+  const placed = postResolvePlaced(result);
+  const isPlaced = (bundler) => placed.has(postResolveLocation(bundler));
+  const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
   const skippedLoaded = await postResolveLoadSkippedBundles({
     arb,
@@ -220,15 +231,7 @@ async function tryPostResolve(x, r, arb, options) {
     skipped: skippedBundlers,
     calcDepFlags,
   });
-  const bundlesRead =
-    bundlers.loaded.length > 0 &&
-    postResolveReadBundles({
-      bundlers: bundlers.loaded,
-      result,
-      installed,
-      isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
-      calcDepFlags,
-    });
+  const placedRead = readBundles(bundlers.loaded.filter(isPlaced));
   let bundlesLoaded = 0;
   if (bundlers.unloaded.length > 0) {
     bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
@@ -243,7 +246,8 @@ async function tryPostResolve(x, r, arb, options) {
     bundlesPruned ||
     skippedLoaded ||
     shadowedDropped ||
-    bundlesRead ||
+    keptRead ||
+    placedRead ||
     bundlesLoaded > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'

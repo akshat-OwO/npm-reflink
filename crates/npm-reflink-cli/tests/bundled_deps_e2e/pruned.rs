@@ -292,6 +292,52 @@ fn npm_10_leaves_libc_of_bundled_packages_out_of_its_lockfiles() {
 }
 
 #[test]
+fn npm_10_changes_flags_from_a_skipped_bundler() {
+    if !assert_npm_available() || npm_major_version() != Some(10) {
+        return;
+    }
+    let package = |name, fields, bundled| Published {
+        name,
+        version: "1.0.0",
+        fields,
+        bundled,
+    };
+    assert_installs_match_npm(
+        "a bundler that only a peer dependency needs from now on",
+        &[
+            package(
+                "outer",
+                json!({ "peerDependencies": { "host": "1.0.0" } }),
+                &[],
+            ),
+            package(
+                "host",
+                json!({
+                    "dependencies": { "inner": "1.0.0" },
+                    "optionalDependencies": { "skipped": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                &[("inner", "1.0.0")],
+            ),
+            package("inner", json!({}), &[]),
+            package(
+                "skipped",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "host": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                &[("inner", "1.0.0")],
+            ),
+        ],
+        &[
+            (Step::Add("host"), "status=done"),
+            (Step::Remove("host"), "status=noop"),
+        ],
+    );
+}
+
+#[test]
 fn bundled_packages_for_another_platform_are_installed_as_npm_does() {
     if !assert_npm_available() || !active_npm_has_lifecycle_api() {
         return;
@@ -329,6 +375,7 @@ enum Step {
     Repeat,
     Ci,
     Add(&'static str),
+    Remove(&'static str),
 }
 
 fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step, &str)]) {
@@ -354,6 +401,9 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         let case = format!("{case}, step {index}: {step:?}");
         if let Step::Add(name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
+        }
+        if let Step::Remove(name) = step {
+            pkg["dependencies"].as_object_mut().unwrap().remove(*name);
         }
         let (command, fast_path) = match step {
             Step::Ci => ("ci", "[npm-reflink] fast-path"),

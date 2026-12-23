@@ -56,8 +56,12 @@ impl Plan {
         let tarballs = self.installed_tarballs(installed);
         let mut flags = BTreeMap::new();
         if self.bundle_flags_differ(installed) {
-            flags = self.installed_bundle_flags(cwd, hidden, &lockfile, manifests);
-            flags.extend(std::mem::take(&mut self.recomputed.changed_by_loading));
+            let (installed, walked) =
+                self.installed_bundle_flags(cwd, hidden, &lockfile, manifests);
+            flags = std::mem::take(&mut self.recomputed.changed_by_loading);
+            flags.extend(installed);
+            self.recomputed.installed_bundles = flags.clone();
+            flags.extend(walked);
         }
         if self.saves_lockfile {
             let installed = RecomputedFields {
@@ -77,8 +81,7 @@ impl Plan {
                 })
             });
         }
-        self.recomputed.flags.extend(flags.clone());
-        self.recomputed.installed_bundles = flags;
+        self.recomputed.flags.extend(flags);
         self.recomputed.installed_tarballs = tarballs;
         self.recomputed.installed_tarballs.retain(|loc, installed| {
             self.recomputed.read_from_disk.remove(loc);
@@ -108,13 +111,13 @@ impl Plan {
         hidden: Lockfile<'_>,
         lockfile: &Lockfile<'_>,
         manifests: &ProjectManifests<'_>,
-    ) -> BTreeMap<String, DepFlags> {
+    ) -> (BTreeMap<String, DepFlags>, BTreeMap<String, DepFlags>) {
         let (Some(walk), Some(mut packages), Some(current)) = (
             self.recomputed.bundle_walk,
             hidden.packages,
             &lockfile.packages,
         ) else {
-            return BTreeMap::new();
+            return Default::default();
         };
         for (loc, entry) in current {
             if !is_inside_node_modules(loc) {
@@ -142,8 +145,57 @@ impl Plan {
         } else {
             graph.calc_recorded(walk)
         };
-        self.bundled_nodes()
+        let installed = self
+            .bundled_nodes()
             .filter_map(|node| Some((node.path.clone(), flags[graph.index_of(&node.path)?])))
+            .collect();
+        if !self.recomputed.forgets_skipped || self.unpack_skips.skipped_after_unpacking.is_empty()
+        {
+            return (installed, BTreeMap::new());
+        }
+        let walked =
+            self.walked_from_skipped_bundlers(&installed, current.clone(), &edge_names, walk);
+        (installed, walked)
+    }
+
+    fn walked_from_skipped_bundlers(
+        &self,
+        installed: &BTreeMap<String, DepFlags>,
+        mut packages: Packages<'_>,
+        edge_names: &EdgeNames<'_>,
+        walk: FlagWalk,
+    ) -> BTreeMap<String, DepFlags> {
+        let known = [
+            &self.recomputed.flags,
+            &self.recomputed.changed_by_loading,
+            installed,
+        ];
+        for (loc, flags) in known.into_iter().flatten() {
+            if let Some(entry) = packages.get_mut(loc.as_str()) {
+                flags.apply(entry);
+            }
+        }
+        let packages = packages;
+        let workspace_paths = edge_names.workspace_paths;
+        let edges =
+            build_lockfile_graph(&packages, workspace_paths, self.legacy_peer_deps).raw_edges;
+        let names_in_order = |loc, entry| edge_names.of(loc, entry);
+        let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
+        let before = graph.recorded(walk);
+        let mut flags = before.clone();
+        let mut bundlers: Vec<&String> = self.unpack_skips.skipped_after_unpacking.keys().collect();
+        bundlers.sort_by_key(|loc| node_modules_depth(loc));
+        for bundler in bundlers {
+            if let Some(bundler) = graph.index_of(bundler) {
+                graph.calc_loaded(bundler, &[], &mut flags, walk);
+            }
+        }
+        packages
+            .keys()
+            .filter(|loc| is_inside_node_modules(loc))
+            .filter_map(|loc| Some((loc, graph.index_of(loc)?)))
+            .filter(|&(_, at)| !flags[at].saves_like(before[at]))
+            .map(|(loc, at)| (loc.to_string(), flags[at]))
             .collect()
     }
 }

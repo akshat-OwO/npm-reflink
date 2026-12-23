@@ -123,6 +123,13 @@ function postResolveRecorded(node) {
   return JSON.stringify([node.resolved || null, node.integrity || null, written]);
 }
 
+function postResolveSetFlags(node, flags) {
+  for (const flag of POST_RESOLVE_FLAGS) {
+    node[flag] = Boolean(flags[flag]);
+  }
+  node.devOptional ||= node.dev || node.optional;
+}
+
 function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDepFlags }) {
   const placed = postResolvePlaced(result);
   const computed = (result && result.bundleFlags) || {};
@@ -150,11 +157,7 @@ function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDep
         }
         node.resolved = entry.resolved || null;
         node.integrity = entry.integrity || null;
-        const flags = computed[postResolveLocation(node)] || entry;
-        for (const flag of POST_RESOLVE_FLAGS) {
-          node[flag] = Boolean(flags[flag]);
-        }
-        node.devOptional ||= node.dev || node.optional;
+        postResolveSetFlags(node, computed[postResolveLocation(node)] || entry);
       }
     }
     changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);
