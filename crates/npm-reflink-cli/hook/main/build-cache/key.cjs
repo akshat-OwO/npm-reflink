@@ -151,6 +151,7 @@ function createBuildCache({
           .map((entry) => requests.save(entry)),
       );
     },
+    published: requests.published,
     report: requests.report,
   };
 }
@@ -165,6 +166,7 @@ function canonicalJson(value) {
 
 function buildCacheRequests(fs, worker, umask) {
   const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
+  const publishing = [];
   const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
   return {
     async restore(entry) {
@@ -215,7 +217,7 @@ function buildCacheRequests(fs, worker, umask) {
             dependencies: entry.dependencies,
             umask,
           },
-          isDebugEnabled() ? {} : { onProjectRead },
+          { onProjectRead },
         )
         .then((res) => {
           if (res && res.ok && res.saved !== 'skipped') {
@@ -226,7 +228,11 @@ function buildCacheRequests(fs, worker, umask) {
             debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
           }
         });
+      publishing.push(saved);
       await Promise.race([projectRead, saved]);
+    },
+    async published() {
+      await Promise.all(publishing);
     },
     report() {
       debugLog(

@@ -202,10 +202,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         continue;
       }
       if (entry && res.projectIsRead && res.ok === undefined) {
-        if (entry.local.onProjectRead) {
-          moveToBackground(entry);
-          entry.local.onProjectRead();
-        }
+        entry.local.onProjectRead();
         continue;
       }
       if (entry) {
@@ -219,13 +216,6 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     }
     if (!hasForegroundPending()) {
       setRef(false);
-    }
-  }
-
-  function moveToBackground(entry) {
-    if (!entry.local.background) {
-      entry.local.background = true;
-      foregroundPending -= 1;
     }
   }
 

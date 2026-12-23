@@ -1,4 +1,5 @@
 use std::{
+    os::unix::process::CommandExt as _,
     process::Stdio,
     thread,
     time::{Duration, Instant},
@@ -211,34 +212,140 @@ setTimeout(() => require('node:fs').writeFileSync('built.txt', 'built'), 1000);\
 }
 
 #[test]
-fn npm_exits_while_a_saved_build_is_published() {
-    if skip("npm_exits_while_a_saved_build_is_published") {
+fn a_build_is_published_before_npm_ends() {
+    if skip("a_build_is_published_before_npm_ends") {
         return;
     }
-    let simple = simple_pkg("fixture-simple", "postinstall");
-    let env = Env::new(&[&simple]);
+    for fast_path in [true, false] {
+        let what = if fast_path { "Fast-Path" } else { "npm's path" };
+        let simple = simple_pkg("fixture-simple", "postinstall");
+        let env = Env::new(&[&simple]);
+        let project = TempDir::new().unwrap();
+        let dir = project.path();
+        env.write_project(dir, &[&simple], &[&simple], json!({}));
+        let command = || {
+            if fast_path {
+                env.quiet_cmd(dir)
+            } else {
+                env.quiet_npm_path_cmd(dir)
+            }
+        };
+
+        let npm = command()
+            .env(STALL, "project-read:1000")
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = format!("-{}", npm.id());
+        let out = npm.wait_with_output().unwrap();
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_installed(&out, what);
+        assert_eq!(env.built_entries(), 1, "{what}: npm ended before the save");
+        assert_eq!(env.staging_folders(), 0, "{what}");
+
+        assert_installed(&command().output().unwrap(), what);
+        assert_eq!(env.log_lines(), ["fixture-simple"], "{what}: ran again");
+        assert_eq!(built(dir), "built\n");
+    }
+}
+
+#[test]
+fn a_build_is_published_when_a_later_workspace_script_fails() {
+    if skip("a_build_is_published_when_a_later_workspace_script_fails") {
+        return;
+    }
+    for fast_path in [true, false] {
+        let what = if fast_path { "Fast-Path" } else { "npm's path" };
+        let simple = simple_pkg("fixture-simple", "postinstall");
+        let env = Env::new(&[&simple]);
+        let project = TempDir::new().unwrap();
+        let dir = project.path();
+        let workspace = json!({
+            "name": "fixture-workspace",
+            "version": "1.0.0",
+            "scripts": { "postinstall": "node -e \"process.exit(3)\"" },
+        });
+        env.write_project(
+            dir,
+            &[&simple],
+            &[&simple],
+            json!({
+                "workspaces": ["workspace"],
+                "lock": {
+                    "node_modules/fixture-workspace": { "resolved": "workspace", "link": true },
+                    "workspace": {
+                        "name": "fixture-workspace",
+                        "version": "1.0.0",
+                        "hasInstallScript": true,
+                    },
+                },
+            }),
+        );
+        fs::create_dir(dir.join("workspace")).unwrap();
+        fs::write(dir.join("workspace/package.json"), workspace.to_string()).unwrap();
+
+        let mut cmd = if fast_path {
+            env.quiet_cmd(dir)
+        } else {
+            env.quiet_npm_path_cmd(dir)
+        };
+        let out = cmd.env(STALL, "project-read:1000").output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{what}: {}", stderr_str(&out));
+        assert_eq!(env.built_entries(), 1, "{what}");
+    }
+}
+
+#[test]
+fn a_build_is_read_before_a_failed_optional_dependency_is_removed() {
+    if skip("a_build_is_read_before_a_failed_optional_dependency_is_removed") {
+        return;
+    }
+    let mut fail = failing_pkg();
+    fail.lock["optional"] = json!(true);
+    let plugin = pkg(
+        "fixture-plugin",
+        "1.0.0",
+        json!({ "dependencies": { "fixture-fail": "^1.0.0" } }),
+        &[("index.js", b"module.exports = 1;\n", 0o644)],
+        json!({ "optional": true, "dependencies": { "fixture-fail": "^1.0.0" } }),
+    );
+    let host = pkg(
+        "fixture-host",
+        "1.0.0",
+        json!({
+            "optionalDependencies": { "fixture-plugin": "^1.0.0" },
+            "scripts": { "postinstall": "node build.js" }
+        }),
+        &[(
+            "build.js",
+            b"require('node:fs').writeFileSync('built.txt', 'built');\n",
+            0o644,
+        )],
+        json!({
+            "hasInstallScript": true,
+            "optionalDependencies": { "fixture-plugin": "^1.0.0" }
+        }),
+    );
+    let env = Env::new(&[&fail, &plugin, &host]);
     let project = TempDir::new().unwrap();
     let dir = project.path();
-    env.write_project(dir, &[&simple], &[&simple], json!({}));
+    env.write_project(dir, &[&host], &[&host, &plugin, &fail], json!({}));
 
     let out = env
         .quiet_cmd(dir)
-        .env(STALL, "project-read:5000")
+        .env(STALL, "reading-project:1000")
         .output()
         .unwrap();
-    assert_installed(&out, "npm ci");
-    assert_eq!(env.built_entries(), 0, "npm waited for the save");
-    fs::remove_dir_all(dir.join("node_modules")).unwrap();
-    env.wait_for_a_built_entry();
-
-    let out = env.hooked(dir);
-    assert_installed(&out, "npm ci with a saved build");
-    assert!(
-        stderr_str(&out).contains("build hit"),
-        "{}",
-        stderr_str(&out)
-    );
-    assert_eq!(built(dir), "built\n");
+    assert_installed(&out, "npm ci with a failing optional dependency");
+    assert!(dir.join("node_modules/fixture-host/built.txt").exists());
+    assert!(!dir.join("node_modules/fixture-plugin").exists());
+    assert_eq!(env.built_entries(), 1, "the save lost a dependency's files");
 }
 
 #[test]

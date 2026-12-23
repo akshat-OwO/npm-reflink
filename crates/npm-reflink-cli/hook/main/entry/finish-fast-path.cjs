@@ -40,7 +40,8 @@ async function finishFastPath(h, f, api, served = null) {
 
     let err;
     let handledByNpmLoad = false;
-    let buildsSaved = null;
+    let buildsRead = null;
+    let buildsPublished = null;
     try {
       try {
         await npm.load();
@@ -123,11 +124,13 @@ async function finishFastPath(h, f, api, served = null) {
         ui.close();
       }
       const saveBuilds = (skip) => {
-        buildsSaved = buildCache
+        buildsRead = buildCache
           .save(skip)
-          .catch((saveErr) => debugLog(`build save failed: ${saveErr && saveErr.message}`))
+          .catch((saveErr) => debugLog(`build save failed: ${saveErr && saveErr.message}`));
+        buildsPublished = buildsRead
+          .then(() => buildCache.published())
           .then(() => buildCache.report());
-        return buildsSaved;
+        return buildsRead;
       };
       const isBuilt = (item) =>
         Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
@@ -214,7 +217,7 @@ async function finishFastPath(h, f, api, served = null) {
       let effectiveAdded = added;
       let funding = plannedFunding;
       if (trashedLocations.size > 0) {
-        await buildsSaved;
+        await buildsRead;
         pruneTrashedOptionalDeps(
           fs,
           path,
@@ -250,7 +253,7 @@ async function finishFastPath(h, f, api, served = null) {
       saveLockfile(where);
 
       if (needsRootLifecycle) {
-        await buildsSaved;
+        await buildsRead;
         if (ui) {
           ui.close();
         }
@@ -292,7 +295,7 @@ async function finishFastPath(h, f, api, served = null) {
     if (!handledByNpmLoad && npm.loaded) {
       npm.finish(err);
     }
-    await buildsSaved;
+    await buildsPublished;
     exitHandler.exit(err);
     return;
   }

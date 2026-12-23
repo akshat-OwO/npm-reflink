@@ -394,6 +394,7 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
         }
       }
     },
+    published: requests.published,
     report: requests.report,
   };
 }

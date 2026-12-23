@@ -120,26 +120,30 @@ function patchArboristRebuild(x) {
       }
     };
     x.activeBuild = session;
-    let saving = false;
+    x.buildSessions.push(session);
     try {
       await quietly('restore', () => session.serve());
       const result = await originalRebuild.call(this, args);
-      x.buildsSaved = quietly('save', () => session.save()).then(() => session.report());
-      saving = true;
+      x.buildsRead = quietly('save', () => session.save());
       session.checkHits();
-      if (!savesDuringReify) {
-        await x.buildsSaved;
-      }
       return result;
     } finally {
       x.activeBuild = null;
-      if (!saving) {
-        session.report();
+      if (!savesDuringReify) {
+        await buildsPublished(x);
       }
     }
   };
   wrappedRebuild.npmReflinkRebuildHook = true;
   proto.rebuild = wrappedRebuild;
+}
+
+async function buildsPublished(x) {
+  await x.buildsRead;
+  for (const session of x.buildSessions.splice(0)) {
+    await session.published();
+    session.report();
+  }
 }
 
 function saveBuildsDuringReify(x, proto) {
@@ -149,14 +153,14 @@ function saveBuildsDuringReify(x, proto) {
     return false;
   }
   proto[undoBuild] = async function npmReflinkUndoBuild(...args) {
-    await x.buildsSaved;
+    await x.buildsRead;
     return originalUndo.apply(this, args);
   };
   proto.reify = async function npmReflinkSavingReify(...args) {
     try {
       return await reify.apply(this, args);
     } finally {
-      await x.buildsSaved;
+      await buildsPublished(x);
     }
   };
   proto.reify.npmReflinkReifyHook = true;
