@@ -14,11 +14,19 @@ function postResolveBundlersAbove(node) {
   return found;
 }
 
-function postResolveBelowBundled(tree, installed) {
+function postResolveIsUnchanged(node, installed) {
+  const current = installed[postResolveLocation(node)];
+  return Boolean(current) && current.integrity === (node.integrity || undefined);
+}
+
+function postResolveBelowBundled(tree, { installed, options }) {
+  const omitted = new Set(omittedPackages(tree, options));
+  const replacesPackages = ({ bundler }) =>
+    !omitted.has(bundler) || postResolveIsUnchanged(bundler, installed);
   const found = [];
   for (const node of tree.inventory.values()) {
     if (postResolveIsNew(node) && !installed[postResolveLocation(node)]) {
-      const above = postResolveBundlersAbove(node);
+      const above = postResolveBundlersAbove(node).filter(replacesPackages);
       if (above.length > 0) {
         found.push({ node, above });
       }

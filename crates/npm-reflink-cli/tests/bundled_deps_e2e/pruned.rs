@@ -71,6 +71,11 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
             (Step::Add("extra"), "status=done"),
         ],
     );
+    assert_installs_match_npm(
+        "npm leaves out the bundler",
+        &skipped_leaf(json!({})),
+        &[(Step::LockWithNpmThenOmitDev, "status=done")],
+    );
     if !npm_10 {
         return;
     }
@@ -128,6 +133,7 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
 enum Step {
     LockWithNpm,
     Install,
+    LockWithNpmThenOmitDev,
     Reinstall,
     Add(&'static str),
 }
@@ -156,6 +162,12 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         if let Step::Add(name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
+        let mut args = vec!["install"];
+        if matches!(step, Step::LockWithNpmThenOmitDev) {
+            pkg["devDependencies"] = pkg["dependencies"].take();
+            pkg["dependencies"] = json!({ "extra": "1.0.0" });
+            args.push("--omit=dev");
+        }
         for project in [&vanilla, &hooked] {
             fs::write(
                 project.join("package.json"),
@@ -166,7 +178,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();
             }
         }
-        if matches!(step, Step::LockWithNpm) {
+        if matches!(step, Step::LockWithNpm | Step::LockWithNpmThenOmitDev) {
             let seed = make_project(&work.path().join("seed"), &registry, &pkg);
             let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
                 .arg("install")
@@ -182,12 +194,12 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             }
         }
         let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
-            .arg("install")
+            .args(&args)
             .output()
             .unwrap();
         assert_ok(&v_out, &case);
         let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
-            .arg("install")
+            .args(&args)
             .output()
             .unwrap();
         assert_ok(&h_out, &case);

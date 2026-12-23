@@ -53,7 +53,9 @@ async function tryPostResolve(x, r, arb, options) {
       return why_(why);
     }
     const bundlers = linked ? { unloaded: [], loaded: [] } : postResolveBundlers(tree);
-    const belowBundled = linked ? [] : postResolveBelowBundled(tree, installed);
+    const belowBundled = linked
+      ? []
+      : postResolveBelowBundled(tree, { installed, options: arb.options });
     const installedInBundles = await postResolveInstalledInBundles(arb, belowBundled, installed);
     const downloading = (node) => {
       const sha512 = pickSha512(node.integrity);
