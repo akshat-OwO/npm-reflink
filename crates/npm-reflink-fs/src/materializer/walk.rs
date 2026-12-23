@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
@@ -9,6 +10,7 @@ use npm_reflink_core::umask::Umask;
 use super::{
     Masks, Materializer, Source,
     device_cache::{CachedClone, CachedHardlink},
+    file::create_private_file,
 };
 use crate::{
     Backend, DevicePair, FsError, Mode, sys,
@@ -29,7 +31,7 @@ pub(crate) enum WalkStrategy {
     Copy,
 }
 
-pub(super) struct WalkState {
+pub(super) struct WalkState<'a> {
     pub(super) hardlink_allowed: bool,
     pub(super) mode: Mode,
     pub(super) umask: Umask,
@@ -39,6 +41,7 @@ pub(super) struct WalkState {
     pub(super) used_hardlink: bool,
     pub(super) used_copy: bool,
     pub(super) symlinks: Vec<(PathBuf, PathBuf)>,
+    emptied: Option<&'a BTreeSet<PathBuf>>,
 }
 
 impl Materializer {
@@ -54,7 +57,7 @@ impl Materializer {
         pair: DevicePair,
         initial_strategy: WalkStrategy,
         masks: Masks,
-        source: Source,
+        source: Source<'_>,
     ) -> Result<Backend, FsError> {
         match fs::create_dir(dst) {
             Ok(()) => {}
@@ -85,6 +88,10 @@ impl Materializer {
             used_hardlink: false,
             used_copy: false,
             symlinks: Vec::new(),
+            emptied: match source {
+                Source::TreeEmptying(emptied) => Some(emptied),
+                _ => None,
+            },
         };
 
         self.walk_dir(src, dst, Path::new(""), &mut state)?;
@@ -103,7 +110,7 @@ impl Materializer {
         src_dir: &Path,
         dst_dir: &Path,
         rel_dir: &Path,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Result<(), FsError> {
         let mut entries: Vec<(OsString, fs::DirEntry)> = Vec::new();
         for entry_res in fs::read_dir(src_dir).map_err(|source| FsError::Io {
@@ -137,6 +144,16 @@ impl Materializer {
                 apply_dir_permissions(&dst_path, state.umask)?;
                 let child_rel = rel_dir.join(&name);
                 self.walk_dir(&src_path, &dst_path, &child_rel, state)?;
+            } else if file_type.is_file()
+                && state
+                    .emptied
+                    .is_some_and(|emptied| emptied.contains(&rel_dir.join(&name)))
+            {
+                create_private_file(&dst_path).map_err(|source| FsError::Copy {
+                    src: src_path,
+                    dst: dst_path,
+                    source,
+                })?;
             } else if file_type.is_file() {
                 self.materialize_regular_file(&src_path, &dst_path, state)?;
             } else if file_type.is_symlink() {
@@ -165,7 +182,7 @@ impl Materializer {
         Ok(())
     }
 
-    fn resolve_walk_backend(&self, dst: &Path, state: &WalkState) -> Result<Backend, FsError> {
+    fn resolve_walk_backend(&self, dst: &Path, state: &WalkState<'_>) -> Result<Backend, FsError> {
         if state.used_reflink && !state.used_copy && !state.used_hardlink {
             return Ok(Backend::Reflink);
         }

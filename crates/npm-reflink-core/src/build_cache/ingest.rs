@@ -43,8 +43,9 @@ pub fn ingest_built(
         let _ = store.touch(&entry);
         return Ok(BuildIngestOutcome::Present);
     }
+    let linked = links.iter().map(|link| link.path.clone()).collect();
     store.ingest_build(&id, |dst| {
-        materializer.copy_for_ingestion(src, dst)?;
+        materializer.copy_for_ingestion_emptying(src, dst, &linked)?;
         let nested = dst.join("node_modules");
         if fs::symlink_metadata(&nested).is_ok() {
             fs::remove_dir_all(&nested)?;

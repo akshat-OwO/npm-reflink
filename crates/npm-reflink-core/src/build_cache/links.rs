@@ -14,7 +14,7 @@ pub struct InstalledDependency {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RecordedLink {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     dependency: String,
     dependency_path: PathBuf,
     size: u64,
