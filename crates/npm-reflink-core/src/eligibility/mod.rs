@@ -13,6 +13,7 @@ mod lockfile_graph;
 mod lockfile_paths;
 mod lockfile_save;
 mod manifest_sync;
+mod omission;
 mod optional_set;
 mod plan;
 mod platform;
@@ -60,6 +61,7 @@ pub(crate) use lockfile_paths::{
 };
 use lockfile_save::*;
 use manifest_sync::*;
+use omission::Omission;
 use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{

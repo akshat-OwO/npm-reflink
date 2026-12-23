@@ -104,12 +104,6 @@ const isBundled = (packages, location) =>
   (!packages[location].resolved &&
     Object.keys(packages).some((at) => packages[at].bundleDependencies && location.startsWith(`${at}/node_modules/`)));
 
-/** Edits to a package.json that no finished `npm install` before this step has saved in the lockfile. */
-function unsavedEdits(history) {
-  const saved = history.slice(0, -1).findLastIndex(({ run, exit }) => run[0] === 'install' && exit === 0);
-  return history.slice(saved + 1).flatMap(({ edits }) => edits.filter(({ file }) => file));
-}
-
 /** The root package.json at this step. */
 const rootManifest = ({ files = {} }, history) =>
   history
@@ -155,8 +149,6 @@ function binOwner(text) {
   return target ? path.posix.join(path.posix.dirname(at), target) : String(at);
 }
 
-const COUNTS = /^[-+] (?:(?:added|removed|changed|up to date)\b.*|\d+ packages? (?:is|are) looking for funding| {2}run `npm fund` for details|)$/;
-
 const outputOf = ({ stdout }, workDir) => normalizeOutput(stdout, workDir).join('\n');
 
 /** npm's output as the Fast-Path prints it, without the audit. */
@@ -174,16 +166,19 @@ function moreAdded(npm, ours) {
   return after - before;
 }
 
-/** The "added" and "audited" counts of npm's summary, and the output without them. */
-const summaryCounts = (text) => ({
-  added: Number(ADDED.exec(text)?.[1] ?? 0),
-  audited: Number(/ audited (\d+)/.exec(text)?.[1] ?? 0),
-  rest: text
-    .replace(/^up to date(?:, )?/m, '')
-    .replace(ADDED, '')
-    .replace(/^and |(?<=, )and /gm, '')
-    .replace(/audited \d+ packages?/, 'audited'),
-});
+const SUMMARY = /^(?:up to date|(?:added|removed|changed) \d+ packages?)\b.*$/m;
+
+/** The counts of npm's summary line, and the output without that line. */
+function summaryCounts(text) {
+  const line = SUMMARY.exec(text)?.[0] ?? '';
+  const count = (verb) => Number(new RegExp(`\\b${verb} (\\d+)`).exec(line)?.[1] ?? 0);
+  return { added: count('added'), removed: count('removed'), changed: count('changed'), audited: count('audited'), rest: text.replace(SUMMARY, '') };
+}
+
+const sameCounts = (before, after, ...names) => ['rest', ...names].every((name) => before[name] === after[name]);
+
+/** Whether `to` is at least `from`, and at most `limit` more. */
+const growsBy = (from, to, limit) => to >= from && to - from <= limit;
 
 export const RULES = [
   {
@@ -196,22 +191,6 @@ export const RULES = [
       if (withoutAudit(outputOf(plain, workDir)) === outputOf(reflink, workDir)) return keysOf(stdout);
       // Something else changes the summary line too. That is for another rule.
       return keysOf(stdout.filter(([, { text: line }]) => line === '- found 0 vulnerabilities'));
-    },
-  },
-  {
-    // npm 10 takes `optional` off a package that an optional one bundles.
-    known: 300,
-    explains({ found, plain, npmMajor, path }) {
-      if (npmMajor !== 10 || path.status !== 'done-after-resolve') return [];
-      const packages = lockedPackages(plain);
-      const bundlers = Object.keys(packages).filter((at) => packages[at].bundleDependencies && packages[at].optional);
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["optional"\]$/.exec(at)?.[1];
-          if (!packages[location]?.inBundle || !text.endsWith(': (absent) -> true')) return false;
-          return bundlers.some((bundler) => location.startsWith(`${bundler}/node_modules/`));
-        }),
-      );
     },
   },
   {
@@ -302,8 +281,37 @@ export const RULES = [
       const restored = Object.keys(packages).filter(belongs).length;
       const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
       const [before, after] = [['done', 'noop'].includes(status) ? withoutAudit(npm) : npm, ours].map(summaryCounts);
-      const explained = before.rest === after.rest && ['added', 'audited'].every((count) => after[count] >= before[count] && after[count] - before[count] <= restored);
+      const explained = sameCounts(before, after, 'removed', 'changed') && ['added', 'audited'].every((count) => growsBy(before[count], after[count], restored));
       return keysOf([...files, ...(explained ? entriesOf(found, 'stdout') : [])]);
+    },
+  },
+  {
+    // Older npm forgets the packages it skipped, so what only they need is `extraneous`. When npm also
+    // computes the flags of the installed tree again, `--omit` deletes it if another package bundles it.
+    known: 'bundled package only a skipped one needs',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status, reason }, npmVersion, run, history, workDir, testCase }) {
+      if (order(npmVersion, '11.3.0') >= 0 || run[0] !== 'install' || !run.some((arg) => arg.startsWith('--omit='))) return [];
+      const { workspaces, dependencies, devDependencies, peerDependencies } = rootManifest(testCase, history);
+      const inBoth = Object.keys(dependencies ?? {}).some((name) => devDependencies?.[name]);
+      const legacyPeers = testCase.npmrc?.['legacy-peer-deps'] === 'true' && Object.keys(peerDependencies ?? {}).length > 0;
+      if (!(workspaces || inBoth || legacyPeers) || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      const packages = lockedPackages(plain);
+      const needed = withDependencies(packages, excludedPackages(plain, (at) => isForOtherPlatform(at) || excludesNode(at)));
+      const deleted = absentPackages(plain).filter((at) => packages[at].extraneous && packages[at].inBundle && needed.has(at) && isInstalled(reflink, at));
+      const belongs = (file) => deleted.some((at) => file === at || file.startsWith(`${at}/`));
+      const kept = entriesOf(found, 'node_modules', 'bin-links', 'hidden-lockfile').filter(([, { kind, path: file, at: entry, text }]) => {
+        if (kind === 'hidden-lockfile') return deleted.some((at) => entry === `["packages"]["${at}"]`);
+        return text.startsWith('+ ') && belongs(kind === 'bin-links' ? binOwner(text) : file);
+      });
+      if (kept.length === 0) return [];
+      const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
+      const [before, after] = [['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const explained =
+        sameCounts(before, after, 'added', 'changed') &&
+        growsBy(after.removed, before.removed, deleted.length) &&
+        growsBy(before.audited, after.audited, deleted.length);
+      return keysOf([...kept, ...(explained ? entriesOf(found, 'stdout') : [])]);
     },
   },
   {
@@ -339,6 +347,26 @@ export const RULES = [
         return packages[parent]?.bin && isInstalled(plain, parent) && sharesCommand(testCase, packages, parent);
       });
       return empty.length === entriesOf(found, 'node_modules').length ? keysOf(empty) : [];
+    },
+  },
+  {
+    // npm before 11.18.0 finds the folder of a `file:` package that `--omit` leaves out only through its
+    // link, so it doesn't trust the Hidden Lockfile. It installs that folder's own packages every time.
+    known: 'packages of an omitted link',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status, reason }, npmVersion, run, history, workDir }) {
+      if (order(npmVersion, '11.18.0') >= 0 || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      if (status !== 'noop') return [];
+      const packages = lockedPackages(plain);
+      const folders = Object.values(packages).flatMap(({ link, resolved }) => (link && packages[resolved] && isOmitted(packages[resolved], run) ? [resolved] : []));
+      const own = Object.keys(packages).filter(
+        (at) => folders.some((folder) => at.startsWith(`${folder}/node_modules/`)) && isInstalled(plain, at) && isInstalled(reflink, at),
+      );
+      const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
+      const [before, after] = [reason ? npm : withoutAudit(npm), ours].map(summaryCounts);
+      const again = before.added - after.added;
+      const explained = sameCounts(before, after, 'removed', 'changed', 'audited') && again > 0 && again <= own.length;
+      return explained ? keysOf(entriesOf(found, 'stdout')) : [];
     },
   },
   {
@@ -403,7 +431,7 @@ export const RULES = [
   },
   {
     // npm marks a package as bundled when a bundled one next to it needs it, even if the tarball lacks
-    // it. It installs one that has a bundle itself, but doesn't count it.
+    // it, and so the packages inside it. It installs one that has a bundle itself, but doesn't count it.
     known: 'package missing from a bundle, with a bundle of its own',
     docs: ACCEPTED,
     explains({ found, plain, reflink, path: { status }, workDir, testCase }) {
@@ -412,10 +440,14 @@ export const RULES = [
       const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
         const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
         if (!packages[location]?.inBundle || !packages[location].bundleDependencies || !text.endsWith(': true -> (absent)')) return false;
-        const parent = location.slice(0, location.lastIndexOf('/node_modules/'));
-        const { name = packageName(parent), version, bundleDependencies } = packages[parent] ?? {};
-        const { $bundled } = testCase.packages[name]?.[version] ?? {};
-        return Boolean(bundleDependencies && $bundled) && !Object.hasOwn($bundled, packageName(location));
+        for (let inside = location; inside.includes('/node_modules/'); ) {
+          const parent = inside.slice(0, inside.lastIndexOf('/node_modules/'));
+          const { name = packageName(parent), version, bundleDependencies } = packages[parent] ?? {};
+          const { $bundled } = testCase.packages[name]?.[version] ?? {};
+          if (bundleDependencies && $bundled) return !Object.hasOwn($bundled, packageName(inside));
+          inside = parent;
+        }
+        return false;
       });
       const more = moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
       return keysOf(flags.length > 0 && more === flags.length ? [...flags, ...entriesOf(found, 'stdout')] : flags);
@@ -591,29 +623,6 @@ export const RULES = [
           return npm !== undefined && at.endsWith('["bundleDependencies"]') && sorted(npm) === sorted(ours);
         }),
       );
-    },
-  },
-  {
-    // `npm ci` can reject a lockfile that npm wrote itself: for a bundled package that needs a dist-tag
-    // of another one, and for an override of a package that nothing installs. npm-reflink installs it.
-    known: 'npm ci rejects its own lockfile',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, run, path: { status }, history, testCase }) {
-      if (run[0] !== 'ci' || status !== 'done' || plain.exit !== 1 || reflink.exit !== 0) return [];
-      if (!plain.stderr.includes('npm error code EUSAGE') || unsavedEdits(history).length > 0) return [];
-      const complaints = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): (.*)$/gm)].map(([, text]) => text);
-      const packages = Object.values(lockedPackages(reflink));
-      const tagged = packages
-        .filter(({ inBundle }) => inBundle)
-        .flatMap(({ dependencies }) => Object.entries(dependencies ?? {}))
-        .filter(([, spec]) => spec === 'latest')
-        .map(([name]) => name);
-      const overridden = JSON.stringify(rootManifest(testCase, history).overrides ?? {});
-      const explained = (text) => {
-        const [, name] = /^(\S[^@]*)@\S* from lock file$/.exec(text) ?? [];
-        return overridden.includes(JSON.stringify(name)) || tagged.includes(name);
-      };
-      return complaints.length > 0 && complaints.every(explained) ? [...found.keys()] : [];
     },
   },
   {

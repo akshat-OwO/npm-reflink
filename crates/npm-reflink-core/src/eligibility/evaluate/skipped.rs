@@ -7,7 +7,7 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) packages: &'a Packages<'a>,
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) optional_sets: &'s OptionalSets<'a>,
-    pub(super) omit: &'s BTreeSet<OmitType>,
+    pub(super) omission: &'s Omission<'a>,
     pub(super) host: (&'s str, &'s str, Option<&'s str>),
     pub(super) known: Option<KnownSkips<'s>>,
     pub(super) effective: &'s EffectiveConfig,
@@ -31,7 +31,7 @@ pub(super) fn skipped_packages<'a>(
         packages,
         workspace_paths,
         optional_sets,
-        omit,
+        omission,
         host: (os, cpu, libc),
         known,
         effective,
@@ -111,7 +111,7 @@ pub(super) fn skipped_packages<'a>(
             continue;
         }
         if optional_sets.rule().skips_while_unpacking() {
-            if !should_omit(entry, omit) && !in_dependency_bundle(packages, loc) {
+            if !omission.contains(loc) && !in_dependency_bundle(packages, loc) {
                 unsupported.push(loc);
             }
         } else {
@@ -133,7 +133,7 @@ pub(super) fn skipped_packages<'a>(
             packages,
             workspace_paths,
             optional_sets,
-            omit,
+            omission,
             effective,
             kept_tree,
         },
@@ -185,6 +185,16 @@ pub(super) fn skipped_bundlers(
         .collect()
 }
 
+pub(super) fn forgets_skipped(
+    config: &NpmConfig,
+    inputs: &SkipInputs<'_, '_>,
+    skipped: &BTreeSet<&str>,
+) -> bool {
+    !skipped.is_empty()
+        && inputs.optional_sets.rule().skips_while_unpacking()
+        && !config.lists_skipped_packages()
+}
+
 pub(super) fn left_out_in_tree(
     inputs: &SkipInputs<'_, '_>,
     unpacks_before_omitting: &dyn Fn() -> bool,
@@ -232,16 +242,11 @@ pub(super) fn skipped_parent_dirs(
     if !skipped.is_empty() && inputs.optional_sets.rule().skips_while_unpacking() {
         left_out.extend(skipped);
     }
-    if !omitted.is_empty() || (!left_out.is_empty() && !inputs.omit.is_empty()) {
+    if !omitted.is_empty() || (!left_out.is_empty() && !inputs.omission.is_empty()) {
         if unpacks_before_omitting() {
             left_out.extend(omitted.iter().map(String::as_str));
         } else {
-            left_out.retain(|loc| {
-                inputs
-                    .packages
-                    .get(*loc)
-                    .is_none_or(|entry| !should_omit(entry, inputs.omit))
-            });
+            left_out.retain(|loc| !inputs.omission.contains(loc));
         }
     }
     if left_out.is_empty() {

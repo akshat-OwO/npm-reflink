@@ -68,6 +68,27 @@ pub(in crate::store) enum Compared {
 }
 
 impl EntryRecord {
+    pub(in crate::store) fn with_execute_bits_of(&self, other: &Self) -> Self {
+        let execute_bits: BTreeMap<&Path, u32> = other
+            .paths
+            .iter()
+            .filter_map(|recorded| match recorded.node {
+                RecordedNode::File { mode, .. } => Some((recorded.path.as_path(), mode & EXECUTE)),
+                RecordedNode::Dir { .. } | RecordedNode::Symlink { .. } => None,
+            })
+            .collect();
+        let mut combined = self.clone();
+        for recorded in &mut combined.paths {
+            if let RecordedNode::File { mode, .. } = &mut recorded.node {
+                *mode |= execute_bits
+                    .get(recorded.path.as_path())
+                    .copied()
+                    .unwrap_or_default();
+            }
+        }
+        combined
+    }
+
     pub(in crate::store) fn compare(
         &self,
         root: &Path,

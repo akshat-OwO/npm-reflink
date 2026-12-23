@@ -31,7 +31,7 @@ test('a seed gives the same project and tarballs on every machine', () => {
     const [name] = Object.keys(testCase.packages);
     digest.update(tarball(testCase.packages, name, Object.keys(testCase.packages[name])[0]));
   }
-  assert.equal(digest.digest('hex'), '8465e2a4eee510ee5627a45315a01a3bdec41f574a6cf67592210774ba99a6e6');
+  assert.equal(digest.digest('hex'), '9734ababfc9af7bd4a477340cebea045daea3f094e3ea6c7cfa1cb4ceeaf2861');
 });
 
 test('generated projects have everything the generator promises', () => {
@@ -159,6 +159,38 @@ test('a project that npm deletes ends the comparison, not the run', async (t) =>
     const { status, steps } = await compare([again], { '2.reflink': 1 });
     assert.deepEqual([status, steps.length, steps[1].differences.every((d) => d.intermittent)], ['different', 2, true], again);
   }
+});
+
+test('repeats npm 10 more often when a bundle holds another bundle', async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-parity-'));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const nested = { a: { '1.0.0': { bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } }, b: { '1.0.0': { bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } } };
+  const flat = { a: nested.a, b: { '1.0.0': {} } };
+  // Plain npm leaves out a file, except in its `rare`-th run.
+  const compare = async (rare, { packages = nested, npmMajor = 10, exit = 0 } = {}) => {
+    let plainRuns = 0;
+    const sandbox = {
+      workDir,
+      checkout: path.join(workDir, 'project'),
+      logs: path.join(workDir, 'logs'),
+      tmp: path.join(workDir, 'tmp'),
+      remove: async (...names) => names.forEach((name) => fs.rmSync(path.join(workDir, name), { recursive: true, force: true })),
+      npmIn: async ({ dir, hook }) => {
+        if (dir.startsWith('npm')) plainRuns += 1;
+        const isRare = !hook && plainRuns === rare;
+        const extra = hook || isRare ? 'f node_modules/c/index.js 0644 1 a links=1\n' : '';
+        return { exit: isRare ? exit : 0, stdout: '', stderr: hook ? '[npm-reflink] fast-path status=done\n' : '', tree: `f package.json 0644 1 a links=1\n${extra}`, locks: {} };
+      },
+    };
+    const testCase = { packages, npmrc: {}, files: { 'package.json': { name: 'project' } }, steps: [{ edits: [], run: ['ci'] }] };
+    const { status } = await new CaseRunner({ sandbox, registry: { serve() {} }, npmVersion: `${npmMajor}.0.0`, npmMajor }).run(testCase);
+    return [status, plainRuns];
+  };
+  assert.deepEqual(await compare(12), ['identical', 12], 'stops once plain npm did the same');
+  assert.deepEqual(await compare(Infinity), ['different', 32], 'plain npm never does');
+  for (const rare of [2, 12]) assert.deepEqual(await compare(rare, { exit: 'timeout' }), ['different', 32], 'a run cut short proves nothing');
+  assert.deepEqual(await compare(12, { npmMajor: 11 }), ['different', 2]);
+  assert.deepEqual(await compare(12, { packages: flat }), ['different', 2]);
 });
 
 test('a signature names the kind of difference, not the project', () => {
@@ -324,6 +356,33 @@ test('skips an empty folder only when it belongs to an omitted package', () => {
   for (const other of others) assert.deepEqual(known(run(optional, ...parents, at), run(optional), other)[0], [], JSON.stringify(other));
 });
 
+test('skips the packages of an omitted link that npm installs again', () => {
+  const at = 'lk/node_modules/a';
+  const tree = `f ${at}/package.json 0644 1 ${HASH} links=1\n`;
+  const packages = { 'node_modules/lk': { link: true, resolved: 'lk' }, lk: { dev: true }, [at]: { dev: true } };
+  const summary = (text) => `\n${text} in 1s\n`;
+  const before = { edits: [], run: ['ci'], exit: 0 };
+  const runs = (npmVersion, ...run) => ({ npmVersion, status: 'noop', run, history: [before, { ...before, run }] });
+  const omit = runs('11.17.0', 'install', '--omit=dev');
+  const check = (options, { files = tree, locked = packages, npm = 'added 1 package' } = {}) =>
+    known({ packages: locked, tree: files, stdout: summary(npm) }, { packages: locked, tree: files, stdout: summary('up to date') }, options)[0];
+  assert.deepEqual(check(omit), ['packages of an omitted link']);
+  const audited = (text) => ({ packages, tree, stdout: summary(`${text} audited 6 packages`) });
+  assert.deepEqual(known(audited('added 1 package, and'), audited('up to date,'), { ...omit, reason: 'npm resolved it' })[0], ['packages of an omitted link']);
+  assert.deepEqual(check(omit, { npm: 'added 2 packages' }), [], 'more than the folder has');
+  assert.deepEqual(check(omit, { npm: 'removed 1 package' }), [], 'another count');
+  assert.deepEqual(check(omit, { files: '' }), [], 'neither installed them');
+  assert.deepEqual(check(omit, { locked: { ...packages, lk: {} } }), [], 'nothing omits the link');
+  const others = [
+    runs('11.18.0', 'install', '--omit=dev'),
+    runs('11.17.0', 'ci', '--omit=dev'),
+    runs('11.17.0', 'install', '--omit=optional'),
+    { ...omit, status: 'done' },
+    { ...omit, history: [before] },
+  ];
+  for (const other of others) assert.deepEqual(check(other), [], JSON.stringify(other));
+});
+
 test('skips an empty folder on npm 10 only below a package with a command', () => {
   const [at, skipped] = ['node_modules/a', 'node_modules/c'];
   const file = `f ${at}/package.json 0644 1 ${HASH} links=1\n`;
@@ -396,6 +455,48 @@ test('skips a package missing from a bundle only when it has a bundle itself', (
   const shipped = { ...resolved, packages: inTarball('b', 'c', 'd') };
   assert.deepEqual(known(run(true, 2), run(undefined, 2), shipped).slice(0, 2), [[], 1], 'the tarball has it');
   assert.deepEqual(known(run(true, 2), run(undefined, 3), shipped)[0], [], 'the tarball has it, with another count');
+});
+
+test('skips the bundled package that `--omit` deletes, and no other', () => {
+  const at = 'node_modules/a/node_modules/b';
+  const entry = { version: '1.0.0', extraneous: true, inBundle: true };
+  const run = (b, installed) => {
+    const packages = {
+      'node_modules/a': { optional: true, bundleDependencies: ['b'], dependencies: { b: '1.0.0' } },
+      [at]: b,
+      'node_modules/skip': { optional: true, os: ['win32'], optionalDependencies: { a: '1.0.0' } },
+    };
+    const files = ['node_modules/a', ...(installed ? [at] : [])].map((folder) => `d ${folder} 0755\nf ${folder}/package.json 0644 1 ${HASH} links=1\n`);
+    return { packages, hidden: JSON.stringify({ packages: installed ? { [at]: b } : {} }), tree: files.join('') };
+  };
+  const omits = ['install', '--omit=dev'];
+  const again = {
+    npmMajor: 10,
+    status: 'noop',
+    run: omits,
+    testCase: { files: { 'package.json': { workspaces: ['packages/*'] } } },
+    history: [{ edits: [], run: ['install'], exit: 0 }, { edits: [], run: omits, exit: 0 }],
+  };
+  const names = (b, extra) => known(run(b, false), run(b, true), { ...again, ...extra })[0];
+  assert.deepEqual(known(run(entry, false), run(entry, true), again), [['bundled package only a skipped one needs'], 0, true]);
+  assert.deepEqual(names(entry, { npmVersion: '11.2.0' }), ['bundled package only a skipped one needs']);
+  assert.deepEqual(names(entry, { npmVersion: '11.3.0' }), [], 'fixed in npm');
+  assert.deepEqual(names(entry, { run: ['install'] }), [], 'nothing is omitted');
+  assert.deepEqual(names(entry, { run: ['ci', '--omit=dev'] }), [], 'npm ci');
+  assert.deepEqual(names(entry, { history: again.history.slice(1) }), [], 'the first install');
+  const manifest = (fields, npmrc = {}) => ({ testCase: { npmrc, files: { 'package.json': fields } } });
+  const peers = { peerDependencies: { c: '1.0.0' } };
+  assert.equal(names(entry, manifest({ dependencies: { c: '1.0.0' }, devDependencies: { c: '1.0.0' } })).length, 1, 'in both sections');
+  assert.equal(names(entry, manifest(peers, { 'legacy-peer-deps': 'true' })).length, 1, 'legacy peers');
+  assert.deepEqual(names(entry, manifest({ dependencies: { c: '1.0.0' }, devDependencies: { d: '1.0.0' } })), [], 'no package in both');
+  assert.deepEqual(names(entry, manifest(peers)), [], 'peers without legacy-peer-deps');
+  assert.deepEqual(names(entry, manifest({}, { 'legacy-peer-deps': 'true' })), [], 'legacy-peer-deps without peers');
+  const printed = (before, after) => known({ ...run(entry, false), stdout: `\n${before} in 1s\n` }, { ...run(entry, true), stdout: `\n${after} in 1s\n` }, again)[1];
+  assert.equal(printed('removed 1 package', 'up to date'), 0);
+  assert.equal(printed('removed 2 packages', 'up to date'), 2, 'more than npm deletes');
+  assert.equal(printed('removed 1 package', 'added 1 package'), 2, 'another count');
+  assert.deepEqual(names({ ...entry, extraneous: undefined, optional: true }), [], 'npm still knows who needs it');
+  assert.deepEqual(names({ ...entry, inBundle: undefined }), [], 'not bundled');
 });
 
 test('skips only the lockfile entries of what a skipped package bundles', () => {
@@ -496,32 +597,6 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ stderr: tar }, {}, linked)[0], [], 'the install did not fail');
 });
 
-test('skips npm ci only when it rejects what npm wrote', () => {
-  const packages = {
-    'node_modules/a': { bundleDependencies: ['b'] },
-    'node_modules/a/node_modules/b': { inBundle: true, dependencies: { c: 'latest', d: '^1.0.0' } },
-  };
-  const rejects = (...complaints) => ({
-    exit: 1,
-    stdout: '',
-    packages,
-    stderr: ['npm error code EUSAGE', ...complaints.map((text) => `npm error ${text}`), ''].join('\n'),
-  });
-  const installed = { packages, tree: 'd node_modules/a 0755\n' };
-  const testCase = { files: { 'package.json': { overrides: { x: '1.0.0' } } } };
-  const rule = ['npm ci rejects its own lockfile'];
-  assert.deepEqual(known(rejects('Missing: c@2.0.0 from lock file'), installed), [rule, 0, true]);
-  assert.deepEqual(known(rejects('Missing: x@ from lock file'), installed, { testCase }), [rule, 0, true]);
-  assert.deepEqual(known(rejects('Missing: d@1.0.0 from lock file'), installed)[0], [], 'no dist-tag');
-  assert.deepEqual(known(rejects('Missing: c@2.0.0 from lock file', 'Missing: d@1.0.0 from lock file'), installed)[0], [], 'one of two');
-  assert.deepEqual(known(rejects('Missing: x@ from lock file'), installed)[0], [], 'no override');
-  const drop = { edits: [{ file: 'package.json', key: ['overrides'], value: null }], run: ['install'], exit: 0 };
-  const ci = { edits: [], run: ['ci'], exit: 1 };
-  const missing = [rejects('Missing: x@ from lock file'), installed];
-  assert.deepEqual(known(...missing, { testCase, history: [drop, ci] })[0], [], 'the override is gone');
-  assert.deepEqual(known(...missing, { testCase, history: [{ ...ci, edits: [{ ...drop.edits[0], value: { x: '2.0.0' } }] }] })[0], [], 'npm did not write it');
-});
-
 test('skips the damaged lockfile warning only for a tree with a bundle that npm resolved', () => {
   const warning = ['invalid or damaged lockfile detected', 'please re-try this operation once it completes'];
   const run = (packages, lines = []) => ({ packages, stderr: lines.map((line) => `npm warn reify ${line}\n`).join('') });
@@ -531,18 +606,6 @@ test('skips the damaged lockfile warning only for a tree with a bundle that npm 
   assert.deepEqual(known(run(bundled), run(bundled, warning), resolved)[0], [], 'only npm-reflink warns');
   assert.deepEqual(known(run({}, warning), run({}), resolved)[0], [], 'no bundle');
   assert.deepEqual(known(run(bundled, warning), run(bundled), { ...resolved, status: 'done' })[0], [], 'npm did not resolve');
-});
-
-test('skips only the flags of #300', () => {
-  const saved = (packages) => ({ packages, hidden: '{}' });
-  const resolved = { status: 'done-after-resolve', run: ['install'] };
-  const flag = (optional, bundler = { optional: true }) => {
-    const child = { inBundle: true, optional };
-    return saved({ 'node_modules/a': { bundleDependencies: ['b'], ...bundler }, 'node_modules/a/node_modules/b': child });
-  };
-  assert.deepEqual(known(flag(), flag(true), { ...resolved, npmMajor: 10 })[0], [300]);
-  assert.ok(!known(flag(), flag(true), resolved)[0].includes(300), 'npm 10 only');
-  assert.ok(!known(flag(undefined, {}), flag(true, {}), { ...resolved, npmMajor: 10 })[0].includes(300), 'the bundler is not optional');
 });
 
 test('every rule has a project that shows it, and names its docs section', () => {

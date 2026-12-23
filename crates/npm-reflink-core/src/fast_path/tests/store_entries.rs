@@ -28,7 +28,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
             )?;
             fs::write(
                 staging.join("node_modules/inner/package.json"),
-                r#"{"name":"inner","version":"2.0.0"}"#,
+                r#"{"name":"inner","version":"2.0.0","libc":["glibc"]}"#,
             )?;
             Ok(())
         })
@@ -114,6 +114,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
+        unlisted: Default::default(),
         skipped_parent_dirs: Default::default(),
         missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),
@@ -148,6 +149,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         lockfile_raw,
         &entry_by_path,
         &mut extra_mutable,
+        &|| false,
     );
     assert!(res.is_none(), "expected match, got: {res:?}");
     assert!(
@@ -161,6 +163,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         lockfile_raw,
         &entry_by_path,
         &mut extra_mutable_2,
+        &|| false,
     )
     .expect("expected version mismatch fallback");
     assert!(
@@ -178,12 +181,29 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         &stale_meta_lockfile,
         &entry_by_path,
         &mut extra_mutable_3,
+        &|| false,
     )
     .expect("expected metadata mismatch fallback");
     assert!(
         meta_mismatch.starts_with(BUNDLED_MISMATCH_REASON),
         "unexpected metadata mismatch reason: {meta_mismatch}"
     );
+
+    let plan = make_plan("2.0.0");
+    let differs = |lockfile: &str, npm_records_libc: bool| {
+        let mut mutable = BTreeSet::new();
+        verify_bundled_store_entries(&plan, lockfile, &entry_by_path, &mut mutable, &|| {
+            npm_records_libc
+        })
+        .is_some()
+    };
+    let with_libc = lockfile_raw.replace(
+        r#""inBundle": true"#,
+        r#""inBundle": true, "libc": ["glibc"]"#,
+    );
+    assert!(!differs(&with_libc, true), "the same `libc`");
+    assert!(differs(lockfile_raw, true), "npm would add `libc`");
+    assert!(!differs(lockfile_raw, false), "npm doesn't write `libc`");
 }
 
 #[test]
@@ -275,6 +295,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         registry_manifests,
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
+        unlisted: Default::default(),
         skipped_parent_dirs: Default::default(),
         missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),

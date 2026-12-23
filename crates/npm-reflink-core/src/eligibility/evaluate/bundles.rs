@@ -58,13 +58,18 @@ pub(in crate::eligibility) struct BundleIndex<'a> {
 
 pub(super) fn index_bundles<'a>(
     sink: &mut impl ReasonSink,
-    packages: &'a Packages<'a>,
+    inputs: &SkipInputs<'_, 'a>,
     root_lock: &LockfilePackage<'_>,
     manifests: &ProjectManifests<'_>,
-    workspace_paths: &BTreeSet<String>,
     inert: &BTreeSet<&str>,
-    effective: &EffectiveConfig,
 ) -> Result<BundleIndex<'a>, IneligibleReason> {
+    let SkipInputs {
+        packages,
+        workspace_paths,
+        omission,
+        effective,
+        ..
+    } = *inputs;
     for ws_rel in workspace_paths {
         let ws_has_bundle = packages
             .get(ws_rel.as_str())
@@ -89,7 +94,7 @@ pub(super) fn index_bundles<'a>(
         if loc_str.is_empty() || workspace_paths.contains(loc_str) || !entry.in_bundle {
             continue;
         }
-        if entry.extraneous || inert.contains(loc_str) || should_omit(entry, &effective.omit) {
+        if inert.contains(loc_str) || omission.contains(loc_str) {
             continue;
         }
         if entry.link {
@@ -115,9 +120,7 @@ pub(super) fn index_bundles<'a>(
                     );
                     continue;
                 }
-                if bundler_entry.extraneous
-                    || inert.contains(bundler)
-                    || should_omit(bundler_entry, &effective.omit)
+                if bundler_entry.extraneous || inert.contains(bundler) || omission.contains(bundler)
                 {
                     unsupported_bundled.insert(
                         loc_str,
@@ -196,20 +199,15 @@ impl<S> PlanBuilder<'_, '_, S> {
         let PlanContext {
             optional_sets,
             inert,
+            omission,
             packages,
-            effective,
             ..
         } = *ctx;
         let bundled_children_of = &ctx.bundles.bundled_children_of;
         let mut set: BTreeSet<&str> = optional_sets
             .of(loc_str, inert)
             .into_iter()
-            .filter(|p| {
-                !inert.contains(p)
-                    && packages
-                        .get(*p)
-                        .is_some_and(|e| !should_omit(e, &effective.omit))
-            })
+            .filter(|p| !inert.contains(p) && packages.contains_key(*p) && !omission.contains(p))
             .collect();
         let snapshot: Vec<&str> = set.iter().copied().collect();
         for p in snapshot {

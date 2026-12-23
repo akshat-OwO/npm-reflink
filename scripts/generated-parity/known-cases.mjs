@@ -72,6 +72,34 @@ const CASES = [
     steps: [step('ci')],
   },
   {
+    // npm installs `lk/node_modules/a` again and prints "added 1 package". npm-reflink prints "up to date".
+    known: 'packages of an omitted link',
+    npm: [10, 11],
+    versions: ['10.8.0', '11.17.0'],
+    packages: { a: { '1.0.0': {}, '2.0.0': {} } },
+    files: {
+      'package.json': manifest({ dependencies: { a: '2.0.0' }, devDependencies: { lk: 'file:lk' } }),
+      'lk/package.json': { name: 'lk', version: '1.0.0', dependencies: { a: '1.0.0' } },
+    },
+    steps: [step('install --omit=dev'), step('install --omit=dev')],
+  },
+  {
+    // npm deletes `b`, which `a` bundles, because it forgets that the skipped `skip` needs `a`.
+    known: 'bundled package only a skipped one needs',
+    npm: [10, 11],
+    versions: ['10.8.0', '11.2.0'],
+    packages: {
+      skip: { '1.0.0': { optionalDependencies: { a: '1.0.0' }, os: ['win32'] } },
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': {} },
+    },
+    files: {
+      'package.json': manifest({ optionalDependencies: { skip: '1.0.0' }, workspaces: ['packages/*'] }),
+      'packages/c/package.json': { name: 'c', version: '1.0.0' },
+    },
+    steps: [step('install'), step('install --omit=dev')],
+  },
+  {
     // npm creates an empty `node_modules/a/node_modules/b`. The Fast-Path doesn't.
     known: 'empty folder of an omitted package',
     npm: [11],
@@ -319,18 +347,6 @@ const CASES = [
     steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
-    // `a` bundles `b`, which needs the `latest` `c`, and an older `c`.
-    known: 'npm ci rejects its own lockfile',
-    npm: [11, 12],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0', c: '^1.0.0' }, bundleDependencies: ['b', 'c'], $bundled: { b: '1.0.0', c: '1.0.0' } } },
-      b: { '1.0.0': { dependencies: { c: 'latest' } } },
-      c: { '1.0.0': {}, '2.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
-    steps: [step('ci')],
-  },
-  {
     // `a` bundles `c`, which needs the `a` that bundles it, and `b`, which needs a newer `a`.
     known: 'damaged lockfile warning',
     npm: [10, 11],
@@ -346,27 +362,6 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { a: '^1.0.0' } }) },
     steps: [step('install')],
-  },
-  {
-    // npm skips `b@3.0.0`, which leaves an optional `d` that bundles `e`. npm takes `optional` off `e`.
-    known: 300,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': {}, '2.0.0': {}, '3.0.0': { dependencies: { c: '^2.0.0' } } },
-      b: { '1.0.0': {}, '3.0.0': { dependencies: { 'c-alias': 'npm:c@2.0.0' }, engines: { node: '>=99' } } },
-      c: { '2.0.0': { dependencies: { d: '1.0.0' } }, '2.1.0': { dependencies: { d: '2.0.0' } } },
-      d: {
-        '1.0.0': { dependencies: { e: '1.0.0' }, bundleDependencies: ['e'], $bundled: { e: '1.0.0' } },
-        '2.0.0': { optionalDependencies: { b: '3.0.0' }, peerDependencies: { a: '1.0.0' } },
-      },
-      e: { '1.0.0': { optionalDependencies: { b: '>=1.0.0 <9' } } },
-      f: { '1.0.0': { optionalDependencies: { b: '3.0.0' } } },
-    },
-    files: {
-      'package.json': manifest({ dependencies: { f: '1.0.0' }, optionalDependencies: { b: '1.0.0' }, workspaces: ['packages/*'] }),
-      'packages/a/package.json': { name: 'ws-a', version: '1.0.0', dependencies: { a: '3.0.0' } },
-    },
-    steps: [step('install'), step('install', set('dependencies', 'a', '2.0.0'))],
   },
 ];
 
