@@ -129,8 +129,10 @@ function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDep
   let changed = false;
   for (const bundler of bundlers) {
     const children = postResolveBundledNodes(bundler);
-    const before = children.map(postResolveRecorded);
-    if (placed.has(postResolveLocation(bundler))) {
+    const isPlaced = placed.has(postResolveLocation(bundler));
+    const written = isPlaced ? postResolveWithNeeded([bundler, ...children]) : children;
+    const before = written.map(postResolveRecorded);
+    if (isPlaced) {
       const unpacked = children.filter(
         (node) => !placed.has(postResolveLocation(node)) && isOnDisk(node),
       );
@@ -157,9 +159,24 @@ function postResolveReadBundles({ bundlers, result, installed, isOnDisk, calcDep
         node.devOptional ||= node.dev || node.optional;
       }
     }
-    changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);
+    changed ||= written.some((node, i) => postResolveRecorded(node) !== before[i]);
   }
   return changed;
+}
+
+function postResolveWithNeeded(nodes) {
+  const reached = new Set(nodes);
+  for (const node of reached) {
+    if (node.isLink && node.target) {
+      reached.add(node.target);
+    }
+    for (const { to } of node.edgesOut.values()) {
+      if (to) {
+        reached.add(to);
+      }
+    }
+  }
+  return [...reached];
 }
 
 function postResolveBundledNodes(bundler) {

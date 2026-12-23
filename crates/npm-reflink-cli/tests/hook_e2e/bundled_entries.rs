@@ -22,6 +22,7 @@ for (let bits = 0; bits < 2 ** FLAGS.length; bits++) {
   const flags = Object.fromEntries(FLAGS.map((flag, i) => [flag, Boolean(bits & (1 << i))]));
   states.push(flags, { ...flags, ...tarball });
 }
+const outside = { children: new Map(), edgesOut: new Map() };
 const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlags, calcDepFlags }) => {
   const inner = {
     ...{ resolved: null, integrity: null, ...before },
@@ -33,8 +34,13 @@ const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlag
     package: { version: '1.0.0' },
     inBundle: true,
     children: new Map(),
+    edgesOut: new Map([['outside', { to: outside }]]),
   };
-  const bundler = { location: 'node_modules/bundler', children: new Map([['inner', inner]]) };
+  const bundler = {
+    location: 'node_modules/bundler',
+    children: new Map([['inner', inner]]),
+    edgesOut: new Map(),
+  };
   const written = () => JSON.stringify(Shrinkwrap.metaFromNode(inner, '/p'));
   const was = written();
   const reported = postResolveReadBundles({
@@ -70,6 +76,13 @@ assert.ok(kept > states.length, 'states that differ only in what npm leaves out'
 const skipped = { dev: true, optional: true };
 const { reported, inner } = read(skipped, { installed: { [LOCATION]: skipped } });
 assert.deepEqual([reported, inner.devOptional], [false, true]);
+
+const marksPeer = read({}, {
+  placed: ['node_modules/bundler'],
+  isOnDisk: false,
+  calcDepFlags: () => { outside.peer = true; },
+});
+assert.equal(marksPeer.reported, true, 'npm marks a package that only the bundle needs as a peer');
 
 const [bundler, { resolved }] = ['node_modules/bundler', tarball];
 const locked = { ...tarball, optional: true, devOptional: true };
