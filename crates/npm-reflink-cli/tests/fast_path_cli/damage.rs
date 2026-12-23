@@ -198,22 +198,31 @@ fn an_edit_through_one_projects_node_modules_reaches_at_most_one_more_install() 
 
 #[cfg(all(unix, debug_assertions))]
 #[test]
-fn a_damaged_store_entry_npms_cache_lacks_is_asked_for_again() {
-    let sandbox = Sandbox::new();
-    sandbox.install(&[]);
-    unlock(&sandbox.entry().join("index.js"));
-    fs::write(sandbox.entry().join("index.js"), "").unwrap();
-    fs::remove_dir_all(sandbox.cache.path().join("_cacache")).unwrap();
-    sandbox.install(&[]);
-    assert_eq!(
-        store_entry_dirs(sandbox.store.path()),
-        Vec::<PathBuf>::new()
-    );
+fn a_store_entry_npms_cache_lacks_is_asked_for_again_once_it_is_damaged_or_copied_without_mtimes() {
+    for (case, contents) in [
+        ("emptied", ""),
+        ("new mtime", "module.exports = require('./lib');\n"),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.install(&[]);
+        unlock(&sandbox.entry().join("index.js"));
+        fs::write(sandbox.entry().join("index.js"), contents).unwrap();
+        fs::remove_dir_all(sandbox.cache.path().join("_cacache")).unwrap();
+        sandbox.install(&[]);
+        assert_eq!(
+            store_entry_dirs(sandbox.store.path()),
+            Vec::<PathBuf>::new(),
+            "{case}"
+        );
 
-    let (project, answer) = sandbox.install(&["--prefetch"]);
-    assert_eq!(answer["status"], "prefetch", "{answer}");
-    assert_eq!(answer["repaired"][0]["package"], "victim@1.0.0", "{answer}");
-    assert!(!project.path().join("node_modules").exists());
+        let (project, answer) = sandbox.install(&["--prefetch"]);
+        assert_eq!(answer["status"], "prefetch", "{case}: {answer}");
+        assert_eq!(
+            answer["repaired"][0]["package"], "victim@1.0.0",
+            "{case}: {answer}"
+        );
+        assert!(!project.path().join("node_modules").exists(), "{case}");
+    }
 }
 
 #[cfg(all(unix, debug_assertions))]

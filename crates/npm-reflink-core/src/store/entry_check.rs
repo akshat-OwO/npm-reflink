@@ -43,6 +43,11 @@ impl Store {
         if checked_since_use {
             return Ok(());
         }
+        let record_err = |source| StoreError::Record {
+            integrity: *integrity,
+            path: record_path.clone(),
+            source,
+        };
         let identity = fs_identity(&entry.path);
         let damage = match self.entry_record(integrity, kind) {
             RecordState::Absent => return self.record_unrecorded(&entry, used, unpack),
@@ -50,12 +55,28 @@ impl Store {
                 Some(Damage::new(Path::new(""), DamageKind::RecordUnreadable))
             }
             RecordState::Valid(record) => {
-                self.damage_against(&entry, &record)
-                    .map_err(|source| StoreError::Record {
-                        integrity: *integrity,
-                        path: record_path.clone(),
-                        source,
-                    })?
+                let compared = scan_tree(&entry.path)
+                    .and_then(|found| {
+                        record.compare(&entry.path, &found, ContentCheck::WhenStatDiffers)
+                    })
+                    .map_err(record_err)?;
+                match compared {
+                    Compared::Same => None,
+                    Compared::SameContents(refreshed) => {
+                        self.write_entry_record(&refreshed, kind)
+                            .map_err(record_err)?;
+                        None
+                    }
+                    Compared::NeedsTarball(_)
+                        if self.compare_with_tarball(&entry, used, unpack)? =>
+                    {
+                        return Ok(());
+                    }
+                    Compared::NeedsTarball(path) => {
+                        Some(Damage::new(&path, DamageKind::Unverifiable))
+                    }
+                    Compared::Damaged(damage) => Some(damage),
+                }
             }
         };
         let Some(damage) = damage else {
@@ -162,24 +183,6 @@ impl Store {
         }
     }
 
-    fn damage_against(
-        &self,
-        entry: &StoreEntry,
-        record: &EntryRecord,
-    ) -> io::Result<Option<Damage>> {
-        let found = scan_tree(&entry.path)?;
-        Ok(
-            match record.compare(&entry.path, &found, ContentCheck::WhenStatDiffers)? {
-                Compared::Same => None,
-                Compared::SameContents(refreshed) => {
-                    self.write_entry_record(&refreshed, entry.kind)?;
-                    None
-                }
-                Compared::Damaged(damage) => Some(damage),
-            },
-        )
-    }
-
     fn record_unrecorded(
         &self,
         entry: &StoreEntry,
@@ -255,6 +258,7 @@ impl Store {
                 return Ok(true);
             }
             Compared::Damaged(damage) => damage,
+            Compared::NeedsTarball(path) => Damage::new(&path, DamageKind::Unverifiable),
         };
         self.write_entry_record(&expected, kind)
             .map_err(record_err)?;

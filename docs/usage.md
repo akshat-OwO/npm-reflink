@@ -118,6 +118,8 @@ Until the check has run, installs can use a damaged copy:
 - Several installs in a row can all get the damaged file, because the check waits until they are done.
 - A container or CI job that ends within 5 seconds of its install isn't checked. If it keeps the store, a later install's check makes up for it.
 
+If you copy the store, keep the modification times (`cp -a`, not `cp -r`) or copy npm's cache too. Otherwise npm-reflink can't tell whether the packages are intact. It downloads them again, and the warning says that a file has a new modification time.
+
 [Checking Store Entries](how-it-works.md#checking-store-entries) says what the check doesn't cover.
 
 ## Find out why an install falls back

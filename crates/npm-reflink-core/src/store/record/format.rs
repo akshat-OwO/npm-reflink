@@ -10,6 +10,7 @@ const ADOPTED: u8 = b'A';
 
 const DIR: u8 = b'd';
 const FILE: u8 = b'f';
+const FILE_WITHOUT_HASH: u8 = b'u';
 const SYMLINK: u8 = b'l';
 
 pub(super) enum Decoded {
@@ -42,13 +43,17 @@ pub(super) fn encode(record: &EntryRecord) -> io::Result<Vec<u8>> {
                 mtime,
                 hash,
             } => {
-                out.push(FILE);
+                out.push(if hash.is_some() {
+                    FILE
+                } else {
+                    FILE_WITHOUT_HASH
+                });
                 push_path(&mut out, &recorded.path)?;
                 out.extend_from_slice(&mode.to_le_bytes());
                 out.extend_from_slice(&size.to_le_bytes());
                 out.extend_from_slice(&mtime.secs.to_le_bytes());
                 out.extend_from_slice(&mtime.nanos.to_le_bytes());
-                out.extend_from_slice(hash);
+                out.extend_from_slice(hash.as_ref().map_or(&[], ContentHash::as_slice));
             }
             RecordedNode::Symlink { target } => {
                 out.push(SYMLINK);
@@ -100,14 +105,18 @@ impl Fields<'_> {
             let path = self.path()?;
             let node = match tag {
                 DIR => RecordedNode::Dir { mode: self.u32()? },
-                FILE => RecordedNode::File {
+                FILE | FILE_WITHOUT_HASH => RecordedNode::File {
                     mode: self.u32()?,
                     size: u64::from_le_bytes(self.array()?),
                     mtime: Mtime {
                         secs: i64::from_le_bytes(self.array()?),
                         nanos: self.u32()?,
                     },
-                    hash: self.array()?,
+                    hash: if tag == FILE {
+                        Some(self.array()?)
+                    } else {
+                        None
+                    },
                 },
                 SYMLINK => RecordedNode::Symlink {
                     target: self.path()?,

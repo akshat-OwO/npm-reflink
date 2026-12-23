@@ -45,12 +45,15 @@ impl Store {
         self.ingest_with_source(integrity, Provenance::Built, None, |dst, _| fill(dst))
     }
 
-    pub(crate) fn ingest_hashed(
+    pub(crate) fn ingest_tarball(
         &self,
         integrity: &Integrity,
-        fill: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
+        unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
-        self.ingest_with_source(integrity, Provenance::Ingested, None, fill)
+        self.ingest_with_source(integrity, Provenance::Ingested, None, |dst, hashes| {
+            *hashes = ContentHashes::LeftToTheTarball;
+            unpack(dst, hashes)
+        })
     }
 
     fn ingest_with_source(

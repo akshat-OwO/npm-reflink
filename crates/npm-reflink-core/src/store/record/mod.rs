@@ -66,7 +66,7 @@ pub enum RecordedNode {
         mode: u32,
         size: u64,
         mtime: Mtime,
-        hash: ContentHash,
+        hash: Option<ContentHash>,
     },
     Symlink {
         target: PathBuf,
@@ -93,14 +93,37 @@ pub enum RecordState {
     Unreadable,
 }
 
-#[derive(Debug, Default)]
-pub struct ContentHashes {
-    by_path_bytes: BTreeMap<OsString, ContentHash>,
+#[derive(Debug)]
+pub enum ContentHashes {
+    LeftToTheTarball,
+    Taken(BTreeMap<OsString, ContentHash>),
+}
+
+impl Default for ContentHashes {
+    fn default() -> Self {
+        Self::Taken(BTreeMap::new())
+    }
 }
 
 impl ContentHashes {
+    pub(crate) fn are_taken(&self) -> bool {
+        matches!(self, Self::Taken(_))
+    }
+
     pub(crate) fn insert(&mut self, path: PathBuf, hash: ContentHash) {
-        self.by_path_bytes.insert(path.into_os_string(), hash);
+        if let Self::Taken(by_path_bytes) = self {
+            by_path_bytes.insert(path.into_os_string(), hash);
+        }
+    }
+
+    fn of(&self, root: &Path, path: &Path) -> io::Result<Option<ContentHash>> {
+        let Self::Taken(by_path_bytes) = self else {
+            return Ok(None);
+        };
+        match by_path_bytes.get(path.as_os_str()) {
+            Some(hash) => Ok(Some(*hash)),
+            None => tree::hash_file(&root.join(path)).map(Some),
+        }
     }
 }
 
@@ -122,10 +145,7 @@ impl EntryRecord {
                     mode,
                     size,
                     mtime,
-                    hash: match hashes.by_path_bytes.get(path.as_os_str()) {
-                        Some(hash) => *hash,
-                        None => tree::hash_file(&root.join(&path))?,
-                    },
+                    hash: hashes.of(root, &path)?,
                 },
                 FoundNode::Symlink { target } => RecordedNode::Symlink { target },
                 FoundNode::Special => {

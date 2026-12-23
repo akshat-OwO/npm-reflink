@@ -7,9 +7,10 @@ Ingestion now writes an Entry Record for each Store Entry. After an install, the
 ## The record
 
 - **Place.** `v2/records/<packages or writable-packages>/<shard>/<rest of the SHA-512>.record`. Older builds don't read that folder. Inside the entry the record would be cloned into `node_modules`. [Why not beside the entry](#where-records-are-written) is below.
-- **Contents.** A magic number and format version, the entry's SHA-512, a provenance, then each path in the order a sorted directory walk finds it: directories with their mode, files with mode, size, mtime and BLAKE3 hash, symlinks with their target. A BLAKE3 checksum ends the file. The format is binary because a path can hold any byte.
-- **Provenance.** `Built` marks a Built Store Entry, whose contents only its scripts can reproduce. `Ingested` means the hashes come from what npm-reflink wrote, or from a comparison with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
-- **Hashes come from the source, not from the disk.** Unpacking a tarball hashes each file's bytes as it writes them. An entry that is copied from a folder is hashed after the copy. A migrated entry takes over the source entry's record, sizes and mtimes included, so copying a damaged entry never makes it look sound.
+- **Contents.** A magic number and format version, the entry's SHA-512, a provenance, then each path in the order a sorted directory walk finds it: directories with their mode, files with mode, size, mtime and, for some entries, a BLAKE3 hash, symlinks with their target. A BLAKE3 checksum ends the file. The format is binary because a path can hold any byte.
+- **Provenance.** `Built` marks a Built Store Entry, whose contents only its scripts can reproduce. `Ingested` means the record describes what npm-reflink unpacked or copied, or was compared with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
+- **An install that unpacks a tarball doesn't hash it.** [Why](#why-an-install-doesnt-hash) is below. When the check unpacks a tarball itself, to compare or rebuild an entry, it hashes each file's bytes as it writes them, not what it reads back from the disk. An entry copied from a folder, because npm's cache had no tarball, and a Built Store Entry are hashed after the copy.
+- **A migrated entry takes over the source entry's record**, sizes and mtimes included, so copying a damaged entry never makes it look sound. Only macOS migrates entries. `clonefile` keeps the mtimes. If it falls back to a plain copy, the mtimes differ and the check compares contents.
 - **Order.** The record is written before the entry is renamed into place. An entry with no record comes from an older build, or its record was lost, for example because the disk was full. Both are treated the same. A filed record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
 
 Work that needs to know what an entry must contain can build on this: distrusting entries that were never synced before a reboot ([#225](https://github.com/akshat-OwO/npm-reflink/issues/225)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which can report the two provenances and missing records apart.
@@ -40,12 +41,28 @@ What follows from the single file:
 - A filed record's mtime is 1970, because nothing has compared the entry with it yet. So the check never takes filing for checking.
 - The record of a Built Store Entry goes straight to `v2/records`, because dropping builds must find all of them. There are few.
 - An install that can't append its record still succeeds. Its entry is then compared with the tarball, like one from an older build.
-- If no check ever gets to run, as in containers that end with their install, the file grows only when an install adds a Store Entry, by about 2.6 KB each on `vscode`. Past 64 MiB installs stop adding to it. `gc` files the records too, then deletes those of entries that are gone.
-- v0.6.0 ignores both paths. Its `gc` leaves the records of the entries it deletes. When such an entry is added again, the new files' mtimes differ from the old record, so the check compares contents and refreshes the record.
+- If no check ever gets to run, as in containers that end with their install, the file grows only when an install adds a Store Entry, by less than 2.6 KB each on `vscode`. Past 64 MiB installs stop adding to it. `gc` files the records too, then deletes those of entries that are gone.
+- v0.6.0 ignores both paths. Its `gc` leaves the records of the entries it deletes. When such an entry is added again, the new files' mtimes differ from the old record, so the check compares contents and refreshes the record. If the tarball is gone, the entry is fetched again.
+
+## Why an install doesn't hash
+
+The first versions hashed every file while unpacking it. In run [51217407033](https://github.com/akshat-OwO/npm-reflink/actions/runs/51217407033) the first install into an empty store used about 1 s more CPU time than main in every round, on `vscode` and on `gutenberg`. It took 155 ms longer on `vscode` (9 to 222, 2.3%) and 132 ms longer on `gutenberg` (57 to 284, 1.3%). Timed per thread on 465 packages, 314 of 373 ms of the extra CPU time went into hashing the files, storing the hashes and looking them up.
+
+A check only needs a hash when a file's mtime differs from the record. That is rare, and the tarball in npm's cache answers the same question. So the record of an unpacked entry has no hashes, and:
+
+- If nothing differs, the entry is sound. Nothing is read or unpacked.
+- If an mtime differs, the check unpacks the tarball and compares contents, as for an entry from an older build. It then files a record with hashes and the new mtimes, so this happens once.
+- If the tarball is gone, the entry counts as damaged and is fetched again. Recording what is on the disk could turn damage into the truth. The warning says that the contents can't be verified, not that they changed.
+
+What this can't do:
+
+- It doesn't see contents that changed while size and mtime stayed the same. With hashes the check didn't either, because it doesn't read a file whose mtime matches.
+- A store copied without its mtimes, for example with `cp -r`, is unpacked once in the background if npm's cache is there, and fetched again if it isn't.
+- Work that wants to read every file of an entry (#225, #226) needs the tarball for entries without hashes.
 
 ## The check
 
-- It lists the entry and compares type, size, mode, mtime and symlink target with the record. It reads a file only when its mtime differs. If the contents match, it writes the new mtime to the record. An mtime cut to whole seconds, as some archives store it, counts as unchanged.
+- It lists the entry and compares type, size, mode, mtime and symlink target with the record. It looks at contents only when an mtime differs. If they match, it writes the new mtime to the record. An mtime cut to whole seconds, as some archives store it, counts as unchanged.
 - `ctime` isn't used: each hardlink into a project changes it.
 - Wrong modes are put back when nothing else links to the file. If a project shares the inode, putting them back would change that project's file, so the entry counts as damaged and is replaced.
 - Setting aside renames the entry to a staging name and deletes it. If the renamed directory isn't the one that was checked, another process has replaced it, and it is put back.
@@ -75,7 +92,7 @@ The first version checked every entry before Materialization. The `Benchmark` wo
 So no path waits for the check:
 
 - A Fast-Path Install writes the list of entries it used to `v2/pending-checks/`, also when the run falls back or fails, and starts `npm-reflink check-entries`. It does both on another thread while Materialization runs, so npm doesn't wait for them. The Extract Hook's worker does the same once npm closes its stdin.
-- The process has its own process group and no descriptor of npm's, so nothing that waits for npm's group, output or terminal waits for the check. Its working directory is the store. It lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
+- The process has its own process group and closes every descriptor it inherits, so nothing that waits for npm's group, output or terminal waits for the check. That includes pipes a CI runner leaves open in npm, because Node only stops low-numbered descriptors from reaching its children. Its working directory is the store. It lowers its own priority: `nice` 19 on Linux, the background policy on macOS.
 - A sound entry's record gets the time its check began as its mtime, and a check skips entries that another check covered after its own install used them, so checks of quick successive installs don't add up.
 - Entries the same process ingested are skipped.
 - Saved builds are dropped before the first damaged entry is touched, so a check killed in between still finds the damage next time. A damaged entry is renamed aside, then logged and noted for the next install, then deleted and built again from npm's cache. A check killed at any of these steps leaves the entry missing, not damaged, and the notice in place. If the tarball is gone, or the entry is a Built Store Entry or a prepared Git dependency, the next install fetches, builds or prepares it.
@@ -124,6 +141,7 @@ They have no record and keep taking the Fast-Path. The check after the first ins
 - **Check during Materialization.** On Linux the hardlink walk already reads each directory, so a prototype added only a `stat` per file and one record read per package. On `typescript` on Btrfs it added 4 to 6 ms at the median to installs of 121 to 153 ms, over 40 interleaved runs whose means did not separate. Rejected because APFS, where the check costs most, clones whole directories and has no walk to join.
 - **Check only in the Extract Hook before use**, because npm's own install takes longer. Rejected: the check costs the same per entry there, and seconds on APFS are not hidden by npm's work.
 - **Hash contents on every install.** Rejected: it reads every file of every package.
+- **Hash files while unpacking them.** Dropped after the measurements [above](#why-an-install-doesnt-hash).
 - **One record file for the whole store**, as for `v2/install-scripts`. Rejected: a check updates single records, and the file would have to be rewritten for each. One file only holds the records until they are filed.
 - **Hash in the background after Ingestion.** Rejected: damage between the write and the hash would become the truth.
-- **Take the record from the tarball at check time.** Rejected: npm's cache can be cleaned, and Built Store Entries have no tarball.
+- **Take the whole record from the tarball at check time.** Rejected: the check would unpack every new entry again, about 15 s after a first `vscode` install, npm's cache can be cleaned by then, and Built Store Entries have no tarball.

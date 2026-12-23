@@ -19,7 +19,16 @@ fn sample() -> EntryRecord {
                         secs: -1,
                         nanos: 999_999_999,
                     },
-                    hash: [9; CONTENT_HASH_LEN],
+                    hash: Some([9; CONTENT_HASH_LEN]),
+                },
+            ),
+            path(
+                "lib/unhashed.js",
+                RecordedNode::File {
+                    mode: 0o444,
+                    size: 1,
+                    mtime: Mtime { secs: 1, nanos: 0 },
+                    hash: None,
                 },
             ),
             path(

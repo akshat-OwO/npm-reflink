@@ -91,8 +91,11 @@ pub(super) fn extract_tar_stream<R: Read>(
                         &mut copy_buf,
                         &raw_path_display,
                         integrity,
+                        hashes.are_taken(),
                     )?;
-                    hashes.insert(components.iter().collect(), hash);
+                    if let Some(hash) = hash {
+                        hashes.insert(components.iter().collect(), hash);
+                    }
                 }
                 t if t == EntryType::Directory || t.as_byte() == b'D' => {}
                 EntryType::Char
@@ -283,7 +286,8 @@ fn write_regular_file<R: Read>(
     copy_buf: &mut [u8],
     raw_entry_path: &str,
     integrity: Integrity,
-) -> Result<ContentHash, CacacheError> {
+    is_hashed: bool,
+) -> Result<Option<ContentHash>, CacacheError> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -294,12 +298,13 @@ fn write_regular_file<R: Read>(
             source,
         })?;
 
-    let hash =
-        copy_hashed(entry, &mut file, copy_buf).map_err(|source| CacacheError::ExtractIo {
+    let hash = copy_with_buf(entry, &mut file, copy_buf, is_hashed).map_err(|source| {
+        CacacheError::ExtractIo {
             integrity,
             entry_path: raw_entry_path.to_owned(),
             source,
-        })?;
+        }
+    })?;
 
     set_file_mode(&file, raw_mode).map_err(|source| CacacheError::ExtractIo {
         integrity,
@@ -310,21 +315,24 @@ fn write_regular_file<R: Read>(
     Ok(hash)
 }
 
-fn copy_hashed<R: Read, W: io::Write>(
+fn copy_with_buf<R: Read, W: io::Write>(
     reader: &mut R,
     writer: &mut W,
     buf: &mut [u8],
-) -> io::Result<ContentHash> {
-    let mut hasher = blake3::Hasher::new();
+    is_hashed: bool,
+) -> io::Result<Option<ContentHash>> {
+    let mut hasher = is_hashed.then(blake3::Hasher::new);
     loop {
         let n = match reader.read(buf) {
-            Ok(0) => return Ok(*hasher.finalize().as_bytes()),
+            Ok(0) => return Ok(hasher.map(|hasher| *hasher.finalize().as_bytes())),
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
         writer.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&buf[..n]);
+        }
     }
 }
 

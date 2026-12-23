@@ -11,6 +11,7 @@ pub enum DamageKind {
     Edited,
     Retargeted,
     ModeChanged,
+    Unverifiable,
     RecordUnreadable,
 }
 
@@ -39,6 +40,9 @@ impl fmt::Display for Damage {
             DamageKind::Edited => "changed contents",
             DamageKind::Retargeted => "links to a different path",
             DamageKind::ModeChanged => "changed permissions",
+            DamageKind::Unverifiable => {
+                "has a new modification time and npm's cache no longer has the tarball to verify it"
+            }
             DamageKind::RecordUnreadable => {
                 return f.write_str("the record of its contents is unreadable");
             }
@@ -57,6 +61,7 @@ pub(in crate::store) enum ContentCheck {
 pub(in crate::store) enum Compared {
     Same,
     SameContents(EntryRecord),
+    NeedsTarball(PathBuf),
     Damaged(Damage),
 }
 
@@ -91,13 +96,16 @@ impl EntryRecord {
                     },
                 ) => {
                     let unchanged = mtime.is_unchanged_at(*now_mtime);
-                    if (contents == ContentCheck::Always || !unchanged)
-                        && tree::hash_file(&path)? != *hash
-                    {
-                        return Ok(Compared::Damaged(Damage::new(
-                            &recorded.path,
-                            DamageKind::Edited,
-                        )));
+                    if contents == ContentCheck::Always || !unchanged {
+                        let Some(hash) = hash else {
+                            return Ok(Compared::NeedsTarball(recorded.path.clone()));
+                        };
+                        if tree::hash_file(&path)? != *hash {
+                            return Ok(Compared::Damaged(Damage::new(
+                                &recorded.path,
+                                DamageKind::Edited,
+                            )));
+                        }
                     }
                     if mode != now_mode {
                         if *shared {

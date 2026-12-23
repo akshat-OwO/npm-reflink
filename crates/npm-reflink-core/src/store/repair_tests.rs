@@ -149,6 +149,81 @@ fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not(
 
 #[cfg(unix)]
 #[test]
+fn an_unpacked_entry_is_compared_with_its_tarball_only_when_an_mtime_differs() {
+    const UNREAD: UnpackTarball<'_> = &|_, _| Err(io::ErrorKind::PermissionDenied.into());
+    let edited = "`lib/index.js` changed contents";
+    let unverifiable = "`lib/index.js` has a new modification time and npm's cache no longer has \
+                        the tarball to verify it";
+    let cases: [(&str, &str, UnpackTarball<'_>, Option<&str>); 4] = [
+        ("same, cached", "module.exports = 1;\n", &cached, None),
+        (
+            "edited, cached",
+            "module.exports = 2;\n",
+            &cached,
+            Some(edited),
+        ),
+        (
+            "same, gone",
+            "module.exports = 1;\n",
+            &not_cached,
+            Some(unverifiable),
+        ),
+        (
+            "edited, gone",
+            "module.exports = 2;\n",
+            &not_cached,
+            Some(unverifiable),
+        ),
+    ];
+    for (case, contents, unpack, damage) in cases {
+        for (store_case, dir, kind) in stores() {
+            let case = format!("{case}, {store_case}");
+            let store = open(&dir, kind);
+            let entry = store
+                .ingest_tarball(&INTEGRITY, |staging, _| fill(staging))
+                .unwrap();
+            store.file_new_records().unwrap();
+            store
+                .check_entry(&INTEGRITY, kind, &used_now(), UNREAD)
+                .unwrap();
+
+            let file = entry.path().join("lib/index.js");
+            make_writable(&file);
+            fs::write(&file, contents).unwrap();
+            fs::File::open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::new(1_700_000_000, 5))
+                .unwrap();
+            open(&dir, kind)
+                .check_entry(&INTEGRITY, kind, &used_now(), unpack)
+                .unwrap();
+
+            let store = open(&dir, kind);
+            let repairs = store.logged_repairs();
+            assert_eq!(
+                repairs.first().map(|logged| logged.repair.damage.as_str()),
+                damage,
+                "{case}"
+            );
+            if damage == Some(unverifiable) {
+                assert!(store.lookup(&INTEGRITY).is_none(), "{case}");
+                continue;
+            }
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "module.exports = 1;\n",
+                "{case}"
+            );
+            store
+                .check_entry(&INTEGRITY, kind, &used_now(), UNREAD)
+                .unwrap();
+            assert_eq!(store.logged_repairs().len(), repairs.len(), "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn changed_permissions_are_put_back_unless_a_project_shares_the_file() {
     use std::os::unix::fs::PermissionsExt as _;
 

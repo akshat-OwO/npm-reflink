@@ -153,7 +153,7 @@ impl CacacheBridge {
         unpack: impl FnOnce(&Path, &mut ContentHashes) -> Result<(), CacacheError>,
     ) -> Result<StoreEntry, CacacheError> {
         let mut unpack_err: Option<CacacheError> = None;
-        let res = self.store.ingest_hashed(&integrity, |staging, hashes| {
+        let res = self.store.ingest_tarball(&integrity, |staging, hashes| {
             unpack(staging, hashes).map_err(|err| {
                 unpack_err = Some(err);
                 io::Error::other("tarball extraction failed")
