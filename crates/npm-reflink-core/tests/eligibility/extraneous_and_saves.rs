@@ -567,10 +567,10 @@ fn npm_install_reformats_lockfile_to_package_json_format_and_falls_back_when_uns
     let root = TempDir::new().unwrap();
     let tab_pkg = "{\n\t\"dependencies\": {\n\t\t\"is-number\": \"7.0.0\"\n\t}\n}\n";
     let unnamed_lock = "{\n  \"name\": \"unnamed-proj\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"dependencies\": {\n        \"is-number\": \"7.0.0\"\n      }\n    },\n    \"node_modules/is-number\": {\n      \"version\": \"7.0.0\",\n      \"resolved\": \"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz\",\n      \"integrity\": \"sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==\"\n    }\n  }\n}\n";
-    for (folder, lock_name, ok) in [
-        ("unnamed-proj", "unnamed-proj", true),
-        ("@myscope/proj", "@myscope/proj", true),
-        ("bad-name", "stale-name", false),
+    for (folder, lock_name) in [
+        ("unnamed-proj", "unnamed-proj"),
+        ("@myscope/proj", "@myscope/proj"),
+        ("own-name", "stale-name"),
     ] {
         let p = root.path().join(folder);
         fs::create_dir_all(&p).unwrap();
@@ -580,11 +580,13 @@ fn npm_install_reformats_lockfile_to_package_json_format_and_falls_back_when_uns
             unnamed_lock.replace("unnamed-proj", lock_name),
         )
         .unwrap();
-        assert_eq!(
-            eval_with_npm(&p, "11.21.3", &["install"]).is_eligible(),
-            ok,
-            "{folder}"
-        );
+        let Eligibility::Eligible(plan) = eval_with_npm(&p, "11.21.3", &["install"]) else {
+            panic!("{folder}")
+        };
+        let expected = unnamed_lock
+            .replace("  ", "\t")
+            .replace("unnamed-proj", folder);
+        assert_eq!(plan.lockfile_save.unwrap().contents, expected);
     }
 
     let v2_missing = TempDir::new().unwrap();

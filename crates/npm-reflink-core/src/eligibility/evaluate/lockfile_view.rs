@@ -1,4 +1,5 @@
 use super::*;
+use crate::ideal_tree::{DepFlags, LazyFlagGraph};
 
 pub(super) struct PrunedView<'a> {
     pub(super) lockfile: Option<Lockfile<'a>>,
@@ -9,22 +10,18 @@ pub(super) struct PrunedView<'a> {
 
 pub(super) fn prune_lockfile<'a>(
     sink: &mut impl ReasonSink,
-    cmd: InstallCommand,
     config: &NpmConfig,
     effective: &EffectiveConfig,
     lockfile: &Lockfile<'a>,
     packages: &'a Packages<'a>,
     workspace_paths: &BTreeSet<String>,
+    recalculation: &FlagRecalculation<'_>,
 ) -> Result<PrunedView<'a>, IneligibleReason> {
     let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
     if let Some(first) = first_extraneous(packages) {
-        let prunes = match cmd {
-            InstallCommand::Install => Some(true),
-            InstallCommand::Ci => config.ci_prunes_extraneous(),
-        };
-        let decided = match prunes {
+        let decided = match recalculation.happens() {
             None => Err((
                 first.to_owned(),
                 "npm's version is unknown: `npm ci` installs extraneous entries before npm \
@@ -65,22 +62,25 @@ pub(super) fn prune_lockfile<'a>(
 
 pub(super) struct FlaggedView<'a> {
     pub(super) lockfile: Option<Lockfile<'a>>,
-    pub(super) recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags>,
+    pub(super) recomputed_flags: BTreeMap<String, DepFlags>,
+    pub(super) calculated: Option<Vec<DepFlags>>,
 }
 
 #[allow(
     clippy::too_many_arguments,
     reason = "dependency flags depend on the pruned graph, npm runtime and overrides"
 )]
-pub(super) fn lockfile_view<'a>(
+pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     sink: &mut impl ReasonSink,
     cmd: InstallCommand,
     config: &NpmConfig,
     effective: &EffectiveConfig,
     lockfile: &Lockfile<'a>,
-    packages: &Packages<'a>,
+    packages: &'p Packages<'a>,
     workspace_paths: &BTreeSet<String>,
     graph: &LockfileGraph<'_>,
+    flag_graph: &LazyFlagGraph<'g, 'p>,
+    recalculation: &FlagRecalculation<'_>,
     left_out: &BTreeSet<&str>,
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
@@ -91,7 +91,8 @@ pub(super) fn lockfile_view<'a>(
         resolved_again,
     } = overrides.unwrap_or_default();
     let mut flagged_lockfile: Option<Lockfile<'_>> = None;
-    let mut recomputed_flags: BTreeMap<String, crate::ideal_tree::DepFlags> = BTreeMap::new();
+    let mut recomputed_flags: BTreeMap<String, DepFlags> = BTreeMap::new();
+    let mut calculated = None;
     if !resolved_by_npm {
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
@@ -126,14 +127,11 @@ pub(super) fn lockfile_view<'a>(
             })?;
         }
         if !effective.legacy_peer_deps {
-            let changed = recompute_dep_flags(
-                sink,
-                packages,
-                &graph.raw_edges,
-                workspace_paths,
-                config,
-                cmd,
-            )?;
+            let GraphFlags {
+                changed,
+                calculated: all,
+            } = recompute_dep_flags(sink, packages, flag_graph, recalculation)?;
+            calculated = all;
             if !changed.is_empty() {
                 flagged_lockfile = Some(with_dep_flags(lockfile, packages, &changed));
                 recomputed_flags = changed
@@ -147,5 +145,6 @@ pub(super) fn lockfile_view<'a>(
     Ok(FlaggedView {
         lockfile: flagged_lockfile,
         recomputed_flags,
+        calculated,
     })
 }

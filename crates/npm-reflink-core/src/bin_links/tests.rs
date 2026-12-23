@@ -48,7 +48,8 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         materialize_bin_edits: BTreeMap::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
-        recomputed_flags: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
     }

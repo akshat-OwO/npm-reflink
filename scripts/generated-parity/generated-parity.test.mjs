@@ -155,8 +155,10 @@ test('a project that npm deletes ends the comparison, not the run', async (t) =>
   const both = await compare(['1.npm', '1.reflink']);
   assert.deepEqual([both.status, both.steps.length], ['identical', 1]);
   assert.equal((await compare(['1.reflink', '1.reflink-again'])).status, 'different');
-  const retry = await compare(['1.npm-again'], { '2.reflink': 1 });
-  assert.deepEqual([retry.status, retry.steps.length], ['different', 2], 'the retry never reached step 2');
+  for (const again of ['1.npm-again', '1.reflink-again']) {
+    const { status, steps } = await compare([again], { '2.reflink': 1 });
+    assert.deepEqual([status, steps.length, steps[1].differences.every((d) => d.intermittent)], ['different', 2, true], again);
+  }
 });
 
 test('a signature names the kind of difference, not the project', () => {
@@ -208,12 +210,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known({ stdout: `\nadded 1 package in 1s\n${funding}` }, {})[0], [], '#258 fixed the funding summary');
 
   const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
-
-  const hidden = (entry) => ({ packages: { 'node_modules/a': { inBundle: true } }, hidden: JSON.stringify({ packages: { 'node_modules/a': entry } }) });
-  assert.deepEqual(known(hidden({}), hidden({ peer: true })), [[254], 0, true]);
-  assert.deepEqual(known(hidden({}), hidden({ version: '2' }))[0], []);
-  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }), { npmMajor: 10 }), [[254], 0, true]);
-  assert.deepEqual(known(hidden({}), hidden({ libc: ['glibc'] }))[0], [], 'npm 10 only');
 
   const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
   const flagged = (dev, saved) => ({
@@ -394,21 +390,6 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.equal(known({ ...nested, ...warns('2.0.0') }, listed('b'))[1], 1, 'npm installed that version');
   assert.equal(known(nested, listed())[1], 1, 'b is not below a skipped package');
 
-  const flags = (peer, saved) => ({
-    packages: { 'node_modules/c': { peer: saved } },
-    hidden: JSON.stringify({
-      packages: {
-        'node_modules/a': { bundleDependencies: ['b'] },
-        'node_modules/a/node_modules/b': { inBundle: true, peerDependencies: { c: '*' } },
-        'node_modules/c': { peer },
-      },
-    }),
-  });
-  const rule = ['peer flag on npm 11.6.1 and 11.6.2'];
-  assert.deepEqual(known(flags(true), flags(), { npmVersion: '11.6.1' }), [rule, 0, true]);
-  assert.deepEqual(known(flags(true), flags(), { npmVersion: '11.6.3' })[0], [], 'fixed in npm');
-  assert.deepEqual(known(flags(true, true), flags(undefined, true), { npmVersion: '11.6.1' })[0], [], 'package-lock.json has it too');
-
   const failed = (stderr) => ({ exit: 1, stderr: `${stderr}npm error code ENOENT\n` });
   const linked = { npmMajor: 10, status: 'fallback', testCase: { npmrc: { 'install-strategy': 'linked' } } };
   const tar = "npm warn tar ENOENT: Cannot cd into 'node_modules/a'\n";
@@ -518,16 +499,16 @@ test('every rule has a project that shows it, and names its docs section', () =>
   const inert = KNOWN_CASES.find(({ known: name }) => name === 'ideallyInert packages');
   const applies = ['10.9.0', '11.2.9', '11.3.0', '11.6.1', '11.6.2', '11.10.0'].map((version) => appliesTo(inert, version));
   assert.deepEqual(applies, [false, false, true, true, false, false]);
-  const later = KNOWN_CASES.find(({ known: name }) => name === 254);
+  const later = KNOWN_CASES.find(({ known: name }) => name === 'mode of a bundled bin without a link');
   assert.deepEqual(['10.9.11', '11.6.2', '11.6.3', '12.0.0'].map((version) => appliesTo(later, version)), [true, false, true, true]);
 });
 
 test('a known difference stops only when the comparison finished without it', () => {
   const ran = (status, ...names) => ({ status, steps: [{ known: names }] });
-  assert.equal(hasStopped({ known: 254 }, ran('identical')), true);
-  assert.equal(hasStopped({ known: 254 }, ran('identical', 254)), false);
-  assert.equal(hasStopped({ known: 254 }, ran('skipped')), false);
-  assert.equal(hasStopped({ known: 254, timing: true }, ran('identical')), false);
+  assert.equal(hasStopped({ known: 271 }, ran('identical')), true);
+  assert.equal(hasStopped({ known: 271 }, ran('identical', 271)), false);
+  assert.equal(hasStopped({ known: 271 }, ran('skipped')), false);
+  assert.equal(hasStopped({ known: 271, timing: true }, ran('identical')), false);
   assert.equal(hasStopped({}, ran('identical')), false);
 });
 
@@ -573,17 +554,17 @@ test('the summary counts Fast-Path installs by npm and step, and shows each kind
     seed: 's-4', npm: '11.1.0', status: 'identical', publicTarballs,
     steps: [{ ...step('fallback'), path: { status: 'fallback', reason } }],
   });
-  const stopped = { stopped: 254, signature: ['#254 no longer differs'], size: 1, description: 'registry:' };
+  const stopped = { stopped: 271, signature: ['#271 no longer differs'], size: 1, description: 'registry:' };
   const more = renderSummary([
     fell('cache-miss', true), fell('cache-miss', false), fell('existing-tree', false),
-    { seed: 'known-254', npm: '11.1.0', known: 254, status: 'stopped', steps: [step('done')], failure: stopped },
+    { seed: 'known-271', npm: '11.1.0', known: 271, status: 'stopped', steps: [step('done')], failure: stopped },
   ]);
   assert.match(more, /\| cache-miss \| yes \| 1 \|/);
   assert.match(more, /\| cache-miss \| \*\*no\*\* \| 1 \|/);
   assert.match(more, /\| existing-tree \| yes \| 1 \|/);
   assert.match(more, /did 0 of the 3 installs/, 'a known case does not count for the share');
   assert.match(more, /Of these, 1 check a known difference\. \*\*1\*\* no longer differ\./);
-  assert.match(more, /known-254, npm 11\.1\.0: #254 no longer differs/);
+  assert.match(more, /known-271, npm 11\.1\.0: #271 no longer differs/);
 });
 
 test('one issue collects what the nights find', async () => {

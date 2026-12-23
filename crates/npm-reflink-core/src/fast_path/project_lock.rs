@@ -93,8 +93,18 @@ pub(crate) fn revalidate_under_lock(
     total_start: Instant,
 ) -> Result<Option<FastPathResult>, FastPathError> {
     let is_install = plan.command == InstallCommand::Install;
-    if is_install
-        && let Some(entries_current) = noop_tree_state(&opts.cwd, plan, manifests)
+    let noop_tree = is_install
+        .then(|| noop_tree_state(&opts.cwd, plan, manifests))
+        .flatten();
+    let mut with_installed_bundles = noop_tree
+        .is_some_and(|tree| tree.installed_bundles_differ)
+        .then(|| plan.clone());
+    if let Some(plan) = &mut with_installed_bundles {
+        plan.use_installed_bundles(&opts.cwd, lockfile_raw, manifests)
+            .map_err(FastPathError::InstalledBundles)?;
+    }
+    let plan = with_installed_bundles.as_ref().unwrap_or(plan);
+    if let Some(noop_tree) = noop_tree
         && let Some(mut res) = build_noop_or_fallback(
             opts,
             plan,
@@ -159,7 +169,7 @@ pub(crate) fn revalidate_under_lock(
                 &mut res,
                 materializer.umask(),
                 opts.post_resolve(),
-                entries_current,
+                noop_tree.entries,
             )? {
                 let elapsed = total_start.elapsed();
                 if opts.debug {

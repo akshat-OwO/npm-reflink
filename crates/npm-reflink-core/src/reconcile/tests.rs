@@ -159,7 +159,8 @@ mod linked {
             materialize_bin_edits: BTreeMap::new(),
             link_target_bins: BTreeSet::new(),
             workspace_link_bins: BTreeMap::new(),
-            recomputed_flags: BTreeMap::new(),
+            saves_lockfile: false,
+            recomputed: Default::default(),
             top_entries: BTreeMap::new(),
             workspace_entry_text: Default::default(),
         }
@@ -457,8 +458,6 @@ mod linked {
                 path,
                 PlannedNodeKind::Bundled {
                     bundler: BUNDLER.to_owned(),
-                    resolved: None,
-                    integrity: None,
                 },
                 &[],
             )

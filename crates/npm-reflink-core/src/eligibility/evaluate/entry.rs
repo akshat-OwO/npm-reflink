@@ -248,8 +248,6 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     version: entry.version.as_deref().map(str::to_owned),
                     kind: PlannedNodeKind::Bundled {
                         bundler: bundler_loc.to_owned(),
-                        resolved: entry.resolved.as_deref().map(str::to_owned),
-                        integrity: entry.integrity.as_deref().map(str::to_owned),
                     },
                     mutable: entry.has_install_script,
                     in_bundle: true,

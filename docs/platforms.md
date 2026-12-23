@@ -94,7 +94,7 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | Before 11.6.2 | npm can leave empty folders of packages it skipped in `node_modules`. npm-reflink leaves none. |
 | 11.3.0 to 11.6.1 | npm lists the optional packages it skipped in `node_modules/.package-lock.json`, most of them marked `ideallyInert`, and counts them in "added N packages". npm-reflink does neither. |
 | 11.5.0 to 11.6.2 | In some projects, a fresh `npm install` with npm drops optional packages for other platforms from `package-lock.json`. npm-reflink keeps them. |
-| 11.6.1, 11.6.2 | npm can take a dependency of your project for a peer dependency, when another package has it as a peer. It then marks it `"peer": true` in `node_modules/.package-lock.json`, and `npm ci --omit=peer` leaves it out. npm-reflink doesn't mark it, and installs it. |
+| 11.6.1, 11.6.2 | `npm ci --omit=peer` can leave out a dependency of your project, when another package has it as a peer dependency. npm-reflink installs it. |
 | 11.6.2 | With workspaces and `overrides`, `npm ci` can leave out a package that a workspace needs. npm-reflink installs it. |
 | 11 and later | npm warns `gitignore-fallback` when it packs a Git dependency that has a `.gitignore` and no `.npmignore`. When npm-reflink 0.6.0 stored the dependency, a newer version reuses it without that warning until the dependency is prepared again, such as for a new commit or npm version. |
 | 11 and later | `npm ci` can reject a `package-lock.json` that npm wrote itself with "Missing: … from lock file", such as when a bundled package needs the `latest` version of another. npm-reflink installs what the lockfile lists. |

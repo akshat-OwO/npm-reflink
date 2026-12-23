@@ -179,20 +179,6 @@ export const RULES = [
     },
   },
   {
-    // The lockfiles get other flags than npm's on bundled packages, and `libc`, which npm 10 leaves out.
-    known: 254,
-    explains({ found, plain, npmMajor }) {
-      const packages = lockedPackages(plain);
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(\w+)"\]$/.exec(at) ?? [];
-          if (field === 'libc') return npmMajor === 10 && text.includes(': (absent) -> ');
-          return ['dev', 'optional', 'devOptional', 'peer'].includes(field) && packages[location]?.inBundle === true;
-        }),
-      );
-    },
-  },
-  {
     // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
     // flags. npm writes the ones it also saves in package-lock.json.
     known: 'old flags in the Hidden Lockfile',
@@ -301,26 +287,6 @@ export const RULES = [
           .trim();
       const fewer = -moreAdded(summary(['done', 'noop'].includes(status) ? withoutAudit(npm) : npm), summary(ours));
       return keysOf([...entries, ...stderr, ...(fewer > 0 && fewer <= inert.length ? entriesOf(found, 'stdout') : [])]);
-    },
-  },
-  {
-    // npm 11.6.1 and 11.6.2 take a dependency for a peer when a package in a bundle has it as one. The
-    // Hidden Lockfile then says `peer`, and package-lock.json doesn't.
-    known: 'peer flag on npm 11.6.1 and 11.6.2',
-    docs: ACCEPTED,
-    explains({ found, plain, npmVersion, path: { status } }) {
-      if (!['11.6.1', '11.6.2'].includes(npmVersion) || status !== 'done') return [];
-      const packages = lockedPackages(plain);
-      const installed = lockedPackages(plain, 'node_modules/.package-lock.json');
-      const peers = Object.keys(installed)
-        .filter((at) => isBundled(installed, at))
-        .flatMap((at) => Object.keys(installed[at].peerDependencies ?? {}).map((name) => resolveFrom(installed, at, name)));
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["peer"\]$/.exec(at)?.[1];
-          return peers.includes(location) && !packages[location]?.peer && text.endsWith(': true -> (absent)');
-        }),
-      );
     },
   },
   {

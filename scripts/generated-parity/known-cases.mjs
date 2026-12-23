@@ -21,21 +21,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // After `b` leaves package.json, only a peer dependency needs it. npm writes `"peer": true` on `b`
-    // and `c`. npm-reflink also puts it on `d`, which `c` bundles, in package-lock.json.
-    known: 254,
-    npm: [10, 11, 12],
-    except: ['11.0.0', '11.6.2'],
-    packages: {
-      a: { '1.0.0': { peerDependencies: { b: '^1.0.0' } } },
-      b: { '1.0.0': { dependencies: { c: '1.0.0' } } },
-      c: { '1.0.0': { dependencies: { d: '1.0.0' }, bundleDependencies: ['d'], $bundled: { d: '1.0.0' } } },
-      d: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' } }) },
-    steps: [step('install'), step('install', set('dependencies', 'b', null))],
-  },
-  {
     // `b` is no longer only a dev dependency. The Hidden Lockfile keeps `"dev": true` on it.
     known: 'old flags in the Hidden Lockfile',
     npm: [10, 11, 12],
@@ -338,19 +323,6 @@ const CASES = [
       c: { '1.0.0': {}, '2.0.0': {} },
     },
     files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
-    steps: [step('ci')],
-  },
-  {
-    // The skipped `a` bundles `b`, which has the root's `c` as a peer. npm marks `c` as `peer`.
-    known: 'peer flag on npm 11.6.1 and 11.6.2',
-    npm: [11],
-    versions: ['11.6.1', '11.6.2'],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0' }, libc: ['musl'], bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
-      b: { '1.0.0': { peerDependencies: { c: '*' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
     steps: [step('ci')],
   },
   {

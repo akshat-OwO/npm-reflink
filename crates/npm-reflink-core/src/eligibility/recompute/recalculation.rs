@@ -1,0 +1,105 @@
+use std::cell::OnceCell;
+
+use super::*;
+use crate::{
+    eligibility::evaluate::Packages,
+    ideal_tree::{FlagWalk, shared_link_targets},
+};
+
+pub(in crate::eligibility) struct FlagRecalculation<'c> {
+    cmd: InstallCommand,
+    config: &'c NpmConfig,
+    root_differs: &'c dyn Fn() -> bool,
+    happens: OnceCell<Option<bool>>,
+}
+
+impl<'c> FlagRecalculation<'c> {
+    pub(in crate::eligibility) fn new(
+        cmd: InstallCommand,
+        config: &'c NpmConfig,
+        root_differs: &'c dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            cmd,
+            config,
+            root_differs,
+            happens: OnceCell::new(),
+        }
+    }
+
+    pub(in crate::eligibility) fn walk(&self) -> FlagWalk {
+        self.config.flag_walk()
+    }
+
+    pub(in crate::eligibility) fn happens(&self) -> Option<bool> {
+        *self.happens.get_or_init(|| match self.cmd {
+            InstallCommand::Install => Some(true),
+            InstallCommand::Ci => match self.config.ci_recalculates_flags() {
+                Some(false) => Some((self.root_differs)()),
+                known => known,
+            },
+        })
+    }
+
+    pub(in crate::eligibility) fn blocker(
+        &self,
+        packages: &Packages<'_>,
+        changed: &BTreeMap<&str, DepFlags>,
+    ) -> Option<&'static str> {
+        if self.happens().is_none() || !self.config.knows_npm_version() {
+            return Some("npm's version is unknown, and versions compute the flags differently");
+        }
+        if self.walk() != FlagWalk::Queue {
+            return None;
+        }
+        let shared = shared_link_targets(packages);
+        changed
+            .keys()
+            .any(|loc| shared.contains(loc))
+            .then_some("more than one link points at a changed entry")
+    }
+}
+
+pub(in crate::eligibility) fn root_differs_from_lockfile(
+    root_lock: &LockfilePackage<'_>,
+    manifests: &ProjectManifests<'_>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+) -> bool {
+    let workspaces = workspace_names_in_npm_order(manifests, workspace_paths);
+    let optional = &root_lock.optional_dependencies;
+    let dev = &root_lock.dev_dependencies;
+    let prod = &root_lock.dependencies;
+    let peer = &root_lock.peer_dependencies;
+    let is_workspace = |name: &str| workspaces.contains(&name);
+    if (legacy_peer_deps && !peer.is_empty())
+        || dev.keys().any(|name| is_workspace(name))
+        || optional
+            .keys()
+            .any(|name| is_workspace(name) || dev.contains_key(name))
+        || prod.keys().any(|name| {
+            !optional.contains_key(name) && (is_workspace(name) || dev.contains_key(name))
+        })
+        || peer.keys().any(|name| {
+            is_workspace(name)
+                || prod.contains_key(name)
+                || optional.contains_key(name)
+                || dev.contains_key(name)
+        })
+    {
+        return true;
+    }
+    let Some(field) = &root_lock.workspaces else {
+        return false;
+    };
+    let closed = |pattern: &str| pattern.ends_with('/') && !pattern.starts_with('!');
+    let raw: Vec<&str> = field.patterns().iter().map(Cow::as_ref).collect();
+    if !raw.iter().any(|pattern| closed(pattern)) {
+        return false;
+    }
+    let open: Vec<&str> = raw.into_iter().filter(|p| !closed(p)).collect();
+    let patterns = parse_workspace_patterns(&open);
+    workspace_paths
+        .iter()
+        .any(|path| !matches_workspace_patterns(&patterns, path))
+}

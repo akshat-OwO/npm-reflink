@@ -110,14 +110,15 @@ export class CaseRunner {
           reflink: await this.#play(testCase, lockfile, this.other, true),
         };
       }
-      // A repeated run that lost the project before this step can't settle anything.
+      // When npm deletes the project earlier in a repeated run, that run has no such step to compare.
       if (unknown.size > 0 && repeated?.plain[index] && repeated.reflink[index]) {
         const plainRepeat = compareRuns(plain[index], repeated.plain[index], sandbox.workDir).found;
         const settled = settle(unknown, plainRepeat, compare(index, repeated.reflink[index]).unknown);
         result.differences.push(...settled.differences);
         result.discarded = settled.discarded;
       } else {
-        result.differences.push(...[...unknown.values()].map((d) => ({ ...d, intermittent: false })));
+        const intermittent = Boolean(repeated);
+        result.differences.push(...[...unknown.values()].map((d) => ({ ...d, intermittent })));
       }
       if (result.differences.length > 0) return { status: 'different', steps, lockfile };
       if (diverged || [...unknown.values()].some(changesFiles)) break;
