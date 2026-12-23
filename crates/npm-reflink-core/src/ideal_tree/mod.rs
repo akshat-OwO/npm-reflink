@@ -188,6 +188,7 @@ pub(crate) fn first_problem_edge(
         packages,
         graph,
         &visited,
+        legacy_peer_deps,
         adds_missing_optional,
         &mut reached,
     ) {
@@ -256,18 +257,45 @@ fn first_missing_dependency<'g>(
     packages: &Packages<'_>,
     graph: &'g LockfileGraph<'_>,
     checked: &BTreeSet<&str>,
+    legacy_peer_deps: bool,
     adds_missing_optional: &dyn Fn() -> bool,
     reached: &mut Option<Vec<bool>>,
 ) -> Option<&'g MissingDependency<'g>> {
     let adds_optional = OnceCell::new();
     graph.missing.iter().find(|dependency| {
-        !checked.contains(dependency.location)
-            && (!dependency.optional || *adds_optional.get_or_init(adds_missing_optional))
-            && !packages
-                .get(dependency.location)
-                .is_some_and(|entry| bundles(entry, dependency.name))
+        let location = dependency.location;
+        !checked.contains(location)
+            && packages.get(location).is_some_and(|entry| {
+                !bundles(entry, dependency.name)
+                    && (!dependency.optional
+                        || *adds_optional.get_or_init(adds_missing_optional)
+                        || bundles_another_version(packages, location, entry, legacy_peer_deps))
+            })
             && npm_reaches(packages, graph, dependency.from, reached)
     })
+}
+
+fn bundles_another_version(
+    packages: &Packages<'_>,
+    location: &str,
+    entry: &LockfilePackage<'_>,
+    legacy_peer_deps: bool,
+) -> bool {
+    edge_specs(entry, false, legacy_peer_deps)
+        .into_iter()
+        .filter(|(name, _)| bundles(entry, name))
+        .any(|(name, (spec, optional))| {
+            let Some(at) = resolve_raw_dep_location(packages, location, name) else {
+                return !optional;
+            };
+            let peer = !legacy_peer_deps && effective_peer(entry, name, false).is_some();
+            let in_range = packages.get(at).is_none_or(|bundled| {
+                bundled.link
+                    || registry_spec_valid(at, bundled, spec)
+                        .unwrap_or_else(|| bundled.resolved.is_some())
+            });
+            !in_range || (peer && parent_resolve_dir(at) == location)
+        })
 }
 
 fn first_invalid_dependency(

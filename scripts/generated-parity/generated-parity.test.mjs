@@ -448,7 +448,7 @@ test('skips npm ci only when it rejects what npm wrote', () => {
   assert.deepEqual(known(...missing, { testCase, history: [{ ...ci, edits: [{ ...drop.edits[0], value: { x: '2.0.0' } }] }] })[0], [], 'npm did not write it');
 });
 
-test('skips only the lockfile entry and flags of #298, #299 and #300', () => {
+test('skips only the lockfile entry and flags of #298 and #300', () => {
   const saved = (packages) => ({ packages, hidden: '{}' });
   const bundle = {
     'node_modules/a': { bundleDependencies: ['b'], optional: true },
@@ -471,24 +471,6 @@ test('skips only the lockfile entry and flags of #298, #299 and #300', () => {
   assert.deepEqual(known(flag(), flag(true), { ...resolved, npmMajor: 10 })[0], [300]);
   assert.ok(!known(flag(), flag(true), resolved)[0].includes(300), 'npm 10 only');
   assert.ok(!known(flag(undefined, {}), flag(true, {}), { ...resolved, npmMajor: 10 })[0].includes(300), 'the bundler is not optional');
-
-  const omits = (optionalDependencies, tree = '') => ({
-    tree,
-    packages: {
-      '': { optionalDependencies: { b: '2' } },
-      'node_modules/a': { bundleDependencies: ['b'], optionalDependencies },
-      'node_modules/a/node_modules/b': { inBundle: true },
-      'node_modules/b': {},
-    },
-  });
-  const omit = { npmMajor: 10, run: ['ci', '--omit=optional'] };
-  const installedB = `f node_modules/b/package.json 0644 1 ${HASH} links=1\n`;
-  const extra = `d node_modules/b 0755\nf node_modules/b/index.js 0644 1 ${HASH} links=1\n`;
-  assert.deepEqual(known(omits({ gone: '1' }), omits({ gone: '1' }, extra), omit), [[299], 0, true]);
-  assert.deepEqual(known(omits({ gone: '1' }), omits({ gone: '1' }, extra), { ...omit, run: ['ci'] })[0], [], 'without --omit');
-  assert.deepEqual(known(omits({ gone: '1' }), omits({ gone: '1' }, extra), { ...omit, run: ['ci', '--omit=dev'] })[0], [], 'not a dev package');
-  assert.deepEqual(known(omits({ gone: '1' }, installedB), omits({ gone: '1' }, installedB + extra), omit)[0], [], 'npm installed it');
-  assert.deepEqual(known(omits(), omits(undefined, extra), omit)[0], [], 'everything is published');
 });
 
 test('every rule has a project that shows it, and names its docs section', () => {
