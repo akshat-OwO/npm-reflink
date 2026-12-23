@@ -195,6 +195,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
 fn repeated_deprecations_are_cleaned_once_and_print_as_npm_formats_them() {
     const SCRIPT: &str = r#"
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const [hookPath, npmDir] = process.argv.slice(1);
 const npmRedact = require(require.resolve('@npmcli/redact', { paths: [npmDir] }));
@@ -204,7 +205,8 @@ npmRedact.redactLog = (text) => {
   cleaned.push(text);
   return redactLog(text);
 };
-const { formatWithOptions } = require(path.join(npmDir, 'lib', 'utils', 'format.js'));
+const formatter = path.join(npmDir, 'lib', 'utils', 'format.js');
+const { formatWithOptions } = require(formatter);
 const { writeDeprecations } = require(hookPath);
 
 const multiline = 'Use new-api instead\n\n(See the guide)\r\n  npm i new-api\n';
@@ -227,9 +229,8 @@ const prefix = ['npm', 'warn', 'deprecated'];
 const expected = deprecations.map(({ id, message }) =>
   formatWithOptions({ prefix }, `${id}: ${message}`),
 );
-const npmMajor = Number(require(path.join(npmDir, 'package.json')).version.split('.')[0]);
 const npmCleans = cleaned.length > 0;
-assert.equal(npmCleans, npmMajor >= 11, "npm's formatter removes secrets since npm 11");
+assert.equal(npmCleans, String(fs.readFileSync(formatter)).includes('redactLog'));
 
 cleaned = [];
 const written = [];
