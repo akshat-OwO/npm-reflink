@@ -2,17 +2,44 @@
 
 `Store::lookup` accepted any real directory at a Store Entry's path. A file that was emptied, deleted or edited in an entry was installed into every later project, and nothing noticed ([#224](https://github.com/akshat-OwO/npm-reflink/issues/224)). npm checks a tarball's hash each time it reads its cache, so plain npm recovers from the same kind of damage.
 
-Ingestion now writes an Entry Record beside each Store Entry. After an install, the entries it used are checked against it, and a damaged one is set aside and built again.
+Ingestion now writes an Entry Record for each Store Entry. After an install, the entries it used are checked against it, and a damaged one is set aside and built again.
 
 ## The record
 
-- **Place.** `<shard>/<rest of the SHA-512>.record`, next to the entry. Older builds, their `gc` included, read only directories there, so they skip it. Inside the entry it would be cloned into `node_modules`.
+- **Place.** `v2/records/<packages or writable-packages>/<shard>/<rest of the SHA-512>.record`. Older builds don't read that folder. Inside the entry the record would be cloned into `node_modules`. [Why not beside the entry](#where-records-are-written) is below.
 - **Contents.** A magic number and format version, the entry's SHA-512, a provenance, then each path in the order a sorted directory walk finds it: directories with their mode, files with mode, size, mtime and BLAKE3 hash, symlinks with their target. A BLAKE3 checksum ends the file. The format is binary because a path can hold any byte.
 - **Provenance.** `Built` marks a Built Store Entry, whose contents only its scripts can reproduce. `Ingested` means the hashes come from what npm-reflink wrote, or from a comparison with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
 - **Hashes come from the source, not from the disk.** Unpacking a tarball hashes each file's bytes as it writes them. An entry that is copied from a folder is hashed after the copy. A migrated entry takes over the source entry's record, sizes and mtimes included, so copying a damaged entry never makes it look sound.
-- **Order.** The record is renamed into place before the entry. An entry with no record therefore comes from an older build. A record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
+- **Order.** The record is written before the entry is renamed into place. An entry with no record comes from an older build, or its record was lost, for example because the disk was full. Both are treated the same. A filed record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
 
 Work that needs to know what an entry must contain can build on this: distrusting entries that were never synced before a reboot ([#225](https://github.com/akshat-OwO/npm-reflink/issues/225)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which can report the two provenances and missing records apart.
+
+## Where records are written
+
+Ingestion appends each record to one file, `v2/new-records`. The next Entry Check, which runs while no install uses the store, files them in `v2/records`.
+
+The first version renamed one file per record into place next to its entry, during Ingestion. That made cold installs from a warm store slower on Btrfs. Every cold `vscode` install read about 118 more blocks of 16 KB, all of them filesystem metadata. Btrfs keeps inodes, directory entries and small files in one tree in the order they were created, so the records lay between the packages and spread the packages' metadata over more blocks.
+
+Run [51205593613](https://github.com/akshat-OwO/npm-reflink/actions/runs/51205593613) built each kind of store twice and installed `vscode` from each with cold caches, 80 rounds. Medians of the paired differences to stores main made, with the 95% interval:
+
+| Records | Extra disk reads | ms |
+| --- | --- | --- |
+| Beside the entries, written with them | 118 | +2.4 (-0.2 to 3.7) |
+| Beside the entries, written after all of them | 44 | +0.8 (-0.9 to 3.2) |
+| In their own folder, written after all entries | -16 | -2.7 (-4.5 to -0.7) |
+| None | 10 | -2.2 (-3.8 to -1.1) |
+
+- The time the reads cost depends on the disk. An earlier run on a slower machine, [51171647942](https://github.com/akshat-OwO/npm-reflink/actions/runs/51171647942), measured +11 ms on 1039 ms for this version.
+- A folder of their own is not enough. Records written there during Ingestion caused 124 extra reads in that earlier run.
+- Deleting records later doesn't undo it: the blocks stay as sparse as they were (run [51194736342](https://github.com/akshat-OwO/npm-reflink/actions/runs/51194736342)).
+
+What follows from the single file:
+
+- Several processes append to it at once, each with one write. A process killed inside that write, or a full disk, leaves part of a record. The check skips to the next whole one.
+- A filed record's mtime is 1970, because nothing has compared the entry with it yet. So the check never takes filing for checking.
+- The record of a Built Store Entry goes straight to `v2/records`, because dropping builds must find all of them. There are few.
+- An install that can't append its record still succeeds. Its entry is then compared with the tarball, like one from an older build.
+- If no check ever runs, the file starts over once it is larger than 64 MiB.
 
 ## The check
 
@@ -95,6 +122,6 @@ They have no record and keep taking the Fast-Path. The check after the first ins
 - **Check during Materialization.** On Linux the hardlink walk already reads each directory, so a prototype added only a `stat` per file and one record read per package. On `typescript` on Btrfs it added 4 to 6 ms at the median to installs of 121 to 153 ms, over 40 interleaved runs whose means did not separate. Rejected because APFS, where the check costs most, clones whole directories and has no walk to join.
 - **Check only in the Extract Hook before use**, because npm's own install takes longer. Rejected: the check costs the same per entry there, and seconds on APFS are not hidden by npm's work.
 - **Hash contents on every install.** Rejected: it reads every file of every package.
-- **One record file for the whole store**, as for `v2/install-scripts`. Rejected: Ingestion runs in several processes at once, and each entry needs its record to appear with it.
+- **One record file for the whole store**, as for `v2/install-scripts`. Rejected: a check updates single records, and the file would have to be rewritten for each. One file only holds the records until they are filed.
 - **Hash in the background after Ingestion.** Rejected: damage between the write and the hash would become the truth.
 - **Take the record from the tarball at check time.** Rejected: npm's cache can be cleaned, and Built Store Entries have no tarball.

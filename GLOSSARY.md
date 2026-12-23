@@ -41,7 +41,7 @@ An unpacked package directory inside the Package Store, uniquely identified by i
 _Avoid_: cached package, store folder, package blob
 
 **Entry Record**:
-What a Store Entry must contain, kept beside it as `<entry>.record`: every path with its type, size, mode, mtime and content hash ([ADR 0012](docs/adr/0012-check-store-entries-against-a-record.md)).
+What a Store Entry must contain, kept in `v2/records`: every path with its type, size, mode, mtime and content hash. Ingestion appends it to `v2/new-records`, and the next Entry Check files it ([ADR 0012](docs/adr/0012-check-store-entries-against-a-record.md)).
 _Avoid_: manifest, checksum file, entry metadata
 
 **Entry Check**:

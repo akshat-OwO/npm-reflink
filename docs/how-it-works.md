@@ -145,7 +145,8 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/packages` | Read-only Store Entries, keyed by SHA-512 integrity. Used where Materialization may hardlink. |
 | `v2/writable-packages` | Store Entries with npm's file modes. Used on macOS APFS, where Materialization clones whole directories ([ADR 0004](adr/0004-writable-store-entries-on-cow-stores.md)). |
 | `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
-| `v2/packages/**/*.record`, `v2/writable-packages/**/*.record` | The Entry Record of the Store Entry beside it. |
+| `v2/records` | One Entry Record per Store Entry, under the same folder names as the entry. |
+| `v2/new-records` | Entry Records of new Store Entries, one after another in a single file, until the next Entry Check files them in `v2/records`. |
 | `v2/repairs` | The damaged Store Entries set aside so far, one JSON object per line. |
 | `v2/repair-notices` | Repairs no install has reported yet. |
 | `v2/integrity` | The integrity memo. |
@@ -159,13 +160,13 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 
 ### Checking Store Entries
 
-npm checks a tarball's hash each time it reads its cache. npm-reflink does the same job for unpacked packages with an Entry Record: Ingestion writes down each path of the entry with its type, size, mode, mtime and content hash ([ADR 0012](adr/0012-check-store-entries-against-a-record.md)).
+npm checks a tarball's hash each time it reads its cache. npm-reflink does the same job for unpacked packages with an Entry Record: Ingestion writes down each path of the entry with its type, size, mode, mtime and content hash ([ADR 0012](adr/0012-check-store-entries-against-a-record.md)). It appends the record to one file, and the check files it later, because a file per package written during the install would slow later installs down.
 
 - **When.** Once npm has exited and no install has used the store for 5 seconds, on every path. Checking first slowed warm installs down, on APFS by seconds, and checking right after npm slowed the next install down. One detached, low-priority process per store checks the entries that installs used, and stops while another install runs. Nothing that waits for npm waits for it. Installs list what they used in `v2/pending-checks/`, so a check that was cut off is finished after a later install.
 - **How.** The check lists the entry and compares `stat` results. It reads file contents only where the mtime differs from the record. If the contents still match, as after a cache restore, it updates the record.
 - **Damage.** A damaged entry is set aside and built again from npm's cache. If npm's cache lacks the tarball, the next install downloads it. A Built Store Entry or a prepared Git dependency counts as missing, so its scripts or `prepare` run again. Every saved build is dropped too, because it could have been made from the damaged files. The next install prints a warning that names the package and the project that used it.
 - **Permissions.** Changed modes are put back when no project shares the file. A hardlinked file with changed modes counts as damage, so a project's own `chmod` stays in that project.
-- **Entries without a record**, left by an older release, still take the Fast-Path. The check after the first install that uses one unpacks its tarball from npm's cache, compares the two, and replaces the entry if they differ. Without the tarball, it records the entry as it is.
+- **Entries without a record**, left by an older release or because the disk was full, still take the Fast-Path. The check after the first install that uses one unpacks its tarball from npm's cache, compares the two, and replaces the entry if they differ. Without the tarball, it records the entry as it is.
 
 What this leaves uncovered:
 
