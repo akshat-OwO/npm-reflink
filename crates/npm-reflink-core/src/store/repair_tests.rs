@@ -342,6 +342,33 @@ fn a_changed_mode_is_put_back_quietly_but_an_added_execute_bit_stays() {
 
 #[cfg(unix)]
 #[test]
+fn a_tarball_that_comes_back_takes_no_recorded_execute_bit_away() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let set_mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (case, dir, kind) in stores() {
+        let store = open(&dir, kind);
+        let entry = store
+            .ingest_tarball(&INTEGRITY, |staging, _| fill(staging))
+            .unwrap();
+        store.file_new_records().unwrap();
+        let file = entry.path().join("lib/index.js");
+        for (mode, unpack) in [(0o755, &not_cached as UnpackTarball<'_>), (0o644, &cached)] {
+            set_mode(&file, mode);
+            open(&dir, kind)
+                .check_entry(&INTEGRITY, kind, &used_now(), unpack)
+                .unwrap();
+            let now = fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(now & 0o111, 0o111, "{case}, tool set {mode:o}");
+        }
+        assert!(open(&dir, kind).logged_repairs().is_empty(), "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_changed_mode_does_not_hide_changed_contents() {
     use std::os::unix::fs::PermissionsExt as _;
 

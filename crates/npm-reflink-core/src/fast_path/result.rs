@@ -209,6 +209,8 @@ pub struct FastPathResult {
     pub diff: Option<ResultDiff>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) bundle_flags: BTreeMap<String, DepFlags>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) flags_outside_bundles: BTreeMap<String, DepFlags>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -288,6 +290,7 @@ impl FastPathResult {
             post_resolve: false,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
+            flags_outside_bundles: plan.recomputed.changed_outside_bundles.clone(),
             skipped: None,
             reads_bundles: false,
         }
@@ -344,6 +347,7 @@ impl FastPathResult {
             post_resolve: false,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
+            flags_outside_bundles: plan.recomputed.changed_outside_bundles.clone(),
             skipped: None,
             reads_bundles: false,
         }
@@ -394,6 +398,7 @@ impl FastPathResult {
             post_resolve: false,
             diff: None,
             bundle_flags: BTreeMap::new(),
+            flags_outside_bundles: BTreeMap::new(),
             skipped: None,
             reads_bundles: false,
         }

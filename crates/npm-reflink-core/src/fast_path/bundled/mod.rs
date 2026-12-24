@@ -56,7 +56,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     if bundler_dirs.is_empty() {
         return Ok(None);
     }
-    let (synthesized, missing) = match synthesize_omitted_bundles(
+    let (synthesized, unpacked, missing) = match synthesize_omitted_bundles(
         plan,
         lockfile_raw,
         &bundler_dirs,
@@ -67,8 +67,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         Synthesis::Fallback(reason) => return Ok(Some(reason)),
         Synthesis::Lockfile {
             raw,
+            unpacked,
             missing_from_bundles,
-        } => (raw, missing_from_bundles),
+        } => (raw, unpacked, missing_from_bundles),
     };
     let skipped = plan.skipped_while_unpacking(config);
     let replanned = match evaluate_lockfile_raw(
@@ -82,6 +83,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         opts.home.as_deref(),
         &opts.integrity_dirs(),
         skipped.as_ref(),
+        &unpacked,
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {
@@ -98,7 +100,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         .map(|(idx, node)| (node.path.clone(), idx))
         .collect();
     let mut bundled: Vec<PlannedNode> = Vec::new();
-    plan.recomputed.flags.extend(replanned.recomputed.flags);
+    plan.recomputed.add_bundled(replanned.recomputed);
     for node in replanned.nodes {
         if let Some(existing) = index
             .get(&node.path)
@@ -119,10 +121,10 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     let (missing, installed): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.nodes)
         .into_iter()
         .partition(|node| missing.contains(&node.path) && !node.has_bundle_dependencies);
+    let missing: Vec<String> = missing.into_iter().map(|node| node.path).collect();
     plan.nodes = installed;
-    plan.skipped_parent_dirs
-        .extend(missing.iter().map(|node| node.path.clone()));
-    plan.missing_from_bundles = missing;
+    plan.skipped_parent_dirs.extend(missing.iter().cloned());
+    plan.missing_from_bundles.extend(missing);
     plan.nodes.extend(bundled);
     plan.nodes.sort_by(|a, b| {
         node_modules_depth(&a.path)

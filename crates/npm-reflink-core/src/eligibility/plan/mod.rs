@@ -43,7 +43,7 @@ impl Eligibility {
             &mut FirstReason,
             &mut NoLookup,
             false,
-            None,
+            KnownPackages::default(),
         ) {
             Ok(plan) => Self::Eligible(Box::new(plan)),
             Err(reason) => Self::Ineligible(reason),
@@ -106,7 +106,7 @@ pub struct Plan {
     #[serde(skip)]
     pub skipped_parent_dirs: BTreeSet<String>,
     #[serde(skip)]
-    pub missing_from_bundles: Vec<PlannedNode>,
+    pub missing_from_bundles: BTreeSet<String>,
     #[serde(skip)]
     pub skipped_bundlers: BTreeSet<String>,
     #[serde(skip)]

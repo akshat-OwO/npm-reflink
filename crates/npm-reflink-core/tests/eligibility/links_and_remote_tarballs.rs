@@ -410,3 +410,102 @@ fn a_bundled_link_to_a_skipped_package_goes_to_npm_that_loses_the_package() {
         }
     }
 }
+
+#[test]
+fn npm_before_11_3_does_not_list_the_package_a_skipped_one_links_to() {
+    let dir = TempDir::new().unwrap();
+    let root = json!({
+        "name": "root", "version": "1.0.0",
+        "dependencies": {"kept": "1.0.0"},
+    });
+    let kept = json!({"dependencies": {"looped": "1.0.0"}});
+    let looped = json!({
+        "dependencies": {"inside": "1.0.0"}, "optionalDependencies": {"skipped": "1.0.0"},
+    });
+    let skipped = json!({
+        "optional": true, "os": ["darwin"], "dependencies": {"looped": "1.0.0"},
+    });
+    let lockfile = json!({
+        "lockfileVersion": 3, "name": "root", "version": "1.0.0", "requires": true,
+        "packages": {
+            "": root,
+            "node_modules/kept": reg_entry_extra("kept", "1.0.0", kept),
+            "node_modules/looped": reg_entry_extra("looped", "1.0.0", looped),
+            "node_modules/looped/node_modules/inside":
+                reg_entry("inside", "1.0.0"),
+            "node_modules/looped/node_modules/skipped":
+                reg_entry_extra("skipped", "1.0.0", skipped),
+            "node_modules/looped/node_modules/skipped/node_modules/looped":
+                {"resolved": "node_modules/looped", "link": true},
+        },
+    });
+    write_json(&dir.path().join("package.json"), &root);
+    write_json(&dir.path().join("package-lock.json"), &lockfile);
+    let manifests = ProjectManifests::load_from_dir(dir.path()).unwrap();
+    let installed = [
+        "node_modules/kept",
+        "node_modules/looped",
+        "node_modules/looped/node_modules/inside",
+    ];
+    for (npm, listed) in [
+        ("10.9.11", &installed[..1]),
+        ("11.2.0", &installed[..1]),
+        ("11.3.0", &installed[..]),
+        ("11.6.1", &installed[..]),
+    ] {
+        let decision = eval_with_npm(dir.path(), npm, &["ci"]);
+        let planned = planned_paths(&decision);
+        assert!(
+            planned.iter().eq(installed.iter()),
+            "npm {npm}: {planned:?}"
+        );
+        let Eligibility::Eligible(plan) = decision else {
+            unreachable!()
+        };
+        let raw = lockfile.to_string();
+        let hidden = j(&format_hidden_lockfile(&raw, &plan, &manifests).unwrap());
+        let found = hidden["packages"].as_object().unwrap().keys();
+        assert!(found.eq(listed.iter()), "npm {npm}: {hidden}");
+    }
+}
+
+#[test]
+fn a_link_back_to_a_package_does_not_keep_it_installed() {
+    let dir = TempDir::new().unwrap();
+    let root = json!({
+        "name": "root", "version": "1.0.0",
+        "dependencies": {"kept": "1.0.0"}, "optionalDependencies": {"skipped": "1.0.0"},
+    });
+    let skipped = json!({
+        "optional": true, "os": ["darwin"], "dependencies": {"looped": "1.0.0"},
+    });
+    let skipped = reg_entry_extra("skipped", "1.0.0", skipped);
+    let looped = json!({
+        "optional": true, "dependencies": {"inside": "1.0.0"},
+        "optionalDependencies": {"skipped": "1.0.0"},
+    });
+    let optional = json!({"optional": true});
+    let lockfile = json!({
+        "lockfileVersion": 3, "name": "root", "version": "1.0.0", "requires": true,
+        "packages": {
+            "": root,
+            "node_modules/kept": reg_entry("kept", "1.0.0"),
+            "node_modules/looped": reg_entry_extra("looped", "1.0.0", looped),
+            "node_modules/looped/node_modules/inside":
+                reg_entry_extra("inside", "1.0.0", optional),
+            "node_modules/looped/node_modules/skipped": skipped,
+            "node_modules/looped/node_modules/skipped/node_modules/looped":
+                {"resolved": "node_modules/looped", "link": true},
+            "node_modules/skipped": skipped,
+        },
+    });
+    write_json(&dir.path().join("package.json"), &root);
+    write_json(&dir.path().join("package-lock.json"), &lockfile);
+    for npm in ["10.9.11", "11.6.1", "11.6.2", "11.21.3", "12.2.3"] {
+        let planned = planned_paths(&eval_with_npm(dir.path(), npm, &["ci"]));
+        assert!(
+            planned.iter().eq(["node_modules/kept"].iter()),
+            "npm {npm}: {planned:?}"
+        );
+    }
+}

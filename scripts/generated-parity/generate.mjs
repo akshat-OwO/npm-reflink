@@ -358,6 +358,30 @@ function makeSteps(random, files, world) {
   return steps;
 }
 
+/**
+ * Gives a workspace a peer and the package that needs it. npm nests a dependency in the peer, because the root
+ * project has another version. npm 11.6.1 and 11.6.2 then mark the peer or not, depending on the order in the
+ * workspace's package.json. The lockfile's sorted order gives another result only when the peer comes first
+ * here and last there, so that is the usual case. The names are new to the project, because any other package
+ * that needs the peer hides the difference.
+ */
+function addNestedPeer(random, files, packages) {
+  const workspaces = Object.keys(files).filter((file) => file !== ROOT);
+  const unused = NAMES.filter((name) => !packages[name]);
+  if (workspaces.length === 0 || unused.length < 3 || !random.chance(40)) return false;
+  const [nested, ...pair] = random.sample(unused, 3);
+  const usual = random.chance(75);
+  const [needsPeer, peer] = usual ? pair.sort((a, b) => a.localeCompare(b, 'en')) : pair;
+  packages[nested] = { '1.0.0': {}, '2.0.0': {} };
+  packages[peer] = { '1.0.0': { dependencies: { [nested]: '1.0.0' } } };
+  packages[needsPeer] = { '1.0.0': { peerDependencies: { [peer]: '*' } } };
+  (files[ROOT].dependencies ??= {})[nested] = '2.0.0';
+  const manifest = files[random.pick(workspaces)];
+  const section = random.weighted([[60, 'dependencies'], [10, 'devDependencies'], [30, 'optionalDependencies']]);
+  for (const name of usual ? [peer, needsPeer] : random.sample(pair, 2)) (manifest[section] ??= {})[name] = '1.0.0';
+  return true;
+}
+
 export function generateCase(seed) {
   const random = new Random(seed);
   const npmrc = {};
@@ -366,6 +390,9 @@ export function generateCase(seed) {
   const publicTarballs = random.chance(15);
   const world = makePackages(random);
   const files = makeFiles(random, world);
+  // Random numbers of its own, so that a project without the peer stays the same.
+  const hasNestedPeer = addNestedPeer(new Random(`${seed}:nested-peer`), files, world.packages);
   const steps = makeSteps(random, files, world);
+  if (hasNestedPeer) steps.splice(1, 0, { edits: [], run: ['install', ...steps[0].run.slice(1)] });
   return { seed: String(seed), npmrc, publicTarballs, packages: world.packages, files, steps };
 }
