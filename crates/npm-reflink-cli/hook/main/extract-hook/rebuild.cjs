@@ -31,6 +31,7 @@ function patchArboristRebuild(x) {
   if (typeof originalRebuild !== 'function' || originalRebuild.npmReflinkRebuildHook) {
     return;
   }
+  const savesDuringReify = saveBuildsDuringReify(x, proto);
   let gate;
   let normalizeBin;
   const ctx = {
@@ -119,17 +120,57 @@ function patchArboristRebuild(x) {
       }
     };
     x.activeBuild = session;
+    x.buildSessions.push(session);
     try {
       await quietly('restore', () => session.serve());
       const result = await originalRebuild.call(this, args);
-      await quietly('save', () => session.save());
+      x.buildsRead = quietly('save', () => session.save());
       session.checkHits();
       return result;
     } finally {
       x.activeBuild = null;
-      session.report();
+      if (!savesDuringReify) {
+        await buildsPublished(x);
+      }
     }
   };
   wrappedRebuild.npmReflinkRebuildHook = true;
   proto.rebuild = wrappedRebuild;
+}
+
+async function buildsPublished(x) {
+  await x.buildsRead;
+  for (const session of x.buildSessions.splice(0)) {
+    await session.published();
+    session.report();
+  }
+}
+
+function saveBuildsDuringReify(x, proto) {
+  const undoBuild = Symbol.for('rollbackMoveBackRetiredUnchanged');
+  const removeTrash = Symbol.for('removeTrash');
+  const { reify, [undoBuild]: originalUndo, [removeTrash]: originalRemoveTrash } = proto;
+  if ([reify, originalUndo, originalRemoveTrash].some((method) => typeof method !== 'function')) {
+    return false;
+  }
+  proto[undoBuild] = async function npmReflinkUndoBuild(...args) {
+    await x.buildsRead;
+    return originalUndo.apply(this, args);
+  };
+  proto[removeTrash] = async function npmReflinkRemoveTrash(...args) {
+    const trash = this[Symbol.for('trashList')];
+    if (!(trash instanceof Set) || x.buildSessions.some((session) => session.overlaps(trash))) {
+      await x.buildsRead;
+    }
+    return originalRemoveTrash.apply(this, args);
+  };
+  proto.reify = async function npmReflinkSavingReify(...args) {
+    try {
+      return await reify.apply(this, args);
+    } finally {
+      await buildsPublished(x);
+    }
+  };
+  proto.reify.npmReflinkReifyHook = true;
+  return true;
 }
