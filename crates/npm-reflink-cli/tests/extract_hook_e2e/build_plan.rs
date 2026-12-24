@@ -1,3 +1,5 @@
+use npm_reflink_testing::TempDir;
+
 use super::*;
 
 #[test]
@@ -13,8 +15,8 @@ const crypto = require('node:crypto');
 const ROOT = path.join(require('node:os').tmpdir(), 'npm-reflink-no-such-project');
 const sri = (n) => 'sha512-' + Buffer.alloc(64, n).toString('base64');
 // A tree of Arborist-like nodes from `{ location: spec }`.
-function tree(spec) {
-  const root = { isRoot: true, isProjectRoot: true, path: ROOT, location: '', children: new Map(), package: {} };
+function tree(spec, where = ROOT) {
+  const root = { isRoot: true, isProjectRoot: true, path: where, location: '', children: new Map(), package: {} };
   root.root = root;
   const nodes = new Map([['', root]]);
   for (const loc of Object.keys(spec).sort((a, b) => a.length - b.length)) {
@@ -23,7 +25,7 @@ function tree(spec) {
     const name = loc.slice(loc.lastIndexOf('node_modules/') + 'node_modules/'.length);
     const deps = (names) => Object.fromEntries((names || []).map((n) => [n, '*']));
     const node = {
-      name, location: loc, path: path.join(ROOT, loc), parent, root, children: new Map(),
+      name, location: loc, path: path.join(where, loc), parent, root, children: new Map(),
       integrity: s.integrity, resolved: s.resolved, inBundle: Boolean(s.inBundle),
       isLink: Boolean(s.isLink), inert: Boolean(s.inert), optional: false, dev: false,
       peer: false, devOptional: false,
@@ -63,6 +65,25 @@ const base = {
   'node_modules/e': { integrity: sri(3) },
 };
 const [candidate] = plan(tree(base));
+const linking = (link, kept) => {
+  const where = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'linking-'));
+  for (const file of ['p/p.js', 'p/run.js', '.bin/x']) {
+    fs.mkdirSync(path.dirname(path.join(where, 'node_modules', file)), { recursive: true });
+    fs.writeFileSync(path.join(where, 'node_modules', file), '');
+  }
+  if (link) {
+    fs.symlinkSync(link, path.join(where, 'node_modules/.bin/run'));
+  }
+  const [found] = plan(
+    tree({
+      'node_modules/p': { ...base['node_modules/p'], deps: ['d', 'q'], bin: { p: 'p.js', run: 'run.js' } },
+      'node_modules/d': { integrity: sri(2), bin: { run: 'cli.js' } },
+      'node_modules/q': { integrity: sri(4), bin: { run: 'q.js', q: 'q.js' } },
+    }, where),
+    { kept },
+  );
+  return { bins: found.bins.map((file) => path.basename(file)), unlinked: found.key.unlinkedBins };
+};
 const out = {
   base: digest(base),
   key: candidate && candidate.key,
@@ -100,6 +121,10 @@ const out = {
   denied: digest(base, 'node_modules/p', { gate: () => false }),
   ignoreScripts: digest(base, 'node_modules/p', { options: { ignoreScripts: true } }),
   missingBin: digest({ ...base, 'node_modules/p': { ...base['node_modules/p'], bin: { p: 'cli.js' } } }),
+  commandOfSibling: linking(),
+  commandOfNewPackage: linking('../d/cli.js', ['node_modules/d', 'node_modules/q']),
+  commandKept: linking('../q/q.js', ['node_modules/q']),
+  commandLinkedBefore: linking('../p/run.js', ['node_modules/d', 'node_modules/q']),
   noScripts: plan(tree({ 'node_modules/e': { integrity: sri(3) } })).length,
   bundled: plan(tree({
     'node_modules/p': { integrity: sri(1), deps: ['b'], scripts: run },
@@ -127,8 +152,10 @@ const out = {
 process.stdout.write(JSON.stringify(out));
 "#;
     let hook = hook_bundle_path();
+    let tmp = TempDir::new().unwrap();
     let out = std::process::Command::new("node")
         .args(["-e", SCRIPT, hook])
+        .env("TMPDIR", tmp.path())
         .env_remove("NODE_OPTIONS")
         .env_remove("NPM_REFLINK_DEBUG")
         .output()
@@ -139,6 +166,26 @@ process.stdout.write(JSON.stringify(out));
         String::from_utf8_lossy(&out.stderr)
     );
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        r["commandOfSibling"],
+        json!({ "bins": ["p.js"], "unlinked": [":run.js"] }),
+        "npm gives `run` to `d`, which sorts first"
+    );
+    assert_eq!(
+        r["commandOfNewPackage"],
+        json!({ "bins": ["p.js", "run.js"], "unlinked": ["q:q.js"] }),
+        "npm takes `run` from `d`, which it keeps, but `d`'s file stays executable"
+    );
+    assert_eq!(
+        r["commandKept"],
+        json!({ "bins": ["p.js"], "unlinked": [":run.js"] }),
+        "npm takes `run` from `q` and gives it to `d`"
+    );
+    assert_eq!(
+        r["commandLinkedBefore"],
+        json!({ "bins": ["p.js"], "unlinked": [":run.js", "d:cli.js", "q:q.js"] }),
+        "npm changes no file behind a link that is right already"
+    );
     let base = "bd45670e45bf859d877a1899c1bc509098daaeaf2d1382adddc0ce81bf834004";
     assert_eq!(r["base"], base, "{r}");
     assert_eq!(r["candidates"], json!(["node_modules/p"]));

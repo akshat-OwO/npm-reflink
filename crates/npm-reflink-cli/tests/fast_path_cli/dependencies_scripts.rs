@@ -36,12 +36,50 @@ fn dependencies_scripts_run_when_this_npm_counts_a_change() {
             ] {
                 let expected = counts.map(|count| count && runs);
                 assert_eq!(
-                    runs_on_ci_and_install(npm, field, entry, scripts, &[*omit, flag]),
+                    runs_on_ci_and_install(npm, field, entry, scripts, &[*omit, flag], |_| {}),
                     expected,
                     "npm {npm}, {field}, {scripts} {flag:?}"
                 );
             }
         }
+    }
+}
+
+#[test]
+fn dependencies_scripts_run_when_npm_misses_a_command_of_a_listed_package() {
+    let left_out = |bin: serde_json::Value| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": "https://registry.npmjs.org/left-out/-/left-out-1.0.0.tgz",
+            "integrity": "sha512-AAAA",
+            "optional": true,
+            "os": ["npm-reflink-nowhere"],
+            "bin": bin,
+        })
+    };
+    for (bin, runs) in [
+        (serde_json::json!({"left-out": "cli.js"}), true),
+        (serde_json::json!({}), false),
+    ] {
+        let entry = left_out(bin);
+        let list_as_npm_does = |project: &Path| {
+            let hidden = project.join("node_modules/.package-lock.json");
+            let mut lockfile: serde_json::Value =
+                serde_json::from_slice(&fs::read(&hidden).unwrap()).unwrap();
+            let mut listed = entry.clone();
+            listed["ideallyInert"] = true.into();
+            lockfile["packages"] = serde_json::json!({ "node_modules/left-out": listed });
+            write_json_file(&hidden, &lockfile);
+        };
+        let [_, on_install] = runs_on_ci_and_install(
+            "11.6.1",
+            "optionalDependencies",
+            &entry,
+            r#"{"dependencies":"true"}"#,
+            &[],
+            list_as_npm_does,
+        );
+        assert_eq!(on_install, runs, "{entry}");
     }
 }
 
@@ -51,6 +89,7 @@ fn runs_on_ci_and_install(
     entry: &serde_json::Value,
     scripts: &str,
     flags: &[Option<&str>],
+    before_install: impl Fn(&Path),
 ) -> [bool; 2] {
     let dirs: [TempDir; 5] = std::array::from_fn(|_| TempDir::new().unwrap());
     let [project, home, install, store, cache] = dirs.each_ref().map(TempDir::path);
@@ -76,6 +115,9 @@ fn runs_on_ci_and_install(
     write_json_file(&project.join("package.json"), &root);
 
     ["ci", "install"].map(|command| {
+        if command == "install" {
+            before_install(project);
+        }
         let argv: Vec<&str> = [command, "--no-audit"]
             .into_iter()
             .chain(flags.iter().flatten().copied())

@@ -16,7 +16,7 @@ Every request carries an `id`, which the response echoes. Any failure answers `{
 Any response can also carry these fields:
 
 - `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size","project":"/abs"}]`, on the first response only, lists the damaged Store Entries the Entry Checks after earlier installs set aside. `project` is where the install that used the entry ran. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry and project, or a single one for more than three.
-- `"checksEntries":true` says the worker used Store Entries. It starts `check-entries` for them after stdin closes, so the hook doesn't kill it when npm exits.
+- `"checksEntries":true` says the worker used or added Store Entries. It starts `check-entries` for them after stdin closes, so the hook doesn't kill it when npm exits.
 
 `umask` is npm's `umask` config (pacote's `opts.umask`): a non-negative integer that defaults to `0` when absent. Only its permission bits (`& 0o777`) count, because pacote applies it as `mode & ~umask`.
 
@@ -88,7 +88,7 @@ It adds the tarball npm packed and extracted for a Git dependency to the Package
 
 ### `build-extract`
 
-`{"id":8,"op":"build-extract","key":{…},"dest":"/abs","dependencies":[{"name":"a","dir":"/abs","integrity":"sha512-…"}],"umask":0}` → `{"id":8,"ok":true,"hit":true}` or `{"id":8,"ok":true,"hit":false,"reason":"not-recorded"}`.
+`{"id":8,"op":"build-extract","key":{…},"dest":"/abs","linkedBins":["cli.js"],"dependencies":[{"name":"a","dir":"/abs","integrity":"sha512-…"}],"umask":0}` → `{"id":8,"ok":true,"hit":true}` or `{"id":8,"ok":true,"hit":false,"reason":"not-recorded"}`.
 
 It replaces the package folder `dest` with the Built Store Entry for `key`, keeping `dest/node_modules`. `key` is a `BuildKeyInputs` (`npm_reflink_core::build_cache`, camelCase fields).
 
@@ -96,6 +96,7 @@ It replaces the package folder `dest` with the Built Store Entry for `key`, keep
 - Before it renames anything, it writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`: the identities of `dest` and of the staging directory. Only then does it write the final response. A rename keeps a directory's identity, so after the swap `dest` has the staging identity. That is how the hook tells this request's restore apart from another install's tree at `dest`.
 - If writing the `staged` line fails, the request fails before it changes `dest`.
 - `dependencies` lists the installed direct dependencies that run no scripts. For a bundled one, `integrity` is the bundler's and `bundlePath` is the folder inside the bundler's tarball. `bins` lists the bin targets that npm links. `kept` is `true` when the install kept the dependency from an existing `node_modules` instead of extracting it. `keptDependencies` optionally lists kept transitive dependencies that run no scripts. When any dependency with `kept: true` lacks a Store Entry or differs from its Store Entry in paths, symlink targets, execute bits, or contents, it answers `"reason":"dependency-changed"` before it changes `dest`. When the entry records a hardlink to a file of one of them, the restored file is linked to that dependency's file again. If the file is missing, or its size or execute bit differs, it answers `"reason":"no-link-target"` before it changes `dest`.
+- `linkedBins` lists the package's own bin targets that npm links, relative to `dest`. If the entry holds one of them without the execute bit, it answers `"reason":"command-not-executable"` before it changes `dest`. `key.package.unlinkedBins` names the targets of the package (`:<target>`) and of its direct dependencies (`<name>:<target>`) that npm leaves without the bit, because another package has the command's name.
 - An entry saved by v0.6.0 or earlier has no such record. On its first use the worker compares it with the dependencies. If the entry holds a copy of one of their files that the package didn't publish, a hardlink was lost, and the answer is `"reason":"lost-link"`, and an empty note under a third key keeps that answer. Otherwise it is saved again under the new key, with hardlinks to the same files. So each entry is compared once.
 - On a platform without stable identities, it touches nothing and answers `"reason":"no-identity"`.
 
@@ -153,6 +154,8 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 - The file's first line is a JSON array of installs: the project, npm's `_cacache` directory, npm's process id and PID namespace, when the install started and finished, and since when its check is owed. The other lines list the Store Entries they used, one `<index of the install> <directory under v2> <sha512 sri> [<sha1 sri>]` each. The SHA-1 is the lockfile's, under which npm's cache may hold the tarball.
 - The command takes `<store>/v2/check.lock`, or exits if another process holds it. The holder waits until each listed npm has exited, for up to an hour, and the store is quiet. It merges all files into `merged`, renames that to `checking` while it works, and deletes it afterwards.
 - Before it checks anything, it files the records in `<store>/v2/new-records` in `<store>/v2/records`. It moves the file to `v2/records/filing` first, so installs can start a new one. A record that was cut off is skipped.
+- Once no install has used the store for 60 seconds, it syncs the filesystem of the store if `<store>/v2/sync` holds a mark of this boot, `boot-<boot id>`. It renames the mark to `boot-<boot id>.syncing`, makes sure that no install holds the Store Lock, lists the entries, syncs, writes `confirmed` and deletes the mark.
+- `<store>/v2/sync/confirmed` has one line per entry: `<directory under v2> <sha512 sri> <inode> <creation time in ns>`. Its last line is `blake3-` and the checksum of the lines above. While a mark of another boot is left, `vouched-<boot id>` lists the entries added or confirmed since the reboot in the same form, without a checksum.
 - If one of the install's entries was repaired since the install started, the check drops every Built Store Entry.
 
 What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notices` with the project. The next install that opens the store takes the notices and prints them. Both files hold one JSON object per line.
@@ -180,7 +183,9 @@ These environment variables exist for tests. Only debug builds read them. Releas
 | `NPM_REFLINK_TEST_FAULT` | every command | Injects faults at named steps. See [Fault points](#fault-points). |
 | `NPM_REFLINK_TEST_BUILD_STALL` | `worker` (`build-extract`, `build-ingest`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped` for a restore, and `reading-project` or `project-read` for a save, before it reads the project and after its `projectIsRead` line. When the request reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
 | `NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK` | `fast-path`, `worker` | When set, the process waits for its `check-entries` process, which then waits neither for npm nor for a quiet store. |
-| `NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS` | `check-entries` | How long the store must have been unused before the check starts, instead of 5,000 ms. With `0` it doesn't wait for npm either. |
+| `NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS` | `check-entries` | How long the store must have been unused before the check starts, instead of 5,000 ms, and before the sync, instead of 60,000 ms. With `0` it doesn't wait for npm either. |
+| `NPM_REFLINK_TEST_BOOT_ID` | every command that uses the store | Replaces the boot id. The store then counts as one that can tell a reboot, whatever filesystem it is on. |
+| `NPM_REFLINK_TEST_SKIP_SYNC` | `check-entries` | When set, writes the confirmed list without syncing the disk. |
 
 The `fast-path` delays let a test hold a session at one step past the hook's timeout. Each delay that applies is logged on stderr as `[npm-reflink] test delay: <var>=<ms>`, so a test can check that it held the session.
 

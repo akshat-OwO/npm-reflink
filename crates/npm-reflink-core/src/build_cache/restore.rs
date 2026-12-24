@@ -14,6 +14,7 @@ pub enum BuildExtractOutcome {
     LostLink,
     NoLinkTarget,
     DependencyChanged,
+    CommandNotExecutable,
 }
 
 impl BuildExtractOutcome {
@@ -26,6 +27,7 @@ impl BuildExtractOutcome {
             Self::LostLink => "lost-link",
             Self::NoLinkTarget => "no-link-target",
             Self::DependencyChanged => "dependency-changed",
+            Self::CommandNotExecutable => "command-not-executable",
         }
     }
 }
@@ -72,6 +74,7 @@ pub struct BuildRestore<'a> {
     pub key: &'a PreparedBuildKey,
     pub dependencies: &'a [InstalledDependency],
     pub kept_dependencies: &'a [InstalledDependency],
+    pub linked_bins: &'a [String],
     pub dest: &'a Path,
     pub staging: &'a Path,
     pub npm_umask: Umask,
@@ -87,6 +90,7 @@ pub fn extract_built(
         key,
         dependencies,
         kept_dependencies,
+        linked_bins,
         dest,
         staging,
         npm_umask,
@@ -143,6 +147,18 @@ pub fn extract_built(
         }
         None => None,
     };
+    let source_of = |bin: &String| {
+        links
+            .as_ref()
+            .and_then(|links| links.source(Path::new(bin)))
+            .map_or_else(|| entry.path().join(bin), Path::to_path_buf)
+    };
+    if linked_bins
+        .iter()
+        .any(|bin| lacks_execute_bit(&source_of(bin)))
+    {
+        return Ok(BuildExtractOutcome::CommandNotExecutable);
+    }
 
     if fs::symlink_metadata(staging).is_ok() {
         return Err(BuildCacheError::Io {
@@ -217,4 +233,16 @@ pub fn extract_built(
 
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+#[cfg(unix)]
+fn lacks_execute_bit(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o100 == 0)
+}
+
+#[cfg(not(unix))]
+fn lacks_execute_bit(_path: &Path) -> bool {
+    false
 }

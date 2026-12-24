@@ -32,12 +32,17 @@ pub(super) fn build_extract(
             return error_response(id.clone(), &msg);
         }
     };
-    let (dependencies, kept_dependencies) = match (
+    let (linked_bins, dependencies, kept_dependencies) = match (
+        parse_string_list(request, "linkedBins"),
         parse_dependencies(request, "dependencies"),
         parse_dependencies(request, "keptDependencies"),
     ) {
-        (Ok(dependencies), Ok(kept_dependencies)) => (dependencies, kept_dependencies),
-        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+        (Ok(linked_bins), Ok(dependencies), Ok(kept_dependencies)) => {
+            (linked_bins, dependencies, kept_dependencies)
+        }
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
     };
     let tag = format!("{}-b{}", std::process::id(), id_tag(id));
     let Some(staging) = build_staging_path(&dest, &tag) else {
@@ -58,6 +63,7 @@ pub(super) fn build_extract(
             key: &prepared,
             dependencies: &dependencies,
             kept_dependencies: &kept_dependencies,
+            linked_bins: &linked_bins,
             dest: &dest,
             staging: &staging,
             npm_umask,

@@ -71,6 +71,7 @@ pub fn plan_build_candidates(
                 dev: node.dev,
                 peer: node.peer,
                 dev_optional: node.dev_optional && !node.dev && !node.optional,
+                unlinked_bins: unlinked_bins(plan, node, &direct, &nodes, planned_bins),
                 subtree,
             },
             node_modules: nested_node_modules(location, plan, planned_bins),
@@ -102,6 +103,30 @@ fn linked_bins(location: &str, planned_bins: &[PlannedBinLink]) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+fn unlinked_bins(
+    plan: &Plan,
+    node: &PlannedNode,
+    direct: &[(&str, &str)],
+    nodes: &BTreeMap<&str, &PlannedNode>,
+    planned_bins: &[PlannedBinLink],
+) -> Vec<String> {
+    let of = |node: &PlannedNode, owner: &str| {
+        let linked = linked_bins(&node.path, planned_bins);
+        plan.linked_bins(node)
+            .values()
+            .filter(|target| !linked.contains(target))
+            .map(|target| format!("{owner}:{target}"))
+            .collect::<BTreeSet<_>>()
+    };
+    let mut unlinked = of(node, "");
+    for (name, target) in direct {
+        if let Some(dependency) = nodes.get(target) {
+            unlinked.extend(of(dependency, name));
+        }
+    }
+    unlinked.into_iter().collect()
 }
 
 fn published_in<'n>(

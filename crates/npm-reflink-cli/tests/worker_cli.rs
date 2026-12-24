@@ -136,6 +136,13 @@ fn assert_store_published(store: &Path) {
     }
 }
 
+fn without_check_flag(mut response: Value) -> Value {
+    if let Some(fields) = response.as_object_mut() {
+        fields.remove("checksEntries");
+    }
+    response
+}
+
 #[test]
 fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() {
     let tmp = npm_reflink_testing::TempDir::new().unwrap();
@@ -174,16 +181,19 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
     let responses = worker.recv(requests.len());
 
     assert_eq!(
-        responses["1"],
+        without_check_flag(responses["1"].clone()),
         json!({"id": 1, "ok": true, "hit": true, "source": "cacache", "mutable": false})
     );
     assert_eq!(
-        responses["2"],
+        without_check_flag(responses["2"].clone()),
         json!({"id": 2, "ok": true, "hit": false, "reason": "not-cached"})
     );
-    assert_eq!(responses["3"], json!({"id": 3, "ok": true}));
     assert_eq!(
-        responses["4"],
+        without_check_flag(responses["3"].clone()),
+        json!({"id": 3, "ok": true})
+    );
+    assert_eq!(
+        without_check_flag(responses["4"].clone()),
         json!({"id": 4, "ok": true, "hit": true, "source": "cacache", "mutable": true}),
         "an install script makes the package mutable even when the hook says otherwise"
     );
@@ -217,7 +227,7 @@ fn worker_extracts_from_cacache_and_store_into_missing_empty_and_nested_dests() 
     let resp = worker
         .call(&json!({"id": 7, "op": "extract", "integrity": plain.to_sri(), "dest": occupied}));
     assert_eq!(
-        resp,
+        without_check_flag(resp),
         json!({"id": 7, "ok": true, "hit": false, "reason": "dest-occupied"})
     );
     assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
@@ -284,19 +294,26 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
 
     let resp = worker.call(&json!({"id": "a", "op": "ingest", "integrity": bridged.to_sri(), "src": tmp.path().join("unused")}));
     assert_eq!(
-        resp,
+        resp["checksEntries"], true,
+        "it added a Store Entry: {resp}"
+    );
+    assert_eq!(
+        without_check_flag(resp),
         json!({"id": "a", "ok": true, "ingested": "cacache"}),
         "the cached tarball wins over src"
     );
 
     let resp =
         worker.call(&json!({"id": "a2", "op": "ingest-cached", "integrity": bridged.to_sri()}));
-    assert_eq!(resp, json!({"id": "a2", "ok": true, "ingested": "present"}));
+    assert_eq!(
+        without_check_flag(resp),
+        json!({"id": "a2", "ok": true, "ingested": "present"})
+    );
     let resp = worker.call(
         &json!({"id": "a3", "op": "ingest-cached", "integrity": missing.to_sri(), "src": src}),
     );
     assert_eq!(
-        resp,
+        without_check_flag(resp),
         json!({"id": "a3", "ok": true, "ingested": "not-cached"})
     );
     let resp =
@@ -317,15 +334,21 @@ fn worker_ingests_extracted_packages_and_serves_them_afterwards() {
 
     let resp =
         worker.call(&json!({"id": "b", "op": "ingest", "integrity": copied.to_sri(), "src": src}));
-    assert_eq!(resp, json!({"id": "b", "ok": true, "ingested": "copied"}));
+    assert_eq!(
+        without_check_flag(resp),
+        json!({"id": "b", "ok": true, "ingested": "copied"})
+    );
     let resp =
         worker.call(&json!({"id": "c", "op": "ingest", "integrity": copied.to_sri(), "src": src}));
-    assert_eq!(resp, json!({"id": "c", "ok": true, "ingested": "present"}));
+    assert_eq!(
+        without_check_flag(resp),
+        json!({"id": "c", "ok": true, "ingested": "present"})
+    );
 
     let resp = worker
         .call(&json!({"id": "d", "op": "ingest", "integrity": nested.to_sri(), "src": nested_src}));
     assert_eq!(
-        resp,
+        without_check_flag(resp),
         json!({"id": "d", "ok": true, "ingested": "skipped-nested-node-modules"})
     );
 
@@ -357,7 +380,18 @@ fn worker_serves_a_read_only_store() {
     assert_eq!(resp["ok"], true, "{resp}");
     worker.finish();
 
-    let set_mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    let sync_dir = store.join("v2/sync");
+    for file in fs::read_dir(&sync_dir).unwrap() {
+        fs::remove_file(file.unwrap().path()).unwrap();
+    }
+    fs::write(sync_dir.join("boot-that-lost-power"), "").unwrap();
+
+    let set_mode = |mode| {
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let sync_mode = if mode == 0o755 { 0o755 } else { 0o555 };
+        fs::set_permissions(&sync_dir, fs::Permissions::from_mode(sync_mode)).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    };
     set_mode(0o555);
     if fs::write(store.join("probe"), b"").is_ok() {
         set_mode(0o755);

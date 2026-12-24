@@ -43,14 +43,13 @@ function patchBinLinksFixBin(x) {
         }
         if (st && st.isFile() && st.nlink > 1) {
           const mode = st.mode & 0o777;
-          const execMode = 0o777 & ~process.umask();
           const storeFile =
             (mode === 0o444 || mode === 0o555) &&
             (inStoreDest || resolved.split(path.sep).includes('node_modules'));
           if (storeFile && mode === 0o555 && !hasWindowsHashbang(fs, resolved)) {
             return Promise.resolve();
           }
-          if (storeFile || (inStoreDest && (mode & execMode) !== execMode)) {
+          if (storeFile) {
             const dir = path.dirname(resolved);
             let tmp = null;
             let dstFd = null;

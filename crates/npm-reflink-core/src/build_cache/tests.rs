@@ -49,6 +49,7 @@ fn inputs() -> BuildKeyInputs {
             dev: false,
             peer: false,
             dev_optional: false,
+            unlinked_bins: Vec::new(),
             subtree: "a".repeat(64),
         },
         toolchain: Toolchain {
@@ -98,6 +99,9 @@ fn every_input_changes_the_key() {
     push("dev", &|i| i.package.dev = true);
     push("peer", &|i| i.package.peer = true);
     push("devOptional", &|i| i.package.dev_optional = true);
+    push("a command npm doesn't link", &|i| {
+        i.package.unlinked_bins = vec![":bin/run.js".to_owned()]
+    });
     push("npm", &|i| i.toolchain.npm_version = "11.6.3".to_owned());
     push("node patch", &|i| {
         i.toolchain.node_version = "22.11.1".to_owned()
@@ -287,6 +291,8 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),
+        listed_skips: Default::default(),
+        marks_bundled_skips: false,
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
@@ -574,13 +580,30 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
         },
         ..node("node_modules/bundler/node_modules/inner", sri(7))
     };
+    let with_bins = |node: PlannedNode, bins: &[(&str, &str)]| PlannedNode {
+        bins: bins
+            .iter()
+            .map(|&(name, target)| (name.to_owned(), target.to_owned()))
+            .collect(),
+        ..node
+    };
     let plan = plan(vec![
         node("node_modules/bundler", sri(7)),
         bundled,
         node("node_modules/bundler/node_modules/placed", sri(8)),
-        node("node_modules/built", sri(1)),
+        with_bins(
+            node("node_modules/built", sri(1)),
+            &[("taken", "bin/run.js")],
+        ),
         node("node_modules/built/node_modules/nested", sri(2)),
-        node("node_modules/hoisted", sri(3)),
+        with_bins(
+            node("node_modules/hoisted", sri(3)),
+            &[
+                ("hoisted", "cli.js"),
+                ("alias", "cli.js"),
+                ("other", "other.js"),
+            ],
+        ),
         node("node_modules/scripted", sri(5)),
         node("node_modules/transitive", sri(6)),
     ]);
@@ -643,6 +666,12 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
             ..dependency("inner", "node_modules/bundler/node_modules/inner", sri(7))
         }]
     );
+    assert_eq!(
+        candidates[0].key.unlinked_bins,
+        [":bin/run.js", "hoisted:other.js"],
+        "files npm leaves without the execute bit, as another package has their command"
+    );
+    assert!(candidates[1].key.unlinked_bins.is_empty());
 }
 
 #[test]

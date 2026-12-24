@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Instant, SystemTime},
 };
 
@@ -28,7 +28,7 @@ use crate::{
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, NoopTree,
         en_locale_cmp, format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
-        noop_tree_state, rewrite_hidden_lockfile_format,
+        keep_listed_skips, noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -282,10 +282,10 @@ pub(crate) fn link_noop_bins(
     Ok(())
 }
 
-fn restore_skipped_parent_dirs(cwd: &Path, plan: &Plan, umask: Umask) -> Result<(), FastPathError> {
+fn create_missing_dirs(cwd: &Path, dirs: &[PathBuf], umask: Umask) -> Result<(), FastPathError> {
     let mut created = CreatedDirs::kept();
-    for dir in &plan.skipped_parent_dirs {
-        created.ensure(&cwd.join(dir), umask)?;
+    for dir in dirs {
+        created.ensure(dir, umask)?;
     }
     if created.dirs.is_empty() {
         return Ok(());
@@ -310,10 +310,13 @@ fn hidden_lockfile_save(
     let unchanged = tree
         .reread_at
         .map_or(HiddenLockfileSave::Keep, HiddenLockfileSave::MarkRead);
-    let text_current = (!plan.has_unnormalized_bins || plan.nodes.is_empty())
+    let text_current = !tree.skip_entries.change()
+        && (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
         && match tree.entries {
-            HiddenEntries::Current => post_resolve || plan.recomputed.is_empty(),
+            HiddenEntries::Current => {
+                post_resolve || plan.recomputed.is_empty() || plan.recomputed.is_in_hidden_lockfile
+            }
             HiddenEntries::FlagsBuiltGyp => post_resolve,
             HiddenEntries::Stale => false,
         }
@@ -328,6 +331,8 @@ fn hidden_lockfile_save(
         HiddenBinMode::PreserveRaw,
     )?;
     let current = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
+    let saved = (current.as_deref().unwrap_or_default(), lockfile_raw);
+    let expected = keep_listed_skips(expected, saved, tree.skip_entries, plan, manifests)?;
     Ok(if current.as_deref() == Some(expected.as_str()) {
         unchanged
     } else {
@@ -363,6 +368,15 @@ pub(crate) fn publish_noop(
 ) -> Result<bool, FastPathError> {
     let cwd = opts.cwd.as_path();
     let umask = materializer.umask();
+    res.added = tree.counted_as_added;
+    res.changed = tree.counted_as_changed;
+    let missing_dirs: Vec<PathBuf> = plan
+        .skipped_parent_dirs
+        .iter()
+        .chain(&tree.bin_dirs)
+        .map(|dir| cwd.join(dir))
+        .filter(|dir| fs::symlink_metadata(dir).is_err())
+        .collect();
     let save = hidden_lockfile_save(
         cwd,
         lockfile_raw,
@@ -389,18 +403,12 @@ pub(crate) fn publish_noop(
         HiddenLockfileSave::MarkRead(read_at) => hidden_lockfile_is_older(cwd, *read_at),
         HiddenLockfileSave::Write(_) => true,
     };
-    if saves
-        || res.bin_phases.iter().any(|phase| phase.before == 0)
-        || plan
-            .skipped_parent_dirs
-            .iter()
-            .any(|dir| fs::symlink_metadata(cwd.join(dir)).is_err())
-    {
+    if saves || res.bin_phases.iter().any(|phase| phase.before == 0) || !missing_dirs.is_empty() {
         begin_publication(cwd)?;
     }
 
     link_noop_bins(cwd, res, umask, opts.debug)?;
-    restore_skipped_parent_dirs(cwd, plan, umask)?;
+    create_missing_dirs(cwd, &missing_dirs, umask)?;
     let has_scripts = !res.script_plan.is_empty();
     match save {
         HiddenLockfileSave::Keep => {}

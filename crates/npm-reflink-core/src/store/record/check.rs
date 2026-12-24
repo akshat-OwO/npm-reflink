@@ -89,6 +89,12 @@ impl EntryRecord {
         combined
     }
 
+    pub(in crate::store) fn has_every_hash(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|recorded| !matches!(recorded.node, RecordedNode::File { hash: None, .. }))
+    }
+
     pub(in crate::store) fn compare(
         &self,
         root: &Path,

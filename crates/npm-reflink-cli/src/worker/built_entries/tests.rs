@@ -182,8 +182,11 @@ impl Fixture {
     }
 
     fn restore(&self, project: &Project, records_links: bool) -> Value {
-        let request = self.request("build-extract", project, records_links);
-        let answer = super::build_extract(&self.service, &request, &json!(1), &|_| Ok(()));
+        self.answer(&self.request("build-extract", project, records_links))
+    }
+
+    fn answer(&self, request: &Value) -> Value {
+        let answer = super::build_extract(&self.service, request, &json!(1), &|_| Ok(()));
         assert_eq!(answer["ok"], true, "{answer}");
         match answer["hit"].as_bool().unwrap() {
             true => json!("hit"),
@@ -613,4 +616,35 @@ fn a_save_needs_the_project_only_until_it_says_so() {
         fs::read_to_string(restored.package.join("bin/run")).unwrap(),
         TOOL
     );
+}
+
+#[test]
+fn an_older_entry_whose_command_is_not_executable_misses() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let built = fixture.project("built");
+    set_mode(&built.package.join("bin/run"), 0o644);
+    assert_eq!(fixture.save(&built, true), "saved");
+
+    for (linked_bins, outcome) in [
+        (json!([]), "hit"),
+        (json!(["LICENSE", "bin/run"]), "command-not-executable"),
+        (json!(["not-shipped"]), "hit"),
+    ] {
+        let project = fixture.project(&linked_bins.to_string().replace('/', "-"));
+        let mut request = fixture.request("build-extract", &project, true);
+        request["linkedBins"] = linked_bins;
+        assert_eq!(fixture.answer(&request), outcome, "{request}");
+    }
+
+    let linked = Fixture::new(Layout::Hoisted);
+    let built = linked.project("built");
+    link(
+        &built.dependency.join("bin/tool"),
+        &built.package.join("bin/run"),
+    );
+    assert_eq!(linked.save(&built, true), "saved");
+    let project = linked.project("linked");
+    let mut request = linked.request("build-extract", &project, true);
+    request["linkedBins"] = json!(["bin/run"]);
+    assert_eq!(linked.answer(&request), "hit", "a command that is a link");
 }

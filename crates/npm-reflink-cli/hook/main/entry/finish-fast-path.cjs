@@ -184,7 +184,7 @@ async function finishFastPath(h, f, api, served = null) {
           trashedLocations,
           isBuilt,
           linkBins: (phase) =>
-            linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations),
+            linkBinPhase(h, where, phase.links, trashedLocations, result.status === 'done'),
           saveBuilds: buildCache ? saveBuilds : null,
           run: runDependencyScript,
           onSkipped: () => {

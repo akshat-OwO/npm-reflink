@@ -228,7 +228,7 @@ function startFinish(
   const finishServed = (buildCache) => {
     try {
       for (const phase of binPhases) {
-        linkBinPhase(fs, path, spawnSync, bin, buildCache.where, phase.links, new Set());
+        linkBinPhase(h, buildCache.where, phase.links, new Set(), true);
       }
     } catch (binErr) {
       disarmInterrupt();
