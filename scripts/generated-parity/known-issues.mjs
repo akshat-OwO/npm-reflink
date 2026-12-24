@@ -44,14 +44,14 @@ function resolveFrom(packages, location, name) {
   }
 }
 
-/** `locations`, and every package they depend on. */
-function withDependencies(packages, locations) {
+/** `locations`, and every package they depend on, not through a package in `without`. */
+function withDependencies(packages, locations, without = []) {
   const reached = new Set(locations);
   for (const location of reached) {
-    const { dependencies, optionalDependencies, peerDependencies } = packages[location];
-    for (const name of Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies })) {
+    const { dependencies, devDependencies, optionalDependencies, peerDependencies } = packages[location];
+    for (const name of Object.keys({ ...dependencies, ...devDependencies, ...optionalDependencies, ...peerDependencies })) {
       const target = resolveFrom(packages, location, name);
-      if (target) reached.add(target);
+      if (target && !without.includes(target)) reached.add(target);
     }
   }
   return reached;
@@ -445,6 +445,30 @@ export const RULES = [
           .trim();
       const fewer = -moreAdded(summary(['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm), summary(ours));
       return keysOf([...entries, ...stderr, ...(fewer > 0 && fewer <= inert.length ? entriesOf(found, 'stdout') : [])]);
+    },
+  },
+  {
+    // npm lists the packages it skipped, and what only they need, in the Hidden Lockfile. Its next
+    // `npm install` misses the command of such a dependency and installs the package.
+    known: 'command only a skipped package needs',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, npmVersion, run, history }) {
+      if (!['11.6.0', '11.6.1'].includes(npmVersion) || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      const packages = lockedPackages(plain);
+      const excluded = excludedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked));
+      const projects = Object.keys(packages).filter((at) => !at.includes('node_modules/'));
+      const needed = withDependencies(packages, projects, excluded);
+      const added = [...withDependencies(packages, excluded)].filter(
+        (at) => packages[at].bin && !needed.has(at) && isInstalled(plain, at) && !isInstalled(reflink, at),
+      );
+      const belongs = (file) => added.some((at) => file === at || file.startsWith(`${at}/`));
+      return keysOf(
+        entriesOf(found, 'node_modules', 'bin-links').filter(([, { kind, path: file, text }]) => {
+          if (!text.startsWith('- ')) return false;
+          if (kind === 'bin-links' && text.startsWith('- l ')) return belongs(binOwner(text));
+          return belongs(file) || (text.startsWith('- d ') && added.some((at) => at.startsWith(`${file}/`)));
+        }),
+      );
     },
   },
   {

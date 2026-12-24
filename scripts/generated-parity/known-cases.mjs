@@ -129,6 +129,17 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', null)), step('ci')],
   },
   {
+    // The second install adds `b`, which only the skipped `a` needs. npm does the first one, because the
+    // tarball URLs name another registry.
+    known: 'command only a skipped package needs',
+    npm: [11],
+    versions: ['11.6.0', '11.6.1'],
+    publicTarballs: true,
+    packages: { a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } }, b: { '1.0.0': { bin: { tool: 'b.js' } } } },
+    files: { 'package.json': manifest({ optionalDependencies: { a: '1.0.0' } }) },
+    steps: [step('ci'), step('install')],
+  },
+  {
     // The skipped `skip` has a link to `b`. npm installs `b` and what is in its folder, but doesn't list them.
     known: 'target of a link in a skipped package',
     npm: [11, 12],

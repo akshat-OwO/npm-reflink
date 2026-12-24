@@ -581,6 +581,38 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ stderr: tar }, {}, linked)[0], [], 'the install did not fail');
 });
 
+test('knows the command that npm adds because only a skipped package needs it', () => {
+  const file = (at) => `f ${at} 0644 1 ${'a'.repeat(64)} links=1\n`;
+  const kept = file('node_modules/c/package.json');
+  const tree = `${kept}d node_modules/b 0755\n${file('node_modules/b/package.json')}l node_modules/.bin/tool -> ../b/b.js\n`;
+  const skip = { version: '1.0.0', optional: true, os: ['win32'], dependencies: { b: '1.0.0' } };
+  const locked = (root = {}, b = { bin: { tool: 'b.js' } }) => ({
+    '': { dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' }, ...root },
+    'node_modules/a': skip,
+    'node_modules/b': { version: '1.0.0', optional: true, ...b },
+    'node_modules/c': { version: '1.0.0' },
+  });
+  const run = ['install'];
+  const again = { npmVersion: '11.6.1', status: 'noop', run, history: [{ edits: [], run: ['ci'], exit: 0 }, { edits: [], run, exit: 0 }] };
+  const adds = (packages, options = {}, ours = kept) => known({ packages, tree }, { packages, tree: ours }, { ...again, ...options });
+  const rule = 'command only a skipped package needs';
+  for (const npmVersion of ['11.6.0', '11.6.1']) assert.deepEqual(adds(locked(), { npmVersion }), [[rule], 0, true], npmVersion);
+
+  for (const npmVersion of ['11.5.2', '11.6.2', '12.0.0']) assert.deepEqual(adds(locked(), { npmVersion })[0], [], npmVersion);
+  assert.deepEqual(adds(locked(), { run: ['ci'] })[0], [], 'npm ci');
+  assert.deepEqual(adds(locked(), { history: [{ edits: [], run, exit: 0 }] })[0], [], 'the first install');
+  assert.deepEqual(adds(locked({}, {}))[0], [], 'a package without a command');
+  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    assert.deepEqual(adds(locked({ [section]: { a: '1.0.0', b: '1.0.0' } }))[0], [], `the project needs it in ${section}`);
+  }
+  const shared = locked();
+  shared['node_modules/c'].dependencies = { b: '1.0.0' };
+  shared[''].dependencies = { c: '1.0.0' };
+  assert.deepEqual(adds(shared)[0], [], 'an installed package needs it too');
+  assert.ok(!known({ packages: locked(), tree: kept }, { packages: locked(), tree }, again)[0].includes(rule), 'npm-reflink adds it');
+  assert.equal(adds(locked(), {}, '')[1], 1, 'another package is missing too');
+});
+
 test('knows the target of a link in a skipped package that npm forgets', () => {
   const packages = {
     'node_modules/b': { version: '2.0.0' },
