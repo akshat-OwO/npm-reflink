@@ -32,6 +32,8 @@ mod fast_path_builds;
 #[cfg(test)]
 mod linked;
 #[cfg(test)]
+mod linked_files;
+#[cfg(test)]
 mod npm_path;
 #[cfg(test)]
 mod packages;

@@ -1,3 +1,5 @@
+mod missing_bundles;
+
 use npm_reflink_testing::TempDir;
 use serde_json::json;
 
@@ -232,7 +234,9 @@ fn an_unchanged_bundle_is_extraneous_when_only_a_skipped_package_needs_it() {
         });
         let dir = TempDir::new().unwrap();
         write(dir.path(), "package.json", &root);
-        for (file, lockfile) in saved_by_install(dir.path(), npm, [packages.clone(), installed]) {
+        for (file, lockfile) in
+            saved_by_install(dir.path(), npm, [packages.clone(), installed], None)
+        {
             let case = format!("npm {npm}, the skipped package is {skipped}, {file}");
             assert_eq!(flags(&lockfile, INNER), [expected], "{case}");
             assert_eq!(flags(&lockfile, HOST), ["optional"], "{case}");
@@ -270,7 +274,7 @@ fn a_skipped_bundler_passes_the_flags_of_an_unchanged_bundle_to_its_bundler() {
         installed[INNER].as_object_mut().unwrap().remove("peer");
         let dir = TempDir::new().unwrap();
         write(dir.path(), "package.json", &root);
-        for (file, lockfile) in saved_by_install(dir.path(), npm, [packages, installed]) {
+        for (file, lockfile) in saved_by_install(dir.path(), npm, [packages, installed], None) {
             let case = format!("npm {npm}, the skipped package is {skipped}, {file}");
             assert_eq!(flags(&lockfile, HOST), expected, "{case}");
             assert_eq!(flags(&lockfile, INNER), [""; 0], "{case}");
@@ -444,6 +448,139 @@ fn a_bundle_unsets_dev_without_adding_dev_optional_since_npm_11_6_3() {
     }
 }
 
+#[test]
+fn a_kept_bundle_gets_its_flags_from_the_tree_before_an_update() {
+    let bundling = json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}});
+    let bundled = json!({"version": "1.0.0", "inBundle": true});
+    let project = |workspace: Value, root: Value| {
+        json!({
+            "": with_fields(json!({"name": "project", "workspaces": ["packages/*"]}), root),
+            "node_modules/w": {"resolved": "packages/w", "link": true},
+            "packages/w": with_fields(json!({"name": "w", "version": "1.0.0"}), workspace),
+        })
+    };
+    let own = "packages/w/node_modules/host";
+    let in_workspace = with_fields(
+        project(
+            json!({"dependencies": {"host": "2.0.0"}}),
+            json!({"devDependencies": {"host": "1.0.0"}}),
+        ),
+        json!({
+            HOST: with_flags(entry("host", bundling.clone()), &["dev"]),
+            INNER: with_flags(bundled.clone(), &["dev"]),
+            own: entry("host", json!({"version": "2.0.0"})),
+        }),
+    );
+    let new = "node_modules/new";
+    let below_skipped = with_fields(
+        project(
+            json!({}),
+            json!({
+                "dependencies": {"new": "1.0.0"}, "devDependencies": {"keeper": "1.0.0"},
+                "optionalDependencies": {"skipped": "1.0.0"},
+            }),
+        ),
+        json!({
+            HOST: with_flags(entry("host", bundling.clone()), &["optional", "peer"]),
+            INNER: with_flags(bundled.clone(), &["optional", "peer"]),
+            "node_modules/keeper": entry("keeper", json!({
+                "dev": true, "peerDependencies": {"host": "1.0.0"},
+                "peerDependenciesMeta": {"host": {"optional": true}},
+            })),
+            new: entry("new", json!({})),
+            "node_modules/skipped": entry("skipped", json!({
+                "optional": true, "os": ["win32"], "peerDependencies": {"host": "1.0.0"},
+            })),
+        }),
+    );
+    let peer_of_a_dependency = with_fields(
+        project(
+            json!({"devDependencies": {"host": "1.0.0"}}),
+            json!({"dependencies": {"needs": "1.0.0", "new": "1.0.0"}}),
+        ),
+        json!({
+            HOST: with_flags(entry("host", bundling.clone()), &["devOptional"]),
+            INNER: with_flags(bundled.clone(), &["devOptional"]),
+            "node_modules/needs": entry("needs", json!({
+                "peerDependencies": {"host": "1.0.0"},
+                "peerDependenciesMeta": {"host": {"optional": true}},
+            })),
+            new: entry("new", json!({})),
+        }),
+    );
+    let needs_peers = json!({"dependencies": {"peers": "1.0.0"}});
+    let peers = entry(
+        "peers",
+        json!({"peerDependencies": {"inner": "1.0.0"}, "peerDependenciesMeta": {"inner": {"optional": true}}}),
+    );
+    let loses_a_peer = with_fields(
+        project(json!({}), json!({"dependencies": {"host": "1.0.0"}})),
+        json!({
+            HOST: entry("host", bundling),
+            INNER: with_fields(bundled, needs_peers),
+            "node_modules/peers": peers,
+        }),
+    );
+    let removed = json!({"node_modules/host/node_modules/peers": peers});
+    for (packages, added, removed, npms, expected) in [
+        (
+            &in_workspace,
+            &[own][..],
+            json!({}),
+            [NPM_10, NPM_12],
+            &[][..],
+        ),
+        (
+            &below_skipped,
+            &[new][..],
+            json!({}),
+            ["11.21.3", NPM_12],
+            &["extraneous"][..],
+        ),
+        (
+            &peer_of_a_dependency,
+            &[new][..],
+            json!({}),
+            ["11.21.3", NPM_12],
+            &[][..],
+        ),
+        (
+            &loses_a_peer,
+            &[][..],
+            removed,
+            ["11.6.1", NPM_11_6_2],
+            &["peer"][..],
+        ),
+    ] {
+        let mut installed = with_fields(packages.clone(), removed);
+        for missing in ["", "node_modules/skipped"].iter().chain(added) {
+            installed.as_object_mut().unwrap().remove(*missing);
+        }
+        for npm in npms {
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), "package.json", &packages[""]);
+            write(
+                dir.path(),
+                "packages/w/package.json",
+                &packages["packages/w"],
+            );
+            let saved = saved_by_install(
+                dir.path(),
+                npm,
+                [packages.clone(), installed.clone()],
+                Some(added),
+            );
+            for (file, lockfile) in saved {
+                assert_eq!(
+                    flags(&lockfile, INNER),
+                    expected,
+                    "npm {npm}, {file}: {packages}"
+                );
+            }
+        }
+    }
+}
+
 fn flags(lockfile: &Value, loc: &str) -> Vec<String> {
     lockfile["packages"][loc]
         .as_object()
@@ -502,13 +639,14 @@ fn saved_lockfiles(
             .unwrap()
             .remove("node_modules/peers");
     }
-    saved_by_install(dir, npm, [packages, installed])
+    saved_by_install(dir, npm, [packages, installed], None)
 }
 
 fn saved_by_install(
     dir: &Path,
     npm: &str,
     [packages, installed]: [Value; 2],
+    updated_in_place: Option<&[&str]>,
 ) -> [(&'static str, Value); 3] {
     let lock = |packages| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
     write(dir, "package-lock.json", &lock(packages));
@@ -519,8 +657,14 @@ fn saved_by_install(
     let manifests = ProjectManifests::load_from_dir(dir).unwrap();
     let installed = fs::read_to_string(dir.join(HIDDEN_LOCKFILE_REL)).unwrap();
     let hidden = Lockfile::parse(&installed).unwrap();
-    if plan.installed_bundles_differ(hidden.packages.as_ref().unwrap()) {
-        plan.use_installed_bundles(dir, &raw, &manifests).unwrap();
+    let replaced = updated_in_place.map(|replaced| replaced.iter().copied().collect());
+    if plan.installed_bundles_differ(hidden.packages.as_ref().unwrap())
+        || replaced
+            .as_ref()
+            .is_some_and(|replaced| plan.keeps_bundles(replaced))
+    {
+        plan.use_installed_bundles(dir, &raw, &manifests, replaced.as_ref())
+            .unwrap();
     }
     let hidden =
         format_hidden_lockfile_with_mode(&raw, &plan, &manifests, HiddenBinMode::PreserveRaw)

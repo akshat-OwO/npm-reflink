@@ -488,24 +488,24 @@ fn only_a_folder_a_hit_reproduces_is_saved() {
     set_mode(&pkg.join("build/Release/addon.node"), 0o755);
     symlink("Release/addon.node", pkg.join("build/link")).unwrap();
     let expected = vec!["dep".to_owned()];
-    assert_eq!(check_built_folder(&pkg, &expected, umask), Ok(()));
+    assert_eq!(check_built_folder(&pkg, &expected, &[], umask), Ok(()));
 
     fs::create_dir(pkg.join("node_modules/.cache")).unwrap();
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     fs::remove_dir(pkg.join("node_modules/.cache")).unwrap();
     set_mode(&pkg.join("package.json"), 0o600);
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     set_mode(&pkg.join("package.json"), 0o644);
     set_mode(&pkg.join("build"), 0o700);
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     set_mode(&pkg.join("build"), 0o755);
     symlink("/usr/bin/python3", pkg.join("build/python3")).unwrap();
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     fs::remove_file(pkg.join("build/python3")).unwrap();
     symlink("missing", pkg.join("build/dangling")).unwrap();
-    assert!(check_built_folder(&pkg, &expected, umask).is_err());
+    assert!(check_built_folder(&pkg, &expected, &[], umask).is_err());
     fs::remove_file(pkg.join("build/dangling")).unwrap();
-    assert_eq!(check_built_folder(&pkg, &expected, umask), Ok(()));
+    assert_eq!(check_built_folder(&pkg, &expected, &[], umask), Ok(()));
 }
 
 #[test]
@@ -566,6 +566,85 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
     let c3 = plan_build_candidates(&p2, &pkgs, &scripts, &[], root.path());
     assert_eq!(c3.len(), 1);
     assert_ne!(c1[0].key.subtree, c3[0].key.subtree);
+}
+
+#[test]
+fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
+    let bundled = PlannedNode {
+        kind: PlannedNodeKind::Bundled {
+            bundler: "node_modules/bundler".to_owned(),
+        },
+        ..node("node_modules/bundler/node_modules/inner", sri(7))
+    };
+    let plan = plan(vec![
+        node("node_modules/bundler", sri(7)),
+        bundled,
+        node("node_modules/bundler/node_modules/placed", sri(8)),
+        node("node_modules/built", sri(1)),
+        node("node_modules/built/node_modules/nested", sri(2)),
+        node("node_modules/hoisted", sri(3)),
+        node("node_modules/scripted", sri(5)),
+        node("node_modules/transitive", sri(6)),
+    ]);
+    let packages = packages(&[
+        (
+            "node_modules/built",
+            &["nested", "hoisted", "scripted", "absent"],
+            &[],
+        ),
+        ("node_modules/built/node_modules/nested", &[], &[]),
+        ("node_modules/hoisted", &["transitive"], &[]),
+        ("node_modules/scripted", &[], &[]),
+        ("node_modules/transitive", &[], &[]),
+        ("node_modules/bundler", &["inner", "placed"], &[]),
+        ("node_modules/bundler/node_modules/inner", &[], &[]),
+        ("node_modules/bundler/node_modules/placed", &["inner"], &[]),
+    ]);
+    let scripts = [
+        script("node_modules/built"),
+        script("node_modules/bundler/node_modules/placed"),
+        script("node_modules/scripted"),
+    ];
+    let bin = PlannedBinLink {
+        link_rel_path: "node_modules/.bin/hoisted".to_owned(),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: "../hoisted/cli.js".to_owned(),
+        node_path: "node_modules/hoisted".to_owned(),
+        target_rel_in_pkg: "cli.js".to_owned(),
+        workspace_target: None,
+        store_target: None,
+    };
+    let candidates = plan_build_candidates(
+        &plan,
+        &packages,
+        &scripts,
+        &[bin],
+        Path::new("/nonexistent"),
+    );
+    let dependency = |name: &str, location: &str, integrity: String| BuildDependency {
+        name: name.to_owned(),
+        location: location.to_owned(),
+        integrity,
+        bundle_path: None,
+        bins: Vec::new(),
+    };
+    assert_eq!(
+        candidates[0].dependencies,
+        [
+            BuildDependency {
+                bins: vec!["cli.js".to_owned()],
+                ..dependency("hoisted", "node_modules/hoisted", sri(3))
+            },
+            dependency("nested", "node_modules/built/node_modules/nested", sri(2)),
+        ]
+    );
+    assert_eq!(
+        candidates[1].dependencies,
+        [BuildDependency {
+            bundle_path: Some("node_modules/inner".to_owned()),
+            ..dependency("inner", "node_modules/bundler/node_modules/inner", sri(7))
+        }]
+    );
 }
 
 #[test]

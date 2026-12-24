@@ -253,6 +253,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       : [];
   };
   const hasBins = (node) => binTargets(node.package).length > 0;
+  const linkedBins = (node) => (options.binLinks === false ? [] : binTargets(node.package));
 
   const candidates = [];
   for (const node of first) {
@@ -313,6 +314,18 @@ function planExtractHookBuild(arb, nodes, ctx) {
         config,
       },
       nodeModules,
+      dependencies: sub.direct
+        .filter(([, dep]) => !runs(dep))
+        .map(([name, dep]) => {
+          const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
+          return {
+            name,
+            dir: path.resolve(dep.path),
+            integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
+            bundlePath,
+            bins: linkedBins(dep),
+          };
+        }),
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: options.binLinks === false ? [] : bins,
