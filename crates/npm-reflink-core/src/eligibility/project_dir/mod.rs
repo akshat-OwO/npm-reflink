@@ -1,4 +1,5 @@
 use super::*;
+use crate::ideal_tree::DepFlags;
 
 #[derive(Debug)]
 pub struct EvaluatedDir {
@@ -24,6 +25,24 @@ pub struct IntegrityDirs {
     pub resolved_skips: Option<Arc<BTreeSet<String>>>,
     pub resolved_unsupported: Option<Arc<BTreeSet<String>>>,
     pub resolved_link_bins: Option<Arc<BTreeMap<String, BTreeMap<String, String>>>>,
+    pub resolved_extraneous: Option<Arc<ExtraneousFlags>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ExtraneousFlags(BTreeMap<String, DepFlags>);
+
+impl ExtraneousFlags {
+    fn restore(&self, lockfile: &mut Lockfile<'_>) {
+        let Some(packages) = &mut lockfile.packages else {
+            return;
+        };
+        for (loc, flags) in &self.0 {
+            if let Some(entry) = packages.get_mut(loc.as_str()).filter(|e| e.extraneous) {
+                flags.apply(entry);
+            }
+        }
+    }
 }
 
 impl IntegrityDirs {
@@ -37,6 +56,13 @@ impl IntegrityDirs {
         KnownPackages {
             skips: skipped.or_else(|| unsupported.map(KnownSkips::Unsupported)),
             unpacked: None,
+            is_final_tree: self.resolved_by_npm(),
+        }
+    }
+
+    pub(super) fn restore_extraneous_flags(&self, lockfile: &mut Lockfile<'_>) {
+        if let Some(flags) = &self.resolved_extraneous {
+            flags.restore(lockfile);
         }
     }
 
@@ -333,10 +359,11 @@ pub(crate) fn evaluate_lockfile_raw(
     skipped_while_unpacking: Option<&BTreeSet<String>>,
     unpacked: &BTreeSet<String>,
 ) -> Result<Plan, IneligibleReason> {
-    let lockfile =
+    let mut lockfile =
         Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
             detail: err.to_string(),
         })?;
+    dirs.restore_extraneous_flags(&mut lockfile);
     let mut lookup = dirs.lookup(cwd, env, home, config);
     evaluate_inner(
         command,
@@ -356,6 +383,7 @@ pub(crate) fn evaluate_lockfile_raw(
                 .map(KnownSkips::WhileUnpacking)
                 .or(dirs.known_by_npm().skips),
             unpacked: Some(unpacked),
+            is_final_tree: dirs.resolved_by_npm(),
         },
     )
 }

@@ -86,7 +86,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             }
         };
 
-    let lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
+    let mut lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
         Ok(lock) => lock,
         Err(err) => {
             return ineligible(IneligibleReason::InvalidLockfile {
@@ -94,6 +94,8 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             });
         }
     };
+
+    dirs.restore_extraneous_flags(&mut lockfile);
 
     let manifests = match ProjectManifests::load_from_dir_skipping(cwd, owned) {
         Ok(m) => m,
@@ -213,7 +215,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         }
         Err(reason) => Eligibility::Ineligible(reason),
     };
-    let evaluate_as_resolved = |lookup: &mut LocalLookup| {
+    let evaluate_as_resolved = |lookup: &mut LocalLookup, is_final_tree: bool| {
         let mut again = CliArgv {
             args: &argv_refs,
             command_at: args.command_at,
@@ -233,7 +235,10 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             &mut FirstReason,
             lookup,
             true,
-            KnownPackages::default(),
+            KnownPackages {
+                is_final_tree,
+                ..KnownPackages::default()
+            },
         )
         .ok()
         .map(Box::new)
@@ -258,7 +263,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             )
         )
     {
-        resolvable = evaluate_as_resolved(&mut lookup).is_some();
+        resolvable = evaluate_as_resolved(&mut lookup, false).is_some();
     }
     let mut unresolvable_because = None;
     if resolvable
@@ -274,7 +279,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         && cwd
             .join(crate::hidden_lockfile::HIDDEN_LOCKFILE_REL)
             .is_file())
-    .then(|| evaluate_as_resolved(&mut lookup))
+    .then(|| evaluate_as_resolved(&mut lookup, true))
     .flatten();
     let argv = cli.normalized.take().unwrap_or(args.args);
     EvaluatedDir {

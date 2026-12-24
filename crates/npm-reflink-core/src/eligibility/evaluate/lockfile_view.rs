@@ -32,7 +32,8 @@ pub(super) fn prune_lockfile<'a>(
                     .to_owned(),
             )),
             Some(false) => {
-                check_kept_extraneous(sink, packages, effective.install_strategy)?;
+                let is_final = recalculation.is_final_tree();
+                check_kept_extraneous(sink, packages, effective.install_strategy, is_final)?;
                 crate::extraneous::orphaned(packages).map(|orphans| (BTreeSet::new(), orphans))
             }
             Some(true) => crate::extraneous::pruned_locations(

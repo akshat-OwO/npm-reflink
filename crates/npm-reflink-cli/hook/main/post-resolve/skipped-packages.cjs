@@ -22,6 +22,18 @@ function locationsOf(nodes) {
   return [...nodes].map((node) => node.location.replace(/\\/g, '/'));
 }
 
+function postResolveExtraneous(tree) {
+  const flags = {};
+  for (const node of tree.inventory.values()) {
+    if (node.extraneous && !node.isProjectRoot) {
+      flags[postResolveLocation(node)] = Object.fromEntries(
+        POST_RESOLVE_FLAGS.map((flag) => [flag, Boolean(node[flag])]),
+      );
+    }
+  }
+  return flags;
+}
+
 function packagesAt(tree, locations) {
   const wanted = new Set(locations);
   return [...tree.inventory.values()].filter((node) =>

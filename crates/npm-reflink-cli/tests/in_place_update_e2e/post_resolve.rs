@@ -146,15 +146,15 @@ fn post_resolve_without_lockfile_matches_npm() {
         return;
     }
     let h = Harness::new();
-    let deps: Vec<_> = NEW_WITH_FOREIGN
-        .iter()
-        .map(|&(name, range)| (name, if name == "parent" { "1.0.0" } else { range }))
+    let deps: Vec<_> = [NEW_WITH_FOREIGN, UNNEEDED_OPTIONAL_PEER]
+        .concat()
+        .into_iter()
+        .map(|(name, range)| (name, if name == "parent" { "1.0.0" } else { range }))
         .collect();
-    let new = h.project_files("gen-new", &deps);
+    let mut unlocked = manifest_only(&h.project_files("gen-new", &deps));
     let warm = h.dir("warm");
-    write_project(&warm, &new);
-    h.npm(&warm, true, &["ci"]);
-    let mut unlocked = manifest_only(&new);
+    write_project(&warm, &unlocked);
+    h.npm(&warm, true, &["install"]);
     unlocked[0].1 = unlocked[0]
         .1
         .replace(r#""parent": "1.0.0""#, r#""parent": "^1.0.0""#);
@@ -182,12 +182,23 @@ fn post_resolve_without_lockfile_matches_npm() {
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
         assert_projects_match(&vanilla, &hooked);
         assert_yarn_lock_warning(label, &hooked, &fast, resolves_with_fast_path(strategy));
-        let lock: Value =
-            serde_json::from_slice(&fs::read(hooked.join("package-lock.json")).unwrap()).unwrap();
+        let lock = fs::read_to_string(vanilla.join("package-lock.json")).unwrap();
         assert_eq!(
-            lock["packages"]["node_modules/parent"]["version"], "1.0.0",
+            serde_json::from_str::<Value>(&lock).unwrap()["packages"]["node_modules/parent"]["version"],
+            "1.0.0",
             "{label}: the version in yarn.lock"
         );
+        assert_eq!(
+            lock.contains("\"extraneous\": true"),
+            active_npm_marks_unneeded_optional_peers_extraneous(),
+            "{label}: the first lockfile lists the optional peer nothing needs:\n{lock}"
+        );
+        for dir in [&vanilla, &hooked] {
+            fs::remove_file(dir.join("yarn.lock")).unwrap();
+        }
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let fast = h.npm(&hooked, true, &["install"]);
+        assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: again"));
     }
 }
 

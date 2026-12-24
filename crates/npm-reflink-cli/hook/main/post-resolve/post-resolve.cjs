@@ -239,6 +239,10 @@ function postResolveTreeFacts(tree, { linked = false, ...context }) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
     : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
+  const extraneous = postResolveExtraneous(tree);
+  if (Object.keys(extraneous).length > 0) {
+    skips.extraneous = extraneous;
+  }
   if (!linked) {
     const linkBins = postResolveLinkBins(tree);
     return Object.keys(linkBins).length > 0 ? { ...skips, linkBins } : skips;
