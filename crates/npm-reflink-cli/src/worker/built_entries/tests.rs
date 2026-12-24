@@ -2,6 +2,9 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
     path::{Path, PathBuf},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 
 use npm_reflink_core::{
@@ -175,7 +178,7 @@ impl Fixture {
 
     fn save(&self, project: &Project, records_links: bool) -> Value {
         let request = self.request("build-ingest", project, records_links);
-        super::build_ingest(&self.service, &request, &json!(1))["saved"].clone()
+        super::build_ingest(&self.service, &request, &json!(1), &|_| Ok(()))["saved"].clone()
     }
 
     fn restore(&self, project: &Project, records_links: bool) -> Value {
@@ -415,4 +418,68 @@ fn only_an_older_entry_that_lost_a_link_misses() {
             "{case}: an older release still finds its own entry"
         );
     }
+}
+
+#[test]
+fn a_miss_creates_the_key_secret_before_the_save_needs_it() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let project = fixture.project("a");
+    let secret = fixture.dir.path().join("store/v2/git/hmac-key");
+    assert!(!secret.exists());
+    assert_eq!(fixture.restore(&project, true), "not-recorded");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::metadata(&secret).map_or(0, |meta| meta.len()) < 32 {
+        assert!(Instant::now() < deadline, "no key secret after a miss");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let created = fs::read(&secret).unwrap();
+    assert_eq!(fixture.save(&project, true), "saved");
+    assert_eq!(fs::read(&secret).unwrap(), created);
+    assert_eq!(fixture.restore(&fixture.project("b"), true), "hit");
+}
+
+#[test]
+fn a_store_that_cannot_hold_a_key_secret_only_loses_the_save() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let project = fixture.project("a");
+    let secrets = fixture.dir.path().join("store/v2/git");
+    fs::create_dir_all(&secrets).unwrap();
+    set_mode(&secrets, 0o555);
+    if fs::write(secrets.join("probe"), "").is_ok() {
+        return;
+    }
+    assert_eq!(fixture.restore(&project, true), "not-recorded");
+    assert_eq!(fixture.save(&project, true), Value::Null);
+    assert_eq!(fs::read_dir(&secrets).unwrap().count(), 0);
+    set_mode(&secrets, 0o755);
+    assert_eq!(fixture.save(&project, true), "saved");
+}
+
+#[test]
+fn a_save_needs_the_project_only_until_it_says_so() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let built = fixture.project("built");
+    link(
+        &built.dependency.join("bin/tool"),
+        &built.package.join("bin/run"),
+    );
+    let messages = Mutex::new(Vec::new());
+    let remove_the_project = |message: &Value| {
+        messages.lock().unwrap().push(message.clone());
+        fs::remove_dir_all(fixture.dir.path().join("built"))
+    };
+    let request = fixture.request("build-ingest", &built, true);
+    let answer = super::build_ingest(&fixture.service, &request, &json!(1), &remove_the_project);
+    assert_eq!(answer["saved"], "saved", "{answer}");
+    assert_eq!(
+        messages.into_inner().unwrap(),
+        [json!({ "id": 1, "projectIsRead": true })]
+    );
+
+    let restored = fixture.project("restored");
+    assert_eq!(fixture.restore(&restored, true), "hit");
+    assert_eq!(
+        fs::read_to_string(restored.package.join("bin/run")).unwrap(),
+        TOOL
+    );
 }

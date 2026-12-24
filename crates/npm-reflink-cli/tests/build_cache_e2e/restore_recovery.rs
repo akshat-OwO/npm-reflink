@@ -50,7 +50,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
     assert_eq!(env.built_entries(), 3, "{}", stderr_str(&out));
 
     let mut cmd = env.hooked_cmd(dir);
-    cmd.env("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL", "nested-moved:700");
+    cmd.env("NPM_REFLINK_TEST_BUILD_STALL", "nested-moved:700");
     let out = cmd.output().unwrap();
     assert_ok(&out, "warm hooked npm ci");
     let err = stderr_str(&out);
@@ -78,7 +78,7 @@ fn nested_restore_orders_hits_and_recovers_from_interrupted_swaps() {
 
     let interrupted = |step: &str| {
         let mut cmd = env.hooked_cmd(dir);
-        cmd.env("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL", step)
+        cmd.env("NPM_REFLINK_TEST_BUILD_STALL", step)
             .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "3000");
         cmd.output().unwrap()
     };
@@ -180,7 +180,7 @@ fn recovery_never_claims_another_installs_tree() {
 
     let a_stderr = env.scratch.path().join("install-a.stderr");
     let mut cmd = env.hooked_cmd(dir);
-    cmd.env("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL", "nested-moved")
+    cmd.env("NPM_REFLINK_TEST_BUILD_STALL", "nested-moved")
         .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "120000")
         .stdout(Stdio::null())
         .stderr(fs::File::create(&a_stderr).unwrap());

@@ -151,6 +151,7 @@ function createBuildCache({
           .map((entry) => requests.save(entry)),
       );
     },
+    published: requests.published,
     report: requests.report,
   };
 }
@@ -165,6 +166,7 @@ function canonicalJson(value) {
 
 function buildCacheRequests(fs, worker, umask) {
   const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
+  const publishing = [];
   const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
   return {
     async restore(entry) {
@@ -201,21 +203,36 @@ function buildCacheRequests(fs, worker, umask) {
         debugLog(`build save skipped (a script changed bin target ${changed}) ${entry.location}`);
         return;
       }
-      const res = await worker.request({
-        op: 'build-ingest',
-        key: entry.key,
-        src: entry.dir,
-        nodeModules: entry.nodeModules,
-        dependencies: entry.dependencies,
-        umask,
+      let onProjectRead;
+      const projectRead = new Promise((resolve) => {
+        onProjectRead = resolve;
       });
-      if (res && res.ok && res.saved !== 'skipped') {
-        stats.saved += 1;
-        debugLog(`build save ${res.saved} ${entry.location}`);
-      } else {
-        stats.skipped += 1;
-        debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
-      }
+      const saved = worker
+        .request(
+          {
+            op: 'build-ingest',
+            key: entry.key,
+            src: entry.dir,
+            nodeModules: entry.nodeModules,
+            dependencies: entry.dependencies,
+            umask,
+          },
+          { onProjectRead },
+        )
+        .then((res) => {
+          if (res && res.ok && res.saved !== 'skipped') {
+            stats.saved += 1;
+            debugLog(`build save ${res.saved} ${entry.location}`);
+          } else {
+            stats.skipped += 1;
+            debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
+          }
+        });
+      publishing.push(saved);
+      await Promise.race([projectRead, saved]);
+    },
+    async published() {
+      await Promise.all(publishing);
     },
     report() {
       debugLog(
