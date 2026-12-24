@@ -49,7 +49,7 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
       continue;
     }
     for (const location of missing) {
-      const { extraneous, ...entry } = installed[location];
+      const entry = installed[location];
       const path = `${tree.path}/${location}`;
       const node = new bundler.constructor({
         path,
@@ -66,6 +66,10 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
     }
   }
   return kept;
+}
+
+function postResolveWithoutMarks(lockJson) {
+  return lockJson.replace(/"extraneous": ?true,\s*/g, '');
 }
 
 function postResolveFitsRange(version, name, spec, { npa, semver }) {
