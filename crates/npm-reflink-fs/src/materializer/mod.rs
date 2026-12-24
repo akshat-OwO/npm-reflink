@@ -25,6 +25,8 @@ use self::device_cache::CachedClone;
 pub(crate) use self::device_cache::CachedHardlink;
 use self::device_cache::MaterializerInner;
 #[cfg(all(test, unix))]
+pub(crate) use self::file::create_file;
+#[cfg(all(test, unix))]
 pub(crate) use self::walk::WalkStrategy;
 use crate::{
     Backend, DevicePair, FsError, INGESTION_UMASK, Mode, hardlinks_disabled_by_env, process_umask,
@@ -197,8 +199,8 @@ impl Materializer {
                 source,
             })?;
         }
-        copy_mtime(&src_meta, tmp.as_file());
         apply_file_permissions(tmp.as_file(), tmp.path(), &src_meta, contents_umask)?;
+        copy_mtime(&src_meta, tmp.as_file());
         drop(src_file);
         tmp.persist(path).map_err(|err| FsError::Io {
             operation: "rename",

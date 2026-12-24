@@ -195,6 +195,31 @@ fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> 
 }
 
 #[cfg(unix)]
+pub(crate) fn npm_file_mode(src_meta: &fs::Metadata, umask: Umask) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    umask.file_mode(src_meta.permissions().mode())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn npm_file_mode(_src_meta: &fs::Metadata, umask: Umask) -> u32 {
+    umask.file_mode(0)
+}
+
+#[cfg(unix)]
+pub(crate) fn has_npm_file_mode(file: &fs::File, src_meta: &fs::Metadata, umask: Umask) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    file.metadata()
+        .is_ok_and(|meta| meta.permissions().mode() & 0o7777 == npm_file_mode(src_meta, umask))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn has_npm_file_mode(_file: &fs::File, _src_meta: &fs::Metadata, _umask: Umask) -> bool {
+    false
+}
+
+#[cfg(unix)]
 pub(crate) fn apply_file_permissions(
     dst_file: &fs::File,
     dst_path: &Path,
@@ -203,7 +228,7 @@ pub(crate) fn apply_file_permissions(
 ) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let target_bits = umask.file_mode(src_meta.permissions().mode());
+    let target_bits = npm_file_mode(src_meta, umask);
     dst_file
         .set_permissions(fs::Permissions::from_mode(target_bits))
         .map_err(|source| FsError::Io {

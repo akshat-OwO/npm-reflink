@@ -13,6 +13,10 @@ use crate::{
 };
 use crate::{FsError, sys};
 
+pub(super) const OWNER_ONLY: u32 = 0o600;
+#[cfg(unix)]
+const WRITABLE_BY_OTHERS: u32 = 0o022;
+
 impl Materializer {
     pub(super) fn materialize_regular_file(
         &self,
@@ -33,11 +37,13 @@ impl Materializer {
                     source,
                 })?;
                 let mut dst_file =
-                    create_private_file(dst_path).map_err(|source| FsError::Copy {
-                        src: src_path.to_path_buf(),
-                        dst: dst_path.to_path_buf(),
-                        source,
-                    })?;
+                    state
+                        .create_private_file(dst_path, &src_meta)
+                        .map_err(|source| FsError::Copy {
+                            src: src_path.to_path_buf(),
+                            dst: dst_path.to_path_buf(),
+                            source,
+                        })?;
 
                 match sys::linux::ficlone(&src_file, &dst_file) {
                     Ok(()) => {
@@ -213,11 +219,13 @@ fn copy_regular_file(
         path: src_path.to_path_buf(),
         source,
     })?;
-    let mut dst_file = create_private_file(dst_path).map_err(|source| FsError::Copy {
-        src: src_path.to_path_buf(),
-        dst: dst_path.to_path_buf(),
-        source,
-    })?;
+    let mut dst_file = state
+        .create_private_file(dst_path, &src_meta)
+        .map_err(|source| FsError::Copy {
+            src: src_path.to_path_buf(),
+            dst: dst_path.to_path_buf(),
+            source,
+        })?;
     io::copy(&mut src_file, &mut dst_file).map_err(|source| FsError::Copy {
         src: src_path.to_path_buf(),
         dst: dst_path.to_path_buf(),
@@ -226,13 +234,15 @@ fn copy_regular_file(
     state.finish_private_file(&dst_file, dst_path, &src_meta)
 }
 
-pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn create_file(path: &Path, final_mode: u32) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(final_mode & !WRITABLE_BY_OTHERS);
     }
+    #[cfg(not(unix))]
+    let _ = final_mode;
     options.open(path)
 }

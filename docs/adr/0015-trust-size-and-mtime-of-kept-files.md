@@ -17,7 +17,7 @@ One package with a saved build was added to 80 kept packages with 4,000 private 
 
 macOS clones a package with one `clonefile`, which keeps the mtimes, so nearly all of its files are covered.
 
-On Linux, `FICLONE` and copies make new files with new mtimes, so an install sets the store file's mtime on each private file it makes. So does the step that gives a hardlinked package private files before its scripts run. That is one more system call per file. If it fails, the file is only read later. Hardlinks and files copied into the store are left alone.
+On Linux, `FICLONE` and copies make new files with new mtimes, so an install sets the store file's mtime on each private file it makes. So does the step that gives a hardlinked package private files before its scripts run. If that fails, the file is only read later. To pay for the extra system call, a file is created with its final mode, without write access for others while it is being written, and `fchmod` runs only if the mode came out different, as with a umask of 002 or a default ACL. Hardlinks and files copied into the store are left alone.
 
 ## Rejected
 

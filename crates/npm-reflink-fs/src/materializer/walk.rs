@@ -10,13 +10,13 @@ use npm_reflink_core::umask::Umask;
 use super::{
     Masks, Materializer, Source,
     device_cache::{CachedClone, CachedHardlink},
-    file::create_private_file,
+    file::{OWNER_ONLY, create_file},
 };
 use crate::{
     Backend, DevicePair, FsError, Mode, sys,
     validate::{
         CleanupGuard, apply_dir_permissions, apply_file_permissions, copy_mtime, create_symlink,
-        lexical_target_within_root, validate_symlink_list,
+        has_npm_file_mode, lexical_target_within_root, npm_file_mode, validate_symlink_list,
     },
 };
 
@@ -46,16 +46,27 @@ pub(super) struct WalkState<'a> {
 }
 
 impl WalkState<'_> {
+    pub(super) fn create_private_file(
+        &self,
+        path: &Path,
+        source_meta: &fs::Metadata,
+    ) -> io::Result<fs::File> {
+        create_file(path, npm_file_mode(source_meta, self.umask))
+    }
+
     pub(super) fn finish_private_file(
         &self,
         file: &fs::File,
         path: &Path,
         source_meta: &fs::Metadata,
     ) -> Result<(), FsError> {
+        if !has_npm_file_mode(file, source_meta, self.umask) {
+            apply_file_permissions(file, path, source_meta, self.umask)?;
+        }
         if self.keeps_mtimes {
             copy_mtime(source_meta, file);
         }
-        apply_file_permissions(file, path, source_meta, self.umask)
+        Ok(())
     }
 }
 
@@ -165,7 +176,7 @@ impl Materializer {
                     .emptied
                     .is_some_and(|emptied| emptied.contains(&rel_dir.join(&name)))
             {
-                create_private_file(&dst_path).map_err(|source| FsError::Copy {
+                create_file(&dst_path, OWNER_ONLY).map_err(|source| FsError::Copy {
                     src: src_path,
                     dst: dst_path,
                     source,
