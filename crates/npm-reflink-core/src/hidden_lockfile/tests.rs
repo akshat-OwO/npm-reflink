@@ -126,6 +126,7 @@ struct ListedSkip {
     os: &'static str,
     tool_installed: bool,
     listed: serde_json::Value,
+    saved: Option<serde_json::Value>,
     folder: Option<&'static str>,
     up_to_date: bool,
 }
@@ -133,6 +134,7 @@ struct ListedSkip {
 #[cfg(unix)]
 #[test]
 fn noop_check_accepts_the_skipped_packages_npm_lists() {
+    const BUNDLED: &str = "node_modules/holder/node_modules/inner";
     let entry = |name: &str, fields: serde_json::Value| {
         let mut entry = json!({
             "version": "1.0.0",
@@ -151,8 +153,22 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         "node_modules/tool-aix": entry("tool-aix", json!({"optional": true, "os": ["aix"]})),
         "node_modules/tool-win32": entry(
             "tool-win32",
-            json!({"optional": true, "os": ["win32"], "bin": {"tool-win32": "tool.exe"}}),
+            json!({
+                "optional": true,
+                "os": ["win32"],
+                "bin": {"tool-win32": "tool.exe"},
+                "dependencies": {"holder": "1.0.0"},
+            }),
         ),
+        "node_modules/holder": entry(
+            "holder",
+            json!({
+                "optional": true,
+                "dependencies": {"inner": "1.0.0"},
+                "bundleDependencies": ["inner"],
+            }),
+        ),
+        (BUNDLED): json!({"version": "1.0.0", "inBundle": true, "optional": true}),
     });
     let mut inert = skipped.clone();
     for entry in inert.as_object_mut().unwrap().values_mut() {
@@ -168,6 +184,11 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
     let mut one_older = inert.clone();
     one_older["node_modules/tool-aix"]["version"] = json!("0.9.0");
 
+    let mut unmarked = inert.clone();
+    unmarked[BUNDLED] = skipped[BUNDLED].clone();
+    let mut unlisted = inert.clone();
+    unlisted.as_object_mut().unwrap().remove(BUNDLED);
+
     let listed = |label, npm, up_to_date| ListedSkip {
         label,
         npm,
@@ -175,6 +196,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         os: "linux",
         tool_installed: true,
         listed: inert.clone(),
+        saved: None,
         folder: None,
         up_to_date,
     };
@@ -186,6 +208,29 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         ListedSkip {
             tool_installed: false,
             ..listed("nothing is installed", "11.6.1", true)
+        },
+        ListedSkip {
+            listed: unmarked.clone(),
+            saved: Some(unlisted.clone()),
+            ..listed("npm drops an unmarked bundled entry", "11.6.0", true)
+        },
+        ListedSkip {
+            listed: unlisted.clone(),
+            saved: Some(unmarked.clone()),
+            ..listed("npm adds a missing bundled entry", "11.6.0", true)
+        },
+        ListedSkip {
+            listed: unmarked.clone(),
+            ..listed(
+                "npm may mark or drop an unmarked bundled entry",
+                "11.6.1",
+                false,
+            )
+        },
+        ListedSkip {
+            listed: unlisted.clone(),
+            saved: Some(unmarked.clone()),
+            ..listed("npm adds a missing bundled entry", "11.6.1", true)
         },
         ListedSkip {
             listed: one_unmarked,
@@ -264,6 +309,11 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         {
             fs::create_dir(nm.join(folder)).unwrap();
         }
+        if case.tool_installed {
+            let manifest = json!({"name": "tool", "version": "1.0.0"}).to_string();
+            fs::write(nm.join("tool/package.json"), manifest).unwrap();
+        }
+        fs::write(tmp.path().join("package-lock.json"), &lock_raw).unwrap();
         let hidden = lockfile["packages"].as_object_mut().unwrap();
         hidden.retain(|loc, _| loc == "node_modules/tool");
         hidden.extend(case.listed.as_object().unwrap().clone());
@@ -275,14 +325,21 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             "{label}"
         );
         if case.up_to_date {
+            let tree = noop_tree_state(tmp.path(), &plan, &manifests).unwrap();
+            let counted = if case.listed == unmarked { 3 } else { 0 };
+            assert_eq!(tree.counted_as_added, counted, "{label}");
             let formatted = format_hidden_lockfile(&lock_raw, &plan, &manifests).unwrap();
-            let kept =
-                keep_listed_skips(&formatted, &lockfile.to_string(), &plan, &manifests).unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&kept).unwrap()["packages"],
-                lockfile["packages"],
-                "{label}"
-            );
+            let current = lockfile.to_string();
+            let save = (current.as_str(), lock_raw.as_str());
+            let kept = keep_listed_skips(formatted, save, tree.skip_entries, &plan, &manifests);
+            let kept: serde_json::Value = serde_json::from_str(&kept.unwrap()).unwrap();
+            let mut expected = lockfile["packages"].clone();
+            if let Some(saved) = &case.saved {
+                let expected = expected.as_object_mut().unwrap();
+                expected.retain(|loc, _| loc == "node_modules/tool");
+                expected.extend(saved.as_object().unwrap().clone());
+            }
+            assert_eq!(kept["packages"], expected, "{label}");
             fs::remove_file(nm.join(".bin/tool-win32")).unwrap();
             fs::write(&hidden_path, lockfile.to_string()).unwrap();
             assert!(

@@ -1,5 +1,6 @@
 mod hoisted;
 mod linked;
+mod listed_skips;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,6 +9,7 @@ use std::{
     time::SystemTime,
 };
 
+pub(crate) use self::listed_skips::SkipEntries;
 use self::{hoisted::is_hoisted_tree_up_to_date, linked::is_linked_tree_up_to_date};
 use crate::{
     eligibility::Plan,
@@ -31,7 +33,8 @@ pub(crate) enum HiddenEntries {
 pub(crate) struct NoopTree {
     pub(crate) entries: HiddenEntries,
     pub(crate) installed_bundles_differ: bool,
-    pub(crate) lists_skips: bool,
+    pub(crate) skip_entries: SkipEntries,
+    pub(crate) counted_as_added: usize,
     pub(crate) reread_at: Option<SystemTime>,
 }
 
@@ -55,7 +58,8 @@ pub(crate) fn noop_tree_state(
     let mut tree = NoopTree {
         entries: HiddenEntries::Current,
         installed_bundles_differ: false,
-        lists_skips: false,
+        skip_entries: SkipEntries::NotListed,
+        counted_as_added: 0,
         reread_at: None,
     };
     let up_to_date = match plan.linked.as_ref() {

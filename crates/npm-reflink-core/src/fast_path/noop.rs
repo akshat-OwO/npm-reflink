@@ -310,7 +310,8 @@ fn hidden_lockfile_save(
     let unchanged = tree
         .reread_at
         .map_or(HiddenLockfileSave::Keep, HiddenLockfileSave::MarkRead);
-    let text_current = (!plan.has_unnormalized_bins || plan.nodes.is_empty())
+    let text_current = !tree.skip_entries.change()
+        && (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
         && match tree.entries {
             HiddenEntries::Current => post_resolve || plan.recomputed.is_empty(),
@@ -321,18 +322,15 @@ fn hidden_lockfile_save(
     if text_current {
         return Ok(unchanged);
     }
-    let mut expected = format_hidden_lockfile_with_mode(
+    let expected = format_hidden_lockfile_with_mode(
         lockfile_raw,
         plan,
         manifests,
         HiddenBinMode::PreserveRaw,
     )?;
     let current = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
-    if tree.lists_skips
-        && let Some(current) = &current
-    {
-        expected = keep_listed_skips(&expected, current, plan, manifests)?;
-    }
+    let saved = (current.as_deref().unwrap_or_default(), lockfile_raw);
+    let expected = keep_listed_skips(expected, saved, tree.skip_entries, plan, manifests)?;
     Ok(if current.as_deref() == Some(expected.as_str()) {
         unchanged
     } else {
@@ -368,6 +366,7 @@ pub(crate) fn publish_noop(
 ) -> Result<bool, FastPathError> {
     let cwd = opts.cwd.as_path();
     let umask = materializer.umask();
+    res.added = tree.counted_as_added;
     let save = hidden_lockfile_save(
         cwd,
         lockfile_raw,

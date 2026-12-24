@@ -135,6 +135,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         left_out_in_tree: Default::default(),
         inert: Default::default(),
         listed_skips: Default::default(),
+        marks_bundled_skips: false,
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),

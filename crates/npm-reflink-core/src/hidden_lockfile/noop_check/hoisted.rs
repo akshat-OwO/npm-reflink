@@ -2,16 +2,16 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::SystemTime};
 
 use super::{
     ExpectedEntry, HiddenEntries, NoopTree, has_any_non_dot_entry, integrity_matches,
-    is_empty_tree_up_to_date, mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries,
+    is_empty_tree_up_to_date,
+    listed_skips::{ListedSkips, lists_inert_packages},
+    mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
-    hidden_lockfile::{
-        HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, MTIME_JITTER, split_nm_dir_and_entry,
-    },
-    lockfile::{Lockfile, LockfilePackage, ProjectManifests},
-    reconcile::{is_unchanged_left_out, npm_rereads_the_same_tree},
+    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
+    lockfile::{Lockfile, ProjectManifests},
+    reconcile::npm_rereads_the_same_tree,
 };
 
 pub(super) fn is_hoisted_tree_up_to_date(
@@ -146,16 +146,12 @@ pub(super) fn is_hoisted_tree_up_to_date(
         })
         .collect();
 
-    let listed_skips = hidden_pkgs
-        .iter()
-        .filter(|(loc, entry)| npm_lists_skipped(cwd, plan, loc, entry))
-        .count();
-    if listed_skips != 0 && listed_skips != plan.listed_skips.len() {
+    let Some(listed_skips) = ListedSkips::find(cwd, plan, hidden_pkgs) else {
         return false;
-    }
+    };
     if hidden_pkgs.len()
         != plan.nodes.len()
-            + listed_skips
+            + listed_skips.count
             + workspace_targets.len()
             + plan.orphaned_extraneous.len()
             + omitted_outside_nm.len()
@@ -300,37 +296,21 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
-    if newer_workspace && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan) {
+    if (newer_workspace || listed_skips.npm_rereads_the_tree())
+        && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan)
+    {
         return false;
     }
+    let Some(skip_entries) = listed_skips.after_install(plan, newer_workspace) else {
+        return false;
+    };
 
     *tree = NoopTree {
         entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
         installed_bundles_differ: plan.installed_bundles_differ(hidden_pkgs),
-        lists_skips: listed_skips > 0,
+        skip_entries,
+        counted_as_added: listed_skips.counted_as_added(plan, newer_workspace),
         reread_at: newer_workspace.then_some(checked_at),
     };
     true
-}
-
-fn lists_inert_packages(cwd: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)) else {
-        return false;
-    };
-    Lockfile::parse(&raw).is_ok_and(|hidden| {
-        hidden
-            .packages
-            .is_some_and(|packages| packages.values().any(|entry| entry.ideally_inert))
-    })
-}
-
-fn npm_lists_skipped(cwd: &Path, plan: &Plan, loc: &str, entry: &LockfilePackage<'_>) -> bool {
-    entry.ideally_inert
-        && plan.listed_skips.contains(loc)
-        && plan
-            .left_out_in_tree
-            .get(loc)
-            .is_some_and(|locked| is_unchanged_left_out(cwd, loc, entry, locked))
-        && fs::symlink_metadata(cwd.join(loc))
-            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }

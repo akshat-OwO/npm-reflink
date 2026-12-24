@@ -321,6 +321,7 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
         left_out_in_tree: Default::default(),
         inert: Default::default(),
         listed_skips: Default::default(),
+        marks_bundled_skips: false,
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),

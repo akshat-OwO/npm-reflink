@@ -234,6 +234,7 @@ pub(super) fn assemble(
         } else {
             BTreeSet::new()
         },
+        marks_bundled_skips: config.marks_bundled_skips(),
         unpack_skips,
         deprecations,
         funding,
