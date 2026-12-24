@@ -18,6 +18,7 @@ use crate::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
             project_has_any_scripts, publish_noop, root_has_project_scripts,
         },
+        noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
         prefetch_session::EarlyStaging,
         preflight::{
@@ -343,6 +344,17 @@ pub(super) fn noop_or_in_place(
                         ));
                     }
                     if need_isolate {
+                        if !npm_would_save_the_same(
+                            opts,
+                            &ctx.lockfile_raw,
+                            &ctx.plan,
+                            &ctx.manifests,
+                            &tree,
+                        ) {
+                            return Ok(ControlFlow::Break(
+                                ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON),
+                            ));
+                        }
                         let Some(any) = detach_tree(opts, &ctx.plan, materializer) else {
                             return Ok(ControlFlow::Break(
                                 ctx.emit_fallback(POST_RESOLVE_HARDLINKS_REASON),

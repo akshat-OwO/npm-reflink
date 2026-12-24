@@ -1,8 +1,12 @@
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::{
     eligibility::Plan,
@@ -106,3 +110,51 @@ pub(super) fn hidden_lockfile_is_older(cwd: &Path, than: SystemTime) -> bool {
         .and_then(|meta| meta.modified())
         .is_ok_and(|mtime| mtime < than)
 }
+
+#[derive(Deserialize)]
+struct SavedTree<'a> {
+    #[serde(borrow)]
+    name: Option<&'a RawValue>,
+    #[serde(borrow)]
+    version: Option<&'a RawValue>,
+    #[serde(borrow)]
+    packages: BTreeMap<String, &'a RawValue>,
+}
+
+fn lists_what_npm_resolved(hidden: &str, package_lock: Option<&str>, resolved: &str) -> bool {
+    if resolved.contains("\"inBundle\"") && package_lock != Some(resolved) {
+        return false;
+    }
+    let read = |text| serde_json::from_str::<SavedTree<'_>>(text).ok();
+    let (Some(hidden), Some(resolved)) = (read(hidden), read(resolved)) else {
+        return false;
+    };
+    let text = |value: Option<&RawValue>| value.map(|raw| raw.get().to_owned());
+    text(hidden.name) == text(resolved.name)
+        && text(hidden.version) == text(resolved.version)
+        && hidden.packages.iter().all(|(location, entry)| {
+            resolved
+                .packages
+                .get(location)
+                .is_some_and(|other| other.get() == entry.get())
+                && !entry.get().contains("\"extraneous\"")
+        })
+}
+
+pub(crate) fn npm_would_save_the_same(
+    opts: &FastPathOptions,
+    lockfile_raw: &str,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    tree: &NoopTree,
+) -> bool {
+    let read = |file: &str| fs::read_to_string(opts.cwd.join(file)).ok();
+    noop_changes_nothing(opts, lockfile_raw, plan, manifests, tree.clone())
+        && read(HIDDEN_LOCKFILE_REL).is_some_and(|hidden| {
+            let package_lock = read("package-lock.json");
+            lists_what_npm_resolved(&hidden, package_lock.as_deref(), lockfile_raw)
+        })
+}
+
+#[cfg(test)]
+mod tests;

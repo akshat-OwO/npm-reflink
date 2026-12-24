@@ -143,7 +143,26 @@ fn an_unchanged_tree_with_private_files_is_left_to_the_binary() {
     if cfg!(target_os = "linux") {
         assert!(shared(&hooked).contains(&hooked.join("node_modules/keep/index.js")));
     }
-    for install in ["first", "second"] {
+    let becomes_a_dev_dependency = |dir: &Path| {
+        let file = dir.join("package.json");
+        let mut root: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let range = root["dependencies"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changer")
+            .unwrap();
+        root["devDependencies"] = json!({ "changer": range });
+        fs::write(&file, format!("{root:#}\n")).unwrap();
+    };
+    for (install, answer) in [
+        ("first", "status=noop"),
+        ("second", "status=noop"),
+        ("new-flags", "reason=post-resolve-lockfile-save"),
+    ] {
+        if install == "new-flags" {
+            becomes_a_dev_dependency(&vanilla);
+            becomes_a_dev_dependency(&hooked);
+        }
         let plain = h.npm(&vanilla, false, &["install"]);
         let out = h
             .npm_cmd(&hooked, true)
@@ -154,10 +173,16 @@ fn an_unchanged_tree_with_private_files_is_left_to_the_binary() {
         let stderr = stderr_str(&out);
         assert!(out.status.success(), "{install}: {stderr}");
         assert!(
-            stderr.contains("post-resolve fast-path: status=noop"),
+            stderr
+                .lines()
+                .any(|line| line.contains("post-resolve fast-path: ") && line.contains(answer)),
             "{install}: {stderr}"
         );
-        assert!(!stderr.contains("worker pid="), "{install}: {stderr}");
+        assert_eq!(
+            stderr.contains("worker pid="),
+            install == "new-flags",
+            "{install}: {stderr}"
+        );
         assert_eq!(shared(&hooked), Vec::<PathBuf>::new(), "{install}");
         assert_eq!(npm_summary(&out), npm_summary(&plain), "{install}");
         assert_projects_match(&vanilla, &hooked);
