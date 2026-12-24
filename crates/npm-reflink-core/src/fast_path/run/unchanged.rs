@@ -74,9 +74,15 @@ impl NpmSkips {
 
 fn package_folders(cwd: &Path, plan: &Plan) -> Option<BTreeMap<String, FileStamp>> {
     let mut stamps = BTreeMap::new();
-    let parents = plan.nodes.iter().filter_map(|node| Path::new(&node.path).parent());
+    let parents = plan
+        .nodes
+        .iter()
+        .filter_map(|node| Path::new(&node.path).parent());
     for folder in parents.collect::<BTreeSet<_>>() {
-        stamps.insert(folder.to_str()?.to_owned(), FileStamp::of(&cwd.join(folder))?);
+        stamps.insert(
+            folder.to_str()?.to_owned(),
+            FileStamp::of(&cwd.join(folder))?,
+        );
         let commands = folder.join(".bin");
         if let Some(stamp) = FileStamp::of(&cwd.join(&commands)) {
             stamps.insert(commands.to_str()?.to_owned(), stamp);

@@ -132,7 +132,11 @@ fn make_hook_of_another_binary(hook_path: &Path) {
         .unwrap();
     let name = main.file_name().unwrap().to_string_lossy().into_owned();
     let text = fs::read_to_string(&main).unwrap();
-    let old = text.replacen("const RECORDED_BIN_SIZE = ", "const RECORDED_BIN_SIZE = 1", 1);
+    let old = text.replacen(
+        "const RECORDED_BIN_SIZE = ",
+        "const RECORDED_BIN_SIZE = 1",
+        1,
+    );
     assert_ne!(old, text);
     fs::write(dir.join("hook-main-old.cjs"), old).unwrap();
     fs::write(hook_path, loader.replace(&name, "hook-main-old.cjs")).unwrap();
