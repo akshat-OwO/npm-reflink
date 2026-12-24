@@ -9,7 +9,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{LoadedProject, RunCtx, plan::preflight, with_skipped};
+use super::{LoadedProject, RunCtx, finished, plan::preflight};
 use crate::{
     eligibility::Plan,
     fast_path::{
@@ -129,7 +129,7 @@ pub(super) fn answer_if_unchanged(
     {
         return None;
     }
-    let result = with_skipped(&ctx, result);
+    let result = finished(&ctx, result);
     Some(IfUnchanged {
         lockfile,
         hidden_lockfile,
