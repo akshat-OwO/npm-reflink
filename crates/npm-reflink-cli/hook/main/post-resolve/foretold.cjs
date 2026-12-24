@@ -41,7 +41,10 @@ function postResolveForetold({ fs, path, postResolve }, { root, lockJson, facts 
       sameFacts(foretold, facts) &&
       fs.readFileSync(lockfile, 'utf8') === lockJson &&
       isFileAsStamped(fs, lockfile, foretold.lockfile) &&
-      isFileAsStamped(fs, hiddenLockfile, foretold.hiddenLockfile)
+      isFileAsStamped(fs, hiddenLockfile, foretold.hiddenLockfile) &&
+      Object.entries(foretold.folders).every(([folder, stamp]) =>
+        isFileAsStamped(fs, path.join(root, folder), stamp),
+      )
     ) {
       printForetoldStatus(foretold.result);
       return foretold.result;

@@ -4,6 +4,7 @@ use super::*;
 
 const TOUCH_HIDDEN_LOCKFILE: &str = "touch node_modules/.package-lock.json";
 const TOUCH_LOCKFILE: &str = "touch package-lock.json";
+const REMOVE_PACKAGE_ONCE: &str = "[ -e removed ] || rm -r node_modules/changer; touch removed";
 const LOSE_EXECUTE_BIT: &str = "chmod 644 ws/cli.js";
 
 fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> PathBuf {
@@ -56,6 +57,7 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
         ),
         ("lockfile-written-since", "", TOUCH_LOCKFILE, 2),
         ("package-missing", "rm -r node_modules/changer", "", 2),
+        ("package-removed-since", "", REMOVE_PACKAGE_ONCE, 2),
         ("command-not-executable", LOSE_EXECUTE_BIT, "", 1),
         (
             "command-links-elsewhere-and-not-executable",
@@ -71,8 +73,9 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
         for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
             write_project(dir, &files);
             h.npm(dir, hook, &["install"]);
+            let since = if hook { "" } else { after_a_run };
             let shell = Command::new("sh")
-                .args(["-ec", before])
+                .args(["-ec", &format!("{before}\n{since}")])
                 .current_dir(dir)
                 .status()
                 .unwrap();

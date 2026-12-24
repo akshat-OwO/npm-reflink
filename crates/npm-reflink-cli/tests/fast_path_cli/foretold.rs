@@ -18,6 +18,8 @@ fn the_first_run_answers_only_when_no_listed_package_counts() {
             let expected = serde_json::json!(["node_modules/left-out"]);
             assert_eq!(answer["unsupported"], expected, "{case}");
             assert_eq!(answer["result"]["status"], "noop", "{case}");
+            let folders: Vec<_> = answer["folders"].as_object().unwrap().keys().collect();
+            assert_eq!(folders, ["node_modules", "node_modules/.bin"], "{case}");
         }
     }
 }

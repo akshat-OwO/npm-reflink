@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     ops::ControlFlow,
     path::Path,
@@ -28,6 +28,7 @@ use crate::{
 pub struct IfUnchanged {
     pub lockfile: FileStamp,
     pub hidden_lockfile: FileStamp,
+    pub folders: BTreeMap<String, FileStamp>,
     #[serde(flatten)]
     pub(crate) skips: NpmSkips,
     pub result: FastPathResult,
@@ -71,6 +72,19 @@ impl NpmSkips {
     }
 }
 
+fn package_folders(cwd: &Path, plan: &Plan) -> Option<BTreeMap<String, FileStamp>> {
+    let mut stamps = BTreeMap::new();
+    let parents = plan.nodes.iter().filter_map(|node| Path::new(&node.path).parent());
+    for folder in parents.collect::<BTreeSet<_>>() {
+        stamps.insert(folder.to_str()?.to_owned(), FileStamp::of(&cwd.join(folder))?);
+        let commands = folder.join(".bin");
+        if let Some(stamp) = FileStamp::of(&cwd.join(&commands)) {
+            stamps.insert(commands.to_str()?.to_owned(), stamp);
+        }
+    }
+    Some(stamps)
+}
+
 pub(super) fn answer_if_unchanged(
     first_run: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
@@ -105,6 +119,7 @@ pub(super) fn answer_if_unchanged(
         return None;
     };
     let skips = NpmSkips::planned_as(&ctx)?;
+    let folders = package_folders(cwd, &ctx.plan)?;
     let tree = noop_tree_state(cwd, &ctx.plan, &ctx.manifests)?;
     if tree.installed_bundles_differ {
         return None;
@@ -133,6 +148,7 @@ pub(super) fn answer_if_unchanged(
     Some(IfUnchanged {
         lockfile,
         hidden_lockfile,
+        folders,
         skips,
         result,
     })
