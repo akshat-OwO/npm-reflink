@@ -315,6 +315,7 @@ fn a_waiting_check_ends_when_the_store_is_deleted() {
 #[test]
 fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     static NPM_RUNS: AtomicBool = AtomicBool::new(true);
+    static WAITS: AtomicBool = AtomicBool::new(false);
 
     let installed = Installed::new();
     let store = &installed.env.store;
@@ -331,10 +332,14 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
 
     let wait = CheckWait {
         idle: IDLE,
-        is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
+        is_running: |_| {
+            WAITS.store(true, Ordering::Relaxed);
+            NPM_RUNS.load(Ordering::Relaxed)
+        },
     };
     let check = check_in_background(store, wait);
     drop(guard);
+    wait_until("the check to wait", || WAITS.load(Ordering::Relaxed));
     assert!(check.recv_timeout(IDLE * 3).is_err(), "npm still runs");
     assert_eq!(
         installed.pending_files(),
