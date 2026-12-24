@@ -92,6 +92,18 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
     }
 }
 
+fn npm_turns_on_its_compile_cache() -> bool {
+    let (_, npm_dir) = detect_active_npm_runtime().expect("find the active npm");
+    let node = Command::new("node")
+        .args(["-p", "typeof require('module').enableCompileCache"])
+        .output()
+        .unwrap();
+    node.stdout.starts_with(b"function")
+        && fs::read_to_string(npm_dir.join("lib/cli.js"))
+            .unwrap()
+            .contains("enableCompileCache()")
+}
+
 #[test]
 fn a_fast_path_install_never_fills_npms_compile_cache() {
     if !assert_npm_available() || !resolves_with_fast_path(Strategy::Hoisted) {
@@ -119,5 +131,5 @@ fn a_fast_path_install_never_fills_npms_compile_cache() {
     assert!(!filled, "a Fast-Path Install fills the cache: {stderr}");
 
     let (stderr, filled) = install("resolves", &project_npm_resolves_every_time());
-    assert!(filled, "npm finds nothing in its cache: {stderr}");
+    assert_eq!(filled, npm_turns_on_its_compile_cache(), "{stderr}");
 }
