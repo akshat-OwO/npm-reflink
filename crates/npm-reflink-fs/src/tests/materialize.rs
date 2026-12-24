@@ -148,10 +148,13 @@ fn sample_modes(dir: &Path) -> [u32; 5] {
     ]
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn private_files_keep_the_mtimes_of_the_store_entry() {
-    use std::time::{Duration, SystemTime};
+    use std::{
+        os::unix::fs::MetadataExt as _,
+        time::{Duration, SystemTime},
+    };
 
     let temp = TempDir::new().unwrap();
     let store_root = temp.path().join("store");
@@ -164,17 +167,50 @@ fn private_files_keep_the_mtimes_of_the_store_entry() {
         file.set_modified(time).unwrap();
     }
 
-    let dst = temp.path().join("private");
-    let backend = Materializer::with_umask(Umask::new(0o022))
-        .materialize_entry(&entry, &dst, Mode::Mutable, Umask::default())
+    let umask = Umask::new(0o022);
+    let mat = Materializer::with_umask(umask);
+    let private = temp.path().join("private");
+    mat.materialize_entry(&entry, &private, Mode::Mutable, Umask::default())
         .unwrap();
-    if backend != Backend::Clonefile {
-        eprintln!("skipping the mtime check: tempdir backend was {backend}");
-        return;
-    }
+
+    let dev = sys::device_id(&fs::metadata(&store_root).unwrap());
+    let walk = |name: &str, mode, strategy| {
+        let dst = temp.path().join(name);
+        let pair = DevicePair {
+            src_dev: dev,
+            dst_dev: dev,
+        };
+        let masks = Masks {
+            root: umask,
+            contents: umask,
+        };
+        mat.materialize_by_walk(
+            entry.path(),
+            &dst,
+            mode,
+            pair,
+            strategy,
+            masks,
+            Source::ReadOnlyEntry,
+        )
+        .unwrap();
+        dst
+    };
+    let copied = walk("copied", Mode::Mutable, WalkStrategy::Copy);
+    let isolated = walk("isolated", Mode::Shared, WalkStrategy::TryHardlink);
     for file in files {
-        let meta = fs::metadata(dst.join(file)).unwrap();
-        assert_eq!(meta.modified().unwrap(), time, "{file}");
+        mat.isolate_hardlinked_file(&isolated.join(file), umask)
+            .unwrap();
+    }
+
+    for dir in [private, copied, isolated] {
+        for file in files {
+            let path = dir.join(file);
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.modified().unwrap(), time, "{}", path.display());
+            assert_eq!(meta.nlink(), 1, "{}", path.display());
+            assert_eq!(mode_bits(&path), 0o644, "{}", path.display());
+        }
     }
 }
 

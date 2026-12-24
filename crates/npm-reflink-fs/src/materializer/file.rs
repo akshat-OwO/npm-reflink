@@ -1,7 +1,5 @@
 use std::{fs, io, path::Path};
 
-use npm_reflink_core::umask::Umask;
-
 #[cfg(target_os = "linux")]
 use super::device_cache::CachedClone;
 use super::{
@@ -13,7 +11,7 @@ use super::{
 use crate::{
     Backend, Mode, backend::classify_fallback, probe::is_definitive_clone_unsupported_error,
 };
-use crate::{FsError, sys, validate::apply_file_permissions};
+use crate::{FsError, sys};
 
 impl Materializer {
     pub(super) fn materialize_regular_file(
@@ -43,7 +41,7 @@ impl Materializer {
 
                 match sys::linux::ficlone(&src_file, &dst_file) {
                     Ok(()) => {
-                        apply_file_permissions(&dst_file, dst_path, &src_meta, state.umask)?;
+                        state.finish_private_file(&dst_file, dst_path, &src_meta)?;
                         state.used_reflink = true;
                         if state.strategy == WalkStrategy::TryReflink && src_meta.len() > 0 {
                             self.record_clone_supported(state.pair, Backend::Reflink);
@@ -60,7 +58,7 @@ impl Materializer {
                             dst: dst_path.to_path_buf(),
                             source,
                         })?;
-                        apply_file_permissions(&dst_file, dst_path, &src_meta, state.umask)?;
+                        state.finish_private_file(&dst_file, dst_path, &src_meta)?;
                         state.used_copy = true;
                         Ok(())
                     }
@@ -92,7 +90,7 @@ impl Materializer {
                                     source,
                                 }
                             })?;
-                            apply_file_permissions(&dst_file, dst_path, &src_meta, state.umask)?;
+                            state.finish_private_file(&dst_file, dst_path, &src_meta)?;
                             state.used_copy = true;
                             Ok(())
                         }
@@ -108,7 +106,7 @@ impl Materializer {
                 self.materialize_hardlink_or_copy(src_path, dst_path, state)
             }
             WalkStrategy::Copy => {
-                copy_regular_file(src_path, dst_path, state.umask)?;
+                copy_regular_file(src_path, dst_path, state)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -122,7 +120,7 @@ impl Materializer {
         state: &mut WalkState,
     ) -> Result<(), FsError> {
         if state.umask.hides_from_group_or_other() || !state.hardlink_allowed {
-            copy_regular_file(src_path, dst_path, state.umask)?;
+            copy_regular_file(src_path, dst_path, state)?;
             state.used_copy = true;
             return Ok(());
         }
@@ -136,7 +134,7 @@ impl Materializer {
                 Ok(())
             }
             Err(err) if sys::is_too_many_links_error(&err) => {
-                copy_regular_file(src_path, dst_path, state.umask)?;
+                copy_regular_file(src_path, dst_path, state)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -158,7 +156,7 @@ impl Materializer {
                     }
                 }
                 state.strategy = WalkStrategy::Copy;
-                copy_regular_file(src_path, dst_path, state.umask)?;
+                copy_regular_file(src_path, dst_path, state)?;
                 state.used_copy = true;
                 Ok(())
             }
@@ -201,7 +199,11 @@ impl Materializer {
     }
 }
 
-fn copy_regular_file(src_path: &Path, dst_path: &Path, umask: Umask) -> Result<(), FsError> {
+fn copy_regular_file(
+    src_path: &Path,
+    dst_path: &Path,
+    state: &WalkState<'_>,
+) -> Result<(), FsError> {
     let mut src_file = fs::File::open(src_path).map_err(|source| FsError::Copy {
         src: src_path.to_path_buf(),
         dst: dst_path.to_path_buf(),
@@ -221,7 +223,7 @@ fn copy_regular_file(src_path: &Path, dst_path: &Path, umask: Umask) -> Result<(
         dst: dst_path.to_path_buf(),
         source,
     })?;
-    apply_file_permissions(&dst_file, dst_path, &src_meta, umask)
+    state.finish_private_file(&dst_file, dst_path, &src_meta)
 }
 
 pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {

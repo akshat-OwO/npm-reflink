@@ -231,6 +231,10 @@ pub(crate) fn apply_file_permissions(
         })
 }
 
+pub(crate) fn copy_mtime(from: &fs::Metadata, to: &fs::File) {
+    let _ = from.modified().and_then(|mtime| to.set_modified(mtime));
+}
+
 #[cfg(unix)]
 pub(crate) fn apply_dir_permissions(dst_dir: &Path, umask: Umask) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;

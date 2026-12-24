@@ -15,8 +15,8 @@ use super::{
 use crate::{
     Backend, DevicePair, FsError, Mode, sys,
     validate::{
-        CleanupGuard, apply_dir_permissions, create_symlink, lexical_target_within_root,
-        validate_symlink_list,
+        CleanupGuard, apply_dir_permissions, apply_file_permissions, copy_mtime, create_symlink,
+        lexical_target_within_root, validate_symlink_list,
     },
 };
 
@@ -42,6 +42,21 @@ pub(super) struct WalkState<'a> {
     pub(super) used_copy: bool,
     pub(super) symlinks: Vec<(PathBuf, PathBuf)>,
     emptied: Option<&'a BTreeSet<PathBuf>>,
+    keeps_mtimes: bool,
+}
+
+impl WalkState<'_> {
+    pub(super) fn finish_private_file(
+        &self,
+        file: &fs::File,
+        path: &Path,
+        source_meta: &fs::Metadata,
+    ) -> Result<(), FsError> {
+        if self.keeps_mtimes {
+            copy_mtime(source_meta, file);
+        }
+        apply_file_permissions(file, path, source_meta, self.umask)
+    }
 }
 
 impl Materializer {
@@ -92,6 +107,7 @@ impl Materializer {
                 Source::TreeEmptying(emptied) if !emptied.is_empty() => Some(emptied),
                 _ => None,
             },
+            keeps_mtimes: matches!(source, Source::ReadOnlyEntry | Source::WritableEntry),
         };
 
         self.walk_dir(src, dst, Path::new(""), &mut state)?;

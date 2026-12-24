@@ -9,13 +9,15 @@ A kept file with the size and the exact mtime of the Store Entry's file counts a
 - **Known and accepted.** An edit that keeps the size and puts the old mtime back, as `touch -r` or `cp -p` can, goes unnoticed. The Build Cache then restores a build made with the unedited file. The user decided this on 2026-12-24. "A miss beats a wrong hit" stays the rule for everything else in the key.
 - **An mtime on a whole second proves nothing.** Archives and container images cut mtimes to seconds or set all of them to one date, and an edited file then has the same mtime as the store's. Such a file is read.
 - **Paths, symlink targets and execute bits** are compared either way.
-- **A differing mtime isn't an edit.** It only means that the file is read. That covers files npm unpacked itself, files copied one by one and Store Entries that were repaired.
+- **A differing mtime isn't an edit.** It only means that the file is read. That covers files npm unpacked itself, files the hook copied and Store Entries that were repaired.
 
 ## Why
 
 One package with a saved build was added to 80 kept packages with 4,000 private files. On a machine with 16 cores and Btrfs, the check took 58 ms. The threads together spent 687 ms on reading files and 84 ms on listing folders and `stat`. With hardlinks, where nothing is read, the check took 15 ms.
 
 macOS clones a package with one `clonefile`, which keeps the mtimes, so nearly all of its files are covered.
+
+On Linux, `FICLONE` and copies make new files with new mtimes, so an install sets the store file's mtime on each private file it makes. So does the step that gives a hardlinked package private files before its scripts run. That is one more system call per file. If it fails, the file is only read later. Hardlinks and files copied into the store are left alone.
 
 ## Rejected
 
