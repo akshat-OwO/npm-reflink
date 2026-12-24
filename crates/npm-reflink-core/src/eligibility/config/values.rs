@@ -21,6 +21,13 @@ pub(super) fn ini_value_display(val: &IniValue) -> String {
     }
 }
 
+pub(super) fn expanded_value(val: &IniValue, env: &BTreeMap<String, String>) -> String {
+    match val {
+        IniValue::String(s) => env_replace(s.trim(), env).trim().to_owned(),
+        other => ini_value_display(other),
+    }
+}
+
 pub(super) fn parse_replace_registry_host_value(
     val: &IniValue,
     env: &BTreeMap<String, String>,

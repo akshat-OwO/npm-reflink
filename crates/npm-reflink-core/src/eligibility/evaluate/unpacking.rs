@@ -183,12 +183,9 @@ pub(super) fn skipped_while_unpacking<'a>(
     }
     let skips = UnpackSkips {
         bundled,
-        never_marked: BTreeSet::new(),
-        marked_at_times: BTreeSet::new(),
-        leaves_a_bundle: false,
         unread_bundlers: unread.into_iter().map(str::to_owned).collect(),
         missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
-        missing_bundlers: BTreeSet::new(),
+        ..UnpackSkips::default()
     };
     (in_lockfile, skips)
 }

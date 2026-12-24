@@ -116,7 +116,7 @@ pub(super) fn apply_config_entry(
             layer.lockfile_version = Some(if is_null_value(&value, env) {
                 None
             } else {
-                Some(ini_value_display(&value))
+                Some(expanded_value(&value, env))
             });
         }
         "package-lock-only" => {

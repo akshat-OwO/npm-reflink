@@ -189,3 +189,34 @@ fn npm_install_keeps_the_fast_path_for_a_format_npm_writes() {
         }
     }
 }
+
+#[test]
+fn a_valid_lockfile_version_is_read_as_npm_reads_it() {
+    let project = Project::with_a(3, unchanged);
+    for (npmrc, name, value) in [
+        ("lockfile-version=${FORMAT}\n", "FORMAT", "3"),
+        ("lockfile-version=${FORMAT}\n", "FORMAT", "null"),
+        ("lockfile-version=\"3\"\n", "UNUSED", ""),
+        ("", "npm_config_lockfile_version", " 3 "),
+        ("", "npm_config_lockfile_version", ""),
+    ] {
+        fs::write(project.dir.path().join(".npmrc"), npmrc).unwrap();
+        let env = BTreeMap::from([(name.to_owned(), value.to_owned())]);
+        for npm in NPMS {
+            let (_npm_dir, runtime) = npm_runtime_with_version(npm);
+            for argv in [&["install"][..], &["ci"]] {
+                let decision = eval_dir_rt(
+                    project.dir.path(),
+                    argv,
+                    linux_glibc(),
+                    &env,
+                    Some(&runtime),
+                );
+                assert!(
+                    matches!(&decision, Eligibility::Eligible(plan) if plan.lockfile_save.is_none()),
+                    "npm {npm} {argv:?} {npmrc:?} {name}={value:?}: {decision:?}"
+                );
+            }
+        }
+    }
+}
