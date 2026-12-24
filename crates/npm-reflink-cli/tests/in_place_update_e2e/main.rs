@@ -23,6 +23,8 @@ use updates::*;
 use crate::common::*;
 
 #[cfg(test)]
+mod foretold;
+#[cfg(test)]
 mod harness;
 #[cfg(test)]
 mod post_resolve;

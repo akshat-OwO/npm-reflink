@@ -7,8 +7,9 @@ function installExtractHook(
   probedSources = new Map(),
   startedAt = Date.now(),
   postResolve = null,
+  rulesOutLinked = false,
 ) {
-  useNpmCompileCache(npmDir);
+  fillNpmCompileCache(npmDir);
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
   installResolutionWrappers(path, npmDir);
   let pacote;
@@ -200,7 +201,9 @@ function installExtractHook(
   const { needsMutableForProjectScripts, ensureClient } = x;
   x.runScriptHooked = patchRunScript(x);
   patchBinLinksFixBin(x);
-  preloadIsolatedReifier(fs, path, npmDir);
+  if (!rulesOutLinked) {
+    preloadIsolatedReifier(fs, path, npmDir);
+  }
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
   patchArboristReify(x);
   patchArboristBuildIdealTree(x);

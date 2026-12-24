@@ -82,6 +82,7 @@ function dispatchFastPath(h) {
     fallBackToNpm(
       `status=${result.status} reason=${result.reason || 'unknown'}`,
       postResolveRun(result),
+      result.rulesOutLinked === true,
     );
     reportReasons(result);
     return;

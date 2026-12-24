@@ -16,11 +16,12 @@ use crate::{
         noop::has_existing_tree_to_reconcile,
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
+        preflight::effective_npm_major,
         result::{FastPathError, FastPathResult, FastPathStatus},
         store_access::{open_cacache_bridge, open_store},
     },
     lockfile::ProjectManifests,
-    policy::Policy,
+    policy::{Policy, ScriptPolicy},
     store::Store,
 };
 
@@ -28,6 +29,9 @@ mod commit;
 mod plan;
 mod rounds;
 mod stage;
+mod unchanged;
+
+pub use unchanged::{FileStamp, IfUnchanged};
 
 macro_rules! proceed {
     ($phase:expr) => {
@@ -56,6 +60,49 @@ pub(super) struct RunCtx<'r> {
     pub(super) reads_bundles: bool,
 }
 
+pub(super) struct LoadedProject {
+    config: NpmConfig,
+    lockfile_raw: String,
+    manifests: ProjectManifests<'static>,
+    argv: Vec<String>,
+}
+
+impl<'r> RunCtx<'r> {
+    fn new(
+        opts: &'r FastPathOptions,
+        materializer: &'r dyn PackageMaterializer,
+        project: LoadedProject,
+        plan: Box<Plan>,
+    ) -> Self {
+        let LoadedProject {
+            config,
+            lockfile_raw,
+            manifests,
+            argv,
+        } = project;
+        let npm_major = effective_npm_major(opts);
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = ScriptPolicy::resolve(npm_major, &manifests.root, &config, &argv_refs);
+        Self {
+            opts,
+            materializer,
+            total_start: Instant::now(),
+            timings: PhaseTimings::default(),
+            owned: BTreeSet::new(),
+            plan_only: false,
+            plan,
+            config,
+            lockfile_raw,
+            manifests,
+            argv,
+            npm_major,
+            policy,
+            pass: Pass::First,
+            reads_bundles: false,
+        }
+    }
+}
+
 impl RunCtx<'_> {
     pub(super) fn emit_fallback(&self, reason: &str) -> FastPathResult {
         let elapsed = self.total_start.elapsed();
@@ -63,7 +110,9 @@ impl RunCtx<'_> {
             self.timings
                 .emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
         }
-        FastPathResult::fallback(reason, elapsed)
+        let mut result = FastPathResult::fallback(reason, elapsed);
+        result.rules_out_linked = !self.plan.is_linked();
+        result
     }
 
     pub(super) fn preserve_dots(&self) -> bool {

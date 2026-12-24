@@ -83,6 +83,7 @@ pub(super) fn skipped_packages<'a>(
         }
         return Ok((skipped, UnpackSkips::default()));
     }
+    let mut all_unsupported: BTreeSet<String> = BTreeSet::new();
     let mut unsupported: Vec<&str> = Vec::new();
     for (loc, entry) in packages {
         let loc = loc.as_ref();
@@ -116,6 +117,7 @@ pub(super) fn skipped_packages<'a>(
         if installable {
             continue;
         }
+        all_unsupported.insert(loc.to_owned());
         if optional_sets.rule().skips_while_unpacking() {
             if !omission.contains(loc) && !in_dependency_bundle(packages, loc) {
                 unsupported.push(loc);
@@ -132,7 +134,11 @@ pub(super) fn skipped_packages<'a>(
         unsupported.retain(|loc| !kept.contains(loc));
     }
     if unsupported.is_empty() {
-        return Ok((skipped, UnpackSkips::default()));
+        let skips = UnpackSkips {
+            unsupported: all_unsupported,
+            ..UnpackSkips::default()
+        };
+        return Ok((skipped, skips));
     }
     let (mut skipped, mut skips) = skipped_while_unpacking(
         &UnpackInputs {
@@ -158,6 +164,7 @@ pub(super) fn skipped_packages<'a>(
             .filter(|loc| in_dependency_bundle(packages, loc))
             .map(|loc| (*loc).to_owned()),
     );
+    skips.unsupported = all_unsupported;
     Ok((skipped, skips))
 }
 
