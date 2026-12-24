@@ -187,6 +187,32 @@ fn write_workspace(dir: &Path) {
     .unwrap();
 }
 
+pub(super) const STALE_YARN_LOCK: &str = r#"# yarn lockfile v1
+
+
+parent@^1.0.0:
+  version "1.0.0"
+  resolved "https://registry.npmjs.org/parent/-/parent-1.0.0.tgz"
+"#;
+
+pub(super) fn yarn_lock(dir: &Path) -> String {
+    fs::read_to_string(dir.join("yarn.lock")).unwrap()
+}
+
+pub(super) fn assert_yarn_lock_warning(label: &str, dir: &Path, out: &Output, kept: bool) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .matches("npm warn npm-reflink found yarn.lock.")
+            .count(),
+        usize::from(kept),
+        "{label}: yarn.lock warnings:\n{stderr}"
+    );
+    if kept {
+        assert_eq!(yarn_lock(dir), STALE_YARN_LOCK, "{label}: yarn.lock");
+    }
+}
+
 pub(super) fn write_project(dir: &Path, files: &Files) {
     for (rel, contents) in files {
         let path = dir.join(rel);

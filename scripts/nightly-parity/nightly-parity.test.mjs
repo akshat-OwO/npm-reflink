@@ -70,6 +70,35 @@ test('reports each part of an install that differs, and nothing else', () => {
   for (const [name, changes, expected] of cases) assert.deepEqual(kinds(run(), run(changes)), expected, name);
 });
 
+test('accepts an unchanged yarn.lock only with the warning about it', () => {
+  const warning = 'npm warn npm-reflink found yarn.lock. Updating it is not supported, so it was left as it is';
+  const withYarnLock = (hash, changes = {}, file = 'yarn.lock', mode = '0644') =>
+    run({ tree: `${run().tree}f ${file} ${mode} 5 ${hash} links=1\n`, ...changes });
+  const plain = withYarnLock('b'.repeat(64));
+  const warned = { stderr: `${warning}\n`, keptYarnLock: 'yarn.lock' };
+  const contents = (file) => `project-files: ~ ${file}: contents differ (5 ${'b'.repeat(64)} -> 5 ${HASH})`;
+  const cases = [
+    ['kept and warned', plain, withYarnLock(HASH, warned), []],
+    ['npm had nothing to update', withYarnLock(HASH), withYarnLock(HASH, warned), []],
+    ['kept without the warning', plain, withYarnLock(HASH, { keptYarnLock: 'yarn.lock' }), [contents('yarn.lock')]],
+    [
+      'warned but changed',
+      plain,
+      withYarnLock(HASH, { ...warned, keptYarnLock: null }),
+      [contents('yarn.lock'), `stderr: + ${warning}`],
+    ],
+    ['warned twice', plain, withYarnLock(HASH, { ...warned, stderr: `${warning}\n`.repeat(2) }), [`stderr: + ${warning}`]],
+    ['another mode', plain, withYarnLock(HASH, warned, 'yarn.lock', '0755'), ['project-files: ~ yarn.lock: mode 0644 -> 0755']],
+    [
+      'a yarn.lock in another folder',
+      withYarnLock('b'.repeat(64), {}, 'app/yarn.lock'),
+      withYarnLock(HASH, warned, 'app/yarn.lock'),
+      [contents('app/yarn.lock')],
+    ],
+  ];
+  for (const [name, a, b, expected] of cases) assert.deepEqual(kinds(a, b), expected, name);
+});
+
 test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
   const tree = (target, hash) =>
     `l app/node_modules/.bin/a -> ${target}\nf app/${HIDDEN} 0644 5 ${hash} links=1\n`;

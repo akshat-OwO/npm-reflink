@@ -297,6 +297,9 @@ export class Sandbox {
     const store = side.hook ? path.join(this.workDir, side.dir, 'store') : null;
     if (store) this.checkStore(store);
     const [stdout, stderr] = ['stdout', 'stderr'].map((name) => path.join(this.logs, `${log}.${name}`));
+    const yarnLock = path.join(cwd, 'yarn.lock');
+    const readYarnLock = () => unlessGone(() => fs.readFileSync(yarnLock), null);
+    const yarnLockBefore = readYarnLock();
     const started = Date.now();
     const exit = await run('npm', args, { cwd, env: this.npmEnv(side), stdout, stderr, timeoutMs });
     const ms = Date.now() - started;
@@ -317,6 +320,10 @@ export class Sandbox {
       // npm 10 with `install-strategy=linked` can delete the whole project.
       tree: fs.existsSync(this.checkout) ? await this.tool(process.execPath, [MANIFEST, this.checkout]) : '',
       locks,
+      keptYarnLock:
+        yarnLockBefore !== null && readYarnLock()?.equals(yarnLockBefore)
+          ? path.relative(this.checkout, yarnLock)
+          : null,
     };
   }
 }
