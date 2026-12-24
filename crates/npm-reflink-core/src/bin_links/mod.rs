@@ -82,8 +82,8 @@ pub use plan::{plan_bin_links, plan_rebuild_bins, plan_rebuilt_link_bins};
 
 mod link;
 pub use link::{
-    bins_to_relink, fix_bin_targets, mark_manifest_bins_executable, materialize_bin_links,
-    relink_bins,
+    bins_to_relink, fix_bin_targets, fix_replaced_bins, mark_manifest_bins_executable,
+    materialize_bin_links, relink_bins,
 };
 
 mod validate;
@@ -95,7 +95,9 @@ pub(crate) use validate::{regular_file_in_package, relative_posix_path, resolve_
 
 mod target_fix;
 pub use target_fix::{BinTargetFix, bin_target_fix};
-use target_fix::{ensure_executable_without_mutating_store, fix_bin_target};
+use target_fix::{
+    ensure_executable_without_mutating_store, fix_bin_target, fix_replaced_bin_target,
+};
 
 #[cfg(test)]
 mod tests;
