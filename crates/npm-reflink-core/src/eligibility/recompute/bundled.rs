@@ -123,6 +123,9 @@ fn skipped_bundles_of<'n>(
 ) -> BTreeMap<&'n str, Vec<&'n str>> {
     let mut bundles = BTreeMap::new();
     for (bundler, bundle) in skipped_bundlers {
+        if has_unlisted_copy(packages, bundler, bundle) {
+            continue;
+        }
         let has_shrinkwrap = has_shrinkwrap(packages, bundler);
         let listed = packages_inside(packages, bundler)
             .filter(|(_, entry)| bundle.unpacks && (has_shrinkwrap || entry.in_bundle))
@@ -131,6 +134,17 @@ fn skipped_bundles_of<'n>(
         bundles.insert(bundler.as_str(), listed);
     }
     bundles
+}
+
+fn has_unlisted_copy(packages: &Packages<'_>, bundler: &str, bundle: &SkippedBundler) -> bool {
+    let (Some(entry), Some(dir)) = (packages.get(bundler), &bundle.store_entry) else {
+        return false;
+    };
+    let folder = format!("{bundler}/node_modules/");
+    entry.normalized_bundle_dependencies().iter().any(|name| {
+        resolve_raw_dep_location(packages, bundler, name).is_some_and(|to| !to.starts_with(&folder))
+            && dir.join("node_modules").join(name).is_dir()
+    })
 }
 
 fn bundles_of<'n>(

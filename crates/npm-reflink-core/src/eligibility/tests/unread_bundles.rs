@@ -179,7 +179,7 @@ fn npm_removes_packages_that_only_a_skipped_bundle_with_its_own_copy_needs() {
             "node_modules/bundler": entry("bundler", json!({
                 "dependencies": { "hidden": "1.0.0" }, "bundleDependencies": ["hidden"],
             })),
-            HIDDEN: entry("hidden", json!({ "dependencies": { "below": "1.0.0" } })),
+            HIDDEN: entry("hidden", json!({ "dependencies": { "below": "1.0.0" }, "peer": true })),
             BELOW: entry("below", json!({})),
         });
         packages
@@ -244,5 +244,9 @@ fn npm_removes_packages_that_only_a_skipped_bundle_with_its_own_copy_needs() {
             .filter(|loc| plan.nodes.iter().any(|node| node.path == *loc))
             .collect();
         assert_eq!(installed, stays, "{label}");
+        assert!(
+            !plan.recomputed.flags.contains_key(HIDDEN),
+            "{label}: npm reads the bundled copy, and leaves the flags of this one alone"
+        );
     }
 }
