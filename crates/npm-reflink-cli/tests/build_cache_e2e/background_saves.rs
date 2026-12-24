@@ -416,6 +416,55 @@ fn a_build_is_read_before_npm_removes_an_optional_package_below_it() {
 }
 
 #[test]
+fn a_build_inside_an_optional_package_that_npm_removes_is_not_saved() {
+    if skip("a_build_inside_an_optional_package_that_npm_removes_is_not_saved") {
+        return;
+    }
+    let too_new = pkg(
+        "fixture-too-new",
+        "1.0.0",
+        json!({ "engines": { "node": ">=99" } }),
+        &[("index.js", b"module.exports = 1;\n", 0o644)],
+        json!({ "optional": true, "engines": { "node": ">=99" } }),
+    );
+    let unneeded = pkg(
+        "fixture-unneeded",
+        "1.0.0",
+        json!({ "scripts": { "postinstall": "node build.js" } }),
+        &[(
+            "build.js",
+            b"require('node:fs').writeFileSync(`${process.env.INIT_CWD}/ran.txt`, 'ran');\n",
+            0o644,
+        )],
+        json!({ "extraneous": true, "hasInstallScript": true }),
+    );
+    let env = Env::new(&[&too_new, &unneeded]);
+    let project = TempDir::new().unwrap();
+    let dir = project.path();
+    let nested = json!({
+        "node_modules/fixture-too-new/node_modules/fixture-unneeded": env.lock_entry(&unneeded),
+    });
+    env.write_project(
+        dir,
+        &[],
+        &[&too_new],
+        json!({
+            "lock": nested,
+            "optionalDependencies": { "fixture-too-new": "^1.0.0" }
+        }),
+    );
+
+    let out = env.npm_path_cmd(dir).output().unwrap();
+    assert_ok(&out, "npm ci with an optional package that doesn't fit");
+    let log = String::from_utf8_lossy(&out.stderr);
+    let ran = dir.join("ran.txt").exists();
+    assert_eq!(ran, log.contains("build miss (not-recorded)"), "{log}");
+    assert!(!dir.join("node_modules/fixture-too-new").exists());
+    assert!(!log.contains("worker build-ingest"), "{log}");
+    assert_eq!(env.built_entries(), 0);
+}
+
+#[test]
 fn a_save_that_hangs_or_dies_changes_nothing_for_npm() {
     if skip("a_save_that_hangs_or_dies_changes_nothing_for_npm") {
         return;

@@ -159,7 +159,7 @@ function saveBuildsDuringReify(x, proto) {
   };
   proto[removeTrash] = async function npmReflinkRemoveTrash(...args) {
     const trash = this[Symbol.for('trashList')];
-    if (!(trash instanceof Set) || x.buildSessions.some((session) => session.contains(trash))) {
+    if (!(trash instanceof Set) || x.buildSessions.some((session) => session.overlaps(trash))) {
       await x.buildsRead;
     }
     return originalRemoveTrash.apply(this, args);
