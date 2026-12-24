@@ -94,7 +94,7 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             } else {
                 fields.flags.remove(loc.as_ref());
             }
-            if is_loaded && !is_shrinkwrapped(loc) && has_tarball_fields(entry) {
+            if is_loaded && !is_shrinkwrapped(loc) && entry.has_tarball_fields() {
                 fields.read_from_disk.insert(loc.to_string());
             }
         }
@@ -133,17 +133,13 @@ fn skipped_bundles_of<'n>(
                 bundle.unpacks
                     && (has_shrinkwrap
                         || entry.in_bundle
-                            && (!has_tarball_fields(entry) || may_ship(bundler, bundle, loc)))
+                            && (!entry.has_tarball_fields() || may_ship(bundler, bundle, loc)))
             })
             .map(|(loc, _)| loc)
             .collect();
         bundles.insert(bundler.as_str(), listed);
     }
     bundles
-}
-
-fn has_tarball_fields(entry: &LockfilePackage<'_>) -> bool {
-    entry.resolved.is_some() || entry.integrity.is_some()
 }
 
 fn may_ship(bundler: &str, bundle: &SkippedBundler, loc: &str) -> bool {

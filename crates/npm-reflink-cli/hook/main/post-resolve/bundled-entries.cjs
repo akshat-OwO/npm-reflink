@@ -33,6 +33,70 @@ function postResolveBelowBundled(bundlers, { installed, options }) {
   return [...above].map(([node, found]) => ({ node, above: found }));
 }
 
+function postResolveFitsRange(version, name, spec, { npa, semver }) {
+  const fits = (range) => range === '*' || semver.satisfies(version, range, true);
+  const range = spec || '*';
+  if (semver.validRange(range, true) !== null) {
+    return fits(range);
+  }
+  try {
+    const { type, subSpec } = npa.resolve(name, range);
+    const isRange = type === 'alias' && ['range', 'version'].includes(subSpec.type);
+    return isRange && fits(subSpec.fetchSpec);
+  } catch {
+    return false;
+  }
+}
+
+function postResolveRejectedInBundle({ loaded }, context) {
+  const { tree, installed, isDownloaded, legacyPeerDeps, npmVersion, npa, semver } = context;
+  if (!semver.lt(npmVersion, '11.6.2')) {
+    return null;
+  }
+  const bundlers = loaded.map(postResolveLocation).filter((bundler) => installed[bundler]);
+  const folders = bundlers.map((bundler) => `${bundler}/node_modules/`);
+  const isShipped = (entry) => Boolean(entry) && !entry.link && !entry.resolved && !entry.integrity;
+  const isKept = (location, name, shipped) => {
+    const node = tree.inventory.get(location);
+    const edge = node && node.edgesOut.get(name);
+    if (!edge || !edge.to || !tree.inventory.get(shipped)) {
+      return false;
+    }
+    return !postResolveIsNew(edge.to) || !isDownloaded(edge.to);
+  };
+  for (const location of Object.keys(installed)) {
+    const entry = installed[location];
+    if (entry.inBundle || !isShipped(entry)) {
+      continue;
+    }
+    const bundler = bundlers[folders.findIndex((folder) => location.startsWith(folder))];
+    if (!bundler) {
+      continue;
+    }
+    const wanted = {
+      ...(legacyPeerDeps ? {} : entry.peerDependencies),
+      ...entry.dependencies,
+      ...entry.optionalDependencies,
+    };
+    for (const [name, spec] of Object.entries(wanted)) {
+      let folder = location;
+      while (folder.length > bundler.length && !installed[`${folder}/node_modules/${name}`]) {
+        folder = folder.slice(0, folder.lastIndexOf('/node_modules/'));
+      }
+      const found = `${folder}/node_modules/${name}`;
+      const other = installed[found];
+      if (
+        isShipped(other) &&
+        !postResolveFitsRange(other.version, name, spec, { npa, semver }) &&
+        !isKept(location, name, found)
+      ) {
+        return `${found} doesn't fit ${location}`;
+      }
+    }
+  }
+  return null;
+}
+
 async function postResolveInstalledInBundles(arb, belowBundled, installed) {
   const isInstalled = ({ child }) => Boolean(installed[postResolveLocation(child)]);
   if (!belowBundled.some(({ above }) => above.some(isInstalled))) {
