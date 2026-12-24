@@ -68,10 +68,6 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
   return kept;
 }
 
-function postResolveWithoutMarks(lockJson) {
-  return lockJson.replace(/"extraneous": ?true,\s*/g, '');
-}
-
 function postResolveFitsRange(version, name, spec, { npa, semver }) {
   const fits = (range) => range === '*' || semver.satisfies(version, range, true);
   const range = spec || '*';

@@ -72,8 +72,7 @@ async function tryPostResolve(x, r, arb, options) {
         return why_(`bundled-version-rejected: ${rejected}`);
       }
     }
-    const keeps = !fresh && postResolveKeepInstalledBundles(bundlers, { tree, installed });
-    if (keeps) {
+    if (!fresh && postResolveKeepInstalledBundles(bundlers, { tree, installed })) {
       bundlers = postResolveBundlers(tree);
     }
     const belowBundled = postResolveBelowBundled(bundlers, { installed, options: arb.options });
@@ -128,8 +127,7 @@ async function tryPostResolve(x, r, arb, options) {
       return why_(`lockfile: ${err && err.message}`);
     }
     const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
-    const resolvedJson = keeps ? postResolveWithoutMarks(lockJson) : lockJson;
-    const lockText = `${resolvedJson}\0${JSON.stringify(facts)}`;
+    const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
       try {
