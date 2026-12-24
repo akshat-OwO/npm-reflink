@@ -86,12 +86,12 @@ fn a_build_is_read_before_the_projects_own_scripts_change_it() {
     let simple = simple_pkg("fixture-simple", "postinstall");
     let env = Env::new(&[&simple]);
     let [editing, plain] = [(); 2].map(|()| TempDir::new().unwrap());
-    let edit = "node -e \"require('node:fs').appendFileSync('node_modules/fixture-simple/out/built.txt', 'root\\n')\"";
+    let edit = "node -e \"require('node:fs').appendFileSync('node_modules/fixture-simple/out/built.txt', process.env.npm_lifecycle_event + '\\n')\"";
     env.write_project(
         editing.path(),
         &[&simple],
         &[&simple],
-        json!({ "scripts": { "postinstall": edit } }),
+        json!({ "scripts": { "dependencies": edit, "postinstall": edit } }),
     );
     env.write_project(plain.path(), &[&simple], &[&simple], json!({}));
 
@@ -100,8 +100,8 @@ fn a_build_is_read_before_the_projects_own_scripts_change_it() {
         .env(STALL, "reading-project:1000")
         .output()
         .unwrap();
-    assert_installed(&out, "npm ci with a root script");
-    assert_eq!(built(editing.path()), "built\nroot\n");
+    assert_installed(&out, "npm ci with root scripts");
+    assert_eq!(built(editing.path()), "built\ndependencies\npostinstall\n");
     env.wait_for_a_built_entry();
 
     let out = env.hooked(plain.path());

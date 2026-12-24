@@ -17,6 +17,7 @@ use crate::{
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
         result::{FastPathError, FastPathResult, FastPathStatus},
+        scripts::dependencies::npm_counts_as_changed,
         store_access::{open_cacache_bridge, open_store},
     },
     lockfile::ProjectManifests,
@@ -180,7 +181,7 @@ fn run_passes(
         } else {
             match plan::noop_or_in_place(&mut ctx, &required_nm_roots)? {
                 ControlFlow::Continue(in_place) => in_place,
-                ControlFlow::Break(result) => return Ok(with_skipped(&ctx, result)),
+                ControlFlow::Break(result) => return Ok(finished(&ctx, result)),
             }
         };
 
@@ -226,16 +227,19 @@ fn run_passes(
         if result.status == FastPathStatus::Done {
             result.pack_warnings = pack_warnings;
         }
-        return Ok(with_skipped(&ctx, result));
+        return Ok(finished(&ctx, result));
     }
 }
 
-fn with_skipped(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
+fn finished(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
     if ctx.opts.post_resolve()
         && matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop)
     {
         result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
     }
+    result.runs_dependencies_scripts = !ctx.plan.ignore_scripts
+        && ctx.manifests.root.has_dependencies_scripts()
+        && npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status);
     result
 }
 
