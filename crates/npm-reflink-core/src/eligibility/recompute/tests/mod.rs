@@ -1,3 +1,5 @@
+mod missing_bundles;
+
 use npm_reflink_testing::TempDir;
 use serde_json::json;
 
@@ -577,40 +579,6 @@ fn a_kept_bundle_gets_its_flags_from_the_tree_before_an_update() {
             }
         }
     }
-}
-
-#[test]
-fn a_bundler_without_its_bundle_still_unsets_flags() {
-    let root = json!({
-        "name": "project",
-        "devDependencies": {"extra": "1.0.0"}, "dependencies": {"needs": "1.0.0"},
-    });
-    let peer = json!({
-        "bundleDependencies": ["inner"], "optional": true,
-        "peerDependencies": {"extra": "2.0.0"}, "peerDependenciesMeta": {"extra": {"optional": true}},
-    });
-    let packages = json!({
-        "": root,
-        HOST: entry("host", peer),
-        "node_modules/extra": entry("extra", json!({"dev": true, "optionalDependencies": {"middle": "1.0.0"}})),
-        "node_modules/middle": entry("middle", json!({"optional": true, "dependencies": {"host": "1.0.0"}})),
-        "node_modules/needs": entry("needs", json!({"optionalDependencies": {"middle": "1.0.0"}})),
-    });
-    let dir = TempDir::new().unwrap();
-    let lock =
-        json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
-    write(dir.path(), "package.json", &root);
-    write(dir.path(), "package-lock.json", &lock);
-    let resolved = IntegrityDirs {
-        resolved_lockfile: Some(lock.to_string().into()),
-        ..IntegrityDirs::default()
-    };
-    let plan = planned_with(dir.path(), NPM_10, "install", &resolved);
-    let mut hidden = packages["node_modules/extra"].clone();
-    plan.recomputed
-        .apply("node_modules/extra", hidden.as_object_mut().unwrap());
-    let hidden = json!({"packages": {"extra": hidden}});
-    assert_eq!(flags(&hidden, "extra"), ["devOptional"]);
 }
 
 fn flags(lockfile: &Value, loc: &str) -> Vec<String> {
