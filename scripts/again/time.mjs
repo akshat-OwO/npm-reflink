@@ -8,10 +8,14 @@ const [work, bins, scenario, out, setupsText = "4", roundsText = "15"] = process
 const [name, timed] = scenario.split(":");
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
 const BINARY = { plain: null, "plain-again": null, ...Object.fromEntries(fs.readdirSync(bins).sort().map((label) => [label, label])) };
-const PACKED = new Set();
-if (process.env.PACK_ARM) { BINARY[`${process.env.PACK_ARM}-pack`] = process.env.PACK_ARM; PACKED.add(`${process.env.PACK_ARM}-pack`); }
+const PACKED = new Map();
+for (const kind of (process.env.PACK_KINDS || "pack").split(" ")) {
+  if (!process.env.PACK_ARM) break;
+  const arm = `${process.env.PACK_ARM}-${kind}`;
+  BINARY[arm] = process.env.PACK_ARM;
+  PACKED.set(arm, new URL(`${kind}.cjs`, import.meta.url).pathname);
+}
 const ARMS = Object.keys(BINARY);
-const packed = new URL("pack.cjs", import.meta.url).pathname;
 const result = { name: scenario, installs: [], states: {} };
 const root = path.join(work, name);
 const at = (arm, folder) => path.join(root, arm, folder);
@@ -44,7 +48,7 @@ function npm(arm, command, extra = {}) {
     npm_config_audit: "false",
     npm_config_fund: "false",
     npm_config_update_notifier: "false",
-    ...(BINARY[arm] ? { NODE_OPTIONS: `${PACKED.has(arm) ? `--require "${packed}" ` : ""}--require "${hooks[arm]}"`, ...(PACKED.has(arm) ? { PACK: at(arm, "npm.pack") } : {}), NPM_REFLINK_DIR: at(arm, "store") } : {}),
+    ...(BINARY[arm] ? { NODE_OPTIONS: `${PACKED.has(arm) ? `--require "${PACKED.get(arm)}" ` : ""}--require "${hooks[arm]}"`, ...(PACKED.has(arm) ? { PACK: at(arm, "npm.pack") } : {}), NPM_REFLINK_DIR: at(arm, "store") } : {}),
     ...extra,
   };
   const before = childCpu();

@@ -10,6 +10,7 @@ on:
       rounds: { type: string, default: "15" }
       split: { type: string, default: "" }
       pack: { type: string, default: "" }
+      packs: { type: string, default: "pack" }
 permissions:
   contents: read
 jobs:
@@ -62,6 +63,7 @@ jobs:
         if: inputs.split == ''
         env:
           PACK_ARM: ${{ inputs.pack }}
+          PACK_KINDS: ${{ inputs.packs }}
         run: |
           set -euo pipefail
           node --version; npm --version; nproc

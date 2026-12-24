@@ -60,3 +60,9 @@ A prototype: `pack.cjs`, loaded before the hook, keeps the source, the code cach
 - `empty`: neither npm's compile cache nor the file exists. `second-run`: right after it. `filled`: after an untimed `npm ls`. `empty-tmp`: npm's compile cache is gone, the file is still there, as after a reboot.
 
 The rule at the top decides for `cache-pack` - `plain`: it must not be slower in any of the four. `cache-pack` - `v060` is reported too.
+
+# Seventh run: the cheaper hand-over, written before its data
+
+Arms: `plain`, `plain-again`, `v060`, `main`, `cache` (the branch `t3/cheaper-hand-over`: the compile cache always on, a smaller hook, no second run of the binary when nothing changed) and `cache-paths` (the same plus `paths.cjs`, a prototype that remembers where npm's own modules are, so Node doesn't search for them, and still loads them from npm's files). `peer:install` and `fallback:install` on ext4 with npm 10.9.11, 11.21.3 and 12.2.3, 4 setups with 15 rounds. The kinds are those of the sixth run.
+
+The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`. For the kind `empty`, `cache` - `v060` is reported too.
