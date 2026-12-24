@@ -147,6 +147,7 @@ If you copy the store, keep the modification times (`cp -a`, not `cp -r` or `zip
 - Add `--repair` to set damaged entries aside, rebuild them from npm's cache when the tarball is available, log repairs to `v2/repairs`, and drop every saved build because a build made from damaged files has a sound record of its own.
 - A repair locks the store for one package at a time. `verify` waits as long as an install uses the store, and says so after two seconds.
 - Add `--json` for machine-readable output. The text output lists at most 10 entries without damage.
+- A repair needs every saved build to be moved away, because one could be made from the damaged entry. If a build can't be moved, for example because it belongs to root after a `sudo npm ci`, the damage stays reported and `verify` names the folder.
 - `verify` exits non-zero if damage is left or a file can't be read. After a complete repair it exits with 0.
 - Existing `node_modules` directories holding hardlinks to a damaged entry still contain the damaged files after repair and need a reinstall, for example `npm ci`.
 

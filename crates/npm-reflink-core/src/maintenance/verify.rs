@@ -1,7 +1,4 @@
-use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{cell::Cell, collections::BTreeMap};
 
 use super::{
     repair_lock::{RepairLocks, give_way_to_installs},
@@ -66,7 +63,6 @@ struct Verifier<'a> {
     logged: LoggedRecords,
     synced: SyncedEntries,
     repair: bool,
-    builds_dropped: bool,
     locks: RepairLocks,
 }
 
@@ -105,12 +101,7 @@ pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport,
         logged: store.logged_records(),
         synced: store.synced_entries(),
         repair: opts.repair,
-        builds_dropped: false,
-        locks: RepairLocks {
-            store: store.clone(),
-            on_wait: opts.on_wait,
-            known_not_built: BTreeSet::new(),
-        },
+        locks: RepairLocks::new(store, opts.on_wait),
     };
     let giving_way = give_way_to_installs(store, opts.on_wait);
     for entry in entries {
@@ -119,7 +110,8 @@ pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport,
         }
     }
     drop(giving_way);
-    report.builds_dropped = verifier.builds_dropped;
+    report.builds_dropped = verifier.locks.has_dropped_builds();
+    report.unmovable_builds = verifier.locks.into_unmovable_builds();
     Ok(report)
 }
 
@@ -391,7 +383,6 @@ impl Verifier<'_> {
         }
         let key = (ctx.entry.kind, ctx.entry.integrity);
         let mut lock = self.locks.lock_and_drop_builds(&key)?;
-        self.builds_dropped |= lock.has_dropped_builds();
         pause::without(|| {
             self.store
                 .write_entry_record(expected, ctx.entry.kind)
@@ -437,7 +428,6 @@ impl Verifier<'_> {
         }
         let key = (ctx.entry.kind, ctx.entry.integrity);
         let mut lock = self.locks.lock_and_drop_builds(&key)?;
-        self.builds_dropped |= lock.has_dropped_builds();
         let set_aside = pause::without(|| {
             self.store
                 .move_aside(&ctx.entry, ctx.identity, damage, None)

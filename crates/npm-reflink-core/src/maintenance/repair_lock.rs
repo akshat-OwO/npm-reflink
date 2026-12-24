@@ -54,19 +54,35 @@ impl RepairLock {
     pub(super) fn delete_after(&mut self, set_aside: PathBuf) {
         self.deleted_after.push(StagingGuard::new(set_aside));
     }
-
-    pub(super) fn has_dropped_builds(&self) -> bool {
-        !self.deleted_after.is_empty()
-    }
 }
 
 pub(super) struct RepairLocks {
-    pub(super) store: Store,
-    pub(super) on_wait: fn(),
-    pub(super) known_not_built: BTreeSet<EntryKey>,
+    store: Store,
+    on_wait: fn(),
+    known_not_built: BTreeSet<EntryKey>,
+    unmovable_builds: BTreeSet<PathBuf>,
+    has_dropped_builds: bool,
 }
 
 impl RepairLocks {
+    pub(super) fn new(store: &Store, on_wait: fn()) -> Self {
+        Self {
+            store: store.clone(),
+            on_wait,
+            known_not_built: BTreeSet::new(),
+            unmovable_builds: BTreeSet::new(),
+            has_dropped_builds: false,
+        }
+    }
+
+    pub(super) fn has_dropped_builds(&self) -> bool {
+        self.has_dropped_builds
+    }
+
+    pub(super) fn into_unmovable_builds(self) -> Vec<PathBuf> {
+        self.unmovable_builds.into_iter().collect()
+    }
+
     fn find_builds(&mut self) -> Option<BTreeSet<EntryKey>> {
         pause::point().ok()?;
         let present = self.store.entry_keys().ok()?;
@@ -104,17 +120,29 @@ impl RepairLocks {
                 continue;
             }
             builds.remove(damaged);
-            let deleted_after = pause::without(|| {
-                builds
-                    .iter()
-                    .filter_map(|(kind, integrity)| self.store.retire_build(integrity, *kind))
-                    .map(StagingGuard::new)
-                    .collect()
-            });
-            return Some(RepairLock {
+            let mut lock = RepairLock {
                 _guard: guard,
-                deleted_after,
-            });
+                deleted_after: Vec::new(),
+            };
+            let is_rid_of_builds = pause::without(|| self.move_builds_away(&builds, &mut lock));
+            return is_rid_of_builds.then_some(lock);
         }
+    }
+
+    fn move_builds_away(&mut self, builds: &BTreeSet<EntryKey>, lock: &mut RepairLock) -> bool {
+        self.unmovable_builds.clear();
+        for (kind, integrity) in builds {
+            if let Some(aside) = self.store.retire_build(integrity, *kind) {
+                self.has_dropped_builds = true;
+                lock.delete_after(aside);
+                continue;
+            }
+            let build = self.store.entry_path_of(integrity, *kind);
+            let is_gone = matches!(build.try_exists(), Ok(false));
+            if !is_gone {
+                self.unmovable_builds.insert(build);
+            }
+        }
+        self.unmovable_builds.is_empty()
     }
 }

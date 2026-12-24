@@ -170,6 +170,14 @@ fn render_text(
                 "Saved builds were dropped because a build made from damaged files has a sound record of its own.\n",
             );
         }
+        if !report.unmovable_builds.is_empty() {
+            out.push_str(
+                "Damage was left because these saved builds could not be moved away. Check who owns them and the folder above, then run `npm-reflink verify --repair` again:\n",
+            );
+            for build in &report.unmovable_builds {
+                let _ = writeln!(out, "  {}", env.display(build));
+            }
+        }
     }
     if report.damaged > 0 {
         out.push_str(

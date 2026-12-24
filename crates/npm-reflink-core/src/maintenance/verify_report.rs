@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::store::Provenance;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -67,6 +69,8 @@ pub struct VerifyReport {
     pub rebuilt: usize,
     pub removed: usize,
     pub builds_dropped: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmovable_builds: Vec<PathBuf>,
     pub new_records_unfiled: bool,
     pub entries: Vec<VerifiedEntry>,
 }

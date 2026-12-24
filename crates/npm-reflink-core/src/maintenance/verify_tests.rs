@@ -530,20 +530,21 @@ fn a_saved_build_without_hashes_keeps_its_place_when_only_a_mode_changed() {
     assert!(build.path().exists());
 }
 
+fn save_build(store: &Store, seed: u8) -> PathBuf {
+    let _install = store.read_guard().unwrap();
+    store
+        .ingest_build(&Integrity::from_sha512_bytes([seed; 64]), |dst| {
+            fill_pkg(dst, "built", "1.0.0", "build\n")
+        })
+        .unwrap()
+        .path()
+        .to_path_buf()
+}
+
 #[test]
 fn installs_go_on_while_saved_builds_are_looked_up_and_a_build_saved_then_is_dropped_too() {
     let env = Env::new();
     let store = env.writable_store();
-    let save_build = |store: &Store, seed: u8| {
-        let _install = store.read_guard().unwrap();
-        store
-            .ingest_build(&Integrity::from_sha512_bytes([seed; 64]), |dst| {
-                fill_pkg(dst, "built", "1.0.0", "build\n")
-            })
-            .unwrap()
-            .path()
-            .to_path_buf()
-    };
     let (integrity, file) = unpacked(&env, &store);
     let before = save_build(&store, 0x81);
     let installing = env.writable_store();
@@ -551,11 +552,7 @@ fn installs_go_on_while_saved_builds_are_looked_up_and_a_build_saved_then_is_dro
         &Integrity::from_sha512_bytes([0x82; 64]),
         EntryKind::Writable,
     );
-    let mut locks = RepairLocks {
-        store: store.clone(),
-        on_wait: || {},
-        known_not_built: std::collections::BTreeSet::new(),
-    };
+    let mut locks = RepairLocks::new(&store, || {});
 
     let mut points = 0;
     let expected = during.clone();
@@ -571,7 +568,7 @@ fn installs_go_on_while_saved_builds_are_looked_up_and_a_build_saved_then_is_dro
         .lock_and_drop_builds(&(EntryKind::ReadOnly, integrity))
         .unwrap();
     drop(pausing);
-    assert!(lock.has_dropped_builds());
+    assert!(locks.has_dropped_builds());
     assert!(!before.exists() && !during.exists());
     assert!(file.exists());
     assert!(env.store().is_in_use());
@@ -604,4 +601,71 @@ fn a_repair_that_cannot_save_the_record_leaves_the_damage_and_fails() {
     fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!((report.damaged, report.rebuilt), (1, 0));
     assert!(report.has_failed());
+}
+
+#[test]
+fn a_build_removed_by_another_process_does_not_stop_a_repair() {
+    let env = Env::new();
+    let store = env.writable_store();
+    let (integrity, _) = unpacked(&env, &store);
+    let removed = save_build(&store, 0x81);
+    let last = save_build(&store, 0x82);
+    let mut locks = RepairLocks::new(&store, || {});
+
+    let mut points = 0;
+    let (from, to) = (removed.clone(), env.cache_dir.path().join("removed"));
+    let pausing = crate::pause::at_points(move || {
+        points += 1;
+        if points == 4 {
+            ensure_dir_owner_writable(&from).unwrap();
+            fs::rename(&from, &to).unwrap();
+        }
+        Ok(())
+    });
+    let lock = locks.lock_and_drop_builds(&(EntryKind::ReadOnly, integrity));
+    drop(pausing);
+    assert!(lock.is_some());
+    assert!(env.cache_dir.path().join("removed").is_dir());
+    assert!(!removed.exists() && !last.exists());
+    assert!(locks.into_unmovable_builds().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repair_fails_and_names_the_build_it_cannot_move_but_deletes_the_others() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = Env::new();
+    let store = env.writable_store();
+    let (_, file) = unpacked(&env, &store);
+    let moved = save_build(&store, 0x81);
+    let stuck = save_build(&store, 0x82);
+    let moved_too = save_build(&store, 0x83);
+    store.file_new_records().unwrap();
+    let sound = fs::read_to_string(&file).unwrap();
+    let damaged = "x".repeat(sound.len());
+    overwrite_same_size(&file, &damaged);
+
+    let shard = stuck.parent().unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = verify_store(&store, &env.opts(true)).unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((failed.damaged, failed.rebuilt, failed.removed), (1, 0, 0));
+    assert!(failed.has_failed() && failed.builds_dropped);
+    assert_eq!(failed.unmovable_builds, std::slice::from_ref(&stuck));
+    assert!(!moved.exists() && !moved_too.exists() && stuck.exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+    let left_over = |build: &Path| {
+        fs::read_dir(build.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .count()
+    };
+    assert_eq!((left_over(&moved), left_over(&moved_too)), (0, 0));
+
+    let repaired = verify_store(&store, &env.opts(true)).unwrap();
+    assert_eq!((repaired.damaged, repaired.rebuilt), (1, 1));
+    assert!(!repaired.has_failed() && repaired.unmovable_builds.is_empty());
+    assert!(!stuck.exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), sound);
 }
