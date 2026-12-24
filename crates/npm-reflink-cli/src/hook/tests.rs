@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -9,7 +10,7 @@ use std::{
 
 use npm_reflink_testing::TempDir;
 
-use super::ensure_hook_file;
+use super::{ensure_hook_file, hook_file_path, refresh_stale_hook};
 
 fn hook_main_module(loader: &str) -> Option<&str> {
     loader.lines().find_map(|line| {
@@ -57,6 +58,107 @@ fn concurrent_hook_writers_leave_the_loader_naming_an_existing_main_module() {
             .collect();
         assert_eq!(mains, vec![OsString::from(main)], "round {round}");
     }
+}
+
+#[test]
+fn a_hook_file_that_differs_in_any_way_is_written_again() {
+    let bin = Path::new("/opt/npm-reflink");
+    let home = TempDir::new().unwrap();
+    let hook = hook_file_path(home.path());
+    let options = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
+    let env = BTreeMap::from([("NODE_OPTIONS".to_owned(), options)]);
+    let install = |bin| refresh_stale_hook(&env, home.path(), Some(bin)).unwrap();
+    ensure_hook_file(home.path(), Some(bin)).unwrap();
+    let loader = fs::read_to_string(&hook).unwrap();
+    let main = hook.with_file_name(hook_main_module(&loader).unwrap());
+    let main_text = fs::read_to_string(&main).unwrap();
+    assert_eq!(install(bin), None, "a current hook stays");
+
+    for (case, found) in [
+        ("edited", loader.replace("'use strict'", "'use strict' ")),
+        ("cut off", loader[..loader.len() / 2].to_owned()),
+        ("empty", String::new()),
+        (
+            "of another version",
+            loader.replacen(super::HOOK_VERSION, "9.9.9", 1),
+        ),
+        (
+            "naming another main module",
+            loader.replace("hook-main-", "hook-main-0"),
+        ),
+    ] {
+        fs::write(&hook, found).unwrap();
+        assert!(install(bin).is_some(), "{case}: an install notices it");
+        assert_eq!(fs::read_to_string(&hook).unwrap(), loader, "{case}");
+    }
+    for (case, found) in [
+        ("edited", main_text.replace("'use strict'", "'use strict' ")),
+        ("cut off", main_text[..main_text.len() / 2].to_owned()),
+    ] {
+        fs::write(&main, found).unwrap();
+        ensure_hook_file(home.path(), Some(bin)).unwrap();
+        assert_eq!(fs::read_to_string(&main).unwrap(), main_text, "{case} main");
+    }
+
+    let moved = Path::new("/usr/local/npm-reflink");
+    assert!(install(moved).is_some(), "the binary moved");
+    let loader = fs::read_to_string(&hook).unwrap();
+    let main = hook.with_file_name(hook_main_module(&loader).unwrap());
+    let recorded = "const RECORDED_BIN = \"/usr/local/npm-reflink\";";
+    assert!(fs::read_to_string(main).unwrap().contains(recorded));
+}
+
+#[test]
+fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
+    let scratch = TempDir::new().unwrap();
+    let hook = ensure_hook_file(scratch.path(), None).unwrap();
+    let npm = scratch.path().join("npm");
+    fs::create_dir_all(npm.join("bin")).unwrap();
+    fs::write(npm.join("bin/npm-cli.js"), "").unwrap();
+    let too_old = r#"{"name":"npm","version":"1.0.0"}"#;
+    fs::write(npm.join("package.json"), too_old).unwrap();
+    let entry = npm.join("bin/npm-cli.js");
+    let require = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
+    let limited = format!("--stack-trace-limit=7 {require}");
+    let other_path = "Object.defineProperty(process, 'execPath', { value: '/other/node' });";
+    let preload = scratch.path().join("other-node.cjs");
+    fs::write(&preload, other_path).unwrap();
+    let another_node = format!("--require={} {require}", preload.display()).replace('\\', "/");
+    let caches = || -> BTreeMap<_, _> {
+        dir_names(hook.parent().unwrap())
+            .into_iter()
+            .filter(|name| name.to_string_lossy().ends_with(".v8cache"))
+            .map(|name| {
+                let written = fs::metadata(hook.with_file_name(&name)).unwrap();
+                (name, written.modified().unwrap())
+            })
+            .collect()
+    };
+    let starts = [
+        ("only the hook", &require, None),
+        ("a V8 flag in NODE_OPTIONS", &limited, None),
+        ("a V8 flag on the command line", &require, Some("--no-opt")),
+        ("another preloaded module", &another_node, None),
+    ];
+    let start = |(case, options, flag): (&str, &String, Option<&str>)| {
+        let args: Vec<_> = flag
+            .into_iter()
+            .chain([entry.to_str().unwrap(), "ci"])
+            .collect();
+        let ran = run_node(&args, &[("NODE_OPTIONS", options.as_str())]).is_some();
+        assert!(ran || std::env::var_os("CI").is_none(), "{case}: no Node");
+        ran
+    };
+    if !starts.into_iter().all(start) {
+        return;
+    }
+    let written = caches();
+    assert!(
+        written.len() >= 3,
+        "caches overwrite each other: {written:?}"
+    );
+    assert!(starts.into_iter().all(start));
+    assert_eq!(caches(), written, "a second start writes a cache again");
 }
 
 #[test]

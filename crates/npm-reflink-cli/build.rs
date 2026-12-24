@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     env,
     error::Error,
+    fmt::Write as _,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -29,6 +30,10 @@ fn main() -> BuildResult<()> {
     let bundle = bundle(&manifest_dir)?;
     let out = out_dir.join(OUT_NAME);
     let tmp = out_dir.join(format!("{OUT_NAME}.tmp"));
+    println!(
+        "cargo::rustc-env=HOOK_BUNDLE_DIGEST={}",
+        blake3::hash(bundle.as_bytes())
+    );
     fs::write(&tmp, bundle)?;
     fs::rename(&tmp, &out)?;
     Ok(())
@@ -64,6 +69,26 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         }
     }
     check_functions(&out)?;
+    one_byte_per_character(&out)
+}
+
+fn one_byte_per_character(script: &str) -> BuildResult<String> {
+    if let Some(line) = script
+        .lines()
+        .find(|line| !line.is_ascii() && (line.contains("String.raw") || line.contains("//")))
+    {
+        return Err(format!("a non-ASCII character can't be escaped here: {line}").into());
+    }
+    let mut out = String::with_capacity(script.len());
+    for character in script.chars() {
+        if character.is_ascii() {
+            out.push(character);
+            continue;
+        }
+        for unit in character.encode_utf16(&mut [0; 2]) {
+            write!(out, "\\u{unit:04x}")?;
+        }
+    }
     Ok(out)
 }
 

@@ -38,7 +38,8 @@ pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError>
             break;
         };
         let watching = store.watch_for_deletion();
-        let checked = work_off(store, &pending, wait, &mut failure, &mut can_sync);
+        let checked = work_off(store, &pending, wait, &mut failure, &mut can_sync)
+            .and_then(|()| pause::point());
         let is_being_deleted = store.is_being_deleted();
         drop(watching);
         drop(lock);
@@ -186,6 +187,14 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => None,
             Ok(()) | Err(fs::TryLockError::Error(_)) => Some(lock),
         }
+    }
+}
+
+impl UsedEntries {
+    pub fn is_awaited_by_a_check(&self) -> bool {
+        let store = Store::new(&self.store_root);
+        fs::File::open(store.check_lock_path())
+            .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 }
 
