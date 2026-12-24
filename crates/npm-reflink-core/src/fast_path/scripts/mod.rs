@@ -16,6 +16,7 @@ use crate::{
     store::{Integrity, Store, StoreEntry},
 };
 
+pub(super) mod dependencies;
 pub(super) mod plan;
 pub(super) mod rebuild_order;
 

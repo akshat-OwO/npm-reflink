@@ -27,6 +27,7 @@ async function finishFastPath(h, f, api, served = null) {
     plannedFunding,
     saveLockfile,
     needsRootLifecycle,
+    runsDependenciesScripts,
     writeSummary,
     reportableUnreviewed,
   } = f;
@@ -92,6 +93,7 @@ async function finishFastPath(h, f, api, served = null) {
       const effectiveScriptShell = npm.config.get('script-shell') || undefined;
       const foregroundScripts = Boolean(npm.config.get('foreground-scripts'));
       const depStdio = foregroundScripts ? 'inherit' : 'pipe';
+      const rootPackage = runsDependenciesScripts ? await readRootPackage(h.npmDir, where) : null;
 
       const trashedLocations = new Set();
       const trashedUncountedLocations = new Set();
@@ -252,8 +254,17 @@ async function finishFastPath(h, f, api, served = null) {
       }
       saveLockfile(where);
 
-      if (needsRootLifecycle) {
+      if (rootPackage || needsRootLifecycle) {
         await buildsRead;
+      }
+      if (rootPackage) {
+        await runDependenciesScripts({ log, runScript, ui }, rootPackage, {
+          path: where,
+          stdio: depStdio,
+          scriptShell: effectiveScriptShell,
+        });
+      }
+      if (needsRootLifecycle) {
         if (ui) {
           ui.close();
         }
