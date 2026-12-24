@@ -402,7 +402,8 @@ fn edited_or_unchecked_kept_dependencies_miss_and_are_not_saved() {
         let save_dir = format!("save-{case}");
         let save_project = fixture.project(&save_dir);
         edit(&save_project);
-        let save_req = fixture.request("build-ingest", &save_project, true);
+        let mut save_req = fixture.request("build-ingest", &save_project, true);
+        save_req["dependencies"][0]["kept"] = json!(true);
         assert_eq!(save_with(&fixture, &save_req), "skipped", "{case}");
     }
 

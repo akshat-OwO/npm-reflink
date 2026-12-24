@@ -78,7 +78,6 @@ fn waiting_checks(store: &Path) -> Vec<String> {
         .args(["-axww", "-o", "pid=,command="])
         .output()
         .unwrap();
-    let store = store.canonicalize().unwrap();
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| line.contains(" check-entries "))

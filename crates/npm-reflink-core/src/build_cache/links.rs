@@ -109,7 +109,8 @@ fn check_dependency_unchanged(
                     ));
                 }
                 let matches = if from.len() == meta.len() {
-                    shared_file_id(from).is_some_and(|id| Some(id) == shared_file_id(meta))
+                    !dependency.kept
+                        || shared_file_id(from).is_some_and(|id| Some(id) == shared_file_id(meta))
                         || same_bytes(
                             &published_root.join(pub_path),
                             &dependency.dir.join(inst_path),
