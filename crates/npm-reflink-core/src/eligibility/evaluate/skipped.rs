@@ -217,14 +217,31 @@ pub(super) fn forgets_skipped(
     config: &NpmConfig,
     inputs: &SkipInputs<'_, '_>,
     skipped: &BTreeSet<&str>,
+    skipped_bundlers: &BTreeSet<String>,
 ) -> bool {
+    if inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages() {
+        return false;
+    }
     let (edges_out, _) = inputs.optional_sets.edges();
-    let needs_a_kept_package = |loc: &&str| {
-        let targets = edges_out.get(loc).into_iter().flatten();
-        targets.into_iter().any(|(to, _)| !skipped.contains(to))
+    let is_in_kept_bundle = |loc: &str| {
+        let entry = inputs.packages.get(loc);
+        !skipped.contains(loc) && entry.is_some_and(|entry| entry.in_bundle)
     };
-    skipped.iter().any(needs_a_kept_package)
-        && !(inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages())
+    let bundlers = skipped_bundlers.iter().map(|loc| (loc.as_str(), true));
+    let mut queue: Vec<(&str, bool)> = skipped.iter().map(|loc| (*loc, false)).collect();
+    queue.extend(bundlers);
+    let mut seen: BTreeSet<(&str, bool)> = queue.iter().copied().collect();
+    while let Some((from, is_loaded)) = queue.pop() {
+        for &(to, _) in edges_out.get(from).into_iter().flatten() {
+            if is_in_kept_bundle(to) || is_loaded && !skipped.contains(to) {
+                return true;
+            }
+            if seen.insert((to, is_loaded)) {
+                queue.push((to, is_loaded));
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn left_out_in_tree(
