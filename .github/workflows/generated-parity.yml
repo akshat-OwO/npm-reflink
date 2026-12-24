@@ -66,6 +66,7 @@ jobs:
           case "$KIND" in
             flags) F=t3/bundle-peer-flags ;;
             skipped|timing) F=t3/pr-merged ;;
+            links|timecases) F=t3/skipped-link-targets ;;
           esac
           git fetch -q origin "$F"
           git worktree add -q --detach "$RUNNER_TEMP/fix" FETCH_HEAD
