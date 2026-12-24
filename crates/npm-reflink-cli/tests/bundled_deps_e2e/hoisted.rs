@@ -344,24 +344,15 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         seed.join("node_modules/lone").is_dir(),
         "npm installs a package its bundler doesn't contain"
     );
-    let seed_hidden_path = seed.join("node_modules/.package-lock.json");
-    let seed_hidden = fs::read_to_string(&seed_hidden_path).unwrap();
-    let bundler_marked_by_npm = "\"nested-bud\"\n      ],\n      \"inBundle\": true,";
-    let unmarked = "\"nested-bud\"\n      ],";
-    fs::write(
-        &seed_hidden_path,
-        seed_hidden.replace(bundler_marked_by_npm, unmarked),
-    )
-    .unwrap();
     assert_project_matches(&seed, &h_nolock);
     assert_eq!(npm_warnings(&h_nolock_out), npm_warnings(&seed_out));
+    let seed_hidden = fs::read_to_string(seed.join("node_modules/.package-lock.json")).unwrap();
     if !seed_hidden.contains("\"ideallyInert\"") {
         let added = |out: &Output| -> usize {
             let summary = npm_summary(out);
             summary.split(' ').nth(1).unwrap().parse().unwrap()
         };
-        let uncounted_by_npm = usize::from(seed_hidden.contains(bundler_marked_by_npm));
-        assert_eq!(added(&h_nolock_out), added(&seed_out) + uncounted_by_npm);
+        assert_eq!(added(&h_nolock_out), added(&seed_out));
     }
 
     let dev_pkg = json!({

@@ -51,6 +51,12 @@ pub(crate) fn name_from_folder(dir: &Path) -> Option<String> {
     Some(base.to_owned())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SavedHeader {
+    pub(crate) version: u32,
+    pub(crate) lists_legacy: bool,
+}
+
 pub(super) struct Edit {
     start: usize,
     end: usize,
@@ -64,8 +70,9 @@ pub(crate) fn edit_lockfile_entries(
     entry_edits: &BTreeMap<String, Map<String, Value>>,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     format: &JsonFormat,
-    matches_format: bool,
+    header: Option<SavedHeader>,
 ) -> Result<String, String> {
+    let matches_format = header.is_none();
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let b = raw.as_bytes();
     let start = skip_ws(b, 0);
@@ -147,7 +154,11 @@ pub(crate) fn edit_lockfile_entries(
         return Err("`packages` lists a rewritten entry twice or misses one".to_owned());
     }
 
-    if let Some(legacy) = top.iter().find(|m| m.key == "dependencies") {
+    let drops_legacy = header.is_some_and(|header| !header.lists_legacy);
+    if let Some(legacy) = top
+        .iter()
+        .find(|m| m.key == "dependencies" && !drops_legacy)
+    {
         let (legacy_edits, emptied) = prune_legacy(b, legacy.value_start, "", pruned, packages)?;
         if emptied {
             let remove: Vec<bool> = top.iter().map(|m| m.key == "dependencies").collect();
@@ -181,12 +192,20 @@ pub(crate) fn edit_lockfile_entries(
         Cow::Owned(out)
     };
 
-    if matches_format {
+    let Some(SavedHeader { version, .. }) = header else {
         return Ok(edited.into_owned());
-    }
+    };
 
     let mut value: Value = serde_json::from_str(&edited)
         .map_err(|err| format!("failed to parse lockfile JSON for formatting: {err}"))?;
+    let top_fields = value
+        .as_object_mut()
+        .ok_or("the lockfile is not a JSON object")?;
+    top_fields.insert("lockfileVersion".to_owned(), version.into());
+    top_fields.insert("requires".to_owned(), true.into());
+    if drops_legacy {
+        top_fields.remove("dependencies");
+    }
     if !entry_edits.is_empty() {
         let packages_obj = value
             .get_mut("packages")

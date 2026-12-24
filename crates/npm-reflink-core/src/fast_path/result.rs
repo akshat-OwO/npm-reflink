@@ -225,6 +225,8 @@ pub struct FastPathResult {
 #[serde(rename_all = "camelCase")]
 pub struct ResultDiff {
     pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub uncounted: BTreeSet<String>,
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_then_removed: Vec<String>,
