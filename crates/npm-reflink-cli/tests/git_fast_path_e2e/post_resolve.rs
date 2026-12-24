@@ -114,17 +114,17 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
         assert_warm("linked", linked);
     }
 
-    let mut without_hosted: serde_json::Value = serde_json::from_str(all).unwrap();
-    without_hosted["dependencies"]
+    let mut without_tool: serde_json::Value = serde_json::from_str(all).unwrap();
+    without_tool["dependencies"]
         .as_object_mut()
         .unwrap()
-        .remove("hosted")
+        .remove("git-tool")
         .unwrap();
-    let without_hosted = serde_json::to_string_pretty(&without_hosted).unwrap();
-    let added = install_both(&f, "added", &[&without_hosted, all], PRIVATE, ignore);
+    let without_tool = serde_json::to_string_pretty(&without_tool).unwrap();
+    let added = install_both(&f, "added", &[&without_tool, all], PRIVATE, ignore);
     let log = &added.log;
     assert!(served(log), "{log}");
-    assert!(log.contains("in-place update: added=1 "), "{log}");
+    assert!(log.contains("in-place update: added=2 "), "{log}");
     assert!(
         log.contains("hook git keys: 1 in "),
         "the kept Git dependency needs no key: {log}"
