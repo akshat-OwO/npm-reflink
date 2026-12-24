@@ -19,21 +19,17 @@ impl Plan {
     fn bundle_flags_differ(&self, installed: &Packages<'_>) -> bool {
         !self.recomputed.changed_by_loading.is_empty()
             || self.keeps_bundles(&NONE_REPLACED)
-                && self.nodes.iter().any(|node| {
-                    let Some(entry) = installed.get(node.path.as_str()) else {
-                        return true;
-                    };
-                    let recorded = DepFlags::of_entry(entry);
-                    if self.recomputed.forgets_skipped
-                        && (recorded.optional || recorded.dev_optional)
-                    {
-                        return true;
-                    }
-                    match self.recomputed.flags.get(&node.path) {
-                        Some(planned) => !planned.saves_like(recorded),
-                        None => !DepFlags::of_planned(node).saves_like(recorded),
-                    }
-                })
+                && (self.recomputed.skipped_change_flags
+                    || self.nodes.iter().any(|node| {
+                        let Some(entry) = installed.get(node.path.as_str()) else {
+                            return true;
+                        };
+                        let recorded = DepFlags::of_entry(entry);
+                        match self.recomputed.flags.get(&node.path) {
+                            Some(planned) => !planned.saves_like(recorded),
+                            None => !DepFlags::of_planned(node).saves_like(recorded),
+                        }
+                    }))
     }
 
     fn bundled_nodes(&self) -> impl Iterator<Item = &PlannedNode> {
@@ -70,6 +66,10 @@ impl Plan {
             return Ok(());
         };
         let tarballs = self.installed_tarballs(installed, replaced);
+        let recorded: BTreeMap<String, DepFlags> = installed
+            .iter()
+            .map(|(loc, entry)| (loc.to_string(), DepFlags::of_entry(entry)))
+            .collect();
         let walks_tree = updated_in_place.is_some() && self.keeps_bundles(replaced)
             || self.bundle_flags_differ(installed);
         let (bundled, outside_bundles) = if walks_tree {
@@ -110,6 +110,8 @@ impl Plan {
                 .and_then(|all| all.get(loc.as_str()));
             locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
         });
+        self.recomputed.is_in_hidden_lockfile =
+            updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);
         Ok(())
     }
 
@@ -204,16 +206,7 @@ impl Plan {
         let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
         let before = graph.recorded(walk);
         let mut flags = before.clone();
-        let mut bundlers: Vec<&String> = self.skipped_bundlers.iter().collect();
-        bundlers.sort_by_key(|loc| node_modules_depth(loc));
-        let bundlers: Vec<usize> = bundlers
-            .into_iter()
-            .filter_map(|loc| graph.index_of(loc))
-            .collect();
-        for &bundler in &bundlers {
-            graph.calc_loaded(bundler, &[], &mut flags, walk);
-        }
-        graph.keep_needed_shadows(&bundlers, &mut flags);
+        graph.calc_skipped_bundlers(&self.skipped_bundlers, &mut flags, walk);
         let mut outside_bundles = BTreeMap::new();
         for loc in packages.keys().filter(|loc| is_inside_node_modules(loc)) {
             let Some(at) = graph.index_of(loc) else {

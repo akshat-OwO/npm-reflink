@@ -219,14 +219,28 @@ test('skips exactly what a known difference explains', () => {
   const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
 
   const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
-  const flagged = (dev, saved) => ({
-    packages: { 'node_modules/a': { dev: saved } },
-    hidden: JSON.stringify({ packages: { 'node_modules/a': { dev } } }),
+  const flagged = (hidden, saved) => ({
+    packages: { 'node_modules/a': saved },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': hidden } }),
   });
-  const [stale, fresh] = [flagged(true), flagged()];
+  const [stale, fresh] = [flagged({ dev: true }, {}), flagged({}, {})];
   assert.deepEqual(known(fresh, stale, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
-  assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
-  assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
+  const repeated = { ...resolved, reason: null };
+  assert.deepEqual(known(fresh, stale, repeated), [['old flags in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(fresh, stale, { ...repeated, run: ['ci'] })[0], [], 'npm ci');
+  const withBundle = (run) => ({
+    ...run,
+    packages: { ...run.packages, 'node_modules/b/node_modules/c': { inBundle: true } },
+    tree: file('node_modules/b/node_modules/c'),
+  });
+  assert.deepEqual(known(withBundle(fresh), withBundle(stale), repeated)[0], [], 'a bundle stays');
+  const optional = { devOptional: true };
+  const devOptional = [flagged(optional, optional), flagged({ dev: true }, optional)];
+  assert.deepEqual(known(...devOptional, repeated)[1], 0, 'still a dev dependency');
+  const notDev = [flagged(optional, optional), flagged({}, optional)];
+  assert.deepEqual(known(...notDev, repeated)[0], [], 'was no dev dependency');
+  assert.deepEqual(known(...notDev, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(flagged({}, { dev: true }), flagged({ dev: true }, { dev: true }), resolved)[0], [], 'npm saved another flag');
   const unneeded = (extraneous) => ({ packages: { 'node_modules/a': {} }, hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }) });
   assert.deepEqual(known(unneeded(), unneeded(true), resolved), [['old flags in the Hidden Lockfile'], 0, true]);
 
