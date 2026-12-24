@@ -57,7 +57,7 @@ pub(super) fn assemble(
         packages,
         workspace_paths,
         all_packages,
-        pruned_set,
+        mut pruned_set,
         orphaned_extraneous,
         mut recomputed,
         resolved_by_npm,
@@ -106,6 +106,7 @@ pub(super) fn assemble(
         )
     };
 
+    pruned_set.retain(|loc| !unpack_skips.reads_back(loc));
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
     let needs_format =
@@ -332,4 +333,15 @@ fn rewritten_root_name(
         None => Cow::Owned(crate::extraneous::name_from_folder(cwd?)?),
     };
     (lockfile.name.as_deref() != Some(name.as_ref())).then(|| name.into_owned())
+}
+
+pub(super) fn by_depth(nodes: Vec<PlannedNode>) -> Vec<PlannedNode> {
+    let mut by_depth: Vec<(usize, PlannedNode)> = nodes
+        .into_iter()
+        .map(|node| (node_modules_depth(&node.path), node))
+        .collect();
+    by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
+        a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
+    });
+    by_depth.into_iter().map(|(_, node)| node).collect()
 }

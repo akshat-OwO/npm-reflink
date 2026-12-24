@@ -173,3 +173,15 @@ pub(super) fn staged_siblings(dir: &Path) -> Vec<String> {
 pub(super) fn tree_paths(project: &Path, tree: &str) -> Vec<String> {
     snapshot_tree(&project.join(tree)).into_keys().collect()
 }
+
+#[cfg(test)]
+pub(super) fn fake_npm(version: &str) -> TempDir {
+    let install = TempDir::new().unwrap();
+    let npm_dir = install.path().join("lib/node_modules/npm");
+    fs::create_dir_all(&npm_dir).unwrap();
+    write_json_file(
+        &npm_dir.join("package.json"),
+        &serde_json::json!({ "name": "npm", "version": version }),
+    );
+    install
+}

@@ -72,14 +72,15 @@ impl Plan {
             .collect();
         let walks_tree = updated_in_place.is_some() && self.keeps_bundles(replaced)
             || self.bundle_flags_differ(installed);
-        let (bundled, outside_bundles) = if walks_tree {
+        let (bundled, walked) = if walks_tree {
             self.installed_bundle_flags(cwd, hidden, &lockfile, manifests, replaced)
         } else {
             Default::default()
         };
         let mut flags = std::mem::take(&mut self.recomputed.changed_by_loading);
         flags.extend(bundled);
-        flags.extend(outside_bundles.clone());
+        self.recomputed.installed_bundles = flags.clone();
+        flags.extend(walked);
         if self.saves_lockfile {
             let installed = RecomputedFields {
                 flags: flags.clone(),
@@ -98,9 +99,7 @@ impl Plan {
                 })
             });
         }
-        self.recomputed.flags.extend(flags.clone());
-        self.recomputed.installed_bundles = flags;
-        self.recomputed.changed_outside_bundles = outside_bundles;
+        self.recomputed.flags.extend(flags);
         self.recomputed.installed_tarballs = tarballs;
         self.recomputed.installed_tarballs.retain(|loc, installed| {
             self.recomputed.read_from_disk.remove(loc);
@@ -175,23 +174,26 @@ impl Plan {
             .bundled_nodes_except(replaced)
             .filter_map(|node| Some((node.path.clone(), flags[graph.index_of(&node.path)?])))
             .collect();
-        if !self.recomputed.forgets_skipped || self.skipped_bundlers.is_empty() {
+        if !self.recomputed.forgets_skipped || self.unpack_skips.skipped_after_unpacking.is_empty()
+        {
             return (installed, BTreeMap::new());
         }
-        self.walked_from_skipped_bundlers(installed, current.clone(), &edge_names, walk)
+        let walked =
+            self.walked_from_skipped_bundlers(&installed, current.clone(), &edge_names, walk);
+        (installed, walked)
     }
 
     fn walked_from_skipped_bundlers(
         &self,
-        mut bundled: BTreeMap<String, DepFlags>,
+        installed: &BTreeMap<String, DepFlags>,
         mut packages: Packages<'_>,
         edge_names: &EdgeNames<'_>,
         walk: FlagWalk,
-    ) -> (BTreeMap<String, DepFlags>, BTreeMap<String, DepFlags>) {
+    ) -> BTreeMap<String, DepFlags> {
         let known = [
             &self.recomputed.flags,
             &self.recomputed.changed_by_loading,
-            &bundled,
+            installed,
         ];
         for (loc, flags) in known.into_iter().flatten() {
             if let Some(entry) = packages.get_mut(loc.as_str()) {
@@ -206,18 +208,14 @@ impl Plan {
         let graph = FlagGraph::new(&packages, &edges, workspace_paths, &names_in_order);
         let before = graph.recorded(walk);
         let mut flags = before.clone();
-        graph.calc_skipped_bundlers(&self.skipped_bundlers, &mut flags, walk);
-        let mut outside_bundles = BTreeMap::new();
-        for loc in packages.keys().filter(|loc| is_inside_node_modules(loc)) {
-            let Some(at) = graph.index_of(loc) else {
-                continue;
-            };
-            if let Some(bundled) = bundled.get_mut(loc.as_ref()) {
-                *bundled = flags[at];
-            } else if !flags[at].saves_like(before[at]) {
-                outside_bundles.insert(loc.to_string(), flags[at]);
-            }
-        }
-        (bundled, outside_bundles)
+        let skipped = &self.unpack_skips.skipped_after_unpacking;
+        graph.calc_skipped_bundlers(skipped.keys(), &mut flags, walk);
+        packages
+            .keys()
+            .filter(|loc| is_inside_node_modules(loc))
+            .filter_map(|loc| Some((loc, graph.index_of(loc)?)))
+            .filter(|&(_, at)| !flags[at].saves_like(before[at]))
+            .map(|(loc, at)| (loc.to_string(), flags[at]))
+            .collect()
     }
 }

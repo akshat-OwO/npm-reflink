@@ -33,8 +33,16 @@ pub(super) const OFFLINE: Net = Net {
 
 impl Fixture {
     pub(super) fn new() -> Self {
+        Self::start(None)
+    }
+
+    pub(super) fn with_deprecated_package() -> Self {
+        Self::start(Some("use another package"))
+    }
+
+    fn start(deprecated: Option<&str>) -> Self {
         let tmp = npm_reflink_testing::TempDir::new().unwrap();
-        let registry = start_registry();
+        let registry = start_registry(deprecated);
         let hook = write_isolated_hook(&tmp.path().join("home"));
         let repos = tmp.path().join("repos");
         fs::create_dir_all(&repos).unwrap();

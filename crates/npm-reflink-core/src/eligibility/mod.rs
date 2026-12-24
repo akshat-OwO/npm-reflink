@@ -41,6 +41,7 @@ use dep_flags::*;
 use dev_engines::*;
 use edge_order::*;
 use engines::*;
+pub use evaluate::SkippedBundler;
 use evaluate::*;
 pub(crate) use evaluate::{UnpackSkips, counted_as_bundled};
 pub use funding::FundingCount;

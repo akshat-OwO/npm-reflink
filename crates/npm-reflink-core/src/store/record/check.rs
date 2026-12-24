@@ -14,6 +14,7 @@ pub enum DamageKind {
     Edited,
     Retargeted,
     Unverifiable,
+    UnverifiableBuild,
     RecordUnreadable,
 }
 
@@ -43,6 +44,9 @@ impl fmt::Display for Damage {
             DamageKind::Retargeted => "links to a different path",
             DamageKind::Unverifiable => {
                 "has a new modification time and npm's cache no longer has the tarball to verify it"
+            }
+            DamageKind::UnverifiableBuild => {
+                "has a new modification time, so this saved build can't be verified"
             }
             DamageKind::RecordUnreadable => {
                 return f.write_str("the record of its contents is unreadable");
@@ -93,6 +97,21 @@ impl EntryRecord {
         self.paths
             .iter()
             .all(|recorded| !matches!(recorded.node, RecordedNode::File { hash: None, .. }))
+    }
+
+    pub(in crate::store) fn has_the_mtimes_of(&self, found: &[Found]) -> bool {
+        self.structural_damage(found).is_none()
+            && self.paths.iter().zip(found).all(|(recorded, now)| {
+                match (&recorded.node, &now.node) {
+                    (
+                        RecordedNode::File { mtime, .. },
+                        FoundNode::File {
+                            mtime: now_mtime, ..
+                        },
+                    ) => mtime.is_unchanged_at(*now_mtime),
+                    _ => true,
+                }
+            })
     }
 
     pub(in crate::store) fn compare(

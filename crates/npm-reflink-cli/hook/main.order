@@ -24,6 +24,7 @@ npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
 post-resolve/bundled-entries.cjs
 post-resolve/skipped-packages.cjs
+post-resolve/skipped-bundlers.cjs
 hidden-lockfile/load-check.cjs
 extract-hook/interrupt-undo.cjs
 resolution-prefetch/locked-set.cjs

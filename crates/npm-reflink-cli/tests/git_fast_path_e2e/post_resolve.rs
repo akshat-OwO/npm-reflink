@@ -36,7 +36,11 @@ fn install_both(
         assert_ok(&fast, label);
         let log = stderr_str(&fast);
         assert_project_matches(&vanilla, &hooked);
-        assert_eq!(npm_warnings(&fast), npm_warnings(&plain), "{label}: {log}");
+        assert_eq!(
+            sorted_warnings(&fast),
+            sorted_warnings(&plain),
+            "{label}: {log}"
+        );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {log}");
         last = Some((log, f.prepare_runs() - before));
     }
@@ -49,12 +53,18 @@ fn install_both(
     }
 }
 
+fn sorted_warnings(out: &Output) -> Vec<String> {
+    let mut warnings = npm_warnings(out);
+    warnings.sort();
+    warnings
+}
+
 #[test]
 fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
     if skip() {
         return;
     }
-    let f = Fixture::new();
+    let f = Fixture::with_deprecated_package();
     let all = f.package_json.as_str();
     let ignore = &["--ignore-scripts"];
     let served = |log: &str| log.contains("post-resolve fast-path: status=done");
@@ -72,6 +82,15 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
         let warm = install_both(&f, label, &[all], PRIVATE, flags);
         let log = &warm.log;
         assert!(served(log), "{label}: {log}");
+        assert!(
+            log.contains("npm warn deprecated reg-dep"),
+            "{label}: {log}"
+        );
+        assert!(
+            log.rfind("npm warn deprecated") < log.rfind("npm warn gitignore-fallback")
+                || !log.contains("npm warn gitignore-fallback"),
+            "npm packs a clone after it unpacked the registry's packages: {label}: {log}"
+        );
         assert!(log.contains("hook git keys: 2 in "), "{label}: {log}");
         assert!(log.contains("hook git probes: 1 in "), "{label}: {log}");
         assert_eq!(warm.prepared, 0, "{label}: {log}");
