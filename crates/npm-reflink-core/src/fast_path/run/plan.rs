@@ -345,6 +345,9 @@ pub(super) fn noop_or_in_place(
                         ));
                     }
                     if need_isolate {
+                        if keeps_package_without_its_bin(&opts.cwd, &ctx.plan, &BTreeSet::new()) {
+                            return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
+                        }
                         if !npm_would_save_the_same(
                             opts,
                             &ctx.lockfile_raw,

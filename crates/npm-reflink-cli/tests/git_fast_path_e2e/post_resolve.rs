@@ -19,6 +19,17 @@ fn install_both(
     net: Net,
     flags: &[&str],
 ) -> Installed {
+    install_both_with(f, label, package_jsons, net, flags, &[])
+}
+
+fn install_both_with(
+    f: &Fixture,
+    label: &str,
+    package_jsons: &[&str],
+    net: Net,
+    flags: &[&str],
+    hook_env: &[(&str, &str)],
+) -> Installed {
     let vanilla = f.project(&format!("{label}-vanilla"), true);
     let hooked = f.project(&format!("{label}-hooked"), true);
     let args = [&["install"], flags].concat();
@@ -30,7 +41,7 @@ fn install_both(
         fs::write(hooked.join("package.json"), text).unwrap();
         let before = f.prepare_runs();
         let fast = f
-            .hooked_args_cmd(&hooked, net, &[], &args)
+            .hooked_args_cmd(&hooked, net, hook_env, &args)
             .output()
             .unwrap();
         assert_ok(&fast, label);
@@ -178,5 +189,58 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
                 .join("node_modules/git-tool/built.txt")
                 .is_file()
         );
+    }
+}
+
+#[test]
+fn an_unchanged_tree_with_git_dependencies_needs_no_git_keys() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::with_deprecated_package();
+    let mut manifest: serde_json::Value = serde_json::from_str(&f.package_json).unwrap();
+    manifest["workspaces"] = json!(["ws"]);
+    manifest["dependencies"]["reg-dep"] = json!("^1.0.0");
+    let with_tool = format!("{manifest:#}\n");
+    let dependencies = manifest["dependencies"].as_object_mut().unwrap();
+    dependencies.remove("git-tool").unwrap();
+    let complete = format!("{manifest:#}\n");
+    let npm_resolves_every_time =
+        r#"{"name":"ws","version":"1.0.0","peerDependencies":{"reg-dep":"^01.0.0"}}"#;
+    let private = &[("NPM_REFLINK_HARDLINKS", "0")];
+
+    for (label, package_json, env, noop) in [
+        (
+            "hardlinks",
+            &complete,
+            &[][..],
+            "fast-path status=noop from the first run",
+        ),
+        ("private", &complete, private, "fast-path: status=noop"),
+        (
+            "private-tool",
+            &with_tool,
+            private,
+            "fast-path: status=noop",
+        ),
+    ] {
+        for side in ["vanilla", "hooked"] {
+            let workspace = f.project(&format!("{label}-{side}"), true).join("ws");
+            fs::create_dir_all(&workspace).unwrap();
+            fs::write(workspace.join("package.json"), npm_resolves_every_time).unwrap();
+        }
+        let twice = [package_json.as_str(); 2];
+        let flags = &["--ignore-scripts"];
+        let installed = install_both_with(&f, label, &twice, PRIVATE, flags, env);
+        let modules = installed.hooked.join("node_modules");
+        let lacks_command =
+            modules.join("git-tool").exists() && !modules.join("git-tool/dist/cli.js").exists();
+        let log = &installed.log;
+        if lacks_command {
+            assert!(log.contains("reason=existing-tree"), "{label}: {log}");
+        } else {
+            assert!(log.contains(noop), "{label}: {log}");
+            assert!(!log.contains("hook git keys: "), "{label}: {log}");
+        }
     }
 }
