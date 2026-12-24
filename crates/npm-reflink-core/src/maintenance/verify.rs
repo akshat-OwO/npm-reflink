@@ -1,6 +1,12 @@
-use std::{cell::Cell, collections::BTreeMap, time::Instant};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
-use super::*;
+use super::{
+    repair_lock::{RepairLocks, give_way_to_installs},
+    *,
+};
 use crate::{
     cacache::{CacacheBridge, unpack_cached},
     fast_path::{FsIdentity, fs_identity},
@@ -11,18 +17,15 @@ use crate::{
         Provenance, RecordState, StagingGuard, StoreEntry, SyncedEntries, ensure_dir_read_only,
         scan_tree,
     },
-    store_lock::StoreEvictGuard,
 };
 
-const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_millis(5);
-const QUIET_BEFORE_CHECK: Duration = Duration::from_secs(1);
-const LONGEST_WAIT_FOR_INSTALLS: Duration = Duration::from_secs(60);
 const MOST_LOOKS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
     pub repair: bool,
     pub cacache_dirs: Vec<PathBuf>,
+    pub on_wait: fn(),
 }
 
 struct EntryCtx {
@@ -64,27 +67,7 @@ struct Verifier<'a> {
     synced: SyncedEntries,
     repair: bool,
     builds_dropped: bool,
-}
-
-fn give_way_to_installs(store: &Store) -> pause::Pausing {
-    let store = store.clone();
-    let is_used = move || {
-        let was_just_used = store
-            .last_use()
-            .and_then(|at| at.elapsed().ok())
-            .is_some_and(|unused_for| unused_for < QUIET_BEFORE_CHECK);
-        was_just_used || store.is_in_use()
-    };
-    let mut looked: Option<Instant> = None;
-    pause::at_points(move || {
-        if looked.is_none_or(|at| at.elapsed() >= LOOK_AT_THE_LOCK_EVERY) {
-            while is_used() {
-                std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
-            }
-            looked = Some(Instant::now());
-        }
-        Ok(())
-    })
+    locks: RepairLocks,
 }
 
 pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport, MaintenanceError> {
@@ -115,7 +98,6 @@ pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport,
         .iter()
         .map(|dir| CacacheBridge::new(store.clone(), dir))
         .collect();
-    store.begin_check();
     let mut verifier = Verifier {
         store,
         caches,
@@ -124,8 +106,13 @@ pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport,
         synced: store.synced_entries(),
         repair: opts.repair,
         builds_dropped: false,
+        locks: RepairLocks {
+            store: store.clone(),
+            on_wait: opts.on_wait,
+            known_not_built: BTreeSet::new(),
+        },
     };
-    let giving_way = give_way_to_installs(store);
+    let giving_way = give_way_to_installs(store, opts.on_wait);
     for entry in entries {
         if let Some(verified) = verifier.verify_unless_gone(&entry) {
             report.record(verified);
@@ -161,20 +148,6 @@ impl Verifier<'_> {
     ) -> io::Result<bool> {
         let sha1 = self.sha1s.get(&integrity).copied();
         unpack_cached(&self.caches, integrity, sha1, dst, hashes).map_err(io::Error::other)
-    }
-
-    fn lock_for_repair(&self) -> Option<StoreEvictGuard> {
-        pause::point().ok()?;
-        let started = Instant::now();
-        loop {
-            match self.store.try_evict_guard() {
-                Ok(EvictLock::Acquired(guard)) => return Some(guard),
-                Ok(EvictLock::Busy) if started.elapsed() < LONGEST_WAIT_FOR_INSTALLS => {
-                    std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
-                }
-                _ => return None,
-            }
-        }
     }
 
     fn save_if_synced(&self, entry: &StoreEntry, record: &EntryRecord) {
@@ -416,26 +389,27 @@ impl Verifier<'_> {
         if !self.repair {
             return None;
         }
-        let _lock = self.lock_for_repair()?;
         let key = (ctx.entry.kind, ctx.entry.integrity);
-        let set_aside = pause::without(|| {
-            let _ = self.store.write_entry_record(expected, ctx.entry.kind);
-            self.store.announce(&key, staging).is_ok()
-                && self.store.set_aside(&ctx.entry, ctx.identity, damage, None)
-        });
-        if !set_aside {
-            return None;
-        }
-        self.builds_dropped = true;
-        if crate::fs_ops::rename_managed(staging, &ctx.entry.path).is_ok() {
+        let mut lock = self.locks.lock_and_drop_builds(&key)?;
+        self.builds_dropped |= lock.has_dropped_builds();
+        pause::without(|| {
+            self.store
+                .write_entry_record(expected, ctx.entry.kind)
+                .ok()?;
+            self.store.announce(&key, staging).ok()?;
+            lock.delete_after(
+                self.store
+                    .move_aside(&ctx.entry, ctx.identity, damage, None)?,
+            );
+            if crate::fs_ops::rename_managed(staging, &ctx.entry.path).is_err() {
+                return Some(RepairAction::Removed);
+            }
             guard.disarm();
             if ctx.entry.kind == EntryKind::ReadOnly {
                 let _ = ensure_dir_read_only(&ctx.entry.path, ctx.entry.integrity);
             }
             Some(RepairAction::Rebuilt)
-        } else {
-            Some(RepairAction::Removed)
-        }
+        })
     }
 
     fn repair_damaged(
@@ -461,11 +435,14 @@ impl Verifier<'_> {
                 return self.replace_from_staging(ctx, &expected, damage, &staging, &mut guard);
             }
         }
-        let _lock = self.lock_for_repair()?;
-        if !pause::without(|| self.store.set_aside(&ctx.entry, ctx.identity, damage, None)) {
-            return None;
-        }
-        self.builds_dropped = true;
+        let key = (ctx.entry.kind, ctx.entry.integrity);
+        let mut lock = self.locks.lock_and_drop_builds(&key)?;
+        self.builds_dropped |= lock.has_dropped_builds();
+        let set_aside = pause::without(|| {
+            self.store
+                .move_aside(&ctx.entry, ctx.identity, damage, None)
+        })?;
+        lock.delete_after(set_aside);
         Some(RepairAction::Removed)
     }
 }

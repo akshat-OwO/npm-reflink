@@ -145,7 +145,7 @@ If you copy the store, keep the modification times (`cp -a`, not `cp -r` or `zip
 - `Adopted` records were created as found without a tarball to compare against, so they prove less than `Ingested` or `Built` records. `verify` counts and labels those it can't compare with a tarball separately.
 - A changed file mode alone is not damage. `verify --repair` restores the mode while keeping any added execute bit.
 - Add `--repair` to set damaged entries aside, rebuild them from npm's cache when the tarball is available, log repairs to `v2/repairs`, and drop every saved build because a build made from damaged files has a sound record of its own.
-- A repair locks the store for one package at a time. It waits up to a minute for a running install. After that, the package stays damaged.
+- A repair locks the store for one package at a time. `verify` waits as long as an install uses the store, and says so after two seconds.
 - Add `--json` for machine-readable output. The text output lists at most 10 entries without damage.
 - `verify` exits non-zero if damage is left or a file can't be read. After a complete repair it exits with 0.
 - Existing `node_modules` directories holding hardlinks to a damaged entry still contain the damaged files after repair and need a reinstall, for example `npm ci`.

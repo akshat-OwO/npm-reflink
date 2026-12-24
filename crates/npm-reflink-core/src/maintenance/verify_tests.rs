@@ -9,7 +9,10 @@ use flate2::{Compression, write::GzEncoder};
 use npm_reflink_testing::TempDir;
 use sha2::{Digest as _, Sha512};
 
-use super::{EntryProvenance, EntryStatus, RepairAction, VerifyOptions, verify_store};
+use super::{
+    EntryProvenance, EntryStatus, RepairAction, VerifyOptions, repair_lock::RepairLocks,
+    verify_store,
+};
 use crate::{
     cacache::{content_path, sha1_content_path},
     integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
@@ -59,6 +62,7 @@ impl Env {
         VerifyOptions {
             repair,
             cacache_dirs: vec![self.cacache()],
+            on_wait: || {},
         }
     }
 
@@ -123,6 +127,7 @@ fn missing_store_reports_zero_entries() {
         &VerifyOptions {
             repair: false,
             cacache_dirs: Vec::new(),
+            on_wait: || {},
         },
     )
     .unwrap();
@@ -229,6 +234,7 @@ fn unhashed_tarball_entry_verifies_with_cache_and_is_unverified_without_cache() 
         &VerifyOptions {
             repair: false,
             cacache_dirs: Vec::new(),
+            on_wait: || {},
         },
     )
     .unwrap();
@@ -522,4 +528,80 @@ fn a_saved_build_without_hashes_keeps_its_place_when_only_a_mode_changed() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(status_of(&store, &env, true).0, EntryStatus::Unverified);
     assert!(build.path().exists());
+}
+
+#[test]
+fn installs_go_on_while_saved_builds_are_looked_up_and_a_build_saved_then_is_dropped_too() {
+    let env = Env::new();
+    let store = env.writable_store();
+    let save_build = |store: &Store, seed: u8| {
+        let _install = store.read_guard().unwrap();
+        store
+            .ingest_build(&Integrity::from_sha512_bytes([seed; 64]), |dst| {
+                fill_pkg(dst, "built", "1.0.0", "build\n")
+            })
+            .unwrap()
+            .path()
+            .to_path_buf()
+    };
+    let (integrity, file) = unpacked(&env, &store);
+    let before = save_build(&store, 0x81);
+    let installing = env.writable_store();
+    let during = installing.entry_path_of(
+        &Integrity::from_sha512_bytes([0x82; 64]),
+        EntryKind::Writable,
+    );
+    let mut locks = RepairLocks {
+        store: store.clone(),
+        on_wait: || {},
+        known_not_built: std::collections::BTreeSet::new(),
+    };
+
+    let mut points = 0;
+    let expected = during.clone();
+    let pausing = crate::pause::at_points(move || {
+        points += 1;
+        if points == 2 {
+            assert!(!installing.is_in_use());
+            assert_eq!(save_build(&installing, 0x82), expected);
+        }
+        Ok(())
+    });
+    let lock = locks
+        .lock_and_drop_builds(&(EntryKind::ReadOnly, integrity))
+        .unwrap();
+    drop(pausing);
+    assert!(lock.has_dropped_builds());
+    assert!(!before.exists() && !during.exists());
+    assert!(file.exists());
+    assert!(env.store().is_in_use());
+    let deletes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let deleted = std::rc::Rc::clone(&deletes);
+    let other = env.store();
+    let _pausing = crate::pause::at_points(move || {
+        assert!(!other.is_in_use());
+        deleted.set(deleted.get() + 1);
+        Ok(())
+    });
+    drop(lock);
+    assert!(deletes.get() > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repair_that_cannot_save_the_record_leaves_the_damage_and_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = Env::new();
+    let store = env.store();
+    let (integrity, _) = unpacked(&env, &store);
+    store.file_new_records().unwrap();
+    let record = store.entry_record_path(&integrity, EntryKind::ReadOnly);
+    fs::write(&record, "torn").unwrap();
+    let shard = record.parent().unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o555)).unwrap();
+    let report = verify_store(&store, &env.opts(true)).unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((report.damaged, report.rebuilt), (1, 0));
+    assert!(report.has_failed());
 }

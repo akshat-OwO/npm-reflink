@@ -9,7 +9,7 @@ use npm_reflink_core::{
 };
 
 use super::{AdminEnv, AdminError, doctor};
-use crate::detached::detached_command;
+use crate::{detached::detached_command, stdio::errln};
 
 const MOST_LISTED_WITHOUT_DAMAGE: usize = 10;
 
@@ -22,6 +22,7 @@ pub fn run(env: &AdminEnv, repair: bool, json: bool) -> Result<(String, bool), A
         &VerifyOptions {
             repair,
             cacache_dirs: vec![cacache],
+            on_wait: || errln!("npm-reflink verify: waiting for an install to finish"),
         },
     )
     .map_err(|source| AdminError::Store {

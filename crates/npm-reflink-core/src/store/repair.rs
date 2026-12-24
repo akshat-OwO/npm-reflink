@@ -3,7 +3,12 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
-use super::{install_scripts::no_follow, record::Damage, *};
+use super::{
+    install_scripts::no_follow,
+    record::Damage,
+    sync::{folders_in, integrity_at},
+    *,
+};
 use crate::{
     fast_path::{FsIdentity, fs_identity},
     integrity_lookup::Sha1Digest,
@@ -118,12 +123,27 @@ impl Store {
         locked(&self.checks.ingested).insert((entry.kind, entry.integrity));
     }
 
-    pub(crate) fn set_aside(
+    pub(crate) fn entry_keys(&self) -> io::Result<BTreeSet<EntryKey>> {
+        let mut keys = BTreeSet::new();
+        for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
+            for shard in folders_in(&self.entries_dir_of(kind))? {
+                let entries = folders_in(&shard)?;
+                keys.extend(
+                    entries
+                        .iter()
+                        .filter_map(|entry| Some((kind, integrity_at(entry)?))),
+                );
+            }
+        }
+        Ok(keys)
+    }
+
+    pub(super) fn set_aside(
         &self,
         entry: &StoreEntry,
         checked: Option<FsIdentity>,
         damage: &Damage,
-        notice_project: Option<&Path>,
+        project: &Path,
     ) -> bool {
         if self.is_being_deleted() {
             return false;
@@ -131,13 +151,31 @@ impl Store {
         if !self.checks.builds_dropped.swap(true, Ordering::Relaxed) {
             self.drop_builds_except(Some(&entry.integrity));
         }
+        let Some(aside) = self.move_aside(entry, checked, damage, Some(project)) else {
+            return false;
+        };
+        crate::fault::point("check-set-aside");
+        let _ = remove_tree_force(&aside);
+        true
+    }
+
+    pub(crate) fn move_aside(
+        &self,
+        entry: &StoreEntry,
+        checked: Option<FsIdentity>,
+        damage: &Damage,
+        notice_project: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if self.is_being_deleted() {
+            return None;
+        }
         let package = package_id(&entry.path);
         let aside = self.unique_staging_path(&entry.integrity, entry.kind);
         if ensure_dir_owner_writable(&entry.path)
             .and_then(|()| crate::fs_ops::rename_managed(&entry.path, &aside))
             .is_err()
         {
-            return false;
+            return None;
         }
         if fs_identity(&aside) != checked {
             if crate::fs_ops::rename_managed(&aside, &entry.path).is_ok() {
@@ -145,7 +183,7 @@ impl Store {
             } else {
                 let _ = remove_tree_force(&aside);
             }
-            return false;
+            return None;
         }
         let repair = EntryRepair {
             package,
@@ -164,9 +202,7 @@ impl Store {
                 );
             }
         }
-        crate::fault::point("check-set-aside");
-        let _ = remove_tree_force(&aside);
-        true
+        Some(aside)
     }
 
     pub fn repair_log_path(&self) -> PathBuf {

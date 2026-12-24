@@ -106,7 +106,7 @@ impl Store {
             return Ok(());
         };
         let set_aside = pause::without(|| {
-            if !self.set_aside(&entry, identity, &damage, Some(used.project)) {
+            if !self.set_aside(&entry, identity, &damage, used.project) {
                 return Ok(false);
             }
             self.rebuild(integrity, kind, unpack).map(|()| true)
@@ -225,21 +225,22 @@ impl Store {
                         && let Some(record) = EntryRecord::read(&path)
                         && record.provenance == Provenance::Built
                         && Some(&record.integrity) != kept
+                        && let Some(aside) = self.retire_build(&record.integrity, kind)
                     {
-                        self.retire_build(&record.integrity, kind);
+                        let _ = remove_tree_force(&aside);
                     }
                 }
             }
         }
     }
 
-    fn retire_build(&self, integrity: &Integrity, kind: EntryKind) {
+    pub(crate) fn retire_build(&self, integrity: &Integrity, kind: EntryKind) -> Option<PathBuf> {
         let path = self.entry_path_of(integrity, kind);
         let aside = self.unique_staging_path(integrity, kind);
         let _ = ensure_dir_owner_writable(&path);
-        if crate::fs_ops::rename_managed(&path, &aside).is_ok() {
-            let _ = remove_tree_force(&aside);
-        }
+        crate::fs_ops::rename_managed(&path, &aside)
+            .is_ok()
+            .then_some(aside)
     }
 
     fn record_unrecorded(
@@ -349,7 +350,7 @@ impl Store {
             .map_err(record_err)?;
         self.announce(&(kind, integrity), &staging)?;
         let replaced = pause::without(|| {
-            self.set_aside(entry, identity, &damage, Some(used.project))
+            self.set_aside(entry, identity, &damage, used.project)
                 && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
         });
         if replaced {

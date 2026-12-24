@@ -153,7 +153,7 @@ fn parse(text: &str) -> Option<Confirmed> {
     lines.lines().map(parse_line).collect()
 }
 
-fn folders_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn folders_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let found = match fs::read_dir(dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         found => found?,
@@ -168,7 +168,7 @@ fn folders_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(folders)
 }
 
-fn integrity_at(entry: &Path) -> Option<Integrity> {
+pub(super) fn integrity_at(entry: &Path) -> Option<Integrity> {
     let rest = entry.file_name()?.to_str()?;
     let shard = entry.parent()?.file_name()?.to_str()?;
     Integrity::from_hex(shard, rest)

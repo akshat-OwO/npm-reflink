@@ -118,6 +118,8 @@ pub use gc::collect_garbage;
 mod verify;
 pub use verify::{VerifyOptions, verify_store};
 
+mod repair_lock;
+
 mod verify_report;
 pub use verify_report::{EntryProvenance, EntryStatus, RepairAction, VerifiedEntry, VerifyReport};
 
