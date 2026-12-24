@@ -9,7 +9,7 @@ function installExtractHook(
   postResolve = null,
   rulesOutLinked = false,
 ) {
-  fillNpmCompileCache(npmDir);
+  readNpmCompileCache(npmDir);
   findNpmModulesFaster(npmDir);
   loadSignaturesWhenUsed(npmDir);
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
