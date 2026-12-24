@@ -102,7 +102,7 @@ pub fn installed_hidden_packages(hidden_lockfile: &[u8]) -> BTreeMap<String, ser
         .collect()
 }
 
-fn lists_ideally_inert(hidden_lockfile: &[u8]) -> bool {
+pub fn lists_ideally_inert(hidden_lockfile: &[u8]) -> bool {
     String::from_utf8_lossy(hidden_lockfile).contains("\"ideallyInert\": true")
 }
 

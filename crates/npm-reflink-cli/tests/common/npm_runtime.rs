@@ -35,6 +35,15 @@ pub fn npm_major_version() -> Option<u32> {
     npm_version()?.split('.').next()?.parse().ok()
 }
 
+pub fn npm_is_before(first: [u32; 3]) -> bool {
+    npm_version().is_some_and(|version| {
+        let parts = version.split(['.', '-']).take(3);
+        parts
+            .map(|part| part.parse().unwrap_or(0))
+            .lt(first.into_iter())
+    })
+}
+
 pub fn detect_active_npm_runtime() -> Option<(PathBuf, PathBuf)> {
     static RUNTIME: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     RUNTIME.get_or_init(probe_npm_runtime).clone()

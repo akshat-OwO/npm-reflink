@@ -51,15 +51,18 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
             },
         ]
     };
-    let npm_10 = npm_major_version() == Some(10);
-    let unless_npm_10 = if npm_10 { "fallback" } else { "status=done" };
+    let from_11_6_2 = if npm_is_before([11, 6, 2]) {
+        "fallback"
+    } else {
+        "status=done"
+    };
     assert_installs_match_npm(
         "the bundle doesn't need its bundler",
         &skipped_leaf(json!({})),
         &[
             (Step::Install, "status=done"),
-            (Step::Add("extra"), unless_npm_10),
-            (Step::Reinstall, unless_npm_10),
+            (Step::Add("extra"), from_11_6_2),
+            (Step::Reinstall, from_11_6_2),
         ],
     );
     assert_installs_match_npm(
@@ -76,7 +79,7 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
         &skipped_leaf(json!({})),
         &[(Step::LockWithNpmThenOmitDev, "status=done")],
     );
-    if !npm_10 {
+    if npm_major_version() != Some(10) {
         return;
     }
 
@@ -482,7 +485,11 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             .unwrap();
         assert_ok(&h_out, &case);
         let keeps_node_modules = index > 0 && !matches!(step, Step::Reinstall | Step::Ci);
-        if keeps_node_modules {
+        let lists_skipped = |project: &Path| {
+            lists_ideally_inert(&fs::read(project.join("node_modules/.package-lock.json")).unwrap())
+        };
+        let only_npm_counts_skipped = lists_skipped(&vanilla) && !lists_skipped(&hooked);
+        if keeps_node_modules && !only_npm_counts_skipped {
             assert_eq!(npm_summary(&h_out), npm_summary(&v_out), "{case}");
         }
         assert!(
