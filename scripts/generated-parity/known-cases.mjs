@@ -129,14 +129,19 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', null)), step('ci')],
   },
   {
-    // The second install adds `b`, which only the skipped `a` needs. npm does the first one, because the
-    // tarball URLs name another registry. npm 11.3.0 to 11.5.2 differs too, but fails on these URLs here.
+    // The second install adds `b`, which only the skipped `a` needs. npm does the first one, because it
+    // has to download `c` and the tarball URLs name another registry. npm 11.3.0 to 11.5.2 differs too, but
+    // fails on these URLs here.
     known: 'command only a skipped package needs',
     npm: [11],
     versions: ['11.6.0', '11.6.1'],
     publicTarballs: true,
-    packages: { a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } }, b: { '1.0.0': { bin: { tool: 'b.js' } } } },
-    files: { 'package.json': manifest({ optionalDependencies: { a: '1.0.0' } }) },
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } },
+      b: { '1.0.0': { bin: { tool: 'b.js' } } },
+      c: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
     steps: [step('ci'), step('install')],
   },
   {
