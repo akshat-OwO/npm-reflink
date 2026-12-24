@@ -86,22 +86,20 @@ fn work_off(
             continue;
         }
         merge()?;
-        let list = pending.claim_merged()?;
+        let Some(list) = pending.claim_merged()? else {
+            continue;
+        };
         let giving_way = Rc::clone(&quiet);
         let pausing = pause::at_points(move || giving_way.borrow_mut().give_way());
         let filed = store.file_new_records();
-        if filed.is_ok()
-            && let Some(list) = &list
-        {
+        if filed.is_ok() {
             has_checked_doubt |= store.is_in_doubt();
-            check_list(store, list, failure);
+            check_list(store, &list, failure);
         }
         drop(pausing);
         store.ensure_not_being_deleted()?;
         filed?;
-        if list.is_some() {
-            pending.settle()?;
-        }
+        pending.settle()?;
     }
     Ok(())
 }
@@ -109,9 +107,7 @@ fn work_off(
 fn sync(store: &Store, quiet: &Rc<RefCell<QuietStore>>) -> io::Result<SyncRound> {
     let watching = Rc::clone(quiet);
     let stopping = pause::at_points(move || watching.borrow().stop_if_used());
-    let synced = store
-        .file_new_records()
-        .and_then(|_| store.sync_new_entries());
+    let synced = store.sync_new_entries();
     drop(stopping);
     store.delete_unsynced_entries_set_aside();
     match synced {

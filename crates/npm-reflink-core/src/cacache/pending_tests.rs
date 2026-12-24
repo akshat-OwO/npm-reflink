@@ -89,6 +89,20 @@ impl Installed {
             .unwrap();
     }
 
+    fn owe_after_only_adding_entries(&self) {
+        let added_only = UsedEntries {
+            entries: BTreeMap::new(),
+            ..self.used.clone()
+        };
+        added_only
+            .owe_check(&InstallUse {
+                project: Path::new("/app"),
+                started: SystemTime::now(),
+                npm: None,
+            })
+            .unwrap();
+    }
+
     fn pending(&self) -> PendingChecks {
         PendingChecks::of(self.env.store.root())
     }
@@ -541,6 +555,23 @@ fn a_check_after_installs_that_added_nothing_syncs_nothing() {
 }
 
 #[test]
+fn a_sync_leaves_new_records_to_the_first_check_of_their_entries() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let new_records = store.root().join(STORE_VERSION_DIR).join("new-records");
+    let logged = fs::read(&new_records).unwrap();
+    drop(store.read_guard().unwrap());
+    installed.owe_after_only_adding_entries();
+    check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    assert!(!store.has_unsynced_entries());
+    assert_eq!(fs::read(&new_records).unwrap(), logged);
+
+    installed.owe("/app", None);
+    check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    assert!(!new_records.exists());
+}
+
+#[test]
 fn a_check_an_install_waits_for_does_not_wait_for_that_install() {
     let installed = Installed::new();
     let store = &installed.env.store;
@@ -605,17 +636,7 @@ fn a_check_after_a_reboot_settles_the_unsynced_entries_no_install_needed() {
         }
         let rebooted = installed.env.store.clone().in_boot(Some("another-boot"));
         drop(rebooted.read_guard().unwrap());
-        let owing = UsedEntries {
-            entries: BTreeMap::new(),
-            ..installed.used.clone()
-        };
-        owing
-            .owe_check(&InstallUse {
-                project: Path::new("/app"),
-                started: SystemTime::now(),
-                npm: None,
-            })
-            .unwrap();
+        installed.owe_after_only_adding_entries();
         check_pending(&rebooted, once_idle_for(Duration::ZERO)).unwrap();
 
         assert_eq!(installed.is_sound(), has_tarball, "{case}");

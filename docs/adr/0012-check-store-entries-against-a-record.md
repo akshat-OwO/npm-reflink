@@ -18,7 +18,7 @@ Work that needs to know what an entry must contain builds on this: distrusting e
 
 ## Where records are written
 
-Ingestion appends each record to one file, `v2/new-records`. The next Entry Check, which runs while no install uses the store, files them in `v2/records`.
+Ingestion appends each record to one file, `v2/new-records`. The next Entry Check, which runs while no install uses the store, files them in `v2/records`. A process that only syncs the store ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)) leaves them there, because one file per package slows down the next install.
 
 The first version renamed one file per record into place next to its entry, during Ingestion. That made cold installs from a warm store slower on Btrfs. Every cold `vscode` install read about 118 more blocks of 16 KB, all of them filesystem metadata. Btrfs keeps inodes, directory entries and small files in one tree in the order they were created, so the records lay between the packages and spread the packages' metadata over more blocks.
 

@@ -489,7 +489,10 @@ fn an_unsynced_build_that_was_never_checked_is_not_used() {
         }
         let rebooted = env.store(Some(AFTER));
         check(&rebooted, &build);
-        assert!(!is_stored(&rebooted, 7), "lost={lost}: its check came first");
+        assert!(
+            !is_stored(&rebooted, 7),
+            "lost={lost}: its check came first"
+        );
         assert!(!finds(&rebooted, 7), "lost={lost}");
     }
 }
