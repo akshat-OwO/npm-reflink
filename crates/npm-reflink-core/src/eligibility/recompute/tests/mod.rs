@@ -1,4 +1,5 @@
 mod missing_bundles;
+mod without_skipped;
 
 use npm_reflink_testing::TempDir;
 use serde_json::json;

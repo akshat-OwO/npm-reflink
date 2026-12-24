@@ -1,7 +1,7 @@
 use std::ops::Bound;
 
 use super::*;
-use crate::reconcile::unchanged_in_tree;
+use crate::{hidden_lockfile::split_nm_dir_and_entry, reconcile::unchanged_in_tree};
 
 pub(super) struct SkipInputs<'s, 'a> {
     pub(super) packages: &'a Packages<'a>,
@@ -224,10 +224,51 @@ pub(super) fn forgets_skipped(
     config: &NpmConfig,
     inputs: &SkipInputs<'_, '_>,
     skipped: &BTreeSet<&str>,
+    skipped_bundlers: &BTreeSet<String>,
 ) -> bool {
-    !skipped.is_empty()
-        && inputs.optional_sets.rule().skips_while_unpacking()
-        && !config.lists_skipped_packages()
+    if skipped.is_empty() {
+        return false;
+    }
+    if inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages() {
+        return false;
+    }
+    let (edges_out, _) = inputs.optional_sets.edges();
+    let is_in_kept_bundle = |loc: &str| {
+        let entry = inputs.packages.get(loc);
+        !skipped.contains(loc) && entry.is_some_and(|entry| entry.in_bundle)
+    };
+    let bundlers = skipped_bundlers.iter().map(|loc| (loc.as_str(), true));
+    let mut queue: Vec<(&str, bool)> = skipped.iter().map(|loc| (*loc, false)).collect();
+    queue.extend(bundlers);
+    let mut seen: BTreeSet<(&str, bool)> = queue.iter().copied().collect();
+    while let Some((from, is_loaded)) = queue.pop() {
+        let is_skipped = !is_loaded && skipped.contains(from);
+        let shadowed = is_skipped.then(|| next_copy_above(inputs.packages, from));
+        let needed = edges_out.get(from).into_iter().flatten().map(|(to, _)| *to);
+        for to in needed.chain(shadowed.flatten()) {
+            if is_in_kept_bundle(to) || is_loaded && !skipped.contains(to) {
+                return true;
+            }
+            if seen.insert((to, is_loaded)) {
+                queue.push((to, is_loaded));
+            }
+        }
+    }
+    false
+}
+
+fn next_copy_above<'a>(packages: &'a Packages<'a>, loc: &str) -> Option<&'a str> {
+    let (_, name) = split_nm_dir_and_entry(loc)?;
+    let mut holder = parent_resolve_dir(loc);
+    let mut candidate = String::new();
+    while !holder.is_empty() {
+        holder = parent_resolve_dir(holder);
+        set_dep_candidate(&mut candidate, holder, name);
+        if let Some((found, _)) = packages.get_key_value(candidate.as_str()) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(super) fn left_out_in_tree(
