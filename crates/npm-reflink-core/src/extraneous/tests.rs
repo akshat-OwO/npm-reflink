@@ -7,6 +7,7 @@ use super::{
     *,
 };
 use crate::{
+    hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
     json_format::JsonFormat,
     lockfile::{Lockfile, Manifest},
 };
@@ -321,4 +322,98 @@ fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
     .unwrap();
     let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
     assert_eq!(out, expected);
+}
+
+#[test]
+fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
+    let lock = serde_json::json!({
+        "name": "project",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "project", "dependencies": {"a": "1", "b": ">=1, <2", "c": "3"}},
+            "node_modules/a": {
+                "version": "1.0.0",
+                "dev": true,
+                "deprecated": "use b, it's {new}, [fast]",
+                "engines": {},
+                "funding": [{"type": "x", "url": "https://f.example"}],
+                "os": ["linux", "darwin"],
+            },
+            "node_modules/b": {"version": "1.0.0", "bin": {"b": "b.js"}},
+        },
+    });
+    let plain = stringify_nice(&lock, SW_KEY_ORDER, &JsonFormat::default()).unwrap();
+    assert!(has_lines_as_by_npm(&plain), "{plain}");
+    assert!(has_lines_as_by_npm(&plain.replace('\n', "\r\n")));
+
+    let entry = "    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"b\": \"b.js\"\n      }\n    }";
+    let moved = plain.replace(&format!(",\n{entry}"), "").replace(
+        "    \"node_modules/a\"",
+        &format!("{entry},\n    \"node_modules/a\""),
+    );
+    for (change, from, to) in [
+        (
+            "fields swapped",
+            "\"deprecated\": \"use b, it's {new}, [fast]\",\n      \"dev\": true",
+            "\"dev\": true,\n      \"deprecated\": \"use b, it's {new}, [fast]\"",
+        ),
+        (
+            "dependencies swapped",
+            "\"b\": \">=1, <2\",\n        \"c\": \"3\"",
+            "\"c\": \"3\",\n        \"b\": \">=1, <2\"",
+        ),
+        (
+            "fields in a list swapped",
+            "\"type\": \"x\",\n          \"url\": \"https://f.example\"",
+            "\"url\": \"https://f.example\",\n          \"type\": \"x\"",
+        ),
+        (
+            "a field twice",
+            "\"dev\": true,",
+            "\"dev\": true,\n      \"dev\": true,",
+        ),
+        (
+            "an object on one line",
+            "{\n        \"b\": \"b.js\"\n      }",
+            "{\"b\": \"b.js\"}",
+        ),
+        (
+            "a list on one line",
+            "[\n        \"linux\",\n        \"darwin\"\n      ]",
+            "[\"linux\", \"darwin\"]",
+        ),
+        (
+            "two fields on one line",
+            "[fast]\",\n      \"dev\"",
+            "[fast]\", \"dev\"",
+        ),
+        ("no space", "\"dev\": true", "\"dev\":true"),
+        ("two spaces", "\"dev\": true", "\"dev\":  true"),
+        (
+            "a space before the colon",
+            "\"dev\": true",
+            "\"dev\" : true",
+        ),
+        (
+            "a space before the comma",
+            "\"dev\": true,",
+            "\"dev\": true ,",
+        ),
+        ("an escaped letter", "\"b.js\"", "\"\\u0062.js\""),
+        ("an escaped slash", "https://f", "https:\\/\\/f"),
+    ] {
+        let changed = plain.replacen(from, to, 1);
+        assert_ne!(changed, plain, "{change}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&changed).unwrap(),
+            serde_json::from_str::<Value>(&plain).unwrap(),
+            "{change}"
+        );
+        assert!(!has_lines_as_by_npm(&changed), "{change}");
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&moved).unwrap()["packages"],
+        serde_json::from_str::<Value>(&plain).unwrap()["packages"]
+    );
+    assert!(moved != plain && !has_lines_as_by_npm(&moved), "{moved}");
 }

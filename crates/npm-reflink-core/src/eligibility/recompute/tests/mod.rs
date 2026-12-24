@@ -722,6 +722,7 @@ fn saved_by_install(
         plan.use_installed_bundles(dir, &raw, &manifests, replaced.as_ref())
             .unwrap();
     }
+    plan.write_lockfile_saves(&raw, &manifests.root_format);
     let hidden =
         format_hidden_lockfile_with_mode(&raw, &plan, &manifests, HiddenBinMode::PreserveRaw)
             .unwrap();

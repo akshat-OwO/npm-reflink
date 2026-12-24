@@ -84,7 +84,9 @@ impl Plan {
         flags.extend(bundled);
         self.recomputed.installed_bundles = flags.clone();
         flags.extend(walked);
-        if self.saves_lockfile {
+        let writes_later =
+            matches!(&self.noop_lockfile_save, Some(save) if save.contents.is_empty());
+        if self.saves_lockfile && !writes_later {
             let installed = RecomputedFields {
                 flags: flags.clone(),
                 installed_tarballs: tarballs.clone(),
@@ -112,6 +114,10 @@ impl Plan {
                 .and_then(|all| all.get(loc.as_str()));
             locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
         });
+        if writes_later && self.recomputed.repeats_lockfile(&lockfile, lockfile_raw) {
+            self.lockfile_save = None;
+            self.noop_lockfile_save = None;
+        }
         self.recomputed.is_in_hidden_lockfile =
             updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);
         Ok(())

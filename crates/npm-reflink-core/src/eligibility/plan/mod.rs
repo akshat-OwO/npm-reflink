@@ -301,6 +301,23 @@ impl Plan {
         }))
     }
 
+    pub fn write_lockfile_saves(
+        &mut self,
+        lockfile_raw: &str,
+        format: &crate::json_format::JsonFormat,
+    ) {
+        let unwritten = &mut self.noop_lockfile_save;
+        if let Some(save) = unwritten.take_if(|save| save.contents.is_empty()) {
+            self.noop_lockfile_save = self
+                .recomputed
+                .rewrite_lockfile(lockfile_raw, format)
+                .ok()
+                .filter(|contents| contents != lockfile_raw)
+                .map(|contents| Box::new(LockfileSave { contents, ..*save }));
+            self.lockfile_save.clone_from(&self.noop_lockfile_save);
+        }
+    }
+
     pub(crate) fn save_gyp_packages(
         &mut self,
         gyp: &BTreeSet<String>,

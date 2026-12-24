@@ -427,6 +427,15 @@ fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
             (Step::WithoutLockfile, "status=noop"),
         ],
     );
+    let mut steps = vec![
+        (Step::Install, "status=done"),
+        (Step::Require("outer", "1.x"), "status=noop"),
+        (Step::Repeat, "status=noop"),
+        (Step::RepeatWithWrongFlag, "status=noop"),
+    ];
+    if npm_major_version() != Some(10) {
+        steps.push((Step::RepeatWithMovedField, "status=noop"));
+    }
     assert_installs_match_npm(
         "a bundler that only a skipped package needs",
         &[
@@ -448,11 +457,7 @@ fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
             bundler("host", json!({})),
             package("inner", json!({})),
         ],
-        &[
-            (Step::Install, "status=done"),
-            (Step::Require("outer", "1.x"), "status=noop"),
-            (Step::Repeat, "status=noop"),
-        ],
+        &steps,
     );
 }
 
@@ -464,6 +469,8 @@ enum Step {
     LockWithNpmThenOmitDev,
     Reinstall,
     Repeat,
+    RepeatWithWrongFlag,
+    RepeatWithMovedField,
     Ci,
     Add(&'static str),
     Remove(&'static str),
@@ -506,7 +513,9 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         }
         let (command, fast_path) = match step {
             Step::Ci => ("ci", "[npm-reflink] fast-path"),
-            Step::Repeat => ("install", "[npm-reflink] fast-path"),
+            Step::Repeat | Step::RepeatWithWrongFlag | Step::RepeatWithMovedField => {
+                ("install", "[npm-reflink] fast-path")
+            }
             _ => ("install", "post-resolve fast-path:"),
         };
         let mut args = vec![command];
@@ -526,6 +535,20 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 Step::RemoveWithLockfile(_) | Step::WithoutLockfile | Step::NpmWithoutLockfile
             ) {
                 fs::remove_file(project.join("package-lock.json")).unwrap();
+            }
+            if matches!(step, Step::RepeatWithWrongFlag | Step::RepeatWithMovedField) {
+                let lockfile = project.join("package-lock.json");
+                let saved = fs::read_to_string(&lockfile).unwrap();
+                let mut lines: Vec<&str> = saved.lines().collect();
+                let line_of = |start| lines.iter().position(|line| line.trim_start() == start);
+                if matches!(step, Step::RepeatWithWrongFlag) {
+                    let inner = line_of("\"node_modules/host/node_modules/inner\": {").unwrap();
+                    lines.insert(inner + 2, "      \"dev\": true,");
+                } else {
+                    let moved = line_of("\"requires\": true,").unwrap();
+                    lines.swap(moved - 1, moved);
+                }
+                fs::write(&lockfile, lines.join("\n") + "\n").unwrap();
             }
             if matches!(step, Step::Reinstall) {
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();

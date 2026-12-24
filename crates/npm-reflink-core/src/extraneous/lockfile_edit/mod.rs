@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 
 pub(crate) use self::bins::edit_lockfile_bins;
 use self::{
@@ -16,13 +16,13 @@ use self::{
 };
 use super::{Member, object_members, skip_ws, top_entry::js_truthy};
 use crate::{
-    hidden_lockfile::{SW_KEY_ORDER, stringify_nice, stringify_nice_nested},
+    hidden_lockfile::{SW_KEY_ORDER, stringify_nice, stringify_nice_nested, sw_entry_cmp},
     json_format::JsonFormat,
     lockfile::LockfilePackage,
 };
 
-pub(crate) fn root_header_rewrite(lock: &Value, pkg: &Value) -> Option<String> {
-    if pkg.get("version").filter(|v| js_truthy(v)) != lock.get("version") {
+pub(crate) fn root_header_rewrite(version: Option<&Value>, pkg: &Value) -> Option<String> {
+    if pkg.get("version").filter(|v| js_truthy(v)) != version {
         return Some("npm rewrites the lockfile's `version` from `package.json`".to_owned());
     }
     None
@@ -61,6 +61,37 @@ pub(super) struct Edit {
     start: usize,
     end: usize,
     with: Cow<'static, str>,
+}
+
+pub(crate) fn has_lines_as_by_npm(raw: &str) -> bool {
+    let mut last_in_open: Vec<Option<(&str, bool)>> = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_start();
+        let line = line.strip_suffix(',').unwrap_or(line);
+        if matches!(line, "}" | "]") {
+            last_in_open.pop();
+            continue;
+        }
+        let (key, value) = line.split_once("\": ").unwrap_or(("", line));
+        if let (Some(name), Some(last)) = (key.strip_prefix('"'), last_in_open.last_mut()) {
+            let is_object = value.starts_with('{');
+            if let Some((before, was_object)) = last.replace((name, is_object))
+                && sw_entry_cmp(before, was_object, name, is_object).is_ge()
+            {
+                return false;
+            }
+        }
+        if matches!(value, "{" | "[") {
+            last_in_open.push(None);
+        } else if value.len() > 2 && value.starts_with(['{', '['])
+            || serde_json::from_str(value).map_or("", RawValue::get) != value
+        {
+            return false;
+        }
+    }
+    !["\\u", "\\/", "\\\": "]
+        .iter()
+        .any(|escape| raw.contains(escape))
 }
 
 pub(crate) fn edit_lockfile_entries(

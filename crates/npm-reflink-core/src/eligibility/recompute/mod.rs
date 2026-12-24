@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 pub(super) use self::{bundled::*, recalculation::*};
 use super::{evaluate::Packages, *};
 use crate::{
-    extraneous::js_truthy,
+    extraneous::{has_lines_as_by_npm, js_truthy},
     fast_path::is_truthy_meta_value,
     hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
     ideal_tree::{DepFlags, FlagWalk},
@@ -155,6 +155,17 @@ impl RecomputedFields {
                 self.flags.contains_key(&node.path)
                     || is_repeated(&node.path, DepFlags::of_planned(node))
             })
+    }
+
+    fn repeats_lockfile(&self, lockfile: &Lockfile<'_>, raw: &str) -> bool {
+        let mut locked = lockfile.packages.iter().flatten();
+        lockfile.lockfile_version == Some(3)
+            && self.only_repeats(&[], &BTreeMap::new())
+            && locked.all(|(loc, entry)| {
+                let flags = self.flags.get(loc.as_ref());
+                flags.is_none_or(|flags| flags.correction_of(entry).is_none())
+            })
+            && has_lines_as_by_npm(raw)
     }
 
     fn locations(&self) -> impl Iterator<Item = &str> {

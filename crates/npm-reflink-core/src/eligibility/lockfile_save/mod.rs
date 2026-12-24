@@ -1,3 +1,5 @@
+use serde_json::value::RawValue;
+
 use super::*;
 use crate::extraneous::SavedHeader;
 
@@ -199,8 +201,8 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
     let rewrite = || -> Option<(String, String)> {
         let raw = inputs.raw?;
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let lock: serde_json::Value = match serde_json::from_str(raw) {
-            Ok(v) => v,
+        let lock: BTreeMap<String, &RawValue> = match serde_json::from_str(raw) {
+            Ok(lock) => lock,
             Err(err) => {
                 return Some((
                     String::new(),
@@ -232,7 +234,9 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         let Some(root_pkg) = root_pkg else {
             return Some((String::new(), "its `package.json` can't be read".to_owned()));
         };
-        if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg) {
+        let version = lock.get("version");
+        let version = version.and_then(|raw| serde_json::from_str(raw.get()).ok());
+        if let Some(why) = crate::extraneous::root_header_rewrite(version.as_ref(), &root_pkg) {
             return Some((String::new(), why));
         }
         None
@@ -348,6 +352,11 @@ pub(super) fn save_recomputed(
     let (Some(raw), Some(true), None) = (inputs.raw, effective.save, inputs.left_to_npm()) else {
         return;
     };
+    if recomputed.bundle_walk.is_some() && saves.noop.is_none() && saves.fresh.is_none() {
+        saves.noop = Some(Box::new(LockfileSave::of_recomputed()));
+        saves.fresh.clone_from(&saves.noop);
+        return;
+    }
     let format = &inputs.manifests.root_format;
     let rewrite = |save: Option<&LockfileSave>| {
         let base = save.map_or(raw, |save| save.contents.as_str());

@@ -30,10 +30,14 @@ impl Project {
     }
 
     fn plan(&self, npm: &str, argv: &[&str]) -> Box<Plan> {
-        match eval_with_npm(self.dir.path(), npm, argv) {
+        let mut plan = match eval_with_npm(self.dir.path(), npm, argv) {
             Eligibility::Eligible(plan) => plan,
             other => panic!("npm {npm} {argv:?}: {other:?}"),
-        }
+        };
+        let manifests = ProjectManifests::load_from_dir(self.dir.path()).unwrap();
+        let raw = fs::read_to_string(self.dir.path().join("package-lock.json")).unwrap();
+        plan.write_lockfile_saves(&raw, &manifests.root_format);
+        plan
     }
 
     fn hidden(&self, npm: &str, argv: &[&str]) -> Value {
