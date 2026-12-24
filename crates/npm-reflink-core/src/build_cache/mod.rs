@@ -1,21 +1,25 @@
+pub(crate) mod adopt;
 mod candidates;
 mod ingest;
 mod key;
+mod links;
 mod restore;
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, BufRead as _},
     path::{Path, PathBuf},
 };
 
 pub use candidates::plan_build_candidates;
 pub use ingest::{BuildIngestOutcome, ingest_built};
-pub use key::{BuildCandidate, BuildKeyInputs, BuildPackageKey, PreparedBuildKey};
+pub use key::{BuildCandidate, BuildDependency, BuildKeyInputs, BuildPackageKey, PreparedBuildKey};
+pub use links::InstalledDependency;
 pub use restore::{
-    BUILD_STAGING_PREFIX, BuildExtractOutcome, BuildRestoreClaim, BuildRestoreStep,
+    BUILD_STAGING_PREFIX, BuildExtractOutcome, BuildRestore, BuildRestoreClaim, BuildRestoreStep,
     build_staging_path, extract_built,
 };
 use serde::{Deserialize, Serialize};
@@ -32,7 +36,10 @@ use crate::{
         json_digest,
     },
     lockfile::LockfilePackage,
-    store::{EntryKind, Integrity, Store, StoreError, lexical_target_within_root},
+    store::{
+        EntryKind, Integrity, Store, StoreEntry, StoreError, create_symlink,
+        lexical_target_within_root,
+    },
     umask::Umask,
 };
 

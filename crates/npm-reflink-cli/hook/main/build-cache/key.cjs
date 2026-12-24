@@ -81,6 +81,12 @@ function createBuildCache({
       dir: path.resolve(where, c.location),
       key: keyOf(c, toolchain, config),
       nodeModules: Array.isArray(c.nodeModules) ? c.nodeModules : [],
+      dependencies: (Array.isArray(c.dependencies) ? c.dependencies : []).map((d) => ({
+        name: d.name,
+        dir: path.resolve(where, d.location),
+        integrity: d.integrity,
+        bundlePath: d.bundlePath,
+      })),
       bins: Array.isArray(c.bins) ? c.bins.map((t) => path.resolve(where, c.location, t)) : [],
     }));
   const hits = new Set();
@@ -166,6 +172,7 @@ function buildCacheRequests(fs, worker, umask) {
         op: 'build-extract',
         key: entry.key,
         dest: entry.dir,
+        dependencies: entry.dependencies,
         umask,
       });
       if (res && res.ok && res.hit) {
@@ -181,7 +188,9 @@ function buildCacheRequests(fs, worker, umask) {
       const execMode = 0o777 & ~process.umask();
       const changed = (entry.bins || []).find((file) => {
         try {
-          return (fs.statSync(file).mode & 0o777) !== execMode;
+          const { mode, nlink } = fs.statSync(file);
+          const linkedToStore = (mode & 0o777) === 0o555 && nlink > 1;
+          return (mode & 0o777) !== execMode && !linkedToStore;
         } catch {
           return true;
         }
@@ -196,6 +205,7 @@ function buildCacheRequests(fs, worker, umask) {
         key: entry.key,
         src: entry.dir,
         nodeModules: entry.nodeModules,
+        dependencies: entry.dependencies,
         umask,
       });
       if (res && res.ok && res.saved !== 'skipped') {
@@ -225,6 +235,7 @@ function subtreeDigest(crypto, root, graph) {
   const order = [root];
   const index = new Map([[root, 0]]);
   const listed = [];
+  const direct = [];
   for (let next = 0; next < order.length; next += 1) {
     const node = order[next];
     const content = graph.contentId(node);
@@ -246,6 +257,9 @@ function subtreeDigest(crypto, root, graph) {
         }
         continue;
       }
+      if (next === 0) {
+        direct.push([name, target]);
+      }
       let number = index.get(target);
       if (number === undefined) {
         number = order.length;
@@ -257,7 +271,7 @@ function subtreeDigest(crypto, root, graph) {
     listed.push([content, Boolean(graph.runs(node)), edges]);
   }
   const digest = crypto.createHash('sha256').update(JSON.stringify(listed)).digest('hex');
-  return { digest, nodes: order };
+  return { digest, nodes: order, direct };
 }
 
 function arboristScriptGate(fs, path, arboristLib) {

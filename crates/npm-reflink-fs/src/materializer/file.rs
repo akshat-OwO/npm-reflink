@@ -224,7 +224,7 @@ fn copy_regular_file(src_path: &Path, dst_path: &Path, umask: Umask) -> Result<(
     apply_file_permissions(&dst_file, dst_path, &src_meta, umask)
 }
 
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
