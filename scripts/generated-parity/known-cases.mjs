@@ -129,6 +129,35 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', null)), step('ci')],
   },
   {
+    // The second install adds `b`, which only the skipped `a` needs. npm does the first one, because it
+    // has to download `c` and the tarball URLs name another registry. npm 11.3.0 to 11.5.2 differs too, but
+    // fails on these URLs here.
+    known: 'command only a skipped package needs',
+    npm: [11],
+    versions: ['11.6.0', '11.6.1'],
+    publicTarballs: true,
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } },
+      b: { '1.0.0': { bin: { tool: 'b.js' } } },
+      c: { '1.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
+    steps: [step('ci'), step('install')],
+  },
+  {
+    // The skipped `skip` has a link to `b`. npm installs `b` and what is in its folder, but doesn't list them.
+    known: 'target of a link in a skipped package',
+    npm: [11, 12],
+    except: ['11.0.0', '11.6.1'],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' } }, '2.0.0': { dependencies: { b: '^2.0.0' } } },
+      b: { '1.0.0': { optionalDependencies: { skip: '^1.0.0' } }, '2.0.0': { dependencies: { a: '^1.0.0' } } },
+      skip: { '1.0.0': { dependencies: { b: '^2.0.0' }, os: ['win32'] }, '2.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '^2.0.0' }, optionalDependencies: { skip: '^2.0.0' } }) },
+    steps: [step('ci')],
+  },
+  {
     // npm lists the skipped `a` in the Hidden Lockfile. The nightly run has newer versions of npm 11.
     known: 'ideallyInert packages',
     npm: [11],

@@ -54,6 +54,10 @@ function startFinish(
   };
   const hiddenLockfileSave =
     typeof result.hiddenLockfileSave === 'string' ? result.hiddenLockfileSave : null;
+  const lockfileWarnings = (where) => [
+    ...conversionWarnings(where),
+    ...yarnLockWarnings(fs, path, where),
+  ];
   const saveLockfile = (where) => {
     if (lockfileSave) {
       fs.writeFileSync(path.join(where, lockfileSave.file), lockfileSave.contents);
@@ -94,7 +98,7 @@ function startFinish(
     }
     const writeLateWarnings = () => {
       if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
-        writeNpmWarnings(npmDir, [...packWarnings, ...conversionWarnings(where)], colorNow);
+        writeNpmWarnings(npmDir, [...packWarnings, ...lockfileWarnings(where)], colorNow);
       }
     };
     const write = options.write || ((line) => process.stdout.write(`${line}\n`));
@@ -270,7 +274,7 @@ function startFinish(
     added,
     plannedFunding,
     saveLockfile,
-    conversionWarnings,
+    lockfileWarnings,
     needsRootLifecycle,
     runsDependenciesScripts,
     writeSummary,

@@ -210,11 +210,11 @@ async function tryPostResolve(x, r, arb, options) {
   );
   postResolveInstalled = true;
 
-  if (resultDeprecations(result).length > 0) {
-    const { log } = require(require.resolve('proc-log', { paths: [npmDir] }));
-    for (const { id, message } of resultDeprecations(result)) {
-      log.warn('deprecated', `${id}: ${message}`);
-    }
+  const warn = (...args) => {
+    require(require.resolve('proc-log', { paths: [npmDir] })).log.warn(...args);
+  };
+  for (const { id, message } of resultDeprecations(result)) {
+    warn('deprecated', `${id}: ${message}`);
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
@@ -275,6 +275,10 @@ async function tryPostResolve(x, r, arb, options) {
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]
       : arb.options.usePackageLock;
+  if (tree.meta.yarnLock) {
+    tree.meta.yarnLock = null;
+    warn(...YARN_LOCK_WARNING);
+  }
   if (options.save !== false && usePackageLock) {
     await saveLockfileText(tree.meta, { format: saveFormat }, treeChanged ? null : lockJson);
   }
