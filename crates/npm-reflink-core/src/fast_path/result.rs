@@ -142,6 +142,8 @@ pub struct FastPathResult {
     pub scripts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script_plan: Vec<PlannedScript>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub runs_dependencies_scripts: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bin_phases: Vec<BinPhase>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -255,6 +257,7 @@ impl FastPathResult {
             elapsed_ms: elapsed.as_millis() as u64,
             scripts,
             script_plan,
+            runs_dependencies_scripts: false,
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
@@ -312,6 +315,7 @@ impl FastPathResult {
             elapsed_ms: elapsed.as_millis() as u64,
             scripts,
             script_plan,
+            runs_dependencies_scripts: false,
             bin_phases: Vec::new(),
             unreviewed_scripts,
             deprecations: Vec::new(),
@@ -363,6 +367,7 @@ impl FastPathResult {
             elapsed_ms: elapsed.as_millis() as u64,
             scripts: Vec::new(),
             script_plan: Vec::new(),
+            runs_dependencies_scripts: false,
             bin_phases: Vec::new(),
             unreviewed_scripts: Vec::new(),
             deprecations: Vec::new(),

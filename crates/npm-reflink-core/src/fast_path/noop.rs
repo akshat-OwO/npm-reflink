@@ -421,10 +421,7 @@ pub(crate) fn publish_noop(
 }
 
 pub(crate) fn root_has_project_scripts(root: &Manifest<'_>, cwd: &Path) -> bool {
-    root.has_install_lifecycle_script(cwd)
-        || ["predependencies", "dependencies", "postdependencies"]
-            .iter()
-            .any(|event| root.scripts.get(*event).is_some_and(|cmd| !cmd.is_empty()))
+    root.has_install_lifecycle_script(cwd) || root.has_dependencies_scripts()
 }
 
 pub(crate) fn project_has_any_scripts(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
