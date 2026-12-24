@@ -155,6 +155,42 @@ const PACKAGES: &[Pkg] = &[
         bin: None,
     },
     Pkg {
+        name: MAY_WATCH,
+        version: "1.0.0",
+        deps: &[],
+        bin: None,
+    },
+    Pkg {
+        name: "watcher",
+        version: "1.0.0",
+        deps: &[("watcher-only", "^1.0.0")],
+        bin: Some("watcher"),
+    },
+    Pkg {
+        name: "watcher-only",
+        version: "1.0.0",
+        deps: &[],
+        bin: Some("watcher-only"),
+    },
+    Pkg {
+        name: WATCHER_FOREIGN,
+        version: "1.0.0",
+        deps: &[],
+        bin: None,
+    },
+    Pkg {
+        name: "watcher",
+        version: "2.0.0",
+        deps: &[],
+        bin: Some("watcher"),
+    },
+    Pkg {
+        name: "watches",
+        version: "1.0.0",
+        deps: &[("watcher", "^2.0.0")],
+        bin: None,
+    },
+    Pkg {
         name: BUNDLER,
         version: "1.0.0",
         deps: &[(BUNDLED, "1.0.0")],
@@ -171,6 +207,13 @@ const PACKAGES: &[Pkg] = &[
 pub(super) const BUNDLER: &str = "bundler";
 
 const BUNDLED: &str = "bundled";
+
+const MAY_WATCH: &str = "may-watch";
+
+const WATCHER_FOREIGN: &str = "watcher-foreign-os";
+
+pub(super) const UNNEEDED_OPTIONAL_PEER: &[(&str, &str)] =
+    &[(MAY_WATCH, "^1.0.0"), ("watches", "^1.0.0")];
 
 pub(super) const PICKS_FOREIGN: &str = "picks-foreign";
 
@@ -245,7 +288,14 @@ pub(super) fn start_registry() -> LocalTarballRegistry {
             if pkg.name == PICKS_FOREIGN {
                 manifest["optionalDependencies"] = json!({ FOREIGN: "^1.0.0" });
             }
-            if pkg.name == FOREIGN {
+            if pkg.name == MAY_WATCH {
+                manifest["peerDependencies"] = json!({ "watcher": "^1.0.0" });
+                manifest["peerDependenciesMeta"] = json!({ "watcher": { "optional": true } });
+            }
+            if (pkg.name, pkg.version) == ("watcher", "1.0.0") {
+                manifest["optionalDependencies"] = json!({ WATCHER_FOREIGN: "^1.0.0" });
+            }
+            if pkg.name == FOREIGN || pkg.name == WATCHER_FOREIGN {
                 manifest["os"] = json!(["aix"]);
             }
             if pkg.name == PICKS_FOREIGN || pkg.name == FOREIGN {

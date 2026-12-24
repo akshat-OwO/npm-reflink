@@ -75,8 +75,8 @@ pub(crate) use plan::{
 pub use platform::Platform;
 use platform::*;
 pub use project_dir::{
-    EvaluatedDir, IntegrityDirs, evaluate_dir, evaluate_dir_all_reasons, evaluate_dir_with_context,
-    evaluate_dir_with_integrity_dirs,
+    EvaluatedDir, ExtraneousFlags, IntegrityDirs, evaluate_dir, evaluate_dir_all_reasons,
+    evaluate_dir_with_context, evaluate_dir_with_integrity_dirs,
 };
 pub(crate) use project_dir::{
     evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, written_workspaces,
