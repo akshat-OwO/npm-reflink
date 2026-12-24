@@ -8,14 +8,8 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
     let scratch = TempDir::new().unwrap();
     let store_dir = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
-    let fake_install = TempDir::new().unwrap();
+    let fake_install = fake_npm("10.9.11");
     let npm_dir = fake_install.path().join("lib/node_modules/npm");
-    fs::create_dir_all(&npm_dir).unwrap();
-    fs::write(
-        npm_dir.join("package.json"),
-        r#"{"name":"npm","version":"10.9.11"}"#,
-    )
-    .unwrap();
 
     let (tgz, integrity) = build_tgz(&[(
         "package.json",
@@ -235,14 +229,7 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
 
 #[test]
 fn npm_10_skips_packages_after_reading_the_bundles() {
-    let fake_install = TempDir::new().unwrap();
-    let npm_dir = fake_install.path().join("lib/node_modules/npm");
-    fs::create_dir_all(&npm_dir).unwrap();
-    fs::write(
-        npm_dir.join("package.json"),
-        r#"{"name":"npm","version":"10.9.11"}"#,
-    )
-    .unwrap();
+    let fake_install = fake_npm("10.9.11");
     let nowhere = serde_json::json!({ "os": ["npm-reflink-nowhere"] });
     let needs_leaf = serde_json::json!({ "dependencies": { "leaf": "1.0.0" } });
     let needs_bundler = serde_json::json!({
@@ -325,6 +312,29 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
         "inBundle": true,
         "optional": true,
     });
+    let mut listed_fork_without_url = listed_fork.clone();
+    listed_fork_without_url
+        .as_object_mut()
+        .unwrap()
+        .remove("resolved");
+    let replaces_listed_fork = |label, fork| {
+        (
+            label,
+            vec![
+                (
+                    "bundler",
+                    &bundler,
+                    vec![("copy", &needs_fork), ("fork", &needs_bundler)],
+                ),
+                ("elsewhere", &nowhere_needs_bundler, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/copy", &listed_needs_fork),
+                ("node_modules/bundler/node_modules/fork", fork),
+            ],
+            Err("optionalDependencies"),
+        )
+    };
 
     let cases = [
         (
@@ -537,21 +547,13 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             vec![("node_modules/bundler/node_modules/copy", &listed_copy)],
             Err("optionalDependencies"),
         ),
-        (
+        replaces_listed_fork(
             "the tarball replaces a listed copy from the registry",
-            vec![
-                (
-                    "bundler",
-                    &bundler,
-                    vec![("copy", &needs_fork), ("fork", &needs_bundler)],
-                ),
-                ("elsewhere", &nowhere_needs_bundler, vec![]),
-            ],
-            vec![
-                ("node_modules/bundler/node_modules/copy", &listed_needs_fork),
-                ("node_modules/bundler/node_modules/fork", &listed_fork),
-            ],
-            Err("optionalDependencies"),
+            &listed_fork,
+        ),
+        replaces_listed_fork(
+            "the tarball replaces a listed copy that has only a checksum",
+            &listed_fork_without_url,
         ),
         (
             "a skipped package beside the copy links back to the bundler",
@@ -722,18 +724,11 @@ fn npm_10_keeps_an_unchanged_package_that_became_optional() {
     for (label, npm_major, command, version, kept) in cases {
         let project = TempDir::new().unwrap();
         let scratch = TempDir::new().unwrap();
-        let fake_install = TempDir::new().unwrap();
-        let npm_dir = fake_install.path().join("lib/node_modules/npm");
-        fs::create_dir_all(&npm_dir).unwrap();
-        let npm_version = if npm_major == 10 {
+        let fake_install = fake_npm(if npm_major == 10 {
             "10.9.11"
         } else {
             "11.21.3"
-        };
-        write_json_file(
-            &npm_dir.join("package.json"),
-            &serde_json::json!({ "name": "npm", "version": npm_version }),
-        );
+        });
         let run = |field: &str, version: &str, command: &str| {
             let integrity = &integrities.iter().find(|(v, _)| *v == version).unwrap().1;
             let root = serde_json::json!({

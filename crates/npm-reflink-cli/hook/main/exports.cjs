@@ -30,6 +30,7 @@ module.exports = {
   postResolveTreeFacts,
   postResolveNormalizeBins,
   postResolveReadBundles,
+  postResolveRejectedInBundle,
   postResolveAwaitedFirst,
   postResolveFetchedBundled,
   postResolveUseInstalledManifests,

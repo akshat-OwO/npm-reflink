@@ -83,7 +83,7 @@ fn after_check(dir: &TempDir, kind: EntryKind) -> Option<EntryKind> {
     store.lookup(&INTEGRITY).map(|entry| entry.kind())
 }
 
-fn lib_mtime(store: &Store, kind: EntryKind) -> Mtime {
+pub(super) fn lib_mtime(store: &Store, kind: EntryKind) -> Mtime {
     let RecordState::Valid(record) = store.entry_record(&INTEGRITY, kind) else {
         panic!("the entry has no valid record");
     };
@@ -183,6 +183,12 @@ fn a_build_is_hashed_by_its_first_check_while_its_files_are_as_saved() {
                     .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
                     .unwrap();
                 assert_eq!(after_check(&dir, kind), None, "{case}: damage was recorded");
+                assert_eq!(
+                    open(&dir, kind).logged_repairs()[0].repair.damage,
+                    "`lib/index.js` has a new modification time, so this saved build can't be \
+                     verified",
+                    "{case}"
+                );
                 continue;
             }
             let whole_seconds = u64::try_from(lib_mtime(&store, kind).secs).unwrap();

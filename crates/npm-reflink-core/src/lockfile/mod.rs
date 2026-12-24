@@ -305,6 +305,10 @@ impl<'a> LockfilePackage<'a> {
         classify_bin_field(self.bin.as_ref(), pkg_name)
     }
 
+    pub(crate) fn has_tarball_fields(&self) -> bool {
+        self.resolved.is_some() || self.integrity.is_some()
+    }
+
     pub fn has_bundle_dependencies(&self) -> bool {
         self.bundle_dependencies
             .as_ref()

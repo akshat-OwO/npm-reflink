@@ -156,6 +156,79 @@ assert.equal(tree.fetched.edgesOut.get('kept').to, tree.kept);
 }
 
 #[test]
+fn a_bundle_with_a_version_its_own_packages_reject_goes_to_npm() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { postResolveRejectedInBundle } = require(process.argv[1]);
+const load = (name) => require(require.resolve(name, { paths: [process.argv[2]] }));
+const [npa, semver] = [load('npm-package-arg'), load('semver')];
+
+const bundler = 'node_modules/@s/bundler';
+const at = (name) => `${bundler}/node_modules/${name}`;
+const resolved = 'https://registry.npmjs.org/x/-/x-1.0.0.tgz';
+const integrity = 'sha512-x';
+const shipped = { version: '1.0.0' };
+const needs = (range, field = 'dependencies') => ({ ...shipped, [field]: { '@s/other': range } });
+const rejected = `${at('@s/other')} doesn't fit ${at('user')}`;
+const nested = `${at('user')}/node_modules/@s/other`;
+const downloaded = { package: { _from: 'x' } };
+const skipped = { package: { _from: 'x', os: ['nowhere'] } };
+const present = { package: {} };
+const resolves = (to) => ({ edgesOut: new Map([['@s/other', { to }]]) });
+const downloads = { [at('user')]: resolves(downloaded), [at('@s/other')]: present };
+const check = (user, options) => {
+  const { installed = {}, resolved: to = downloads } = options;
+  const { legacyPeerDeps = false, npmVersion = '10.9.11' } = options;
+  const entries = {
+    [bundler]: { version: '1.0.0', resolved, bundleDependencies: ['user'] },
+    [at('user')]: user,
+    [at('@s/other')]: shipped,
+    'node_modules/@s/other': { ...shipped, resolved },
+    ...installed,
+  };
+  return postResolveRejectedInBundle(
+    { loaded: [{ location: bundler }] },
+    {
+      tree: { inventory: new Map(Object.entries(to)) },
+      installed: JSON.parse(JSON.stringify(entries)),
+      isDownloaded: (node) => node !== skipped,
+      ...{ legacyPeerDeps, npmVersion, npa, semver },
+    },
+  );
+};
+for (const [what, user, expected, options = {}] of [
+  ['another major', needs('^2.0.0'), rejected],
+  ['the last npm that moves packages', needs('2.x'), rejected, { npmVersion: '11.6.1' }],
+  ['the first npm that keeps them', needs('2.x'), null, { npmVersion: '11.6.2' }],
+  ['optional', needs('2.x', 'optionalDependencies'), rejected],
+  ['peer', needs('2.x', 'peerDependencies'), rejected],
+  ['peer that npm ignores', needs('2.x', 'peerDependencies'), null, { legacyPeerDeps: true }],
+  ['alias', needs('npm:y@2'), rejected],
+  ['tag', needs('latest'), rejected],
+  ['it fits', needs('^1.0.0'), null],
+  ['any version', needs(''), null],
+  ['an alias fits', needs('npm:y@1'), null],
+  ['npm counts it as bundled', { ...needs('2.x'), inBundle: true }, null],
+  ['npm downloaded it', { ...needs('2.x'), resolved }, null],
+  ['the bundle ships none', needs('2.x'), null, { installed: { [at('@s/other')]: undefined } }],
+  ['npm downloaded the other', needs('2.x'), null, { installed: { [at('@s/other')]: { ...shipped, resolved } } }],
+  ['npm downloaded it without a URL', { ...needs('2.x'), integrity }, null],
+  ['npm downloaded the other without a URL', needs('2.x'), null, { installed: { [at('@s/other')]: { ...shipped, integrity } } }],
+  ['a nested copy fits', needs('2.x'), null, { installed: { [nested]: { version: '2.0.0' } } }],
+  ['the bundler is not installed', needs('2.x'), null, { installed: { [bundler]: undefined } }],
+  ['npm moves the package', needs('2.x'), rejected, { resolved: { [at('@s/other')]: present } }],
+  ['npm drops the other', needs('2.x'), rejected, { resolved: { [at('user')]: resolves(present) } }],
+  ['npm skips the new copy', needs('2.x'), null, { resolved: { ...downloads, [at('user')]: resolves(skipped) } }],
+  ['npm keeps both', needs('2.x'), null, { resolved: { ...downloads, [at('user')]: resolves(present) } }],
+]) {
+  assert.equal(check(user, options), expected, what);
+}
+"#;
+
+    run_with_npm_dir(SCRIPT);
+}
+
+#[test]
 fn a_bundle_behind_a_registry_mirror_is_downloaded_before_the_install_starts() {
     const SCRIPT: &str = r#"
 const assert = require('node:assert/strict');

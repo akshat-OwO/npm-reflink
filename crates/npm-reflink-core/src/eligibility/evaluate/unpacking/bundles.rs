@@ -34,7 +34,7 @@ pub(super) fn unlisted_bundles<'a>(
     let may_replace_tied = |bundler: &str| {
         !unsupported.contains(&bundler)
             && packages_inside(inputs.packages, bundler).any(|(loc, entry)| match entry.in_bundle {
-                true => entry.resolved.is_some() && is_tied_to_skipped(bundler),
+                true => entry.has_tarball_fields() && is_tied_to_skipped(bundler),
                 false => is_tied_to_skipped(loc),
             })
     };
