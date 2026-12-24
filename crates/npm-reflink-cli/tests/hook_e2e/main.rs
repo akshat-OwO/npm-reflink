@@ -62,6 +62,9 @@ mod npm_versions;
 mod resolution_wrappers;
 
 #[cfg(test)]
+mod module_search;
+
+#[cfg(test)]
 mod bundled_entries;
 
 #[cfg(test)]

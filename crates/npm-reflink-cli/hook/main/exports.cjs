@@ -54,4 +54,5 @@ module.exports = {
   npmScriptConcurrency,
   scriptPhaseBatches,
   runPlannedScripts,
+  findNpmModulesFaster,
 };

@@ -10,6 +10,7 @@ function installExtractHook(
   rulesOutLinked = false,
 ) {
   fillNpmCompileCache(npmDir);
+  findNpmModulesFaster(npmDir);
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
   installResolutionWrappers(path, npmDir);
   let pacote;
