@@ -32,6 +32,9 @@ pub struct RenderedHook {
 
 pub fn render_hook(recorded_bin: Option<&Path>) -> Result<RenderedHook, serde_json::Error> {
     let bin_str = recorded_bin.and_then(|p| p.to_str()).unwrap_or("");
+    let bin_size = recorded_bin
+        .and_then(|bin| fs::metadata(bin).ok())
+        .map_or(0, |bin| bin.len());
     let version_json = serde_json::to_string(HOOK_VERSION)?;
     let bin_json = serde_json::to_string(bin_str)?;
     let npm_majors_json = serde_json::to_string(&SUPPORTED_NPM_MAJORS)?;
@@ -41,6 +44,7 @@ pub fn render_hook(recorded_bin: Option<&Path>) -> Result<RenderedHook, serde_js
         .replace("__NPM_REFLINK_VERSION_COMMENT__", HOOK_VERSION)
         .replace("'__NPM_REFLINK_VERSION__'", &version_json)
         .replace("'__NPM_REFLINK_BIN__'", &bin_json)
+        .replace("'__NPM_REFLINK_BIN_SIZE__'", &bin_size.to_string())
         .replace("'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'", &npm_majors_json)
         .replace("'__NPM_REFLINK_MINIMUM_NPM_VERSION__'", &npm_minimum_json);
     let digest = blake3::hash(main.as_bytes());

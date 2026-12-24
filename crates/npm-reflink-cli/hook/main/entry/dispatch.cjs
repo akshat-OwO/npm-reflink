@@ -11,6 +11,8 @@ function dispatchFastPath(h) {
     prefetchFastPath,
     postResolveRun,
     reportReasons,
+    parsed,
+    npmDir,
   } = h;
   const Module = require('node:module');
   const origLoad = Module._load;
@@ -56,6 +58,13 @@ function dispatchFastPath(h) {
   }
   if (retired > 0) {
     debugLog(`retired ${retired} node_modules an interrupted install left aside`);
+  }
+  const packages = isBinaryOfThisHook(fs, bin) ? packagesToAdd(parsed, npmDir) : [];
+  if (packages.length > 0) {
+    const reason = `positional package arguments are not eligible: ${JSON.stringify(packages)}`;
+    printStatusWithoutRun(`fallback reason=${JSON.stringify(reason)}`);
+    fallBackToNpm(`status=fallback reason=${reason}`);
+    return;
   }
   const first = runFastPath(prefetchArgs);
   if (first.spawnError) {

@@ -13,16 +13,16 @@ const turnOn = (root) => {
   Module._load = nodes;
   Module._pathCache = Object.create(null);
   for (const file of Object.keys(require.cache)) delete require.cache[file];
-  require(bundle).loadSignaturesWhenUsed(root);
+  require(bundle).loadRareModulesWhenUsed(root);
   return Module._load !== nodes;
 };
-const isLoaded = (root) =>
-  Object.keys(require.cache).some((file) => file.startsWith(`${root}/node_modules/sigstore/`));
-const asNode = (file) => {
+const isLoaded = (root, folder = 'sigstore/') =>
+  Object.keys(require.cache).some((file) => file.startsWith(`${root}/node_modules/${folder}`));
+const asNode = (file, request = 'sigstore') => {
   const ours = Module._load;
   Module._load = nodes;
   try {
-    return require.cache[file].require('sigstore');
+    return require.cache[file].require(request);
   } finally {
     Module._load = ours;
   }
@@ -54,6 +54,38 @@ const realNpm = async () => {
   assert.ok('verify' in waiting && !('missing' in waiting));
 };
 
+const QUERY_CODE = '@npmcli/arborist/lib/query-selector-all.js';
+
+const realQueries = async () => {
+  const root = fs.realpathSync(npmDirAsFound);
+  const tree = path.join(work, 'queried');
+  const manifest = (dir, value) =>
+    write(path.join(tree, dir, 'package.json'), JSON.stringify({ version: '1.0.0', ...value }));
+  manifest('', { name: 'root', dependencies: { a: '1' }, devDependencies: { b: '1' } });
+  manifest('node_modules/a', { name: 'a', dependencies: { b: '1' } });
+  manifest('node_modules/b', { name: 'b', license: 'MIT' });
+  const answers = [];
+  for (const ours of [true, false]) {
+    assert.ok(turnOn(root));
+    if (!ours) Module._load = nodes;
+    const Arborist = require(path.join(root, 'node_modules/@npmcli/arborist'));
+    assert.equal(isLoaded(root, QUERY_CODE), !ours, "npm's query code");
+    const actual = await new Arborist({ path: tree }).loadActual();
+    const answer = [];
+    for (const query of ['*', ':root > *', '#a > #b', '.dev', '[license=MIT]', ':nonsense(', '']) {
+      let found;
+      const problem = await failure(async () => {
+        found = (await actual.querySelectorAll(query, {})).map((node) => node.location).sort();
+      });
+      answer.push([query, found, problem]);
+    }
+    assert.ok(isLoaded(root, QUERY_CODE));
+    answers.push(answer);
+  }
+  assert.deepEqual(answers[0], answers[1]);
+  assert.deepEqual(answers[0][2], ['#a > #b', ['node_modules/b'], null]);
+};
+
 const work = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'signatures-')));
 const root = path.join(work, 'node_modules/npm');
 const registry = path.join(root, 'node_modules/pacote/lib/registry.js');
@@ -67,6 +99,34 @@ exports.check = async (bundle, options) => {
   await sigstore.verify(bundle, options)
 }
 `;
+
+const NODES = `const querySelectorAll = require('./query-selector-all.js')
+class Node {
+    // this object gives querySelectorAll somewhere to stash context about a node
+  querySelectorAll (query, opts) {
+    return querySelectorAll(this, query, opts)
+  }
+}
+module.exports = Node
+`;
+
+const madeUpQueries = () => {
+  const lib = path.join(root, 'node_modules/@npmcli/arborist/lib');
+  const code = 'module.exports = (...args) => args.slice(1)';
+  write(path.join(lib, 'query-selector-all.js'), code);
+  for (const [why, file, source, waits] of [
+    ['the known uses', 'node.js', NODES, true],
+    ['a further use', 'node.js', `${NODES}module.exports.all = querySelectorAll\n`, false],
+    ['another call', 'node.js', NODES.replace('(this, query, opts)', '(this, query)'), false],
+    ['another file', 'edge.js', NODES, false],
+  ]) {
+    write(path.join(lib, file), source);
+    turnOn(root);
+    const Node = require(path.join(lib, file));
+    assert.equal(isLoaded(root, QUERY_CODE), !waits, why);
+    if (waits) assert.deepEqual(new Node().querySelectorAll('*', 1), ['*', 1]);
+  }
+};
 
 const madeUpNpm = async () => {
   write(registry, CHECKS);
@@ -130,13 +190,15 @@ const staysOff = () => {
     return nodes.apply(this, args);
   };
   Module._load = patched;
-  hook.loadSignaturesWhenUsed(root);
+  hook.loadRareModulesWhenUsed(root);
   assert.equal(Module._load, patched, 'another tool changed how modules load');
   process.argv.push('install', '-g', 'npm');
   assert.ok(!turnOn(root), 'npm may replace its own files');
 };
 
 realNpm()
+  .then(realQueries)
+  .then(madeUpQueries)
   .then(madeUpNpm)
   .then(staysOff)
   .finally(() => fs.rmSync(work, { recursive: true }))
@@ -147,55 +209,6 @@ realNpm()
 "#;
 
 #[test]
-fn npm_loads_its_signature_checks_when_it_uses_them() {
+fn npm_loads_signature_checks_and_query_code_when_it_uses_them() {
     run_with_npm_dir(LOAD_WHEN_USED);
-}
-
-#[test]
-fn installing_a_new_package_leaves_npms_signature_checks_out() {
-    if !assert_npm_available() {
-        return;
-    }
-    const LIST_MODULES: &str = "process.on('exit', () => { const all = Object.keys(require.cache).join('\\n'); if (all.includes('pacote/lib/registry.js')) require('fs').writeFileSync(process.env.MODULES, all); });";
-    let scratch = TempDir::new().unwrap();
-    let project = scratch.path().join("project");
-    let modules = scratch.path().join("modules.txt");
-    let list_modules = scratch.path().join("list-modules.cjs");
-    let hook_path = write_isolated_hook(scratch.path());
-    fs::create_dir_all(&project).unwrap();
-    fs::write(&list_modules, LIST_MODULES).unwrap();
-    write_json_file(
-        &project.join("package.json"),
-        &serde_json::json!({ "name": "project", "version": "1.0.0" }),
-    );
-    let (tarball, _) = build_tgz(&[(
-        "package.json",
-        br#"{"name":"added","version":"1.0.0"}"#,
-        0o644,
-    )]);
-    fs::write(scratch.path().join("added.tgz"), tarball).unwrap();
-    let out = hooked_npm_cmd(
-        &project,
-        scratch.path(),
-        &scratch.path().join("cache"),
-        &scratch.path().join("store"),
-        &hook_path,
-        true,
-    )
-    .env(
-        "NODE_OPTIONS",
-        format!(
-            "{} --require \"{}\"",
-            node_options_for_hook(&hook_path),
-            list_modules.display()
-        ),
-    )
-    .env("MODULES", &modules)
-    .args(["install", "../added.tgz", "--no-audit"])
-    .output()
-    .unwrap();
-    assert!(out.status.success(), "{}", stderr_str(&out));
-    assert!(project.join("node_modules/added/package.json").is_file());
-    let modules = fs::read_to_string(modules).unwrap();
-    assert!(!modules.contains("node_modules/sigstore/"), "{modules}");
 }

@@ -1,3 +1,9 @@
+function printStatusWithoutRun(status) {
+  if (isDebugEnabled()) {
+    process.stderr.write(`[npm-reflink] fast-path status=${status} without a run\n`);
+  }
+}
+
 function attachFastPathRun(h) {
   const {
     fpArgs,

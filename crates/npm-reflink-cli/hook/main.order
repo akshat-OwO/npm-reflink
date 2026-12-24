@@ -20,7 +20,8 @@ npm-patches/isolated-reifier.cjs
 npm-patches/js-source.cjs
 npm-patches/compile-cache.cjs
 npm-patches/module-search.cjs
-npm-patches/signatures.cjs
+npm-patches/load-when-used.cjs
+cli/added-packages.cjs
 npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
 post-resolve/bundled-entries.cjs

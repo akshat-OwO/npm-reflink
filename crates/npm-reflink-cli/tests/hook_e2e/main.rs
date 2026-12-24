@@ -65,7 +65,10 @@ mod resolution_wrappers;
 mod module_search;
 
 #[cfg(test)]
-mod signatures;
+mod load_when_used;
+
+#[cfg(test)]
+mod added_packages;
 
 #[cfg(test)]
 mod bundled_entries;

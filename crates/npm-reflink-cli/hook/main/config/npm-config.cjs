@@ -246,8 +246,7 @@ function gitFetchFacts(pacote, fetcher, baseEnv, canTellSource) {
   return { cacheable: pinned && !prepareSkipped && !sourceUnknown, hosted, tarballUrl };
 }
 
-async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
-  readNpmCompileCache(npmDir);
+function createNpmConfig(path, npmDir, env) {
   const configMain = require.resolve('@npmcli/config', { paths: [npmDir] });
   const Config = require(configMain);
   const defs = require(require.resolve('@npmcli/config/lib/definitions', { paths: [npmDir] }));
@@ -263,7 +262,6 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
   ) {
     throw new Error('unsupported npm config API');
   }
-  const env = { ...process.env };
   const config = new Config({
     npmPath: npmDir,
     definitions: defs.definitions,
@@ -275,6 +273,14 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
     warn: false,
     env,
   });
+  return { config, parseField, envReplace };
+}
+
+async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
+  readNpmCompileCache(npmDir);
+  const env = { ...process.env };
+  const captured = createNpmConfig(path, npmDir, env);
+  const { config } = captured;
   await config.load();
   const scope = config.get('scope');
   if (scope && !/^@/.test(scope)) {
@@ -300,7 +306,7 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
   const flat = { ...flatConfig, nodeVersion: process.version, npmVersion, npmCommand: command };
   env.COLOR = flat.color ? '1' : '0';
   env.npm_command = command;
-  return { captured: { config, parseField, envReplace }, env, flat };
+  return { captured, env, flat };
 }
 
 async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
