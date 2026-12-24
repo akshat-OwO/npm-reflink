@@ -236,7 +236,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
     }
     return [...(node.children ? node.children.values() : [])].some((child) => child.inBundle);
   };
-  const binTargets = (pkg) => {
+  const binMap = (pkg) => {
     let bin = pkg && pkg.bin;
     try {
       const normalized = ctx.normalizeBin && ctx.normalizeBin({ name: pkg.name, bin });
@@ -246,13 +246,38 @@ function planExtractHookBuild(arb, nodes, ctx) {
     } catch {
     }
     if (typeof bin === 'string') {
-      return [bin];
+      return { [String(pkg.name).split('/').at(-1)]: bin };
     }
     return bin && typeof bin === 'object'
-      ? Object.values(bin).filter((t) => typeof t === 'string')
-      : [];
+      ? Object.fromEntries(Object.entries(bin).filter(([, t]) => typeof t === 'string'))
+      : {};
   };
+  const binTargets = (pkg) => Object.values(binMap(pkg));
   const hasBins = (node) => binTargets(node.package).length > 0;
+  const relinks = (node) => installed(node) && isBuilt(node);
+  const madeExecutable = commandsMadeExecutable({ fs, path, binMap, relinks });
+  const linkedBins = (node) => {
+    if (options.binLinks === false) {
+      return [];
+    }
+    const bins = binMap(node.package);
+    return [
+      ...new Set(
+        Object.entries(bins)
+          .filter(([name, target]) => madeExecutable(node, name, target))
+          .map(([, target]) => target),
+      ),
+    ];
+  };
+  const unlinkedBins = (node, owner) => {
+    if (options.binLinks === false) {
+      return [];
+    }
+    const linked = linkedBins(node);
+    return [...new Set(binTargets(node.package))]
+      .filter((target) => !linked.includes(target))
+      .map((target) => `${owner}:${target}`);
+  };
 
   const candidates = [];
   for (const node of first) {
@@ -309,21 +334,75 @@ function planExtractHookBuild(arb, nodes, ctx) {
         dev: Boolean(node.dev),
         peer: Boolean(node.peer),
         devOptional: Boolean(node.devOptional && !node.dev && !node.optional),
+        unlinkedBins: [
+          ...unlinkedBins(node, ''),
+          ...sub.direct.flatMap(([name, dep]) => unlinkedBins(dep, name)),
+        ].sort(utf8Compare),
         subtree: sub.digest,
         config,
       },
       nodeModules,
+      dependencies: sub.direct
+        .filter(([, dep]) => !runs(dep))
+        .map(([name, dep]) => {
+          const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
+          return {
+            name,
+            dir: path.resolve(dep.path),
+            integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
+            bundlePath,
+            bins: linkedBins(dep),
+          };
+        }),
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
-      bins: options.binLinks === false ? [] : bins,
+      bins: linkedBins(node).map((target) => path.resolve(node.path, target)),
     });
   }
   return candidates.length > 0 ? candidates : null;
 }
 
+function commandsMadeExecutable({ fs, path, binMap, relinks }) {
+  const winnersOf = new Map();
+  const winners = (parent) => {
+    if (!winnersOf.has(parent)) {
+      const byName = new Map();
+      const siblings = [...parent.children.values()]
+        .filter((node) => !node.isLink && node.package && node.package.bin && relinks(node))
+        .sort((a, b) => a.path.localeCompare(b.path, 'en'));
+      for (const node of siblings) {
+        for (const name of Object.keys(binMap(node.package))) {
+          if (!byName.has(name)) {
+            byName.set(name, node);
+          }
+        }
+      }
+      winnersOf.set(parent, byName);
+    }
+    return winnersOf.get(parent);
+  };
+  return (node, name, target) => {
+    if (node.isInStore || !node.parent || !node.parent.children) {
+      return true;
+    }
+    const link = path.join(node.parent.path, 'node_modules', '.bin', name);
+    let linked = null;
+    try {
+      linked = path.resolve(path.dirname(link), fs.readlinkSync(link));
+    } catch {
+    }
+    if (!relinks(node)) {
+      return linked !== null && linked.startsWith(`${node.path}${path.sep}`);
+    }
+    return winners(node.parent).get(name) === node && linked !== path.resolve(node.path, target);
+  };
+}
+
 function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, linkDirs }) {
-  const requests = buildCacheRequests(fs, worker, umask);
+  const requests = buildCacheRequests(fs, path, worker, umask);
   const byDir = new Map(candidates.map((entry) => [entry.dir, entry]));
+  const isAtOrBelow = (inner, outer) => inner === outer || inner.startsWith(`${outer}${path.sep}`);
+  const isRemoved = (entry) => [...trash].some((removed) => isAtOrBelow(entry.dir, removed));
   const hitDirs = new Set();
   const ran = new Map();
   let saved = null;
@@ -366,7 +445,8 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
                 entry.events.every(
                   (event) => ran.has(entry.dir) && ran.get(entry.dir).has(event),
                 ) &&
-                !entry.graph.some((p) => trash.has(p)),
+                !entry.graph.some((p) => trash.has(p)) &&
+                !isRemoved(entry),
             )
             .map((entry) => requests.save(entry)),
         );
@@ -381,6 +461,12 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
         }
       }
     },
+    overlaps(paths) {
+      return [...paths].some((other) =>
+        candidates.some(({ dir }) => isAtOrBelow(other, dir) || isAtOrBelow(dir, other)),
+      );
+    },
+    published: requests.published,
     report: requests.report,
   };
 }

@@ -187,7 +187,7 @@ fn note_store_checks(store: &Store, response: &mut Value) {
     if !repaired.is_empty() {
         response["repaired"] = json!(repaired);
     }
-    if store.has_used() {
+    if store.owes_check() {
         response["checksEntries"] = Value::Bool(true);
     }
 }
@@ -209,7 +209,7 @@ fn handle_request(
         "git-extract" => git_memo::git_extract(service, request, id),
         "git-ingest" => git_memo::git_ingest(service, request, id),
         "build-extract" => built_entries::build_extract(service, request, id, notify),
-        "build-ingest" => built_entries::build_ingest(service, request, id),
+        "build-ingest" => built_entries::build_ingest(service, request, id, notify),
         "ingest" => extract::ingest(service, request, id),
         "ingest-cached" => extract::ingest_cached(service, request, id),
         "memo" => integrity_memo::memo(service, request, id),

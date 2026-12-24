@@ -56,6 +56,10 @@ pub(super) fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     if real_dir_or_missing(&packument_dir)? {
         scan_packument_dir(&packument_dir, &mut layout)?;
     }
+    let git_memo_dir = version_dir.join(GIT_MEMO_DIR_NAME);
+    if real_dir_or_missing(&git_memo_dir)? {
+        scan_git_memo_dir(&git_memo_dir, &mut layout)?;
+    }
     let trash_dir = store.trash_dir();
     if real_dir_or_missing(&trash_dir)? {
         for (name, path) in sorted_real_dirs(&trash_dir)? {
@@ -117,7 +121,7 @@ fn scan_entries_dir(
                 }
                 continue;
             }
-            let Some(integrity) = integrity_from_hex(shard_name, name) else {
+            let Some(integrity) = Integrity::from_hex(shard_name, name) else {
                 continue;
             };
             let meta = match fs::symlink_metadata(&path) {
@@ -158,7 +162,7 @@ fn scan_records_dir(
                 layout.staging.extend(staging_dir(path)?);
             } else if let Some((rest, ENTRY_RECORD_EXTENSION)) = name.split_once('.')
                 && is_lower_hex(shard_name, SHARD_LEN)
-                && let Some(integrity) = integrity_from_hex(shard_name, rest)
+                && let Some(integrity) = Integrity::from_hex(shard_name, rest)
             {
                 layout.records.push(EntryRecordFile {
                     path,
@@ -206,7 +210,7 @@ fn scan_packument_dir(packument_dir: &Path, layout: &mut Layout) -> Result<(), M
                 }
                 continue;
             }
-            if integrity_from_hex(shard_name, name).is_none() {
+            if Integrity::from_hex(shard_name, name).is_none() {
                 continue;
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -223,6 +227,26 @@ fn scan_packument_dir(packument_dir: &Path, layout: &mut Layout) -> Result<(), M
                 size: meta.len(),
                 last_used,
             });
+        }
+    }
+    Ok(())
+}
+
+fn scan_git_memo_dir(git_memo_dir: &Path, layout: &mut Layout) -> Result<(), MaintenanceError> {
+    let shards = sorted_real_dirs(git_memo_dir)?;
+    for dir in shards
+        .iter()
+        .map(|(_, shard)| shard.as_path())
+        .chain([git_memo_dir])
+    {
+        for (name, path, file_type) in sorted_children(dir)? {
+            if file_type.is_file()
+                && name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+            {
+                layout.staging.extend(staging_dir(path)?);
+            }
         }
     }
     Ok(())
@@ -276,27 +300,6 @@ fn sorted_children(dir: &Path) -> Result<Vec<(OsString, PathBuf, fs::FileType)>,
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn integrity_from_hex(shard: &str, rest: &str) -> Option<Integrity> {
-    if !is_lower_hex(rest, SHA512_HEX_LEN - SHARD_LEN) {
-        return None;
-    }
-    let hex: Vec<u8> = shard.bytes().chain(rest.bytes()).collect();
-    let mut digest = [0u8; SHA512_HEX_LEN / 2];
-    let (pairs, _) = hex.as_chunks::<2>();
-    for (slot, [hi, lo]) in digest.iter_mut().zip(pairs) {
-        *slot = (hex_value(*hi)? << 4) | hex_value(*lo)?;
-    }
-    Some(Integrity::from_sha512_bytes(digest))
-}
-
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(unix)]

@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::{
     fs_ops::rename_managed,
+    git_cache::GIT_MEMO_DIR_NAME,
     packument_index::PACKUMENT_INDEX_DIR,
     store::{
         ENTRY_RECORD_EXTENSION, EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX,
@@ -22,7 +23,6 @@ use crate::{
 
 pub const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
 
-const SHA512_HEX_LEN: usize = 128;
 const SHARD_LEN: usize = 2;
 
 static TOMBSTONE_SEQ: AtomicU64 = AtomicU64::new(0);

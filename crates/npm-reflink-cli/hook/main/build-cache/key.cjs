@@ -81,10 +81,17 @@ function createBuildCache({
       dir: path.resolve(where, c.location),
       key: keyOf(c, toolchain, config),
       nodeModules: Array.isArray(c.nodeModules) ? c.nodeModules : [],
+      dependencies: (Array.isArray(c.dependencies) ? c.dependencies : []).map((d) => ({
+        name: d.name,
+        dir: path.resolve(where, d.location),
+        integrity: d.integrity,
+        bundlePath: d.bundlePath,
+        bins: d.bins,
+      })),
       bins: Array.isArray(c.bins) ? c.bins.map((t) => path.resolve(where, c.location, t)) : [],
     }));
   const hits = new Set();
-  const requests = buildCacheRequests(fs, worker, umask);
+  const requests = buildCacheRequests(fs, path, worker, umask);
   let saving = true;
   return {
     hits,
@@ -144,6 +151,7 @@ function createBuildCache({
           .map((entry) => requests.save(entry)),
       );
     },
+    published: requests.published,
     report: requests.report,
   };
 }
@@ -156,8 +164,9 @@ function canonicalJson(value) {
   );
 }
 
-function buildCacheRequests(fs, worker, umask) {
+function buildCacheRequests(fs, path, worker, umask) {
   const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
+  const publishing = [];
   const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
   return {
     async restore(entry) {
@@ -166,6 +175,8 @@ function buildCacheRequests(fs, worker, umask) {
         op: 'build-extract',
         key: entry.key,
         dest: entry.dir,
+        linkedBins: (entry.bins || []).map((file) => path.relative(entry.dir, file)),
+        dependencies: entry.dependencies,
         umask,
       });
       if (res && res.ok && res.hit) {
@@ -181,7 +192,9 @@ function buildCacheRequests(fs, worker, umask) {
       const execMode = 0o777 & ~process.umask();
       const changed = (entry.bins || []).find((file) => {
         try {
-          return (fs.statSync(file).mode & 0o777) !== execMode;
+          const { mode, nlink } = fs.statSync(file);
+          const linkedToStore = (mode & 0o777) === 0o555 && nlink > 1;
+          return (mode & 0o777) !== execMode && !linkedToStore;
         } catch {
           return true;
         }
@@ -191,20 +204,36 @@ function buildCacheRequests(fs, worker, umask) {
         debugLog(`build save skipped (a script changed bin target ${changed}) ${entry.location}`);
         return;
       }
-      const res = await worker.request({
-        op: 'build-ingest',
-        key: entry.key,
-        src: entry.dir,
-        nodeModules: entry.nodeModules,
-        umask,
+      let onProjectRead;
+      const projectRead = new Promise((resolve) => {
+        onProjectRead = resolve;
       });
-      if (res && res.ok && res.saved !== 'skipped') {
-        stats.saved += 1;
-        debugLog(`build save ${res.saved} ${entry.location}`);
-      } else {
-        stats.skipped += 1;
-        debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
-      }
+      const saved = worker
+        .request(
+          {
+            op: 'build-ingest',
+            key: entry.key,
+            src: entry.dir,
+            nodeModules: entry.nodeModules,
+            dependencies: entry.dependencies,
+            umask,
+          },
+          { onProjectRead },
+        )
+        .then((res) => {
+          if (res && res.ok && res.saved !== 'skipped') {
+            stats.saved += 1;
+            debugLog(`build save ${res.saved} ${entry.location}`);
+          } else {
+            stats.skipped += 1;
+            debugLog(`build save skipped (${reason(res)}) ${entry.location}`);
+          }
+        });
+      publishing.push(saved);
+      await Promise.race([projectRead, saved]);
+    },
+    async published() {
+      await Promise.all(publishing);
     },
     report() {
       debugLog(
@@ -225,6 +254,7 @@ function subtreeDigest(crypto, root, graph) {
   const order = [root];
   const index = new Map([[root, 0]]);
   const listed = [];
+  const direct = [];
   for (let next = 0; next < order.length; next += 1) {
     const node = order[next];
     const content = graph.contentId(node);
@@ -246,6 +276,9 @@ function subtreeDigest(crypto, root, graph) {
         }
         continue;
       }
+      if (next === 0) {
+        direct.push([name, target]);
+      }
       let number = index.get(target);
       if (number === undefined) {
         number = order.length;
@@ -257,7 +290,7 @@ function subtreeDigest(crypto, root, graph) {
     listed.push([content, Boolean(graph.runs(node)), edges]);
   }
   const digest = crypto.createHash('sha256').update(JSON.stringify(listed)).digest('hex');
-  return { digest, nodes: order };
+  return { digest, nodes: order, direct };
 }
 
 function arboristScriptGate(fs, path, arboristLib) {

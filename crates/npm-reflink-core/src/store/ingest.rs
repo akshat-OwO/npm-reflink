@@ -42,7 +42,13 @@ impl Store {
         integrity: &Integrity,
         fill: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
-        self.ingest_with_source(integrity, Provenance::Built, None, |dst, _| fill(dst))
+        let entry =
+            self.ingest_with_source(integrity, Provenance::Built, None, |dst, hashes| {
+                *hashes = ContentHashes::LeftToTheCheck;
+                fill(dst)
+            })?;
+        self.note_used([&entry]);
+        Ok(entry)
     }
 
     pub(crate) fn ingest_tarball(
@@ -51,7 +57,7 @@ impl Store {
         unpack: impl FnOnce(&Path, &mut ContentHashes) -> io::Result<()>,
     ) -> Result<StoreEntry, StoreError> {
         self.ingest_with_source(integrity, Provenance::Ingested, None, |dst, hashes| {
-            *hashes = ContentHashes::LeftToTheTarball;
+            *hashes = ContentHashes::LeftToTheCheck;
             unpack(dst, hashes)
         })
     }
@@ -252,10 +258,12 @@ impl Store {
             }
         }
         crate::fault::point(phase.finalized());
+        self.announce(&(kind, *integrity), &staging_path)?;
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {
                 guard.disarm();
+                self.note_published();
                 if kind == EntryKind::ReadOnly {
                     ensure_dir_read_only(&final_path, *integrity)?;
                 }
@@ -265,7 +273,8 @@ impl Store {
                     kind,
                     last_used: None,
                 };
-                if phase == Phase::Ingest {
+                let awaits_hashes = record.as_ref().is_some_and(EntryRecord::awaits_hashes);
+                if phase == Phase::Ingest && !awaits_hashes {
                     self.note_ingested(&entry);
                 }
                 Ok(entry)

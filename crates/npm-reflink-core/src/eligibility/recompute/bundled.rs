@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     eligibility::evaluate::{Packages, packages_inside},
+    extraneous::is_at_or_below,
     ideal_tree::LazyFlagGraph,
 };
 
@@ -11,6 +12,7 @@ pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     bundles: Option<InstalledAndSkipped<'g>>,
     calculated: Option<Vec<DepFlags>>,
     recalculation: &'g FlagRecalculation<'g>,
+    forgets_skipped: bool,
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
@@ -19,12 +21,14 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         bundles: Option<InstalledAndSkipped<'g>>,
         calculated: Option<Vec<DepFlags>>,
         recalculation: &'g FlagRecalculation<'g>,
+        forgets_skipped: bool,
     ) -> Self {
         Self {
             graph,
             bundles,
             calculated,
             recalculation,
+            forgets_skipped,
         }
     }
 
@@ -32,53 +36,45 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         let Some((nodes, skipped_bundlers)) = self.bundles else {
             return;
         };
-        let graph = (self.graph)();
-        let mut installed: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for node in nodes {
-            if let PlannedNodeKind::Bundled { bundler, .. } = &node.kind
-                && let Some(at) = graph.index_of(&node.path)
-            {
-                installed.entry(bundler).or_default().push(at);
-            }
-        }
-        let mut skipped: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        let mut from_shrinkwraps: BTreeSet<usize> = BTreeSet::new();
-        for (bundler, bundle) in skipped_bundlers {
-            let has_shrinkwrap = packages
-                .get(bundler.as_str())
-                .is_some_and(|entry| entry.has_shrinkwrap);
-            let listed: Vec<usize> = packages_inside(packages, bundler)
-                .filter(|(_, entry)| bundle.unpacks && (has_shrinkwrap || entry.in_bundle))
-                .filter_map(|(loc, _)| graph.index_of(loc))
-                .collect();
-            if has_shrinkwrap {
-                from_shrinkwraps.extend(&listed);
-            }
-            skipped.insert(bundler, listed);
-        }
-        if installed.is_empty() && skipped.is_empty() {
+        let mut bundles = skipped_bundles_of(skipped_bundlers, packages);
+        let mut installed = bundles_of(nodes, packages);
+        if bundles.is_empty() && installed.is_empty() {
             return;
         }
+        let graph = (self.graph)();
         let walk = self.recalculation.walk();
         let calculated = self.calculated.unwrap_or_else(|| graph.recorded(walk));
         fields.bundle_walk = Some(walk);
-        let load = |bundlers: &BTreeMap<&str, Vec<usize>>| {
+        let load = |bundles: &BTreeMap<&str, Vec<&str>>| {
             let mut flags = calculated.clone();
-            for (bundler, loaded) in bundlers {
+            for (bundler, children) in bundles {
                 if let Some(bundler) = graph.index_of(bundler) {
-                    graph.calc_loaded(bundler, loaded, &mut flags, walk);
+                    let children: Vec<usize> = children
+                        .iter()
+                        .filter_map(|loc| graph.index_of(loc))
+                        .collect();
+                    graph.calc_loaded(bundler, &children, &mut flags, walk);
                 }
             }
             flags
         };
-        let before = load(&skipped);
+        let before = load(&bundles);
         let flags = if installed.is_empty() {
             before.clone()
         } else {
-            skipped.append(&mut installed);
-            load(&skipped)
+            bundles.append(&mut installed);
+            load(&bundles)
         };
-        let loaded: BTreeSet<usize> = skipped.into_values().flatten().collect();
+        let loaded: BTreeSet<usize> = bundles
+            .into_values()
+            .flatten()
+            .filter_map(|loc| graph.index_of(loc))
+            .collect();
+        let is_shrinkwrapped = |loc: &str| {
+            skipped_bundlers.keys().any(|bundler| {
+                has_shrinkwrap(packages, bundler) && loc != bundler && is_at_or_below(loc, bundler)
+            })
+        };
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
             let is_loaded = loaded.contains(&at);
             if !is_loaded && !flags.saves_like(before[at]) {
@@ -95,11 +91,62 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 fields.flags.remove(loc.as_ref());
             }
             if is_loaded
-                && !from_shrinkwraps.contains(&at)
+                && !is_shrinkwrapped(loc)
                 && (entry.resolved.is_some() || entry.integrity.is_some())
             {
                 fields.read_from_disk.insert(loc.to_string());
             }
         }
+        if self.forgets_skipped {
+            fields.forgets_skipped = true;
+            fields.skipped_change_flags = self.recalculation.keeps_installed_packages()
+                && self.recalculation.changes_without_skipped(
+                    graph,
+                    nodes,
+                    packages,
+                    skipped_bundlers,
+                    fields,
+                );
+        }
     }
+}
+
+fn has_shrinkwrap(packages: &Packages<'_>, bundler: &str) -> bool {
+    packages
+        .get(bundler)
+        .is_some_and(|entry| entry.has_shrinkwrap)
+}
+
+fn skipped_bundles_of<'n>(
+    skipped_bundlers: &'n BTreeMap<String, SkippedBundler>,
+    packages: &'n Packages<'_>,
+) -> BTreeMap<&'n str, Vec<&'n str>> {
+    let mut bundles = BTreeMap::new();
+    for (bundler, bundle) in skipped_bundlers {
+        let has_shrinkwrap = has_shrinkwrap(packages, bundler);
+        let listed = packages_inside(packages, bundler)
+            .filter(|(_, entry)| bundle.unpacks && (has_shrinkwrap || entry.in_bundle))
+            .map(|(loc, _)| loc)
+            .collect();
+        bundles.insert(bundler.as_str(), listed);
+    }
+    bundles
+}
+
+fn bundles_of<'n>(
+    nodes: &'n [PlannedNode],
+    packages: &Packages<'_>,
+) -> BTreeMap<&'n str, Vec<&'n str>> {
+    let mut bundles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for node in nodes {
+        if let PlannedNodeKind::Bundled { bundler } = &node.kind {
+            bundles.entry(bundler).or_default().push(&node.path);
+        } else if packages
+            .get(node.path.as_str())
+            .is_some_and(|entry| !entry.link && entry.has_bundle_dependencies())
+        {
+            bundles.entry(&node.path).or_default();
+        }
+    }
+    bundles
 }

@@ -10,7 +10,7 @@ use std::{
 use npm_reflink_core::{
     cacache::{CheckWait, InstallUse, NpmProcess, UsedEntries, check_pending},
     fast_path::set_used_entries_listener,
-    store::Store,
+    store::{SKIP_SYNC_ENV, Store},
 };
 use npm_reflink_fs::Materializer;
 
@@ -19,12 +19,14 @@ use crate::{cli::CheckEntriesArgs, detached::detached_command, stdio::errln};
 const TEST_WAIT_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
 const TEST_IDLE_ENV: &str = "NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS";
 const IDLE_BEFORE_CHECK: Duration = Duration::from_secs(5);
+const IDLE_BEFORE_SYNC: Duration = Duration::from_secs(60);
 
 pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     npm_reflink_fs::run_in_background();
     let store = Store::with_copier(&args.store_dir, Materializer::new());
     let wait = CheckWait {
-        idle: idle_before_check(),
+        idle: idle_before(IDLE_BEFORE_CHECK),
+        idle_before_sync: idle_before(IDLE_BEFORE_SYNC),
         is_running,
     };
     match check_pending(&store, wait) {
@@ -36,7 +38,7 @@ pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     }
 }
 
-fn idle_before_check() -> Duration {
+fn idle_before(work: Duration) -> Duration {
     if cfg!(debug_assertions)
         && let Some(millis) = std::env::var(TEST_IDLE_ENV)
             .ok()
@@ -44,7 +46,7 @@ fn idle_before_check() -> Duration {
     {
         return Duration::from_millis(millis);
     }
-    IDLE_BEFORE_CHECK
+    work
 }
 
 #[derive(Default)]
@@ -112,7 +114,11 @@ pub(crate) fn spawn_entry_check(
     let mut cmd = detached_command("check-entries", &used.store_root)?;
     npm_reflink_fs::keep_open_files_from_children();
     if waits_for_check {
-        return cmd.env(TEST_IDLE_ENV, "0").status().map(drop);
+        return cmd
+            .env(TEST_IDLE_ENV, "0")
+            .env(SKIP_SYNC_ENV, "1")
+            .status()
+            .map(drop);
     }
     cmd.spawn().map(drop)
 }

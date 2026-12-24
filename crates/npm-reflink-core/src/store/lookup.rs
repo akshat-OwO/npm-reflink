@@ -9,6 +9,7 @@ impl Store {
 
     pub(super) fn lookup_kind(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
         self.lookup_in(integrity, kind, kind.dir_name())
+            .filter(|entry| self.may_use(&(kind, *integrity), &entry.path))
     }
 
     fn lookup_in(

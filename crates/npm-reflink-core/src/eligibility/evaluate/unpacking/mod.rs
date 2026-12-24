@@ -9,6 +9,9 @@ use tree::*;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnpackSkips {
     pub(crate) bundled: BTreeSet<String>,
+    pub(crate) never_marked: BTreeSet<String>,
+    pub(crate) marked_at_times: BTreeSet<String>,
+    pub(crate) leaves_a_bundle: bool,
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) unread_shrinkwrap: Option<String>,
     pub(crate) read_for_lockfile: Vec<PlannedNode>,
@@ -222,13 +225,13 @@ pub(super) fn skipped_while_unpacking<'a>(
     let (unread_below_skipped, unread): (BTreeSet<&str>, BTreeSet<&str>) = unread
         .into_iter()
         .partition(|loc| is_below_any(loc, &skipped));
-    let below_skipped: Vec<&str> = tree
+    let unlisted_below_skipped: Vec<&str> = tree
         .loaded
         .keys()
         .copied()
-        .filter(|loc| is_below_any(loc, &skipped))
+        .filter(|loc| !inputs.packages.contains_key(*loc) && is_below_any(loc, &skipped))
         .collect();
-    skipped.extend(below_skipped);
+    skipped.extend(unlisted_below_skipped);
     let skipped_after_unpacking: BTreeMap<String, SkippedBundler> = reached
         .into_iter()
         .filter(|(loc, _)| !unread.contains(loc))

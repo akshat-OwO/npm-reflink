@@ -92,6 +92,13 @@ pub enum StoreError {
         source: io::Error,
     },
 
+    #[error("failed to note at `{path}` that new Store Entries are not on the disk yet: {source}")]
+    Sync {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("failed to update mtime on Store Entry `{path}` for `{integrity}`: {source}")]
     Touch {
         integrity: Integrity,

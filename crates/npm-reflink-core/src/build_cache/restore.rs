@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    adopt::{adopt, lost_a_link},
+    links::PlannedLinks,
+    secret::start_creating_secret,
+    *,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildExtractOutcome {
@@ -6,6 +11,9 @@ pub enum BuildExtractOutcome {
     NotRecorded,
     NoDestination,
     NoIdentity,
+    LostLink,
+    NoLinkTarget,
+    CommandNotExecutable,
 }
 
 impl BuildExtractOutcome {
@@ -15,6 +23,9 @@ impl BuildExtractOutcome {
             Self::NotRecorded => "not-recorded",
             Self::NoDestination => "no-destination",
             Self::NoIdentity => "no-identity",
+            Self::LostLink => "lost-link",
+            Self::NoLinkTarget => "no-link-target",
+            Self::CommandNotExecutable => "command-not-executable",
         }
     }
 }
@@ -56,30 +67,53 @@ impl BuildRestoreStep {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BuildRestore<'a> {
+    pub key: &'a PreparedBuildKey,
+    pub dependencies: &'a [InstalledDependency],
+    pub linked_bins: &'a [String],
+    pub dest: &'a Path,
+    pub staging: &'a Path,
+    pub npm_umask: Umask,
+}
+
 pub fn extract_built(
     store: &Store,
     materializer: &dyn PackageMaterializer,
-    key: &PreparedBuildKey,
-    dest: &Path,
-    staging: &Path,
-    npm_umask: Umask,
+    restore: &BuildRestore<'_>,
     checkpoint: &dyn Fn(BuildRestoreStep) -> io::Result<()>,
 ) -> Result<BuildExtractOutcome, BuildCacheError> {
+    let BuildRestore {
+        key,
+        dependencies,
+        linked_bins,
+        dest,
+        staging,
+        npm_umask,
+    } = *restore;
     let secret = GitMemo::new(store.root())
         .secret()
         .map_err(io_err("read the key secret of", store.root()))?;
     let Some(secret) = secret else {
+        start_creating_secret(store);
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let id = key.entry_integrity(&secret);
-    if store.lookup(&id).is_none() {
+    let linkable_id = (!dependencies.is_empty()).then(|| key.linkable_entry_integrity(&secret));
+    let find = || {
+        linkable_id
+            .as_ref()
+            .and_then(|id| store.lookup(id))
+            .or_else(|| store.lookup(&id))
+    };
+    if find().is_none() {
         return Ok(BuildExtractOutcome::NotRecorded);
     }
     if !is_real_dir(dest) {
         return Ok(BuildExtractOutcome::NoDestination);
     }
     let _store_guard = store.read_guard()?;
-    let Some(entry) = store.lookup(&id) else {
+    let Some(entry) = find() else {
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let entry = if entry.kind() == EntryKind::ReadOnly {
@@ -89,6 +123,35 @@ pub fn extract_built(
     };
     let _ = store.touch(&entry);
     store.note_used([&entry]);
+
+    let links = match &linkable_id {
+        Some(linkable) if entry.integrity() == linkable => {
+            let Some(links) = PlannedLinks::read(entry.path(), dependencies) else {
+                return Ok(BuildExtractOutcome::NoLinkTarget);
+            };
+            Some(links)
+        }
+        Some(linkable) => {
+            if lost_a_link(store, &entry, key, &secret, dependencies) {
+                return Ok(BuildExtractOutcome::LostLink);
+            }
+            let _ = adopt(store, &entry, linkable);
+            None
+        }
+        None => None,
+    };
+    let source_of = |bin: &String| {
+        links
+            .as_ref()
+            .and_then(|links| links.source(Path::new(bin)))
+            .map_or_else(|| entry.path().join(bin), Path::to_path_buf)
+    };
+    if linked_bins
+        .iter()
+        .any(|bin| lacks_execute_bit(&source_of(bin)))
+    {
+        return Ok(BuildExtractOutcome::CommandNotExecutable);
+    }
 
     if fs::symlink_metadata(staging).is_ok() {
         return Err(BuildCacheError::Io {
@@ -105,6 +168,12 @@ pub fn extract_built(
         .materialize_package(&entry, staging, true, npm_umask)
         .map_err(io_err("materialize", staging))
         .map_err(fail)?;
+    if let Some(links) = &links
+        && links.apply(staging).is_err()
+    {
+        let _ = materializer.abort_staging(staging);
+        return Ok(BuildExtractOutcome::NoLinkTarget);
+    }
 
     let (Some(dest_id), Some(staging_id)) = (fs_identity(dest), fs_identity(staging)) else {
         let _ = materializer.abort_staging(staging);
@@ -157,4 +226,16 @@ pub fn extract_built(
 
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+#[cfg(unix)]
+fn lacks_execute_bit(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o100 == 0)
+}
+
+#[cfg(not(unix))]
+fn lacks_execute_bit(_path: &Path) -> bool {
+    false
 }

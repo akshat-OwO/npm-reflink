@@ -100,7 +100,14 @@ fn bridge_requests_ingest_from_cacache_and_record_the_memo() {
     .unwrap();
     let memo = IntegrityMemo::new(&store_dir);
     let store = service.bridge().store();
-    let request = |value: Value| handle_line(&service, &value.to_string(), false);
+    let request = |value: Value| {
+        let mut response = handle_line(&service, &value.to_string(), false);
+        let owes_check = response
+            .as_object_mut()
+            .is_some_and(|fields| fields.remove("checksEntries").is_some());
+        assert_eq!(owes_check, store.owes_check(), "{response}");
+        response
+    };
 
     let (tgz, sha512, sha1) = small_tgz(b"one");
     let parsed_sha1 = Sha1Digest::parse_sri_only(&sha1).unwrap();
@@ -116,6 +123,7 @@ fn bridge_requests_ingest_from_cacache_and_record_the_memo() {
         resp,
         json!({"id":2,"ok":true,"integrity":sha512,"ingested":"cacache","memo":true})
     );
+    assert!(store.owes_check(), "a new entry has to be synced");
     let integrity = Integrity::parse(&sha512).unwrap();
     assert!(store.lookup(&integrity).is_some());
     let found = memo.get(&MemoKey::Sha1(parsed_sha1)).unwrap();

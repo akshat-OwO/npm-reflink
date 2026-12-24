@@ -96,10 +96,11 @@ pub(crate) fn revalidate_under_lock(
         .then(|| noop_tree_state(&opts.cwd, plan, manifests))
         .flatten();
     let mut with_installed_bundles = noop_tree
+        .as_ref()
         .is_some_and(|tree| tree.installed_bundles_differ)
         .then(|| plan.clone());
     if let Some(plan) = &mut with_installed_bundles {
-        plan.use_installed_bundles(&opts.cwd, lockfile_raw, manifests)
+        plan.use_installed_bundles(&opts.cwd, lockfile_raw, manifests, None)
             .map_err(FastPathError::InstalledBundles)?;
     }
     let plan = with_installed_bundles.as_ref().unwrap_or(plan);

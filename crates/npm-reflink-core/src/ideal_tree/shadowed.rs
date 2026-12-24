@@ -25,6 +25,47 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         }
     }
 
+    pub(crate) fn without(&self, is_absent: &[bool]) -> Option<Self> {
+        let loses_parent = |node: usize| {
+            !is_absent[node] && self.parents[node].is_some_and(|parent| is_absent[parent])
+        };
+        if (0..self.locs.len()).any(loses_parent) {
+            return None;
+        }
+        let mut raw_edges = self.raw_edges.to_vec();
+        for (from, edges) in raw_edges.iter_mut().enumerate() {
+            if is_absent[from] {
+                edges.clear();
+            }
+            edges.retain_mut(|edge| {
+                let present = self.first_present(edge.to, is_absent);
+                edge.to = present.unwrap_or(edge.to);
+                present.is_some()
+            });
+        }
+        let mut root_edges = self.root_edges.clone();
+        root_edges.retain(|edge| !is_absent[edge.to]);
+        Some(Self {
+            locs: self.locs.clone(),
+            entries: self.entries.clone(),
+            parents: self.parents.clone(),
+            raw_edges: Cow::Owned(raw_edges),
+            root: self.root,
+            root_edges,
+            names_in_order: self.names_in_order,
+        })
+    }
+
+    fn first_present(&self, node: usize, is_absent: &[bool]) -> Option<usize> {
+        let mut found = node;
+        while is_absent[found] {
+            let parent = self.parents[found]?;
+            let child = self.locs[found].strip_prefix(self.locs[parent])?;
+            found = self.resolve_above(parent, child.strip_prefix('/')?)?;
+        }
+        Some(found)
+    }
+
     fn shadowed_by_bundles(&self, bundlers: &[usize]) -> Vec<usize> {
         let mut shadowed = Vec::new();
         for (at, loc) in self.locs.iter().enumerate() {

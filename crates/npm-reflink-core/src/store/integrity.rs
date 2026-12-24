@@ -33,6 +33,18 @@ impl Integrity {
         out
     }
 
+    pub(crate) fn from_hex(shard: &str, rest: &str) -> Option<Self> {
+        if shard.len() + rest.len() != SHA512_DIGEST_LEN * 2 {
+            return None;
+        }
+        let mut digits = shard.bytes().chain(rest.bytes()).map(hex_value);
+        let mut digest = [0u8; SHA512_DIGEST_LEN];
+        for slot in &mut digest {
+            *slot = (digits.next()?? << 4) | digits.next()??;
+        }
+        Some(Self { digest })
+    }
+
     pub fn to_sri(&self) -> String {
         format!("sha512-{}", BASE64_STANDARD.encode(self.digest))
     }
@@ -55,6 +67,14 @@ impl fmt::Display for Integrity {
 impl fmt::Debug for Integrity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Integrity").field(&self.to_sri()).finish()
+    }
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
     }
 }
 

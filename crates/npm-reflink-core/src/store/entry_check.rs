@@ -43,6 +43,9 @@ impl Store {
         let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
+        if self.is_unsettled(&(kind, *integrity), &entry.path) {
+            return Ok(());
+        }
         let started = SystemTime::now();
         let checked_since_use = self
             .last_checked(&(kind, *integrity))
@@ -66,6 +69,13 @@ impl Store {
                 let mut compared = self
                     .compare_entry(&entry, &record, ContentCheck::WhenStatDiffers)
                     .map_err(record_err)?;
+                if matches!(compared, Compared::Same) && record.awaits_hashes() {
+                    compared = record
+                        .clone()
+                        .with_hashes_of(&entry.path)
+                        .and_then(|hashed| self.replace_if_unchanged(&entry, &record, &hashed))
+                        .map_err(record_err)?;
+                }
                 if matches!(compared, Compared::NeedsTarball(_)) {
                     if self.compare_with_tarball(&entry, Some(&record), used, unpack)? {
                         return Ok(());
@@ -108,7 +118,20 @@ impl Store {
         Ok(())
     }
 
-    fn compare_entry(
+    pub(super) fn replace_if_unchanged(
+        &self,
+        entry: &StoreEntry,
+        record: &EntryRecord,
+        hashed: &EntryRecord,
+    ) -> io::Result<Compared> {
+        let still = self.compare_entry(entry, record, ContentCheck::WhenStatDiffers)?;
+        if matches!(still, Compared::Same) {
+            self.write_entry_record(hashed, entry.kind)?;
+        }
+        Ok(still)
+    }
+
+    pub(super) fn compare_entry(
         &self,
         entry: &StoreEntry,
         record: &EntryRecord,
@@ -125,7 +148,7 @@ impl Store {
         compared
     }
 
-    fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+    pub(super) fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         self.ensure_not_being_deleted()?;
         set_mode_and_keep_execute_bits(path, mode)
     }
@@ -248,6 +271,37 @@ impl Store {
             .map_err(record_err)
     }
 
+    pub(super) fn unpack_expected(
+        &self,
+        entry: &StoreEntry,
+        staging: &Path,
+        unpack: UnpackTarball<'_>,
+    ) -> Result<Option<EntryRecord>, StoreError> {
+        let StoreEntry {
+            integrity, kind, ..
+        } = *entry;
+        let record_err = |source| StoreError::Record {
+            integrity,
+            path: self.entry_record_path(&integrity, kind),
+            source,
+        };
+        self.ensure_not_being_deleted().map_err(record_err)?;
+        let mut hashes = ContentHashes::default();
+        let unpacked = unpack(staging, &mut hashes).map_err(|source| StoreError::Stage {
+            integrity,
+            dst: staging.to_path_buf(),
+            source,
+        })?;
+        if !unpacked {
+            return Ok(None);
+        }
+        self.ensure_not_being_deleted().map_err(record_err)?;
+        self.finalize_staged(&integrity, kind, staging, |found| {
+            EntryRecord::of_tree(integrity, Provenance::Ingested, staging, found, &hashes)
+        })
+        .map(Some)
+    }
+
     fn compare_with_tarball(
         &self,
         entry: &StoreEntry,
@@ -263,22 +317,11 @@ impl Store {
             path: self.entry_record_path(&integrity, kind),
             source,
         };
-        self.ensure_not_being_deleted().map_err(record_err)?;
         let staging = self.unique_staging_path(&integrity, kind);
         let mut guard = StagingGuard::new(staging.clone());
-        let mut hashes = ContentHashes::default();
-        let unpacked = unpack(&staging, &mut hashes).map_err(|source| StoreError::Stage {
-            integrity,
-            dst: staging.clone(),
-            source,
-        })?;
-        if !unpacked {
+        let Some(expected) = self.unpack_expected(entry, &staging, unpack)? else {
             return Ok(false);
-        }
-        self.ensure_not_being_deleted().map_err(record_err)?;
-        let expected = self.finalize_staged(&integrity, kind, &staging, |found| {
-            EntryRecord::of_tree(integrity, Provenance::Ingested, &staging, found, &hashes)
-        })?;
+        };
         let undamaged = match recorded {
             Some(recorded) => expected.with_execute_bits_of(recorded),
             None => expected.clone(),
@@ -302,6 +345,7 @@ impl Store {
         };
         self.write_entry_record(&expected, kind)
             .map_err(record_err)?;
+        self.announce(&(kind, integrity), &staging)?;
         let replaced = pause::without(|| {
             self.set_aside(entry, identity, &damage, used.project)
                 && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
