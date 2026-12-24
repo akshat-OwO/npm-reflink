@@ -3,8 +3,8 @@
 // or a short name when nobody plans to fix it. `docs` is the section that tells users about it. Keep each
 // rule narrow, give it a case in known-cases.mjs, and delete both when the difference is gone.
 //
-// Three open issues need no rule, because no generated project has what they need: #249 (a workspace
-// bin that is a symlink), #252 (an uncompressed tarball) and #253 (yarn.lock).
+// Two open issues need no rule, because no generated project has what they need: #249 (a workspace
+// bin that is a symlink) and #252 (an uncompressed tarball).
 
 import path from 'node:path';
 import { normalizeOutput } from '../nightly-parity/compare.mjs';
