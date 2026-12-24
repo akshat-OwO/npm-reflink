@@ -52,3 +52,11 @@ What counts as slower is the rule at the top, for `cache` - `plain`.
 
 - **Empty cache:** `cache` - `v060` in `empty-compile-cache` and `second-run` must lie within the noise, which is the interval of `plain-again` - `plain`.
 - **Filled cache:** `cache` - `v060` in `after-npm-ls` shows the gain.
+
+# Sixth run: npm's modules from one file, written before its data
+
+A prototype: `pack.cjs`, loaded before the hook, keeps the source, the code cache and the resolved paths of npm's own modules in one file. Arms: `plain`, `plain-again`, `v060`, `main`, `cache` (#322) and `cache-pack` (#322 with the prototype). `tag:install`, `peer:install` and `fallback:install` on ext4, 4 setups with 15 rounds.
+
+- `empty`: neither npm's compile cache nor the file exists. `second-run`: right after it. `filled`: after an untimed `npm ls`. `empty-tmp`: npm's compile cache is gone, the file is still there, as after a reboot.
+
+The rule at the top decides for `cache-pack` - `plain`: it must not be slower in any of the four. `cache-pack` - `v060` is reported too.

@@ -9,6 +9,7 @@ on:
       setups: { type: string, default: "4" }
       rounds: { type: string, default: "15" }
       split: { type: string, default: "" }
+      pack: { type: string, default: "" }
 permissions:
   contents: read
 jobs:
@@ -59,6 +60,8 @@ jobs:
           done | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Time installs npm takes over
         if: inputs.split == ''
+        env:
+          PACK_ARM: ${{ inputs.pack }}
         run: |
           set -euo pipefail
           node --version; npm --version; nproc

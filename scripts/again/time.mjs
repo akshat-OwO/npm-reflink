@@ -8,7 +8,10 @@ const [work, bins, scenario, out, setupsText = "4", roundsText = "15"] = process
 const [name, timed] = scenario.split(":");
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
 const BINARY = { plain: null, "plain-again": null, ...Object.fromEntries(fs.readdirSync(bins).sort().map((label) => [label, label])) };
+const PACKED = new Set();
+if (process.env.PACK_ARM) { BINARY[`${process.env.PACK_ARM}-pack`] = process.env.PACK_ARM; PACKED.add(`${process.env.PACK_ARM}-pack`); }
 const ARMS = Object.keys(BINARY);
+const packed = new URL("pack.cjs", import.meta.url).pathname;
 const result = { name: scenario, installs: [], states: {} };
 const root = path.join(work, name);
 const at = (arm, folder) => path.join(root, arm, folder);
@@ -41,7 +44,7 @@ function npm(arm, command, extra = {}) {
     npm_config_audit: "false",
     npm_config_fund: "false",
     npm_config_update_notifier: "false",
-    ...(BINARY[arm] ? { NODE_OPTIONS: `--require "${hooks[arm]}"`, NPM_REFLINK_DIR: at(arm, "store") } : {}),
+    ...(BINARY[arm] ? { NODE_OPTIONS: `${PACKED.has(arm) ? `--require "${packed}" ` : ""}--require "${hooks[arm]}"`, ...(PACKED.has(arm) ? { PACK: at(arm, "npm.pack") } : {}), NPM_REFLINK_DIR: at(arm, "store") } : {}),
     ...extra,
   };
   const before = childCpu();
@@ -101,9 +104,10 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
       sleep(500);
-      for (const kind of ["warm", "empty-compile-cache", "second-run", "after-npm-ls"]) {
-        if (kind === "empty-compile-cache") fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
-        if (kind === "after-npm-ls") npm(arm, "ls");
+      for (const kind of ["empty", "second-run", "filled", "empty-tmp"]) {
+        if (kind.startsWith("empty")) fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
+        if (kind === "empty") fs.rmSync(at(arm, "npm.pack"), { force: true });
+        if (kind === "filled") npm(arm, "ls");
         const { ms, cpu } = npm(arm, timed);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
       }
