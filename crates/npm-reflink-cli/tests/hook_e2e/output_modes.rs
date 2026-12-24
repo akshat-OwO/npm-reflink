@@ -330,7 +330,10 @@ fn a_converted_lockfile_is_saved_and_reported_as_npm_does() {
         );
         let shown: String = stderr
             .split_inclusive('\n')
-            .filter(|line| !line.starts_with("[npm-reflink]"))
+            .filter(|line| {
+                !line.starts_with("[npm-reflink]")
+                    && !line.starts_with("npm-reflink: copy-on-write fallback for devices")
+            })
             .collect();
         assert_eq!(shown, plain_stderr);
         assert_eq!(lock, plain_lock);
