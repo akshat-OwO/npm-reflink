@@ -412,6 +412,9 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
                     "gyp-dep": true
                 },
                 "scripts": {
+                    "predependencies": log_cmd("root"),
+                    "dependencies": log_cmd("root"),
+                    "postdependencies": log_cmd("root"),
                     "install": log_cmd("root"),
                     "postinstall": log_cmd("root"),
                     "prepare": "fake-husky install"
@@ -427,7 +430,8 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
                     "preinstall": log_cmd("ws-a"),
                     "prepare": log_cmd("ws-a"),
                     "install": log_cmd("ws-a"),
-                    "postinstall": log_cmd("ws-a")
+                    "postinstall": log_cmd("ws-a"),
+                    "dependencies": log_cmd("ws-a")
                 }
             }),
         );
@@ -558,6 +562,9 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
             "ws-a:prepare\n",
             "ws-a:install\n",
             "ws-a:postinstall\n",
+            "root:predependencies\n",
+            "root:dependencies\n",
+            "root:postdependencies\n",
             "root:install\n",
             "root:postinstall\n",
             "root:prepare:husky\n",
@@ -612,6 +619,14 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
         .unwrap();
     assert!(h_bg_out.status.success());
     assert_eq!(read_lock(), saved);
+    let root_events = |events: &str| -> Vec<String> {
+        let of_root = events.lines().filter(|line| line.starts_with("root:"));
+        of_root.map(str::to_owned).collect()
+    };
+    assert_eq!(
+        root_events(&fs::read_to_string(&h_log).unwrap()),
+        root_events(&h_events)
+    );
     let bg_stdout = String::from_utf8_lossy(&h_bg_out.stdout);
     assert!(
         !bg_stdout.contains("FG_MARKER:dep_a"),
@@ -621,4 +636,97 @@ fn hook_root_prepare_husky_style_rebuild_ordering_binding_gyp_and_foreground_scr
         bg_stdout.contains("FG_MARKER:root"),
         "root script stdout must remain inherited, got: {bg_stdout:?}"
     );
+}
+
+#[test]
+fn a_failing_dependencies_script_ends_the_install_as_npm_does() {
+    let test = "a_failing_dependencies_script_ends_the_install_as_npm_does";
+    if !assert_npm_available() || skip_without_npm_lifecycle_api(test) {
+        return;
+    }
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let vanilla_proj = TempDir::new().unwrap();
+    let hooked_proj = TempDir::new().unwrap();
+
+    let record = "node -e \"const fs=require('node:fs'); const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^npm_(lifecycle|package|command)/.test(k))); fs.writeFileSync('seen.json', JSON.stringify({env, cwd: process.cwd(), installed: fs.readdirSync('node_modules').sort(), lock: JSON.parse(fs.readFileSync('package-lock.json','utf8')), hidden: JSON.parse(fs.readFileSync('node_modules/.package-lock.json','utf8'))})); fs.writeFileSync('package.json', fs.readFileSync('package.json','utf8').replace('1.0.0','9.9.9'));\"";
+    let scripts = serde_json::json!({
+        "predependencies": record,
+        "dependencies": "node -e \"require('node:fs').writeFileSync('version.txt', process.env.npm_package_version); console.log('to stdout'); console.error('to stderr'); process.exit(7)\"",
+        "postdependencies": "node -e \"require('node:fs').writeFileSync('after-failure', '')\"",
+        "install": "node -e \"require('node:fs').writeFileSync('after-failure', '')\""
+    });
+    let _registry = create_warm_fixtures_shared_registry(
+        &[
+            (vanilla_proj.path(), scripts.clone()),
+            (hooked_proj.path(), scripts),
+        ],
+        cache.path(),
+    );
+
+    let outcome = |project: &Path, mut npm: Command| {
+        let out = npm
+            .args(["install", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let root = fs::canonicalize(project).unwrap();
+        let shown = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .replace(root.to_str().unwrap(), "<project>")
+                .replace(project.to_str().unwrap(), "<project>")
+                .lines()
+                .filter(|line| {
+                    !line.contains("[npm-reflink]")
+                        && !line.starts_with("npm-reflink: copy-on-write fallback for devices")
+                        && !line.contains("_logs")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let seen = fs::read_to_string(project.join("seen.json"))
+            .unwrap_or_else(|_| panic!("predependencies didn't run: {}", stderr_str(&out)))
+            .replace(root.to_str().unwrap(), "<project>");
+        (
+            out.status.code(),
+            shown(&out.stdout),
+            shown(&out.stderr),
+            serde_json::from_str::<serde_json::Value>(&seen).unwrap(),
+            fs::read_to_string(project.join("version.txt")).unwrap(),
+            project.join("after-failure").exists(),
+            stderr_str(&out),
+        )
+    };
+    let vanilla = outcome(
+        vanilla_proj.path(),
+        isolated_npm_cmd(vanilla_proj.path(), scratch.path(), cache.path()),
+    );
+    let hooked = outcome(
+        hooked_proj.path(),
+        hooked_npm_cmd(
+            hooked_proj.path(),
+            scratch.path(),
+            cache.path(),
+            store.path(),
+            &hook_path,
+            true,
+        ),
+    );
+
+    assert_eq!(vanilla.0, Some(7));
+    assert!(vanilla.2.contains("to stderr"), "{}", vanilla.2);
+    assert_eq!(vanilla.4, "1.0.0");
+    assert!(!vanilla.5);
+    assert!(
+        hooked.6.contains("fast-path status=done"),
+        "expected Fast-Path done: {}",
+        hooked.6
+    );
+    assert_eq!(hooked.0, vanilla.0);
+    assert_eq!(hooked.1, vanilla.1);
+    assert_eq!(hooked.2, vanilla.2);
+    assert_eq!(hooked.3, vanilla.3);
+    assert_eq!(hooked.4, vanilla.4);
+    assert_eq!(hooked.5, vanilla.5);
 }

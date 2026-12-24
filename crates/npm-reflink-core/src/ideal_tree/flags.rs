@@ -216,15 +216,14 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
     }
 
     pub(crate) fn recorded(&self, walk: FlagWalk) -> Vec<DepFlags> {
-        self.locs
-            .iter()
-            .zip(&self.entries)
-            .map(|(loc, entry)| {
-                if loc.is_empty() {
-                    DepFlags::NONE
-                } else {
-                    DepFlags::left_by(walk, entry)
+        (0..self.locs.len())
+            .map(|node| {
+                if self.root == Some(node) {
+                    return DepFlags::NONE;
                 }
+                let entry = self.entries[node];
+                let target = entry.link.then(|| self.link_target(node)).flatten();
+                DepFlags::left_by(walk, target.map_or(entry, |target| self.entries[target]))
             })
             .collect()
     }

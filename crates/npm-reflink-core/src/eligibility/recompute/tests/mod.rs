@@ -417,6 +417,39 @@ fn an_optional_package_in_a_bundler_leaves_the_bundlers_flags() {
 }
 
 #[test]
+fn a_link_in_a_skipped_package_has_the_flags_of_its_target_when_a_bundle_loads() {
+    let a = "node_modules/peer/node_modules/a";
+    let b = "node_modules/peer/node_modules/a/node_modules/b";
+    let link_to_a = "node_modules/peer/node_modules/a/node_modules/b/node_modules/a";
+    let root = json!({"name": "project", "version": "1.0.0", "dependencies": {"host": "1.0.0"}});
+    let is_skipped = |fields| with_flags(fields, &["optional", "peer"]);
+    let packages = json!({
+        "": root,
+        HOST: entry("host", json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}})),
+        INNER: {"version": "1.0.0", "inBundle": true, "peerDependencies": {"peer": "1.0.0"}},
+        "node_modules/peer": entry("peer", json!({"peer": true, "optionalDependencies": {"a": "1.0.0"}})),
+        a: entry("a", is_skipped(json!({"os": ["win32"], "dependencies": {"b": "1.0.0"}}))),
+        b: entry("b", is_skipped(json!({"dependencies": {"a": "1.0.0"}}))),
+        link_to_a: {"resolved": a, "link": true},
+    });
+    let dir = TempDir::new().unwrap();
+    write(dir.path(), "package.json", &root);
+    write(
+        dir.path(),
+        "package-lock.json",
+        &json!({"name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": packages}),
+    );
+    for npm in [NPM_10, "11.21.3", NPM_12] {
+        let plan = planned(dir.path(), npm, "ci");
+        assert!(
+            plan.recomputed.is_empty(),
+            "npm {npm}: {:?}",
+            plan.recomputed
+        );
+    }
+}
+
+#[test]
 fn a_bundle_unsets_dev_without_adding_dev_optional_since_npm_11_6_3() {
     let root = json!({
         "name": "project", "version": "1.0.0",

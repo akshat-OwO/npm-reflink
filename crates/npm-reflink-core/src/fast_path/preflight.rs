@@ -10,6 +10,7 @@ use crate::{
     },
     fast_path::{
         ROOT_LIFECYCLE_SCRIPT_REASON, ROOT_PREINSTALL_REASON, WORKSPACE_ALLOW_SCRIPTS_REASON,
+        noop::root_has_project_scripts,
         options::FastPathOptions,
         result::{FastPathResult, FastPathStatus},
         scripts::script_package_for_node,
@@ -130,7 +131,7 @@ pub(crate) fn check_script_policy_preflight<S: ReasonSink>(
 
     if opts.fallback_on_root_scripts
         && !policy.ignore_scripts()
-        && manifests.root.has_install_lifecycle_script(&opts.cwd)
+        && root_has_project_scripts(&manifests.root, &opts.cwd)
     {
         sink.report(script_policy_reason(ROOT_LIFECYCLE_SCRIPT_REASON, None))?;
     }

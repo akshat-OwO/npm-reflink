@@ -27,6 +27,7 @@ async function finishFastPath(h, f, api, served = null) {
     plannedFunding,
     saveLockfile,
     needsRootLifecycle,
+    runsDependenciesScripts,
     writeSummary,
     reportableUnreviewed,
   } = f;
@@ -40,6 +41,8 @@ async function finishFastPath(h, f, api, served = null) {
 
     let err;
     let handledByNpmLoad = false;
+    let buildsRead = null;
+    let buildsPublished = null;
     try {
       try {
         await npm.load();
@@ -90,6 +93,7 @@ async function finishFastPath(h, f, api, served = null) {
       const effectiveScriptShell = npm.config.get('script-shell') || undefined;
       const foregroundScripts = Boolean(npm.config.get('foreground-scripts'));
       const depStdio = foregroundScripts ? 'inherit' : 'pipe';
+      const rootPackage = runsDependenciesScripts ? await readRootPackage(h.npmDir, where) : null;
 
       const trashedLocations = new Set();
       const trashedUncountedLocations = new Set();
@@ -121,6 +125,15 @@ async function finishFastPath(h, f, api, served = null) {
       if (ui && foregroundScripts) {
         ui.close();
       }
+      const saveBuilds = (skip) => {
+        buildsRead = buildCache
+          .save(skip)
+          .catch((saveErr) => debugLog(`build save failed: ${saveErr && saveErr.message}`));
+        buildsPublished = buildsRead
+          .then(() => buildCache.published())
+          .then(() => buildCache.report());
+        return buildsRead;
+      };
       const isBuilt = (item) =>
         Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
       let scriptsToRun = scriptPlan.filter((item) => !isBuilt(item)).length;
@@ -172,7 +185,7 @@ async function finishFastPath(h, f, api, served = null) {
           isBuilt,
           linkBins: (phase) =>
             linkBinPhase(fs, path, spawnSync, bin, where, phase.links, trashedLocations),
-          saveBuilds: buildCache ? (skip) => buildCache.save(skip) : null,
+          saveBuilds: buildCache ? saveBuilds : null,
           run: runDependencyScript,
           onSkipped: () => {
             scriptsToRun -= 1;
@@ -202,13 +215,11 @@ async function finishFastPath(h, f, api, served = null) {
       }
 
       disarmInterrupt();
-      if (buildCache) {
-        buildCache.report();
-      }
 
       let effectiveAdded = added;
       let funding = plannedFunding;
       if (trashedLocations.size > 0) {
+        await buildsRead;
         pruneTrashedOptionalDeps(
           fs,
           path,
@@ -243,6 +254,16 @@ async function finishFastPath(h, f, api, served = null) {
       }
       saveLockfile(where);
 
+      if (rootPackage || needsRootLifecycle) {
+        await buildsRead;
+      }
+      if (rootPackage) {
+        await runDependenciesScripts({ log, runScript, ui }, rootPackage, {
+          path: where,
+          stdio: depStdio,
+          scriptShell: effectiveScriptShell,
+        });
+      }
       if (needsRootLifecycle) {
         if (ui) {
           ui.close();
@@ -285,6 +306,7 @@ async function finishFastPath(h, f, api, served = null) {
     if (!handledByNpmLoad && npm.loaded) {
       npm.finish(err);
     }
+    await buildsPublished;
     exitHandler.exit(err);
     return;
   }
