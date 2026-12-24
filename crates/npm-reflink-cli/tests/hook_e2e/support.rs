@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use super::*;
 
 #[cfg(test)]
@@ -205,4 +207,12 @@ pub(super) fn npm_json_text(value: &serde_json::Value, indent: &str, newline: &s
     write(value, indent, 0, &mut out);
     out.push('\n');
     out.replace('\n', newline)
+}
+
+pub(super) fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

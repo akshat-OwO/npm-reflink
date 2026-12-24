@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 #[test]
@@ -207,13 +209,12 @@ process.exit(0);
 }
 
 #[test]
-fn npm_modules_the_hook_loads_go_through_npms_compile_cache() {
+fn npm_modules_the_hook_loads_use_npms_compile_cache_once_it_is_filled() {
     const PACOTE: &str = r"
 globalThis.atHookLoad = require('node:module').getCompileCacheDir?.() ?? null;
 ";
     const NPM_CLI: &str = r"
 require('../lib/cli.js');
-if (process.argv[2] === 'ls') require('@npmcli/arborist');
 const inNpm = require('node:module').getCompileCacheDir?.() ?? null;
 const { atHookLoad = 'pacote not loaded' } = globalThis;
 const { NODE_COMPILE_CACHE: env = null } = process.env;
@@ -254,8 +255,9 @@ try {
     let commented_out = "// enableCompileCache()\n/* enableCompileCache() */\n";
     let always = [true; 4];
     let never = [false; 4];
+    let once_filled = [false, true, false, true];
     for (index, (case, lib_cli, env, used)) in [
-        ("npm turns it on", NPM_TURNS_IT_ON, None, always),
+        ("npm turns it on", NPM_TURNS_IT_ON, None, once_filled),
         (
             "the user names a folder",
             NPM_TURNS_IT_ON,
@@ -276,23 +278,23 @@ try {
     .enumerate()
     {
         let tmp = scratch.path().join(format!("tmp-{index}"));
+        let store = scratch.path().join(format!("store-{index}"));
         fs::create_dir(&tmp).unwrap();
         fs::write(npm.join("lib/cli.js"), lib_cli).unwrap();
         let install_npm = || fs::write(arborist.join("index.js"), "").unwrap();
         install_npm();
-        let node = |hook: Option<&Path>, command: &str| {
+        let node = |command: &str| {
             let mut cmd = Command::new("node");
-            if let Some(hook) = hook {
-                cmd.arg("--require").arg(hook);
-            }
-            cmd.arg(&cli)
+            cmd.arg("--require")
+                .arg(&hook_path)
+                .arg(&cli)
                 .arg(command)
                 .current_dir(scratch.path())
                 .env("TMPDIR", &tmp)
                 .env("TEMP", &tmp)
                 .env("TMP", &tmp)
                 .env("NPM_REFLINK_BIN", scratch.path().join("no-binary"))
-                .env("NPM_REFLINK_DIR", scratch.path().join("store"));
+                .env("NPM_REFLINK_DIR", &store);
             for name in [
                 "NODE_OPTIONS",
                 "NODE_COMPILE_CACHE",
@@ -307,22 +309,22 @@ try {
             serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
         };
         let own_folder = env.filter(|(name, _)| *name == "NODE_COMPILE_CACHE");
+        let fills = store.join("v2/compile-cache");
         let cache_states = [
             "empty",
-            "without the installer",
-            "filled",
+            "after an install",
             "of an older npm",
+            "after its next install",
         ];
         for (cache, used) in cache_states.into_iter().zip(used) {
-            match cache {
-                "filled" => drop(node(None, "ls")),
-                "of an older npm" => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    install_npm();
-                }
-                _ => {}
+            if cache == "of an older npm" {
+                std::thread::sleep(Duration::from_millis(50));
+                install_npm();
             }
-            let seen = node(Some(&hook_path), "rebuild");
+            let seen = node("rebuild");
+            wait_until("npm's compile cache to be filled", || {
+                fs::read_dir(&fills).map_or(true, |mut left| left.next().is_none())
+            });
             if used {
                 assert!(seen["inNpm"].is_string(), "{case}, cache {cache}: {seen}");
                 assert_eq!(seen["atHookLoad"], seen["inNpm"], "{case}, cache {cache}");
@@ -335,5 +337,10 @@ try {
             let folder = own_folder.map(|(_, dir)| dir);
             assert_eq!(seen["env"].as_str(), folder, "{case}, cache {cache}");
         }
+        assert_eq!(
+            fills.exists(),
+            used == once_filled,
+            "{case}: only a cache npm uses and the user left on is filled"
+        );
     }
 }

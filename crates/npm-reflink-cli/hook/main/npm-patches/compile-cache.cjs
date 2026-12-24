@@ -22,54 +22,46 @@ function compileCacheEntry(file) {
   return key.toString(16).padStart(8, '0');
 }
 
-function installerIsInCompileCache(npmDir) {
+function cachedInstaller(npmDir) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const cache = path.join(require('node:os').tmpdir(), 'node-compile-cache');
-  if (!fs.existsSync(cache)) {
-    return false;
-  }
-  const thisNode = `${process.version}-${process.arch}-`;
-  const thisUser = process.getuid ? `-${process.getuid()}` : '';
-  const folders = fs
-    .readdirSync(cache)
-    .filter((folder) => folder.startsWith(thisNode) && folder.endsWith(thisUser));
-  if (folders.length === 0) {
-    return false;
-  }
   const installer = fs.realpathSync.native(
-    path.join(npmDir, 'node_modules', '@npmcli', 'arborist', 'lib', 'index.js')
+    path.join(npmDir, 'node_modules', '@npmcli', 'arborist', 'lib', 'index.js'),
   );
-  const entry = compileCacheEntry(installer);
-  return folders.some((folder) => {
-    const cached = fs.statSync(path.join(cache, folder, entry), { throwIfNoEntry: false });
-    return cached !== undefined && cached.mtimeMs >= fs.statSync(installer).ctimeMs;
-  });
+  const tag = require('node:v8').cachedDataVersionTag().toString(16).padStart(8, '0');
+  const user = process.getuid ? `-${process.getuid()}` : '';
+  const folder = `${process.version}-${process.arch}-${tag}${user}`;
+  const cache = path.join(require('node:os').tmpdir(), 'node-compile-cache');
+  return { installer, file: path.join(cache, folder, compileCacheEntry(installer)) };
 }
 
-function turnOnNpmCompileCache(npmDir, isWorthIt) {
+function installerIsInCompileCache(npmDir) {
+  const fs = require('node:fs');
+  const { installer, file } = cachedInstaller(npmDir);
+  const cached = fs.statSync(file, { throwIfNoEntry: false });
+  return cached !== undefined && cached.mtimeMs >= fs.statSync(installer).ctimeMs;
+}
+
+function npmTurnsOnCompileCache(npmDir) {
+  const cli = require('node:path').join(npmDir, 'lib', 'cli.js');
+  return turnsOnCompileCache(require('node:fs').readFileSync(cli, 'utf8'));
+}
+
+function readNpmCompileCache(npmDir) {
   if (npmCompileCacheOn) {
-    return;
+    return true;
   }
   try {
     const { enableCompileCache } = require('node:module');
-    if (typeof enableCompileCache !== 'function' || !isWorthIt()) {
-      return;
+    if (typeof enableCompileCache !== 'function' || !installerIsInCompileCache(npmDir)) {
+      return false;
     }
-    const cli = require('node:path').join(npmDir, 'lib', 'cli.js');
-    if (turnsOnCompileCache(require('node:fs').readFileSync(cli, 'utf8'))) {
+    if (npmTurnsOnCompileCache(npmDir)) {
       enableCompileCache();
     }
     npmCompileCacheOn = true;
   } catch (err) {
     debugLog(`npm's compile cache not turned on: ${err && err.message}`);
   }
-}
-
-function readNpmCompileCache(npmDir) {
-  turnOnNpmCompileCache(npmDir, () => installerIsInCompileCache(npmDir));
-}
-
-function fillNpmCompileCache(npmDir) {
-  turnOnNpmCompileCache(npmDir, () => true);
+  return npmCompileCacheOn;
 }

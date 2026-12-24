@@ -9,7 +9,9 @@ function installExtractHook(
   postResolve = null,
   rulesOutLinked = false,
 ) {
-  fillNpmCompileCache(npmDir);
+  if (!readNpmCompileCache(npmDir)) {
+    fillNpmCompileCacheAfterwards(fs, path, npmDir);
+  }
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
   installResolutionWrappers(path, npmDir);
   let pacote;

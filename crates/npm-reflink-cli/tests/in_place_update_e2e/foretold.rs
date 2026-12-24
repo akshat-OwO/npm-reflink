@@ -1,4 +1,7 @@
-use std::os::unix::fs::PermissionsExt as _;
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    time::{Duration, Instant},
+};
 
 use super::*;
 
@@ -93,7 +96,7 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
 }
 
 #[test]
-fn a_fast_path_install_never_fills_npms_compile_cache() {
+fn only_an_install_npm_resolves_fills_npms_compile_cache() {
     if !assert_npm_available() || !resolves_with_fast_path(Strategy::Hoisted) {
         return;
     }
@@ -118,6 +121,15 @@ fn a_fast_path_install_never_fills_npms_compile_cache() {
     assert!(stderr.contains("fast-path status=done"), "{stderr}");
     assert!(!filled, "a Fast-Path Install fills the cache: {stderr}");
 
-    let (stderr, filled) = install("resolves", &project_npm_resolves_every_time());
-    assert!(filled, "npm finds nothing in its cache: {stderr}");
+    let fills = h.tmp.path().join("store/v2/compile-cache");
+    assert!(!fills.exists(), "a Fast-Path Install starts a filler");
+    let (stderr, _) = install("resolves", &project_npm_resolves_every_time());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_dir(&fills).unwrap().next().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "npm's cache not filled: {stderr}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
