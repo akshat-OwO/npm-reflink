@@ -118,3 +118,10 @@ Arms, kinds, npm versions, limits and rules of the twelfth run. `fast` (4 packag
 After each timed `edit` and `stale` the harness puts back `package.json`, both lockfiles and `core`, without running npm.
 
 The arm `noprep` is `cache` without the prepared answer: the first run of the binary never plans the kept lockfile. `cache` - `noprep` is what preparing costs in `edit` and `stale`, where no answer is used, and in `nolock`, where none is prepared. `peer:install` runs again with this arm, to show what a used answer saves.
+
+# Fourteenth run: a repeated install with nothing to do, on the final head, written before its data
+
+`cache` is 3f109dd and `main` is fea5d81. Arms, kinds, npm versions, limits and rules of the twelfth run. The rule for using the first run's answer changed with #350 and #355, so only the installs that reach it run again:
+
+- `fast:install` and `fastmid:install`: the Fast-Path finds nothing to do, 4 and 400 packages.
+- `peer:install` and `peermid:install`: npm resolves, and the first run's answer is used, 4 and 400 packages. `peermid` is `fastmid` with a peer range on `p0` that only npm reads.
