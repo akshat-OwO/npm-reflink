@@ -257,6 +257,9 @@ mod tests;
 #[cfg(test)]
 mod repair_tests;
 
+#[cfg(test)]
+mod save_race_tests;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod deletion_tests;
