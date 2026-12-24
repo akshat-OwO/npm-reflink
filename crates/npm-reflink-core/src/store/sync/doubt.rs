@@ -190,6 +190,13 @@ impl Store {
         self.settle(&mut doubt, key, entry).unwrap_or(false)
     }
 
+    pub(in crate::store) fn is_unsettled(&self, key: &EntryKey, entry: &Path) -> bool {
+        let is_trusted = |doubt: &Mutex<Doubt>| {
+            identity_of(entry).is_some_and(|identity| locked(doubt).trusts(key, &identity))
+        };
+        self.doubt().is_some_and(|doubt| !is_trusted(doubt)) && self.follows_a_lost_boot()
+    }
+
     fn settle(&self, doubt: &mut Doubt, key: &EntryKey, entry: &Path) -> io::Result<bool> {
         if !self.follows_a_lost_boot() {
             return Ok(true);

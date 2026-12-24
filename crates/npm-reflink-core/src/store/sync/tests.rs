@@ -1,9 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+};
 
 use npm_reflink_testing::TempDir;
 
 use super::{mark::Ground, *};
-use crate::store::sys::filesystem_kind;
+use crate::store::{entry_check::Use, sys::filesystem_kind};
 
 const BEFORE: &str = "11111111-aaaa";
 const AFTER: &str = "22222222-bbbb";
@@ -262,8 +265,6 @@ fn a_sync_without_a_mark_writes_nothing() {
 
 #[test]
 fn a_sync_that_cannot_see_every_entry_keeps_the_mark() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let env = Env::new();
     let store = env.store(Some(BEFORE));
     let entry = publish(&store, 1);
@@ -403,6 +404,7 @@ fn an_install_goes_on_when_another_process_never_lets_go_of_the_vouched_list() {
 }
 
 fn publish_build(store: &Store, seed: u8) -> StoreEntry {
+    let _guard = store.read_guard().unwrap();
     store
         .ingest_build(&Integrity::from_sha512_bytes([seed; 64]), |dst| {
             fs::create_dir(dst)?;
@@ -411,21 +413,38 @@ fn publish_build(store: &Store, seed: u8) -> StoreEntry {
         .unwrap()
 }
 
+fn check(store: &Store, build: &StoreEntry) {
+    let used = Use {
+        project: Path::new("/app"),
+        before: SystemTime::now(),
+    };
+    store
+        .check_entry(build.integrity(), build.kind(), &used, &|_, _| Ok(false))
+        .unwrap();
+}
+
+fn publish_checked_build(store: &Store, seed: u8) -> StoreEntry {
+    let build = publish_build(store, seed);
+    check(store, &build);
+    build
+}
+
 fn lose_contents(build: &StoreEntry) {
     let file = build.path().join("built.node");
-    let written = fs::metadata(&file).unwrap().modified().unwrap();
-    remove_tree_force(build.path()).unwrap();
-    fs::create_dir(build.path()).unwrap();
+    let written = fs::metadata(&file).unwrap();
+    let set_mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o644);
     fs::write(&file, [0; 100]).unwrap();
-    set_modified(&file, written);
+    set_modified(&file, written.modified().unwrap());
+    set_mode(written.permissions().mode());
 }
 
 #[test]
 fn an_entry_that_failed_its_comparison_is_not_used_although_the_vouched_list_is_locked() {
     let env = Env::new();
     let before = env.store(Some(BEFORE));
-    publish_build(&before, 5);
-    let damaged = publish_build(&before, 6);
+    publish_checked_build(&before, 5);
+    let damaged = publish_checked_build(&before, 6);
     publish(&before, 7);
     lose_contents(&damaged);
     let vouched = fs::File::create(env.sync_dir().join(format!("vouched-{AFTER}"))).unwrap();
@@ -446,7 +465,7 @@ fn an_entry_that_failed_its_comparison_is_not_used_although_the_vouched_list_is_
 fn an_unsynced_entry_with_content_hashes_is_kept_if_they_match() {
     for lost in [false, true] {
         let env = Env::new();
-        let build = publish_build(&env.store(Some(BEFORE)), 7);
+        let build = publish_checked_build(&env.store(Some(BEFORE)), 7);
         if lost {
             lose_contents(&build);
         }
@@ -456,6 +475,58 @@ fn an_unsynced_entry_with_content_hashes_is_kept_if_they_match() {
         }
         assert_eq!(unconfirmed(&env.store(Some(AFTER))), [0; 0], "lost={lost}");
     }
+}
+
+#[test]
+fn an_unsynced_build_that_was_never_checked_is_not_used() {
+    for lost in [false, true] {
+        let env = Env::new();
+        let before = env.store(Some(BEFORE));
+        let build = publish_build(&before, 7);
+        assert_eq!(env.marks(), [format!("boot-{BEFORE}")]);
+        if lost {
+            lose_contents(&build);
+        }
+        let rebooted = env.store(Some(AFTER));
+        check(&rebooted, &build);
+        assert!(!is_stored(&rebooted, 7), "lost={lost}: its check came first");
+        assert!(!finds(&rebooted, 7), "lost={lost}");
+    }
+}
+
+#[test]
+fn a_synced_build_that_was_never_checked_is_used_and_gets_its_hashes() {
+    let env = Env::new();
+    let before = env.store(Some(BEFORE));
+    let build = publish_build(&before, 7);
+    assert_eq!(before.sync_new_entries().unwrap(), SyncRound::Done);
+    publish(&before, 8);
+    let rebooted = env.store(Some(AFTER));
+    assert!(finds(&rebooted, 7));
+    assert!(!has_hashes(&rebooted, &build));
+    check(&rebooted, &build);
+    assert!(has_hashes(&rebooted, &build));
+}
+
+fn has_hashes(store: &Store, build: &StoreEntry) -> bool {
+    matches!(
+        store.entry_record(build.integrity(), build.kind()),
+        RecordState::Valid(record) if !record.awaits_hashes()
+    )
+}
+
+#[test]
+fn a_check_records_no_hashes_of_a_build_it_could_not_settle() {
+    let env = Env::new();
+    let build = publish_build(&env.store(Some(BEFORE)), 7);
+    lose_contents(&build);
+    let vouched = fs::File::create(env.sync_dir().join(format!("vouched-{AFTER}"))).unwrap();
+    vouched.lock().unwrap();
+    let store = env.store(Some(AFTER));
+    check(&store, &build);
+    assert!(!has_hashes(&store, &build));
+    drop(vouched);
+    assert!(!finds(&env.store(Some(AFTER)), 7));
 }
 
 #[test]

@@ -10,8 +10,8 @@ npm-reflink writes a Store Entry, renames it into place and doesn't wait for the
 - **The list says what is safe, not what is missing.** After a sync, `v2/sync/confirmed` lists every entry that was there when the sync began. A list of unsynced entries could lose its end in the same power loss, and nobody would know. The confirmed list has a checksum and is synced before it replaces the old one, and only then the mark goes. A damaged list confirms nothing.
 - **An entry is identified by its inode number and creation time.** An entry that was deleted and added again is a new one, although its path is the same. The mtime can't tell, because installs set it to note the last use.
 - **After a reboot, check before use.** The user decided this on 2026-12-23: an install checks entries whose sync was never confirmed before it uses them, and that one install may be slower than v0.6.0. It covers only entries without a confirmed sync, only the ones the install needs, and only until they are confirmed once.
-- **Checking means unpacking again.** Records of unpacked entries have no content hashes, so a comparison would read the tarball anyway, and the entry from a cold disk on top. Setting the entry aside and unpacking it is less work, and it is the path an install already takes for a missing package. File sizes alone prove nothing: a file can have the right size and hold zeros. An entry whose record has hashes, such as a Built Store Entry, is compared with them, because running its scripts again costs more.
-- **The rest is settled in the background.** The next Entry Check compares the unconfirmed entries no install needed with npm's cache. It keeps the sound ones, replaces the others and drops those it can't compare. After its sync, the old mark goes.
+- **Checking means unpacking again.** Records of unpacked entries have no content hashes, so a comparison would read the tarball anyway, and the entry from a cold disk on top. Setting the entry aside and unpacking it is less work, and it is the path an install already takes for a missing package. File sizes alone prove nothing: a file can have the right size and hold zeros. An entry whose record has hashes is compared with them. That is mostly a Built Store Entry after its first check, whose scripts would cost more to run again. A build gets its hashes only at that check, seconds after it was saved ([ADR 0012](0012-check-store-entries-against-a-record.md#why-saving-a-build-doesnt-hash)). If the power goes before it, nothing says what the build contained, so it is set aside and its scripts run once more.
+- **The rest is settled in the background.** The next Entry Check compares the unconfirmed entries no install needed with npm's cache. It keeps the sound ones, replaces the others and drops those it can't compare. It never writes hashes or a new record for an entry that is still in doubt, because that would record damage as good. After its sync, the old mark goes.
 
 ## The order of events
 
@@ -26,7 +26,7 @@ While a mark of another boot is left, each entry added in the new boot is noted 
 ## Nothing waits without an end
 
 - **An install never waits for the check.** The check looks at the Store Lock without holding it for any work.
-- **An install waits at most 2 seconds, once, for the lock on `vouched-<boot id>`.** Holders keep it for a few file operations and never while they compare contents. If it still isn't free, for example because the holder was suspended, the install uses the store as v0.6.0 did until it ends. It still compares an entry whose record has hashes, which needs no lock, and doesn't use one that differs. It doesn't set that entry aside either, because another process may be replacing it.
+- **An install waits at most 2 seconds, once, for the lock on `vouched-<boot id>`.** Holders keep it for a few file operations and never while they compare contents. If it still isn't free, for example because the holder was suspended, the install uses the store as v0.6.0 did until it ends. It still compares an entry whose record has hashes, which needs no lock, and doesn't use one that differs. It doesn't set that entry aside either, because another process may be replacing it. A check that can't get the lock leaves the entries in doubt to the next one.
 - **Nothing waits for `check-entries`**, which now lives for at least 60 seconds after an install that adds packages. It has its own process group and none of npm's open files. If something ends it early, such as the end of a container or a CI job, the mark stays.
 
 ## What it relies on
@@ -60,7 +60,7 @@ Docker's old `btrfs` storage driver is covered by the subvolume id. A machine th
 
 | State | After a power loss |
 | --- | --- |
-| Built Store Entries, prepared Git dependencies | Store Entries like the others. The mark covers them. |
+| Built Store Entries, prepared Git dependencies | Store Entries like the others. The mark is there before a build gets its name, and the sync covers its files. |
 | `v2/records`, `v2/new-records` | Checksum per record. A record that was lost or cut off leaves an entry without a record, which is compared with the tarball. |
 | `v2/git`, `v2/integrity`, `v2/manifest-bins` | Each file repeats its key and ends with a newline. A file that is empty, cut off or has zeros is a miss. A Git Memo record whose entry is gone is a miss too. Before this change, a Git Memo record cut off right before its warnings still counted, without them. |
 | `v2/git` secret | Synced before it gets its name. |

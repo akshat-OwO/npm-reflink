@@ -43,6 +43,9 @@ impl Store {
         let Some(entry) = self.lookup_kind(integrity, kind) else {
             return Ok(());
         };
+        if self.is_unsettled(&(kind, *integrity), &entry.path) {
+            return Ok(());
+        }
         let started = SystemTime::now();
         let checked_since_use = self
             .last_checked(&(kind, *integrity))

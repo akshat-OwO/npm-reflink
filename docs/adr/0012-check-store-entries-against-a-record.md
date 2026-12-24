@@ -71,7 +71,7 @@ The record written at the save has every size, mode and mtime. The first check c
 
 A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped as with `cp -r`.
 
-A crash can leave zeros in a file whose size and mtime are right. Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
+A crash can leave zeros in a file whose size and mtime are right. If npm-reflink can tell that the machine restarted, a build that was neither synced nor hashed is set aside before its first check can read it ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)). Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
 
 ## The check
 
