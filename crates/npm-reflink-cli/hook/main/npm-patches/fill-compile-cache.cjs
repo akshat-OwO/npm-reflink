@@ -4,11 +4,11 @@ const COMPILE_CACHE_FILLER = `
 const fs = require('node:fs');
 const Module = require('node:module');
 const task = process.argv[1];
-const { modules, cached } = JSON.parse(fs.readFileSync(task, 'utf8'));
+const { modules, cache, cached } = JSON.parse(fs.readFileSync(task, 'utf8'));
 try {
   require('node:os').setPriority(19);
 } catch {}
-Module.enableCompileCache();
+Module.enableCompileCache(cache);
 for (const file of modules) {
   try {
     require(file);
@@ -28,18 +28,6 @@ const V8_OPTION = /^--(?:max|huge-max|stack|jitless|expose-gc|disallow-code|inte
 
 function onlyV8Options(options) {
   return options.filter((option) => V8_OPTION.test(option.replace(/_/g, '-')));
-}
-
-function compileCacheIsNpms() {
-  const { enableCompileCache, getCompileCacheDir } = require('node:module');
-  return (
-    typeof enableCompileCache === 'function' &&
-    typeof getCompileCacheDir === 'function' &&
-    !getCompileCacheDir() &&
-    !process.env.NODE_COMPILE_CACHE &&
-    !process.env.NODE_DISABLE_COMPILE_CACHE &&
-    !process.env.NODE_COMPILE_CACHE_PORTABLE
-  );
 }
 
 function claimFill(fs, task, text) {
@@ -63,20 +51,18 @@ function claimFill(fs, task, text) {
 }
 
 function startCompileCacheFiller(fs, path, npmDir, store) {
-  const { installer, file: cached } = cachedInstaller(npmDir);
-  if (!path.isAbsolute(cached)) {
-    return;
-  }
-  const task = path.join(store, 'v2', 'compile-cache', `${compileCacheEntry(cached)}.json`);
+  const cache = storeCompileCache(store);
+  const { installer, file: cached } = cachedInstaller(npmDir, cache);
+  const task = path.join(cache, `${compileCacheEntry(cached)}.json`);
   const own = ['lib', 'node_modules'].map((name) => path.join(npmDir, name) + path.sep);
   const loaded = Object.keys(require.cache).filter(
     (file) => file.endsWith('.js') && own.some((folder) => file.startsWith(folder)),
   );
   const modules = [...new Set([...loaded, installer])];
-  if (installerIsInCompileCache(npmDir) || !npmTurnsOnCompileCache(npmDir)) {
+  if (filledCompileCache(npmDir, store) || !npmTurnsOnCompileCache(npmDir)) {
     return;
   }
-  if (!claimFill(fs, task, JSON.stringify({ modules, cached }))) {
+  if (!claimFill(fs, task, JSON.stringify({ modules, cache, cached }))) {
     return;
   }
   const { spawn } = require('node:child_process');

@@ -152,6 +152,40 @@ fn gc_keeps_recent_staging_even_with_an_old_mtime() {
     assert!(entry.path().is_dir());
 }
 
+#[test]
+fn gc_deletes_compile_caches_that_gained_nothing_within_the_age() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::new(tmp.path());
+    ingest(&store, 4, "pkg");
+    let now = SystemTime::now();
+    let caches = tmp.path().join(STORE_VERSION_DIR).join(COMPILE_CACHE_DIR);
+    let [old_node, node] = ["v22.0.0-x64-1-1000", "v26.0.0-x64-2-1000"].map(|name| {
+        let cache = caches.join(name);
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("0a1b2c3d"), [b'x'; 100]).unwrap();
+        cache
+    });
+    set_mtime(&old_node, now - days(31));
+    let task = caches.join("4d5e6f70.json");
+    fs::write(&task, "{}").unwrap();
+
+    for dry_run in [true, false] {
+        let opts = GcOptions {
+            older_than: days(30),
+            now,
+            dry_run,
+        };
+        let report = collect_garbage(&store, &opts).unwrap();
+        assert_eq!(
+            report.removed_compile_caches,
+            std::slice::from_ref(&old_node)
+        );
+        assert_eq!(report.removed_bytes, 100);
+        assert_eq!(old_node.exists(), dry_run);
+        assert!(node.join("0a1b2c3d").exists() && task.exists());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn gc_never_follows_symlinks_out_of_the_store() {

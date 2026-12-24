@@ -278,7 +278,8 @@ try {
     .enumerate()
     {
         let tmp = scratch.path().join(format!("tmp-{index}"));
-        let store = scratch.path().join(format!("store-{index}"));
+        let store_name = format!("store-{index}");
+        let store = scratch.path().join(&store_name);
         fs::create_dir(&tmp).unwrap();
         fs::write(npm.join("lib/cli.js"), lib_cli).unwrap();
         let install_npm = || fs::write(arborist.join("index.js"), "").unwrap();
@@ -323,11 +324,16 @@ try {
             }
             let seen = node("rebuild");
             wait_until("npm's compile cache to be filled", || {
-                fs::read_dir(&fills).map_or(true, |mut left| left.next().is_none())
+                !holds_a_fill_task(&fills)
             });
             if used {
                 assert!(seen["inNpm"].is_string(), "{case}, cache {cache}: {seen}");
                 assert_eq!(seen["atHookLoad"], seen["inNpm"], "{case}, cache {cache}");
+                assert_eq!(
+                    seen["inNpm"].as_str().unwrap().contains(&store_name),
+                    own_folder.is_none(),
+                    "{case}: npm-reflink fills only its own folder: {seen}"
+                );
             } else {
                 assert!(
                     seen["atHookLoad"].is_null(),

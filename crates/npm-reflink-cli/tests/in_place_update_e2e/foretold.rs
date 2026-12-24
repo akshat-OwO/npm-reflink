@@ -125,11 +125,14 @@ fn only_an_install_npm_resolves_fills_npms_compile_cache() {
     assert!(!fills.exists(), "a Fast-Path Install starts a filler");
     let (stderr, _) = install("resolves", &project_npm_resolves_every_time());
     let deadline = Instant::now() + Duration::from_secs(60);
-    while fs::read_dir(&fills).unwrap().next().is_some() {
+    while holds_a_fill_task(&fills) {
         assert!(
             Instant::now() < deadline,
             "npm's cache not filled: {stderr}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let filled = fs::read_dir(&fills).unwrap().next().unwrap().unwrap();
+    let modules = fs::read_dir(filled.path()).unwrap().count();
+    assert!(modules > 100, "only {modules} modules of npm: {stderr}");
 }
