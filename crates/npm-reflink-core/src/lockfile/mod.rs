@@ -189,6 +189,9 @@ pub struct LockfilePackage<'a> {
     #[serde(default, rename = "inBundle")]
     pub in_bundle: bool,
 
+    #[serde(default, rename = "ideallyInert")]
+    pub ideally_inert: bool,
+
     #[serde(default, rename = "hasShrinkwrap")]
     pub has_shrinkwrap: bool,
 

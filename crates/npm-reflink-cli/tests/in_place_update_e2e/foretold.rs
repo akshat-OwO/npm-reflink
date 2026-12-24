@@ -4,6 +4,7 @@ use super::*;
 
 const TOUCH_HIDDEN_LOCKFILE: &str = "touch node_modules/.package-lock.json";
 const TOUCH_LOCKFILE: &str = "touch package-lock.json";
+const LOSE_EXECUTE_BIT: &str = "chmod 644 ws/cli.js";
 
 fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> PathBuf {
     let binary = dir.join("npm-reflink-logged");
@@ -29,10 +30,12 @@ fn project_npm_resolves_every_time() -> Files {
         "name": "ws",
         "version": "1.0.0",
         "peerDependencies": { "keep": "^01.0.0" },
+        "bin": { "ws-tool": "cli.js" },
     });
     vec![
         ("package.json".to_owned(), format!("{root:#}\n")),
         ("ws/package.json".to_owned(), format!("{workspace:#}\n")),
+        ("ws/cli.js".to_owned(), "#!/usr/bin/env node\n".to_owned()),
     ]
 }
 
@@ -43,16 +46,23 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
     }
     let h = Harness::new();
     let files = project_npm_resolves_every_time();
-    for (case, removed, after_a_run, runs) in [
-        ("nothing-changed", None, "", 1),
+    for (case, before, after_a_run, runs) in [
+        ("nothing-changed", "", "", 1),
         (
             "hidden-lockfile-written-since",
-            None,
+            "",
             TOUCH_HIDDEN_LOCKFILE,
             2,
         ),
-        ("lockfile-written-since", None, TOUCH_LOCKFILE, 2),
-        ("package-missing", Some("node_modules/changer"), "", 2),
+        ("lockfile-written-since", "", TOUCH_LOCKFILE, 2),
+        ("package-missing", "rm -r node_modules/changer", "", 2),
+        ("command-not-executable", LOSE_EXECUTE_BIT, "", 1),
+        (
+            "command-links-elsewhere-and-not-executable",
+            &format!("ln -sfn ../ws/package.json node_modules/.bin/ws-tool; {LOSE_EXECUTE_BIT}"),
+            "",
+            2,
+        ),
     ] {
         let vanilla = h.dir(&format!("{case}-vanilla"));
         let hooked = h.dir(&format!("{case}-hooked"));
@@ -61,9 +71,12 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
         for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
             write_project(dir, &files);
             h.npm(dir, hook, &["install"]);
-            if let Some(removed) = removed {
-                fs::remove_dir_all(dir.join(removed)).unwrap();
-            }
+            let shell = Command::new("sh")
+                .args(["-ec", before])
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(shell.success(), "{case}: {before}");
             let bin_dir = dir.with_extension("bin");
             fs::create_dir_all(&bin_dir).unwrap();
             let binary = logging_binary(&bin_dir, &log, after_a_run);
@@ -88,6 +101,9 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
             "{case}: {stderr}"
         );
         assert_eq!(npm_summary(&outputs[1]), npm_summary(&outputs[0]), "{case}");
+        let [expected, mode] = [&vanilla, &hooked]
+            .map(|dir| fs::metadata(dir.join("ws/cli.js")).unwrap().permissions());
+        assert_eq!(mode, expected, "{case}");
         assert_projects_match(&vanilla, &hooked);
     }
 }

@@ -15,7 +15,7 @@ use crate::{
     fast_path::{
         materializer::PackageMaterializer,
         noop::{build_noop_or_fallback, root_has_project_scripts},
-        noop_save::noop_writes_nothing,
+        noop_save::noop_changes_nothing,
         options::{FastPathOptions, ResolvedLockfile},
         preflight::post_resolve_noop_declines,
         result::{FastPathResult, FastPathStatus},
@@ -125,7 +125,7 @@ pub(super) fn answer_if_unchanged(
         || post_resolve_noop_declines(&opts, &result)
         || !materializer.hardlinks_enabled()
         || runs_scripts
-        || !noop_writes_nothing(&opts, &ctx.lockfile_raw, &ctx.plan, &ctx.manifests, tree)
+        || !noop_changes_nothing(&opts, &ctx.lockfile_raw, &ctx.plan, &ctx.manifests, tree)
     {
         return None;
     }

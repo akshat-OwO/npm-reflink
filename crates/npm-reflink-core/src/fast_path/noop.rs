@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, io, path::Path, time::Instant};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use crate::{
     bin_links::{BinLinksError, plan_bin_links, relink_bins},
@@ -7,7 +12,9 @@ use crate::{
         HIDDEN_LOCKFILE_FORMAT_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         in_place::CreatedDirs,
         materializer::PackageMaterializer,
-        noop_save::{HiddenLockfileSave, hidden_lockfile_is_older, hidden_lockfile_save},
+        noop_save::{
+            HiddenLockfileSave, hidden_lockfile_is_older, hidden_lockfile_save, missing_dirs,
+        },
         options::{FastPathOptions, PhaseTimings, debug_log},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, lock_error_fallback},
         publish::{begin_publication, replace_hidden_lockfile},
@@ -277,10 +284,10 @@ pub(crate) fn link_noop_bins(
     Ok(())
 }
 
-fn restore_skipped_parent_dirs(cwd: &Path, plan: &Plan, umask: Umask) -> Result<(), FastPathError> {
+fn create_missing_dirs(cwd: &Path, dirs: &[PathBuf], umask: Umask) -> Result<(), FastPathError> {
     let mut created = CreatedDirs::kept();
-    for dir in &plan.skipped_parent_dirs {
-        created.ensure(&cwd.join(dir), umask)?;
+    for dir in dirs {
+        created.ensure(dir, umask)?;
     }
     if created.dirs.is_empty() {
         return Ok(());
@@ -310,6 +317,9 @@ pub(crate) fn publish_noop(
 ) -> Result<bool, FastPathError> {
     let cwd = opts.cwd.as_path();
     let umask = materializer.umask();
+    res.added = tree.counted_as_added;
+    res.changed = tree.counted_as_changed;
+    let missing_dirs = missing_dirs(cwd, plan, &tree);
     let save = hidden_lockfile_save(
         cwd,
         lockfile_raw,
@@ -333,16 +343,13 @@ pub(crate) fn publish_noop(
 
     if !save.writes_nothing(cwd)
         || res.bin_phases.iter().any(|phase| phase.before == 0)
-        || plan
-            .skipped_parent_dirs
-            .iter()
-            .any(|dir| fs::symlink_metadata(cwd.join(dir)).is_err())
+        || !missing_dirs.is_empty()
     {
         begin_publication(cwd)?;
     }
 
     link_noop_bins(cwd, res, umask, opts.debug)?;
-    restore_skipped_parent_dirs(cwd, plan, umask)?;
+    create_missing_dirs(cwd, &missing_dirs, umask)?;
     let has_scripts = !res.script_plan.is_empty();
     match save {
         HiddenLockfileSave::Keep => {}

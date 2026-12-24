@@ -1,11 +1,15 @@
-use std::{fs, path::Path, time::SystemTime};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use crate::{
     eligibility::Plan,
     fast_path::{options::FastPathOptions, result::FastPathError},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, NoopTree,
-        format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
+        format_hidden_lockfile_with_mode, hidden_lockfile_needs_format, keep_listed_skips,
     },
     lockfile::ProjectManifests,
 };
@@ -37,7 +41,8 @@ pub(super) fn hidden_lockfile_save(
     let unchanged = tree
         .reread_at
         .map_or(HiddenLockfileSave::Keep, HiddenLockfileSave::MarkRead);
-    let text_current = (!plan.has_unnormalized_bins || plan.nodes.is_empty())
+    let text_current = !tree.skip_entries.change()
+        && (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
         && match tree.entries {
             HiddenEntries::Current => {
@@ -57,6 +62,8 @@ pub(super) fn hidden_lockfile_save(
         HiddenBinMode::PreserveRaw,
     )?;
     let current = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
+    let saved = (current.as_deref().unwrap_or_default(), lockfile_raw);
+    let expected = keep_listed_skips(expected, saved, tree.skip_entries, plan, manifests)?;
     Ok(if current.as_deref() == Some(expected.as_str()) {
         unchanged
     } else {
@@ -64,7 +71,16 @@ pub(super) fn hidden_lockfile_save(
     })
 }
 
-pub(crate) fn noop_writes_nothing(
+pub(super) fn missing_dirs(cwd: &Path, plan: &Plan, tree: &NoopTree) -> Vec<PathBuf> {
+    plan.skipped_parent_dirs
+        .iter()
+        .chain(&tree.bin_dirs)
+        .map(|dir| cwd.join(dir))
+        .filter(|dir| fs::symlink_metadata(dir).is_err())
+        .collect()
+}
+
+pub(crate) fn noop_changes_nothing(
     opts: &FastPathOptions,
     lockfile_raw: &str,
     plan: &Plan,
@@ -72,19 +88,17 @@ pub(crate) fn noop_writes_nothing(
     tree: NoopTree,
 ) -> bool {
     let cwd = opts.cwd.as_path();
-    hidden_lockfile_save(
-        cwd,
-        lockfile_raw,
-        plan,
-        manifests,
-        tree,
-        opts.post_resolve(),
-    )
-    .is_ok_and(|save| save.writes_nothing(cwd))
-        && plan
-            .skipped_parent_dirs
-            .iter()
-            .all(|dir| fs::symlink_metadata(cwd.join(dir)).is_ok())
+    tree.counted_as_added + tree.counted_as_changed == 0
+        && missing_dirs(cwd, plan, &tree).is_empty()
+        && hidden_lockfile_save(
+            cwd,
+            lockfile_raw,
+            plan,
+            manifests,
+            tree,
+            opts.post_resolve(),
+        )
+        .is_ok_and(|save| save.writes_nothing(cwd))
 }
 
 pub(super) fn hidden_lockfile_is_older(cwd: &Path, than: SystemTime) -> bool {

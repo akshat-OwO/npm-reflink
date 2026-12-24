@@ -288,7 +288,8 @@ fn finished(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
     }
     result.runs_dependencies_scripts = !ctx.plan.ignore_scripts
         && ctx.manifests.root.has_dependencies_scripts()
-        && npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status);
+        && (npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status)
+            || result.status == FastPathStatus::Noop && result.added + result.changed > 0);
     result
 }
 
