@@ -24,6 +24,7 @@ pub(crate) enum Synthesis {
     Unchanged,
     Lockfile {
         raw: String,
+        unpacked: BTreeSet<String>,
         missing_from_bundles: BTreeSet<String>,
     },
     Fallback(String),
@@ -106,6 +107,7 @@ pub(crate) fn synthesize_omitted_bundles(
         .iter()
         .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
         .map(|node| node.path.as_str())
+        .chain(plan.missing_from_bundles.iter().map(String::as_str))
         .collect();
     for (loc, discovered) in &found {
         if discovered.manifest.install_fields {
@@ -189,6 +191,7 @@ pub(crate) fn synthesize_omitted_bundles(
         Ok(raw) => Synthesis::Lockfile {
             raw,
             missing_from_bundles: missing,
+            unpacked: found.into_keys().collect(),
         },
         Err(err) => fallback(format!(
             "cannot serialize the lockfile for `{first_loc}`: {err}"

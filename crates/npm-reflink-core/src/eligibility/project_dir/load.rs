@@ -124,7 +124,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         sink,
         &mut lookup,
         dirs.resolved_by_npm(),
-        dirs.skips_by_npm(),
+        dirs.known_by_npm(),
     ) {
         Ok(mut plan) => {
             if let Some(bins) = &dirs.resolved_link_bins {
@@ -244,7 +244,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             &mut FirstReason,
             &mut lookup,
             true,
-            None,
+            KnownPackages::default(),
         )
         .is_ok();
     }

@@ -59,3 +59,63 @@ function postResolveDropBelowBundled({ belowBundled, installed, installedInBundl
   }
   return dropped.length > 0;
 }
+
+function postResolveShadowed(bundlers) {
+  const shadowed = new Set();
+  for (const bundler of bundlers) {
+    for (const name of bundler.children.keys()) {
+      const shadow = bundler.parent && bundler.parent.resolve(name);
+      if (shadow) {
+        shadowed.add(shadow);
+      }
+    }
+  }
+  for (const node of shadowed) {
+    for (const { to } of node.edgesOut.values()) {
+      if (to) {
+        shadowed.add(to);
+      }
+    }
+  }
+  let before;
+  do {
+    before = shadowed.size;
+    for (const node of shadowed) {
+      if ([...node.edgesIn].some(({ from }) => !shadowed.has(from))) {
+        shadowed.delete(node);
+      }
+    }
+  } while (shadowed.size < before);
+  return shadowed;
+}
+
+function postResolveDropShadowed(bundlers, result) {
+  const placed = postResolvePlaced(result);
+  const isPlaced = (node) => placed.has(postResolveLocation(node));
+  const dropped = [...postResolveShadowed(bundlers.filter(isPlaced))].filter(
+    (node) => !isPlaced(node),
+  );
+  for (const node of dropped) {
+    node.parent = null;
+  }
+  return dropped.length > 0;
+}
+
+function postResolveFetchedBundled(bundlers, result) {
+  const placed = postResolvePlaced(result);
+  return bundlers
+    .flatMap(postResolveBundledNodes)
+    .filter((node) => postResolveIsNew(node) && !placed.has(postResolveLocation(node)));
+}
+
+function postResolveUseInstalledManifests(fetched, installed) {
+  let changed = false;
+  for (const node of fetched) {
+    const entry = installed && installed[postResolveLocation(node)];
+    if (entry && !entry.link) {
+      node.package = { name: node.name, ...entry };
+      changed = true;
+    }
+  }
+  return changed;
+}

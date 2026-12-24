@@ -30,7 +30,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
     ) -> Result<(), IneligibleReason> {
         let rejections = ctx.host_checks.rejections(loc, entry, engine_eval);
         if rejections.is_empty()
-            || (ctx.omission.is_by_flags(loc)
+            || (ctx.omission.exempts_from_engine_checks(loc)
                 && *self
                     .skips_omitted_checks
                     .get_or_init(|| ctx.config.skips_omitted_engine_checks()))
@@ -53,6 +53,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             packages,
             workspace_paths,
             inert,
+            missing_from_bundles,
             omission,
             cwd,
             manifests,
@@ -83,6 +84,9 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     })?;
                 }
                 self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
+                continue;
+            }
+            if missing_from_bundles.contains(loc_str) {
                 continue;
             }
 
