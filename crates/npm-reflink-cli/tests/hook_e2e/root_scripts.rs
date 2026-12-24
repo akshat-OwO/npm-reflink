@@ -677,7 +677,11 @@ fn a_failing_dependencies_script_ends_the_install_as_npm_does() {
                 .replace(root.to_str().unwrap(), "<project>")
                 .replace(project.to_str().unwrap(), "<project>")
                 .lines()
-                .filter(|line| !line.contains("[npm-reflink]") && !line.contains("_logs"))
+                .filter(|line| {
+                    !line.contains("[npm-reflink]")
+                        && !line.starts_with("npm-reflink: copy-on-write fallback for devices")
+                        && !line.contains("_logs")
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
