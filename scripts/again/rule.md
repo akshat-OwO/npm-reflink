@@ -81,3 +81,12 @@ The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`.
 `cache` is `t3/cheaper-hand-over` without npm loading early, which gained nothing in the eighth run. `cache-search` adds `search.cjs`: it wraps `Module._findPath`, lists each folder of npm once per process and answers from the lists where npm's own modules are. It writes nothing, so a file that moved or appeared is seen by the next process as by npm. What it can't answer goes to Node's own search.
 
 `fallback:install` and `peer:install`, npm 10.9.11, 11.21.3 and 12.2.3, 4 setups with 15 rounds. The rule at the top decides for `cache-search` - `plain`, and `cache` must not be slower than `main` or `v060` in `second-run` and `filled`.
+
+# Tenth run: the cache filled after npm has ended, written before its data
+
+`cache` is `t3/cheaper-hand-over` at "Fill npm's compile cache after the install": with an empty cache the install doesn't turn it on early, and a detached process fills it after npm's exit. `cache-search` adds `search.cjs`.
+
+- `empty`: the cache was deleted. `at-once`: the next install, started as soon as `empty` ended, so the detached process still works. `second-run`: the cache was deleted, then an untimed install and 1.5 s, or 4 s on one core, then this one. `filled`: after an untimed `npm ls`.
+- All cores with npm 10.9.11, 11.21.3 and 12.2.3, one core with 11.21.3. `fallback:install` and `peer:install`, 4 setups with 15 rounds.
+
+`cache` must not be slower than `v060` or `main` in any of the four. The rule at the top is reported for `cache` - `plain` and `cache-search` - `plain`.

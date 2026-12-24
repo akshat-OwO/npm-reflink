@@ -109,13 +109,23 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
       sleep(500);
-      for (const kind of ["empty", "second-run", "filled", "empty-tmp"]) {
-        if (kind.startsWith("empty")) fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
-        if (kind === "empty") fs.rmSync(at(arm, "npm.pack"), { force: true });
-        if (kind === "filled") npm(arm, "ls");
+      const wipe = () => fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
+      const settle = () => sleep(Number(process.env.SETTLE_MS || 1500));
+      const time = (kind) => {
         const { ms, cpu } = npm(arm, timed);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
-      }
+      };
+      wipe();
+      time("empty");
+      time("at-once");
+      settle();
+      wipe();
+      npm(arm, timed);
+      settle();
+      time("second-run");
+      npm(arm, "ls");
+      time("filled");
+      settle();
     }
   }
   fs.writeFileSync(out, JSON.stringify(result));
