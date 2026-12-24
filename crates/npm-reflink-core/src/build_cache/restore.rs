@@ -1,6 +1,7 @@
 use super::{
     adopt::{adopt, lost_a_link},
     links::PlannedLinks,
+    secret::start_creating_secret,
     *,
 };
 
@@ -90,6 +91,7 @@ pub fn extract_built(
         .secret()
         .map_err(io_err("read the key secret of", store.root()))?;
     let Some(secret) = secret else {
+        start_creating_secret(store);
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let id = key.entry_integrity(&secret);

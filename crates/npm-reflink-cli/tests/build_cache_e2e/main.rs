@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use shared_builds::*;
 
 #[cfg(test)]
+#[cfg(debug_assertions)]
+mod background_saves;
+#[cfg(test)]
 mod config_keys;
 #[cfg(test)]
 mod env;
