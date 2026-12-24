@@ -1,3 +1,17 @@
+function postResolveAwaitedFirst(downloads, options) {
+  const isRewritten = (node) => {
+    try {
+      return !unrewrittenByRegistryHost(new URL(node.resolved), options);
+    } catch {
+      return false;
+    }
+  };
+  const mayOnlyReadBundle = (node) =>
+    node.optional && Boolean(node.package.bundleDependencies || node.hasShrinkwrap);
+  const rewritten = downloads.filter(isRewritten);
+  return rewritten.every(mayOnlyReadBundle) ? rewritten : [];
+}
+
 async function postResolveLoadBundle(arb, node, dir, resolved = new Set()) {
   const loader = new arb.constructor({ ...arb.options, path: dir });
   await loader.loadActual({

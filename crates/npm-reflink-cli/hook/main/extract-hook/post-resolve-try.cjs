@@ -77,22 +77,18 @@ async function tryPostResolve(x, r, arb, options) {
       }
     }
     await Promise.all(lookups);
-    const downloads = [];
-    const pending = new Map();
-    for (const node of tree.inventory.values()) {
-      const sha512 = pickSha512(node.integrity);
-      if (sha512 && resolveDownloading.has(sha512)) {
-        if (fresh) {
-          pending.set(sha512, resolveInflight.get(sha512));
-        } else {
-          downloads.push(resolveInflight.get(sha512));
-        }
-      }
+    const downloadOf = (node) => resolveInflight.get(pickSha512(node.integrity));
+    const downloads = [...tree.inventory.values()].filter(downloading);
+    const awaited = fresh ? postResolveAwaitedFirst(downloads, arb.options) : downloads;
+    if (awaited.length > 0) {
+      debugLog(`post-resolve fast-path: waiting for ${awaited.length} downloads`);
+      await Promise.all(awaited.map(downloadOf));
     }
-    if (downloads.length > 0) {
-      debugLog(`post-resolve fast-path: waiting for ${downloads.length} downloads`);
-      await Promise.all(downloads);
-    }
+    const pending = new Map(
+      downloads
+        .filter(downloading)
+        .map((node) => [pickSha512(node.integrity), downloadOf(node)]),
+    );
 
     let format = tree.package[Symbol.for('indent')];
     if (format === undefined) {
