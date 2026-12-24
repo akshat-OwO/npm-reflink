@@ -94,7 +94,13 @@ fn npm_keeps_the_tarball_fields_of_a_package_the_skipped_bundle_does_not_ship() 
         },
         BESIDE: with_flags(optional("beside", json!({})), &["inBundle"]),
     });
-    for ships_beside in [false, true] {
+    for (omits_resolved, ships_beside) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let mut packages = packages.clone();
+        if omits_resolved {
+            packages[BESIDE].as_object_mut().unwrap().remove("resolved");
+        }
         let dir = TempDir::new().unwrap();
         let dir = dir.path();
         let store = Store::new(dir.join("store"));
@@ -124,7 +130,7 @@ fn npm_keeps_the_tarball_fields_of_a_package_the_skipped_bundle_does_not_ship() 
         assert_eq!(
             plan.recomputed.read_from_disk.contains(BESIDE),
             ships_beside,
-            "the tarball ships it: {ships_beside}"
+            "omit-lockfile-registry-resolved: {omits_resolved}, the tarball ships it: {ships_beside}"
         );
     }
 }
