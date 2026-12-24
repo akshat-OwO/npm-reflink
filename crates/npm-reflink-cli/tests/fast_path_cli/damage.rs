@@ -11,6 +11,29 @@ const VICTIM_FILES: &[(&str, &[u8], u32)] = &[
     ("bin/cli.js", b"#!/usr/bin/env node\n", 0o755),
 ];
 
+#[cfg(unix)]
+fn started_by_sh(fast_path: &Command, script: &str) -> Command {
+    let mut npm = Command::new("sh");
+    npm.args(["-c", script, "sh"])
+        .arg(fast_path.get_program())
+        .args(fast_path.get_args());
+    for (name, value) in fast_path.get_envs() {
+        match value {
+            Some(value) => npm.env(name, value),
+            None => npm.env_remove(name),
+        };
+    }
+    npm
+}
+
+#[cfg(unix)]
+fn files_in(dir: &Path) -> Vec<std::ffi::OsString> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect()
+}
+
 struct Sandbox {
     scratch: TempDir,
     store: TempDir,
@@ -269,12 +292,6 @@ fn the_first_install_after_a_power_loss_replaces_what_was_not_synced() {
     let (first, _) = sandbox.install(&[]);
     let pristine = installed(&first);
     let sync_dir = sandbox.store.path().join("v2/sync");
-    let files_in = |dir: &Path| -> Vec<_> {
-        fs::read_dir(dir)
-            .unwrap()
-            .map(|file| file.unwrap().file_name())
-            .collect()
-    };
     assert_eq!(
         files_in(&sync_dir),
         ["confirmed"],
@@ -318,19 +335,9 @@ fn the_entry_check_runs_once_npm_has_exited() {
 
     let project = sandbox.project();
     let fast_path = sandbox.fast_path(&project, &[]);
-    let mut npm = Command::new("sh");
-    npm.args(["-c", "\"$@\"; read -r _", "sh"])
-        .arg(fast_path.get_program())
-        .args(fast_path.get_args())
+    let mut npm = started_by_sh(&fast_path, "\"$@\"; read -r _")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null());
-    for (name, value) in fast_path.get_envs() {
-        match value {
-            Some(value) => npm.env(name, value),
-            None => npm.env_remove(name),
-        };
-    }
-    let mut npm = npm
+        .stdout(Stdio::null())
         .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
         .env(ENTRY_CHECK_IDLE_ENV, "1")
         .spawn()
@@ -361,6 +368,42 @@ fn the_entry_check_runs_once_npm_has_exited() {
 
 #[cfg(unix)]
 #[test]
+fn a_command_that_held_the_check_lock_starts_the_checks_installs_left_to_it() {
+    let sandbox = Sandbox::new();
+    sandbox.install(&[]);
+    let store = sandbox.store.path();
+    let lists = store.join("v2/pending-checks");
+    let lock = fs::File::create(store.join("v2/check.lock")).unwrap();
+
+    for command in ["gc"] {
+        lock.lock().unwrap();
+        let project = sandbox.project();
+        let out = started_by_sh(&sandbox.fast_path(&project, &[]), "\"$@\"; exit $?")
+            .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+            .output()
+            .unwrap();
+        assert_ok(&out, "an install while the lock is held");
+        assert_eq!(files_in(&lists).len(), 1, "{command}: the install's list");
+        lock.unlock().unwrap();
+
+        let out = Command::new(bin_path())
+            .arg(command)
+            .env("HOME", sandbox.scratch.path())
+            .env("NPM_REFLINK_DIR", store)
+            .env(ENTRY_CHECK_IDLE_ENV, "1")
+            .output()
+            .unwrap();
+        assert_ok(&out, command);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !files_in(&lists).is_empty() {
+            assert!(Instant::now() < deadline, "{command} left the list alone");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn an_entry_check_does_not_inherit_the_terminal_progress_is_drawn_on() {
     use std::{process::Stdio, sync::mpsc};
 
@@ -369,18 +412,8 @@ fn an_entry_check_does_not_inherit_the_terminal_progress_is_drawn_on() {
 
     let project = sandbox.project();
     let fast_path = sandbox.fast_path(&project, &["--progress-fd", "3"]);
-    let mut npm = Command::new("sh");
-    npm.args(["-c", "\"$@\" 3>&1 >/dev/null", "sh"])
-        .arg(fast_path.get_program())
-        .args(fast_path.get_args())
-        .stdout(Stdio::piped());
-    for (name, value) in fast_path.get_envs() {
-        match value {
-            Some(value) => npm.env(name, value),
-            None => npm.env_remove(name),
-        };
-    }
-    let npm = npm
+    let npm = started_by_sh(&fast_path, "\"$@\" 3>&1 >/dev/null")
+        .stdout(Stdio::piped())
         .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
         .env(ENTRY_CHECK_IDLE_ENV, "600000")
         .spawn()

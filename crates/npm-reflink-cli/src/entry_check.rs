@@ -126,6 +126,15 @@ pub(crate) fn spawn_entry_check(
     cmd.spawn().map(drop)
 }
 
+pub(crate) fn start_unattended_checks(store: &Store) {
+    if store.has_unattended_checks()
+        && let Ok(mut cmd) = detached_command("check-entries", store.root())
+    {
+        npm_reflink_fs::keep_open_files_from_children();
+        let _ = cmd.spawn();
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn npm_process() -> Option<NpmProcess> {
     Some(NpmProcess {

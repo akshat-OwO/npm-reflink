@@ -188,13 +188,20 @@ impl Store {
             Ok(()) | Err(fs::TryLockError::Error(_)) => Some(lock),
         }
     }
+
+    fn is_check_lock_held(&self) -> bool {
+        fs::File::open(self.check_lock_path())
+            .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    pub fn has_unattended_checks(&self) -> bool {
+        !PendingChecks::of(self.root()).installs().is_empty() && !self.is_check_lock_held()
+    }
 }
 
 impl UsedEntries {
     pub fn is_awaited_by_a_check(&self) -> bool {
-        let store = Store::new(&self.store_root);
-        fs::File::open(store.check_lock_path())
-            .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+        Store::new(&self.store_root).is_check_lock_held()
     }
 }
 
