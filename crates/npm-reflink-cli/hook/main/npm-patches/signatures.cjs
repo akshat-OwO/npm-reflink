@@ -71,6 +71,15 @@ function loadSignaturesWhenUsed(npmDir) {
     }
   };
   Module._load = function npmReflinkLoad(request, parent) {
+    if (request === './query-selector-all.js' && parent && parent.filename.startsWith(`${npmDir}/node_modules/@npmcli/arborist/`)) {
+      const from = this;
+      const wanted = arguments;
+      let query;
+      return function (...given) {
+        query ??= load.apply(from, wanted);
+        return query.apply(this, given);
+      };
+    }
     if (request !== SIGNATURES || inUse || !canWait(parent)) {
       return load.apply(this, arguments);
     }
