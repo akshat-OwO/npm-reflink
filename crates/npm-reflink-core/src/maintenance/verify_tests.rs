@@ -9,14 +9,12 @@ use flate2::{Compression, write::GzEncoder};
 use npm_reflink_testing::TempDir;
 use sha2::{Digest as _, Sha512};
 
-use super::{
-    EntryProvenance, EntryStatus, MaintenanceError, RepairAction, VerifyOptions, verify_store,
-};
+use super::{EntryProvenance, EntryStatus, RepairAction, VerifyOptions, verify_store};
 use crate::{
-    cacache::content_path,
+    cacache::{content_path, sha1_content_path},
+    integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
     store::{
-        EntryKind, Integrity, Provenance, RecordState, Store, TreeCopier,
-        ensure_dir_owner_writable, remove_tree_force,
+        EntryKind, Integrity, Provenance, RecordState, Store, TreeCopier, ensure_dir_owner_writable,
     },
 };
 
@@ -355,30 +353,173 @@ fn unhashed_build_with_changed_mtime_is_damaged_and_removed_on_repair() {
 }
 
 #[test]
-fn store_lock_and_check_lock_contention_are_reported() {
+fn a_background_check_that_waits_does_not_stop_a_repair() {
     let env = Env::new();
     let store = env.store();
-    let integrity = Integrity::from_sha512_bytes([0x88; 64]);
-    store
-        .ingest_with(&integrity, |dst| fill_pkg(dst, "locked", "1.0.0", "ok\n"))
+    let integrity = env.put_tarball("fresh", "1.0.0", "ok\n");
+    let entry = store
+        .ingest_tarball(&integrity, |dst, _| fill_pkg(dst, "fresh", "1.0.0", "ok\n"))
         .unwrap();
-
-    let read_guard = store.read_guard().unwrap();
-    assert!(matches!(
-        verify_store(&store, &env.opts(false)),
-        Err(MaintenanceError::Busy { .. })
-    ));
-    drop(read_guard);
+    overwrite_same_size(&entry.path().join("index.js"), "no\n");
 
     let check_lock = store.try_check_lock().unwrap();
-    let read_only = verify_store(&store, &env.opts(false)).unwrap();
-    assert!(read_only.new_records_unfiled);
-    assert_eq!(read_only.no_record, 1);
-    assert!(matches!(
-        verify_store(&store, &env.opts(true)),
-        Err(MaintenanceError::CheckBusy { .. })
-    ));
+    let report = verify_store(&store, &env.opts(true)).unwrap();
+    assert!(report.new_records_unfiled);
+    assert_eq!((report.damaged, report.rebuilt), (1, 1));
+    assert_eq!(
+        fs::read_to_string(entry.path().join("index.js")).unwrap(),
+        "ok\n"
+    );
     drop(check_lock);
+}
 
-    let _ = remove_tree_force(env.store_dir.path());
+#[test]
+fn a_check_gives_way_to_an_install_instead_of_locking_it_out() {
+    let env = Env::new();
+    let store = env.store();
+    let integrity = env.put_tarball("busy", "1.0.0", "ok\n");
+    store
+        .ingest_tarball(&integrity, |dst, _| fill_pkg(dst, "busy", "1.0.0", "ok\n"))
+        .unwrap();
+
+    let install = store.read_guard().unwrap();
+    std::thread::scope(|scope| {
+        let checking = scope.spawn(|| verify_store(&env.store(), &env.opts(true)));
+        while store.new_records_path().exists() && !checking.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(!checking.is_finished());
+        drop(store.read_guard().unwrap());
+        drop(install);
+        assert_eq!(checking.join().unwrap().unwrap().verified, 1);
+        assert!(store.last_use().unwrap().elapsed().unwrap() >= Duration::from_secs(1));
+    });
+}
+
+fn unpacked(env: &Env, store: &Store) -> (Integrity, PathBuf) {
+    let integrity = env.put_tarball("pkg", "1.0.0", "ok\n");
+    let entry = store
+        .ingest_tarball(&integrity, |dst, _| fill_pkg(dst, "pkg", "1.0.0", "ok\n"))
+        .unwrap();
+    (integrity, entry.path().join("index.js"))
+}
+
+fn status_of(store: &Store, env: &Env, repair: bool) -> (EntryStatus, Option<RepairAction>) {
+    let report = verify_store(store, &env.opts(repair)).unwrap();
+    let entry = report.entries.first().unwrap();
+    (entry.status, entry.repair)
+}
+
+#[test]
+fn hashes_are_saved_only_after_the_sync_and_a_rebuilt_entry_is_synced_again() {
+    let env = Env::new();
+    let store = env.store().in_boot(Some("11111111-aaaa"));
+    drop(store.read_guard().unwrap());
+    let (integrity, file) = unpacked(&env, &store);
+    let has_hashes = || match store.entry_record(&integrity, EntryKind::ReadOnly) {
+        RecordState::Valid(record) => record.has_every_hash(),
+        _ => false,
+    };
+    assert_eq!(status_of(&store, &env, false).0, EntryStatus::Verified);
+    assert!(!has_hashes());
+    store.sync_new_entries().unwrap();
+    assert!(!store.has_unsynced_entries());
+
+    overwrite_same_size(&file, "no\n");
+    let repaired = env.store().in_boot(Some("11111111-aaaa"));
+    assert_eq!(
+        status_of(&repaired, &env, true),
+        (EntryStatus::Damaged, Some(RepairAction::Rebuilt))
+    );
+    assert!(repaired.has_unsynced_entries());
+
+    repaired.sync_new_entries().unwrap();
+    assert_eq!(status_of(&store, &env, false).0, EntryStatus::Verified);
+    assert!(has_hashes());
+}
+
+#[test]
+fn damage_is_found_whatever_the_record_and_the_npm_cache_lack() {
+    type Break = fn(&Env, &Store, &Integrity);
+    let without_record: Break = |_, store, integrity| {
+        store.file_new_records().unwrap();
+        fs::remove_file(store.entry_record_path(integrity, EntryKind::ReadOnly)).unwrap();
+    };
+    let recorded_as_found: Break = |env, store, integrity| {
+        store.file_new_records().unwrap();
+        fs::remove_file(store.entry_record_path(integrity, EntryKind::ReadOnly)).unwrap();
+        let used = crate::store::Use {
+            project: env.cache_dir.path(),
+            before: SystemTime::now(),
+        };
+        store
+            .check_entry(integrity, EntryKind::ReadOnly, &used, &|_, _| Ok(false))
+            .unwrap();
+        assert!(matches!(
+            store.entry_record(integrity, EntryKind::ReadOnly),
+            RecordState::Valid(record) if record.provenance == Provenance::Adopted
+        ));
+    };
+    let cached_under_sha1: Break = |env, store, integrity| {
+        let sha1 = Sha1Digest([7; 20]);
+        let alias = sha1_content_path(&env.cacache(), &sha1.0);
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::rename(content_path(&env.cacache(), integrity), alias).unwrap();
+        let found = FoundIntegrity {
+            sha512: *integrity,
+            sha1: Some(sha1),
+        };
+        IntegrityMemo::new(store.root())
+            .put(&MemoKey::Sha1(sha1), found)
+            .unwrap();
+    };
+    for (case, prepare) in [
+        ("no record", without_record),
+        ("recorded as found", recorded_as_found),
+        ("tarball cached under its SHA-1", cached_under_sha1),
+    ] {
+        let env = Env::new();
+        let store = env.store();
+        let (integrity, file) = unpacked(&env, &store);
+        overwrite_same_size(&file, "no\n");
+        prepare(&env, &store, &integrity);
+        assert_eq!(
+            status_of(&store, &env, true),
+            (EntryStatus::Damaged, Some(RepairAction::Rebuilt)),
+            "{case}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ok\n", "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_file_is_damage_although_the_cached_tarball_cannot_be_read() {
+    let env = Env::new();
+    let store = env.store();
+    let (integrity, file) = unpacked(&env, &store);
+    let tarball = content_path(&env.cacache(), &integrity);
+    fs::remove_file(&tarball).unwrap();
+    fs::create_dir(&tarball).unwrap();
+    ensure_dir_owner_writable(file.parent().unwrap()).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(status_of(&store, &env, false).0, EntryStatus::Damaged);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_build_without_hashes_keeps_its_place_when_only_a_mode_changed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = Env::new();
+    let store = env.writable_store();
+    let build = store
+        .ingest_build(&Integrity::from_sha512_bytes([0x79; 64]), |dst| {
+            fill_pkg(dst, "native", "1.0.0", "ok\n")
+        })
+        .unwrap();
+    let file = build.path().join("index.js");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(status_of(&store, &env, true).0, EntryStatus::Unverified);
+    assert!(build.path().exists());
 }

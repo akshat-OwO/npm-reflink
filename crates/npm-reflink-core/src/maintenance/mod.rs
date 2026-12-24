@@ -49,9 +49,6 @@ pub enum MaintenanceError {
     #[error("the Package Store at `{root}` is in use by an install")]
     Busy { root: PathBuf },
 
-    #[error("a background Entry Check is running for the Package Store at `{root}`")]
-    CheckBusy { root: PathBuf },
-
     #[error("the filesystem holding the Package Store at `{root}` does not support file locks")]
     LockUnsupported { root: PathBuf },
 

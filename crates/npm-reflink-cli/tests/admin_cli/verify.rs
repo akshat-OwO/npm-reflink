@@ -96,7 +96,7 @@ fn verify_repair_and_json_cover_damage_and_doctor_points_to_verify() {
     assert_eq!(parsed["entries"][0]["package"], "demo@1.2.3");
 
     let repair_out = sb.run(&["verify", "--repair"], &vars);
-    assert!(!repair_out.status.success(), "{repair_out:?}");
+    assert!(repair_out.status.success(), "{repair_out:?}");
     let repair_text = String::from_utf8(repair_out.stdout).unwrap();
     assert!(
         repair_text.contains("rebuilt from npm cache"),

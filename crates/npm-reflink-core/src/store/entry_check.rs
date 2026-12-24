@@ -109,7 +109,7 @@ impl Store {
             if !self.set_aside(&entry, identity, &damage, Some(used.project)) {
                 return Ok(false);
             }
-            self.rebuild(integrity, kind, unpack).map(|_| true)
+            self.rebuild(integrity, kind, unpack).map(|()| true)
         })?;
         if !set_aside {
             return Ok(());
@@ -155,12 +155,12 @@ impl Store {
         set_mode_and_keep_execute_bits(path, mode)
     }
 
-    pub(crate) fn rebuild(
+    fn rebuild(
         &self,
         integrity: &Integrity,
         kind: EntryKind,
         unpack: UnpackTarball<'_>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(), StoreError> {
         let mut has_tarball = true;
         let rebuilt = self.ingest_as(
             integrity,
@@ -178,9 +178,8 @@ impl Store {
             },
         );
         match rebuilt {
-            Ok(_) => Ok(true),
             Err(err) if has_tarball => Err(err),
-            Err(_) => Ok(false),
+            _ => Ok(()),
         }
     }
 

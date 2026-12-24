@@ -3,13 +3,15 @@ use std::fmt::Write as _;
 use npm_reflink_core::{
     cacache::CACACHE_DIR_NAME,
     maintenance::{
-        EntryProvenance, EntryStatus, MaintenanceError, RepairAction, VerifyOptions, VerifyReport,
-        verify_store,
+        EntryProvenance, EntryStatus, RepairAction, VerifyOptions, VerifyReport, verify_store,
     },
     store::Store,
 };
 
 use super::{AdminEnv, AdminError, doctor};
+use crate::detached::detached_command;
+
+const MOST_LISTED_WITHOUT_DAMAGE: usize = 10;
 
 pub fn run(env: &AdminEnv, repair: bool, json: bool) -> Result<(String, bool), AdminError> {
     let root = env.store_root();
@@ -22,15 +24,15 @@ pub fn run(env: &AdminEnv, repair: bool, json: bool) -> Result<(String, bool), A
             cacache_dirs: vec![cacache],
         },
     )
-    .map_err(|source| match source {
-        MaintenanceError::Busy { root } => AdminError::VerifyBusy { root },
-        MaintenanceError::CheckBusy { root } => AdminError::CheckBusy { root },
-        source => AdminError::Store {
-            root: root.clone(),
-            source,
-        },
+    .map_err(|source| AdminError::Store {
+        root: root.clone(),
+        source,
     })?;
-    let failed = report.damaged > 0;
+    if report.rebuilt > 0 {
+        npm_reflink_fs::keep_open_files_from_children();
+        let _ = detached_command("check-entries", &root).and_then(|mut sync| sync.spawn());
+    }
+    let failed = report.has_failed();
     let out = if json {
         render_json(&root, &report)
     } else {
@@ -61,10 +63,12 @@ fn render_text(
         return out;
     }
     let _ = writeln!(out, "Store: {store}");
+    let mut without_damage = 0;
     for entry in &report.entries {
         let label = entry.package.as_deref().unwrap_or(&entry.integrity);
         let status = match entry.status {
             EntryStatus::Damaged => "damaged",
+            EntryStatus::Unreadable => "unreadable",
             EntryStatus::NoRecord => "no-record",
             EntryStatus::Unverified => "unverified",
             EntryStatus::Verified => {
@@ -77,6 +81,12 @@ fn render_text(
                 }
             }
         };
+        if !matches!(entry.status, EntryStatus::Damaged | EntryStatus::Unreadable) {
+            without_damage += 1;
+            if without_damage > MOST_LISTED_WITHOUT_DAMAGE {
+                continue;
+            }
+        }
         let mut notes = Vec::new();
         if let Some(detail) = &entry.detail {
             notes.push(detail.clone());
@@ -90,6 +100,9 @@ fn render_text(
             notes.push("mode restored, added execute bits kept".to_owned());
         } else if entry.mode_differs {
             notes.push("mode differs; not damage".to_owned());
+        }
+        if repair && entry.status == EntryStatus::Damaged && entry.repair.is_none() {
+            notes.push("not repaired".to_owned());
         }
         if let Some(action) = entry.repair {
             notes.push(match action {
@@ -110,6 +123,13 @@ fn render_text(
             );
         }
     }
+    if without_damage > MOST_LISTED_WITHOUT_DAMAGE {
+        let _ = writeln!(
+            out,
+            "  ... and {} more without damage (`--json` lists all)",
+            without_damage - MOST_LISTED_WITHOUT_DAMAGE
+        );
+    }
     let mut parts = vec![
         format!("{} checked", report.checked),
         format!("{} verified", report.verified),
@@ -124,6 +144,9 @@ fn render_text(
         parts.push(format!("{} without a record", report.no_record));
     }
     parts.push(format!("{} damaged", report.damaged));
+    if report.unreadable > 0 {
+        parts.push(format!("{} unreadable", report.unreadable));
+    }
     let _ = writeln!(out, "{}.", parts.join(", "));
     if report.adopted > 0 {
         out.push_str(

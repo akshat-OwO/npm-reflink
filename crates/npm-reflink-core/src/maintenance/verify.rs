@@ -1,14 +1,23 @@
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeMap, time::Instant};
 
 use super::*;
 use crate::{
     cacache::{CacacheBridge, unpack_cached},
     fast_path::{FsIdentity, fs_identity},
+    integrity_lookup::{IntegrityMemo, Sha1Digest},
+    pause,
     store::{
-        Compared, ContentCheck, Damage, DamageKind, EntryRecord, Provenance, RecordState,
-        StagingGuard, StoreEntry, ensure_dir_read_only, scan_tree,
+        Compared, ContentCheck, ContentHashes, Damage, DamageKind, EntryRecord, LoggedRecords,
+        Provenance, RecordState, StagingGuard, StoreEntry, SyncedEntries, ensure_dir_read_only,
+        scan_tree,
     },
+    store_lock::StoreEvictGuard,
 };
+
+const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_millis(5);
+const QUIET_BEFORE_CHECK: Duration = Duration::from_secs(1);
+const LONGEST_WAIT_FOR_INSTALLS: Duration = Duration::from_secs(60);
+const MOST_LOOKS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
@@ -50,25 +59,38 @@ impl EntryCtx {
 struct Verifier<'a> {
     store: &'a Store,
     caches: Vec<CacacheBridge>,
+    sha1s: BTreeMap<Integrity, Sha1Digest>,
+    logged: LoggedRecords,
+    synced: SyncedEntries,
     repair: bool,
     builds_dropped: bool,
 }
 
-pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport, MaintenanceError> {
-    let evict_guard = match store.try_evict_guard().map_err(Box::new)? {
-        EvictLock::Acquired(guard) => guard,
-        EvictLock::NoStore => return Ok(VerifyReport::default()),
-        EvictLock::Busy => {
-            return Err(MaintenanceError::Busy {
-                root: store.root().to_path_buf(),
-            });
-        }
-        EvictLock::Unsupported => {
-            return Err(MaintenanceError::LockUnsupported {
-                root: store.root().to_path_buf(),
-            });
-        }
+fn give_way_to_installs(store: &Store) -> pause::Pausing {
+    let store = store.clone();
+    let is_used = move || {
+        let was_just_used = store
+            .last_use()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|unused_for| unused_for < QUIET_BEFORE_CHECK);
+        was_just_used || store.is_in_use()
     };
+    let mut looked: Option<Instant> = None;
+    pause::at_points(move || {
+        if looked.is_none_or(|at| at.elapsed() >= LOOK_AT_THE_LOCK_EVERY) {
+            while is_used() {
+                std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
+            }
+            looked = Some(Instant::now());
+        }
+        Ok(())
+    })
+}
+
+pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport, MaintenanceError> {
+    if !store.root().is_dir() {
+        return Ok(VerifyReport::default());
+    }
     let check_lock = store.try_check_lock();
     let mut report = VerifyReport {
         store_exists: true,
@@ -76,13 +98,10 @@ pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport,
     };
     if check_lock.is_some() {
         let _ = store.file_new_records();
-    } else if opts.repair {
-        return Err(MaintenanceError::CheckBusy {
-            root: store.root().to_path_buf(),
-        });
     } else {
         report.new_records_unfiled = store.new_records_path().exists();
     }
+    drop(check_lock);
 
     let mut entries: Vec<EntryInfo> = scan(store)?
         .entries
@@ -100,21 +119,73 @@ pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport,
     let mut verifier = Verifier {
         store,
         caches,
+        sha1s: IntegrityMemo::new(store.root()).known_sha1s(),
+        logged: store.logged_records(),
+        synced: store.synced_entries(),
         repair: opts.repair,
         builds_dropped: false,
     };
+    let giving_way = give_way_to_installs(store);
     for entry in entries {
-        if entry.path.is_dir() {
-            report.record(verifier.verify_entry(&entry));
+        if let Some(verified) = verifier.verify_unless_gone(&entry) {
+            report.record(verified);
         }
     }
+    drop(giving_way);
     report.builds_dropped = verifier.builds_dropped;
-    drop(check_lock);
-    drop(evict_guard);
     Ok(report)
 }
 
 impl Verifier<'_> {
+    fn verify_unless_gone(&mut self, info: &EntryInfo) -> Option<VerifiedEntry> {
+        let mut looks = 0;
+        while info.path.is_dir() {
+            looks += 1;
+            let identity = fs_identity(&info.path);
+            let verified = self.verify_entry(info);
+            let is_settled = verified.status == EntryStatus::Verified || verified.repair.is_some();
+            let was_replaced = fs_identity(&info.path) != identity;
+            if is_settled || !was_replaced || looks == MOST_LOOKS {
+                return Some(verified);
+            }
+            self.logged = self.store.logged_records();
+        }
+        None
+    }
+
+    fn unpack(
+        &self,
+        integrity: Integrity,
+        dst: &Path,
+        hashes: &mut ContentHashes,
+    ) -> io::Result<bool> {
+        let sha1 = self.sha1s.get(&integrity).copied();
+        unpack_cached(&self.caches, integrity, sha1, dst, hashes).map_err(io::Error::other)
+    }
+
+    fn lock_for_repair(&self) -> Option<StoreEvictGuard> {
+        pause::point().ok()?;
+        let started = Instant::now();
+        loop {
+            match self.store.try_evict_guard() {
+                Ok(EvictLock::Acquired(guard)) => return Some(guard),
+                Ok(EvictLock::Busy) if started.elapsed() < LONGEST_WAIT_FOR_INSTALLS => {
+                    std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn save_if_synced(&self, entry: &StoreEntry, record: &EntryRecord) {
+        if self
+            .synced
+            .include(&(entry.kind, entry.integrity), &entry.path)
+        {
+            let _ = self.store.write_entry_record(record, entry.kind);
+        }
+    }
+
     fn verify_entry(&mut self, info: &EntryInfo) -> VerifiedEntry {
         let entry = StoreEntry {
             integrity: info.integrity,
@@ -131,7 +202,7 @@ impl Verifier<'_> {
         };
         let record_state = self.lookup_record(&ctx.entry);
         match record_state {
-            RecordState::Absent => ctx.finish(self.repair, EntryStatus::NoRecord, None, None),
+            RecordState::Absent => self.check_against_tarball(ctx, None),
             RecordState::Unreadable => {
                 let damage = Damage::new(Path::new(""), DamageKind::RecordUnreadable);
                 let repair = self.repair_damaged(&ctx, &damage, true);
@@ -144,7 +215,7 @@ impl Verifier<'_> {
             }
             RecordState::Valid(record) => {
                 ctx.provenance = Some(EntryProvenance::from(record.provenance));
-                if record.has_every_hash() {
+                if record.has_every_hash() && record.provenance != Provenance::Adopted {
                     let can_rebuild = record.provenance != Provenance::Built;
                     self.check_record(ctx, &record, ContentCheck::Always, None, can_rebuild)
                 } else if record.provenance == Provenance::Built {
@@ -162,27 +233,15 @@ impl Verifier<'_> {
                         false,
                     )
                 } else {
-                    self.check_against_tarball(ctx, &record)
+                    self.check_against_tarball(ctx, Some(&record))
                 }
             }
         }
     }
 
     fn lookup_record(&self, entry: &StoreEntry) -> RecordState {
-        match self.store.entry_record(&entry.integrity, entry.kind) {
-            RecordState::Absent if entry.kind == EntryKind::Writable => {
-                match self
-                    .store
-                    .entry_record(&entry.integrity, EntryKind::ReadOnly)
-                {
-                    RecordState::Valid(ro) => {
-                        RecordState::Valid(ro.with_modes_of(EntryKind::Writable))
-                    }
-                    _ => RecordState::Absent,
-                }
-            }
-            state => state,
-        }
+        self.store
+            .best_record(&(entry.kind, entry.integrity), &self.logged)
     }
 
     fn compare(
@@ -223,9 +282,7 @@ impl Verifier<'_> {
         unhashed: Option<(EntryStatus, String, DamageKind)>,
         can_rebuild: bool,
     ) -> VerifiedEntry {
-        let retry = unhashed
-            .as_ref()
-            .is_some_and(|(_, _, kind)| *kind == DamageKind::Unverifiable);
+        let retry = unhashed.is_some();
         let compared = self.compare(&mut ctx, record, mode, retry);
         let (ok_status, ok_detail, missing_hash_kind) = match unhashed {
             Some((status, detail, kind)) => (status, Some(detail), kind),
@@ -234,9 +291,7 @@ impl Verifier<'_> {
         match compared {
             Ok(Compared::Same) => ctx.finish(self.repair, ok_status, ok_detail, None),
             Ok(Compared::SameContents(refreshed)) => {
-                if self.repair {
-                    let _ = self.store.write_entry_record(&refreshed, ctx.entry.kind);
-                }
+                self.save_if_synced(&ctx.entry, &refreshed);
                 ctx.finish(self.repair, ok_status, ok_detail, None)
             }
             Ok(Compared::NeedsTarball(path)) => {
@@ -260,14 +315,18 @@ impl Verifier<'_> {
             }
             Err(err) => ctx.finish(
                 self.repair,
-                EntryStatus::Unverified,
+                EntryStatus::Unreadable,
                 Some(format!("could not read entry: {err}")),
                 None,
             ),
         }
     }
 
-    fn check_against_tarball(&mut self, mut ctx: EntryCtx, record: &EntryRecord) -> VerifiedEntry {
+    fn check_against_tarball(
+        &mut self,
+        mut ctx: EntryCtx,
+        record: Option<&EntryRecord>,
+    ) -> VerifiedEntry {
         let staging = self
             .store
             .unique_staging_path(&ctx.entry.integrity, ctx.entry.kind);
@@ -275,13 +334,22 @@ impl Verifier<'_> {
         let expected = self
             .store
             .unpack_expected(&ctx.entry, &staging, &|dst, hashes| {
-                unpack_cached(&self.caches, ctx.entry.integrity, None, dst, hashes)
-                    .map_err(io::Error::other)
+                self.unpack(ctx.entry.integrity, dst, hashes)
             });
         let expected = match expected {
             Ok(Some(expected)) => expected,
-            Ok(None) => {
-                let detail = "no content hashes and tarball not in npm cache".to_owned();
+            without_tarball => {
+                let why = without_tarball.err().map_or_else(
+                    || "tarball not in npm cache".to_owned(),
+                    |err| format!("could not unpack tarball from npm cache: {err}"),
+                );
+                let Some(record) = record else {
+                    return ctx.finish(self.repair, EntryStatus::NoRecord, Some(why), None);
+                };
+                if record.has_every_hash() {
+                    return self.check_record(ctx, record, ContentCheck::Always, None, false);
+                }
+                let detail = format!("no content hashes and {why}");
                 return self.check_record(
                     ctx,
                     record,
@@ -290,30 +358,21 @@ impl Verifier<'_> {
                     false,
                 );
             }
-            Err(err) => {
-                return ctx.finish(
-                    self.repair,
-                    EntryStatus::Unverified,
-                    Some(format!("could not unpack tarball from npm cache: {err}")),
-                    None,
-                );
-            }
         };
-        let undamaged = expected.with_execute_bits_of(record);
+        let undamaged = record.map_or_else(
+            || expected.clone(),
+            |record| expected.with_execute_bits_of(record),
+        );
         let compared = self.compare(&mut ctx, &undamaged, ContentCheck::Always, false);
         let detail = Some("verified against tarball in npm cache".to_owned());
         match compared {
             Ok(Compared::Same) => {
-                if self.repair {
-                    let _ = self.store.write_entry_record(&undamaged, ctx.entry.kind);
-                }
+                self.save_if_synced(&ctx.entry, &undamaged);
                 ctx.provenance = Some(EntryProvenance::Ingested);
                 ctx.finish(self.repair, EntryStatus::Verified, detail, None)
             }
             Ok(Compared::SameContents(refreshed)) => {
-                if self.repair {
-                    let _ = self.store.write_entry_record(&refreshed, ctx.entry.kind);
-                }
+                self.save_if_synced(&ctx.entry, &refreshed);
                 ctx.provenance = Some(EntryProvenance::Ingested);
                 ctx.finish(self.repair, EntryStatus::Verified, detail, None)
             }
@@ -339,7 +398,7 @@ impl Verifier<'_> {
             }
             Err(err) => ctx.finish(
                 self.repair,
-                EntryStatus::Unverified,
+                EntryStatus::Unreadable,
                 Some(format!("could not read entry: {err}")),
                 None,
             ),
@@ -357,8 +416,14 @@ impl Verifier<'_> {
         if !self.repair {
             return None;
         }
-        let _ = self.store.write_entry_record(expected, ctx.entry.kind);
-        if !self.store.set_aside(&ctx.entry, ctx.identity, damage, None) {
+        let _lock = self.lock_for_repair()?;
+        let key = (ctx.entry.kind, ctx.entry.integrity);
+        let set_aside = pause::without(|| {
+            let _ = self.store.write_entry_record(expected, ctx.entry.kind);
+            self.store.announce(&key, staging).is_ok()
+                && self.store.set_aside(&ctx.entry, ctx.identity, damage, None)
+        });
+        if !set_aside {
             return None;
         }
         self.builds_dropped = true;
@@ -379,23 +444,28 @@ impl Verifier<'_> {
         damage: &Damage,
         can_rebuild: bool,
     ) -> Option<RepairAction> {
-        if !self.repair || !self.store.set_aside(&ctx.entry, ctx.identity, damage, None) {
+        if !self.repair {
+            return None;
+        }
+        if can_rebuild {
+            let staging = self
+                .store
+                .unique_staging_path(&ctx.entry.integrity, ctx.entry.kind);
+            let mut guard = StagingGuard::new(staging.clone());
+            let expected = self
+                .store
+                .unpack_expected(&ctx.entry, &staging, &|dst, hashes| {
+                    self.unpack(ctx.entry.integrity, dst, hashes)
+                });
+            if let Ok(Some(expected)) = expected {
+                return self.replace_from_staging(ctx, &expected, damage, &staging, &mut guard);
+            }
+        }
+        let _lock = self.lock_for_repair()?;
+        if !pause::without(|| self.store.set_aside(&ctx.entry, ctx.identity, damage, None)) {
             return None;
         }
         self.builds_dropped = true;
-        let rebuilt = can_rebuild
-            && matches!(
-                self.store
-                    .rebuild(&ctx.entry.integrity, ctx.entry.kind, &|dst, hashes| {
-                        unpack_cached(&self.caches, ctx.entry.integrity, None, dst, hashes)
-                            .map_err(io::Error::other)
-                    }),
-                Ok(true)
-            );
-        Some(if rebuilt {
-            RepairAction::Rebuilt
-        } else {
-            RepairAction::Removed
-        })
+        Some(RepairAction::Removed)
     }
 }

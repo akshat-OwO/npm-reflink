@@ -144,7 +144,7 @@ impl Store {
         }
     }
 
-    fn filing_path(&self) -> PathBuf {
+    pub(super) fn filing_path(&self) -> PathBuf {
         self.root
             .join(STORE_VERSION_DIR)
             .join(RECORDS_DIR)

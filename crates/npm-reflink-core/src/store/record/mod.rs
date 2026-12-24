@@ -9,11 +9,13 @@ use super::{
 mod check;
 mod format;
 mod log;
+mod logged;
 mod tree;
 
 pub(crate) use check::{Compared, ContentCheck};
 pub use check::{Damage, DamageKind};
 pub use log::NEW_RECORDS_FILE;
+pub(crate) use logged::LoggedRecords;
 pub(crate) use tree::scan_tree;
 pub(super) use tree::{Found, FoundNode};
 
@@ -189,7 +191,7 @@ impl EntryRecord {
         }
     }
 
-    pub(crate) fn with_modes_of(mut self, kind: EntryKind) -> Self {
+    pub(super) fn with_modes_of(mut self, kind: EntryKind) -> Self {
         for recorded in &mut self.paths {
             match &mut recorded.node {
                 RecordedNode::Dir { mode } => *mode = entry_dir_mode(kind),

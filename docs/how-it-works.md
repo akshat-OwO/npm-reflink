@@ -191,15 +191,14 @@ npm checks a tarball's hash each time it reads its cache. npm-reflink does the s
 - **Permissions.** A changed mode alone isn't damage, because a package's script can change it through a hardlink. The check puts the mode back without a warning, also in the projects that share the file. The exception is an added execute bit. It stays in the store and is written to the record, because a program that a script or tool made executable has to keep running.
 - **Entries without a record**, left by an older release or because the disk was full, still take the Fast-Path. The check after the first install that uses one unpacks its tarball from npm's cache, compares the two, and replaces the entry if they differ. Without the tarball, it records the entry as it is.
 
-- `npm-reflink doctor` checks the installation and points to `npm-reflink verify` for store integrity.
-- `npm-reflink verify` takes the Store Lock like `gc`, files `v2/new-records` when `v2/check.lock` is free, and compares every non-legacy entry without trusting mtime alone. Entries without content hashes are compared against npm's local cache tarball when present, or reported as `unverified` when metadata matches and the tarball is absent. Entries without a record are reported as `no-record`. `Adopted` entries are labeled because they prove less. Mode-only changes are not damage and `--repair` restores modes while keeping added execute bits. `--repair` logs to `v2/repairs`, drops every saved build, rebuilds from npm's cache when available without going to the network, and reminds users that existing `node_modules` holding hardlinks to damaged entries need a reinstall.
+**`npm-reflink verify`** makes the same comparison for the whole store and reads every file ([ADR 0012](adr/0012-check-store-entries-against-a-record.md#npm-reflink-verify)). `npm-reflink doctor` points to it.
 
 What this leaves uncovered:
 
 - **The first install that uses a damaged entry still gets the damage.** Plain npm would have recovered. So can every install that follows before the check has run, for example the later ones in a script that installs in several folders. The installs after the check get a sound copy.
 - On a CI runner or in a container that ends with the install, or within 5 seconds of it, the check doesn't run. If the store is kept, a later install's check makes up for it. The store stays usable. With a store restored from a CI cache, the check costs one `stat` per file as long as the archive keeps mtimes, to the second is enough. If it resets them, as `cp -r` and `zip -X` do, each run unpacks every package it used once more, in the background, and builds that no check has seen yet are dropped, so their scripts run again.
 - A store npm-reflink can't write to, such as a read-only one. Nothing in it is repaired or reported.
-- An edit that keeps a file's size and puts its mtime back goes unnoticed.
+- An edit that keeps a file's size and puts its mtime back goes unnoticed. `npm-reflink verify` finds it.
 - A store copied without its mtimes, for example with `cp -r`, can't be verified if npm's cache is gone. Its packages then count as damaged and are downloaded again.
 - Damage from before this release, in an entry whose tarball npm's cache no longer has. That includes every Built Store Entry.
 

@@ -51,14 +51,6 @@ pub enum AdminError {
     #[diagnostic(help("run `npm-reflink gc` again after the install finishes"))]
     StoreBusy { root: PathBuf },
 
-    #[error("the Package Store at `{root}` is in use by an install")]
-    #[diagnostic(help("run `npm-reflink verify` again after the install finishes"))]
-    VerifyBusy { root: PathBuf },
-
-    #[error("a background Entry Check is running for the Package Store at `{root}`")]
-    #[diagnostic(help("run `npm-reflink verify --repair` again in a few seconds"))]
-    CheckBusy { root: PathBuf },
-
     #[error("failed to scan the Package Store at `{root}`")]
     #[diagnostic(help(
         "check the store's permissions, or point {STORE_DIR_ENV} at a directory whose `v1` layout is not a symlink"

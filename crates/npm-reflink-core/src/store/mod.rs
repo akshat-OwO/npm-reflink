@@ -217,7 +217,7 @@ use ingest::{Phase, RecordTo, StagedContents};
 
 mod record;
 use record::Found;
-pub(crate) use record::{Compared, ContentCheck, scan_tree};
+pub(crate) use record::{Compared, ContentCheck, LoggedRecords, scan_tree};
 pub use record::{
     ContentHash, ContentHashes, Damage, DamageKind, ENTRY_RECORD_EXTENSION, EntryRecord, Mtime,
     NEW_RECORDS_FILE, Provenance, RECORDS_DIR, RecordState, RecordedNode, RecordedPath,
@@ -234,9 +234,9 @@ use repair::Checks;
 pub use repair::{EntryKey, EntryRepair, LoggedRepair, REPAIR_LOG_FILE, RepairNotice, package_id};
 
 mod sync;
-pub(crate) use sync::SyncRound;
 use sync::SyncState;
 pub use sync::{SKIP_SYNC_ENV, SYNC_DIR};
+pub(crate) use sync::{SyncRound, SyncedEntries};
 
 mod trash;
 pub use trash::TrashBatch;
