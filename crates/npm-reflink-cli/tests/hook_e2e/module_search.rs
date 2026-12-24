@@ -119,16 +119,16 @@ fn modules_of_npm_are_found_where_node_finds_them() {
 }
 
 #[test]
-fn install_scripts_and_what_they_start_keep_nodes_search() {
+fn install_scripts_and_what_they_start_keep_nodes_module_loader() {
     if !assert_npm_available() {
         return;
     }
-    const SAVE_SEARCH: &str = "node -e \"require('fs').writeFileSync('search.txt', String(require('module')._findPath))\"";
+    const SAVE_LOADER: &str = "node -e \"require('fs').writeFileSync('loader.txt', String([require('module')._findPath, require('module')._load]))\"";
     let scratch = TempDir::new().unwrap();
     let hook_path = write_isolated_hook(scratch.path());
     let project = scratch.path().join("project");
     let cache = scratch.path().join("cache");
-    let scripts = serde_json::json!({ "postinstall": SAVE_SEARCH });
+    let scripts = serde_json::json!({ "postinstall": SAVE_LOADER });
     let _registry = create_warm_fixture(&project, &cache, scripts);
     let out = hooked_npm_cmd(
         &project,
@@ -155,13 +155,16 @@ fn install_scripts_and_what_they_start_keep_nodes_search() {
     assert!(found > Some(100), "npm runs without the search: {stderr}");
 
     let nodes = Command::new("node")
-        .args(["-p", "String(require('module')._findPath)"])
+        .args([
+            "-p",
+            "String([require('module')._findPath, require('module')._load])",
+        ])
         .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     assert_eq!(
-        fs::read_to_string(project.join("search.txt")).unwrap(),
+        fs::read_to_string(project.join("loader.txt")).unwrap(),
         String::from_utf8_lossy(&nodes.stdout).trim_end(),
-        "the script's search isn't Node's own"
+        "the script's module loader isn't Node's own"
     );
 }

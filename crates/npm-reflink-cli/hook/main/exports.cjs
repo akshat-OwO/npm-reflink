@@ -55,6 +55,7 @@ module.exports = {
   scriptPhaseBatches,
   runPlannedScripts,
   findNpmModulesFaster,
+  loadSignaturesWhenUsed,
   linkBinPhase,
   patchBinLinksFixBin,
 };

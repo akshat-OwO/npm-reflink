@@ -5,7 +5,7 @@ const IS_OTHER = 3;
 
 let npmModuleSearchOn = false;
 
-function isNodesOwnSearch(Module, search) {
+function isNodesOwnLoaderFunction(Module, name, call) {
   const probe = new Error();
   const limit = Error.stackTraceLimit;
   Error.stackTraceLimit = 3;
@@ -14,7 +14,7 @@ function isNodesOwnSearch(Module, search) {
     throw probe;
   };
   try {
-    search.call(Module, 'npm-reflink-probe', new Proxy([], { get: stop, has: stop }), false);
+    call(Module[name], new Proxy([], { get: stop, has: stop }));
   } catch (err) {
     if (err !== probe) {
       return false;
@@ -28,10 +28,16 @@ function isNodesOwnSearch(Module, search) {
     .slice(1, 3);
   return (
     frames.length === 2 &&
-    frames[0].includes('_findPath') &&
+    frames[0].includes(name) &&
     frames[0].includes('node:internal/modules/cjs/loader') &&
-    frames[1].includes('isNodesOwnSearch')
+    frames[1].includes(call.name)
   );
+}
+
+function isNodesOwnSearch(Module) {
+  return isNodesOwnLoaderFunction(Module, '_findPath', function probeSearch(search, probe) {
+    search.call(Module, 'npm-reflink-probe', probe, false);
+  });
 }
 
 function npmMayReplaceItself(npmDir) {
@@ -148,7 +154,7 @@ function findNpmModulesFaster(npmDir) {
     process.platform === 'win32' ||
     typeof search !== 'function' ||
     npmMayReplaceItself(npmDir) ||
-    !isNodesOwnSearch(Module, search)
+    !isNodesOwnSearch(Module)
   ) {
     debugLog("npm's modules are found by Node's own search");
     return;
