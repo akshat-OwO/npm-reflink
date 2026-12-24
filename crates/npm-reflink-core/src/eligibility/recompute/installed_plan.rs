@@ -7,7 +7,7 @@ impl FlagRecalculation<'_> {
         graph: &FlagGraph<'g, 'a>,
         nodes: &[PlannedNode],
         packages: &Packages<'_>,
-        skipped_bundlers: &BTreeSet<String>,
+        skipped_bundlers: &BTreeMap<String, SkippedBundler>,
         fields: &RecomputedFields,
     ) -> bool {
         let walk = self.walk();
@@ -42,7 +42,7 @@ impl FlagRecalculation<'_> {
             return true;
         }
         let mut loaded = planned.clone();
-        graph.calc_skipped_bundlers(skipped_bundlers, &mut loaded, walk);
+        graph.calc_skipped_bundlers(skipped_bundlers.keys(), &mut loaded, walk);
         let mut pairs = loaded.into_iter().zip(planned);
         pairs.any(|(loaded, planned)| !loaded.saves_like(planned))
     }

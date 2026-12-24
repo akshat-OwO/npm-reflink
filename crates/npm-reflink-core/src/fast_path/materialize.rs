@@ -268,8 +268,12 @@ pub(crate) fn materialize_plan_nodes(
         }
     }
 
-    for skipped in &plan.unpack_skips.bundled {
-        let copy = resolve_planned_in_staged(cwd, staged_nm_roots, skipped)?;
+    let staged_copies = plan
+        .unpack_skips
+        .bundled
+        .iter()
+        .filter_map(|skipped| resolve_in_staged(staged_nm_roots, skipped));
+    for copy in staged_copies {
         if fs::symlink_metadata(&copy).is_ok() {
             remove_tree_force(&copy).map_err(|source| FastPathError::Io {
                 operation: "remove_skipped_copy",

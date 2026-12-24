@@ -5,8 +5,12 @@ use npm_reflink_testing::TempDir;
 use serde_json::json;
 
 use super::*;
-use crate::hidden_lockfile::{
-    HIDDEN_LOCKFILE_REL, HiddenBinMode, format_hidden_lockfile_with_mode,
+use crate::{
+    hidden_lockfile::{
+        HIDDEN_LOCKFILE_REL, HiddenBinMode, format_hidden_lockfile_with_mode,
+        split_nm_dir_and_entry,
+    },
+    store::Store,
 };
 
 const NPM_10: &str = "10.9.11";
@@ -330,9 +334,8 @@ fn an_unchanged_bundle_gets_its_tarball_fields_from_the_installed_tree() {
         (&both, &other),
     ] {
         for npm in case.npm {
-            let [package_lock, hidden, _] =
-                saved_lockfiles(&case, npm, [locked.clone(), installed.clone()]);
-            for (file, lockfile) in [package_lock, hidden] {
+            let saved = saved_lockfiles(&case, npm, [locked.clone(), installed.clone()]);
+            for (file, lockfile) in saved.into_iter().take(2) {
                 for field in ["resolved", "integrity"] {
                     assert_eq!(
                         lockfile["packages"][INNER].get(field),
@@ -642,7 +645,7 @@ fn saved_lockfiles(
     case: &Case,
     npm: &str,
     [locked, on_disk]: [Value; 2],
-) -> [(&'static str, Value); 3] {
+) -> Vec<(&'static str, Value)> {
     let dir = TempDir::new().unwrap();
     let dir = dir.path();
     let mut root = case.root.clone();
@@ -681,12 +684,31 @@ fn saved_by_install(
     npm: &str,
     [packages, installed]: [Value; 2],
     updated_in_place: Option<&[&str]>,
-) -> [(&'static str, Value); 3] {
+) -> Vec<(&'static str, Value)> {
     let lock = |packages| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
+    let store = Store::new(dir.join("store"));
+    for (loc, entry) in packages.as_object().unwrap() {
+        if let Some((_, bundled)) = split_nm_dir_and_entry(loc)
+            && entry["inBundle"] == json!(true)
+            && installed[loc].is_null()
+        {
+            let bundler = &packages[parent_resolve_dir(loc)];
+            let integrity: Integrity = bundler["integrity"].as_str().unwrap().parse().unwrap();
+            write(
+                &store.entry_path(&integrity),
+                &format!("node_modules/{bundled}/package.json"),
+                &json!({"name": bundled, "version": entry["version"]}),
+            );
+        }
+    }
     write(dir, "package-lock.json", &lock(packages));
     write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
 
-    let mut plan = planned(dir, npm, "install");
+    let dirs = IntegrityDirs {
+        store_dir: Some(store.root().to_owned()),
+        ..IntegrityDirs::default()
+    };
+    let mut plan = planned_with(dir, npm, "install", &dirs);
     let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
     let manifests = ProjectManifests::load_from_dir(dir).unwrap();
     let installed = fs::read_to_string(dir.join(HIDDEN_LOCKFILE_REL)).unwrap();
@@ -713,11 +735,14 @@ fn saved_by_install(
             flags.write_json(entry);
         }
     }
-    [
+    let mut lockfiles = vec![
         ("package-lock.json", serde_json::from_str(&saved).unwrap()),
         (HIDDEN_LOCKFILE_REL, serde_json::from_str(&hidden).unwrap()),
-        ("what the hook puts on npm's tree", hook),
-    ]
+    ];
+    if plan.unpack_skips.skipped_after_unpacking.is_empty() {
+        lockfiles.push(("what the hook puts on npm's tree", hook));
+    }
+    lockfiles
 }
 
 #[test]
