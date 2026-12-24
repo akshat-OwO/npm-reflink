@@ -11,9 +11,28 @@ function dispatchFastPath(h) {
     prefetchFastPath,
     postResolveRun,
     reportReasons,
+    startFastPath,
+    npmDir,
   } = h;
   const Module = require('node:module');
   const origLoad = Module._load;
+
+  const handOver = (result) => {
+    rememberHandOver(h, result.decidedByProject === true);
+    fallBackToNpm(
+      `status=${result.status} reason=${result.reason || 'unknown'}`,
+      postResolveRun(result),
+      result.rulesOutLinked === true,
+    );
+    reportReasons(result);
+  };
+
+  const runWithoutHook = (why) => {
+    debugLog(`fallback: ${why}`);
+    if (ui) {
+      ui.close();
+    }
+  };
 
   const deferToMain = (task) => {
     let deferred = false;
@@ -41,7 +60,13 @@ function dispatchFastPath(h) {
             );
             return;
           }
-          fallBackToNpm(outcome.fallback);
+          if (outcome.handOver) {
+            handOver(outcome.handOver);
+          } else if (outcome.withoutHook) {
+            runWithoutHook(outcome.withoutHook);
+          } else {
+            fallBackToNpm(outcome.fallback);
+          }
           runNpm();
         });
       return {};
@@ -57,12 +82,35 @@ function dispatchFastPath(h) {
   if (retired > 0) {
     debugLog(`retired ${retired} node_modules an interrupted install left aside`);
   }
+  if (expectsHandOver(h)) {
+    debugLog("npm took over last time; loading npm's pacote while the binary answers");
+    deferToMain(async () => {
+      const answering = startFastPath(prefetchArgs);
+      preloadPacote(fs, path, npmDir);
+      const { result, error, spawnError } = await answering;
+      if (spawnError) {
+        return { withoutHook: spawnError };
+      }
+      if (error) {
+        return { fallback: error };
+      }
+      const goOn = {
+        done: () => ({ result }),
+        noop: () => ({ result }),
+        git: () => gitFastPath(result),
+        prefetch: () => prefetchFastPath(result),
+      }[result.status];
+      if (!goOn) {
+        return { handOver: result };
+      }
+      rememberHandOver(h, false);
+      return goOn();
+    });
+    return;
+  }
   const first = runFastPath(prefetchArgs);
   if (first.spawnError) {
-    debugLog(`fallback: ${first.spawnError}`);
-    if (ui) {
-      ui.close();
-    }
+    runWithoutHook(first.spawnError);
     return;
   }
   if (first.error) {
@@ -79,12 +127,7 @@ function dispatchFastPath(h) {
     return;
   }
   if (result.status !== 'done' && result.status !== 'noop') {
-    fallBackToNpm(
-      `status=${result.status} reason=${result.reason || 'unknown'}`,
-      postResolveRun(result),
-      result.rulesOutLinked === true,
-    );
-    reportReasons(result);
+    handOver(result);
     return;
   }
 

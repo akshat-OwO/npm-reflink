@@ -2,6 +2,7 @@ function attachFastPathRun(h) {
   const {
     fpArgs,
     ui,
+    spawn,
     spawnSync,
     bin,
     debug,
@@ -25,26 +26,15 @@ function attachFastPathRun(h) {
     return { result: parsedResult };
   };
 
-  const runFastPath = (extraArgs, input) => {
+  const fastPathRun = (extraArgs) => {
     const args = fpArgs.slice();
     const sep = args.indexOf('--');
     const display = ui ? ui.handOff() : [];
     args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs, ...display);
-    const spawnedAt = Date.now();
-    const res = spawnSync(bin, args, {
-      encoding: 'utf8',
-      input: input === undefined ? undefined : input,
-      stdio: [
-        input === undefined ? 'ignore' : 'pipe',
-        'pipe',
-        debug ? 'inherit' : 'pipe',
-        ...(display.length > 0 ? [2] : []),
-      ],
-      timeout,
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-    });
-    const answer = readAnswer(res);
+    return { args, displayFds: display.length > 0 ? [2] : [], spawnedAt: Date.now() };
+  };
+
+  const logRun = (spawnedAt, answer) => {
     if (debug) {
       const status =
         answer.result && typeof answer.result.status === 'string'
@@ -53,6 +43,43 @@ function attachFastPathRun(h) {
       debugLog(`timeline fast-path start=${spawnedAt} end=${Date.now()} status=${status}`);
     }
     return answer;
+  };
+
+  const runFastPath = (extraArgs, input) => {
+    const { args, displayFds, spawnedAt } = fastPathRun(extraArgs);
+    const res = spawnSync(bin, args, {
+      encoding: 'utf8',
+      input: input === undefined ? undefined : input,
+      stdio: [
+        input === undefined ? 'ignore' : 'pipe',
+        'pipe',
+        debug ? 'inherit' : 'pipe',
+        ...displayFds,
+      ],
+      timeout,
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return logRun(spawnedAt, readAnswer(res));
+  };
+
+  const startFastPath = (extraArgs) => {
+    const { args, displayFds, spawnedAt } = fastPathRun(extraArgs);
+    return new Promise((resolve) => {
+      const settle = (res) => resolve(logRun(spawnedAt, readAnswer(res)));
+      const child = spawn(bin, args, {
+        stdio: ['ignore', 'pipe', debug ? 'inherit' : 'ignore', ...displayFds],
+        timeout,
+        windowsHide: true,
+      });
+      let stdout = '';
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk;
+      });
+      child.on('error', (error) => settle({ error }));
+      child.on('close', (status, signal) => settle({ status, signal, stdout }));
+    });
   };
 
   const readAnswer = (res) => {
@@ -136,6 +163,7 @@ function attachFastPathRun(h) {
     probedSources,
     reportReasons,
     runFastPath,
+    startFastPath,
     fallBackToNpm,
     postResolveRun,
   });

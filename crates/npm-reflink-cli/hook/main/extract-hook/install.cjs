@@ -1,3 +1,19 @@
+function prepareToLoadPacote(fs, path, npmDir) {
+  fillNpmCompileCache(npmDir);
+  const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
+  installResolutionWrappers(path, npmDir);
+  return packumentIndex;
+}
+
+function preloadPacote(fs, path, npmDir) {
+  try {
+    prepareToLoadPacote(fs, path, npmDir);
+    require(require.resolve('pacote', { paths: [npmDir] }));
+  } catch (err) {
+    debugLog(`npm's pacote not loaded early (${err && err.message})`);
+  }
+}
+
 function installExtractHook(
   fs,
   path,
@@ -9,9 +25,7 @@ function installExtractHook(
   postResolve = null,
   rulesOutLinked = false,
 ) {
-  fillNpmCompileCache(npmDir);
-  const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
-  installResolutionWrappers(path, npmDir);
+  const packumentIndex = prepareToLoadPacote(fs, path, npmDir);
   let pacote;
   let getFetcher;
   let pacotePath;

@@ -23,6 +23,7 @@ use updates::*;
 use crate::common::*;
 
 #[cfg(test)]
+mod expected_hand_over;
 mod foretold;
 #[cfg(test)]
 mod harness;
