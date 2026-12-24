@@ -75,3 +75,9 @@ Arms as in the seventh run, with `cache` at the commit "Load npm while the binar
 - The same on one core (`taskset -c 1`) with npm 11.21.3.
 
 The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`.
+
+# Ninth run: a faster search without saved state, written before its data
+
+`cache` is `t3/cheaper-hand-over` without npm loading early, which gained nothing in the eighth run. `cache-search` adds `search.cjs`: it wraps `Module._findPath`, lists each folder of npm once per process and answers from the lists where npm's own modules are. It writes nothing, so a file that moved or appeared is seen by the next process as by npm. What it can't answer goes to Node's own search.
+
+`fallback:install` and `peer:install`, npm 10.9.11, 11.21.3 and 12.2.3, 4 setups with 15 rounds. The rule at the top decides for `cache-search` - `plain`, and `cache` must not be slower than `main` or `v060` in `second-run` and `filled`.
