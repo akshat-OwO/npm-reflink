@@ -4,6 +4,7 @@ mod ingest;
 mod key;
 mod links;
 mod restore;
+pub(crate) mod secret;
 
 use std::{
     borrow::Cow,
@@ -15,7 +16,7 @@ use std::{
 };
 
 pub use candidates::plan_build_candidates;
-pub use ingest::{BuildIngestOutcome, ingest_built};
+pub use ingest::{BuildIngestOutcome, BuildSave, ingest_built};
 pub use key::{BuildCandidate, BuildDependency, BuildKeyInputs, BuildPackageKey, PreparedBuildKey};
 pub use links::InstalledDependency;
 pub use restore::{

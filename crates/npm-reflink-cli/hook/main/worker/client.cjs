@@ -201,6 +201,10 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
         entry.local.claim = res.staged;
         continue;
       }
+      if (entry && res.projectIsRead && res.ok === undefined) {
+        entry.local.onProjectRead();
+        continue;
+      }
       if (entry) {
         pending.delete(res.id);
         if (!entry.local.background) {

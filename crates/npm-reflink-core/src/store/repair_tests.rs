@@ -6,6 +6,8 @@ use super::{entry_check::UnpackTarball, *};
 
 const INTEGRITY: Integrity = Integrity::from_sha512_bytes([0x42; 64]);
 
+const PACKAGE_JSON: &str = r#"{"name":"demo","version":"1.0.0"}"#;
+
 struct WritableCopier;
 
 impl TreeCopier for WritableCopier {
@@ -20,10 +22,7 @@ impl TreeCopier for WritableCopier {
 
 pub(super) fn fill(staging: &Path) -> io::Result<()> {
     fs::create_dir_all(staging.join("lib"))?;
-    fs::write(
-        staging.join("package.json"),
-        r#"{"name":"demo","version":"1.0.0"}"#,
-    )?;
+    fs::write(staging.join("package.json"), PACKAGE_JSON)?;
     fs::write(staging.join("lib/index.js"), "module.exports = 1;\n")
 }
 
@@ -144,6 +143,93 @@ fn new_mtimes_over_the_same_contents_refresh_the_record_and_new_contents_do_not(
         let repair = &repairs[0].repair;
         assert_eq!(repair.package.as_deref(), Some("demo@1.0.0"), "{case}");
         assert_eq!(repair.damage, "`lib/index.js` changed contents", "{case}");
+    }
+}
+
+fn hashes(store: &Store, kind: EntryKind) -> Vec<Option<[u8; 32]>> {
+    let RecordState::Valid(record) = store.entry_record(&INTEGRITY, kind) else {
+        panic!("the entry has no valid record");
+    };
+    record
+        .paths
+        .iter()
+        .filter_map(|recorded| match recorded.node {
+            RecordedNode::File { hash, .. } => Some(hash),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_is_hashed_by_its_first_check_while_its_files_are_as_saved() {
+    for edited in [false, true] {
+        for (case, dir, kind) in stores() {
+            let store = open(&dir, kind);
+            let file = store
+                .ingest_build(&INTEGRITY, fill)
+                .unwrap()
+                .path()
+                .join("lib/index.js");
+            assert_eq!(hashes(&store, kind), [None, None], "{case}");
+            let owed: Vec<_> = store.take_used().into_keys().collect();
+            assert_eq!(owed, [(kind, INTEGRITY)], "{case}: its check is owed");
+
+            if edited {
+                make_writable(&file);
+                fs::write(&file, "module.exports = 2;\n").unwrap();
+                fs::File::open(&file)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                    .unwrap();
+                assert_eq!(after_check(&dir, kind), None, "{case}: damage was recorded");
+                continue;
+            }
+            let whole_seconds = u64::try_from(lib_mtime(&store, kind).secs).unwrap();
+            fs::File::open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(whole_seconds))
+                .unwrap();
+            assert_eq!(after_check(&dir, kind), Some(kind), "{case}");
+            let expected = [b"module.exports = 1;\n".as_slice(), PACKAGE_JSON.as_bytes()]
+                .map(|contents| Some(*blake3::hash(contents).as_bytes()));
+            assert_eq!(hashes(&open(&dir, kind), kind), expected, "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_that_changes_while_it_is_hashed_gets_no_hashes() {
+    for hashed_before_the_change in [true, false] {
+        for (case, dir, kind) in stores() {
+            let store = open(&dir, kind);
+            let entry = store.ingest_build(&INTEGRITY, fill).unwrap();
+            let RecordState::Valid(record) = store.entry_record(&INTEGRITY, kind) else {
+                panic!("the entry has no valid record");
+            };
+            let file = entry.path().join("lib/index.js");
+            let hash = || record.clone().with_hashes_of(entry.path()).unwrap();
+            let before = hash();
+            make_writable(&file);
+            fs::write(&file, "module.exports = 2;\n").unwrap();
+            fs::File::open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+            let hashed = if hashed_before_the_change {
+                before
+            } else {
+                hash()
+            };
+            let compared = store.replace_if_unchanged(&entry, &record, &hashed);
+            let compared = compared.unwrap();
+            assert!(
+                matches!(compared, record::Compared::NeedsTarball(_)),
+                "{case}: {compared:?}"
+            );
+            assert_eq!(hashes(&store, kind), [None, None], "{case}");
+        }
     }
 }
 
