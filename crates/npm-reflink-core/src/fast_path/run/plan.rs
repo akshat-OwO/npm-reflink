@@ -30,6 +30,7 @@ use crate::{
     npm_support::blocked_npm_major,
     policy::ScriptPolicy,
     progress,
+    reconcile::keeps_package_without_its_bin,
     store::Store,
 };
 
@@ -375,6 +376,18 @@ pub(super) fn noop_or_in_place(
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
                     ctx.plan.skipped_parent_dirs.clear();
+                    if opts.post_resolve()
+                        && ctx.plan.has_git_nodes()
+                        && keeps_package_without_its_bin(&opts.cwd, &full, &keep)
+                    {
+                        if opts.debug {
+                            debug_log(format_args!(
+                                "[npm-reflink] in-place update: npm reinstalls a kept package \
+                                 whose bin file is missing"
+                            ));
+                        }
+                        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
+                    }
                     in_place = Some(InPlace {
                         full,
                         delta,

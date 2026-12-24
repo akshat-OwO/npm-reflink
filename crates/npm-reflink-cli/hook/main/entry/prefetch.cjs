@@ -58,38 +58,6 @@ function attachPrefetch(h) {
     }
   };
 
-  const probeGitSources = async (ctx, probes, fetchers, keys, allowMissing) => {
-    const probeStart = Date.now();
-    const answers = await Promise.all(
-      probes.map(async (probe) => {
-        const known = fetchers.get(probe.location);
-        const source = known
-          ? await probeHostedTarball(
-              { fs, path, pacote: ctx.pacote, fallsBack: ctx.fallsBack },
-              known.fetcher,
-              known.tarballUrl,
-            )
-          : null;
-        if (known && source) {
-          probedSources.set(known.fetcher.resolved, source);
-        }
-        return { probe, source };
-      }),
-    );
-    debugLog(`git probes: ${probes.length} in ${Date.now() - probeStart}ms`);
-    for (const { probe, source } of answers) {
-      if (!source) {
-        return { fallback: `git probe failed for ${probe.location}` };
-      }
-      const recorded = Array.isArray(probe.sources) && probe.sources.includes(source);
-      if (!recorded && !allowMissing) {
-        return { fallback: `git-miss: no record of the ${source} for ${probe.location}` };
-      }
-      keys.nodes[probe.location].source = source;
-    }
-    return {};
-  };
-
   const prefetchInGitSession = async (ctx, answer, nodes, fetchers, keys, aside) => {
     const requests = Array.isArray(answer.prefetch) ? answer.prefetch : [];
     const prepares = Array.isArray(answer.gitPrepare) ? answer.gitPrepare : [];
@@ -195,7 +163,12 @@ function attachPrefetch(h) {
         Promise.allSettled([
           ...(probes.length > 0
             ? [
-                probeGitSources(ctx, probes, fetchers, keys, true).then((res) => {
+                probeGitSources(h, ctx, {
+                  probes,
+                  fetchers,
+                  keys,
+                  allowMissing: true,
+                }).then((res) => {
                   if (res.fallback) {
                     throw new Error(res.fallback);
                   }
@@ -229,7 +202,6 @@ function attachPrefetch(h) {
     return { downloaded: requests.length, prepared: prepares.length };
   };
   Object.assign(h, {
-    probeGitSources,
     prefetchInGitSession,
     prefetchWorker,
     fetchIntoStore,

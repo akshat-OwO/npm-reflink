@@ -10,8 +10,8 @@ use std::{
 
 use npm_reflink_core::{
     eligibility::{
-        Eligibility, IneligibleReason, InstallCommand, IntegrityDirs, NpmConfig, NpmRuntime,
-        OmitType, Plan, PlannedNodeKind, Platform, PrefetchSpec, evaluate_dir,
+        Eligibility, ExtraneousFlags, IneligibleReason, InstallCommand, IntegrityDirs, NpmConfig,
+        NpmRuntime, OmitType, Plan, PlannedNodeKind, Platform, PrefetchSpec, evaluate_dir,
         evaluate_dir_all_reasons, evaluate_dir_with_integrity_dirs, group_reasons, split_npm_argv,
     },
     fast_path::{Deprecation, FastPathOptions, all_reasons, plan_deprecations},

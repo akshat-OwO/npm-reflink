@@ -35,6 +35,13 @@ pub fn npm_major_version() -> Option<u32> {
     npm_version()?.split('.').next()?.parse().ok()
 }
 
+pub fn npm_is_before(first: [u32; 3]) -> bool {
+    npm_version().is_some_and(|version| {
+        let parts = version.split(['.', '-']).take(3);
+        parts.map(|part| part.parse().unwrap_or(0)).lt(first)
+    })
+}
+
 pub fn detect_active_npm_runtime() -> Option<(PathBuf, PathBuf)> {
     static RUNTIME: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     RUNTIME.get_or_init(probe_npm_runtime).clone()
@@ -128,6 +135,13 @@ pub fn active_npm_defines_allow_remote() -> bool {
             npm_dir.join("node_modules/@npmcli/config/lib/definitions/definitions.js"),
         )
         .is_ok_and(|source| source.contains("'allow-remote'"))
+    })
+}
+
+pub fn active_npm_marks_unneeded_optional_peers_extraneous() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("node_modules/@npmcli/arborist/lib/calc-dep-flags.js"))
+            .is_ok_and(|source| source.contains("!(peer && optional)"))
     })
 }
 

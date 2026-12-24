@@ -16,12 +16,13 @@ pub(super) fn check_kept_extraneous<S: ReasonSink>(
     sink: &mut S,
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     strategy: InstallStrategy,
+    is_final_tree: bool,
 ) -> Result<(), IneligibleReason> {
     for (loc, entry) in packages {
         if loc.is_empty() || !entry.extraneous {
             continue;
         }
-        let detail = if strategy == InstallStrategy::Linked {
+        let detail = if strategy == InstallStrategy::Linked && !is_final_tree {
             "this npm lists it in the Hidden Lockfile of a `linked` install without installing it"
         } else if entry.link {
             "this npm installs it as a link"

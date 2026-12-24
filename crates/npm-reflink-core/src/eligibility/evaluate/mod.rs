@@ -162,7 +162,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             effective.legacy_peer_deps,
         )
     };
-    let recalculation = FlagRecalculation::new(cmd, config, &root_differs, &workspace_paths);
+    let recalculation = FlagRecalculation::new(cmd, config, &root_differs, &workspace_paths, known);
 
     let all_packages = packages;
     let PrunedView {

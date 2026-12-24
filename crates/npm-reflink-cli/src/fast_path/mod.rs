@@ -163,7 +163,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     }
     let outcome = if args.git_session {
         let mut session = StdioGitSession {
-            input: io::stdin().lock(),
+            input: io::stdin(),
             output: io::stdout(),
         };
         run_fast_path_with_git_session(&opts, &materializer, &mut session)

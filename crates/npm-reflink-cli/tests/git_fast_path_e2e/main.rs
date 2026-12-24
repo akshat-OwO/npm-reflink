@@ -22,6 +22,8 @@ mod fixture;
 #[cfg(test)]
 mod git_session;
 #[cfg(test)]
+mod post_resolve;
+#[cfg(test)]
 mod recorded_and_prepared;
 #[cfg(test)]
 mod recovery;

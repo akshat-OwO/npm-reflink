@@ -53,12 +53,12 @@ async function tryPostResolve(x, r, arb, options) {
     if (why) {
       return why_(why);
     }
+    const platform = { arboristLib, options: opts, path, ci };
     let bundlers = linked
       ? { unloaded: [], loaded: [], fromBundles: [] }
       : postResolveBundlers(tree);
     if (!fresh && bundlers.loaded.length > 0) {
       const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
-      const platform = { arboristLib, options: opts, path, ci };
       const rejected = postResolveRejectedInBundle(bundlers, {
         tree,
         installed,
@@ -100,6 +100,10 @@ async function tryPostResolve(x, r, arb, options) {
     await Promise.all(lookups);
     const downloadOf = (node) => resolveInflight.get(pickSha512(node.integrity));
     const downloads = [...tree.inventory.values()].filter(downloading);
+    const installsGit = postResolveInstallsGit(tree, platform);
+    if (fresh && downloads.length > 0 && installsGit) {
+      return why_(`Git dependencies and still downloading ${downloads.length} packages`);
+    }
     const awaited = fresh ? postResolveAwaitedFirst(downloads, arb.options) : downloads;
     if (awaited.length > 0) {
       debugLog(`post-resolve fast-path: waiting for ${awaited.length} downloads`);
@@ -161,6 +165,7 @@ async function tryPostResolve(x, r, arb, options) {
       installedInBundles,
       normalizeBin,
       pending,
+      installsGit,
     };
   };
   let prepared;
@@ -182,6 +187,7 @@ async function tryPostResolve(x, r, arb, options) {
     installedInBundles,
     normalizeBin,
     pending,
+    installsGit,
   } = prepared;
   let { audit } = prepared;
   const declineAfterAudit = (why) => {
@@ -190,7 +196,8 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
-  const answer = await runPostResolve(x, r, lockText, pending);
+  const git = installsGit ? postResolveGitSession(x, arb) : null;
+  const answer = await runPostResolve(x, r, lockText, pending, git);
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +
@@ -215,11 +222,16 @@ async function tryPostResolve(x, r, arb, options) {
   );
   postResolveInstalled = true;
 
-  if (resultDeprecations(result).length > 0) {
-    const { log } = require(require.resolve('proc-log', { paths: [npmDir] }));
-    for (const { id, message } of resultDeprecations(result)) {
-      log.warn('deprecated', `${id}: ${message}`);
-    }
+  const warn = (...args) => {
+    require(require.resolve('proc-log', { paths: [npmDir] })).log.warn(...args);
+  };
+  const warnings = [
+    ...(git ? git.warnings().map((message) => [message]) : []),
+    ...resultDeprecations(result).map(({ id, message }) => ['deprecated', `${id}: ${message}`]),
+    ...packWarningsOf(result),
+  ];
+  for (const args of warnings) {
+    warn(...args);
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
@@ -280,6 +292,10 @@ async function tryPostResolve(x, r, arb, options) {
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]
       : arb.options.usePackageLock;
+  if (tree.meta.yarnLock) {
+    tree.meta.yarnLock = null;
+    warn(...YARN_LOCK_WARNING);
+  }
   if (options.save !== false && usePackageLock) {
     await saveLockfileText(tree.meta, { format: saveFormat }, treeChanged ? null : lockJson);
   }

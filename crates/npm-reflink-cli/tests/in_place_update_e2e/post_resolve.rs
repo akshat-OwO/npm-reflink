@@ -23,7 +23,11 @@ fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, 
     let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
     for (dir, is_hooked) in [(&vanilla, false), (&hooked, true)] {
         write_project(dir, from);
-        h.npm(dir, is_hooked, &["ci"]);
+        fs::write(dir.join("yarn.lock"), STALE_YARN_LOCK).unwrap();
+        let ci = h.npm(dir, is_hooked, &["ci"]);
+        let kept = is_hooked
+            && (strategy == Strategy::Hoisted || active_npm_supports_modern_linked_layout());
+        assert_yarn_lock_warning(&format!("{label}: ci"), dir, &ci, kept);
         add_build_output(dir);
         write_project(dir, to);
     }
@@ -57,6 +61,12 @@ fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, 
     assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
     assert_projects_match(&vanilla, &hooked);
     assert_build_output_like_npm(label, &vanilla, &hooked, expect == Expect::InPlace);
+    assert_yarn_lock_warning(label, &hooked, &fast, expect == Expect::InPlace);
+    assert_ne!(
+        yarn_lock(&vanilla),
+        STALE_YARN_LOCK,
+        "{label}: npm updates yarn.lock"
+    );
 
     let plain = h.npm(&vanilla, false, &["install"]);
     let fast = h.npm(&hooked, true, &["install"]);
@@ -77,6 +87,12 @@ fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, 
         "{label}: second summary"
     );
     assert_projects_match(&vanilla, &hooked);
+    assert_yarn_lock_warning(
+        &format!("{label}: second"),
+        &hooked,
+        &fast,
+        expect == Expect::InPlace,
+    );
 }
 
 #[test]
@@ -130,10 +146,19 @@ fn post_resolve_without_lockfile_matches_npm() {
         return;
     }
     let h = Harness::new();
-    let new = h.project_files("gen-new", NEW_WITH_FOREIGN);
+    let deps: Vec<_> = [NEW_WITH_FOREIGN, UNNEEDED_OPTIONAL_PEER]
+        .concat()
+        .into_iter()
+        .map(|(name, range)| (name, if name == "parent" { "1.0.0" } else { range }))
+        .collect();
+    let mut unlocked = manifest_only(&h.project_files("gen-new", &deps));
     let warm = h.dir("warm");
-    write_project(&warm, &new);
-    h.npm(&warm, true, &["ci"]);
+    write_project(&warm, &unlocked);
+    h.npm(&warm, true, &["install"]);
+    unlocked[0].1 = unlocked[0]
+        .1
+        .replace(r#""parent": "1.0.0""#, r#""parent": "^1.0.0""#);
+    unlocked.push(("yarn.lock".to_owned(), STALE_YARN_LOCK.to_owned()));
     for strategy in [Strategy::Hoisted, Strategy::Linked] {
         let label = match strategy {
             Strategy::Hoisted => "nolock",
@@ -142,7 +167,7 @@ fn post_resolve_without_lockfile_matches_npm() {
         let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
         let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
         for dir in [&vanilla, &hooked] {
-            write_project(dir, &manifest_only(&new));
+            write_project(dir, &unlocked);
         }
         let args = ["install", "--prefer-online", "--timing"];
         let plain = h.npm(&vanilla, false, &args);
@@ -156,6 +181,24 @@ fn post_resolve_without_lockfile_matches_npm() {
         );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
         assert_projects_match(&vanilla, &hooked);
+        assert_yarn_lock_warning(label, &hooked, &fast, resolves_with_fast_path(strategy));
+        let lock = fs::read_to_string(vanilla.join("package-lock.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&lock).unwrap()["packages"]["node_modules/parent"]["version"],
+            "1.0.0",
+            "{label}: the version in yarn.lock"
+        );
+        assert_eq!(
+            lock.contains("\"extraneous\": true"),
+            active_npm_marks_unneeded_optional_peers_extraneous(),
+            "{label}: the first lockfile lists the optional peer nothing needs:\n{lock}"
+        );
+        for dir in [&vanilla, &hooked] {
+            fs::remove_file(dir.join("yarn.lock")).unwrap();
+        }
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let fast = h.npm(&hooked, true, &["install"]);
+        assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: again"));
     }
 }
 
@@ -292,7 +335,9 @@ fn post_resolve_leaves_an_install_script_to_npm() {
         h.npm(&dir, is_hooked, &["ci"]);
         add_build_output(&dir);
         write_project(&dir, &manifest_only(&two));
+        fs::write(dir.join("yarn.lock"), STALE_YARN_LOCK).unwrap();
         let out = h.npm(&dir, is_hooked, &["install"]);
+        assert_yarn_lock_warning(name, &dir, &out, false);
         if is_hooked {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
@@ -308,6 +353,8 @@ fn post_resolve_leaves_an_install_script_to_npm() {
     };
     assert_eq!(npm_summary(fast), npm_summary(plain));
     assert_projects_match(vanilla, hooked);
+    assert_ne!(yarn_lock(vanilla), STALE_YARN_LOCK);
+    assert_eq!(yarn_lock(hooked), yarn_lock(vanilla), "npm's yarn.lock");
     for dir in [vanilla, hooked] {
         assert_eq!(
             fs::read_to_string(dir.join("node_modules/keep/build/out.txt")).unwrap(),

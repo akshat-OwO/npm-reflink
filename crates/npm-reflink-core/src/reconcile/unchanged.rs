@@ -174,9 +174,33 @@ pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool
     if matches!(node.kind, PlannedNodeKind::Bundled { .. }) && !plan.rebuild_bundle {
         return true;
     }
-    let is_link = matches!(node.kind, PlannedNodeKind::Link { .. });
-    plan.bin_path_bins(node).iter().all(|(name, target)| {
-        fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
-            || (!is_link && fs::symlink_metadata(cwd.join(&node.path).join(target)).is_err())
-    })
+    plan.bin_path_bins(node)
+        .iter()
+        .all(|(name, target)| bin_exists(cwd, nm_dir, name) || lacks_bin_file(cwd, node, target))
+}
+
+fn bin_exists(cwd: &Path, nm_dir: &str, name: &str) -> bool {
+    fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
+}
+
+fn lacks_bin_file(cwd: &Path, node: &PlannedNode, target: &str) -> bool {
+    !matches!(node.kind, PlannedNodeKind::Link { .. })
+        && fs::symlink_metadata(cwd.join(&node.path).join(target)).is_err()
+}
+
+pub(crate) fn keeps_package_without_its_bin(
+    cwd: &Path,
+    plan: &Plan,
+    staged: &BTreeSet<&str>,
+) -> bool {
+    plan.nodes
+        .iter()
+        .filter(|node| !staged.contains(node.path.as_str()))
+        .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }) || plan.rebuild_bundle)
+        .filter_map(|node| Some((node, split_nm_dir_and_entry(&node.path)?.0)))
+        .any(|(node, nm_dir)| {
+            plan.bin_path_bins(node).iter().any(|(name, target)| {
+                !bin_exists(cwd, nm_dir, name) && lacks_bin_file(cwd, node, target)
+            })
+        })
 }
