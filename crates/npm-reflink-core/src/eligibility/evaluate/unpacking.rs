@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnpackSkips {
     pub(crate) bundled: BTreeSet<String>,
+    pub(crate) never_marked: BTreeSet<String>,
+    pub(crate) marked_at_times: BTreeSet<String>,
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
 }
@@ -179,6 +181,8 @@ pub(super) fn skipped_while_unpacking<'a>(
     }
     let skips = UnpackSkips {
         bundled,
+        never_marked: BTreeSet::new(),
+        marked_at_times: BTreeSet::new(),
         unread_bundlers: unread.into_iter().map(str::to_owned).collect(),
         missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
     };

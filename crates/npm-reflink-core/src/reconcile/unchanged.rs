@@ -82,12 +82,16 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
     }
 }
 
-pub(super) fn is_unchanged_left_out(
+pub(crate) fn is_unchanged_left_out(
     cwd: &Path,
     loc: &str,
     entry: &LockfilePackage<'_>,
     left_out: &LeftOutPackage,
 ) -> bool {
+    is_same_left_out(entry, left_out) && left_out_links_exist(cwd, loc, left_out)
+}
+
+pub(crate) fn is_same_left_out(entry: &LockfilePackage<'_>, left_out: &LeftOutPackage) -> bool {
     entry.version.as_deref() == left_out.version.as_deref()
         && same_bits(
             left_out.integrity.as_deref(),
@@ -95,12 +99,15 @@ pub(super) fn is_unchanged_left_out(
             left_out.resolved.as_deref(),
             entry.resolved.as_deref(),
         )
-        && split_nm_dir_and_entry(loc).is_none_or(|(nm_dir, _)| {
-            left_out
-                .bins
-                .iter()
-                .all(|name| cwd.join(format!("{nm_dir}/.bin/{name}")).exists())
-        })
+}
+
+pub(crate) fn left_out_links_exist(cwd: &Path, loc: &str, left_out: &LeftOutPackage) -> bool {
+    split_nm_dir_and_entry(loc).is_none_or(|(nm_dir, _)| {
+        left_out
+            .bins
+            .iter()
+            .all(|name| cwd.join(format!("{nm_dir}/.bin/{name}")).exists())
+    })
 }
 
 pub(crate) fn unchanged_in_tree<'l>(

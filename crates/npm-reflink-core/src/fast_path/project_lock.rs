@@ -96,6 +96,7 @@ pub(crate) fn revalidate_under_lock(
         .then(|| noop_tree_state(&opts.cwd, plan, manifests))
         .flatten();
     let mut with_installed_bundles = noop_tree
+        .as_ref()
         .is_some_and(|tree| tree.installed_bundles_differ)
         .then(|| plan.clone());
     if let Some(plan) = &mut with_installed_bundles {
