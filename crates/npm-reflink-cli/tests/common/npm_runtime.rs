@@ -38,9 +38,7 @@ pub fn npm_major_version() -> Option<u32> {
 pub fn npm_is_before(first: [u32; 3]) -> bool {
     npm_version().is_some_and(|version| {
         let parts = version.split(['.', '-']).take(3);
-        parts
-            .map(|part| part.parse().unwrap_or(0))
-            .lt(first.into_iter())
+        parts.map(|part| part.parse().unwrap_or(0)).lt(first)
     })
 }
 
