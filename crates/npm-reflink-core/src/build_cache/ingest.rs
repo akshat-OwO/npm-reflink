@@ -1,6 +1,7 @@
 use super::{
-    links::{RecordedLink, check_dependencies_unchanged, find_links, record_links},
+    links::{RecordedLink, find_links, record_links},
     secret::secret_or_create,
+    unchanged::check_dependencies_unchanged,
     *,
 };
 

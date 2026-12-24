@@ -1,7 +1,8 @@
 use super::{
     adopt::{adopt, lost_a_link},
-    links::{PlannedLinks, check_kept_dependencies},
+    links::PlannedLinks,
     secret::start_creating_secret,
+    unchanged::check_kept_dependencies,
     *,
 };
 

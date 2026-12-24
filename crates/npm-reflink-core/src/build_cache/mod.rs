@@ -5,6 +5,7 @@ mod key;
 mod links;
 mod restore;
 pub(crate) mod secret;
+mod unchanged;
 
 use std::{
     borrow::Cow,
