@@ -153,6 +153,7 @@ For a Git dependency, npm clones or downloads the repository, runs `npm install`
 - A later install with the same key materializes the stored result. No `git` process runs, and no `prepare` runs. The record also keeps npm's `gitignore-fallback` warning, which npm 11 and later print when they pack a dependency that has a `.gitignore` and no `.npmignore`, so the install prints it as npm does.
 - The key covers the commit, whether npm used the host's tarball or a clone, the npm and Node versions, the platform, `NODE_ENV`, `ignore-scripts`, and the config the inner `npm install` resolves.
 - For GitHub, GitLab, and Bitbucket, a hit still makes one tarball request, to learn which source npm would use.
+- When npm resolves the tree first, as without a lockfile, npm fetches the dependency itself while it resolves. The Fast-Path then installs the tree if the Git Memo has a record for every Git dependency it has to place. The hook builds the keys from npm's loaded config, as the Extract Hook does for the installs npm finishes. Without a record, npm prepares the dependency and the worker records it, so the next install takes the Fast-Path. If a script would run anyway, npm gets the install before the tarball request.
 
 Set `NPM_REFLINK_GIT_CACHE=0` to let npm prepare every Git dependency on every install. [ADR 0005](adr/0005-prepare-git-dependencies-before-npm-loads.md) explains how the Fast-Path prepares Git dependencies before npm loads.
 
@@ -287,6 +288,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `ui/` | Warnings, the progress display, the patch to npm's spinner ([ADR 0009](adr/0009-one-progress-display-drawn-by-whoever-runs.md)) and the install summary. |
 | `config/` | Reads npm's config and the toolchain inputs that keys and child processes need. |
 | `worker/` | The client for `npm-reflink worker`. |
+| `git-memo/` | Git Memo keys, and the request that finds out where npm would get a Git dependency. The Fast-Path sessions and the Extract Hook share it. |
 | `fast-path-install/` | Root lifecycle scripts, the phases and concurrency of dependency scripts, the bin phase and rollback around a Fast-Path Install. |
 | `fast-path-prefetch/` | Downloads missing tarballs and prepares Git dependencies through npm's pacote ([ADR 0005](adr/0005-prepare-git-dependencies-before-npm-loads.md)). |
 | `store-trees/` | Moves `node_modules` trees aside and puts them back. |

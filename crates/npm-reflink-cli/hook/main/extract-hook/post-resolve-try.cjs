@@ -172,7 +172,9 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
-  const answer = await runPostResolve(x, r, lockText, pending);
+  const git =
+    pending.size === 0 && postResolveHasGit(tree) ? postResolveGitSession(x, arb) : null;
+  const answer = await runPostResolve(x, r, lockText, pending, git);
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +
@@ -197,8 +199,13 @@ async function tryPostResolve(x, r, arb, options) {
   );
   postResolveInstalled = true;
 
-  if (resultDeprecations(result).length > 0) {
+  const gitWarnings = git ? git.warnings().map((message) => [message]) : [];
+  const packWarnings = packWarningsOf(result);
+  if (gitWarnings.length + packWarnings.length + resultDeprecations(result).length > 0) {
     const { log } = require(require.resolve('proc-log', { paths: [npmDir] }));
+    for (const args of [...gitWarnings, ...packWarnings]) {
+      log.warn(...args);
+    }
     for (const { id, message } of resultDeprecations(result)) {
       log.warn('deprecated', `${id}: ${message}`);
     }

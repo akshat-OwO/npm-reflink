@@ -10,6 +10,7 @@ fast-path-install/dependencies-scripts.cjs
 fast-path-install/script-phases.cjs
 fast-path-install/integrity.cjs
 config/npm-config.cjs
+git-memo/session-keys.cjs
 worker/client.cjs
 store-trees/trees-aside.cjs
 fast-path-prefetch/pack-warnings.cjs
@@ -45,6 +46,7 @@ extract-hook/client.cjs
 extract-hook/run-script.cjs
 extract-hook/fix-bin.cjs
 extract-hook/reify.cjs
+extract-hook/post-resolve-git.cjs
 extract-hook/post-resolve-try.cjs
 extract-hook/post-resolve-run.cjs
 extract-hook/build-ideal-tree.cjs

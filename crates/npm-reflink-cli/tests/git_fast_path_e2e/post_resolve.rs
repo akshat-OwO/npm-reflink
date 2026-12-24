@@ -1,0 +1,132 @@
+use super::*;
+
+const TARBALL: Net = Net {
+    tarball: true,
+    git: true,
+};
+
+struct Installed {
+    vanilla: PathBuf,
+    hooked: PathBuf,
+    log: String,
+    prepared: usize,
+}
+
+fn install_both(
+    f: &Fixture,
+    label: &str,
+    package_jsons: &[&str],
+    net: Net,
+    flags: &[&str],
+) -> Installed {
+    let vanilla = f.project(&format!("{label}-vanilla"), true);
+    let hooked = f.project(&format!("{label}-hooked"), true);
+    let args = [&["install"], flags].concat();
+    let mut last = None;
+    for text in package_jsons {
+        fs::write(vanilla.join("package.json"), text).unwrap();
+        let plain = f.vanilla_net_cmd(&vanilla, &args, net).output().unwrap();
+        assert_ok(&plain, label);
+        fs::write(hooked.join("package.json"), text).unwrap();
+        let before = f.prepare_runs();
+        let fast = f
+            .hooked_args_cmd(&hooked, net, &[], &args)
+            .output()
+            .unwrap();
+        assert_ok(&fast, label);
+        let log = stderr_str(&fast);
+        assert_project_matches(&vanilla, &hooked);
+        assert_eq!(npm_warnings(&fast), npm_warnings(&plain), "{label}: {log}");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {log}");
+        last = Some((log, f.prepare_runs() - before));
+    }
+    let (log, prepared) = last.unwrap();
+    Installed {
+        vanilla,
+        hooked,
+        log,
+        prepared,
+    }
+}
+
+#[test]
+fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let all = f.package_json.as_str();
+    let ignore = &["--ignore-scripts"];
+    let served = |log: &str| log.contains("post-resolve fast-path: status=done");
+
+    let first = install_both(&f, "first", &[all], PRIVATE, ignore);
+    let log = &first.log;
+    assert!(
+        log.contains("post-resolve fast-path: fallback: status=fallback reason=git-miss"),
+        "{log}"
+    );
+    assert_eq!(count(log, "hook git miss (not-recorded)"), 2, "{log}");
+    wait_for_git_records(&f.store, 2);
+
+    for (label, flags) in [
+        ("warm", &["--ignore-scripts"][..]),
+        (
+            "linked",
+            &["--ignore-scripts", "--install-strategy=linked"][..],
+        ),
+    ] {
+        let warm = install_both(&f, label, &[all], PRIVATE, flags);
+        let log = &warm.log;
+        assert!(served(log), "{label}: {log}");
+        assert!(log.contains("hook git keys: 2 in "), "{label}: {log}");
+        assert!(log.contains("hook git probes: 1 in "), "{label}: {log}");
+        assert_eq!(warm.prepared, 0, "{label}: {log}");
+    }
+
+    let mut without_hosted: serde_json::Value = serde_json::from_str(all).unwrap();
+    without_hosted["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hosted")
+        .unwrap();
+    let without_hosted = serde_json::to_string_pretty(&without_hosted).unwrap();
+    let added = install_both(&f, "added", &[&without_hosted, all], PRIVATE, ignore);
+    let log = &added.log;
+    assert!(served(log), "{log}");
+    assert!(log.contains("in-place update: added=1 "), "{log}");
+    assert!(
+        log.contains("hook git keys: 1 in "),
+        "the kept Git dependency needs no key: {log}"
+    );
+
+    let moved = install_both(&f, "moved", &[all], TARBALL, ignore);
+    let log = &moved.log;
+    assert!(
+        log.contains("post-resolve fast-path: fallback: git-miss: no record of the tarball"),
+        "{log}"
+    );
+    for project in [&moved.vanilla, &moved.hooked] {
+        assert!(!project.join("node_modules/hosted/extra.txt").exists());
+    }
+
+    if npm_major_version().unwrap_or(0) < 12 {
+        let scripts = install_both(&f, "scripts", &[all], PRIVATE, &[]);
+        let log = &scripts.log;
+        assert!(
+            log.contains(
+                "post-resolve fast-path: fallback: status=fallback reason=post-resolve-scripts"
+            ),
+            "{log}"
+        );
+        assert!(
+            !log.contains("hook git probes: "),
+            "npm waits for no probe when it installs: {log}"
+        );
+        assert!(
+            scripts
+                .hooked
+                .join("node_modules/git-tool/built.txt")
+                .is_file()
+        );
+    }
+}

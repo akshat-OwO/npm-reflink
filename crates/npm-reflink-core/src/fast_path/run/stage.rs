@@ -12,6 +12,7 @@ use crate::{
     fast_path::{
         EXISTING_TREE_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
         bundled::synthesize_omitted_bundles_into_plan,
+        git::{GitKeyed, resolve_found_git_nodes},
         in_place::{InPlace, hoisted::publish_in_place},
         manifest_bins::registry_manifest_bins,
         materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
@@ -31,6 +32,7 @@ use crate::{
             ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
             plan::resolve_plan_scripts,
         },
+        store_access::collect_unique_integrities,
     },
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, format_hidden_lockfile},
     store::{Integrity, Store, StoreEntry},
@@ -117,11 +119,7 @@ pub(super) fn resolve_scripts(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
         ));
     }
-    if opts.post_resolve()
-        && (!resolved_scripts.scripts.is_empty()
-            || !resolved_scripts.script_plan.is_empty()
-            || !resolved_scripts.bin_phases.is_empty())
-    {
+    if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(
             ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
         ));
@@ -132,6 +130,38 @@ pub(super) fn resolve_scripts(
             Err(reason) => return Ok(ControlFlow::Break(ctx.emit_fallback(&reason))),
         };
     Ok(ControlFlow::Continue((resolved_scripts, manifest_bins)))
+}
+
+pub(super) fn runs_scripts_whatever_the_probe_finds(
+    ctx: &RunCtx<'_>,
+    keyed: &GitKeyed,
+    store: &Store,
+    git_locations: &BTreeSet<String>,
+) -> Result<bool, FastPathError> {
+    if keyed.candidates.len() != keyed.probes.len() {
+        return Ok(false);
+    }
+    let mut plan = ctx.plan.clone();
+    let records = keyed.found.iter().chain(&keyed.candidates).cloned();
+    resolve_found_git_nodes(&mut plan, records.collect());
+    let entries = collect_unique_integrities(&plan)?
+        .into_iter()
+        .filter_map(|integrity| Some((integrity, store.lookup(&integrity)?)))
+        .collect();
+    let outcome = resolve_plan_scripts(
+        &ctx.opts.cwd,
+        &plan,
+        &ctx.lockfile_raw,
+        git_locations,
+        &ctx.manifests,
+        &entries,
+        store,
+        &ctx.policy,
+        ctx.npm_major,
+        &|| ctx.config.records_libc(),
+        ctx.opts.fallback_on_root_scripts,
+    )?;
+    Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
 }
 
 pub(super) fn publish_in_place_or_fallback(
