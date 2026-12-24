@@ -90,3 +90,9 @@ The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`.
 - All cores with npm 10.9.11, 11.21.3 and 12.2.3, one core with 11.21.3. `fallback:install` and `peer:install`, 4 setups with 15 rounds.
 
 `cache` must not be slower than `v060` or `main` in any of the four. The rule at the top is reported for `cache` - `plain` and `cache-search` - `plain`.
+
+# Eleventh run: the filled cache lies in the store, written before its data
+
+As the tenth run, with `cache` at a merge of main and "Keep the filled compile cache in the store": the detached process writes to `v2/compile-cache` in the Package Store instead of the folder for temporary files. `empty` and `second-run` delete both folders. `filled` uses npm's own folder, `second-run` the one in the store.
+
+`mid:install` is added: an install with nothing to do, which the Fast-Path answers. There `cache` must not be slower than `v060` or `main` in any kind.

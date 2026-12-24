@@ -109,7 +109,11 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
       sleep(500);
-      const wipe = () => fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true });
+      const wipe = () => {
+        for (const cache of ["tmp/node-compile-cache", "store/v2/compile-cache"]) {
+          fs.rmSync(at(arm, cache), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+        }
+      };
       const settle = () => sleep(Number(process.env.SETTLE_MS || 1500));
       const time = (kind) => {
         const { ms, cpu } = npm(arm, timed);
