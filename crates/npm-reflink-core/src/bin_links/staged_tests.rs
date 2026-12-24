@@ -114,9 +114,17 @@ fn a_replaced_command_shares_its_execute_bit_inside_the_project_only() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let meta = |file: &Path| fs::metadata(file).unwrap();
-    for (case, mode, shared_after) in [
-        ("a dependency's own file", 0o644, true),
-        ("a Package Store file", 0o444, false),
+    let (unix, windows) = ("#!/usr/bin/env node\n", "#!/usr/bin/env node\r\n");
+    for (case, mode, content, shared_after, other_mode) in [
+        ("a dependency's own file", 0o644, unix, true, 0o755),
+        (
+            "one with a Windows line ending",
+            0o644,
+            windows,
+            false,
+            0o755,
+        ),
+        ("a Package Store file", 0o444, unix, false, 0o444),
     ] {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path();
@@ -126,7 +134,7 @@ fn a_replaced_command_shares_its_execute_bit_inside_the_project_only() {
         for file in [&command, &other] {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
         }
-        fs::write(&other, b"console.log('dep')\n").unwrap();
+        fs::write(&other, content).unwrap();
         fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
         fs::hard_link(&other, &command).unwrap();
 
@@ -147,7 +155,7 @@ fn a_replaced_command_shares_its_execute_bit_inside_the_project_only() {
             shared_after,
             "{case}"
         );
-        let other_mode = if shared_after { 0o755 } else { mode };
         assert_eq!(meta(&other).mode() & 0o777, other_mode, "{case}");
+        assert_eq!(fs::read_to_string(&command).unwrap(), unix, "{case}");
     }
 }

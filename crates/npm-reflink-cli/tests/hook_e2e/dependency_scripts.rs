@@ -517,7 +517,12 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
             use std::os::unix::fs::PermissionsExt as _;
 
             let mode = |dir: &Path| fs::metadata(dir.join(&rel)).unwrap().permissions().mode();
-            assert_eq!(mode(v_proj.path()) & 0o777, 0o755, "{rel} with vanilla npm");
+            let executable = inherited_umask().exec_mode();
+            assert_eq!(
+                mode(v_proj.path()) & 0o777,
+                executable,
+                "{rel} with vanilla npm"
+            );
             assert_eq!(mode(h_proj.path()), mode(v_proj.path()), "{rel}");
         }
         assert_eq!(

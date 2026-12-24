@@ -65,7 +65,7 @@ const base = {
   'node_modules/e': { integrity: sri(3) },
 };
 const [candidate] = plan(tree(base));
-const linking = (link) => {
+const linking = (link, kept) => {
   const where = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'linking-'));
   for (const file of ['p/p.js', 'p/run.js', '.bin/x']) {
     fs.mkdirSync(path.dirname(path.join(where, 'node_modules', file)), { recursive: true });
@@ -80,6 +80,7 @@ const linking = (link) => {
       'node_modules/d': { integrity: sri(2), bin: { run: 'cli.js' } },
       'node_modules/q': { integrity: sri(4), bin: { run: 'q.js', q: 'q.js' } },
     }, where),
+    { kept },
   );
   return { bins: found.bins.map((file) => path.basename(file)), unlinked: found.key.unlinkedBins };
 };
@@ -121,7 +122,9 @@ const out = {
   ignoreScripts: digest(base, 'node_modules/p', { options: { ignoreScripts: true } }),
   missingBin: digest({ ...base, 'node_modules/p': { ...base['node_modules/p'], bin: { p: 'cli.js' } } }),
   commandOfSibling: linking(),
-  commandKept: linking('../p/run.js'),
+  commandOfNewPackage: linking('../d/cli.js', ['node_modules/d', 'node_modules/q']),
+  commandKept: linking('../q/q.js', ['node_modules/q']),
+  commandLinkedBefore: linking('../p/run.js', ['node_modules/d', 'node_modules/q']),
   noScripts: plan(tree({ 'node_modules/e': { integrity: sri(3) } })).length,
   bundled: plan(tree({
     'node_modules/p': { integrity: sri(1), deps: ['b'], scripts: run },
@@ -152,9 +155,19 @@ process.stdout.write(JSON.stringify(out));
         "npm gives `run` to `d`, which sorts first"
     );
     assert_eq!(
+        r["commandOfNewPackage"],
+        json!({ "bins": ["p.js", "run.js"], "unlinked": ["q:q.js"] }),
+        "npm takes `run` from `d`, which it keeps, but `d`'s file stays executable"
+    );
+    assert_eq!(
         r["commandKept"],
-        json!({ "bins": ["p.js", "run.js"], "unlinked": ["d:cli.js"] }),
-        "npm keeps the link it finds"
+        json!({ "bins": ["p.js"], "unlinked": [":run.js"] }),
+        "npm takes `run` from `q` and gives it to `d`"
+    );
+    assert_eq!(
+        r["commandLinkedBefore"],
+        json!({ "bins": ["p.js"], "unlinked": [":run.js", "d:cli.js", "q:q.js"] }),
+        "npm changes no file behind a link that is right already"
     );
     let base = "bd45670e45bf859d877a1899c1bc509098daaeaf2d1382adddc0ce81bf834004";
     assert_eq!(r["base"], base, "{r}");

@@ -249,7 +249,7 @@ function needsBinFix(fs, file) {
   const execMode = 0o777 & ~process.umask();
   const executable = isStoreFile(stat)
     ? (stat.mode & 0o111) === 0o111
-    : (stat.mode & execMode) === execMode;
+    : (stat.mode & 0o777) === execMode;
   return !executable || hasWindowsHashbang(fs, file);
 }
 

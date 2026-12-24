@@ -1,8 +1,8 @@
 use super::*;
 
 pub(super) fn fix_replaced_bin_target(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
-    if is_shared_inside_project(path)? && !is_windows_hashbang_file(path)? {
-        return make_executable(path, umask);
+    if is_shared_inside_project(path)? {
+        make_executable(path, umask)?;
     }
     fix_bin_target(path, umask)
 }

@@ -254,15 +254,19 @@ function planExtractHookBuild(arb, nodes, ctx) {
   };
   const binTargets = (pkg) => Object.values(binMap(pkg));
   const hasBins = (node) => binTargets(node.package).length > 0;
-  const mayLink = (node) => installed(node) && isBuilt(node);
-  const getsLink = binLinkOwners({ fs, path, binMap, mayLink });
+  const relinks = (node) => installed(node) && isBuilt(node);
+  const madeExecutable = commandsMadeExecutable({ fs, path, binMap, relinks });
   const linkedBins = (node) => {
     if (options.binLinks === false) {
       return [];
     }
     const bins = binMap(node.package);
     return [
-      ...new Set(Object.keys(bins).filter((name) => getsLink(node, name)).map((n) => bins[n])),
+      ...new Set(
+        Object.entries(bins)
+          .filter(([name, target]) => madeExecutable(node, name, target))
+          .map(([, target]) => target),
+      ),
     ];
   };
   const unlinkedBins = (node, owner) => {
@@ -358,38 +362,39 @@ function planExtractHookBuild(arb, nodes, ctx) {
   return candidates.length > 0 ? candidates : null;
 }
 
-function binLinkOwners({ fs, path, binMap, mayLink }) {
-  const ownersOf = new Map();
-  const newOwners = (parent) => {
-    if (!ownersOf.has(parent)) {
-      const owners = new Map();
+function commandsMadeExecutable({ fs, path, binMap, relinks }) {
+  const winnersOf = new Map();
+  const winners = (parent) => {
+    if (!winnersOf.has(parent)) {
+      const byName = new Map();
       const siblings = [...parent.children.values()]
-        .filter((node) => !node.isLink && node.package && node.package.bin && mayLink(node))
+        .filter((node) => !node.isLink && node.package && node.package.bin && relinks(node))
         .sort((a, b) => a.path.localeCompare(b.path, 'en'));
       for (const node of siblings) {
         for (const name of Object.keys(binMap(node.package))) {
-          if (!owners.has(name)) {
-            owners.set(name, node);
+          if (!byName.has(name)) {
+            byName.set(name, node);
           }
         }
       }
-      ownersOf.set(parent, owners);
+      winnersOf.set(parent, byName);
     }
-    return ownersOf.get(parent);
+    return winnersOf.get(parent);
   };
-  return (node, name) => {
+  return (node, name, target) => {
     if (node.isInStore || !node.parent || !node.parent.children) {
       return true;
     }
     const link = path.join(node.parent.path, 'node_modules', '.bin', name);
-    let target;
+    let linked = null;
     try {
-      target = path.resolve(path.dirname(link), fs.readlinkSync(link));
+      linked = path.resolve(path.dirname(link), fs.readlinkSync(link));
     } catch {
-      const owner = newOwners(node.parent).get(name);
-      return !owner || owner === node;
     }
-    return target.startsWith(`${node.path}${path.sep}`);
+    if (!relinks(node)) {
+      return linked !== null && linked.startsWith(`${node.path}${path.sep}`);
+    }
+    return winners(node.parent).get(name) === node && linked !== path.resolve(node.path, target);
   };
 }
 
