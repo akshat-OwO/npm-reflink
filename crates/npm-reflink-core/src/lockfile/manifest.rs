@@ -97,6 +97,9 @@ pub struct Manifest<'a> {
     pub allow_scripts: Option<serde_json::Value>,
 }
 
+const DEPENDENCIES_SCRIPT_EVENTS: [&str; 3] =
+    ["predependencies", "dependencies", "postdependencies"];
+
 pub const INSTALL_LIFECYCLE_SCRIPT_EVENTS: &[&str] = &[
     "preinstall",
     "install",
@@ -205,6 +208,12 @@ impl<'a> Manifest<'a> {
         self.scripts
             .get("preinstall")
             .is_some_and(|cmd| !cmd.is_empty())
+    }
+
+    pub fn has_dependencies_scripts(&self) -> bool {
+        DEPENDENCIES_SCRIPT_EVENTS
+            .iter()
+            .any(|event| self.scripts.get(*event).is_some_and(|cmd| !cmd.is_empty()))
     }
 
     pub fn has_install_lifecycle_script(&self, package_dir: &Path) -> bool {

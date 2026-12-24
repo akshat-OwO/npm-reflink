@@ -76,9 +76,7 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
   const scripts = isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : {};
   if (
     !ignoreScripts &&
-    ['predependencies', 'dependencies', 'postdependencies'].some((event) =>
-      Object.hasOwn(scripts, event),
-    )
+    DEPENDENCIES_SCRIPT_EVENTS.some((event) => Object.hasOwn(scripts, event))
   ) {
     return 'root dependencies scripts';
   }
