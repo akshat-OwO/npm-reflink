@@ -128,6 +128,7 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
         return;
       }
       let reply;
+      gate.pause();
       try {
         reply = await git.reply(question);
       } catch (err) {
@@ -138,6 +139,7 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
         end();
         return;
       }
+      gate.resume();
       send(reply.keys);
     };
     const gate = postResolveGrant({

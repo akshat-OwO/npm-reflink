@@ -375,14 +375,26 @@ function postResolveGrant({ timeout, grant, refuse, timers = { setTimeout, clear
   let granted = false;
   let withdrawn = false;
   let timedOut = false;
-  const timer = timers.setTimeout(() => {
-    timedOut = true;
-    if (!granted && !withdrawn) {
-      withdrawn = true;
-      refuse();
-    }
-  }, timeout);
+  let timer = null;
+  const start = () => {
+    timer = timers.setTimeout(() => {
+      timedOut = true;
+      if (!granted && !withdrawn) {
+        withdrawn = true;
+        refuse();
+      }
+    }, timeout);
+  };
+  start();
   return {
+    pause() {
+      timers.clearTimeout(timer);
+    },
+    resume() {
+      if (!granted && !withdrawn) {
+        start();
+      }
+    },
     get granted() {
       return granted;
     },
