@@ -2,51 +2,76 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
+      main: { type: string, required: true }
       cache: { type: string, required: true }
-      npm: { type: string, default: "11.21.3 latest" }
-      scenario: { type: string, default: "fallback:install" }
+      npm: { type: string, default: '["10.9.11","11.21.3","12.2.3"]' }
+      scenarios: { type: string, default: "fallback:install peer:install mid:install mid:ci" }
       setups: { type: string, default: "4" }
       rounds: { type: string, default: "15" }
+      split: { type: string, default: "" }
 permissions:
   contents: read
 jobs:
   time:
-    name: hand-over (apfs)
-    runs-on: macos-latest
-    timeout-minutes: 90
+    name: hand-over (ext4, npm ${{ matrix.npm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        npm: ${{ fromJSON(inputs.npm) }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with: { ref: "${{ inputs.main }}", path: src/main }
       - uses: actions/checkout@v7
         with: { ref: "${{ inputs.cache }}", path: src/cache }
       - uses: actions/setup-node@v7
         with: { node-version: "26.15.1" }
+      - run: npm install --global npm@${{ matrix.npm }}
       - name: Get the builds
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bins/cache" "$RUNNER_TEMP/bins/v060"
-          (cd src/cache && git log --oneline -1 && rustup toolchain install --profile minimal && cargo build --release -p npm-reflink-cli)
-          cp src/cache/target/release/npm-reflink "$RUNNER_TEMP/bins/cache/"
-          gh release download v0.6.0 --pattern npm-reflink-aarch64-apple-darwin.tar.gz --dir "$RUNNER_TEMP"
-          tar -xzf "$RUNNER_TEMP/npm-reflink-aarch64-apple-darwin.tar.gz" -C "$RUNNER_TEMP/bins/v060" npm-reflink
-      - name: Time installs npm takes over
+          for label in main cache; do
+            mkdir -p "$RUNNER_TEMP/bins/$label"
+            (cd "src/$label" && git log --oneline -1 && rustup toolchain install --profile minimal && cargo build --release -p npm-reflink-cli)
+            cp "src/$label/target/release/npm-reflink" "$RUNNER_TEMP/bins/$label/"
+          done
+          mkdir -p "$RUNNER_TEMP/bins/v060"
+          gh release download v0.6.0 --pattern npm-reflink-x86_64-unknown-linux-gnu.tar.gz --dir "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/npm-reflink-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/bins/v060" npm-reflink
+          sha256sum "$RUNNER_TEMP"/bins/*/npm-reflink
+      - name: Split an install into steps
+        if: inputs.split != ''
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/again"
-          mkdir -p "$work" "$RUNNER_TEMP/out"
-          for version in ${{ inputs.npm }}; do
-            npm install --global "npm@$version"
-            node --version; npm --version
-            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "${{ inputs.scenario }}" "$RUNNER_TEMP/out/npm-$version.json" "${{ inputs.setups }}" "${{ inputs.rounds }}"
-          done
-          for version in ${{ inputs.npm }}; do
-            echo "npm $version"
-            python3 scripts/again/judge.py "$RUNNER_TEMP/out/npm-$version.json"
+          node --version; npm --version; nproc
+          work="$(scripts/bench-ci/mount-fs.sh ext4)"
+          npm="$(npm root -g)/npm"
+          cp -r "$npm" "$work/npm"
+          for label in main cache; do
+            for scenario in ${{ inputs.split }}; do
+              echo "== $label"
+              node scripts/again/split.mjs "$work/$label" "$work/npm" "$RUNNER_TEMP/bins/$label/npm-reflink" "$scenario" "${{ inputs.rounds }}"
+            done
           done | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Time installs npm takes over
+        if: inputs.split == ''
+        run: |
+          set -euo pipefail
+          node --version; npm --version; nproc
+          work="$(scripts/bench-ci/mount-fs.sh ext4)"
+          findmnt -no FSTYPE --target "$work"
+          mkdir -p "$RUNNER_TEMP/out"
+          for scenario in ${{ inputs.scenarios }}; do
+            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$scenario" "$RUNNER_TEMP/out/${scenario/:/-}.json" "${{ inputs.setups }}" "${{ inputs.rounds }}"
+          done
+          python3 scripts/again/judge.py "$RUNNER_TEMP"/out/*.json | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: again-mac
+          name: again-npm-${{ matrix.npm }}
           path: ${{ runner.temp }}/out
           if-no-files-found: ignore

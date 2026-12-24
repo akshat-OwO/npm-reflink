@@ -7,6 +7,7 @@ import { writeProject } from "../generated-parity/project.mjs";
 
 const [work, npmDir, binary, name, roundsText = "60"] = process.argv.slice(2);
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
+fs.mkdirSync(work, { recursive: true });
 const mark = new URL("mark.cjs", import.meta.url).pathname;
 const patch = (file, pairs) => {
   let text = fs.readFileSync(file, "utf8");
@@ -74,23 +75,31 @@ function install(arm, command, marks) {
   return { start, end };
 }
 for (const arm of ["plain", "hook"]) for (const command of ["install", "install", "install"]) install(arm, command);
-const steps = { plain: new Map(), hook: new Map() };
+const KINDS = ["empty cache", "second run", "filled cache"];
+const steps = {};
+for (const kind of KINDS) steps[kind] = { plain: new Map(), hook: new Map() };
 for (let round = 0; round < Number(roundsText); round++) {
   for (const arm of round % 2 ? ["plain", "hook"] : ["hook", "plain"]) {
-    const file = path.join(work, "marks.json");
-    const { start, end } = install(arm, "install", file);
-    let last = start;
-    const add = (step, ms) => steps[arm].set(step, [...(steps[arm].get(step) ?? []), ms]);
-    for (const [step, at] of [...JSON.parse(fs.readFileSync(file)), ["exit", end]]) {
-      add(step, at - last);
-      last = at;
+    for (const kind of KINDS) {
+      if (kind === "empty cache") fs.rmSync(path.join(dirs[arm], "tmp/node-compile-cache"), { recursive: true, force: true });
+      if (kind === "filled cache") install(arm, "ls");
+      const file = path.join(work, "marks.json");
+      const { start, end } = install(arm, "install", file);
+      let last = start;
+      const into = steps[kind][arm];
+      const add = (step, ms) => into.set(step, [...(into.get(step) ?? []), ms]);
+      for (const [step, at] of [...JSON.parse(fs.readFileSync(file)), ["exit", end]]) {
+        add(step, at - last);
+        last = at;
+      }
+      add("all", end - start);
     }
-    add("all", end - start);
   }
 }
 const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
 for (const arm of ["plain", "hook"]) {
-  console.log(`\n${name}, ${arm}, median ms per step of ${roundsText} runs`);
-  for (const [step, list] of steps[arm]) console.log(`  ${median(list).toFixed(2).padStart(8)}  ${step}`);
+  console.log(`\n${name}, ${arm}, median ms per step of ${roundsText} runs: ${KINDS.join(", ")}`);
+  for (const step of steps[KINDS[2]][arm].keys()) console.log(`${KINDS.map((kind) => median(steps[kind][arm].get(step) ?? [NaN]).toFixed(2).padStart(9)).join("")}  ${step}`);
 }
+for (const file of fs.readdirSync(path.dirname(hook))) console.log(fs.statSync(path.join(path.dirname(hook), file)).size, file);
 await worker.terminate();
