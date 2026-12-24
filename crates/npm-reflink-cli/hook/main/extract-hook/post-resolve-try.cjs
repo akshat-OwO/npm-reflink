@@ -89,6 +89,9 @@ async function tryPostResolve(x, r, arb, options) {
         }
       }
     }
+    if (pending.size > 0 && postResolveHasGit(tree)) {
+      return why_(`Git dependencies and still downloading ${pending.size} packages`);
+    }
     if (downloads.length > 0) {
       debugLog(`post-resolve fast-path: waiting for ${downloads.length} downloads`);
       await Promise.all(downloads);
@@ -172,8 +175,7 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
-  const git =
-    pending.size === 0 && postResolveHasGit(tree) ? postResolveGitSession(x, arb) : null;
+  const git = postResolveHasGit(tree) ? postResolveGitSession(x, arb) : null;
   const answer = await runPostResolve(x, r, lockText, pending, git);
   if (answer.unsettled) {
     const err = new Error(
@@ -199,15 +201,15 @@ async function tryPostResolve(x, r, arb, options) {
   );
   postResolveInstalled = true;
 
-  const gitWarnings = git ? git.warnings().map((message) => [message]) : [];
-  const packWarnings = packWarningsOf(result);
-  if (gitWarnings.length + packWarnings.length + resultDeprecations(result).length > 0) {
+  const warnings = [
+    ...(git ? git.warnings().map((message) => [message]) : []),
+    ...resultDeprecations(result).map(({ id, message }) => ['deprecated', `${id}: ${message}`]),
+    ...packWarningsOf(result),
+  ];
+  if (warnings.length > 0) {
     const { log } = require(require.resolve('proc-log', { paths: [npmDir] }));
-    for (const args of [...gitWarnings, ...packWarnings]) {
+    for (const args of warnings) {
       log.warn(...args);
-    }
-    for (const { id, message } of resultDeprecations(result)) {
-      log.warn('deprecated', `${id}: ${message}`);
     }
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;

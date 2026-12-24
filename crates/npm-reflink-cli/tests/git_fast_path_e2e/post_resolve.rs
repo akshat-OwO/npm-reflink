@@ -68,19 +68,31 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
     assert_eq!(count(log, "hook git miss (not-recorded)"), 2, "{log}");
     wait_for_git_records(&f.store, 2);
 
-    for (label, flags) in [
-        ("warm", &["--ignore-scripts"][..]),
-        (
-            "linked",
-            &["--ignore-scripts", "--install-strategy=linked"][..],
-        ),
-    ] {
+    let assert_warm = |label: &str, flags: &[&str]| {
         let warm = install_both(&f, label, &[all], PRIVATE, flags);
         let log = &warm.log;
         assert!(served(log), "{label}: {log}");
         assert!(log.contains("hook git keys: 2 in "), "{label}: {log}");
         assert!(log.contains("hook git probes: 1 in "), "{label}: {log}");
         assert_eq!(warm.prepared, 0, "{label}: {log}");
+    };
+    assert_warm("warm", ignore);
+    let record = |label: &str, flags: &[&str], records: usize| {
+        let project = f.project(label, true);
+        let args = [&["install"], flags].concat();
+        let out = f
+            .hooked_args_cmd(&project, PRIVATE, &[], &args)
+            .output()
+            .unwrap();
+        assert_ok(&out, label);
+        wait_for_git_records(&f.store, records);
+        records
+    };
+    let mut records = 2;
+    if active_npm_supports_modern_linked_layout() {
+        let linked = &["--ignore-scripts", "--install-strategy=linked"];
+        records = record("linked-first", linked, records + 2);
+        assert_warm("linked", linked);
     }
 
     let mut without_hosted: serde_json::Value = serde_json::from_str(all).unwrap();
@@ -110,6 +122,7 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
     }
 
     if npm_major_version().unwrap_or(0) < 12 {
+        record("scripts-first", &[], records + 2);
         let scripts = install_both(&f, "scripts", &[all], PRIVATE, &[]);
         let log = &scripts.log;
         assert!(

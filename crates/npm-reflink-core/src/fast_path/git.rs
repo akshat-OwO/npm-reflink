@@ -139,7 +139,8 @@ pub(crate) fn resolve_git_nodes(
                             location: node.path.clone(),
                             name: node.name.clone(),
                             resolved: resolved.clone(),
-                            has_integrity: integrity.as_deref().is_some_and(|i| !i.is_empty()),
+                            has_integrity: !plan.is_linked()
+                                && integrity.as_deref().is_some_and(|i| !i.is_empty()),
                             root_dependency: *root_dependency,
                         }),
                         _ => None,
