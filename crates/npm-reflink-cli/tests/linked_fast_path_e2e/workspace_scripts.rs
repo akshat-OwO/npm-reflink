@@ -217,6 +217,7 @@ fn linked_store_linked_workspace_scripts_match_vanilla() {
             "name": "linked-workspace-scripts",
             "version": "1.0.0",
             "workspaces": ["packages/*"],
+            "scripts": { "dependencies": SCRIPT_ENV_LOGGER },
             "dependencies": { "ws-scripted": "*", "ws-scripted-user": "^1.0.0" }
         }),
     );
