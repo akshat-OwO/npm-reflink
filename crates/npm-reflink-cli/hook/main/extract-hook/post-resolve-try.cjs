@@ -212,6 +212,13 @@ async function tryPostResolve(x, r, arb, options) {
     installedInBundles,
     result,
   });
+  const fetchedBundled = postResolveFetchedBundled(bundlers.loaded, result);
+  const manifestsReplaced =
+    fetchedBundled.length > 0 &&
+    postResolveUseInstalledManifests(
+      fetchedBundled,
+      cleanHiddenLockfilePackages(await readHiddenLockfile(fs, path, arb.path), arb.path, path),
+    );
   const bundlesRead =
     bundlers.loaded.length > 0 &&
     postResolveReadBundles({
@@ -235,6 +242,7 @@ async function tryPostResolve(x, r, arb, options) {
     gypMarked ||
     flagsChanged ||
     bundlesPruned ||
+    manifestsReplaced ||
     bundlesRead ||
     bundlesLoaded > 0;
   const usePackageLock =
