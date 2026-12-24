@@ -128,11 +128,19 @@ impl Store {
                 pause::point()?;
                 let key = (kind, record.integrity);
                 self.turn_to(&key)?;
-                if self.has_entry(&key) {
+                if self.has_entry(&key) && !self.has_filed_record_of_the_files(&key) {
                     self.write_record_checked_at(&record, kind, UNIX_EPOCH)?;
                 }
             }
             fs::remove_file(&filing)?;
+        }
+    }
+
+    fn has_filed_record_of_the_files(&self, (kind, integrity): &EntryKey) -> bool {
+        match self.entry_record(integrity, *kind) {
+            RecordState::Valid(filed) => scan_tree(&self.entry_path_of(integrity, *kind))
+                .is_ok_and(|found| filed.has_the_mtimes_of(&found)),
+            RecordState::Absent | RecordState::Unreadable => false,
         }
     }
 
