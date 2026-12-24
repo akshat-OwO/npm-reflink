@@ -176,7 +176,9 @@ const skipped = { package: { _from: 'x', os: ['nowhere'] } };
 const present = { package: {} };
 const resolves = (to) => ({ edgesOut: new Map([['@s/other', { to }]]) });
 const downloads = { [at('user')]: resolves(downloaded), [at('@s/other')]: present };
-const check = (user, { installed = {}, legacyPeerDeps = false, resolved: to = downloads }) => {
+const check = (user, options) => {
+  const { installed = {}, resolved: to = downloads } = options;
+  const { legacyPeerDeps = false, npmVersion = '10.9.11' } = options;
   const entries = {
     [bundler]: { version: '1.0.0', resolved, bundleDependencies: ['user'] },
     [at('user')]: user,
@@ -190,12 +192,14 @@ const check = (user, { installed = {}, legacyPeerDeps = false, resolved: to = do
       tree: { inventory: new Map(Object.entries(to)) },
       installed: JSON.parse(JSON.stringify(entries)),
       isDownloaded: (node) => node !== skipped,
-      ...{ legacyPeerDeps, npa, semver },
+      ...{ legacyPeerDeps, npmVersion, npa, semver },
     },
   );
 };
 for (const [what, user, expected, options = {}] of [
   ['another major', needs('^2.0.0'), rejected],
+  ['the last npm that moves packages', needs('2.x'), rejected, { npmVersion: '11.6.1' }],
+  ['the first npm that keeps them', needs('2.x'), null, { npmVersion: '11.6.2' }],
   ['optional', needs('2.x', 'optionalDependencies'), rejected],
   ['peer', needs('2.x', 'peerDependencies'), rejected],
   ['peer that npm ignores', needs('2.x', 'peerDependencies'), null, { legacyPeerDeps: true }],

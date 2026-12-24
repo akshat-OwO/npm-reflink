@@ -49,7 +49,10 @@ function postResolveFitsRange(version, name, spec, { npa, semver }) {
 }
 
 function postResolveRejectedInBundle({ loaded }, context) {
-  const { tree, installed, isDownloaded, legacyPeerDeps, npa, semver } = context;
+  const { tree, installed, isDownloaded, legacyPeerDeps, npmVersion, npa, semver } = context;
+  if (!semver.lt(npmVersion, '11.6.2')) {
+    return null;
+  }
   const bundlers = loaded.map(postResolveLocation).filter((bundler) => installed[bundler]);
   const folders = bundlers.map((bundler) => `${bundler}/node_modules/`);
   const isShipped = (entry) => Boolean(entry) && !entry.link && !entry.resolved && !entry.integrity;

@@ -7,6 +7,7 @@ async function tryPostResolve(x, r, arb, options) {
     resolveLookups,
     resolveInflight,
     npmDir,
+    npmVersion,
     arboristLib,
   } = x;
   if (r.postResolveTried) {
@@ -63,6 +64,7 @@ async function tryPostResolve(x, r, arb, options) {
         installed,
         isDownloaded: (node) => !packagesNotDownloaded(tree, platform).has(node),
         legacyPeerDeps: Boolean(arb.legacyPeerDeps),
+        npmVersion,
         npa: load('npm-package-arg'),
         semver: load('semver'),
       });
