@@ -8,7 +8,7 @@ use std::{
 };
 
 use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadow};
-use missing::missing_from_bundles;
+use missing::{downloaded_again, missing_from_bundles};
 use serde_json::Value;
 
 use crate::{
@@ -162,6 +162,11 @@ pub(crate) fn synthesize_omitted_bundles(
             return fallback(format!(
                 "npm would prune `{shadow}`, which the bundled packages of `{}` shadow",
                 first.bundler
+            ));
+        }
+        if let Some(again) = downloaded_again(aug_packages, &synth, plan.legacy_peer_deps) {
+            return fallback(format!(
+                "npm doesn't count `{again}` as bundled and downloads it with a bundle of its own"
             ));
         }
         let missing = missing_from_bundles(
