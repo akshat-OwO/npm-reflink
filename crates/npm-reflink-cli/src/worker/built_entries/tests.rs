@@ -504,4 +504,16 @@ fn an_older_entry_whose_command_is_not_executable_misses() {
         request["linkedBins"] = linked_bins;
         assert_eq!(fixture.answer(&request), outcome, "{request}");
     }
+
+    let linked = Fixture::new(Layout::Hoisted);
+    let built = linked.project("built");
+    link(
+        &built.dependency.join("bin/tool"),
+        &built.package.join("bin/run"),
+    );
+    assert_eq!(linked.save(&built, true), "saved");
+    let project = linked.project("linked");
+    let mut request = linked.request("build-extract", &project, true);
+    request["linkedBins"] = json!(["bin/run"]);
+    assert_eq!(linked.answer(&request), "hit", "a command that is a link");
 }

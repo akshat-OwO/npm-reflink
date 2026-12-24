@@ -121,12 +121,6 @@ pub fn extract_built(
     } else {
         entry
     };
-    if linked_bins
-        .iter()
-        .any(|bin| lacks_execute_bit(&entry.path().join(bin)))
-    {
-        return Ok(BuildExtractOutcome::CommandNotExecutable);
-    }
     let _ = store.touch(&entry);
     store.note_used([&entry]);
 
@@ -146,6 +140,18 @@ pub fn extract_built(
         }
         None => None,
     };
+    let source_of = |bin: &String| {
+        links
+            .as_ref()
+            .and_then(|links| links.source(Path::new(bin)))
+            .map_or_else(|| entry.path().join(bin), Path::to_path_buf)
+    };
+    if linked_bins
+        .iter()
+        .any(|bin| lacks_execute_bit(&source_of(bin)))
+    {
+        return Ok(BuildExtractOutcome::CommandNotExecutable);
+    }
 
     if fs::symlink_metadata(staging).is_ok() {
         return Err(BuildCacheError::Io {
