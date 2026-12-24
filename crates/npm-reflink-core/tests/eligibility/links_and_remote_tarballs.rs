@@ -412,7 +412,7 @@ fn a_bundled_link_to_a_skipped_package_goes_to_npm_that_loses_the_package() {
 }
 
 #[test]
-fn npm_before_11_3_does_not_list_the_package_a_skipped_one_links_to() {
+fn only_npm_11_3_to_11_6_1_lists_the_package_a_skipped_one_links_to() {
     let dir = TempDir::new().unwrap();
     let root = json!({
         "name": "root", "version": "1.0.0",
@@ -452,6 +452,8 @@ fn npm_before_11_3_does_not_list_the_package_a_skipped_one_links_to() {
         ("11.2.0", &installed[..1]),
         ("11.3.0", &installed[..]),
         ("11.6.1", &installed[..]),
+        ("11.6.2", &installed[..1]),
+        ("12.2.3", &installed[..1]),
     ] {
         let decision = eval_with_npm(dir.path(), npm, &["ci"]);
         let planned = planned_paths(&decision);

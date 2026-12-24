@@ -182,25 +182,29 @@ pub(super) fn packages_inside<'a>(
         .take_while(move |(inside, _)| inside.starts_with(folder.as_str()))
 }
 
-pub(super) fn taken_out_with_skipped<'a>(
-    packages: &'a Packages<'a>,
-    skipped: &BTreeSet<&'a str>,
+pub(super) fn taken_out_with_skipped(
+    packages: &Packages<'_>,
+    skipped: &BTreeSet<&str>,
     config: &NpmConfig,
-) -> BTreeSet<&'a str> {
+) -> BTreeMap<String, Option<String>> {
+    if config.marks_skipped_packages() {
+        return BTreeMap::new();
+    }
     let link_target = |loc: &&str| {
         let link = packages.get(*loc).filter(|entry| entry.link)?;
         resolve_link_target(packages, link).filter(|target| is_inside_node_modules(target))
     };
     let targets: BTreeSet<&str> = skipped.iter().filter_map(link_target).collect();
-    if targets.is_empty() || config.lists_skipped_packages() {
-        return BTreeSet::new();
-    }
     targets
         .into_iter()
         .flat_map(|target| {
-            let inside = packages_inside(packages, target).map(|(loc, _)| loc);
-            std::iter::once(target).chain(inside)
+            packages
+                .get_key_value(target)
+                .map(|(loc, entry)| (loc.as_ref(), entry))
+                .into_iter()
+                .chain(packages_inside(packages, target))
         })
+        .map(|(loc, entry)| (loc.to_owned(), entry.name.as_deref().map(str::to_owned)))
         .collect()
 }
 

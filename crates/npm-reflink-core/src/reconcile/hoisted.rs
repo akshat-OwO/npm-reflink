@@ -5,9 +5,9 @@ use std::{
 };
 
 use super::{
-    TreeTrust, bins_in_place, check_plan_supported, installed_packages, is_unchanged,
-    is_unchanged_left_out, npm_rereads_the_same_tree, read_hidden_lockfile, touches_bundle,
-    tree_trust,
+    TreeTrust, add_unlisted_in_tree, bins_in_place, check_plan_supported, installed_packages,
+    is_unchanged, is_unchanged_left_out, npm_rereads_the_same_tree, read_hidden_lockfile,
+    touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -96,7 +96,9 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     }
 
     let (raw, deadline) = read_hidden_lockfile(cwd)?;
-    let old = &installed_packages(&raw)?;
+    let mut old = installed_packages(&raw)?;
+    let unlisted_in_tree = add_unlisted_in_tree(cwd, plan, &mut old);
+    let old = &old;
     let desired: BTreeMap<&str, &PlannedNode> = plan
         .nodes
         .iter()
@@ -247,12 +249,15 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         return Err("nothing to change, but the tree isn't up to date".to_owned());
     }
     match tree_trust(cwd, old, deadline) {
-        TreeTrust::Trusted => Ok(delta),
-        TreeTrust::NewerLinkedFolder if npm_rereads_the_same_tree(cwd, old, plan) => Ok(delta),
+        TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
+        TreeTrust::Trusted if !unlisted_in_tree => Ok(delta),
+        _ if npm_rereads_the_same_tree(cwd, old, plan) => Ok(delta),
+        TreeTrust::Trusted => {
+            Err("the Hidden Lockfile doesn't list every package, and an installed package differs from it".to_owned())
+        }
         TreeTrust::NewerLinkedFolder => {
             Err("a workspace folder is newer than the Hidden Lockfile, and an installed package differs from it".to_owned())
         }
-        TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
     }
 }
 

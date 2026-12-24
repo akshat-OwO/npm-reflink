@@ -296,7 +296,7 @@ pub(crate) fn publish_in_place(
     let added = delta
         .added
         .iter()
-        .filter(|loc| !full.unlisted.contains(*loc))
+        .filter(|loc| !full.unlisted.contains(loc))
         .count();
     let mut result =
         FastPathResult::done(&full, added, elapsed, Vec::new(), Vec::new(), Vec::new());

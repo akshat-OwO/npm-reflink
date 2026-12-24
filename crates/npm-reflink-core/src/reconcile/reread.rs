@@ -68,11 +68,11 @@ fn saved_lockfiles_describe_kept_packages(cwd: &Path, hidden: &Packages<'_>, pla
 }
 
 #[derive(Deserialize)]
-struct Installed<'a> {
+pub(super) struct Installed<'a> {
     #[serde(borrow)]
-    name: Option<Cow<'a, str>>,
+    pub(super) name: Option<Cow<'a, str>>,
     #[serde(borrow)]
-    version: Option<Cow<'a, str>>,
+    pub(super) version: Option<Cow<'a, str>>,
 }
 
 fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {
@@ -96,7 +96,7 @@ fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> b
         })
 }
 
-fn same_version(installed: Option<&str>, locked: Option<&str>) -> bool {
+pub(super) fn same_version(installed: Option<&str>, locked: Option<&str>) -> bool {
     installed == locked
         || installed
             .and_then(normalize_semver)

@@ -10,7 +10,7 @@ use crate::{
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
-    reconcile::npm_rereads_the_same_tree,
+    reconcile::{add_unlisted_in_tree, npm_rereads_the_same_tree},
 };
 
 pub(super) fn is_hoisted_tree_up_to_date(
@@ -50,12 +50,16 @@ pub(super) fn is_hoisted_tree_up_to_date(
     let Ok(raw_hidden) = fs::read_to_string(&hidden_path) else {
         return false;
     };
-    let Ok(hidden) = Lockfile::parse(&raw_hidden) else {
+    let Ok(mut hidden) = Lockfile::parse(&raw_hidden) else {
         return false;
     };
     if hidden.lockfile_version != Some(3) {
         return false;
     }
+    let unlisted_in_tree = hidden
+        .packages
+        .as_mut()
+        .is_some_and(|packages| add_unlisted_in_tree(cwd, plan, packages));
     let Some(hidden_pkgs) = hidden.packages.as_ref() else {
         return false;
     };
@@ -295,16 +299,17 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
-    if (newer_workspace || listed_skips.npm_rereads_the_tree())
+    let rereads_tree = newer_workspace || unlisted_in_tree;
+    if (rereads_tree || listed_skips.npm_rereads_the_tree())
         && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan)
     {
         return false;
     }
-    let Some(skip_entries) = listed_skips.after_install(plan, newer_workspace) else {
+    let Some(skip_entries) = listed_skips.after_install(plan, rereads_tree) else {
         return false;
     };
-    let counted_as_added = listed_skips.counted_as_added(plan, newer_workspace);
-    let (counted_as_changed, bin_dirs) = listed_skips.changed(newer_workspace);
+    let counted_as_added = listed_skips.counted_as_added(plan, rereads_tree);
+    let (counted_as_changed, bin_dirs) = listed_skips.changed(rereads_tree);
 
     *tree = NoopTree {
         entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
@@ -313,7 +318,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
         counted_as_added,
         counted_as_changed,
         bin_dirs,
-        reread_at: newer_workspace.then_some(checked_at),
+        reread_at: rereads_tree.then_some(checked_at),
     };
     true
 }

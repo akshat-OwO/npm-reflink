@@ -59,6 +59,18 @@ pub struct LeftOutPackage {
     pub bins: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnlistedPackages {
+    pub(crate) inside_omitted: BTreeSet<String>,
+    pub(crate) linked_from_skipped: BTreeMap<String, Option<String>>,
+}
+
+impl UnlistedPackages {
+    pub(crate) fn contains(&self, loc: &str) -> bool {
+        self.inside_omitted.contains(loc) || self.linked_from_skipped.contains_key(loc)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub command: InstallCommand,
@@ -102,7 +114,7 @@ pub struct Plan {
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
     #[serde(skip)]
-    pub(crate) unlisted: BTreeSet<String>,
+    pub(crate) unlisted: UnlistedPackages,
     #[serde(skip)]
     pub skipped_parent_dirs: BTreeSet<String>,
     #[serde(skip)]

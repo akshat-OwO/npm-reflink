@@ -69,7 +69,8 @@ pub use plan::{
     PlannedNodeKind, PrefetchSpec, RegistryManifest,
 };
 pub(crate) use plan::{
-    EntryTexts, LockfileSaveReason, WorkspaceLinkBins, normalizes_bin_on_materialize,
+    EntryTexts, LockfileSaveReason, UnlistedPackages, WorkspaceLinkBins,
+    normalizes_bin_on_materialize,
 };
 pub use platform::Platform;
 use platform::*;

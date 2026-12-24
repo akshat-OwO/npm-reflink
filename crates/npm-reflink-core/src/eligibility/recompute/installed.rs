@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     eligibility::evaluate::Packages, hidden_lockfile::HIDDEN_LOCKFILE_REL, ideal_tree::FlagGraph,
+    reconcile::add_unlisted_in_tree,
 };
 
 static NONE_REPLACED: BTreeSet<&str> = BTreeSet::new();
@@ -64,7 +65,10 @@ impl Plan {
         let replaced = updated_in_place.unwrap_or(&NONE_REPLACED);
         let hidden_raw =
             fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).map_err(|err| err.to_string())?;
-        let hidden = Lockfile::parse(&hidden_raw).map_err(|err| err.to_string())?;
+        let mut hidden = Lockfile::parse(&hidden_raw).map_err(|err| err.to_string())?;
+        if let Some(installed) = &mut hidden.packages {
+            add_unlisted_in_tree(cwd, self, installed);
+        }
         let lockfile = Lockfile::parse(lockfile_raw).map_err(|err| err.to_string())?;
         let Some(installed) = &hidden.packages else {
             return Ok(());

@@ -213,13 +213,14 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         omitted,
-        unlisted: omission
-            .unlisted
-            .iter()
-            .copied()
-            .chain(taken_out_with_skipped(packages, &inert, config))
-            .map(str::to_owned)
-            .collect(),
+        unlisted: UnlistedPackages {
+            inside_omitted: omission
+                .unlisted
+                .iter()
+                .map(|loc| (*loc).to_owned())
+                .collect(),
+            linked_from_skipped: taken_out_with_skipped(packages, &inert, config),
+        },
         skipped_parent_dirs,
         missing_from_bundles: std::mem::take(&mut unpack_skips.missing_from_bundles),
         skipped_bundlers,

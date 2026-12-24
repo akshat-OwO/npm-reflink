@@ -119,6 +119,106 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
 }
 
 #[cfg(unix)]
+#[test]
+fn an_update_keeps_the_package_a_skipped_one_links_to_although_npm_does_not_list_it() {
+    const LOOPED: &str = "node_modules/looped";
+    const INSIDE: &str = "node_modules/looped/node_modules/inside";
+    let entry = |name: &str, fields: serde_json::Value| {
+        let mut entry = json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": format!("sha512-{}==", "A".repeat(86)),
+        });
+        let fields = fields.as_object().unwrap().clone();
+        entry.as_object_mut().unwrap().extend(fields);
+        entry
+    };
+    let mut packages = json!({
+        "node_modules/kept": entry("kept", json!({"dependencies": {"looped": "1.0.0"}})),
+        (LOOPED): entry("looped", json!({
+            "dependencies": {"inside": "1.0.0"},
+            "optionalDependencies": {"skipped": "1.0.0"},
+        })),
+        (INSIDE): entry("inside", json!({})),
+        "node_modules/looped/node_modules/skipped": entry("skipped", json!({
+            "optional": true, "os": ["win32"], "dependencies": {"looped": "1.0.0"},
+        })),
+        "node_modules/looped/node_modules/skipped/node_modules/looped":
+            {"resolved": LOOPED, "link": true},
+    });
+    let listed = json!({"node_modules/kept": packages["node_modules/kept"]});
+    let lockfile = |packages: &serde_json::Value| {
+        json!({
+            "name": "demo", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": packages,
+        })
+        .to_string()
+    };
+
+    for (label, adds, inside, accepted) in [
+        ("nothing changes", false, "1.0.0", true),
+        ("a package is added", true, "1.0.0", true),
+        ("another version is installed", false, "0.9.0", false),
+    ] {
+        let mut root = json!({
+            "name": "demo", "version": "1.0.0", "dependencies": {"kept": "1.0.0"},
+        });
+        if adds {
+            root["dependencies"]["new"] = json!("1.0.0");
+            packages["node_modules/new"] = entry("new", json!({}));
+        } else {
+            packages.as_object_mut().unwrap().remove("node_modules/new");
+        }
+        packages[""] = root.clone();
+        let lock_raw = lockfile(&packages);
+        let root_raw = root.to_string();
+        let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
+            root_format: Default::default(),
+            root: crate::lockfile::Manifest::parse(&root_raw)
+                .unwrap()
+                .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let config = NpmConfig::new(Platform::new("linux", "x64", None::<String>))
+            .with_npm_version("12.2.3");
+        let lock = Lockfile::parse(&lock_raw).unwrap();
+        let Eligibility::Eligible(plan) =
+            Eligibility::evaluate("install", &[], &config, &lock, &manifests)
+        else {
+            panic!("{label}: expected eligible");
+        };
+
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
+        for (loc, name, version) in [
+            ("node_modules/kept", "kept", "1.0.0"),
+            (LOOPED, "looped", "1.0.0"),
+            (INSIDE, "inside", inside),
+        ] {
+            fs::create_dir_all(tmp.path().join(loc)).unwrap();
+            let manifest = json!({"name": name, "version": version}).to_string();
+            fs::write(tmp.path().join(loc).join("package.json"), manifest).unwrap();
+        }
+        fs::write(tmp.path().join("package-lock.json"), &lock_raw).unwrap();
+        fs::write(tmp.path().join(HIDDEN_LOCKFILE_REL), lockfile(&listed)).unwrap();
+
+        let up_to_date = is_tree_up_to_date(tmp.path(), &plan, &manifests);
+        assert_eq!(up_to_date, accepted && !adds, "{label}");
+        if !up_to_date {
+            let update = crate::reconcile::plan_reconcile(tmp.path(), &plan);
+            assert_eq!(update.is_ok(), accepted, "{label}: {update:?}");
+            if let Ok(update) = update {
+                assert!(update.added.iter().eq(["node_modules/new"]), "{update:?}");
+                assert!(
+                    update.changed.is_empty() && update.removed.is_empty(),
+                    "{update:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 struct ListedSkip {
     label: &'static str,
     npm: &'static str,

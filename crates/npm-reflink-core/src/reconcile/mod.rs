@@ -5,6 +5,7 @@ mod reread;
 #[cfg(test)]
 mod tests;
 mod unchanged;
+mod unlisted;
 
 use self::{
     hidden_lockfile_trust::{
@@ -19,4 +20,5 @@ pub use self::{
 pub(crate) use self::{
     reread::npm_rereads_the_same_tree,
     unchanged::{is_same_left_out, is_unchanged_left_out, left_out_links_exist, unchanged_in_tree},
+    unlisted::add_unlisted_in_tree,
 };
