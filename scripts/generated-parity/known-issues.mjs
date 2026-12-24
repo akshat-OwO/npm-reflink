@@ -172,7 +172,7 @@ const withoutAudit = (text) =>
     .replace(/^(.*?),(?: and)? audited \d+ packages? in /m, (_, counts) => `${counts.replace(/, (?=\w+ \d+ packages?$)/, ', and ')} in `)
     .replace(/\nfound 0 vulnerabilities\n/, '');
 
-const ADDED = /^added (\d+) packages?(?:, )?/m;
+const ADDED = /^(?:up to date|added (\d+) packages?)(?:, (?:and )?)?/m;
 
 /** How many more packages npm-reflink says it added, or 0 when anything else differs. */
 function moreAdded(npm, ours) {
@@ -209,32 +209,42 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
-    // flags. npm writes the ones it also saves in package-lock.json.
+    // When nothing has to be installed, the Hidden Lockfile keeps its old flags. npm writes the ones it
+    // also saves in package-lock.json. If npm didn't resolve the tree, only a package that is or was a dev
+    // dependency may keep them, and only in a project without bundled packages.
     known: 'old flags in the Hidden Lockfile',
     docs: ACCEPTED,
-    explains({ found, plain, path }) {
-      if (path.status !== 'noop' || !path.reason) return [];
+    explains({ found, plain, path, run }) {
+      if (path.status !== 'noop') return [];
       const packages = lockedPackages(plain);
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer|extraneous)"\]$/.exec(at) ?? [];
-          if (!field || !packages[location] || (field === 'extraneous' && packages[location].extraneous)) return false;
+      const hasBundle = Object.keys(packages).some((at) => isBundled(packages, at) && isInstalled(plain, at));
+      if (!path.reason && (run[0] !== 'install' || hasBundle)) return [];
+      const flags = entriesOf(found, 'hidden-lockfile').flatMap(([key, { at, text }]) => {
+        const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer|extraneous)"\]$/.exec(at) ?? [];
+        return field ? [{ key, location, field, text }] : [];
+      });
+      const changesDev = new Set(flags.filter(({ field }) => field === 'dev').map(({ location }) => location));
+      return flags
+        .filter(({ location, field, text }) => {
+          if (!packages[location] || (field === 'extraneous' && packages[location].extraneous)) return false;
+          if (!path.reason && (!['dev', 'devOptional'].includes(field) || !changesDev.has(location))) return false;
           return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
-        }),
-      );
+        })
+        .map(({ key }) => key);
     },
   },
   {
-    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
+    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`, and get the
+    // flags npm leaves out next to it.
     known: 271,
     explains({ found, plain, path }) {
       if (!path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(
         entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["extraneous"\]$/.exec(at)?.[1];
-          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(extraneous|dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
+          if (packages[location]?.inBundle !== true) return false;
+          return field === 'extraneous' ? text.endsWith(': true -> (absent)') : packages[location].extraneous && text.endsWith(': (absent) -> true');
         }),
       );
     },
@@ -535,6 +545,7 @@ export const RULES = [
   {
     // With `linked`, npm also counts a package it didn't add, below a skipped optional one.
     known: 'added count with linked',
+    docs: ACCEPTED,
     explains({ found, plain, reflink, path, workDir, testCase }) {
       if (path.status !== 'done-after-resolve' || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
       return moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir)) < 0 ? keysOf(entriesOf(found, 'stdout')) : [];

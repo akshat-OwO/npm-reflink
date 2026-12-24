@@ -1,5 +1,6 @@
 mod bundled;
 mod installed;
+mod installed_plan;
 mod recalculation;
 #[cfg(test)]
 mod tests;
@@ -30,8 +31,11 @@ pub(crate) struct RecomputedFields {
     pub(crate) root_name: Option<String>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
+    pub(crate) skipped_change_flags: bool,
+    pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
+    pub(crate) changed_outside_bundles: BTreeMap<String, DepFlags>,
     pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
 }
 
@@ -110,6 +114,14 @@ impl RecomputedFields {
     }
 
     pub(crate) fn add_bundled(&mut self, replanned: Self) {
+        self.changed_by_loading.retain(|loc, before| {
+            self.flags.remove(loc);
+            let still_changes = replanned.changed_by_loading.contains_key(loc);
+            if !still_changes {
+                self.flags.insert(loc.clone(), before.written());
+            }
+            still_changes
+        });
         self.flags.extend(replanned.flags);
         self.normalized.extend(replanned.normalized);
         self.drops_libc |= replanned.drops_libc;
@@ -117,6 +129,26 @@ impl RecomputedFields {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.root_name.is_none() && self.locations().next().is_none()
+    }
+
+    fn only_repeats(&self, nodes: &[PlannedNode], recorded: &BTreeMap<String, DepFlags>) -> bool {
+        let is_repeated =
+            |loc: &str, flags: DepFlags| recorded.get(loc).is_none_or(|old| flags.saves_like(*old));
+        self.root_name.is_none()
+            && !self.drops_libc
+            && self.normalized.is_empty()
+            && self.read_from_disk.is_empty()
+            && self.gyp.is_empty()
+            && self.undepended.is_empty()
+            && self.installed_tarballs.is_empty()
+            && self
+                .flags
+                .iter()
+                .all(|(loc, flags)| is_repeated(loc, *flags))
+            && nodes.iter().all(|node| {
+                self.flags.contains_key(&node.path)
+                    || is_repeated(&node.path, DepFlags::of_planned(node))
+            })
     }
 
     fn locations(&self) -> impl Iterator<Item = &str> {

@@ -100,3 +100,22 @@ function postResolveDropShadowed(bundlers, result) {
   }
   return dropped.length > 0;
 }
+
+function postResolveFetchedBundled(bundlers, result) {
+  const placed = postResolvePlaced(result);
+  return bundlers
+    .flatMap(postResolveBundledNodes)
+    .filter((node) => postResolveIsNew(node) && !placed.has(postResolveLocation(node)));
+}
+
+function postResolveUseInstalledManifests(fetched, installed) {
+  let changed = false;
+  for (const node of fetched) {
+    const entry = installed && installed[postResolveLocation(node)];
+    if (entry && !entry.link) {
+      node.package = { name: node.name, ...entry };
+      changed = true;
+    }
+  }
+  return changed;
+}

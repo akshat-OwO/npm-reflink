@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -84,6 +85,16 @@ pub trait PackageMaterializer: Send + Sync {
     }
 
     fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()>;
+
+    fn copy_for_ingestion_emptying(
+        &self,
+        src: &Path,
+        dst: &Path,
+        may_be_empty: &BTreeSet<PathBuf>,
+    ) -> io::Result<()> {
+        let _ = may_be_empty;
+        self.copy_for_ingestion(src, dst)
+    }
 
     fn create_staging(&self, target: &Path) -> io::Result<PathBuf>;
 

@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use shared_builds::*;
 
 #[cfg(test)]
+#[cfg(debug_assertions)]
+mod background_saves;
+#[cfg(test)]
 mod config_keys;
 #[cfg(test)]
 mod env;
@@ -31,6 +34,8 @@ mod env;
 mod fast_path_builds;
 #[cfg(test)]
 mod linked;
+#[cfg(test)]
+mod linked_files;
 #[cfg(test)]
 mod npm_path;
 #[cfg(test)]

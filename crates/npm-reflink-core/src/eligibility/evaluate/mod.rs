@@ -160,7 +160,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             effective.legacy_peer_deps,
         )
     };
-    let recalculation = FlagRecalculation::new(cmd, config, &root_differs);
+    let recalculation = FlagRecalculation::new(cmd, config, &root_differs, &workspace_paths);
 
     let all_packages = packages;
     let PrunedView {
@@ -398,17 +398,21 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
-    let loads_bundles = effective.install_strategy != InstallStrategy::Linked
-        && !context.bundles.dep_bundler_of.is_empty();
+    let has_bundlers = !context.bundles.dep_bundler_of.is_empty()
+        || packages
+            .values()
+            .any(LockfilePackage::has_bundle_dependencies);
+    let loads_bundles = effective.install_strategy != InstallStrategy::Linked && has_bundlers;
     let bundled = loads_bundles.then_some(&nodes[..]);
+    let forgets = loads_bundles && forgets_skipped(config, &skip_inputs, &inert, &skipped_bundlers);
+    let forgotten = forgets.then_some(&skipped_bundlers);
     let mut recomputed = RecomputedFields::new(
         recorded_packages,
         recomputed_flags,
-        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation),
+        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgotten),
         config,
     )
     .without(&optional_peers);
-    recomputed.forgets_skipped = loads_bundles && forgets_skipped(config, &skip_inputs, &inert);
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }

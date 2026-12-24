@@ -88,22 +88,28 @@ It adds the tarball npm packed and extracted for a Git dependency to the Package
 
 ### `build-extract`
 
-`{"id":8,"op":"build-extract","key":{…},"dest":"/abs","umask":0}` → `{"id":8,"ok":true,"hit":true}` or `{"id":8,"ok":true,"hit":false,"reason":"not-recorded"}`.
+`{"id":8,"op":"build-extract","key":{…},"dest":"/abs","dependencies":[{"name":"a","dir":"/abs","integrity":"sha512-…"}],"umask":0}` → `{"id":8,"ok":true,"hit":true}` or `{"id":8,"ok":true,"hit":false,"reason":"not-recorded"}`.
 
 It replaces the package folder `dest` with the Built Store Entry for `key`, keeping `dest/node_modules`. `key` is a `BuildKeyInputs` (`npm_reflink_core::build_cache`, camelCase fields).
 
 - It stages beside `dest`, in `.npm-reflink-stage.npm-reflink-tmp-<pid>-b<id>-<name of dest>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. If npm dies too, the next install removes the folder. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
 - Before it renames anything, it writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`: the identities of `dest` and of the staging directory. Only then does it write the final response. A rename keeps a directory's identity, so after the swap `dest` has the staging identity. That is how the hook tells this request's restore apart from another install's tree at `dest`.
 - If writing the `staged` line fails, the request fails before it changes `dest`.
+- `dependencies` lists the installed direct dependencies that run no scripts. For a bundled one, `integrity` is the bundler's and `bundlePath` is the folder inside the bundler's tarball. `bins` lists the bin targets that npm links. When the entry records a hardlink to a file of one of them, the restored file is linked to that dependency's file again. If the file is missing, or its size or execute bit differs, it answers `"reason":"no-link-target"` before it changes `dest`.
+- An entry saved by v0.6.0 or earlier has no such record. On its first use the worker compares it with the dependencies. If the entry holds a copy of one of their files that the package didn't publish, a hardlink was lost, and the answer is `"reason":"lost-link"`, and an empty note under a third key keeps that answer. Otherwise it is saved again under the new key, with hardlinks to the same files. So each entry is compared once.
 - On a platform without stable identities, it touches nothing and answers `"reason":"no-identity"`.
 
 ### `build-ingest`
 
-`{"id":9,"op":"build-ingest","key":{…},"src":"/abs","nodeModules":["a"],"umask":0}` → `{"id":9,"ok":true,"saved":"saved"}`, `"present"`, or `"skipped"` with a `"reason"`.
+`{"id":9,"op":"build-ingest","key":{…},"src":"/abs","nodeModules":["a"],"dependencies":[…],"umask":0}` → `{"id":9,"ok":true,"saved":"saved"}`, `"present"`, or `"skipped"` with a `"reason"`.
 
 It saves the package folder `src`, after its install scripts ran, as the Built Store Entry for `key`. `nodeModules` is an optional list of strings.
 
-`build-*` requests validate `key` before they touch the store. `build-extract` writes nothing without a Built Store Entry, and `build-ingest` checks `src` before it creates the store's key secret, so a skipped request writes nothing either.
+Once it has copied `src` into the store's staging folder, it writes `{"id":9,"projectIsRead":true}`. From then on it needs nothing from the project: it records and publishes the copy. The hook waits for this line before something can change the package: the scripts of workspaces and of the project, the removal of a failed optional dependency, and npm undoing a failed install. It waits for the answer before npm exits, because a container or CI job that ends with npm would kill the worker and lose the build. If the worker dies after the line, a staging folder is left, which `gc` removes. The entry's contents are hashed by its first [Entry Check](adr/0012-check-store-entries-against-a-record.md#why-saving-a-build-doesnt-hash), which the save owes.
+
+With `dependencies`, a file of `src` that is the same file (device and inode) as a file of a dependency is an empty file in the entry. Its path, the dependency, the path there, the size and the mode go into `node_modules/.npm-reflink-links.json` inside the entry. If the dependency's file has other contents than in its Store Entry, the build is skipped. It is also skipped when a dependency's files, by path and size, differ from its Store Entry, because a restore can't repeat that change. The one byte that npm removes from a Windows shebang line doesn't count. A build is also skipped when a file of a dependency gained or lost its execute bit. The dependency's `bins`, the targets npm links, have to be executable, because npm has made them so before a build is saved. Such an entry has another key than one saved without `dependencies`, so a release that doesn't know the record never finds it.
+
+`build-*` requests validate `key` before they touch the store. Without a Built Store Entry, `build-extract` writes only the store's key secret, if the store has none. It answers first and creates the secret while the script runs, because that waits for the disk and `build-ingest` needs it next. `build-ingest` checks `src` before it writes, so a skipped request writes nothing.
 
 ### `isolate-tree`
 
@@ -172,7 +178,7 @@ These environment variables exist for tests. Only debug builds read them. Releas
 | `NPM_REFLINK_TEST_SESSION_PUBLISH_DELAY_MS` | `fast-path --prefetch-session`, `fast-path --resolved-lockfile-stdin` | Once the hook let the run publish, sleeps before its first swap. |
 | `NPM_REFLINK_TEST_POST_RESOLVE_ASK_DELAY_MS` | `fast-path --resolved-lockfile-stdin` | Once the run staged its packages, sleeps before it asks the hook to publish. |
 | `NPM_REFLINK_TEST_FAULT` | every command | Injects faults at named steps. See [Fault points](#fault-points). |
-| `NPM_REFLINK_TEST_BUILD_EXTRACT_STALL` | `worker` (`build-extract`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped`. When the restore reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
+| `NPM_REFLINK_TEST_BUILD_STALL` | `worker` (`build-extract`, `build-ingest`) | `<step>[:<ms>]`, where `<step>` is `staged`, `nested-moved` or `swapped` for a restore, and `reading-project` or `project-read` for a save, before it reads the project and after its `projectIsRead` line. When the request reaches `<step>`, sleeps `ms` milliseconds, or 600,000 ms when `ms` is absent, which lets the hook's timeout kill the worker. |
 | `NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK` | `fast-path`, `worker` | When set, the process waits for its `check-entries` process, which then waits neither for npm nor for a quiet store. |
 | `NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS` | `check-entries` | How long the store must have been unused before the check starts, instead of 5,000 ms. With `0` it doesn't wait for npm either. |
 

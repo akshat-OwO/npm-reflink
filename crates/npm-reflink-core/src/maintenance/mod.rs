@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::{
     fs_ops::rename_managed,
+    git_cache::GIT_MEMO_DIR_NAME,
     packument_index::PACKUMENT_INDEX_DIR,
     store::{
         ENTRY_RECORD_EXTENSION, EntryKind, Integrity, LRU_TOUCH_INTERVAL, STAGING_PREFIX,

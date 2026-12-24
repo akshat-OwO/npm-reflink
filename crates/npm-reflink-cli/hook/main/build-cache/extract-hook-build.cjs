@@ -253,6 +253,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       : [];
   };
   const hasBins = (node) => binTargets(node.package).length > 0;
+  const linkedBins = (node) => (options.binLinks === false ? [] : binTargets(node.package));
 
   const candidates = [];
   for (const node of first) {
@@ -313,6 +314,18 @@ function planExtractHookBuild(arb, nodes, ctx) {
         config,
       },
       nodeModules,
+      dependencies: sub.direct
+        .filter(([, dep]) => !runs(dep))
+        .map(([name, dep]) => {
+          const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
+          return {
+            name,
+            dir: path.resolve(dep.path),
+            integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
+            bundlePath,
+            bins: linkedBins(dep),
+          };
+        }),
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: options.binLinks === false ? [] : bins,
@@ -324,6 +337,8 @@ function planExtractHookBuild(arb, nodes, ctx) {
 function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, linkDirs }) {
   const requests = buildCacheRequests(fs, worker, umask);
   const byDir = new Map(candidates.map((entry) => [entry.dir, entry]));
+  const isAtOrBelow = (inner, outer) => inner === outer || inner.startsWith(`${outer}${path.sep}`);
+  const isRemoved = (entry) => [...trash].some((removed) => isAtOrBelow(entry.dir, removed));
   const hitDirs = new Set();
   const ran = new Map();
   let saved = null;
@@ -366,7 +381,8 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
                 entry.events.every(
                   (event) => ran.has(entry.dir) && ran.get(entry.dir).has(event),
                 ) &&
-                !entry.graph.some((p) => trash.has(p)),
+                !entry.graph.some((p) => trash.has(p)) &&
+                !isRemoved(entry),
             )
             .map((entry) => requests.save(entry)),
         );
@@ -381,6 +397,12 @@ function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, l
         }
       }
     },
+    overlaps(paths) {
+      return [...paths].some((other) =>
+        candidates.some(({ dir }) => isAtOrBelow(other, dir) || isAtOrBelow(dir, other)),
+      );
+    },
+    published: requests.published,
     report: requests.report,
   };
 }

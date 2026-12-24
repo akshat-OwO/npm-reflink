@@ -4,6 +4,9 @@ const BUILD_KEY_VERSION: u32 = 2;
 
 const ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry\0";
 
+const LINKABLE_ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry with a link record\0";
+const LOST_LINK_DOMAIN: &[u8] = b"npm-reflink built store entry that lost a link\0";
+
 const BUILD_CONFIG_LAYERS: [&str; 7] = [
     "default", "builtin", "global", "user", "project", "env", "cli",
 ];
@@ -63,6 +66,18 @@ pub struct BuildPackageKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BuildDependency {
+    pub name: String,
+    pub location: String,
+    pub integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bins: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuildCandidate {
     pub location: String,
     pub key: BuildPackageKey,
@@ -70,6 +85,8 @@ pub struct BuildCandidate {
     pub node_modules: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<BuildDependency>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -85,6 +102,7 @@ pub struct BuildKeyInputs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedBuildKey {
+    package: Integrity,
     fields: BTreeMap<&'static str, Value>,
     private: Value,
 }
@@ -122,11 +140,19 @@ impl BuildKeyInputs {
             "resolved": self.package.resolved,
             "lockfileIntegrity": self.package.lockfile_integrity,
         });
-        Ok(PreparedBuildKey { fields, private })
+        Ok(PreparedBuildKey {
+            package: integrity,
+            fields,
+            private,
+        })
     }
 }
 
 impl PreparedBuildKey {
+    pub(super) fn package(&self) -> &Integrity {
+        &self.package
+    }
+
     pub fn render(&self, secret: &KeySecret) -> String {
         let mut fields = self.fields.clone();
         fields.insert(
@@ -137,8 +163,20 @@ impl PreparedBuildKey {
     }
 
     pub fn entry_integrity(&self, secret: &KeySecret) -> Integrity {
+        self.integrity_in(ENTRY_DOMAIN, secret)
+    }
+
+    pub fn linkable_entry_integrity(&self, secret: &KeySecret) -> Integrity {
+        self.integrity_in(LINKABLE_ENTRY_DOMAIN, secret)
+    }
+
+    pub fn lost_link_note_integrity(&self, secret: &KeySecret) -> Integrity {
+        self.integrity_in(LOST_LINK_DOMAIN, secret)
+    }
+
+    fn integrity_in(&self, domain: &[u8], secret: &KeySecret) -> Integrity {
         let mut hasher = Sha512::new();
-        hasher.update(ENTRY_DOMAIN);
+        hasher.update(domain);
         hasher.update(self.render(secret).as_bytes());
         Integrity::from_sha512_bytes(hasher.finalize().into())
     }
