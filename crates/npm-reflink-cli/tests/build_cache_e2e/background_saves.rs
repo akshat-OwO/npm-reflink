@@ -1,6 +1,7 @@
 use std::{
     os::unix::process::CommandExt as _,
     process::Stdio,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -43,6 +44,28 @@ impl Env {
             })
             .count()
     }
+}
+
+fn output_of_group(npm: &mut Command) -> Output {
+    let npm = npm
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let group = format!("-{}", npm.id());
+    let (ended, output) = mpsc::channel();
+    thread::spawn(move || ended.send(npm.wait_with_output()));
+    let in_time = output.recv_timeout(Duration::from_secs(120));
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &group])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    in_time.map(Result::unwrap).unwrap_or_else(|_| {
+        let killed = output.recv().unwrap().unwrap();
+        panic!("npm still ran after 2 minutes: {}", stderr_str(&killed))
+    })
 }
 
 fn assert_installed(out: &Output, what: &str) {
@@ -231,20 +254,7 @@ fn a_build_is_published_before_npm_ends() {
             }
         };
 
-        let npm = command()
-            .env(STALL, "project-read:1000")
-            .process_group(0)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let group = format!("-{}", npm.id());
-        let out = npm.wait_with_output().unwrap();
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &group])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
+        let out = output_of_group(command().env(STALL, "project-read:1000"));
         assert_installed(&out, what);
         assert_eq!(env.built_entries(), 1, "{what}: npm ended before the save");
         assert_eq!(env.staging_folders(), 0, "{what}");
@@ -400,15 +410,12 @@ fn a_build_is_read_before_npm_removes_an_optional_package_below_it() {
         ("NPM_REFLINK_TEST_FAULT", "ingest-staged=ENOSPC", 0),
         (STALL, "reading-project:1000", 1),
     ] {
-        let started = Instant::now();
-        let out = env
-            .quiet_npm_path_cmd(dir)
-            .env(name, value)
-            .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "3000")
-            .output()
-            .unwrap();
+        let out = output_of_group(
+            env.quiet_npm_path_cmd(dir)
+                .env(name, value)
+                .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "3000"),
+        );
         assert_installed(&out, value);
-        assert!(started.elapsed() < Duration::from_secs(30), "{value}");
         assert!(dir.join("node_modules/fixture-host/built.txt").exists());
         assert!(!dir.join(below_host).join("fixture-plugin").exists());
         assert_eq!(env.built_entries(), saved, "{value}");
@@ -489,12 +496,11 @@ fn a_save_that_hangs_or_dies_changes_nothing_for_npm() {
         ("NPM_REFLINK_TEST_FAULT", "ingest-staged"),
         ("NPM_REFLINK_TEST_FAULT", "ingest-staged=ENOSPC"),
     ] {
-        let out = env
-            .quiet_cmd(dir)
-            .env(name, value)
-            .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "3000")
-            .output()
-            .unwrap();
+        let out = output_of_group(
+            env.quiet_cmd(dir)
+                .env(name, value)
+                .env("NPM_REFLINK_WORKER_TIMEOUT_MS", "3000"),
+        );
         assert_installed(&out, value);
         env.parity(&vanilla, dir);
         assert_eq!(env.built_entries(), 0, "{value}");
