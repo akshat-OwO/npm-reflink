@@ -114,20 +114,34 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
         assert_warm("linked", linked);
     }
 
-    let mut without_tool: serde_json::Value = serde_json::from_str(all).unwrap();
-    without_tool["dependencies"]
-        .as_object_mut()
-        .unwrap()
-        .remove("git-tool")
-        .unwrap();
-    let without_tool = serde_json::to_string_pretty(&without_tool).unwrap();
-    let added = install_both(&f, "added", &[&without_tool, all], PRIVATE, ignore);
+    let without = |name: &str| {
+        let mut manifest: serde_json::Value = serde_json::from_str(all).unwrap();
+        let dependencies = manifest["dependencies"].as_object_mut().unwrap();
+        dependencies.remove(name).unwrap();
+        serde_json::to_string_pretty(&manifest).unwrap()
+    };
+    let added = install_both(&f, "added", &[&without("git-tool"), all], PRIVATE, ignore);
     let log = &added.log;
     assert!(served(log), "{log}");
     assert!(log.contains("in-place update: added=2 "), "{log}");
     assert!(
         log.contains("hook git keys: 1 in "),
         "the kept Git dependency needs no key: {log}"
+    );
+
+    let beside_tool = install_both(
+        &f,
+        "beside-tool",
+        &[&without("hosted"), all],
+        PRIVATE,
+        ignore,
+    );
+    let log = &beside_tool.log;
+    let command = beside_tool.hooked.join("node_modules/git-tool/dist/cli.js");
+    assert_eq!(command.exists(), served(log), "{log}");
+    assert!(
+        command.exists() || log.contains("status=fallback reason=existing-tree"),
+        "npm reinstalls a package whose command was never built: {log}"
     );
 
     let moved = install_both(&f, "moved", &[all], TARBALL, ignore);
