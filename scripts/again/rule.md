@@ -143,3 +143,9 @@ Projects: `npm install added` (`fast`, `fastmid`), an install npm resolves every
 - `later`: after every arm had its `first` and `second`, and 4.5 s after those of `detached`.
 
 A build keeps the rule in a row unless the whole interval of its difference to `plain`, or to `v060`, lies above zero. Rows whose median is above zero are listed too. `plain-again` - `plain` shows the noise.
+
+# Sixteenth run: the two open rows of `most`, written before its data
+
+In the fifteenth run no row of `most` broke the rule, but two medians were above `v060`: `fastmid:add` on 10.9.11 in `first`, +7 [-0, +15] ms, and `peermid:install` on 12.2.3 in `fresh`, +7 [-27, +43] ms. Both run again on four runners each, 3 setups with 10 rounds per runner, with `plain`, `plain-again`, `v060`, `main` and `most`. The new data decides alone, by the same rule.
+
+`fastmid:install` and `fastmid:ci` run on all three npm versions, 3 setups with 10 rounds: installs the Fast-Path answers. There `most` must not be slower than `v060`, `main` or `plain`.
