@@ -131,6 +131,13 @@ pub fn active_npm_defines_allow_remote() -> bool {
     })
 }
 
+pub fn active_npm_marks_unneeded_optional_peers_extraneous() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("node_modules/@npmcli/arborist/lib/calc-dep-flags.js"))
+            .is_ok_and(|source| source.contains("!(peer && optional)"))
+    })
+}
+
 pub fn linked_rerun_failure(stderr: &str, project: &Path, scripted: &[&str]) -> Vec<String> {
     let lines: Vec<&str> = stderr
         .lines()

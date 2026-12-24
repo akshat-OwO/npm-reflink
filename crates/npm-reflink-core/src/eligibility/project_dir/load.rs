@@ -78,7 +78,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             }
         };
 
-    let lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
+    let mut lockfile = match Lockfile::parse_with_path(&lock_raw, &lock_path) {
         Ok(lock) => lock,
         Err(err) => {
             return ineligible(IneligibleReason::InvalidLockfile {
@@ -86,6 +86,8 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             });
         }
     };
+
+    dirs.restore_extraneous_flags(&mut lockfile);
 
     let manifests = match ProjectManifests::load_from_dir_skipping(cwd, owned) {
         Ok(m) => m,

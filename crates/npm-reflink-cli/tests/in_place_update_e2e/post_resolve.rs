@@ -130,10 +130,11 @@ fn post_resolve_without_lockfile_matches_npm() {
         return;
     }
     let h = Harness::new();
-    let new = h.project_files("gen-new", NEW_WITH_FOREIGN);
+    let deps = [NEW_WITH_FOREIGN, UNNEEDED_OPTIONAL_PEER].concat();
+    let new = manifest_only(&h.project_files("gen-new", &deps));
     let warm = h.dir("warm");
     write_project(&warm, &new);
-    h.npm(&warm, true, &["ci"]);
+    h.npm(&warm, true, &["install"]);
     for strategy in [Strategy::Hoisted, Strategy::Linked] {
         let label = match strategy {
             Strategy::Hoisted => "nolock",
@@ -142,7 +143,7 @@ fn post_resolve_without_lockfile_matches_npm() {
         let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);
         let hooked = h.dir_for(&format!("{label}-hooked"), strategy);
         for dir in [&vanilla, &hooked] {
-            write_project(dir, &manifest_only(&new));
+            write_project(dir, &new);
         }
         let args = ["install", "--prefer-online", "--timing"];
         let plain = h.npm(&vanilla, false, &args);
@@ -156,6 +157,16 @@ fn post_resolve_without_lockfile_matches_npm() {
         );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
         assert_projects_match(&vanilla, &hooked);
+
+        let first = fs::read_to_string(vanilla.join("package-lock.json")).unwrap();
+        assert_eq!(
+            first.contains("\"extraneous\": true"),
+            active_npm_marks_unneeded_optional_peers_extraneous(),
+            "{label}: the first lockfile lists the optional peer nothing needs:\n{first}"
+        );
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let fast = h.npm(&hooked, true, &["install"]);
+        assert_same_run(&plain, &fast, &vanilla, &hooked, &format!("{label}: again"));
     }
 }
 

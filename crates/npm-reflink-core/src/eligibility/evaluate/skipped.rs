@@ -19,6 +19,7 @@ pub(super) struct SkipInputs<'s, 'a> {
 pub(crate) struct KnownPackages<'s> {
     pub(crate) skips: Option<KnownSkips<'s>>,
     pub(crate) unpacked: Option<&'s BTreeSet<String>>,
+    pub(crate) is_final_tree: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
