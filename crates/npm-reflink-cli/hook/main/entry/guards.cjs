@@ -136,7 +136,9 @@ function hookContext() {
     installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
     followNpmProgress(fs, path, npmDir, note);
   };
-  if (parsed.extractOnly || (parsed.command === 'install' && parsed.rest.some((arg) => !arg.startsWith('-')))) {
+  const addsPackages =
+    parsed.command === 'install' && parsed.rest.some((arg) => !arg.startsWith('-'));
+  if (parsed.extractOnly || addsPackages) {
     installWithNpm(null);
     return;
   }

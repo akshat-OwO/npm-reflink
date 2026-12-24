@@ -71,7 +71,9 @@ function loadSignaturesWhenUsed(npmDir) {
     }
   };
   Module._load = function npmReflinkLoad(request, parent) {
-    if (request === './query-selector-all.js' && parent && parent.filename.startsWith(`${npmDir}/node_modules/@npmcli/arborist/`)) {
+    const arborist = `${npmDir}/node_modules/@npmcli/arborist/`;
+    const isQueryCode = request === './query-selector-all.js';
+    if (isQueryCode && parent && parent.filename.startsWith(arborist)) {
       const from = this;
       const wanted = arguments;
       let query;
