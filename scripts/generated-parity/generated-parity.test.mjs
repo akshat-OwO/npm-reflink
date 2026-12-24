@@ -234,6 +234,15 @@ test('skips exactly what a known difference explains', () => {
     tree: file('node_modules/b/node_modules/c'),
   });
   assert.deepEqual(known(withBundle(fresh), withBundle(stale), repeated)[0], [], 'a bundle stays');
+  const optional = (hidden, saved) => ({
+    packages: { 'node_modules/a': { devOptional: saved } },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': hidden } }),
+  });
+  const devOptional = [optional({ devOptional: true }, true), optional({ dev: true }, true)];
+  assert.deepEqual(known(...devOptional, repeated)[1], 0, 'still a dev dependency');
+  const notDev = [optional({ devOptional: true }, true), optional({}, true)];
+  assert.deepEqual(known(...notDev, repeated)[0], [], 'was no dev dependency');
+  assert.deepEqual(known(...notDev, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
   assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
   const unneeded = (extraneous) => ({ packages: { 'node_modules/a': {} }, hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }) });
   assert.deepEqual(known(unneeded(), unneeded(true), resolved), [['old flags in the Hidden Lockfile'], 0, true]);
