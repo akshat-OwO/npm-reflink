@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 #[cfg(target_os = "macos")]
 use crate::materializer::clone_has_npm_modes;
@@ -359,4 +361,43 @@ fn walk_never_hardlinks_a_writable_entry() {
         .unwrap();
     assert_eq!(backend, Backend::Hardlink);
     assert_eq!(fs::metadata(dst.join("package.json")).unwrap().nlink(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_leaves_emptied_files_uncopied_and_keeps_symlinks_to_them() {
+    let temp = TempDir::new().unwrap();
+    let src = temp.path().join("src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/tool"), "linked").unwrap();
+    fs::write(src.join("tool"), "own").unwrap();
+    std::os::unix::fs::symlink("bin/tool", src.join("alias")).unwrap();
+    let dst = temp.path().join("dst");
+    let dev = sys::device_id(&fs::metadata(&src).unwrap());
+    let masks = Masks {
+        root: Umask::new(0o022),
+        contents: Umask::new(0o022),
+    };
+
+    Materializer::new()
+        .materialize_by_walk(
+            &src,
+            &dst,
+            Mode::Mutable,
+            DevicePair {
+                src_dev: dev,
+                dst_dev: dev,
+            },
+            WalkStrategy::Copy,
+            masks,
+            Source::TreeEmptying(&BTreeSet::from([PathBuf::from("bin/tool")])),
+        )
+        .unwrap();
+
+    assert_eq!(fs::read(dst.join("bin/tool")).unwrap(), b"");
+    assert_eq!(fs::read(dst.join("tool")).unwrap(), b"own");
+    assert_eq!(
+        fs::read_link(dst.join("alias")).unwrap(),
+        Path::new("bin/tool")
+    );
 }
