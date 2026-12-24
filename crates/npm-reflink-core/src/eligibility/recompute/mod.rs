@@ -1,5 +1,6 @@
 mod bundled;
 mod installed;
+mod installed_plan;
 mod recalculation;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,8 @@ pub(crate) struct RecomputedFields {
     pub(crate) root_name: Option<String>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
+    pub(crate) skipped_change_flags: bool,
+    pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
     pub(crate) changed_outside_bundles: BTreeMap<String, DepFlags>,
@@ -126,6 +129,20 @@ impl RecomputedFields {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.root_name.is_none() && self.locations().next().is_none()
+    }
+
+    fn only_repeats(&self, recorded: &BTreeMap<String, DepFlags>) -> bool {
+        let is_repeated = |(loc, flags): (&String, &DepFlags)| {
+            recorded.get(loc).is_none_or(|old| flags.saves_like(*old))
+        };
+        self.root_name.is_none()
+            && !self.drops_libc
+            && self.normalized.is_empty()
+            && self.read_from_disk.is_empty()
+            && self.gyp.is_empty()
+            && self.undepended.is_empty()
+            && self.installed_tarballs.is_empty()
+            && self.flags.iter().all(is_repeated)
     }
 
     fn locations(&self) -> impl Iterator<Item = &str> {

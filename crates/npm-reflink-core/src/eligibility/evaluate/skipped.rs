@@ -219,6 +219,9 @@ pub(super) fn forgets_skipped(
     skipped: &BTreeSet<&str>,
     skipped_bundlers: &BTreeSet<String>,
 ) -> bool {
+    if skipped.is_empty() {
+        return false;
+    }
     if inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages() {
         return false;
     }
