@@ -385,7 +385,7 @@ mod linked {
     }
 
     #[test]
-    fn an_absent_skipped_bundler_changes_packages_whose_bin_an_update_moves() {
+    fn a_new_skipped_bundler_changes_packages_whose_bin_an_update_moves() {
         const SKIPPED: &str = "node_modules/skipped";
         let shares_tool = "node_modules/shares-tool";
         let keeps_own = "node_modules/keeps-own";
@@ -399,9 +399,15 @@ mod linked {
             })
         };
         for (case, skipped_bundler, on_disk, changed) in [
-            ("nothing skipped", false, false, &[changes][..]),
-            ("absent", true, false, &[changes, shares_tool]),
-            ("on disk", true, true, &[changes]),
+            ("nothing skipped", false, None, &[changes][..]),
+            ("absent", true, None, &[changes, shares_tool]),
+            ("on disk", true, Some("1.0.0"), &[changes]),
+            (
+                "another version on disk",
+                true,
+                Some("0.9.0"),
+                &[changes, shares_tool],
+            ),
         ] {
             let tmp = npm_reflink_testing::TempDir::new().unwrap();
             let dir = tmp.path();
@@ -413,9 +419,9 @@ mod linked {
             for path in [changes, keeps_own, shares_tool] {
                 write_package(dir, path);
             }
-            if on_disk {
+            if let Some(version) = on_disk {
                 write_package(dir, SKIPPED);
-                packages[SKIPPED] = entry(SKIPPED, "1.0.0", "skipped");
+                packages[SKIPPED] = entry(SKIPPED, version, "skipped");
             }
             write_link(
                 dir,
@@ -444,6 +450,13 @@ mod linked {
             ];
             if skipped_bundler {
                 hoisted.skipped_bundlers = strings(&[SKIPPED]);
+                let left_out = LeftOutPackage {
+                    version: Some("1.0.0".to_owned()),
+                    integrity: Some("sha512-AAAA".to_owned()),
+                    resolved: Some(format!("https://registry.test/{SKIPPED}.tgz")),
+                    bins: Vec::new(),
+                };
+                hoisted.left_out_in_tree = [(SKIPPED.to_owned(), left_out)].into();
             }
             let delta = plan_reconcile(dir, &hoisted).unwrap();
             assert_eq!(delta.changed, strings(changed), "{case}");
