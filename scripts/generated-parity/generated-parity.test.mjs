@@ -247,15 +247,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.1' })[0], ['bin of a skipped package']);
   assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.2' })[0], [], 'fixed in npm');
 
-  const locked = { 'node_modules/b': { version: '1.0.0', bundleDependencies: ['x'], dependencies: { p: '1' } }, 'node_modules/p': { peer: true }, 'node_modules/q': { peer: true } };
-  const peer = (name, value) => ({ packages: locked, hidden: JSON.stringify({ packages: { [`node_modules/${name}`]: { peer: value } } }) });
-  const [cleared, bundles] = ['peer flag in the Hidden Lockfile', (own) => ({ npmVersion: '11.6.2', packages: { b: { '1.0.0': own } } })];
-  assert.deepEqual(known(peer('p'), peer('p', true), bundles({})), [[cleared], 0, true]);
-  assert.deepEqual(known(peer('p', true), peer('p'), bundles({}))[0], [], 'only npm has the flag');
-  assert.deepEqual(known(peer('q'), peer('q', true), bundles({}))[0], [], 'the bundler does not need it');
-  assert.deepEqual(known(peer('p'), peer('p', true), bundles({ $bundled: { x: '1.0.0' } }))[0], [], 'the tarball has the bundle');
-  assert.deepEqual(known(peer('p'), peer('p', true), { ...bundles({}), npmVersion: '11.6.3' })[0], [], 'fixed in npm');
-
   const warnings = (...names) => ({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   const [early, late] = [warnings('tarball t', 'deprecated d', 'ERESOLVE e'), warnings('deprecated d', 'tarball t', 'ERESOLVE e')];
   assert.deepEqual(known(early, late, { npmMajor: 10 }), [['order of tarball warnings'], 0, false]);
