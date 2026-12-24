@@ -1,4 +1,9 @@
+use std::{fs::TryLockError, time::Instant};
+
 use super::{record::EntryRecord, *};
+
+const LONGEST_WAIT_FOR_A_SAVE: Duration = Duration::from_secs(2);
+const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_micros(100);
 
 impl Store {
     pub fn publishes_writable_entries(&self) -> bool {
@@ -240,8 +245,21 @@ impl Store {
                 StagedContents::Unknown => None,
             })
         })?;
+        let is_logged = record_to == RecordTo::Log
+            && record
+                .as_ref()
+                .is_none_or(|record| record.provenance != Provenance::Built);
+        let _saving = if is_logged {
+            None
+        } else {
+            let saving = self.lock_shard(integrity, kind);
+            if let Some(saved_first) = self.lookup_kind(integrity, kind) {
+                drop(saving);
+                return guard.give_way_to(saved_first);
+            }
+            saving?
+        };
         if let Some(record) = &record {
-            let is_logged = record_to == RecordTo::Log && record.provenance != Provenance::Built;
             let recorded = crate::fault::step("entry-recorded", || {
                 if is_logged {
                     self.log_new_record(record, kind)
@@ -281,12 +299,7 @@ impl Store {
             }
             Err(err) if is_rename_race_error(&err) => {
                 if let Some(existing) = self.lookup_kind(integrity, kind) {
-                    guard.remove().map_err(|source| StoreError::Cleanup {
-                        integrity: *integrity,
-                        path: staging_path.clone(),
-                        source,
-                    })?;
-                    Ok(existing)
+                    guard.give_way_to(existing)
                 } else {
                     Err(StoreError::Publish {
                         integrity: *integrity,
@@ -303,6 +316,28 @@ impl Store {
                 source,
             }),
         }
+    }
+
+    fn lock_shard(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+    ) -> Result<Option<fs::File>, StoreError> {
+        let path = self.shard_dir(integrity, kind);
+        let Ok(shard) = fs::File::open(&path) else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        while matches!(shard.try_lock(), Err(TryLockError::WouldBlock)) {
+            if started.elapsed() >= LONGEST_WAIT_FOR_A_SAVE {
+                return Err(StoreError::Lock {
+                    path,
+                    source: io::ErrorKind::TimedOut.into(),
+                });
+            }
+            std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
+        }
+        Ok(Some(shard))
     }
 
     pub(super) fn finalize_staged<T>(
@@ -399,11 +434,15 @@ impl StagingGuard {
         self.path = None;
     }
 
-    fn remove(&mut self) -> io::Result<()> {
+    fn give_way_to(mut self, existing: StoreEntry) -> Result<StoreEntry, StoreError> {
         if let Some(path) = self.path.take() {
-            remove_tree_force(&path)?;
+            remove_tree_force(&path).map_err(|source| StoreError::Cleanup {
+                integrity: existing.integrity,
+                path,
+                source,
+            })?;
         }
-        Ok(())
+        Ok(existing)
     }
 }
 

@@ -66,6 +66,10 @@ impl Store {
                 Some(Damage::new(Path::new(""), DamageKind::RecordUnreadable))
             }
             RecordState::Valid(record) => {
+                let unverifiable = match record.provenance {
+                    Provenance::Built => DamageKind::UnverifiableBuild,
+                    Provenance::Ingested | Provenance::Adopted => DamageKind::Unverifiable,
+                };
                 let mut compared = self
                     .compare_entry(&entry, &record, ContentCheck::WhenStatDiffers)
                     .map_err(record_err)?;
@@ -91,9 +95,7 @@ impl Store {
                             .map_err(record_err)?;
                         None
                     }
-                    Compared::NeedsTarball(path) => {
-                        Some(Damage::new(&path, DamageKind::Unverifiable))
-                    }
+                    Compared::NeedsTarball(path) => Some(Damage::new(&path, unverifiable)),
                     Compared::Damaged(damage) => Some(damage),
                 }
             }

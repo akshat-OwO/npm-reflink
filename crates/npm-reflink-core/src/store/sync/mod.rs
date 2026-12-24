@@ -32,7 +32,7 @@ mod tests;
 pub(super) struct SyncState {
     boot: OnceLock<Option<String>>,
     ground: OnceLock<Ground>,
-    is_marked: Mutex<bool>,
+    pub(super) is_marked: Mutex<bool>,
     doubt: OnceLock<Option<Mutex<Doubt>>>,
 }
 
