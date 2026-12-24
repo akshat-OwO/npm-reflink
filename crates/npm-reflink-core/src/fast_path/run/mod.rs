@@ -258,7 +258,9 @@ fn completed(ctx: &mut RunCtx<'_>, mut result: FastPathResult) -> FastPathResult
     if ctx.opts.post_resolve() {
         result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
     }
-    if result.yarn_lock.is_none() && npm_updates_yarn_lock(&ctx.opts.cwd, &ctx.plan) {
+    if result.yarn_lock.is_none()
+        && npm_updates_yarn_lock(&ctx.opts.cwd, ctx.plan.command, ctx.plan.install_strategy)
+    {
         result.yarn_lock = updated_yarn_lock(
             &ctx.opts.cwd,
             &ctx.lockfile_raw,

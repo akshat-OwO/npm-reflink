@@ -313,8 +313,8 @@ pub(super) fn stage_and_materialize<'r>(
     }
 
     let mut detail = opts.debug.then(MaterializeTimings::default);
-    let updates_yarn_lock =
-        staged_nm_roots.contains_key("node_modules") && npm_updates_yarn_lock(&opts.cwd, plan);
+    let updates_yarn_lock = staged_nm_roots.contains_key("node_modules")
+        && npm_updates_yarn_lock(&opts.cwd, plan.command, plan.install_strategy);
     let replaced_lockfile = updates_yarn_lock.then(|| ctx.replaced_lockfile()).flatten();
     let materialize = || {
         let t_mat = Instant::now();

@@ -288,6 +288,58 @@ fn early_npm11_preserves_structural_override_fallback() {
 }
 
 #[test]
+fn npm_writes_a_yarn_lock_when_nested_overrides_contradict_each_other() {
+    let tmp = TempDir::new().unwrap();
+    let dependencies = json!({ "a": "^1.0.0", "b": "^1.0.0" });
+    let needs_shared = j(r#"{"dependencies":{"shared":"^1.0.0"}}"#);
+    write_json(
+        &tmp.path().join("package-lock.json"),
+        &json!({
+            "name": "u", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": { "name": "u", "version": "1.0.0", "dependencies": dependencies },
+                "node_modules/a": reg_entry_extra("a", "1.0.0", needs_shared.clone()),
+                "node_modules/b": reg_entry_extra("b", "1.0.0", needs_shared),
+                "node_modules/leaf": reg_entry("leaf", "1.5.0"),
+                "node_modules/shared": reg_entry_extra("shared", "1.0.0", j(r#"{"dependencies":{"leaf":"^1.0.0"}}"#)),
+            }
+        }),
+    );
+    let contradicting = json!({ "a": { "leaf": "^1.2.0" }, "b": { "other": "1.0.0" } });
+    let nested = json!({ "leaf": "^1.1.0", "a": { "leaf": "^1.2.0" } });
+    let some_text = Some("# yarn lockfile v1\n");
+    for (why, overrides, yarn_lock, npm, is_eligible) in [
+        ("contradiction", &contradicting, some_text, "12.2.3", false),
+        ("no yarn.lock", &contradicting, None, "12.2.3", true),
+        ("empty yarn.lock", &contradicting, Some(""), "12.2.3", true),
+        ("fixed order", &contradicting, some_text, "10.9.11", true),
+        ("the nested one wins", &nested, some_text, "12.2.3", true),
+    ] {
+        write_json(
+            &tmp.path().join("package.json"),
+            &json!({
+                "name": "u", "version": "1.0.0",
+                "dependencies": dependencies, "overrides": overrides,
+            }),
+        );
+        let path = tmp.path().join("yarn.lock");
+        let _ = fs::remove_file(&path);
+        if let Some(text) = yarn_lock {
+            fs::write(&path, text).unwrap();
+        }
+        for command in ["ci", "install"] {
+            let decision = eval_with_npm(tmp.path(), npm, &[command]);
+            assert_eq!(decision.is_eligible(), is_eligible, "{why}: {command}");
+            assert!(
+                is_eligible
+                    || matches!(decision, Eligibility::Ineligible(IneligibleReason::UnsupportedOverride { ref detail }) if detail.contains("`yarn.lock`")),
+                "{why}: {command}"
+            );
+        }
+    }
+}
+
+#[test]
 fn unsupported_workspace_glob_syntax_falls_back() {
     for pattern in [
         "packages/@(pkg-a|pkg-b)",

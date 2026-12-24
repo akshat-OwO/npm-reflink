@@ -129,23 +129,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         check_dev_engines_in(sink, dev_engines, platform, host_libc, &mut engine_eval)?;
     }
 
-    let workspace_mode = if manifests.root.overrides.is_some() && !workspace_paths.is_empty() {
-        config.workspace_override_mode()
-    } else {
-        crate::overrides::WorkspaceOverrideMode::Conservative
-    };
     let overrides = sink.check(
-        crate::overrides::verify_root_overrides(
+        verified_overrides(
+            lockfile,
             packages,
-            &lockfile.package_order,
-            &manifests.root,
+            manifests,
             &workspace_paths,
-            effective.legacy_peer_deps,
-            crate::overrides::OverrideRuntime {
-                conflict_mode: config.override_conflict_mode,
-                matches_raw_spec: config.override_matches_raw_spec,
-                workspace_mode,
-            },
+            cmd,
+            &effective,
+            config,
+            cwd,
             resolved_by_npm,
         )
         .map(Some),
@@ -472,6 +465,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
 mod bundles;
 use bundles::*;
+
+mod overrides;
+use overrides::*;
 
 mod rejected;
 pub(super) use rejected::HostChecks;

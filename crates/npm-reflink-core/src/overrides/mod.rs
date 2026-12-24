@@ -11,12 +11,14 @@ use crate::{
 
 mod contexts;
 mod edges;
+mod loaded_specs;
 mod npm10;
 mod override_tree;
 mod spec;
 
 use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
 use edges::{check_context_chains, check_overridden_edges};
+use loaded_specs::LoadedSpecs;
 use npm10::{
     is_idempotent_under_npm10, npm10_context_is_certain, npm10_load_contexts,
     npm10_toggle_ends_applied,
@@ -46,7 +48,7 @@ pub(crate) struct OverrideRuntime {
     pub workspace_mode: WorkspaceOverrideMode,
 }
 
-pub(crate) type OverriddenEdges = BTreeMap<(String, String), String>;
+pub(crate) type OverriddenEdges = BTreeMap<(String, String), Option<String>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedAgainEdge {
@@ -125,6 +127,7 @@ pub(crate) fn verify_root_overrides<'a>(
         inject_empty_workspace_context,
     )?;
     let mut unverified = BTreeSet::new();
+    let mut simulated = None;
     if !runtime.matches_raw_spec {
         match npm10_load_contexts(
             &tree,
@@ -134,7 +137,7 @@ pub(crate) fn verify_root_overrides<'a>(
             legacy_peer_deps,
         ) {
             Some(loaded) => {
-                for (key, (raw_spec, loaded_contexts)) in loaded {
+                for (&key, (raw_spec, loaded_contexts)) in &loaded {
                     if loaded_contexts
                         .iter()
                         .all(|&ctx| tree.applied_spec(ctx, key.1).is_none())
@@ -147,6 +150,7 @@ pub(crate) fn verify_root_overrides<'a>(
                         .1
                         .extend(loaded_contexts);
                 }
+                simulated = Some(loaded);
             }
             None => {
                 for &(from, name) in edges.keys() {
@@ -166,7 +170,7 @@ pub(crate) fn verify_root_overrides<'a>(
         legacy_peer_deps,
         semantic_conflicts,
     )?;
-    check_overridden_edges(
+    let mut verified = check_overridden_edges(
         &tree,
         packages,
         package_order,
@@ -176,7 +180,16 @@ pub(crate) fn verify_root_overrides<'a>(
         legacy_peer_deps,
         runtime.matches_raw_spec,
         resolved_by_npm,
-    )
+    )?;
+    if !verified.overridden.is_empty() {
+        let loaded = LoadedSpecs::new(&tree, &contexts, &edges, packages, simulated.as_ref())?;
+        for ((from, name), spec) in &mut verified.overridden {
+            if let Some((raw_spec, _)) = edges.get(&(from.as_str(), name.as_str())) {
+                *spec = loaded.spec_of(from, name, raw_spec)?;
+            }
+        }
+    }
+    Ok(verified)
 }
 
 fn check_root_edges(

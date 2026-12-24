@@ -10,7 +10,7 @@ pub(crate) struct YarnLockOfTree {
 impl YarnLockOfTree {
     pub(crate) fn is_worth_making(cwd: &Path, plan: &Plan) -> bool {
         let modified = |file: &str| fs::metadata(cwd.join(file)).and_then(|meta| meta.modified());
-        npm_updates_yarn_lock(cwd, plan)
+        npm_updates_yarn_lock(cwd, plan.command, plan.install_strategy)
             && match (modified(HIDDEN_LOCKFILE_REL), modified("package-lock.json")) {
                 (Ok(hidden), Ok(lockfile)) => hidden >= lockfile,
                 _ => false,

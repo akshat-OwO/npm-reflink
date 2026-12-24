@@ -76,12 +76,6 @@ pub(super) fn check_overridden_edges<'a>(
         if applied.is_empty() {
             continue;
         }
-        let applied_spec = || {
-            applied
-                .iter()
-                .find_map(|&id| tree.applied_spec(Some(id), name))
-                .map_or_else(|| (*raw_spec).to_owned(), |(spec, _)| spec.to_owned())
-        };
         let Some((target, entry)) = resolve_dep_location(packages, from, name)
             .and_then(|target| packages.get(target).map(|entry| (target, entry)))
         else {
@@ -123,7 +117,7 @@ pub(super) fn check_overridden_edges<'a>(
                 (true, None) => {
                     verified
                         .overridden
-                        .insert((from.to_owned(), name.to_owned()), (*raw_spec).to_owned());
+                        .insert((from.to_owned(), name.to_owned()), None);
                 }
                 (true, Some(_)) if resolved_by_npm => {}
                 (_, Some(spec)) => return Err(not_satisfied(from, name, target, entry, spec)),
@@ -185,14 +179,9 @@ pub(super) fn check_overridden_edges<'a>(
                 return Err(not_satisfied(from, name, target, entry, raw_spec));
             }
         }
-        let loaded_spec = if npm10_may_drop {
-            (*raw_spec).to_owned()
-        } else {
-            applied_spec()
-        };
         verified
             .overridden
-            .insert((from.to_owned(), name.to_owned()), loaded_spec);
+            .insert((from.to_owned(), name.to_owned()), None);
     }
     Ok(verified)
 }

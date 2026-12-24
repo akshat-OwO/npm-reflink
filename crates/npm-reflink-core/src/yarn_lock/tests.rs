@@ -76,7 +76,7 @@ fn yarn_lock_reads_as_npm_writes_it() {
     let workspaces = BTreeSet::from(["packages/tool".to_owned()]);
     let overridden = OverriddenEdges::from([(
         ("node_modules/y".to_owned(), "w".to_owned()),
-        "3.0.0".to_owned(),
+        Some("3.0.0".to_owned()),
     )]);
 
     let written = format_yarn_lock(

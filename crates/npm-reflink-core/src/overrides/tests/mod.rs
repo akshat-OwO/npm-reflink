@@ -1,3 +1,4 @@
+mod loaded_specs;
 mod support;
 
 use serde_json::{Value, json};
@@ -745,46 +746,4 @@ fn registry_spec_valid_keeps_literal_star_apart_from_wildcard_ranges() {
             );
         }
     }
-}
-
-#[test]
-fn npm10_keeps_the_range_of_an_edge_that_lost_its_nested_override() {
-    let tree = json!({
-        "": { "name": "root", "dependencies": { "p": "^1" } },
-        "node_modules/d": { "version": "1.0.0", "dependencies": { "e": "^8.0.0" } },
-        "node_modules/e": { "version": "8.5.0" },
-        "node_modules/p": { "version": "1.0.0", "dependencies": { "d": "^1", "q": "^1" } },
-        "node_modules/q": { "version": "1.0.0", "dependencies": { "e": "^8.0.0" } },
-    })
-    .to_string();
-    let overrides = json!({ "p": { "e": "8.5.0" } }).to_string();
-    let specs = |matches_raw_spec| {
-        let runtime = OverrideRuntime {
-            conflict_mode: OverrideConflictMode::Semantic,
-            matches_raw_spec,
-            workspace_mode: WorkspaceOverrideMode::Conservative,
-        };
-        verified_overrides(&tree, &overrides, &[], runtime)
-            .expect("verified")
-            .overridden
-            .into_iter()
-            .map(|((from, _), spec)| (from, spec))
-            .collect::<Vec<_>>()
-    };
-    let edge = |from: &str, spec: &str| (from.to_owned(), spec.to_owned());
-
-    assert_eq!(
-        specs(false),
-        [
-            edge("node_modules/d", "^8.0.0"),
-            edge("node_modules/q", "8.5.0")
-        ]
-    );
-    assert_eq!(
-        specs(true),
-        [
-            edge("node_modules/d", "8.5.0"),
-            edge("node_modules/q", "8.5.0")
-        ]
-    );
 }

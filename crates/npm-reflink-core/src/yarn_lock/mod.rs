@@ -30,9 +30,13 @@ pub(crate) const YARN_LOCK: &str = "yarn.lock";
 
 type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 
-pub(crate) fn npm_updates_yarn_lock(cwd: &Path, plan: &Plan) -> bool {
-    let is_saved = match plan.install_strategy {
-        InstallStrategy::Linked => plan.command == InstallCommand::Install,
+pub(crate) fn npm_updates_yarn_lock(
+    cwd: &Path,
+    command: InstallCommand,
+    install_strategy: InstallStrategy,
+) -> bool {
+    let is_saved = match install_strategy {
+        InstallStrategy::Linked => command == InstallCommand::Install,
         _ => true,
     };
     is_saved && fs::metadata(cwd.join(YARN_LOCK)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
@@ -144,7 +148,8 @@ fn incoming_specs<'a>(
             }
             let spec = overridden
                 .get(&((*from).to_owned(), edge.name.to_owned()))
-                .map_or(edge.spec, String::as_str);
+                .and_then(Option::as_deref)
+                .unwrap_or(edge.spec);
             if let Some(to) = below_known_packages(packages, locs[edge.to], edge.name) {
                 specs.entry(to).or_default().push(Cow::Borrowed(spec));
             }
