@@ -2,7 +2,7 @@ use super::*;
 use crate::{eligibility::evaluate::Packages, ideal_tree::FlagGraph};
 
 impl FlagRecalculation<'_> {
-    pub(super) fn changes_without_skipped<'g, 'a: 'g>(
+    pub(super) fn changes_in_installed_tree<'g, 'a: 'g>(
         &self,
         graph: &FlagGraph<'g, 'a>,
         nodes: &[PlannedNode],
@@ -10,6 +10,14 @@ impl FlagRecalculation<'_> {
         skipped_bundlers: &BTreeMap<String, SkippedBundler>,
         fields: &RecomputedFields,
     ) -> bool {
+        let bundled: Vec<usize> = nodes
+            .iter()
+            .filter(|node| matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+            .filter_map(|node| graph.index_of(&node.path))
+            .collect();
+        if bundled.is_empty() {
+            return false;
+        }
         let walk = self.walk();
         let mut planned = graph.recorded(walk);
         for (loc, flags) in &fields.flags {
@@ -34,11 +42,8 @@ impl FlagRecalculation<'_> {
         } else {
             installed.calc_from(planned.clone(), walk)
         };
-        let mut bundled = nodes
-            .iter()
-            .filter(|node| matches!(node.kind, PlannedNodeKind::Bundled { .. }))
-            .filter_map(|node| graph.index_of(&node.path));
-        if bundled.any(|at| !flags[at].saves_like(planned[at])) {
+        let changes = |at: usize| !flags[at].saves_like(planned[at]);
+        if bundled.into_iter().any(changes) {
             return true;
         }
         let mut loaded = planned.clone();

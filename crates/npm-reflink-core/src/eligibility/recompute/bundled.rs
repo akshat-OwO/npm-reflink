@@ -5,7 +5,11 @@ use crate::{
     ideal_tree::LazyFlagGraph,
 };
 
-type InstalledAndSkipped<'g> = (&'g [PlannedNode], &'g BTreeMap<String, SkippedBundler>);
+type InstalledAndSkipped<'g> = (
+    &'g [PlannedNode],
+    &'g BTreeMap<String, SkippedBundler>,
+    bool,
+);
 
 pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     graph: &'g LazyFlagGraph<'g, 'a>,
@@ -33,7 +37,7 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
     }
 
     pub(super) fn record(self, packages: &Packages<'_>, fields: &mut RecomputedFields) {
-        let Some((nodes, skipped_bundlers)) = self.bundles else {
+        let Some((nodes, skipped_bundlers, resolved_by_npm)) = self.bundles else {
             return;
         };
         let mut bundles = skipped_bundles_of(skipped_bundlers, packages);
@@ -94,10 +98,10 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 fields.read_from_disk.insert(loc.to_string());
             }
         }
-        if self.forgets_skipped {
-            fields.forgets_skipped = true;
-            fields.skipped_change_flags = self.recalculation.keeps_installed_packages()
-                && self.recalculation.changes_without_skipped(
+        fields.forgets_skipped = self.forgets_skipped;
+        if self.forgets_skipped || resolved_by_npm {
+            fields.installed_tree_changes_flags = self.recalculation.keeps_installed_packages()
+                && self.recalculation.changes_in_installed_tree(
                     graph,
                     nodes,
                     packages,

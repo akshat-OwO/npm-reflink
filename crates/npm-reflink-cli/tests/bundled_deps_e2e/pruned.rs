@@ -391,6 +391,68 @@ fn bundled_packages_for_another_platform_are_installed_as_npm_does() {
     );
 }
 
+#[test]
+fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let bundler = |name, mut fields: Value| {
+        fields["dependencies"] = json!({ "inner": "1.0.0" });
+        fields["bundleDependencies"] = json!(["inner"]);
+        Published {
+            name,
+            version: "1.0.0",
+            fields,
+            bundled: &[("inner", "1.0.0")],
+        }
+    };
+    let package = |name, fields| Published {
+        name,
+        version: "1.0.0",
+        fields,
+        bundled: &[],
+    };
+    assert_installs_match_npm(
+        "bundlers that stay installed without a lockfile",
+        &[
+            bundler("outer", json!({ "peerDependencies": { "host": "1.0.0" } })),
+            bundler("host", json!({})),
+            package("inner", json!({})),
+        ],
+        &[
+            (Step::Install, "status=done"),
+            (Step::RemoveWithLockfile("outer"), "status=noop"),
+        ],
+    );
+    assert_installs_match_npm(
+        "a bundler that only a skipped package needs",
+        &[
+            package(
+                "outer",
+                json!({
+                    "optionalDependencies": { "skipped": "1.0.0" },
+                    "peerDependencies": { "host": "1.0.0" },
+                    "peerDependenciesMeta": { "host": { "optional": true } },
+                }),
+            ),
+            package(
+                "skipped",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "host": "1.0.0" },
+                }),
+            ),
+            bundler("host", json!({})),
+            package("inner", json!({})),
+        ],
+        &[
+            (Step::Install, "status=done"),
+            (Step::Require("outer", "1.x"), "status=noop"),
+            (Step::Repeat, "status=noop"),
+        ],
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
@@ -402,6 +464,8 @@ enum Step {
     Ci,
     Add(&'static str),
     Remove(&'static str),
+    RemoveWithLockfile(&'static str),
+    Require(&'static str, &'static str),
     Replace(&'static str, &'static str),
 }
 
@@ -429,7 +493,10 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         if let Step::Add(name) | Step::Replace(_, name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
-        if let Step::Remove(name) | Step::Replace(name, _) = step {
+        if let Step::Require(name, range) = step {
+            pkg["dependencies"][name] = json!(range);
+        }
+        if let Step::Remove(name) | Step::RemoveWithLockfile(name) | Step::Replace(name, _) = step {
             pkg["dependencies"].as_object_mut().unwrap().remove(*name);
         }
         let (command, fast_path) = match step {
@@ -449,6 +516,9 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 serde_json::to_vec_pretty(&pkg).unwrap(),
             )
             .unwrap();
+            if matches!(step, Step::RemoveWithLockfile(_)) {
+                fs::remove_file(project.join("package-lock.json")).unwrap();
+            }
             if matches!(step, Step::Reinstall) {
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();
             }

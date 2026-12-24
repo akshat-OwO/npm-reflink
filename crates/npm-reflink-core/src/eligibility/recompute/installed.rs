@@ -19,7 +19,7 @@ impl Plan {
     fn bundle_flags_differ(&self, installed: &Packages<'_>) -> bool {
         !self.recomputed.changed_by_loading.is_empty()
             || self.keeps_bundles(&NONE_REPLACED)
-                && (self.recomputed.skipped_change_flags
+                && (self.recomputed.installed_tree_changes_flags
                     || self.nodes.iter().any(|node| {
                         let Some(entry) = installed.get(node.path.as_str()) else {
                             return true;
@@ -77,6 +77,9 @@ impl Plan {
         } else {
             Default::default()
         };
+        self.recomputed.changes_installed_bundles = bundled
+            .iter()
+            .any(|(loc, flags)| recorded.get(loc).is_none_or(|old| !flags.saves_like(*old)));
         let mut flags = std::mem::take(&mut self.recomputed.changed_by_loading);
         flags.extend(bundled);
         self.recomputed.installed_bundles = flags.clone();

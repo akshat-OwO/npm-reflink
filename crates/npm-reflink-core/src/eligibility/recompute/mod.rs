@@ -31,7 +31,8 @@ pub(crate) struct RecomputedFields {
     pub(crate) root_name: Option<String>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
-    pub(crate) skipped_change_flags: bool,
+    pub(crate) installed_tree_changes_flags: bool,
+    pub(crate) changes_installed_bundles: bool,
     pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
@@ -124,6 +125,12 @@ impl RecomputedFields {
         self.flags.extend(replanned.flags);
         self.normalized.extend(replanned.normalized);
         self.drops_libc |= replanned.drops_libc;
+    }
+
+    pub(crate) fn keeps_hidden_lockfile(&self, post_resolve: bool) -> bool {
+        (post_resolve && !self.changes_installed_bundles)
+            || self.is_empty()
+            || self.is_in_hidden_lockfile
     }
 
     pub(crate) fn is_empty(&self) -> bool {

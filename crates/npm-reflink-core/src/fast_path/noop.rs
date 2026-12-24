@@ -314,9 +314,7 @@ fn hidden_lockfile_save(
         && (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
         && match tree.entries {
-            HiddenEntries::Current => {
-                post_resolve || plan.recomputed.is_empty() || plan.recomputed.is_in_hidden_lockfile
-            }
+            HiddenEntries::Current => plan.recomputed.keeps_hidden_lockfile(post_resolve),
             HiddenEntries::FlagsBuiltGyp => post_resolve,
             HiddenEntries::Stale => false,
         }
