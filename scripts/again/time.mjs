@@ -53,7 +53,8 @@ function npm(arm, command, extra = {}) {
   };
   const before = childCpu();
   const start = process.hrtime.bigint();
-  const res = spawnSync("npm", [command], { cwd: at(arm, "app"), env, encoding: "utf8" });
+  const [program, ...first] = process.env.ONE_CORE ? ["taskset", "-c", "1", "npm"] : ["npm"];
+  const res = spawnSync(program, [...first, command], { cwd: at(arm, "app"), env, encoding: "utf8" });
   const ms = Number(process.hrtime.bigint() - start) / 1e6;
   if (res.status !== 0) throw new Error(`npm ${command} (${arm}): ${res.stderr.slice(-3000)}`);
   return { ms, cpu: childCpu() - before, stdout: res.stdout, stderr: res.stderr };

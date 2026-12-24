@@ -66,3 +66,12 @@ The rule at the top decides for `cache-pack` - `plain`: it must not be slower in
 Arms: `plain`, `plain-again`, `v060`, `main`, `cache` (the branch `t3/cheaper-hand-over`: the compile cache always on, a smaller hook, no second run of the binary when nothing changed) and `cache-paths` (the same plus `paths.cjs`, a prototype that remembers where npm's own modules are, so Node doesn't search for them, and still loads them from npm's files). `peer:install` and `fallback:install` on ext4 with npm 10.9.11, 11.21.3 and 12.2.3, 4 setups with 15 rounds. The kinds are those of the sixth run.
 
 The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`. For the kind `empty`, `cache` - `v060` is reported too.
+
+# Eighth run: npm loads while the binary answers, written before its data
+
+Arms as in the seventh run, with `cache` at the commit "Load npm while the binary answers". `paths.cjs` changed: it wraps `Module._findPath` instead of filling `Module._pathCache`, and before it uses what it remembers it checks that no folder of npm that Node searched, and no `package.json` it read there, has changed since. The file is written when npm exits, so `empty` includes writing it.
+
+- All three npm versions, `peer:install` and `fallback:install`, 4 setups with 15 rounds, on all cores.
+- The same on one core (`taskset -c 1`) with npm 11.21.3.
+
+The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`.

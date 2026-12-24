@@ -11,6 +11,7 @@ on:
       split: { type: string, default: "" }
       pack: { type: string, default: "" }
       packs: { type: string, default: "pack" }
+      one_core: { type: string, default: "" }
 permissions:
   contents: read
 jobs:
@@ -64,6 +65,7 @@ jobs:
         env:
           PACK_ARM: ${{ inputs.pack }}
           PACK_KINDS: ${{ inputs.packs }}
+          ONE_CORE: ${{ inputs.one_core }}
         run: |
           set -euo pipefail
           node --version; npm --version; nproc

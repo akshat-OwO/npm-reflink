@@ -50,15 +50,21 @@ for (const arm of ["plain", "hook"]) {
 }
 const hook = spawnSync(binary, ["hook", "path"], { env: { ...process.env, HOME: path.join(dirs.hook, "home") }, encoding: "utf8" }).stdout.trim();
 const main = path.join(path.dirname(hook), fs.readdirSync(path.dirname(hook)).find((file) => /^hook-main-.*\.cjs$/.test(file)));
+const mainText = fs.readFileSync(main, "utf8");
 patch(main, [
   ["    const h = hookContext();", "    __m('hook: read and compile'); const h = hookContext(); __m('hook: checks');"],
   ["  const first = runFastPath(prefetchArgs);", "  __m('hook: before the binary'); const first = runFastPath(prefetchArgs); __m('hook: first run of the binary');"],
+  ["      const answering = startFastPath(prefetchArgs);", "      __m('hook: before the binary'); const answering = startFastPath(prefetchArgs); __m('hook: start the binary');"],
+  ["      preloadPacote(fs, path, npmDir);\n      const { result, error, spawnError } = await answering;", "      preloadPacote(fs, path, npmDir); __m('hook: load pacote meanwhile');\n      const { result, error, spawnError } = await answering; __m('hook: wait for the binary');"],
   ["  useNpmCompileCache(npmDir);\n  const packumentIndex = installPackumentIndexHook(fs, path, npmDir);", "  useNpmCompileCache(npmDir); __m('hook: turn on the cache');\n  const packumentIndex = installPackumentIndexHook(fs, path, npmDir);"],
+  ["  const packumentIndex = prepareToLoadPacote(fs, path, npmDir);\n  let pacote;", "  __m('hook: take the answer'); const packumentIndex = prepareToLoadPacote(fs, path, npmDir); __m('hook: turn on the cache');\n  let pacote;"],
   ["  const npmConfig = captureNpmConfig(path, npmDir);", "  __m('hook: load pacote and its fetch'); const npmConfig = captureNpmConfig(path, npmDir);"],
   ["\n  preloadIsolatedReifier(fs, path, npmDir);\n  patchCreateIsolatedTree(npmDir, linkedIntegrity);\n", "\n  __m('hook: load config, run-script, bin-links'); preloadIsolatedReifier(fs, path, npmDir); __m('hook: preload isolated-reifier');\n  patchCreateIsolatedTree(npmDir, linkedIntegrity); __m('hook: load Arborist');\n"],
+  ["\n  if (!rulesOutLinked) {\n    preloadIsolatedReifier(fs, path, npmDir);\n  }\n  patchCreateIsolatedTree(npmDir, linkedIntegrity);\n", "\n  __m('hook: load config, run-script, bin-links'); if (!rulesOutLinked) {\n    preloadIsolatedReifier(fs, path, npmDir);\n  } __m('hook: preload isolated-reifier');\n  patchCreateIsolatedTree(npmDir, linkedIntegrity); __m('hook: load Arborist');\n"],
   ["  const early = postResolveOptionsDecline(arb, options);", "  __m('hook: before post-resolve'); const early = postResolveOptionsDecline(arb, options);"],
   ["  const answer = await runPostResolve(x, r, lockText, pending);", "  __m('hook: prepare the lockfile'); const answer = await runPostResolve(x, r, lockText, pending); __m('hook: second run of the binary');"],
-]);
+  ["  const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });", "  __m('hook: prepare the lockfile'); const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts }); __m('hook: compare with the first answer');"],
+].filter(([from]) => mainText.includes(from)));
 function install(arm, command, marks) {
   const at = dirs[arm];
   const env = {
