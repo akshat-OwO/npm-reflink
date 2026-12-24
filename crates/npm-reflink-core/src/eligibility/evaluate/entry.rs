@@ -239,7 +239,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
 
             let mut blocked = false;
-            if entry.has_shrinkwrap && !unread_bundlers.contains(loc_str) {
+            if entry.has_shrinkwrap && !(entry.optional && unread_bundlers.contains(loc_str)) {
                 self.sink.report(IneligibleReason::NestedShrinkwrap {
                     path: loc_str.to_owned(),
                 })?;
