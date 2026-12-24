@@ -210,7 +210,7 @@ impl Materializer {
 fn copy_regular_file(
     src_path: &Path,
     dst_path: &Path,
-    state: &WalkState<'_>,
+    state: &mut WalkState<'_>,
 ) -> Result<(), FsError> {
     let mut src_file = fs::File::open(src_path).map_err(|source| FsError::Copy {
         src: src_path.to_path_buf(),

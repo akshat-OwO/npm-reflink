@@ -261,6 +261,19 @@ pub(crate) fn copy_mtime(from: &fs::Metadata, to: &fs::File) {
 }
 
 #[cfg(unix)]
+pub(crate) fn has_npm_dir_mode(dir: &Path, umask: Umask) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::symlink_metadata(dir)
+        .is_ok_and(|meta| meta.permissions().mode() & 0o7777 == umask.dir_mode())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn has_npm_dir_mode(_dir: &Path, _umask: Umask) -> bool {
+    false
+}
+
+#[cfg(unix)]
 pub(crate) fn apply_dir_permissions(dst_dir: &Path, umask: Umask) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
 

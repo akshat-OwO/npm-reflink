@@ -73,6 +73,7 @@ fn private_files_get_npm_modes_under_every_umask_and_default_acl() {
         ("lib/empty.txt", 0),
         ("bin/cli.js", 0o111),
         ("bin/owner.sh", 0o100),
+        ("lib/run.sh", 0o111),
     ];
     for (file, _) in files {
         let file = fs::File::open(entry.path().join(file)).unwrap();
@@ -87,6 +88,7 @@ fn private_files_get_npm_modes_under_every_umask_and_default_acl() {
     for acl in [
         None,
         Some("u::rwx,g::---,o::---"),
+        Some("u::rwx,g::r--,o::r--"),
         Some("u::rwx,g::rwx,o::rwx"),
         Some("u::r-x,u:0:rwx,g::rwx,m::rwx,o::rwx"),
     ] {
@@ -132,6 +134,13 @@ fn private_files_get_npm_modes_under_every_umask_and_default_acl() {
                     "{case}: {file}"
                 );
                 assert_eq!(meta.modified().unwrap(), time, "{case}: {file}");
+            }
+            for dir in ["", "bin", "lib", "lib/nested"] {
+                assert_eq!(
+                    mode_bits(&dst.join(dir)) & 0o7777,
+                    umask.dir_mode(),
+                    "{case}: folder {dir:?}"
+                );
             }
             assert_trees_equal(entry.path(), &dst);
 
