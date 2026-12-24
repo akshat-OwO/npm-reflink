@@ -44,6 +44,8 @@ mod trash;
 
 #[cfg(test)]
 mod damage;
+#[cfg(test)]
+mod dependencies_scripts;
 
 #[cfg(test)]
 mod skipped_optionals;

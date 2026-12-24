@@ -128,7 +128,6 @@ struct ListedSkip {
     listed: serde_json::Value,
     saved: Option<serde_json::Value>,
     folder: Option<&'static str>,
-    root_script: bool,
     up_to_date: bool,
 }
 
@@ -208,7 +207,6 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         listed: inert.clone(),
         saved: None,
         folder: None,
-        root_script: false,
         up_to_date,
     };
     for case in [
@@ -221,8 +219,12 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             ..listed("nothing is installed", "11.6.1", true)
         },
         ListedSkip {
-            root_script: true,
-            ..listed("nothing changes, so no root script runs", "11.6.1", true)
+            listed: json!({}),
+            ..listed("npm-reflink made the tree and lists none", "11.6.0", true)
+        },
+        ListedSkip {
+            listed: json!({}),
+            ..listed("npm-reflink made the tree and lists none", "11.6.1", true)
         },
         ListedSkip {
             listed: unmarked(SPARE),
@@ -233,9 +235,8 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             ..listed("npm never marks this entry", "11.6.1", true)
         },
         ListedSkip {
-            listed: unmarked(SPARE),
-            root_script: true,
-            ..listed("npm runs the root's dependencies script", "11.6.1", false)
+            listed: unlisted(EXTRA),
+            ..listed("npm marks this entry at times", "11.6.0", false)
         },
         ListedSkip {
             listed: unmarked(EXTRA),
@@ -292,7 +293,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
     ] {
         let label = format!("npm {}: {}", case.npm, case.label);
         let mut packages = skipped.clone();
-        let mut root = if case.tool_installed {
+        let root = if case.tool_installed {
             packages["node_modules/tool"] = tool.clone();
             json!({"name": "demo", "version": "1.0.0", "dependencies": {"tool": "1.0.0"}})
         } else {
@@ -300,9 +301,6 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             json!({"name": "demo", "version": "1.0.0", "optionalDependencies": optional})
         };
         packages[""] = root.clone();
-        if case.root_script {
-            root["scripts"] = json!({"dependencies": "exit 0"});
-        }
         let mut lockfile = json!({
             "name": "demo",
             "version": "1.0.0",
@@ -382,15 +380,20 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             };
             let changed = without_command("tool-aix")
                 .map(|tree| (tree.counted_as_changed, Vec::from_iter(tree.bin_dirs)));
-            let expected = match (rereads, case.root_script) {
-                (true, _) => Some((0, vec![])),
-                (false, false) => Some((1, vec!["node_modules/.bin".to_owned()])),
-                (false, true) => None,
+            let changes_nothing = rereads || case.listed == json!({});
+            let expected = if changes_nothing {
+                (0, vec![])
+            } else {
+                (1, vec!["node_modules/.bin".to_owned()])
             };
-            assert_eq!(changed, expected, "{label}, but tool-aix has no command");
+            assert_eq!(
+                changed,
+                Some(expected),
+                "{label}, but tool-aix has no command"
+            );
             assert_eq!(
                 without_command("tool-win32").is_some(),
-                rereads,
+                changes_nothing,
                 "{label}, but the bundler has no command, so npm changes its bundle"
             );
         }

@@ -53,15 +53,14 @@ impl ListedSkips {
             changes_more: false,
         };
         let mut unlisted_outside_bundles = false;
+        let mut marks_unknown = false;
         for loc in &plan.listed_skips {
             let bundled = plan.unpack_skips.bundled.contains(loc);
             let never_marked = plan.unpack_skips.never_marked.contains(loc);
             let marked_at_times = plan.unpack_skips.marked_at_times.contains(loc);
             let entry = hidden.get(loc.as_str());
-            if marked_at_times && !entry.is_some_and(|entry| entry.ideally_inert) {
-                return None;
-            }
             let Some(entry) = entry else {
+                marks_unknown |= marked_at_times;
                 found.missing += 1;
                 unlisted_outside_bundles |= !bundled;
                 found.never_marked_missing |= never_marked;
@@ -70,7 +69,7 @@ impl ListedSkips {
             let locked = plan.left_out_in_tree.get(loc)?;
             if !is_same_left_out(entry, locked)
                 || !is_absent(&cwd.join(loc))
-                || !(entry.ideally_inert || bundled)
+                || !(entry.ideally_inert || bundled && !marked_at_times)
             {
                 return None;
             }
@@ -84,8 +83,8 @@ impl ListedSkips {
             found.unmarked += usize::from(!entry.ideally_inert);
             found.dropped_when_reread += usize::from(!entry.ideally_inert && !never_marked);
         }
-        let consistent =
-            found.count == 0 || (!unlisted_outside_bundles && found.unmarked < found.count);
+        let consistent = found.count == 0
+            || (!unlisted_outside_bundles && !marks_unknown && found.unmarked < found.count);
         consistent.then_some(found)
     }
 
