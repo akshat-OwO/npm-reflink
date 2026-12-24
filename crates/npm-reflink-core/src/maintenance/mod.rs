@@ -23,7 +23,6 @@ use crate::{
 
 pub const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
 
-const SHA512_HEX_LEN: usize = 128;
 const SHARD_LEN: usize = 2;
 
 static TOMBSTONE_SEQ: AtomicU64 = AtomicU64::new(0);

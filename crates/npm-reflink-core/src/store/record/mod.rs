@@ -301,7 +301,7 @@ impl Store {
     }
 }
 
-fn ensure_folder(path: &Path) -> io::Result<bool> {
+pub(super) fn ensure_folder(path: &Path) -> io::Result<bool> {
     match fs::create_dir(path) {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         made => made.map(|()| true),

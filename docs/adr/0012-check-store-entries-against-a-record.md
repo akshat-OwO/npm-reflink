@@ -14,11 +14,11 @@ Ingestion now writes an Entry Record for each Store Entry. After an install, the
 - **A migrated entry takes over the source entry's record**, sizes and mtimes included, so copying a damaged entry never makes it look sound. Only macOS migrates entries. `clonefile` keeps the mtimes. If it falls back to a plain copy, the mtimes differ and the check compares contents. If the source's record isn't filed yet when the entry is copied, the check takes it over before it compares.
 - **Order.** The record is written before the entry is renamed into place. An entry with no record comes from an older build, or its record was lost, for example because the disk was full. Both are treated the same. A filed record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
 
-Work that needs to know what an entry must contain can build on this: distrusting entries that were never synced before a reboot ([#225](https://github.com/akshat-OwO/npm-reflink/issues/225)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which can report the two provenances and missing records apart.
+Work that needs to know what an entry must contain builds on this: distrusting entries that were never synced before a reboot ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which can report the two provenances and missing records apart.
 
 ## Where records are written
 
-Ingestion appends each record to one file, `v2/new-records`. The next Entry Check, which runs while no install uses the store, files them in `v2/records`.
+Ingestion appends each record to one file, `v2/new-records`. The next Entry Check, which runs while no install uses the store, files them in `v2/records`. A process that only syncs the store ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)) leaves them there, because one file per package slows down the next install.
 
 The first version renamed one file per record into place next to its entry, during Ingestion. That made cold installs from a warm store slower on Btrfs. Every cold `vscode` install read about 118 more blocks of 16 KB, all of them filesystem metadata. Btrfs keeps inodes, directory entries and small files in one tree in the order they were created, so the records lay between the packages and spread the packages' metadata over more blocks.
 
@@ -71,7 +71,7 @@ The record written at the save has every size, mode and mtime. The first check c
 
 A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped as with `cp -r`.
 
-A crash can leave zeros in a file whose size and mtime are right. Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
+A crash can leave zeros in a file whose size and mtime are right. If npm-reflink can tell that the machine restarted, a build that was neither synced nor hashed is set aside before its first check can read it ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)). Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
 
 ## The check
 

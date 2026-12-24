@@ -167,6 +167,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/entries`, `v2/writable-entries` | Store Entries from builds up to v0.3.0, which marked every declared bin executable. An install adopts an entry only when its modes match the tarball's, and `gc` removes the rest ([ADR 0007](adr/0007-store-entries-keep-tarball-bin-modes.md)). |
 | `v2/records` | One Entry Record per Store Entry, under the same folder names as the entry. |
 | `v2/new-records` | Entry Records of new Store Entries, one after another in a single file, until the next Entry Check or `gc` files them in `v2/records`. |
+| `v2/sync` | Which Store Entries have reached the disk: a mark while there are new ones that may not have, and the list of those that have ([below](#store-entries-after-a-power-loss)). |
 | `v2/repairs` | The damaged Store Entries set aside so far, one JSON object per line. |
 | `v2/repair-notices` | Repairs no install has reported yet. |
 | `v2/integrity` | The integrity memo. |
@@ -196,6 +197,25 @@ What this leaves uncovered:
 - An edit that keeps a file's size and puts its mtime back goes unnoticed.
 - A store copied without its mtimes, for example with `cp -r`, can't be verified if npm's cache is gone. Its packages then count as damaged and are downloaded again.
 - Damage from before this release, in an entry whose tarball npm's cache no longer has. That includes every Built Store Entry.
+
+### Store Entries after a power loss
+
+A new file sits in memory for a while before the system writes it to the disk. If the machine loses power or crashes first, the file can come back empty or full of zeros, with the right name and size. npm doesn't wait for the disk either, but it checks each tarball's hash, so its next install recovers. npm-reflink would keep using the broken Store Entry ([ADR 0014](adr/0014-distrust-unsynced-entries-after-a-reboot.md)).
+
+- **An install doesn't wait for the disk.** Before the first new entry, it creates one small file in `v2/sync`, a mark named after the current boot. Installs that add nothing create nothing.
+- **The Entry Check's process syncs the store** once no install has used it for 60 seconds. By then the system has written most of it out by itself, so the sync has little left to do. It then lists the entries that are safe in `v2/sync/confirmed` and removes the mark. The process therefore lives for at least 60 seconds after an install that adds packages, and for about 5 seconds after any other. Nothing waits for it: npm, a script that reads npm's output, and the next CI step or `RUN` line go on at once. If it's ended early, the mark stays.
+- **After a reboot**, a mark from the earlier boot means that some entries were never synced. An install uses an entry only if it is on the list. It replaces any other entry it needs from npm's cache, or fetches it. An entry whose record has content hashes, such as a Built Store Entry that was checked once, is compared with them first and kept if they match. A build that wasn't checked yet has none, so its scripts run again. That one install is slower, about as slow as a first install with a full npm cache. Entries it doesn't need stay as they are, and the next Entry Check compares them with npm's cache.
+- **A store from a CI cache or a copy** can hold a mark too. The mark contains its own inode number and creation time, so npm-reflink sees that it's a copy and ignores it.
+
+What this leaves uncovered:
+
+- Entries that npm-reflink 0.6.0 or older adds, which leave no mark.
+- A store that another tool copied or unpacked just before the power loss.
+- A disk that loses data it had reported as written.
+- `node_modules` itself. As with npm, what an install wrote right before a power loss can be damaged. Run `npm ci` again.
+- Stores for which npm-reflink can't tell a reboot of this machine: on network and shared drives, on every filesystem except ext4, XFS, Btrfs, tmpfs and APFS, and in a container's own filesystem. A Docker volume is protected, as long as its filesystem is one of these. Installs use every entry there.
+- Stores that something with another boot id has used: a machine through a network or shared drive, a systemd-nspawn or LXC container, or a system without `/proc`. Such a store has the file `v2/sync/maybe-shared` and stays unprotected until you delete the file.
+- Linux without `/proc`. npm-reflink can't tell one boot from the next there, so it uses every entry.
 
 ## Materialization
 
@@ -237,7 +257,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
-| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership and ACL syscalls. |
+| `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), which entries reached the disk (`store/sync/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership, ACL, boot id and sync syscalls. |
 | `fault/` | Fault points for tests, compiled out of release builds ([Fault points](worker-protocol.md#fault-points)). |
 | `cacache/`, `extract/` | The Cacache Bridge and tarball extraction. |
 | `bin_links/` | `.bin` links. |
