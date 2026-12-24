@@ -185,11 +185,6 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
     for entry in inert.as_object_mut().unwrap().values_mut() {
         entry["ideallyInert"] = json!(true);
     }
-    let mut one_unlisted = inert.clone();
-    one_unlisted
-        .as_object_mut()
-        .unwrap()
-        .remove("node_modules/tool-aix");
     let mut one_older = inert.clone();
     one_older["node_modules/tool-aix"]["version"] = json!("0.9.0");
 
@@ -198,8 +193,11 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         listed[loc] = skipped[loc].clone();
         listed
     };
-    let mut unlisted = inert.clone();
-    unlisted.as_object_mut().unwrap().remove(BUNDLED);
+    let unlisted = |loc: &str| {
+        let mut listed = inert.clone();
+        listed.as_object_mut().unwrap().remove(loc);
+        listed
+    };
 
     let listed = |label, npm, up_to_date| ListedSkip {
         label,
@@ -245,7 +243,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         },
         ListedSkip {
             listed: unmarked(BUNDLED),
-            saved: Some(unlisted.clone()),
+            saved: Some(unlisted(BUNDLED)),
             ..listed("npm drops an unmarked bundled entry", "11.6.0", true)
         },
         ListedSkip {
@@ -253,12 +251,12 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             ..listed("npm marks or drops a bundled entry", "11.6.1", false)
         },
         ListedSkip {
-            listed: unlisted.clone(),
+            listed: unlisted(BUNDLED),
             saved: Some(unmarked(BUNDLED)),
             ..listed("npm adds a missing bundled entry", "11.6.0", true)
         },
         ListedSkip {
-            listed: unlisted.clone(),
+            listed: unlisted(BUNDLED),
             saved: Some(unmarked(BUNDLED)),
             ..listed("npm adds a missing bundled entry", "11.6.1", true)
         },
@@ -267,7 +265,12 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             ..listed("npm rereads the tree", "11.6.1", false)
         },
         ListedSkip {
-            listed: one_unlisted,
+            listed: unlisted(SPARE),
+            saved: Some(unmarked(SPARE)),
+            ..listed("npm adds a missing optional entry", "11.6.1", true)
+        },
+        ListedSkip {
+            listed: unlisted("node_modules/tool-aix"),
             ..listed("npm adds an entry", "11.6.1", false)
         },
         ListedSkip {
@@ -356,7 +359,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         );
         if case.up_to_date {
             let tree = noop_tree_state(tmp.path(), &plan, &manifests).unwrap();
-            let rereads = case.listed[SPARE]["ideallyInert"] != true
+            let rereads = case.listed.get(SPARE) == Some(&skipped[SPARE])
                 || case.listed.get(BUNDLED) == Some(&skipped[BUNDLED]);
             let counted = (tree.counted_as_added, tree.counted_as_changed);
             assert_eq!(counted, (if rereads { 3 } else { 0 }, 0), "{label}");
@@ -377,10 +380,11 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
                 fs::write(&hidden_path, lockfile.to_string()).unwrap();
                 noop_tree_state(tmp.path(), &plan, &manifests)
             };
-            let changed = without_command("tool-aix").map(|tree| tree.counted_as_changed);
+            let changed = without_command("tool-aix")
+                .map(|tree| (tree.counted_as_changed, Vec::from_iter(tree.bin_dirs)));
             let expected = match (rereads, case.root_script) {
-                (true, _) => Some(0),
-                (false, false) => Some(1),
+                (true, _) => Some((0, vec![])),
+                (false, false) => Some((1, vec!["node_modules/.bin".to_owned()])),
                 (false, true) => None,
             };
             assert_eq!(changed, expected, "{label}, but tool-aix has no command");

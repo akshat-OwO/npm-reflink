@@ -29,13 +29,14 @@ pub(crate) enum HiddenEntries {
     Stale,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoopTree {
     pub(crate) entries: HiddenEntries,
     pub(crate) installed_bundles_differ: bool,
     pub(crate) skip_entries: SkipEntries,
     pub(crate) counted_as_added: usize,
     pub(crate) counted_as_changed: usize,
+    pub(crate) bin_dirs: BTreeSet<String>,
     pub(crate) reread_at: Option<SystemTime>,
 }
 
@@ -62,6 +63,7 @@ pub(crate) fn noop_tree_state(
         skip_entries: SkipEntries::NotListed,
         counted_as_added: 0,
         counted_as_changed: 0,
+        bin_dirs: BTreeSet::new(),
         reread_at: None,
     };
     let up_to_date = match plan.linked.as_ref() {

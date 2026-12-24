@@ -1,7 +1,14 @@
-use std::{borrow::Cow, collections::BTreeMap, fs, io, ops::Bound, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    ops::Bound,
+    path::Path,
+};
 
 use crate::{
     eligibility::Plan,
+    hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
     reconcile::{is_same_left_out, left_out_links_exist},
 };
@@ -29,7 +36,8 @@ pub(super) struct ListedSkips {
     missing: usize,
     never_marked_missing: bool,
     without_link: usize,
-    bundler_without_link: bool,
+    bin_dirs: BTreeSet<String>,
+    changes_more: bool,
 }
 
 impl ListedSkips {
@@ -41,7 +49,8 @@ impl ListedSkips {
             missing: 0,
             never_marked_missing: false,
             without_link: 0,
-            bundler_without_link: false,
+            bin_dirs: BTreeSet::new(),
+            changes_more: false,
         };
         let mut unlisted_outside_bundles = false;
         for loc in &plan.listed_skips {
@@ -67,7 +76,9 @@ impl ListedSkips {
             }
             if !bundled && !left_out_links_exist(cwd, loc, locked) {
                 found.without_link += 1;
-                found.bundler_without_link |= has_packages_inside(hidden, loc);
+                let (nm_dir, _) = split_nm_dir_and_entry(loc)?;
+                found.bin_dirs.insert(format!("{nm_dir}/.bin"));
+                found.changes_more |= has_skips_inside(plan, loc) || !cwd.join(nm_dir).is_dir();
             }
             found.count += 1;
             found.unmarked += usize::from(!entry.ideally_inert);
@@ -91,11 +102,11 @@ impl ListedSkips {
             .count()
     }
 
-    pub(super) fn counted_as_changed(&self, newer_workspace: bool) -> usize {
+    pub(super) fn changed(&self, newer_workspace: bool) -> (usize, BTreeSet<String>) {
         if newer_workspace || self.npm_rereads_the_tree() {
-            0
+            (0, BTreeSet::new())
         } else {
-            self.without_link
+            (self.without_link, self.bin_dirs.clone())
         }
     }
 
@@ -105,7 +116,7 @@ impl ListedSkips {
         }
         let rereads = newer_workspace || self.npm_rereads_the_tree();
         if !rereads {
-            return (!self.bundler_without_link).then_some(if self.missing > 0 {
+            return (!self.changes_more).then_some(if self.missing > 0 {
                 SkipEntries::AddsBundled
             } else {
                 SkipEntries::Kept
@@ -127,10 +138,10 @@ fn is_absent(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
-fn has_packages_inside(hidden: &Packages<'_>, loc: &str) -> bool {
+fn has_skips_inside(plan: &Plan, loc: &str) -> bool {
     let folder = format!("{loc}/node_modules/");
-    hidden
+    plan.listed_skips
         .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
         .next()
-        .is_some_and(|(inside, _)| inside.starts_with(folder.as_str()))
+        .is_some_and(|inside| inside.starts_with(folder.as_str()))
 }

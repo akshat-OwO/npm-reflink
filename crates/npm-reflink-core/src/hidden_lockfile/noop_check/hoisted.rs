@@ -304,7 +304,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     };
     let counted_as_added = listed_skips.counted_as_added(plan, newer_workspace);
-    let counted_as_changed = listed_skips.counted_as_changed(newer_workspace);
+    let (counted_as_changed, bin_dirs) = listed_skips.changed(newer_workspace);
     if counted_as_added + counted_as_changed > 0
         && !plan.ignore_scripts
         && manifests.root.has_dependencies_script()
@@ -318,6 +318,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
         skip_entries,
         counted_as_added,
         counted_as_changed,
+        bin_dirs,
         reread_at: newer_workspace.then_some(checked_at),
     };
     true

@@ -285,7 +285,10 @@ pub(super) fn noop_or_in_place(
         let t_noop = Instant::now();
         let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
-        if tree_state.is_some_and(|tree| tree.installed_bundles_differ) {
+        if tree_state
+            .as_ref()
+            .is_some_and(|tree| tree.installed_bundles_differ)
+        {
             ctx.plan
                 .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests, None)
                 .map_err(FastPathError::InstalledBundles)?;
