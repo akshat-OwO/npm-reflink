@@ -5,7 +5,7 @@ use super::*;
 const TOUCH_HIDDEN_LOCKFILE: &str = "touch node_modules/.package-lock.json";
 const TOUCH_LOCKFILE: &str = "touch package-lock.json";
 
-fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> std::io::Result<PathBuf> {
+fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> PathBuf {
     let binary = dir.join("npm-reflink-logged");
     let real = env!("CARGO_BIN_EXE_npm-reflink");
     let script = format!(
@@ -13,12 +13,12 @@ fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> std::io::Result<
          echo run >> '{}'\n'{real}' \"$@\"\nstatus=$?\n{after_a_run}\nexit $status\n",
         log.display()
     );
-    fs::write(&binary, script)?;
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
-    Ok(binary)
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    binary
 }
 
-pub(super) fn project_npm_resolves_every_time() -> Files {
+fn project_npm_resolves_every_time() -> Files {
     let root = json!({
         "name": "resolves",
         "version": "1.0.0",
@@ -66,7 +66,7 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
             }
             let bin_dir = dir.with_extension("bin");
             fs::create_dir_all(&bin_dir).unwrap();
-            let binary = logging_binary(&bin_dir, &log, after_a_run).unwrap();
+            let binary = logging_binary(&bin_dir, &log, after_a_run);
             let out = h
                 .npm_cmd(dir, hook)
                 .env("NPM_REFLINK_BIN", binary)

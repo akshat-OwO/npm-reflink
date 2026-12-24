@@ -208,8 +208,6 @@ pub struct FastPathResult {
     pub post_resolve: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub rules_out_linked: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub decided_by_project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_unchanged: Option<Box<IfUnchanged>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,7 +294,6 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             rules_out_linked: false,
-            decided_by_project: false,
             if_unchanged: None,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
@@ -356,7 +353,6 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             rules_out_linked: false,
-            decided_by_project: false,
             if_unchanged: None,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
@@ -410,7 +406,6 @@ impl FastPathResult {
             hidden_lockfile_format: None,
             post_resolve: false,
             rules_out_linked: false,
-            decided_by_project: false,
             if_unchanged: None,
             diff: None,
             bundle_flags: BTreeMap::new(),

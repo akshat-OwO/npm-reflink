@@ -156,7 +156,6 @@ pub(super) fn evaluate<'r>(
                 FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned);
             result.post_resolve = resolvable;
             result.rules_out_linked = rules_out_linked;
-            result.decided_by_project = true;
             if let Some(plan) = evaluated.if_resolved_unchanged
                 && let (Some(config), Some(lockfile_raw), Some(manifests)) = (
                     evaluated.config,

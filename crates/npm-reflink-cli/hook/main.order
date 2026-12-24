@@ -59,7 +59,6 @@ entry/interrupts.cjs
 entry/prefetch.cjs
 entry/git.cjs
 entry/prefetch-fast-path.cjs
-entry/expected-hand-over.cjs
 entry/dispatch.cjs
 entry/finish.cjs
 entry/finish-fast-path.cjs
