@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
 use super::*;
 
@@ -107,6 +107,59 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
         let [expected, mode] = [&vanilla, &hooked]
             .map(|dir| fs::metadata(dir.join("ws/cli.js")).unwrap().permissions());
         assert_eq!(mode, expected, "{case}");
+        assert_projects_match(&vanilla, &hooked);
+    }
+}
+
+fn installed_files(dir: &Path, found: &mut Vec<(PathBuf, fs::Metadata)>) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let meta = fs::symlink_metadata(entry.path()).unwrap();
+        if meta.is_dir() {
+            installed_files(&entry.path(), found);
+        } else if meta.is_file() {
+            found.push((entry.path(), meta));
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_tree_with_private_files_is_left_to_the_binary() {
+    if !assert_npm_available() || !resolves_with_fast_path(Strategy::Hoisted) {
+        return;
+    }
+    let h = Harness::new();
+    let files = project_npm_resolves_every_time();
+    let [vanilla, hooked] = ["private-vanilla", "private-hooked"].map(|name| h.dir(name));
+    for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
+        write_project(dir, &files);
+        h.npm(dir, hook, &["install"]);
+    }
+    let shared = |dir: &Path| {
+        let mut found = Vec::new();
+        installed_files(&dir.join("node_modules"), &mut found);
+        found.retain(|(_, meta)| meta.nlink() > 1 || meta.mode() & 0o200 == 0);
+        found.into_iter().map(|(file, _)| file).collect::<Vec<_>>()
+    };
+    if cfg!(target_os = "linux") {
+        assert!(shared(&hooked).contains(&hooked.join("node_modules/keep/index.js")));
+    }
+    for install in ["first", "second"] {
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let out = h
+            .npm_cmd(&hooked, true)
+            .env("NPM_REFLINK_HARDLINKS", "0")
+            .arg("install")
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(out.status.success(), "{install}: {stderr}");
+        assert!(
+            stderr.contains("post-resolve fast-path: status=noop"),
+            "{install}: {stderr}"
+        );
+        assert!(!stderr.contains("worker pid="), "{install}: {stderr}");
+        assert_eq!(shared(&hooked), Vec::<PathBuf>::new(), "{install}");
+        assert_eq!(npm_summary(&out), npm_summary(&plain), "{install}");
         assert_projects_match(&vanilla, &hooked);
     }
 }

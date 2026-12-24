@@ -68,6 +68,8 @@ pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 
 pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
 
+pub const POST_RESOLVE_HARDLINKS_REASON: &str = "post-resolve-hardlinks";
+
 pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
 
 pub const HIDDEN_LOCKFILE_FORMAT_REASON: &str = "hidden-lockfile-format";

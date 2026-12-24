@@ -58,10 +58,17 @@ function patchRunScript(x) {
             umask: getCfg('umask'),
             ignoreScripts: Boolean(getCfg('ignore-scripts')),
           };
-          if (typeof options.path === 'string') {
-            packageIsolation = { prefix, isolationOpts };
+          const isForProject =
+            typeof options.path === 'string' &&
+            path.resolve(options.path) === prefix &&
+            !options.cmd &&
+            ROOT_LIFECYCLE_EVENTS.includes(options.event);
+          if (!isForProject || (await x.needsMutableForProjectScripts(isolationOpts))) {
+            if (typeof options.path === 'string') {
+              packageIsolation = { prefix, isolationOpts };
+            }
+            await isolateTreeOnce(prefix, isolationOpts);
           }
-          await isolateTreeOnce(prefix, isolationOpts);
         }
       } catch (err) {
         debugLog(`isolate-tree before run-script failed: ${err && err.message}`);

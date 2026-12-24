@@ -26,7 +26,7 @@ pub(super) fn isolate_tree(
         service.materializer(),
         npm_umask,
     ) {
-        Ok(()) => json!({ "id": id, "ok": true }),
+        Ok(_) => json!({ "id": id, "ok": true }),
         Err(err) => error_response(id.clone(), &err.to_string()),
     }
 }

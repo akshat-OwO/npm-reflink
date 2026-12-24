@@ -115,6 +115,9 @@ function installExtractHook(
     isolatedPrefixes.set(resolved, promise);
     return promise;
   }
+  function treeNeedsNoIsolation(prefix) {
+    isolatedPrefixes.set(path.resolve(prefix), Promise.resolve());
+  }
 
   const isolatedPackages = new Map();
   function isolatePackageOnce(prefix, dir, opts) {
@@ -173,6 +176,7 @@ function installExtractHook(
     path,
     npmConfig,
     isolateTreeOnce,
+    treeNeedsNoIsolation,
     isolatePackageOnce,
     rebuildUnloaded,
     storeExtractedDirs,
