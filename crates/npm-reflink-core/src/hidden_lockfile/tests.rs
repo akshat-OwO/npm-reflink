@@ -119,6 +119,13 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
 }
 
 #[cfg(unix)]
+#[derive(PartialEq)]
+enum OtherBundler {
+    NeededBySkipped,
+    NeededByInstalled,
+}
+
+#[cfg(unix)]
 struct ListedSkip {
     label: &'static str,
     npm: &'static str,
@@ -128,6 +135,7 @@ struct ListedSkip {
     listed: serde_json::Value,
     saved: Option<serde_json::Value>,
     folder: Option<&'static str>,
+    other_bundler: Option<OtherBundler>,
     up_to_date: bool,
 }
 
@@ -137,6 +145,9 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
     const BUNDLED: &str = "node_modules/holder/node_modules/inner";
     const EXTRA: &str = "node_modules/holder/node_modules/extra";
     const SPARE: &str = "node_modules/tool-win32/node_modules/spare";
+    const OTHER: &str = "node_modules/other";
+    const OTHER_PART: &str = "node_modules/other/node_modules/part";
+    const INSTALLED: [&str; 3] = ["node_modules/tool", OTHER, OTHER_PART];
     let entry = |name: &str, fields: serde_json::Value| {
         let mut entry = json!({
             "version": "1.0.0",
@@ -207,6 +218,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         listed: inert.clone(),
         saved: None,
         folder: None,
+        other_bundler: None,
         up_to_date,
     };
     for case in [
@@ -287,12 +299,42 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             ..listed("npm omits them now", "11.6.1", false)
         },
         ListedSkip {
+            other_bundler: Some(OtherBundler::NeededBySkipped),
+            ..listed("only a skipped package needs a bundler", "11.6.1", true)
+        },
+        ListedSkip {
+            listed: unmarked(SPARE),
+            other_bundler: Some(OtherBundler::NeededBySkipped),
+            ..listed("npm forgets what needs the bundle", "11.6.1", false)
+        },
+        ListedSkip {
+            listed: unmarked(SPARE),
+            other_bundler: Some(OtherBundler::NeededByInstalled),
+            ..listed("an installed package needs the bundler", "11.6.1", true)
+        },
+        ListedSkip {
             os: "win32",
             ..listed("one fits this machine", "11.6.1", false)
         },
     ] {
         let label = format!("npm {}: {}", case.npm, case.label);
         let mut packages = skipped.clone();
+        let mut tool = tool.clone();
+        if let Some(needed) = &case.other_bundler {
+            packages[OTHER] = entry(
+                "other",
+                json!({
+                    "optional": true,
+                    "dependencies": {"part": "1.0.0"},
+                    "bundleDependencies": ["part"],
+                }),
+            );
+            packages[OTHER_PART] = skipped[SPARE].clone();
+            packages["node_modules/tool-win32"]["optionalDependencies"]["other"] = json!("1.0.0");
+            if *needed == OtherBundler::NeededByInstalled {
+                tool["optionalDependencies"]["other"] = json!("1.0.0");
+            }
+        }
         let root = if case.tool_installed {
             packages["node_modules/tool"] = tool.clone();
             json!({"name": "demo", "version": "1.0.0", "dependencies": {"tool": "1.0.0"}})
@@ -340,13 +382,21 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
         {
             fs::create_dir(nm.join(folder)).unwrap();
         }
+        if case.other_bundler.is_some() {
+            for (loc, name) in [(OTHER_PART, "part"), (OTHER, "other")] {
+                let folder = tmp.path().join(loc);
+                fs::create_dir_all(&folder).unwrap();
+                let manifest = json!({"name": name, "version": "1.0.0"}).to_string();
+                fs::write(folder.join("package.json"), manifest).unwrap();
+            }
+        }
         if case.tool_installed {
             let manifest = json!({"name": "tool", "version": "1.0.0"}).to_string();
             fs::write(nm.join("tool/package.json"), manifest).unwrap();
         }
         fs::write(tmp.path().join("package-lock.json"), &lock_raw).unwrap();
         let hidden = lockfile["packages"].as_object_mut().unwrap();
-        hidden.retain(|loc, _| loc == "node_modules/tool");
+        hidden.retain(|loc, _| INSTALLED.contains(&loc.as_str()));
         hidden.extend(case.listed.as_object().unwrap().clone());
         let hidden_path = nm.join(HIDDEN_LOCKFILE_NAME);
         fs::write(&hidden_path, lockfile.to_string()).unwrap();
@@ -369,7 +419,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             let mut expected = lockfile["packages"].clone();
             if let Some(saved) = &case.saved {
                 let expected = expected.as_object_mut().unwrap();
-                expected.retain(|loc, _| loc == "node_modules/tool");
+                expected.retain(|loc, _| INSTALLED.contains(&loc.as_str()));
                 expected.extend(saved.as_object().unwrap().clone());
             }
             assert_eq!(kept["packages"], expected, "{label}");

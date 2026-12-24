@@ -122,7 +122,10 @@ impl ListedSkips {
             });
         }
         let changes = self.dropped_when_reread > 0 || self.missing > 0;
-        if self.never_marked_missing || (plan.marks_bundled_skips && changes) {
+        if self.never_marked_missing
+            || plan.unpack_skips.leaves_a_bundle
+            || (plan.marks_bundled_skips && changes)
+        {
             return None;
         }
         Some(if self.dropped_when_reread > 0 {
