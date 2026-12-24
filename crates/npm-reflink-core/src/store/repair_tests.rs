@@ -681,7 +681,7 @@ fn an_entry_an_install_uses_is_handed_to_its_check_once() {
         install.note_used([&entry]);
         assert_eq!(install.take_used().len(), 1, "{case}");
         install.note_used([&entry]);
-        assert!(!install.has_used(), "{case}: owed twice");
+        assert!(!install.owes_check(), "{case}: owed twice");
     }
 }
 

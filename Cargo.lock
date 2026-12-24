@@ -394,6 +394,7 @@ dependencies = [
  "memchr",
  "npm-reflink-testing",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

@@ -43,6 +43,8 @@ pub(super) struct Checks {
     used: Mutex<BTreeSet<EntryKey>>,
     taken: Mutex<BTreeSet<EntryKey>>,
     sha1: Mutex<BTreeMap<Integrity, Sha1Digest>>,
+    has_published: AtomicBool,
+    published_taken: AtomicBool,
     notices_read: AtomicBool,
     builds_dropped: AtomicBool,
 }
@@ -86,8 +88,19 @@ impl Store {
         locked(&self.checks.sha1).extend(known);
     }
 
-    pub fn has_used(&self) -> bool {
-        !locked(&self.checks.used).is_empty()
+    pub fn owes_check(&self) -> bool {
+        let owes_sync = self.checks.has_published.load(Ordering::Relaxed)
+            && !self.checks.published_taken.load(Ordering::Relaxed);
+        owes_sync || !locked(&self.checks.used).is_empty()
+    }
+
+    pub(super) fn note_published(&self) {
+        self.checks.has_published.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_published(&self) -> bool {
+        self.checks.has_published.load(Ordering::Relaxed)
+            && !self.checks.published_taken.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn note_used<'a>(&self, entries: impl IntoIterator<Item = &'a StoreEntry>) {

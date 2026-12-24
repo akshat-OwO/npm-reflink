@@ -258,10 +258,12 @@ impl Store {
             }
         }
         crate::fault::point(phase.finalized());
+        self.announce(&(kind, *integrity), &staging_path)?;
 
         match crate::fs_ops::rename_managed(&staging_path, &final_path) {
             Ok(()) => {
                 guard.disarm();
+                self.note_published();
                 if kind == EntryKind::ReadOnly {
                     ensure_dir_read_only(&final_path, *integrity)?;
                 }

@@ -52,6 +52,7 @@ impl Store {
             return Ok(StoreReadGuard { file: Some(file) });
         }
         let guard = self.read_guard_uncached()?;
+        self.look_for_the_mark_again();
         if let Some(file) = &guard.file {
             *held = Arc::downgrade(file);
         }

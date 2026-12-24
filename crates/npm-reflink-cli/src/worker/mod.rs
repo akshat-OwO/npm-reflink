@@ -187,7 +187,7 @@ fn note_store_checks(store: &Store, response: &mut Value) {
     if !repaired.is_empty() {
         response["repaired"] = json!(repaired);
     }
-    if store.has_used() {
+    if store.owes_check() {
         response["checksEntries"] = Value::Bool(true);
     }
 }

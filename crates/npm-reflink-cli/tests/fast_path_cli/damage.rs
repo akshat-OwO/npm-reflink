@@ -76,7 +76,7 @@ impl Sandbox {
         let fake_npm = self.scratch.path().join("lib/node_modules/npm");
         let mut args = extra.to_vec();
         args.extend(["--command", "ci", "--", "--no-audit"]);
-        fast_path_cli_cmd(
+        let mut cmd = fast_path_cli_cmd(
             project.path(),
             self.store.path(),
             self.cache.path(),
@@ -84,7 +84,9 @@ impl Sandbox {
             Some((&fake_node, &fake_npm)),
             &args,
             false,
-        )
+        );
+        cmd.env("NPM_REFLINK_TEST_BOOT_ID", "this-boot");
+        cmd
     }
 
     fn install(&self, extra: &[&str]) -> (TempDir, serde_json::Value) {
@@ -256,6 +258,50 @@ fn a_store_without_records_keeps_the_fast_path_and_is_compared_with_npms_cache()
             "damaged={damaged}: {answer}"
         );
     }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn the_first_install_after_a_power_loss_replaces_what_was_not_synced() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let sandbox = Sandbox::new();
+    let (first, _) = sandbox.install(&[]);
+    let pristine = installed(&first);
+    let sync_dir = sandbox.store.path().join("v2/sync");
+    let files_in = |dir: &Path| -> Vec<_> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name())
+            .collect()
+    };
+    assert_eq!(
+        files_in(&sync_dir),
+        ["confirmed"],
+        "synced after npm exited"
+    );
+
+    let file = sandbox.entry().join("index.js");
+    let before = fs::metadata(&file).unwrap();
+    unlock(&file);
+    fs::write(&file, vec![0; usize::try_from(before.len()).unwrap()]).unwrap();
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    fs::remove_file(sync_dir.join("confirmed")).unwrap();
+    fs::write(sync_dir.join("boot-that-lost-power"), "").unwrap();
+
+    let (rebooted, answer) = sandbox.install(&[]);
+    assert_eq!(answer["status"], "done", "{answer}");
+    assert_eq!(installed(&rebooted), pristine);
+    assert!(answer.get("repaired").is_none(), "{answer}");
+    assert_eq!(files_in(&sync_dir), ["confirmed"], "settled");
+
+    let unpacked_again = fs::metadata(sandbox.entry()).unwrap().ino();
+    let (next, _) = sandbox.install(&[]);
+    assert_eq!(installed(&next), pristine);
+    assert_eq!(fs::metadata(sandbox.entry()).unwrap().ino(), unpacked_again);
 }
 
 #[cfg(unix)]

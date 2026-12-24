@@ -163,8 +163,9 @@ pub fn integrity_memo_files(store: &Path) -> Vec<PathBuf> {
 }
 
 pub fn forget_entry_records(store: &Path) {
-    fs::remove_file(store.join("v2/new-records")).unwrap();
-    let _ = fs::remove_dir_all(store.join("v2/records"));
+    let logged = fs::remove_file(store.join("v2/new-records"));
+    let filed = fs::remove_dir_all(store.join("v2/records"));
+    assert!(logged.is_ok() || filed.is_ok(), "no records to forget");
 }
 
 pub fn entry_records(store: &Path) -> Vec<PathBuf> {
