@@ -56,14 +56,11 @@ jobs:
           set -euo pipefail
           node --version; npm --version; nproc
           work="$(scripts/bench-ci/mount-fs.sh ext4)"
-          npm="$(npm root -g)/npm"
-          cp -r "$npm" "$work/npm"
-          for label in main cache; do
-            for scenario in ${{ inputs.split }}; do
-              echo "== $label"
-              node scripts/again/split.mjs "$work/$label" "$work/npm" "$RUNNER_TEMP/bins/$label/npm-reflink" "$scenario" "${{ inputs.rounds }}"
-            done
-          done | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/out"
+          export WORK="$work" BINS="$RUNNER_TEMP/bins"
+          OUT="$RUNNER_TEMP/out/bare.json" BARE=1 node scripts/again/parts.mjs x "${{ inputs.rounds }}" plain plain2 off=cache,NPM_REFLINK=0 cache=cache norun=cache,PATCH=norun noextract=cache,PATCH=noextract noisolated=cache,PATCH=noisolated noprefetch=cache,NPM_REFLINK_RESOLVE_PREFETCH=0 noindex=cache,NPM_REFLINK_PACKUMENT_INDEX=0 nosearch=cache,PATCH=nosearch least=cache,PATCH=norun+noextract+noisolated,NPM_REFLINK_RESOLVE_PREFETCH=0,NPM_REFLINK_PACKUMENT_INDEX=0
+          OUT="$RUNNER_TEMP/out/inner.json" INNER=1 node scripts/again/parts.mjs x "${{ inputs.rounds }}" plain cache=cache
+          for f in bare inner; do python3 scripts/again/sum.py "$RUNNER_TEMP/out/$f.json"; done | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Time installs npm takes over
         if: inputs.split == ''
         env:
