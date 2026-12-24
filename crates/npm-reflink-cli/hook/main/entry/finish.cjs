@@ -157,10 +157,12 @@ function startFinish(
   const reportableUnreviewed = hasAllowScriptsReporter ? unreviewedScripts : [];
   const needsRootLifecycle =
     !ignoreScripts && hasRootLifecycleScripts(fs, path, cwd, lifecycleEvents);
+  const runsDependenciesScripts = Boolean(result.runsDependenciesScripts);
   const needsNpmApi =
     result.timing ||
     scriptPlan.length > 0 ||
     needsRootLifecycle ||
+    runsDependenciesScripts ||
     reportableUnreviewed.length > 0 ||
     gitWarnings.length > 0;
   const buildCandidates = Array.isArray(result.buildCandidates) ? result.buildCandidates : [];
@@ -170,6 +172,7 @@ function startFinish(
   const serveBeforeNpm =
     scriptPlan.length > 0 &&
     !needsRootLifecycle &&
+    !runsDependenciesScripts &&
     reportableUnreviewed.length === 0 &&
     gitWarnings.length === 0 &&
     process.env.NPM_REFLINK_BUILD_CACHE !== '0' &&
@@ -259,6 +262,7 @@ function startFinish(
     plannedFunding,
     saveLockfile,
     needsRootLifecycle,
+    runsDependenciesScripts,
     writeSummary,
     reportableUnreviewed,
     runNpm,
