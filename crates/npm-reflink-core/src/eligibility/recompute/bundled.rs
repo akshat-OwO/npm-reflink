@@ -6,6 +6,7 @@ pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     nodes: Option<&'g [PlannedNode]>,
     calculated: Option<Vec<DepFlags>>,
     recalculation: &'g FlagRecalculation<'g>,
+    forgotten_bundlers: Option<&'g BTreeSet<String>>,
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
@@ -14,12 +15,14 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         nodes: Option<&'g [PlannedNode]>,
         calculated: Option<Vec<DepFlags>>,
         recalculation: &'g FlagRecalculation<'g>,
+        forgotten_bundlers: Option<&'g BTreeSet<String>>,
     ) -> Self {
         Self {
             graph,
             nodes,
             calculated,
             recalculation,
+            forgotten_bundlers,
         }
     }
 
@@ -65,6 +68,13 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             if is_loaded && (entry.resolved.is_some() || entry.integrity.is_some()) {
                 fields.read_from_disk.insert(loc.to_string());
             }
+        }
+        if let Some(bundlers) = self.forgotten_bundlers {
+            fields.forgets_skipped = true;
+            fields.skipped_change_flags = self.recalculation.keeps_installed_packages()
+                && self
+                    .recalculation
+                    .changes_without_skipped(graph, nodes, packages, bundlers, fields);
         }
     }
 }

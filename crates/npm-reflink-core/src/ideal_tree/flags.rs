@@ -40,12 +40,15 @@ impl DepFlags {
     }
 
     fn left_by(walk: FlagWalk, entry: &LockfilePackage<'_>) -> Self {
-        let recorded = Self::of_entry(entry);
+        Self::of_entry(entry).loaded_by(walk)
+    }
+
+    pub(crate) fn loaded_by(self, walk: FlagWalk) -> Self {
         match walk {
-            FlagWalk::Queue => recorded,
+            FlagWalk::Queue => self,
             FlagWalk::Depth | FlagWalk::DepthMarkingPeers => Self {
-                dev_optional: recorded.dev_optional || recorded.dev || recorded.optional,
-                ..recorded
+                dev_optional: self.dev_optional || self.dev || self.optional,
+                ..self
             },
         }
     }
@@ -123,9 +126,9 @@ pub(crate) struct FlagGraph<'g, 'a> {
     pub(super) locs: Vec<&'a str>,
     pub(super) entries: Vec<&'a LockfilePackage<'a>>,
     pub(super) parents: Vec<Option<usize>>,
-    raw_edges: &'g [Vec<RawEdge<'g>>],
-    root: Option<usize>,
-    root_edges: Vec<RawEdge<'g>>,
+    pub(super) raw_edges: Cow<'g, [Vec<RawEdge<'g>>]>,
+    pub(super) root: Option<usize>,
+    pub(super) root_edges: Vec<RawEdge<'g>>,
     pub(super) names_in_order: &'g EdgeNames<'g>,
 }
 
@@ -187,7 +190,7 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
             locs,
             entries,
             parents,
-            raw_edges,
+            raw_edges: Cow::Borrowed(raw_edges),
             root,
             root_edges,
             names_in_order,
@@ -250,7 +253,10 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
     }
 
     pub(crate) fn calc_recorded(&self, walk: FlagWalk) -> Vec<DepFlags> {
-        let mut flags = self.recorded(walk);
+        self.calc_from(self.recorded(walk), walk)
+    }
+
+    pub(crate) fn calc_from(&self, mut flags: Vec<DepFlags>, walk: FlagWalk) -> Vec<DepFlags> {
         if let Some(root) = self.root {
             for (at, flags) in flags.iter_mut().enumerate() {
                 if at != root {
@@ -274,6 +280,24 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
             flags[node] = DepFlags::ALL;
         }
         self.unset_from(bundler, flags, walk);
+    }
+
+    pub(crate) fn calc_skipped_bundlers(
+        &self,
+        skipped: &BTreeSet<String>,
+        flags: &mut [DepFlags],
+        walk: FlagWalk,
+    ) {
+        let mut bundlers: Vec<&String> = skipped.iter().collect();
+        bundlers.sort_by_key(|loc| crate::eligibility::node_modules_depth(loc));
+        let bundlers: Vec<usize> = bundlers
+            .into_iter()
+            .filter_map(|loc| self.index_of(loc))
+            .collect();
+        for &bundler in &bundlers {
+            self.calc_loaded(bundler, &[], flags, walk);
+        }
+        self.keep_needed_shadows(&bundlers, flags);
     }
 
     fn unset_from(&self, start: usize, flags: &mut [DepFlags], walk: FlagWalk) {

@@ -209,20 +209,28 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
-    // flags. npm writes the ones it also saves in package-lock.json.
+    // When nothing has to be installed, the Hidden Lockfile keeps its old flags. npm writes the ones it
+    // also saves in package-lock.json. If npm didn't resolve the tree, only a package that is or was a dev
+    // dependency may keep them, and only in a project without bundled packages.
     known: 'old flags in the Hidden Lockfile',
     docs: ACCEPTED,
-    explains({ found, plain, path }) {
-      if (path.status !== 'noop' || !path.reason) return [];
+    explains({ found, plain, path, run }) {
+      if (path.status !== 'noop') return [];
       const packages = lockedPackages(plain);
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer|extraneous)"\]$/.exec(at) ?? [];
-          if (!field || !packages[location] || (field === 'extraneous' && packages[location].extraneous)) return false;
+      const hasBundle = Object.keys(packages).some((at) => isBundled(packages, at) && isInstalled(plain, at));
+      if (!path.reason && (run[0] !== 'install' || hasBundle)) return [];
+      const flags = entriesOf(found, 'hidden-lockfile').flatMap(([key, { at, text }]) => {
+        const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer|extraneous)"\]$/.exec(at) ?? [];
+        return field ? [{ key, location, field, text }] : [];
+      });
+      const changesDev = new Set(flags.filter(({ field }) => field === 'dev').map(({ location }) => location));
+      return flags
+        .filter(({ location, field, text }) => {
+          if (!packages[location] || (field === 'extraneous' && packages[location].extraneous)) return false;
+          if (!path.reason && (!['dev', 'devOptional'].includes(field) || !changesDev.has(location))) return false;
           return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
-        }),
-      );
+        })
+        .map(({ key }) => key);
     },
   },
   {
