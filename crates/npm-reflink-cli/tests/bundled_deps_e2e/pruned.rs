@@ -422,6 +422,9 @@ fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
         &[
             (Step::Install, "status=done"),
             (Step::RemoveWithLockfile("outer"), "status=noop"),
+            (Step::WithoutLockfile, "status=noop"),
+            (Step::NpmWithoutLockfile, ""),
+            (Step::WithoutLockfile, "status=noop"),
         ],
     );
     assert_installs_match_npm(
@@ -465,6 +468,8 @@ enum Step {
     Add(&'static str),
     Remove(&'static str),
     RemoveWithLockfile(&'static str),
+    WithoutLockfile,
+    NpmWithoutLockfile,
     Require(&'static str, &'static str),
     Replace(&'static str, &'static str),
 }
@@ -516,7 +521,10 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 serde_json::to_vec_pretty(&pkg).unwrap(),
             )
             .unwrap();
-            if matches!(step, Step::RemoveWithLockfile(_)) {
+            if matches!(
+                step,
+                Step::RemoveWithLockfile(_) | Step::WithoutLockfile | Step::NpmWithoutLockfile
+            ) {
                 fs::remove_file(project.join("package-lock.json")).unwrap();
             }
             if matches!(step, Step::Reinstall) {
@@ -546,6 +554,14 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             .output()
             .unwrap();
         assert_ok(&v_out, &case);
+        if matches!(step, Step::NpmWithoutLockfile) {
+            let out = isolated_npm_cmd(&hooked, &scratch, &vanilla_cache)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_ok(&out, &case);
+            continue;
+        }
         let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
             .args(&args)
             .output()
