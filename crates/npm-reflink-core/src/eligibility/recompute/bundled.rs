@@ -128,12 +128,27 @@ fn skipped_bundles_of<'n>(
         }
         let has_shrinkwrap = has_shrinkwrap(packages, bundler);
         let listed = packages_inside(packages, bundler)
-            .filter(|(_, entry)| bundle.unpacks && (has_shrinkwrap || entry.in_bundle))
+            .filter(|(loc, entry)| {
+                bundle.unpacks
+                    && (has_shrinkwrap
+                        || entry.in_bundle
+                            && (entry.resolved.is_none() || may_ship(bundler, bundle, loc)))
+            })
             .map(|(loc, _)| loc)
             .collect();
         bundles.insert(bundler.as_str(), listed);
     }
     bundles
+}
+
+fn may_ship(bundler: &str, bundle: &SkippedBundler, loc: &str) -> bool {
+    let inside = loc
+        .strip_prefix(bundler)
+        .map(|loc| loc.trim_start_matches('/'));
+    match (&bundle.store_entry, inside) {
+        (Some(dir), Some(inside)) => dir.join(inside).join("package.json").is_file(),
+        _ => true,
+    }
 }
 
 fn has_unlisted_copy(packages: &Packages<'_>, bundler: &str, bundle: &SkippedBundler) -> bool {

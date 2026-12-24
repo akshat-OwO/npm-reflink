@@ -74,3 +74,57 @@ fn a_package_keeps_its_flags_when_the_tarball_has_its_own_copy() {
         assert_eq!(outer, read[OUTER], "npm {npm}");
     }
 }
+
+#[test]
+fn npm_keeps_the_tarball_fields_of_a_package_the_skipped_bundle_does_not_ship() {
+    const BESIDE: &str = "node_modules/host/node_modules/beside";
+    let root = json!({"name": "project", "optionalDependencies": {"unfit": "1.0.0"}});
+    let optional = |name: &str, fields| with_flags(entry(name, fields), &["optional"]);
+    let packages = json!({
+        "": root,
+        "node_modules/unfit": optional("unfit", json!({
+            "os": ["win32"], "dependencies": {"host": "1.0.0"},
+        })),
+        HOST: optional("host", json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        })),
+        INNER: {
+            "version": "1.0.0", "inBundle": true, "optional": true,
+            "optionalDependencies": {"beside": "1.0.0"},
+        },
+        BESIDE: with_flags(optional("beside", json!({})), &["inBundle"]),
+    });
+    for ships_beside in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let dir = dir.path();
+        let store = Store::new(dir.join("store"));
+        let integrity: Integrity = packages[HOST]["integrity"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let shipped = ["inner", "beside"]
+            .into_iter()
+            .take(1 + usize::from(ships_beside));
+        for name in shipped {
+            write(
+                &store.entry_path(&integrity),
+                &format!("node_modules/{name}/package.json"),
+                &json!({"name": name, "version": "1.0.0", "optionalDependencies": {}}),
+            );
+        }
+        let lock = json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
+        write(dir, "package.json", &root);
+        write(dir, "package-lock.json", &lock);
+        let dirs = IntegrityDirs {
+            store_dir: Some(store.root().to_owned()),
+            ..IntegrityDirs::default()
+        };
+        let plan = planned_with(dir, NPM_10, "install", &dirs);
+        assert_eq!(
+            plan.recomputed.read_from_disk.contains(BESIDE),
+            ships_beside,
+            "the tarball ships it: {ships_beside}"
+        );
+    }
+}
