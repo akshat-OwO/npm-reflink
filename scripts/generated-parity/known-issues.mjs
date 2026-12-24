@@ -172,7 +172,7 @@ const withoutAudit = (text) =>
     .replace(/^(.*?),(?: and)? audited \d+ packages? in /m, (_, counts) => `${counts.replace(/, (?=\w+ \d+ packages?$)/, ', and ')} in `)
     .replace(/\nfound 0 vulnerabilities\n/, '');
 
-const ADDED = /^added (\d+) packages?(?:, )?/m;
+const ADDED = /^(?:up to date|added (\d+) packages?)(?:, (?:and )?)?/m;
 
 /** How many more packages npm-reflink says it added, or 0 when anything else differs. */
 function moreAdded(npm, ours) {
@@ -226,15 +226,17 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
+    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`, and get the
+    // flags npm leaves out next to it.
     known: 271,
     explains({ found, plain, path }) {
       if (!path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(
         entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["extraneous"\]$/.exec(at)?.[1];
-          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(extraneous|dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
+          if (packages[location]?.inBundle !== true) return false;
+          return field === 'extraneous' ? text.endsWith(': true -> (absent)') : packages[location].extraneous && text.endsWith(': (absent) -> true');
         }),
       );
     },
@@ -438,6 +440,27 @@ export const RULES = [
     },
   },
   {
+    // Only on 11.6.1 and 11.6.2: after a bundler whose tarball lacks its bundle, npm works out the flags
+    // again, and can clear `peer` for a package the bundler needs. package-lock.json keeps it.
+    known: 'peer flag in the Hidden Lockfile',
+    docs: ACCEPTED,
+    explains({ found, plain, npmVersion, testCase }) {
+      if (!['11.6.1', '11.6.2'].includes(npmVersion)) return [];
+      const packages = lockedPackages(plain);
+      const bundlers = Object.keys(packages).filter((at) => {
+        const { name = packageName(at), version, bundleDependencies } = packages[at];
+        return at && bundleDependencies && Object.keys(testCase.packages[name]?.[version]?.$bundled ?? {}).length === 0;
+      });
+      const needed = withDependencies(packages, bundlers);
+      return keysOf(
+        entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+          const location = /^\["packages"\]\["([^"]+)"\]\["peer"\]$/.exec(at)?.[1];
+          return packages[location]?.peer && needed.has(location) && text.endsWith(': (absent) -> true');
+        }),
+      );
+    },
+  },
+  {
     // npm's two lockfiles disagree about a package whose bundler doesn't list it: only the Hidden
     // Lockfile has `inBundle`. After npm resolved the tree, npm-reflink's has it in neither.
     known: 'inBundle flag in the Hidden Lockfile',
@@ -535,6 +558,7 @@ export const RULES = [
   {
     // With `linked`, npm also counts a package it didn't add, below a skipped optional one.
     known: 'added count with linked',
+    docs: ACCEPTED,
     explains({ found, plain, reflink, path, workDir, testCase }) {
       if (path.status !== 'done-after-resolve' || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
       return moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir)) < 0 ? keysOf(entriesOf(found, 'stdout')) : [];

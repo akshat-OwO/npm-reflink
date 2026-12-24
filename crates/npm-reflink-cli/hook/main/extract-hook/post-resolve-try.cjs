@@ -211,6 +211,13 @@ async function tryPostResolve(x, r, arb, options) {
     installedInBundles,
     result,
   });
+  const fetchedBundled = postResolveFetchedBundled(bundlers.loaded, result);
+  const manifestsReplaced =
+    fetchedBundled.length > 0 &&
+    postResolveUseInstalledManifests(
+      fetchedBundled,
+      cleanHiddenLockfilePackages(await readHiddenLockfile(fs, path, arb.path), arb.path, path),
+    );
   const calcDepFlags = (...args) =>
     require(path.join(arboristLib, 'calc-dep-flags.js'))(...args);
   const readBundles = (loaded) =>
@@ -245,6 +252,7 @@ async function tryPostResolve(x, r, arb, options) {
     binsChanged ||
     gypMarked ||
     bundlesPruned ||
+    manifestsReplaced ||
     skippedLoaded ||
     shadowsChanged ||
     keptRead ||

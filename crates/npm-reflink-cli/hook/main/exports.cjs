@@ -30,6 +30,8 @@ module.exports = {
   postResolveTreeFacts,
   postResolveNormalizeBins,
   postResolveReadBundles,
+  postResolveFetchedBundled,
+  postResolveUseInstalledManifests,
   saveLockfileText,
   wrapHostedGitFromUrl,
   wrapSemverSatisfies,
