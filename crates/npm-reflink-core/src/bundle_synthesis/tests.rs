@@ -134,6 +134,8 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),
+        listed_skips: Default::default(),
+        marks_bundled_skips: false,
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
@@ -344,4 +346,64 @@ fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
         run(InstallCommand::Ci, &lockfile(&json!({})), &entry),
         "npm install fields",
     );
+}
+
+#[test]
+fn a_bundled_package_npm_downloads_again_with_its_own_bundle_falls_back() {
+    let bundling = json!({
+        "name": "inner", "version": "1.0.0",
+        "dependencies": { "deep": "1.0.0" }, "bundleDependencies": ["deep"],
+    });
+    let plain = json!({ "name": "inner", "version": "1.0.0" });
+    for (label, needs_bundler, inner, has_deep, falls_back) in [
+        ("npm counts it as bundled", false, &bundling, false, false),
+        ("npm downloads it again", true, &bundling, false, true),
+        (
+            "the bundler has its bundle too",
+            true,
+            &bundling,
+            true,
+            false,
+        ),
+        ("it has no bundle", true, &plain, false, false),
+    ] {
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
+        let dir = tmp.path().join("entry");
+        write_pkg(&dir, "", &json!({ "name": "host", "version": "1.0.0" }));
+        let peers = if needs_bundler {
+            json!({ "host": "*" })
+        } else {
+            json!({})
+        };
+        write_pkg(
+            &dir,
+            "node_modules/@s/scoped",
+            &json!({
+                "name": "@s/scoped", "version": "1.0.0",
+                "dependencies": { "inner": "1.0.0" }, "peerDependencies": peers,
+            }),
+        );
+        write_pkg(&dir, "node_modules/inner", inner);
+        if has_deep {
+            write_pkg(
+                &dir,
+                "node_modules/inner/node_modules/deep",
+                &json!({ "name": "deep", "version": "1.0.0" }),
+            );
+        }
+        let mut lock: Value = serde_json::from_str(&lockfile(&json!({}))).unwrap();
+        lock["packages"][BUNDLER]["dependencies"] = json!({ "@s/scoped": "1.0.0" });
+        lock["packages"][BUNDLER]["bundleDependencies"] = json!(["@s/scoped"]);
+        let out = run(InstallCommand::Ci, &lock.to_string(), &dir);
+        assert_eq!(
+            matches!(&out, Synthesis::Fallback(reason) if reason.contains("downloads it with a bundle")),
+            falls_back,
+            "{label}: {out:?}"
+        );
+        assert_eq!(
+            matches!(out, Synthesis::Lockfile { .. }),
+            !falls_back,
+            "{label}"
+        );
+    }
 }

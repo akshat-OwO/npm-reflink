@@ -1,5 +1,7 @@
 use super::*;
 
+const UNSYNCED_SUFFIX: &str = "-unsynced";
+
 #[derive(Debug)]
 pub struct TrashBatch {
     name: OsString,
@@ -45,8 +47,33 @@ impl Store {
     }
 
     pub fn open_trash_batch(&self) -> io::Result<TrashBatch> {
+        self.open_trash_batch_named(next_trash_entry_name())
+    }
+
+    pub(super) fn open_trash_batch_of_unsynced(&self) -> io::Result<TrashBatch> {
+        let mut name = next_trash_entry_name();
+        name.push(UNSYNCED_SUFFIX);
+        self.open_trash_batch_named(name)
+    }
+
+    pub(crate) fn delete_unsynced_entries_set_aside(&self) {
+        for batch in fs::read_dir(self.trash_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = batch.file_name();
+            if name
+                .to_str()
+                .is_some_and(|name| name.ends_with(UNSYNCED_SUFFIX))
+            {
+                let _ = self.remove_trash_entry(&name);
+            }
+        }
+    }
+
+    fn open_trash_batch_named(&self, name: OsString) -> io::Result<TrashBatch> {
         let trash_dir = self.prepare_trash_dir()?;
-        let name = next_trash_entry_name();
         let dir = trash_dir.join(&name);
         create_private_dir(&dir)?;
         Ok(TrashBatch {

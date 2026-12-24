@@ -369,3 +369,34 @@ fn gc_collects_expired_read_only_and_writable_entries_in_mixed_store() {
         assert_eq!(mode(rw_fresh.path()), 0o755);
     }
 }
+
+#[test]
+fn gc_removes_what_a_killed_worker_left_in_the_git_memo() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::new(tmp.path());
+    let memo = store.root().join(STORE_VERSION_DIR).join(GIT_MEMO_DIR_NAME);
+    fs::create_dir_all(memo.join("ab")).unwrap();
+    let kept = [memo.join("hmac-key"), memo.join("ab/record")];
+    let left = [
+        memo.join(format!("{STAGING_PREFIX}1-0-hmac-key")),
+        memo.join(format!("ab/{STAGING_PREFIX}1-0-record")),
+    ];
+    for file in kept.iter().chain(&left) {
+        fs::write(file, "").unwrap();
+    }
+    let run = |now| {
+        let options = GcOptions {
+            older_than: days(30),
+            now,
+            dry_run: false,
+        };
+        let mut removed = collect_garbage(&store, &options).unwrap().stale_staging;
+        removed.sort();
+        removed
+    };
+    let now = SystemTime::now();
+    assert!(run(now).is_empty());
+    assert_eq!(run(now + STALE_STAGING_AGE * 2), left);
+    assert!(kept.iter().all(|file| file.exists()));
+    assert!(left.iter().all(|file| !file.exists()));
+}

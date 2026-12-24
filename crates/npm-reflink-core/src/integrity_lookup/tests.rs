@@ -127,6 +127,9 @@ fn memo_round_trips_every_key_kind_and_rejects_foreign_or_corrupt_records() {
     assert_eq!(memo.get(&keys[1]), None);
     fs::write(&path, "").unwrap();
     assert_eq!(memo.get(&keys[1]), None);
+    let cut_off_at_a_word = format!("{}\n{}", keys[1].render(), found.sha512.to_sri());
+    fs::write(&path, cut_off_at_a_word).unwrap();
+    assert_eq!(memo.get(&keys[1]), None);
 
     assert!(
         memo.put(&MemoKey::Tarball("https://x/\nevil"), found)

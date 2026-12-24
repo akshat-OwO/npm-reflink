@@ -102,7 +102,7 @@ async function runPlannedScripts(scriptPlan, binPhases, opts) {
   }
   linkBinPhasesBefore(Infinity);
   if (!buildSaved) {
-    await saveBuilds(trashedLocations);
+    saveBuilds(trashedLocations);
   }
 }
 

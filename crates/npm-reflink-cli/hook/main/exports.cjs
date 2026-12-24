@@ -30,6 +30,8 @@ module.exports = {
   postResolveTreeFacts,
   postResolveNormalizeBins,
   postResolveReadBundles,
+  postResolveFetchedBundled,
+  postResolveUseInstalledManifests,
   saveLockfileText,
   wrapHostedGitFromUrl,
   wrapSemverSatisfies,
@@ -52,4 +54,6 @@ module.exports = {
   npmScriptConcurrency,
   scriptPhaseBatches,
   runPlannedScripts,
+  linkBinPhase,
+  patchBinLinksFixBin,
 };

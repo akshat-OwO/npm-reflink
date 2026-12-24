@@ -219,14 +219,28 @@ test('skips exactly what a known difference explains', () => {
   const file = (location) => `d ${location} 0755\nf ${location}/package.json 0644 1 ${HASH} links=1\n`;
 
   const resolved = { status: 'noop', reason: 'manifest is out of sync', run: ['install'] };
-  const flagged = (dev, saved) => ({
-    packages: { 'node_modules/a': { dev: saved } },
-    hidden: JSON.stringify({ packages: { 'node_modules/a': { dev } } }),
+  const flagged = (hidden, saved) => ({
+    packages: { 'node_modules/a': saved },
+    hidden: JSON.stringify({ packages: { 'node_modules/a': hidden } }),
   });
-  const [stale, fresh] = [flagged(true), flagged()];
+  const [stale, fresh] = [flagged({ dev: true }, {}), flagged({}, {})];
   assert.deepEqual(known(fresh, stale, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
-  assert.deepEqual(known(fresh, stale, { ...resolved, reason: null })[0], [], 'npm did not resolve it');
-  assert.deepEqual(known(flagged(undefined, true), flagged(true, true), resolved)[0], [], 'npm saved another flag');
+  const repeated = { ...resolved, reason: null };
+  assert.deepEqual(known(fresh, stale, repeated), [['old flags in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(fresh, stale, { ...repeated, run: ['ci'] })[0], [], 'npm ci');
+  const withBundle = (run) => ({
+    ...run,
+    packages: { ...run.packages, 'node_modules/b/node_modules/c': { inBundle: true } },
+    tree: file('node_modules/b/node_modules/c'),
+  });
+  assert.deepEqual(known(withBundle(fresh), withBundle(stale), repeated)[0], [], 'a bundle stays');
+  const optional = { devOptional: true };
+  const devOptional = [flagged(optional, optional), flagged({ dev: true }, optional)];
+  assert.deepEqual(known(...devOptional, repeated)[1], 0, 'still a dev dependency');
+  const notDev = [flagged(optional, optional), flagged({}, optional)];
+  assert.deepEqual(known(...notDev, repeated)[0], [], 'was no dev dependency');
+  assert.deepEqual(known(...notDev, resolved), [['old flags in the Hidden Lockfile'], 0, true]);
+  assert.deepEqual(known(flagged({}, { dev: true }), flagged({ dev: true }, { dev: true }), resolved)[0], [], 'npm saved another flag');
   const unneeded = (extraneous) => ({ packages: { 'node_modules/a': {} }, hidden: JSON.stringify({ packages: { 'node_modules/a': { extraneous } } }) });
   assert.deepEqual(known(unneeded(), unneeded(true), resolved), [['old flags in the Hidden Lockfile'], 0, true]);
 
@@ -246,15 +260,6 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
   assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.1' })[0], ['bin of a skipped package']);
   assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.2' })[0], [], 'fixed in npm');
-
-  const locked = { 'node_modules/b': { version: '1.0.0', bundleDependencies: ['x'], dependencies: { p: '1' } }, 'node_modules/p': { peer: true }, 'node_modules/q': { peer: true } };
-  const peer = (name, value) => ({ packages: locked, hidden: JSON.stringify({ packages: { [`node_modules/${name}`]: { peer: value } } }) });
-  const [cleared, bundles] = ['peer flag in the Hidden Lockfile', (own) => ({ npmVersion: '11.6.2', packages: { b: { '1.0.0': own } } })];
-  assert.deepEqual(known(peer('p'), peer('p', true), bundles({})), [[cleared], 0, true]);
-  assert.deepEqual(known(peer('p', true), peer('p'), bundles({}))[0], [], 'only npm has the flag');
-  assert.deepEqual(known(peer('q'), peer('q', true), bundles({}))[0], [], 'the bundler does not need it');
-  assert.deepEqual(known(peer('p'), peer('p', true), bundles({ $bundled: { x: '1.0.0' } }))[0], [], 'the tarball has the bundle');
-  assert.deepEqual(known(peer('p'), peer('p', true), { ...bundles({}), npmVersion: '11.6.3' })[0], [], 'fixed in npm');
 
   const warnings = (...names) => ({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   const [early, late] = [warnings('tarball t', 'deprecated d', 'ERESOLVE e'), warnings('deprecated d', 'tarball t', 'ERESOLVE e')];

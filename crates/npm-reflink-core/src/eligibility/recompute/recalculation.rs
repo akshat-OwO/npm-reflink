@@ -10,6 +10,7 @@ pub(in crate::eligibility) struct FlagRecalculation<'c> {
     cmd: InstallCommand,
     config: &'c NpmConfig,
     root_differs: &'c dyn Fn() -> bool,
+    workspace_paths: &'c BTreeSet<String>,
     happens: OnceCell<Option<bool>>,
 }
 
@@ -18,17 +19,27 @@ impl<'c> FlagRecalculation<'c> {
         cmd: InstallCommand,
         config: &'c NpmConfig,
         root_differs: &'c dyn Fn() -> bool,
+        workspace_paths: &'c BTreeSet<String>,
     ) -> Self {
         Self {
             cmd,
             config,
             root_differs,
+            workspace_paths,
             happens: OnceCell::new(),
         }
     }
 
     pub(in crate::eligibility) fn walk(&self) -> FlagWalk {
         self.config.flag_walk()
+    }
+
+    pub(super) fn keeps_installed_packages(&self) -> bool {
+        self.cmd == InstallCommand::Install
+    }
+
+    pub(super) fn resets_installed_flags(&self) -> bool {
+        !self.workspace_paths.is_empty() || (self.root_differs)()
     }
 
     pub(in crate::eligibility) fn happens(&self) -> Option<bool> {

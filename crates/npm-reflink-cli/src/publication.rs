@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use npm_reflink_core::{
-    bin_links::{PlannedBinLink, relink_bins},
+    bin_links::{PlannedBinLink, fix_replaced_bins, relink_bins},
     eligibility::InstallCommand,
     fast_path::{PublishedTree, rollback_publication},
 };
@@ -51,7 +51,10 @@ pub(crate) fn run_relink_bins_cmd(args: &RelinkBinsArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match relink_bins(&args.cwd, &links, npm_reflink_fs::process_umask()) {
+    let umask = npm_reflink_fs::process_umask();
+    match fix_replaced_bins(&args.cwd, &links, umask)
+        .and_then(|()| relink_bins(&args.cwd, &links, umask))
+    {
         Ok(relinked) => print_out(&format!("{relinked}\n"), ExitCode::SUCCESS),
         Err(err) => {
             errln!("npm-reflink relink-bins: {err}");

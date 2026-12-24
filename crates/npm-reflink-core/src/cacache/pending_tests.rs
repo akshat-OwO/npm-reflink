@@ -13,7 +13,11 @@ use super::{
     tests::{TestEnv, append_raw_tar_entry, finish_tar_gz, make_writable_recursive},
     *,
 };
-use crate::{integrity_lookup::Sha1Digest, pause, store::STORE_VERSION_DIR};
+use crate::{
+    integrity_lookup::Sha1Digest,
+    pause,
+    store::{STORE_VERSION_DIR, SYNC_DIR},
+};
 
 const IDLE: Duration = Duration::from_millis(200);
 const NEVER_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -24,6 +28,7 @@ const CONTENTS: &str = "module.exports = 1;\n";
 const fn once_idle_for(idle: Duration) -> CheckWait {
     CheckWait {
         idle,
+        idle_before_sync: idle,
         is_running: |_| false,
     }
 }
@@ -84,6 +89,20 @@ impl Installed {
             .unwrap();
     }
 
+    fn owe_after_only_adding_entries(&self) {
+        let added_only = UsedEntries {
+            entries: BTreeMap::new(),
+            ..self.used.clone()
+        };
+        added_only
+            .owe_check(&InstallUse {
+                project: Path::new("/app"),
+                started: SystemTime::now(),
+                npm: None,
+            })
+            .unwrap();
+    }
+
     fn pending(&self) -> PendingChecks {
         PendingChecks::of(self.env.store.root())
     }
@@ -105,7 +124,7 @@ impl Installed {
 
     fn merge(&self) {
         self.pending()
-            .merge(|key| self.env.store.has_entry(key), |_| false)
+            .merge(|key| self.env.store.has_entry(key), |_| false, false)
             .unwrap();
     }
 
@@ -288,12 +307,24 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
 
 #[test]
 fn a_waiting_check_ends_when_the_store_is_deleted() {
+    static WAITS: AtomicBool = AtomicBool::new(false);
+
     let installed = Installed::new();
     let store = &installed.env.store;
-    installed.owe("/app", None);
-    let check = check_in_background(store, once_idle_for(NEVER_IDLE));
-    let merged = [installed.pending_dir().join("merged")];
-    wait_until("the check to wait", || installed.pending_files() == merged);
+    let npm = NpmProcess {
+        pid: 1,
+        namespace: None,
+    };
+    installed.owe("/app", Some(&npm));
+    let wait = CheckWait {
+        is_running: |_| {
+            WAITS.store(true, Ordering::Relaxed);
+            true
+        },
+        ..once_idle_for(NEVER_IDLE)
+    };
+    let check = check_in_background(store, wait);
+    wait_until("the check to wait", || WAITS.load(Ordering::Relaxed));
     make_writable_recursive(store.root()).unwrap();
     fs::remove_dir_all(store.root()).unwrap();
     assert!(check.recv_timeout(DEADLINE).unwrap());
@@ -303,6 +334,7 @@ fn a_waiting_check_ends_when_the_store_is_deleted() {
 #[test]
 fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     static NPM_RUNS: AtomicBool = AtomicBool::new(true);
+    static WAITS: AtomicBool = AtomicBool::new(false);
 
     let installed = Installed::new();
     let store = &installed.env.store;
@@ -312,17 +344,28 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
         namespace: None,
     };
     installed.owe("/app", Some(&npm));
+    let owed = installed.pending_files();
     drop(store.try_evict_guard().unwrap());
     let install = Store::new(store.root());
     let guard = install.read_guard().unwrap();
 
     let wait = CheckWait {
         idle: IDLE,
-        is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
+        idle_before_sync: IDLE,
+        is_running: |_| {
+            WAITS.store(true, Ordering::Relaxed);
+            NPM_RUNS.load(Ordering::Relaxed)
+        },
     };
     let check = check_in_background(store, wait);
     drop(guard);
+    wait_until("the check to wait", || WAITS.load(Ordering::Relaxed));
     assert!(check.recv_timeout(IDLE * 3).is_err(), "npm still runs");
+    assert_eq!(
+        installed.pending_files(),
+        owed,
+        "the check worked through the list while npm still ran"
+    );
     let guard = install.read_guard().unwrap();
     NPM_RUNS.store(false, Ordering::Relaxed);
     assert!(check.recv_timeout(IDLE * 3).is_err(), "the store is in use");
@@ -349,7 +392,11 @@ fn a_check_that_is_long_overdue_does_not_wait_for_a_quiet_store() {
     installed.damage();
     installed.owe("/app", None);
     installed.age_owed_checks(LONG_AGO);
-    let check = check_in_background(&installed.env.store, once_idle_for(NEVER_IDLE));
+    let wait = CheckWait {
+        idle_before_sync: Duration::ZERO,
+        ..once_idle_for(NEVER_IDLE)
+    };
+    let check = check_in_background(&installed.env.store, wait);
     assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(installed.is_sound());
 }
@@ -485,4 +532,126 @@ fn a_check_can_give_way_inside_a_large_file() {
         check(true) >= chunks * 2,
         "unpacking and hashing an old entry"
     );
+}
+
+#[test]
+fn a_check_after_installs_that_added_nothing_syncs_nothing() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let sync_dir = store.root().join(STORE_VERSION_DIR).join(SYNC_DIR);
+    let check = || {
+        installed.owe("/app", None);
+        check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    };
+    fs::remove_dir_all(&sync_dir).unwrap();
+    check();
+    assert!(!sync_dir.exists(), "a store of an older version");
+
+    fs::create_dir(&sync_dir).unwrap();
+    let confirmed = sync_dir.join("confirmed");
+    fs::write(&confirmed, "untouched").unwrap();
+    check();
+    assert_eq!(fs::read_to_string(&confirmed).unwrap(), "untouched");
+}
+
+#[test]
+fn a_sync_leaves_new_records_to_the_first_check_of_their_entries() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let new_records = store.root().join(STORE_VERSION_DIR).join("new-records");
+    let logged = fs::read(&new_records).unwrap();
+    drop(store.read_guard().unwrap());
+    installed.owe_after_only_adding_entries();
+    check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    assert!(!store.has_unsynced_entries());
+    assert_eq!(fs::read(&new_records).unwrap(), logged);
+
+    installed.owe("/app", None);
+    check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    assert!(!new_records.exists());
+}
+
+#[test]
+fn a_check_an_install_waits_for_does_not_wait_for_that_install() {
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    installed.owe("/app", None);
+    let installing = store.read_guard().unwrap();
+    let check = check_in_background(&Store::new(store.root()), once_idle_for(Duration::ZERO));
+    assert_eq!(check.recv_timeout(Duration::from_secs(10)), Ok(true));
+    assert!(store.has_unsynced_entries(), "left to the next check");
+    drop(installing);
+}
+
+#[test]
+fn a_sync_waits_for_a_longer_quiet_time_than_the_check_and_starts_over_after_an_install() {
+    const IDLE_BEFORE_SYNC: Duration = Duration::from_millis(1500);
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let sync_dir = store.root().join(STORE_VERSION_DIR).join(SYNC_DIR);
+    installed.damage();
+    installed.owe("/app", None);
+    let started = Instant::now();
+    let check = check_in_background(
+        store,
+        CheckWait {
+            idle_before_sync: IDLE_BEFORE_SYNC,
+            ..once_idle_for(IDLE)
+        },
+    );
+    let has_synced = || sync_dir.join("confirmed").exists();
+    wait_until("the check", || installed.is_sound());
+    std::thread::sleep(IDLE * 2);
+    assert!(!has_synced() || started.elapsed() >= IDLE_BEFORE_SYNC);
+
+    drop(Store::new(store.root()).read_guard().unwrap());
+    let used = store.last_use().unwrap();
+    assert!(check.recv_timeout(DEADLINE).unwrap());
+    assert!(has_synced());
+    assert!(used.elapsed().unwrap() >= IDLE_BEFORE_SYNC);
+}
+
+#[test]
+fn a_check_after_a_reboot_settles_the_unsynced_entries_no_install_needed() {
+    for (case, lost, has_tarball) in [
+        ("sound", false, true),
+        ("contents lost", true, true),
+        ("sound, but nothing to compare it with", false, false),
+    ] {
+        let installed = Installed::new();
+        let ((kind, integrity), _) = installed.used.entries.first_key_value().unwrap();
+        let entry = installed.file.parent().unwrap();
+        if lost {
+            let written = fs::metadata(&installed.file).unwrap().modified().unwrap();
+            make_writable_recursive(entry).unwrap();
+            fs::write(&installed.file, vec![0; CONTENTS.len()]).unwrap();
+            fs::File::open(&installed.file)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            installed.seal_as_an_install_does();
+        }
+        if !has_tarball {
+            fs::remove_file(installed.env.bridge.content_path(integrity)).unwrap();
+        }
+        let rebooted = installed.env.store.clone().in_boot(Some("another-boot"));
+        drop(rebooted.read_guard().unwrap());
+        installed.owe_after_only_adding_entries();
+        check_pending(&rebooted, once_idle_for(Duration::ZERO)).unwrap();
+
+        assert_eq!(installed.is_sound(), has_tarball, "{case}");
+        let next = installed.env.store.clone().in_boot(Some("a-third-boot"));
+        assert_eq!(
+            next.lookup(integrity).map(|entry| entry.kind()),
+            has_tarball.then_some(*kind),
+            "{case}: confirmed and synced"
+        );
+        assert!(!next.is_in_doubt(), "{case}");
+        assert!(next.take_repair_notices().is_empty(), "{case}");
+        let left_over = fs::read_dir(rebooted.trash_dir())
+            .into_iter()
+            .flatten()
+            .count();
+        assert_eq!(left_over, 0, "{case}");
+    }
 }

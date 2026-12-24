@@ -311,7 +311,7 @@ fs.chmodSync(path.join(engine, 'helper'), 0o755);
             build_tgz(&[
                 (
                     "package.json",
-                    br#"{"name":"engine","version":"1.0.0"}"#,
+                    br#"{"name":"engine","version":"1.0.0","bin":"helper"}"#,
                     0o644,
                 ),
                 ("engine", program, 0o755),
@@ -382,11 +382,7 @@ fs.chmodSync(path.join(engine, 'helper'), 0o755);
     let manifest_of_engine = projects[0].path().join("node_modules/engine/package.json");
     let projects_share_files = fs::metadata(manifest_of_engine).unwrap().nlink() > 1;
     for (at, project) in projects.iter().enumerate() {
-        let mut programs = vec!["tool/tool.exe", "engine/engine"];
-        if at == 0 || projects_share_files {
-            programs.push("engine/helper");
-        }
-        for program in programs {
+        for program in ["tool/tool.exe", "engine/engine", "engine/helper"] {
             let path = project.path().join("node_modules").join(program);
             let status = Command::new(&path).status();
             assert!(

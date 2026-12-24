@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::fs;
 use std::{
+    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -112,6 +113,17 @@ impl PackageMaterializer for Materializer {
 
     fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> io::Result<()> {
         Materializer::copy_for_ingestion(self, src, dst)
+            .map(|_| ())
+            .map_err(FsError::into_io_error)
+    }
+
+    fn copy_for_ingestion_emptying(
+        &self,
+        src: &Path,
+        dst: &Path,
+        may_be_empty: &BTreeSet<PathBuf>,
+    ) -> io::Result<()> {
+        Materializer::copy_for_ingestion_emptying(self, src, dst, may_be_empty)
             .map(|_| ())
             .map_err(FsError::into_io_error)
     }
