@@ -95,11 +95,18 @@ pub fn extract_built(
         return Ok(BuildExtractOutcome::NotRecorded);
     };
     let id = key.entry_integrity(&secret);
-    let linkable_id = (!dependencies.is_empty()).then(|| key.linkable_entry_integrity(&secret));
+    let newer_ids = (!dependencies.is_empty()).then(|| {
+        (
+            key.linkless_entry_integrity(&secret),
+            key.linkable_entry_integrity(&secret),
+        )
+    });
     let find = || {
-        linkable_id
+        newer_ids
             .as_ref()
-            .and_then(|id| store.lookup(id))
+            .and_then(|(linkless, linkable)| {
+                store.lookup(linkless).or_else(|| store.lookup(linkable))
+            })
             .or_else(|| store.lookup(&id))
     };
     if find().is_none() {
@@ -120,18 +127,19 @@ pub fn extract_built(
     let _ = store.touch(&entry);
     store.note_used([&entry]);
 
-    let links = match &linkable_id {
-        Some(linkable) if entry.integrity() == linkable => {
+    let links = match &newer_ids {
+        Some((linkless, _)) if entry.integrity() == linkless => None,
+        Some((_, linkable)) if entry.integrity() == linkable => {
             let Some(links) = PlannedLinks::read(entry.path(), dependencies) else {
                 return Ok(BuildExtractOutcome::NoLinkTarget);
             };
             Some(links)
         }
-        Some(linkable) => {
+        Some((linkless, _)) => {
             if lost_a_link(store, &entry, key, &secret, dependencies) {
                 return Ok(BuildExtractOutcome::LostLink);
             }
-            let _ = adopt(store, &entry, linkable);
+            let _ = adopt(store, &entry, linkless);
             None
         }
         None => None,

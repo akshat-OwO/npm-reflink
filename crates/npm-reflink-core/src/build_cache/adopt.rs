@@ -1,5 +1,5 @@
 use super::{
-    links::{package_files, record_links, same_bytes},
+    links::{package_files, same_bytes},
     *,
 };
 
@@ -73,10 +73,7 @@ pub(crate) fn adopt(store: &Store, entry: &StoreEntry, id: &Integrity) -> Result
         return Ok(());
     }
     store
-        .ingest_build(id, |staging| {
-            share_tree(entry.path(), staging)?;
-            record_links(staging, &[])
-        })
+        .ingest_build(id, |staging| share_tree(entry.path(), staging))
         .map(|_| ())
 }
 

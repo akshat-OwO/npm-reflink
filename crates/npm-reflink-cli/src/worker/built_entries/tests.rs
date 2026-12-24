@@ -483,3 +483,40 @@ fn a_save_needs_the_project_only_until_it_says_so() {
         TOOL
     );
 }
+
+fn link_records(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                link_records(&path)
+            } else if path.ends_with("node_modules/.npm-reflink-links.json") {
+                vec![path]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn only_a_build_with_links_carries_a_record_and_needs_it() {
+    let plain = Fixture::new(Layout::Hoisted);
+    assert_eq!(plain.save(&plain.project("built"), true), "saved");
+    assert!(link_records(&plain.dir.path().join("store")).is_empty());
+    assert_eq!(plain.restore(&plain.project("restored"), true), "hit");
+
+    let linked = Fixture::new(Layout::Hoisted);
+    let built = linked.project("built");
+    link(
+        &built.dependency.join("bin/tool"),
+        &built.package.join("bin/run"),
+    );
+    assert_eq!(linked.save(&built, true), "saved");
+    let records = link_records(&linked.dir.path().join("store"));
+    assert_eq!(records.len(), 1);
+    set_mode(records[0].parent().unwrap(), 0o755);
+    fs::remove_file(&records[0]).unwrap();
+    assert_ne!(linked.restore(&linked.project("restored"), true), "hit");
+}

@@ -46,10 +46,10 @@ pub fn ingest_built(
     };
     let secret =
         secret_or_create(store).map_err(io_err("create the key secret of", store.root()))?;
-    let id = if dependencies.is_empty() {
-        key.entry_integrity(&secret)
-    } else {
-        key.linkable_entry_integrity(&secret)
+    let id = match (dependencies.is_empty(), links.is_empty()) {
+        (true, _) => key.entry_integrity(&secret),
+        (false, true) => key.linkless_entry_integrity(&secret),
+        (false, false) => key.linkable_entry_integrity(&secret),
     };
     let _store_guard = store.read_guard()?;
     if let Some(entry) = store.lookup(&id) {
@@ -64,7 +64,7 @@ pub fn ingest_built(
         if fs::symlink_metadata(&nested).is_ok() {
             fs::remove_dir_all(&nested)?;
         }
-        if !dependencies.is_empty() {
+        if !links.is_empty() {
             record_links(dst, &links)?;
         }
         Ok(())
