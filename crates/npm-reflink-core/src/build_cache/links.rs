@@ -9,6 +9,7 @@ pub struct InstalledDependency {
     pub dir: PathBuf,
     pub integrity: Integrity,
     pub bundle_path: PathBuf,
+    pub linked_bins: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +66,21 @@ pub(super) fn check_dependencies_unchanged(
                 });
         if !unchanged {
             return Err(format!("the files of {} changed", dependency.name));
+        }
+        let changed_by_a_script =
+            published
+                .iter()
+                .zip(&installed)
+                .find(|((_, from), (path, meta))| {
+                    let made_executable_by_npm = dependency.linked_bins.contains(path);
+                    is_executable(meta) != (made_executable_by_npm || is_executable(from))
+                });
+        if let Some((_, (path, _))) = changed_by_a_script {
+            return Err(format!(
+                "`{}` of {} has another execute bit",
+                path.display(),
+                dependency.name
+            ));
         }
     }
     Ok(())

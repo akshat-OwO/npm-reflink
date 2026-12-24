@@ -89,7 +89,7 @@ impl Materializer {
             used_copy: false,
             symlinks: Vec::new(),
             emptied: match source {
-                Source::TreeEmptying(emptied) => Some(emptied),
+                Source::TreeEmptying(emptied) if !emptied.is_empty() => Some(emptied),
                 _ => None,
             },
         };
