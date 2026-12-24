@@ -119,10 +119,10 @@ mod gc;
 pub use gc::collect_garbage;
 
 mod verify;
-pub use verify::{
-    EntryProvenance, EntryStatus, RepairAction, VerifiedEntry, VerifyOptions, VerifyReport,
-    verify_store,
-};
+pub use verify::{VerifyOptions, verify_store};
+
+mod verify_report;
+pub use verify_report::{EntryProvenance, EntryStatus, RepairAction, VerifiedEntry, VerifyReport};
 
 mod layout;
 #[cfg(test)]
