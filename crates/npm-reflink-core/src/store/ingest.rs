@@ -254,6 +254,7 @@ impl Store {
         } else {
             let saving = self.lock_shard(integrity, kind);
             if let Some(saved_first) = self.lookup_kind(integrity, kind) {
+                drop(saving);
                 return guard.give_way_to(saved_first);
             }
             saving
