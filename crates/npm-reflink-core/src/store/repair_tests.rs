@@ -200,6 +200,41 @@ fn a_build_is_hashed_by_its_first_check_while_its_files_are_as_saved() {
 
 #[cfg(unix)]
 #[test]
+fn a_build_that_changes_while_it_is_hashed_gets_no_hashes() {
+    for hashed_before_the_change in [true, false] {
+        for (case, dir, kind) in stores() {
+            let store = open(&dir, kind);
+            let entry = store.ingest_build(&INTEGRITY, fill).unwrap();
+            let RecordState::Valid(record) = store.entry_record(&INTEGRITY, kind) else {
+                panic!("the entry has no valid record");
+            };
+            let file = entry.path().join("lib/index.js");
+            let hash = || record.clone().with_hashes_of(entry.path()).unwrap();
+            let before = hash();
+            make_writable(&file);
+            fs::write(&file, "module.exports = 2;\n").unwrap();
+            fs::File::open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+            let hashed = if hashed_before_the_change {
+                before
+            } else {
+                hash()
+            };
+            let compared = store.replace_if_unchanged(&entry, &record, &hashed);
+            let compared = compared.unwrap();
+            assert!(
+                matches!(compared, record::Compared::NeedsTarball(_)),
+                "{case}: {compared:?}"
+            );
+            assert_eq!(hashes(&store, kind), [None, None], "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn an_unpacked_entry_is_compared_with_its_tarball_only_when_an_mtime_differs() {
     const UNREAD: UnpackTarball<'_> = &|_, _| Err(io::ErrorKind::PermissionDenied.into());
     let edited = "`lib/index.js` changed contents";

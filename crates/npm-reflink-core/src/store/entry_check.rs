@@ -66,6 +66,13 @@ impl Store {
                 let mut compared = self
                     .compare_entry(&entry, &record, ContentCheck::WhenStatDiffers)
                     .map_err(record_err)?;
+                if matches!(compared, Compared::Same) && record.awaits_hashes() {
+                    compared = record
+                        .clone()
+                        .with_hashes_of(&entry.path)
+                        .and_then(|hashed| self.replace_if_unchanged(&entry, &record, &hashed))
+                        .map_err(record_err)?;
+                }
                 if matches!(compared, Compared::NeedsTarball(_)) {
                     if self.compare_with_tarball(&entry, Some(&record), used, unpack)? {
                         return Ok(());
@@ -75,12 +82,7 @@ impl Store {
                         .map_err(record_err)?;
                 }
                 match compared {
-                    Compared::Same => {
-                        if record.awaits_hashes() {
-                            self.add_hashes(&entry, &record).map_err(record_err)?;
-                        }
-                        None
-                    }
+                    Compared::Same => None,
                     Compared::SameContents(refreshed) => {
                         self.write_entry_record(&refreshed, kind)
                             .map_err(record_err)?;
@@ -113,13 +115,17 @@ impl Store {
         Ok(())
     }
 
-    fn add_hashes(&self, entry: &StoreEntry, record: &EntryRecord) -> io::Result<()> {
-        let hashed = record.clone().with_hashes_of(&entry.path)?;
+    pub(super) fn replace_if_unchanged(
+        &self,
+        entry: &StoreEntry,
+        record: &EntryRecord,
+        hashed: &EntryRecord,
+    ) -> io::Result<Compared> {
         let still = self.compare_entry(entry, record, ContentCheck::WhenStatDiffers)?;
         if matches!(still, Compared::Same) {
-            self.write_entry_record(&hashed, entry.kind)?;
+            self.write_entry_record(hashed, entry.kind)?;
         }
-        Ok(())
+        Ok(still)
     }
 
     fn compare_entry(
