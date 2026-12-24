@@ -32,12 +32,13 @@ function attachGitExtract(x) {
       return fetcher.extract(dest);
     }
 
-    const key = {
-      ...keyToolchain(npmVersion),
+    const key = gitMemoKey({
+      npmVersion,
+      env: process.env,
       resolved: opts.resolved,
-      ignoreScripts: Boolean(opts.ignoreScripts),
+      ignoreScripts: opts.ignoreScripts,
       config,
-    };
+    });
     const worker = ensureClient(opts);
     const umask = opts.umask;
     return (async () => {

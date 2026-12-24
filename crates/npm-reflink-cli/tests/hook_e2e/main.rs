@@ -77,6 +77,9 @@ mod bundled_entries;
 #[cfg(unix)]
 mod prefetch_skips;
 
+#[cfg(test)]
+mod post_resolve_limit;
+
 #[cfg(unix)]
 use pty::*;
 use support::*;

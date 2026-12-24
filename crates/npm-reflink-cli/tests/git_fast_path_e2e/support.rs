@@ -56,7 +56,7 @@ pub(super) fn remove_store_entries_named(store: &Path, name: &str) -> usize {
     removed
 }
 
-pub(super) fn start_registry() -> LocalTarballRegistry {
+pub(super) fn start_registry(deprecated: Option<&str>) -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let manifest = json!({ "name": "reg-dep", "version": "1.0.0", "license": "MIT" });
         let package_json = serde_json::to_vec_pretty(&manifest).unwrap();
@@ -70,6 +70,9 @@ pub(super) fn start_registry() -> LocalTarballRegistry {
             "tarball": format!("{base}{tarball}"),
             "integrity": integrity.to_sri(),
         });
+        if let Some(message) = deprecated {
+            version["deprecated"] = json!(message);
+        }
         let packument = json!({
             "name": "reg-dep",
             "dist-tags": { "latest": "1.0.0" },

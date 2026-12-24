@@ -33,8 +33,16 @@ pub(super) const OFFLINE: Net = Net {
 
 impl Fixture {
     pub(super) fn new() -> Self {
+        Self::start(None)
+    }
+
+    pub(super) fn with_deprecated_package() -> Self {
+        Self::start(Some("use another package"))
+    }
+
+    fn start(deprecated: Option<&str>) -> Self {
         let tmp = npm_reflink_testing::TempDir::new().unwrap();
-        let registry = start_registry();
+        let registry = start_registry(deprecated);
         let hook = write_isolated_hook(&tmp.path().join("home"));
         let repos = tmp.path().join("repos");
         fs::create_dir_all(&repos).unwrap();
@@ -185,6 +193,16 @@ impl Fixture {
     }
 
     pub(super) fn hooked_cmd(&self, project: &Path, net: Net, env: &[(&str, &str)]) -> Command {
+        self.hooked_args_cmd(project, net, env, &["ci"])
+    }
+
+    pub(super) fn hooked_args_cmd(
+        &self,
+        project: &Path,
+        net: Net,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Command {
         let _ = fs::remove_dir_all(&self.hooked_cache);
         let mut cmd = hooked_npm_cmd(
             project,
@@ -199,7 +217,7 @@ impl Fixture {
         for (key, value) in env {
             cmd.env(key, value);
         }
-        cmd.arg("ci");
+        cmd.args(args);
         cmd
     }
 

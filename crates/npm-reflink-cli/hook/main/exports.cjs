@@ -27,6 +27,7 @@ module.exports = {
   postResolveTreeDecline,
   postResolveDiff,
   postResolveGrant,
+  runPostResolve,
   postResolveTreeFacts,
   postResolveNormalizeBins,
   postResolveReadBundles,
