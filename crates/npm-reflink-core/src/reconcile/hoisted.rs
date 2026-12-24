@@ -202,7 +202,7 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     let diffs_again = plan
         .skipped_bundlers
         .iter()
-        .any(|loc| !old.contains_key(loc.as_str()));
+        .any(|loc| !old.contains_key(loc.as_str()) || delta.changed_then_removed.contains(loc));
     if diffs_again {
         let unlinked: Vec<&str> = kept
             .iter()

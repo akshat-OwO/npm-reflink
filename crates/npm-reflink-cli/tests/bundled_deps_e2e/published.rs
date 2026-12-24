@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const SHRINKWRAP: &str = "npm-shrinkwrap.json";
+
 pub(super) struct Published {
     pub(super) name: &'static str,
     pub(super) version: &'static str,
@@ -28,6 +30,10 @@ pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
                     manifest_bytes(inner),
                 ));
             }
+            if let Some(shrinkwrap) = package.fields.get(SHRINKWRAP) {
+                let shrinkwrap = serde_json::to_vec_pretty(shrinkwrap).unwrap();
+                files.push(("npm-shrinkwrap.json".to_owned(), shrinkwrap));
+            }
             let files: Vec<(&str, &[u8], u32)> = files
                 .iter()
                 .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), 0o644))
@@ -35,6 +41,7 @@ pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
             let (tgz, integrity) = build_tgz(&files);
             let tarball = format!("/{name}/-/{name}-{version}.tgz");
             let mut meta = manifest(package);
+            meta["_hasShrinkwrap"] = json!(package.fields.get(SHRINKWRAP).is_some());
             meta["dist"] = json!({
                 "tarball": format!("{base}{tarball}"),
                 "integrity": integrity.to_sri(),
@@ -59,7 +66,8 @@ fn manifest(package: &Published) -> Value {
         "version": package.version,
         "license": "MIT",
     });
-    for (key, value) in package.fields.as_object().unwrap() {
+    let fields = package.fields.as_object().unwrap();
+    for (key, value) in fields.iter().filter(|(key, _)| *key != SHRINKWRAP) {
         manifest[key] = value.clone();
     }
     manifest

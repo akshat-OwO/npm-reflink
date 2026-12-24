@@ -56,6 +56,15 @@ pub(in crate::eligibility) struct BundleIndex<'a> {
     pub(in crate::eligibility) unsupported_bundled: BTreeMap<&'a str, String>,
 }
 
+impl BundleIndex<'_> {
+    pub(super) fn has_bundlers(&self, packages: &Packages<'_>) -> bool {
+        !self.dep_bundler_of.is_empty()
+            || packages
+                .values()
+                .any(LockfilePackage::has_bundle_dependencies)
+    }
+}
+
 pub(super) fn index_bundles<'a>(
     sink: &mut impl ReasonSink,
     inputs: &SkipInputs<'_, 'a>,

@@ -1,55 +1,80 @@
 use super::*;
-use crate::{eligibility::evaluate::Packages, ideal_tree::LazyFlagGraph};
+use crate::{
+    eligibility::evaluate::{Packages, packages_inside},
+    extraneous::is_at_or_below,
+    ideal_tree::LazyFlagGraph,
+};
+
+type InstalledAndSkipped<'g> = (&'g [PlannedNode], &'g BTreeMap<String, SkippedBundler>);
 
 pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     graph: &'g LazyFlagGraph<'g, 'a>,
-    nodes: Option<&'g [PlannedNode]>,
+    bundles: Option<InstalledAndSkipped<'g>>,
     calculated: Option<Vec<DepFlags>>,
     recalculation: &'g FlagRecalculation<'g>,
-    forgotten_bundlers: Option<&'g BTreeSet<String>>,
+    forgets_skipped: bool,
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
     pub(in crate::eligibility) fn new(
         graph: &'g LazyFlagGraph<'g, 'a>,
-        nodes: Option<&'g [PlannedNode]>,
+        bundles: Option<InstalledAndSkipped<'g>>,
         calculated: Option<Vec<DepFlags>>,
         recalculation: &'g FlagRecalculation<'g>,
-        forgotten_bundlers: Option<&'g BTreeSet<String>>,
+        forgets_skipped: bool,
     ) -> Self {
         Self {
             graph,
-            nodes,
+            bundles,
             calculated,
             recalculation,
-            forgotten_bundlers,
+            forgets_skipped,
         }
     }
 
     pub(super) fn record(self, packages: &Packages<'_>, fields: &mut RecomputedFields) {
-        let Some(nodes) = self.nodes else {
+        let Some((nodes, skipped_bundlers)) = self.bundles else {
             return;
         };
-        let bundles = bundles_of(nodes, packages);
-        if bundles.is_empty() {
+        let mut bundles = skipped_bundles_of(skipped_bundlers, packages);
+        let mut installed = bundles_of(nodes, packages);
+        if bundles.is_empty() && installed.is_empty() {
             return;
         }
         let graph = (self.graph)();
         let walk = self.recalculation.walk();
-        let mut flags = self.calculated.unwrap_or_else(|| graph.recorded(walk));
+        let calculated = self.calculated.unwrap_or_else(|| graph.recorded(walk));
         fields.bundle_walk = Some(walk);
-        let before = flags.clone();
-        let mut loaded = BTreeSet::new();
-        for (bundler, children) in bundles {
-            if let Some(bundler) = graph.index_of(bundler) {
-                let children: Vec<usize> = children
-                    .iter()
-                    .filter_map(|loc| graph.index_of(loc))
-                    .collect();
-                graph.calc_loaded(bundler, &children, &mut flags, walk);
-                loaded.extend(children);
+        let load = |bundles: &BTreeMap<&str, Vec<&str>>| {
+            let mut flags = calculated.clone();
+            for (bundler, children) in bundles {
+                if let Some(bundler) = graph.index_of(bundler) {
+                    let children: Vec<usize> = children
+                        .iter()
+                        .filter_map(|loc| graph.index_of(loc))
+                        .collect();
+                    graph.calc_loaded(bundler, &children, &mut flags, walk);
+                }
             }
-        }
+            flags
+        };
+        let before = load(&bundles);
+        let flags = if installed.is_empty() {
+            before.clone()
+        } else {
+            bundles.append(&mut installed);
+            load(&bundles)
+        };
+        let loaded: BTreeSet<usize> = bundles
+            .into_values()
+            .flatten()
+            .filter_map(|loc| graph.index_of(loc))
+            .collect();
+        let is_shrinkwrapped = |loc: &str| {
+            skipped_bundlers.keys().any(|bundler| {
+                has_shrinkwrap(packages, bundler) && loc != bundler && is_at_or_below(loc, bundler)
+            })
+        };
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
             let is_loaded = loaded.contains(&at);
             if !is_loaded && !flags.saves_like(before[at]) {
@@ -65,18 +90,73 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             } else {
                 fields.flags.remove(loc.as_ref());
             }
-            if is_loaded && (entry.resolved.is_some() || entry.integrity.is_some()) {
+            if is_loaded && !is_shrinkwrapped(loc) && entry.has_tarball_fields() {
                 fields.read_from_disk.insert(loc.to_string());
             }
         }
-        if let Some(bundlers) = self.forgotten_bundlers {
+        if self.forgets_skipped {
             fields.forgets_skipped = true;
             fields.skipped_change_flags = self.recalculation.keeps_installed_packages()
-                && self
-                    .recalculation
-                    .changes_without_skipped(graph, nodes, packages, bundlers, fields);
+                && self.recalculation.changes_without_skipped(
+                    graph,
+                    nodes,
+                    packages,
+                    skipped_bundlers,
+                    fields,
+                );
         }
     }
+}
+
+fn has_shrinkwrap(packages: &Packages<'_>, bundler: &str) -> bool {
+    packages
+        .get(bundler)
+        .is_some_and(|entry| entry.has_shrinkwrap)
+}
+
+fn skipped_bundles_of<'n>(
+    skipped_bundlers: &'n BTreeMap<String, SkippedBundler>,
+    packages: &'n Packages<'_>,
+) -> BTreeMap<&'n str, Vec<&'n str>> {
+    let mut bundles = BTreeMap::new();
+    for (bundler, bundle) in skipped_bundlers {
+        if has_unlisted_copy(packages, bundler, bundle) {
+            continue;
+        }
+        let has_shrinkwrap = has_shrinkwrap(packages, bundler);
+        let listed = packages_inside(packages, bundler)
+            .filter(|(loc, entry)| {
+                bundle.unpacks
+                    && (has_shrinkwrap
+                        || entry.in_bundle
+                            && (!entry.has_tarball_fields() || may_ship(bundler, bundle, loc)))
+            })
+            .map(|(loc, _)| loc)
+            .collect();
+        bundles.insert(bundler.as_str(), listed);
+    }
+    bundles
+}
+
+fn may_ship(bundler: &str, bundle: &SkippedBundler, loc: &str) -> bool {
+    let inside = loc
+        .strip_prefix(bundler)
+        .map(|loc| loc.trim_start_matches('/'));
+    match (&bundle.store_entry, inside) {
+        (Some(dir), Some(inside)) => dir.join(inside).join("package.json").is_file(),
+        _ => true,
+    }
+}
+
+fn has_unlisted_copy(packages: &Packages<'_>, bundler: &str, bundle: &SkippedBundler) -> bool {
+    let (Some(entry), Some(dir)) = (packages.get(bundler), &bundle.store_entry) else {
+        return false;
+    };
+    let folder = format!("{bundler}/node_modules/");
+    entry.normalized_bundle_dependencies().iter().any(|name| {
+        resolve_raw_dep_location(packages, bundler, name).is_some_and(|to| !to.starts_with(&folder))
+            && dir.join("node_modules").join(name).is_dir()
+    })
 }
 
 fn bundles_of<'n>(
