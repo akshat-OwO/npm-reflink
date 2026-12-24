@@ -23,7 +23,6 @@ use crate::{
 
 pub const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
 
-const COMPILE_CACHE_DIR: &str = "compile-cache";
 const SHA512_HEX_LEN: usize = 128;
 const SHARD_LEN: usize = 2;
 
@@ -103,7 +102,6 @@ pub struct GcOptions {
 pub struct GcReport {
     pub removed: Vec<EntryInfo>,
     pub removed_packument_indexes: Vec<PathBuf>,
-    pub removed_compile_caches: Vec<PathBuf>,
     pub removed_bytes: u64,
     pub stale_staging: Vec<PathBuf>,
     pub kept: u64,

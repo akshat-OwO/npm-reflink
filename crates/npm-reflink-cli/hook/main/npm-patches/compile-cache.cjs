@@ -22,77 +22,54 @@ function compileCacheEntry(file) {
   return key.toString(16).padStart(8, '0');
 }
 
-function npmsCompileCache() {
-  return require('node:path').join(require('node:os').tmpdir(), 'node-compile-cache');
-}
-
-function storeCompileCache(store) {
-  return require('node:path').join(store, 'v2', 'compile-cache');
-}
-
-function compileCacheIsNpms() {
-  const { enableCompileCache, getCompileCacheDir } = require('node:module');
-  return (
-    typeof enableCompileCache === 'function' &&
-    typeof getCompileCacheDir === 'function' &&
-    !getCompileCacheDir() &&
-    !process.env.NODE_COMPILE_CACHE &&
-    !process.env.NODE_DISABLE_COMPILE_CACHE &&
-    !process.env.NODE_COMPILE_CACHE_PORTABLE
-  );
-}
-
-function cachedInstaller(npmDir, cache) {
+function installerIsInCompileCache(npmDir) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const installer = fs.realpathSync.native(
-    path.join(npmDir, 'node_modules', '@npmcli', 'arborist', 'lib', 'index.js'),
-  );
-  const tag = require('node:v8').cachedDataVersionTag().toString(16).padStart(8, '0');
-  const user = process.getuid ? `-${process.getuid()}` : '';
-  const folder = `${process.version}-${process.arch}-${tag}${user}`;
-  return { installer, file: path.join(cache, folder, compileCacheEntry(installer)) };
-}
-
-function installerIsInCompileCache(npmDir, cache) {
-  const fs = require('node:fs');
-  const { installer, file } = cachedInstaller(npmDir, cache);
-  const cached = fs.statSync(file, { throwIfNoEntry: false });
-  return cached !== undefined && cached.mtimeMs >= fs.statSync(installer).ctimeMs;
-}
-
-function filledCompileCache(npmDir, store) {
-  const caches = [npmsCompileCache()];
-  if (store && compileCacheIsNpms()) {
-    caches.push(storeCompileCache(store));
+  const cache = path.join(require('node:os').tmpdir(), 'node-compile-cache');
+  if (!fs.existsSync(cache)) {
+    return false;
   }
-  return caches.find((cache) => installerIsInCompileCache(npmDir, cache));
+  const thisNode = `${process.version}-${process.arch}-`;
+  const thisUser = process.getuid ? `-${process.getuid()}` : '';
+  const folders = fs
+    .readdirSync(cache)
+    .filter((folder) => folder.startsWith(thisNode) && folder.endsWith(thisUser));
+  if (folders.length === 0) {
+    return false;
+  }
+  const installer = fs.realpathSync.native(
+    path.join(npmDir, 'node_modules', '@npmcli', 'arborist', 'lib', 'index.js')
+  );
+  const entry = compileCacheEntry(installer);
+  return folders.some((folder) => {
+    const cached = fs.statSync(path.join(cache, folder, entry), { throwIfNoEntry: false });
+    return cached !== undefined && cached.mtimeMs >= fs.statSync(installer).ctimeMs;
+  });
 }
 
-function npmTurnsOnCompileCache(npmDir) {
-  const cli = require('node:path').join(npmDir, 'lib', 'cli.js');
-  return turnsOnCompileCache(require('node:fs').readFileSync(cli, 'utf8'));
-}
-
-function readNpmCompileCache(npmDir) {
+function turnOnNpmCompileCache(npmDir, isWorthIt) {
   if (npmCompileCacheOn) {
-    return true;
+    return;
   }
   try {
     const { enableCompileCache } = require('node:module');
-    if (typeof enableCompileCache !== 'function') {
-      return false;
+    if (typeof enableCompileCache !== 'function' || !isWorthIt()) {
+      return;
     }
-    const cache = filledCompileCache(npmDir, storeRootOf(require('node:path')));
-    if (!cache) {
-      return false;
-    }
-    if (npmTurnsOnCompileCache(npmDir)) {
-      enableCompileCache(cache === npmsCompileCache() ? undefined : cache);
+    const cli = require('node:path').join(npmDir, 'lib', 'cli.js');
+    if (turnsOnCompileCache(require('node:fs').readFileSync(cli, 'utf8'))) {
+      enableCompileCache();
     }
     npmCompileCacheOn = true;
   } catch (err) {
     debugLog(`npm's compile cache not turned on: ${err && err.message}`);
   }
-  return npmCompileCacheOn;
+}
+
+function readNpmCompileCache(npmDir) {
+  turnOnNpmCompileCache(npmDir, () => installerIsInCompileCache(npmDir));
+}
+
+function fillNpmCompileCache(npmDir) {
+  turnOnNpmCompileCache(npmDir, () => true);
 }

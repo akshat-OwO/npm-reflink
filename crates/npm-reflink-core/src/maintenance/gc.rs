@@ -125,26 +125,6 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
         report.removed.push(entry);
     }
 
-    for cache in layout.compile_caches {
-        if cache.mtime >= entry_cutoff {
-            continue;
-        }
-        let mut sizes = TreeSizes::default();
-        let bytes = sizes.add_tree(&cache.path).map_or(0, |()| sizes.logical);
-        if !opts.dry_run
-            && let Err(source) = remove_tree_force(&cache.path)
-            && source.kind() != io::ErrorKind::NotFound
-        {
-            report.failures.push(MaintenanceError::Remove {
-                path: cache.path,
-                source,
-            });
-            continue;
-        }
-        report.removed_bytes += bytes;
-        report.removed_compile_caches.push(cache.path);
-    }
-
     for staging in layout.staging {
         if !staging.is_older_than(staging_cutoff) {
             continue;

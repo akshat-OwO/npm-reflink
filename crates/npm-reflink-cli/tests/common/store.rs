@@ -205,12 +205,3 @@ pub fn empty_stored_file(store: &Path, package: &str, rel: &str) -> usize {
     }
     emptied
 }
-
-pub fn holds_a_fill_task(compile_cache: &Path) -> bool {
-    fs::read_dir(compile_cache).is_ok_and(|entries| {
-        entries.map(|entry| entry.unwrap().path()).any(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-    })
-}

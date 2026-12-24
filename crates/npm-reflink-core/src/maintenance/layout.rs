@@ -29,7 +29,6 @@ pub(super) struct Layout {
     pub(super) entries: Vec<EntryInfo>,
     pub(super) records: Vec<EntryRecordFile>,
     pub(super) packument_indexes: Vec<PackumentIndexFile>,
-    pub(super) compile_caches: Vec<StagingDir>,
     pub(super) staging: Vec<StagingDir>,
 }
 
@@ -56,12 +55,6 @@ pub(super) fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     let packument_dir = version_dir.join(PACKUMENT_INDEX_DIR);
     if real_dir_or_missing(&packument_dir)? {
         scan_packument_dir(&packument_dir, &mut layout)?;
-    }
-    let compile_cache_dir = version_dir.join(COMPILE_CACHE_DIR);
-    if real_dir_or_missing(&compile_cache_dir)? {
-        for (_, path) in sorted_real_dirs(&compile_cache_dir)? {
-            layout.compile_caches.extend(staging_dir(path)?);
-        }
     }
     let git_memo_dir = version_dir.join(GIT_MEMO_DIR_NAME);
     if real_dir_or_missing(&git_memo_dir)? {

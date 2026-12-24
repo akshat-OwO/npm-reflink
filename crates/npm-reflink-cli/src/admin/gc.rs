@@ -93,9 +93,6 @@ pub fn run(
         for path in &report.removed_packument_indexes {
             let _ = writeln!(out, "  packument-index {}", env.display(path));
         }
-        for path in &report.removed_compile_caches {
-            let _ = writeln!(out, "  compile-cache {}", env.display(path));
-        }
         for path in &report.stale_staging {
             let _ = writeln!(out, "  staging {}", env.display(path));
         }
@@ -115,13 +112,6 @@ pub fn run(
         1 => out.push_str(" and 1 packument index"),
         n => {
             let _ = write!(out, " and {n} packument indexes");
-        }
-    }
-    match report.removed_compile_caches.len() {
-        0 => {}
-        1 => out.push_str(" and 1 compile cache"),
-        n => {
-            let _ = write!(out, " and {n} compile caches");
         }
     }
     match report.stale_staging.len() {

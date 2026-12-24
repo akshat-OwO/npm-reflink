@@ -1,5 +1,9 @@
 use std::{
-    os::unix::process::CommandExt as _, path::PathBuf, process::Stdio, sync::mpsc, time::Duration,
+    os::unix::process::CommandExt as _,
+    path::PathBuf,
+    process::Stdio,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
 use super::*;
@@ -59,6 +63,14 @@ fn holding_a_file_open(cmd: &Command, file: &Path) -> Command {
         };
     }
     holding
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn waiting_checks(store: &Path) -> Vec<String> {
