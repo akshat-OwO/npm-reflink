@@ -133,13 +133,30 @@ pub(super) fn assemble(
     } else {
         BTreeMap::new()
     };
+    if let Some(version) = &effective.refused_lockfile_version {
+        sink.report(IneligibleReason::LockfileFormatMismatch {
+            detail: format!("npm doesn't accept `lockfile-version={version}`"),
+        })?;
+    }
+    let outdated_format = if saves_lockfile && !resolved_by_npm {
+        outdated_format(
+            lockfile,
+            lockfile_version,
+            effective.lockfile_version.as_deref(),
+            all_packages,
+            &pruned_set,
+        )
+    } else {
+        None
+    };
     let save_inputs = || SaveInputs {
         raw: lockfile_raw,
-        lockfile_version,
         cwd,
         manifests,
         needs_format,
         recomputes,
+        lockfile_version,
+        outdated_format: outdated_format.as_ref(),
         entry_edits: &entry_edits,
         unmodeled: &unmodeled,
     };
@@ -149,7 +166,8 @@ pub(super) fn assemble(
             || !always_bin_edits.is_empty()
             || (saves_lockfile && !top_entries.is_empty())
             || needs_format
-            || recomputes)
+            || recomputes
+            || outdated_format.is_some())
     {
         saved_lockfile_pair(
             sink,

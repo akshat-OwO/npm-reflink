@@ -11,6 +11,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) leaves_a_bundle: bool,
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
+    pub(crate) missing_bundlers: BTreeSet<String>,
 }
 
 pub(super) struct UnpackInputs<'s, 'a> {

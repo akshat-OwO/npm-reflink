@@ -26,6 +26,7 @@ async function finishFastPath(h, f, api, served = null) {
     added,
     plannedFunding,
     saveLockfile,
+    conversionWarnings,
     needsRootLifecycle,
     runsDependenciesScripts,
     writeSummary,
@@ -253,6 +254,9 @@ async function finishFastPath(h, f, api, served = null) {
         }
       }
       saveLockfile(where);
+      for (const args of conversionWarnings(where)) {
+        log.warn(...args);
+      }
 
       if (rootPackage || needsRootLifecycle) {
         await buildsRead;
