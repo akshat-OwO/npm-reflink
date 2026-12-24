@@ -35,8 +35,7 @@ function installPacoteExtract(x) {
       gitCacheEnabled &&
       opts &&
       typeof opts === 'object' &&
-      typeof opts.resolved === 'string' &&
-      /^git(?:\+[a-z]+)?:\/\//.test(opts.resolved) &&
+      isGitResolved(opts.resolved) &&
       typeof dest === 'string' &&
       path.isAbsolute(dest) &&
       !(x.client && x.client.dead)

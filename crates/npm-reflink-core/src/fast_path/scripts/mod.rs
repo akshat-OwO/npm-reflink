@@ -242,6 +242,12 @@ pub(crate) struct ResolvedPlanScripts {
     pub(crate) planned_bins: Vec<PlannedBinLink>,
 }
 
+impl ResolvedPlanScripts {
+    pub(crate) fn runs_scripts(&self) -> bool {
+        !self.scripts.is_empty() || !self.script_plan.is_empty() || !self.bin_phases.is_empty()
+    }
+}
+
 pub(crate) enum ScriptPlanOutcome {
     Ready(ResolvedPlanScripts),
     Fallback(String),

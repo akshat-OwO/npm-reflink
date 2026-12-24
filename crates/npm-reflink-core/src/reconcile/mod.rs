@@ -18,5 +18,8 @@ pub use self::{
 };
 pub(crate) use self::{
     reread::npm_rereads_the_same_tree,
-    unchanged::{is_same_left_out, is_unchanged_left_out, left_out_links_exist, unchanged_in_tree},
+    unchanged::{
+        is_same_left_out, is_unchanged_left_out, keeps_package_without_its_bin,
+        left_out_links_exist, unchanged_in_tree,
+    },
 };
