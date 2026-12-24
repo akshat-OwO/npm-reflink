@@ -185,27 +185,54 @@ function setUp(number) {
   sleep(3000);
 }
 
+const FRESH = (arm) => `${arm}/fresh`;
+function setUpFresh(arm) {
+  const fresh = FRESH(arm);
+  spawnSync("chmod", ["-R", "u+rwX", at(arm, "fresh")]);
+  fs.rmSync(at(arm, "fresh"), { recursive: true, force: true });
+  for (const folder of ["home", "app", "tmp"]) fs.mkdirSync(at(fresh, folder), { recursive: true });
+  BINARY[fresh] = BINARY[arm];
+  if (BINARY[arm]) {
+    hooks[fresh] = spawnSync(path.join(bins, BINARY[arm], "npm-reflink"), ["hook", "path"], { env: { ...process.env, HOME: at(fresh, "home") }, encoding: "utf8" }).stdout.trim();
+    if (!hooks[fresh].startsWith(at(fresh, "home"))) throw new Error(`hook at ${hooks[fresh]}`);
+  }
+  writeProject(at(fresh, "app"), project);
+  if (!noLock) fs.copyFileSync(path.join(root, "package-lock.json"), path.join(at(fresh, "app"), "package-lock.json"));
+}
+function filled(arm) {
+  const cache = at(arm, "tmp/node-compile-cache");
+  if (!fs.existsSync(cache)) return 0;
+  return fs.readdirSync(cache, { recursive: true }).length;
+}
+const record = (setup, round, arm, kind, from = arm) => {
+  const { ms, cpu } = npm(from, command);
+  result.installs.push({ setup, round, arm, kind, ms, cpu, filled: filled(from) });
+};
+const afterwards = (arm) => sleep(arm.startsWith("detached") ? 4500 : 500);
+
 for (let setup = 0; setup < Number(setupsText); setup++) {
   setUp(setup);
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
+      setUpFresh(arm);
       sleep(500);
+      record(setup, round, arm, "fresh", FRESH(arm));
+      if (adds && !fs.existsSync(path.join(at(FRESH(arm), "app"), "node_modules/added"))) throw new Error(`${arm}: nothing was added`);
+      afterwards(arm);
+    }
+    for (const arm of shuffled(ARMS)) {
       fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-      const time = (kind) => {
-        if (edits) edit(arm);
-        const { ms, cpu } = npm(arm, command);
-        result.installs.push({ setup, round, arm, kind, ms, cpu });
+      sleep(500);
+      for (const kind of ["first", "second"]) {
+        record(setup, round, arm, kind);
         if (adds) takeOut(arm);
-        if (edits) takeBack(arm);
-        if (stale) downgrade(arm);
-      };
-      time("first");
-      time("second");
+      }
+      afterwards(arm);
+    }
+    for (const arm of shuffled(ARMS)) {
       sleep(500);
-      time("later");
-      npm(arm, "ls");
-      sleep(500);
-      time("after-npm-ls");
+      record(setup, round, arm, "later");
+      if (adds) takeOut(arm);
     }
   }
   fs.writeFileSync(out, JSON.stringify(result));

@@ -125,3 +125,21 @@ The arm `noprep` is `cache` without the prepared answer: the first run of the bi
 
 - `fast:install` and `fastmid:install`: the Fast-Path finds nothing to do, 4 and 400 packages.
 - `peer:install` and `peermid:install`: npm resolves, and the first run's answer is used, 4 and 400 packages. `peermid` is `fastmid` with a peer range on `p0` that only npm reads.
+
+# Fifteenth run: first and repeated installs without a slower one, written before its data
+
+The user wants no install slower than v0.6.0 and none slower than npm, so the first install may no longer pay for npm's compile cache. All builds are 3f109dd plus "Load npm's signature checks when used":
+
+- `always`: the cache is always on and the first install fills it, as in 3f109dd.
+- `nofill`: the cache is used only when npm filled it, as on main.
+- `detached`: `nofill`, plus a process that starts at npm's exit, waits two seconds and fills the cache.
+- `more`: `nofill`, plus npm's query code loaded when used, plus no first run of the binary for `npm install <package>`.
+- `most`: `more` with the cache always on.
+
+Projects: `npm install added` (`fast`, `fastmid`), an install npm resolves every time (`peer`, `peermid`), an install without a lockfile (`nolock`, `nolockmid`), 4 and 400 packages. npm 10.9.11, 11.21.3 and 12.2.3, 3 setups with 8 rounds.
+
+- `fresh`: a new home, npm cache, Package Store, folder for temporary files and app without `node_modules`, for every sample.
+- `first`: a warm npm cache and Package Store and an installed app, but npm's compile cache was deleted. `second` starts as soon as it ended.
+- `later`: after every arm had its `first` and `second`, and 4.5 s after those of `detached`.
+
+A build keeps the rule in a row unless the whole interval of its difference to `plain`, or to `v060`, lies above zero. Rows whose median is above zero are listed too. `plain-again` - `plain` shows the noise.

@@ -2,85 +2,79 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
-      main: { type: string, required: true }
-      cache: { type: string, required: true }
-      noprep: { type: string, default: "" }
+      builds: { type: string, required: true }
       npm: { type: string, default: '["10.9.11","11.21.3","12.2.3"]' }
-      scenarios: { type: string, default: "fallback:install peer:install mid:install mid:ci" }
-      setups: { type: string, default: "4" }
-      rounds: { type: string, default: "15" }
-      split: { type: string, default: "" }
-      pack: { type: string, default: "" }
-      packs: { type: string, default: "pack" }
-      one_core: { type: string, default: "" }
+      scenarios: { type: string, default: '["fast:add peer:install","nolock:install","fastmid:add","peermid:install","nolockmid:install"]' }
+      setups: { type: string, default: "3" }
+      rounds: { type: string, default: "8" }
 permissions:
   contents: read
 jobs:
-  time:
-    name: hand-over (ext4, npm ${{ matrix.npm }})
+  build:
+    name: builds
     runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        npm: ${{ fromJSON(inputs.npm) }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with: { ref: "${{ inputs.main }}", path: src/main }
-      - uses: actions/checkout@v7
-        with: { ref: "${{ inputs.cache }}", path: src/cache }
-      - uses: actions/checkout@v7
-        if: inputs.noprep != ''
-        with: { ref: "${{ inputs.noprep }}", path: src/noprep }
-      - uses: actions/setup-node@v7
-        with: { node-version: "26.15.1" }
-      - run: npm install --global npm@${{ matrix.npm }}
+        with: { fetch-depth: 0 }
       - name: Get the builds
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILDS: ${{ inputs.builds }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
         run: |
           set -euo pipefail
-          for label in main cache ${{ inputs.noprep != '' && 'noprep' || '' }}; do
+          for build in $BUILDS; do
+            label="${build%%=*}"
             mkdir -p "$RUNNER_TEMP/bins/$label"
-            (cd "src/$label" && git log --oneline -1 && rustup toolchain install --profile minimal && cargo build --release -p npm-reflink-cli)
-            cp "src/$label/target/release/npm-reflink" "$RUNNER_TEMP/bins/$label/"
+            git worktree add --detach "$RUNNER_TEMP/src" "${build#*=}"
+            (cd "$RUNNER_TEMP/src" && git log --oneline -1 && rustup toolchain install --profile minimal && cargo build --release -q -p npm-reflink-cli)
+            cp "$RUNNER_TEMP/target/release/npm-reflink" "$RUNNER_TEMP/bins/$label/"
+            git worktree remove --force "$RUNNER_TEMP/src"
           done
           mkdir -p "$RUNNER_TEMP/bins/v060"
           gh release download v0.6.0 --pattern npm-reflink-x86_64-unknown-linux-gnu.tar.gz --dir "$RUNNER_TEMP"
           tar -xzf "$RUNNER_TEMP/npm-reflink-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/bins/v060" npm-reflink
           sha256sum "$RUNNER_TEMP"/bins/*/npm-reflink
-      - name: Split an install into steps
-        if: inputs.split != ''
-        run: |
-          set -euo pipefail
-          node --version; npm --version; nproc
-          work="$(scripts/bench-ci/mount-fs.sh ext4)"
-          mkdir -p "$RUNNER_TEMP/out"
-          export WORK="$work" BINS="$RUNNER_TEMP/bins"
-          OUT="$RUNNER_TEMP/out/bare.json" BARE=1 node scripts/again/parts.mjs x "${{ inputs.rounds }}" plain plain2 off=cache,NPM_REFLINK=0 cache=cache norun=cache,PATCH=norun noextract=cache,PATCH=noextract noisolated=cache,PATCH=noisolated noprefetch=cache,NPM_REFLINK_RESOLVE_PREFETCH=0 noindex=cache,NPM_REFLINK_PACKUMENT_INDEX=0 nosearch=cache,PATCH=nosearch least=cache,PATCH=norun+noextract+noisolated,NPM_REFLINK_RESOLVE_PREFETCH=0,NPM_REFLINK_PACKUMENT_INDEX=0
-          OUT="$RUNNER_TEMP/out/inner.json" INNER=1 node scripts/again/parts.mjs x "${{ inputs.rounds }}" plain cache=cache
-          for f in bare inner; do python3 scripts/again/sum.py "$RUNNER_TEMP/out/$f.json"; done | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Time installs npm takes over
-        if: inputs.split == ''
+          tar -cf "$RUNNER_TEMP/bins.tar" -C "$RUNNER_TEMP" bins
+      - uses: actions/upload-artifact@v7
+        with: { name: bins, path: "${{ runner.temp }}/bins.tar" }
+  time:
+    name: ${{ matrix.scenarios }} (ext4, npm ${{ matrix.npm }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 15
+      matrix:
+        scenarios: ${{ fromJSON(inputs.scenarios) }}
+        npm: ${{ fromJSON(inputs.npm) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with: { name: bins, path: "${{ runner.temp }}" }
+      - uses: actions/setup-node@v7
+        with: { node-version: "26.15.1" }
+      - run: npm install --global npm@${{ matrix.npm }}
+      - name: Time first and repeated installs
         env:
-          PACK_ARM: ${{ inputs.pack }}
-          PACK_KINDS: ${{ inputs.packs }}
-          ONE_CORE: ${{ inputs.one_core }}
-          SETTLE_MS: ${{ inputs.one_core != '' && '4000' || '1500' }}
+          SCENARIOS: ${{ matrix.scenarios }}
+          SETUPS: ${{ inputs.setups }}
+          ROUNDS: ${{ inputs.rounds }}
         run: |
           set -euo pipefail
+          tar -xf "$RUNNER_TEMP/bins.tar" -C "$RUNNER_TEMP"
           node --version; npm --version; nproc
           work="$(scripts/bench-ci/mount-fs.sh ext4)"
-          findmnt -no FSTYPE --target "$work"
           mkdir -p "$RUNNER_TEMP/out"
-          for scenario in ${{ inputs.scenarios }}; do
-            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$scenario" "$RUNNER_TEMP/out/${scenario/:/-}.json" "${{ inputs.setups }}" "${{ inputs.rounds }}"
+          for scenario in $SCENARIOS; do
+            node scripts/again/time.mjs "$work" "$RUNNER_TEMP/bins" "$scenario" "$RUNNER_TEMP/out/${scenario/:/-}.json" "$SETUPS" "$ROUNDS"
           done
           python3 scripts/again/judge.py "$RUNNER_TEMP"/out/*.json | tee -a "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: again-npm-${{ matrix.npm }}
+          name: again-${{ strategy.job-index }}-npm-${{ matrix.npm }}
           path: ${{ runner.temp }}/out
           if-no-files-found: ignore
