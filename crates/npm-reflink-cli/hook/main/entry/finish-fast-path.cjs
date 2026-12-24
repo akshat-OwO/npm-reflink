@@ -254,6 +254,9 @@ async function finishFastPath(h, f, api, served = null) {
       }
       saveLockfile(where);
 
+      if (rootPackage || needsRootLifecycle) {
+        await buildsRead;
+      }
       if (rootPackage) {
         await runDependenciesScripts({ log, runScript, ui }, rootPackage, {
           path: where,
@@ -262,7 +265,6 @@ async function finishFastPath(h, f, api, served = null) {
         });
       }
       if (needsRootLifecycle) {
-        await buildsRead;
         if (ui) {
           ui.close();
         }
