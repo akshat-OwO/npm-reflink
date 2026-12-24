@@ -43,7 +43,8 @@ pub fn plan_build_candidates(
         else {
             continue;
         };
-        let Some(subtree) = subtree_digest(plan, location, &nodes, packages, &runs) else {
+        let Some((subtree, direct)) = subtree_digest(plan, location, &nodes, packages, &runs)
+        else {
             continue;
         };
         let bin_target_missing = planned_bins.iter().any(|bin| {
@@ -73,43 +74,74 @@ pub fn plan_build_candidates(
                 subtree,
             },
             node_modules: nested_node_modules(location, plan, planned_bins),
-            bins: planned_bins
-                .iter()
-                .filter(|bin| bin.node_path == location)
-                .map(|bin| bin.target_rel_in_pkg.clone())
-                .collect::<BTreeSet<_>>()
+            bins: linked_bins(location, planned_bins),
+            dependencies: direct
                 .into_iter()
+                .filter(|(_, target)| !runs.contains(target))
+                .filter_map(|(name, target)| {
+                    let (integrity, bundle_path) = published_in(target, &nodes)?;
+                    Some(BuildDependency {
+                        name: name.to_owned(),
+                        location: target.to_owned(),
+                        integrity: integrity.to_owned(),
+                        bundle_path: bundle_path.map(str::to_owned),
+                        bins: linked_bins(target, planned_bins),
+                    })
+                })
                 .collect(),
         });
     }
     candidates
 }
 
-fn subtree_digest(
+fn linked_bins(location: &str, planned_bins: &[PlannedBinLink]) -> Vec<String> {
+    planned_bins
+        .iter()
+        .filter(|bin| bin.node_path == location)
+        .map(|bin| bin.target_rel_in_pkg.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn published_in<'n>(
+    path: &'n str,
+    nodes: &BTreeMap<&str, &'n PlannedNode>,
+) -> Option<(&'n str, Option<&'n str>)> {
+    match &nodes.get(path)?.kind {
+        PlannedNodeKind::Package { integrity, .. } => Some((integrity, None)),
+        PlannedNodeKind::Bundled { bundler, .. } => {
+            let PlannedNodeKind::Package { integrity, .. } = &nodes.get(bundler.as_str())?.kind
+            else {
+                return None;
+            };
+            let rel = path.strip_prefix(bundler.as_str())?.strip_prefix('/')?;
+            Some((integrity, Some(rel)))
+        }
+        PlannedNodeKind::Link { .. } | PlannedNodeKind::Git { .. } => None,
+    }
+}
+
+type DirectDependencies<'a> = Vec<(&'a str, &'a str)>;
+
+fn subtree_digest<'a>(
     plan: &Plan,
     root: &str,
-    nodes: &BTreeMap<&str, &PlannedNode>,
-    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    nodes: &BTreeMap<&'a str, &PlannedNode>,
+    packages: &'a BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     runs: &BTreeSet<&str>,
-) -> Option<String> {
+) -> Option<(String, DirectDependencies<'a>)> {
     let (&root, _) = nodes.get_key_value(root)?;
     let mut order: Vec<&str> = vec![root];
     let mut index: BTreeMap<&str, usize> = BTreeMap::from([(root, 0)]);
     let mut listed: Vec<Value> = Vec::new();
+    let mut direct = Vec::new();
     let mut next = 0;
     while let Some(&path) = order.get(next) {
         next += 1;
-        let content_id: Value = match &nodes.get(path)?.kind {
-            PlannedNodeKind::Package { integrity, .. } => Value::String(integrity.clone()),
-            PlannedNodeKind::Bundled { bundler, .. } => {
-                let PlannedNodeKind::Package { integrity, .. } = &nodes.get(bundler.as_str())?.kind
-                else {
-                    return None;
-                };
-                let rel = path.strip_prefix(bundler.as_str())?.strip_prefix('/')?;
-                json!(["bundled", integrity, rel])
-            }
-            PlannedNodeKind::Link { .. } | PlannedNodeKind::Git { .. } => return None,
+        let content_id: Value = match published_in(path, nodes)? {
+            (integrity, None) => Value::String(integrity.to_owned()),
+            (integrity, Some(rel)) => json!(["bundled", integrity, rel]),
         };
         let pkg = packages.get(plan.source_lockfile_path(path))?;
         let names: BTreeSet<&str> = pkg
@@ -142,6 +174,9 @@ fn subtree_digest(
                     ) {
                         return None;
                     }
+                    if path == root {
+                        direct.push((name, target));
+                    }
                     let number = *index.entry(target).or_insert_with(|| {
                         order.push(target);
                         order.len() - 1
@@ -154,7 +189,7 @@ fn subtree_digest(
         listed.push(json!([content_id, runs.contains(path), edges]));
     }
     let bytes = serde_json::to_vec(&listed).ok()?;
-    Some(hex_lower(&Sha256::digest(&bytes)))
+    Some((hex_lower(&Sha256::digest(&bytes)), direct))
 }
 
 #[derive(Debug, PartialEq, Eq)]

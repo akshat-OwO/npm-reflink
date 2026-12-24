@@ -132,11 +132,14 @@ Dependencies with `preinstall`, `install`, or `postinstall` scripts often redo t
 - After the scripts succeed, the worker saves each built package folder as a Built Store Entry.
 - A later install with the same key restores that entry and skips the package's scripts.
 - The key covers the package's integrity, its resolved dependency graph, the npm and Node versions, the platform, `NODE_ENV`, and npm's resolved config. The project's location is not in the key, so worktrees share builds.
+- Some scripts replace a file with a hardlink to a file of a dependency, as esbuild does with its binary. The entry records that link instead of a copy, and a restore links the two files again. On npm's normal path, npm makes a dependency's bin executable only after the restore, so when a package ships that bin without the execute bit, a script that links to it runs on every install.
 - The root project's scripts, workspace scripts, and scripts the Script Policy blocks always run as usual.
 
 A restored build skips anything the script did outside its own package folder. For example, Cypress and Puppeteer download a browser into `~/.cache` from `postinstall`.
 
-If you delete that cache, run the package's own install command, such as `npx cypress install`, or set `NPM_REFLINK_BUILD_CACHE=0`.
+A build whose script changed the files of a direct dependency, or whether one is executable, isn't saved, so its script runs every time. `bun` is one: its script moves the binary out of its platform package. When projects share files with the store through hardlinks, a script's `chmod` changes the store's file too. Then the build is saved, and later projects get the execute bit with the shared file.
+
+If you delete such a browser cache, run the package's own install command, such as `npx cypress install`, or set `NPM_REFLINK_BUILD_CACHE=0`.
 
 ## Git dependencies
 

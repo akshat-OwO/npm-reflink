@@ -130,7 +130,7 @@ impl Materializer {
         mode: Mode,
         pair: DevicePair,
         masks: Masks,
-        source: Source,
+        source: Source<'_>,
     ) -> Result<Backend, FsError> {
         #[cfg(target_os = "macos")]
         {

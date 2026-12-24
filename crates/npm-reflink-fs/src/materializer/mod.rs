@@ -5,7 +5,12 @@ mod file;
 mod pair;
 mod walk;
 
-use std::{fmt, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use npm_reflink_core::{
     store::{EntryKind, StoreEntry},
@@ -35,8 +40,9 @@ pub(crate) struct Masks {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Source {
+pub(crate) enum Source<'a> {
     Tree,
+    TreeEmptying(&'a BTreeSet<PathBuf>),
     ReadOnlyEntry,
     WritableEntry,
 }
@@ -201,11 +207,29 @@ impl Materializer {
     }
 
     pub fn copy_for_ingestion(&self, src: &Path, dst: &Path) -> Result<Backend, FsError> {
+        self.copy_with_ingestion_modes(src, dst, Source::Tree)
+    }
+
+    pub fn copy_for_ingestion_emptying(
+        &self,
+        src: &Path,
+        dst: &Path,
+        may_be_empty: &BTreeSet<PathBuf>,
+    ) -> Result<Backend, FsError> {
+        self.copy_with_ingestion_modes(src, dst, Source::TreeEmptying(may_be_empty))
+    }
+
+    fn copy_with_ingestion_modes(
+        &self,
+        src: &Path,
+        dst: &Path,
+        source: Source<'_>,
+    ) -> Result<Backend, FsError> {
         let masks = Masks {
             root: INGESTION_UMASK,
             contents: INGESTION_UMASK,
         };
-        self.materialize_masked(src, dst, Mode::Mutable, masks, Source::Tree)
+        self.materialize_masked(src, dst, Mode::Mutable, masks, source)
     }
 
     fn materialize_masked(
@@ -214,7 +238,7 @@ impl Materializer {
         dst: &Path,
         mode: Mode,
         masks: Masks,
-        source: Source,
+        source: Source<'_>,
     ) -> Result<Backend, FsError> {
         let src_meta = fs::metadata(src).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
