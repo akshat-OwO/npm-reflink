@@ -133,11 +133,7 @@ pub(super) fn assemble(
     } else {
         BTreeMap::new()
     };
-    if let Some(version) = effective
-        .lockfile_version
-        .as_deref()
-        .filter(|version| is_invalid_lockfile_version(version))
-    {
+    if let Some(version) = &effective.refused_lockfile_version {
         sink.report(IneligibleReason::LockfileFormatMismatch {
             detail: format!("npm doesn't accept `lockfile-version={version}`"),
         })?;

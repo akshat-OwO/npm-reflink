@@ -82,10 +82,6 @@ pub(super) fn outdated_format(
     ))
 }
 
-pub(super) fn is_invalid_lockfile_version(configured: &str) -> bool {
-    !matches!(configured, "1" | "2" | "3")
-}
-
 pub(super) struct SaveInputs<'s> {
     pub(super) raw: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,

@@ -50,10 +50,12 @@ impl Project {
         self
     }
 
-    fn assert_refused(&self, version: &str) {
+    fn assert_refused(&self, version: &str, env: &BTreeMap<String, String>) {
         for npm in NPMS {
+            let (_npm_dir, runtime) = npm_runtime_with_version(npm);
             for argv in [&["install"][..], &["install", "--no-save"], &["ci"]] {
-                let decision = eval_with_npm(self.dir.path(), npm, argv);
+                let decision =
+                    eval_dir_rt(self.dir.path(), argv, linux_glibc(), env, Some(&runtime));
                 assert!(
                     matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains(&format!("npm doesn't accept `lockfile-version={version}`"))),
                     "npm {npm} {argv:?}: {decision:?}"
@@ -173,7 +175,48 @@ fn an_invalid_lockfile_version_is_left_to_npm() {
     for version in ["latest", "4", "0", "-3", "3x", "03", "2.5"] {
         Project::with_a(3, unchanged)
             .npmrc(&format!("lockfile-version={version}\n"))
-            .assert_refused(version);
+            .assert_refused(version, &empty_env());
+    }
+    Project::with_a(3, unchanged)
+        .npmrc("lockfile-version=${FORMAT}\n")
+        .assert_refused("null", &env_map(&[("FORMAT", "null")]));
+}
+
+#[test]
+fn an_overridden_lockfile_version_npm_warns_about_is_left_to_npm() {
+    let project = Project::with_a(3, unchanged);
+    let user = project.dir.path().join("user-npmrc");
+    let env = env_map(&[
+        ("npm_config_userconfig", user.to_str().unwrap()),
+        ("FORMAT", "null"),
+    ]);
+    for winner in ["3", "null"] {
+        fs::write(
+            project.dir.path().join(".npmrc"),
+            format!("lockfile-version={winner}\n"),
+        )
+        .unwrap();
+        for hidden in ["4", "latest"] {
+            fs::write(&user, format!("lockfile-version={hidden}\n")).unwrap();
+            project.assert_refused(hidden, &env);
+        }
+        for hidden in ["2", "null", "${FORMAT}"] {
+            fs::write(&user, format!("lockfile-version={hidden}\n")).unwrap();
+            for npm in NPMS {
+                let (_npm_dir, runtime) = npm_runtime_with_version(npm);
+                let decision = eval_dir_rt(
+                    project.dir.path(),
+                    &["install"],
+                    linux_glibc(),
+                    &env,
+                    Some(&runtime),
+                );
+                assert!(
+                    matches!(&decision, Eligibility::Eligible(plan) if plan.lockfile_save.is_none()),
+                    "npm {npm} {hidden} below {winner}: {decision:?}"
+                );
+            }
+        }
     }
 }
 
@@ -195,7 +238,6 @@ fn a_valid_lockfile_version_is_read_as_npm_reads_it() {
     let project = Project::with_a(3, unchanged);
     for (npmrc, name, value) in [
         ("lockfile-version=${FORMAT}\n", "FORMAT", "3"),
-        ("lockfile-version=${FORMAT}\n", "FORMAT", "null"),
         ("lockfile-version=\"3\"\n", "UNUSED", ""),
         ("", "npm_config_lockfile_version", " 3 "),
         ("", "npm_config_lockfile_version", ""),

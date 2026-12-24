@@ -113,11 +113,8 @@ pub(super) fn apply_config_entry(
             layer.save = Some(parse_bool_value(&value, env));
         }
         "lockfile-version" => {
-            layer.lockfile_version = Some(if is_null_value(&value, env) {
-                None
-            } else {
-                Some(expanded_value(&value, env))
-            });
+            layer.lockfile_version =
+                Some((!is_literal_null(&value)).then(|| expanded_value(&value, env)));
         }
         "package-lock-only" => {
             layer.package_lock_only = Some(parse_bool_value(&value, env));

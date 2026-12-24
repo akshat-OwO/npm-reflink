@@ -138,6 +138,29 @@ pub(super) fn parse_nullable_string_value(
     }
 }
 
+pub(super) fn is_literal_null(val: &IniValue) -> bool {
+    match val {
+        IniValue::Null => true,
+        IniValue::String(s) => s.trim() == "null",
+        _ => false,
+    }
+}
+
+pub(super) fn refused_lockfile_version(layers: &[(ConfigSource, &ConfigLayer)]) -> Option<String> {
+    layers
+        .iter()
+        .rev()
+        .filter_map(|(_, layer)| layer.lockfile_version.as_ref())
+        .enumerate()
+        .filter_map(|(overrides, version)| Some((overrides, version.as_deref()?)))
+        .find(|&(overrides, version)| match version {
+            "1" | "2" | "3" => false,
+            "null" => overrides == 0,
+            _ => true,
+        })
+        .map(|(_, version)| version.to_owned())
+}
+
 pub(super) fn is_null_value(val: &IniValue, env: &BTreeMap<String, String>) -> bool {
     match val {
         IniValue::Null => true,
