@@ -52,7 +52,7 @@ function postResolveRejectedInBundle({ loaded }, context) {
   const { tree, installed, isDownloaded, legacyPeerDeps, npa, semver } = context;
   const bundlers = loaded.map(postResolveLocation).filter((bundler) => installed[bundler]);
   const folders = bundlers.map((bundler) => `${bundler}/node_modules/`);
-  const isShipped = (entry) => Boolean(entry) && !entry.link && !entry.resolved;
+  const isShipped = (entry) => Boolean(entry) && !entry.link && !entry.resolved && !entry.integrity;
   const isKept = (location, name, shipped) => {
     const node = tree.inventory.get(location);
     const edge = node && node.edgesOut.get(name);

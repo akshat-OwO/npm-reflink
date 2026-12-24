@@ -166,6 +166,7 @@ const [npa, semver] = [load('npm-package-arg'), load('semver')];
 const bundler = 'node_modules/@s/bundler';
 const at = (name) => `${bundler}/node_modules/${name}`;
 const resolved = 'https://registry.npmjs.org/x/-/x-1.0.0.tgz';
+const integrity = 'sha512-x';
 const shipped = { version: '1.0.0' };
 const needs = (range, field = 'dependencies') => ({ ...shipped, [field]: { '@s/other': range } });
 const rejected = `${at('@s/other')} doesn't fit ${at('user')}`;
@@ -207,6 +208,8 @@ for (const [what, user, expected, options = {}] of [
   ['npm downloaded it', { ...needs('2.x'), resolved }, null],
   ['the bundle ships none', needs('2.x'), null, { installed: { [at('@s/other')]: undefined } }],
   ['npm downloaded the other', needs('2.x'), null, { installed: { [at('@s/other')]: { ...shipped, resolved } } }],
+  ['npm downloaded it without a URL', { ...needs('2.x'), integrity }, null],
+  ['npm downloaded the other without a URL', needs('2.x'), null, { installed: { [at('@s/other')]: { ...shipped, integrity } } }],
   ['a nested copy fits', needs('2.x'), null, { installed: { [nested]: { version: '2.0.0' } } }],
   ['the bundler is not installed', needs('2.x'), null, { installed: { [bundler]: undefined } }],
   ['npm moves the package', needs('2.x'), rejected, { resolved: { [at('@s/other')]: present } }],
