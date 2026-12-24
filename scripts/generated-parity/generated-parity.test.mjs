@@ -8,18 +8,17 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { compareRuns } from '../nightly-parity/compare.mjs';
 import { CaseRunner } from './compare-case.mjs';
 import { editManifest, generateCase } from './generate.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
-import { RULES, splitKnown } from './known-issues.mjs';
+import { RULES } from './known-issues.mjs';
+import { known, WORK } from './known-run.mjs';
 import { describeCase } from './project.mjs';
 import { Registry, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
 import { failsLike, shrink, signatureOf } from './shrink.mjs';
 import { renderSummary } from './summary.mjs';
 
-const WORK = '/work';
 const HASH = 'a'.repeat(64);
 
 test('a seed gives the same project and tarballs on every machine', () => {
@@ -209,30 +208,6 @@ test('a signature names the kind of difference, not the project', () => {
   for (const [a, b, group] of other) assert.notEqual(kind(a, group), kind(b, group), a);
 });
 
-function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}' } = {}) {
-  const locks = { 'package-lock.json': JSON.stringify({ packages }), 'node_modules/.package-lock.json': hidden };
-  const files = Object.entries(locks).map(([file, text]) => `f ${file} 0644 1 ${createHash('sha256').update(text).digest('hex')} links=1\n`);
-  return { exit, stdout, stderr, locks, tree: files.join('') + tree };
-}
-
-function known(plain, reflink, { npmMajor = 11, npmVersion = `${npmMajor}.99.0`, status = 'done', reason = null, run = ['ci'], packages = {}, testCase = {}, history = [{ edits: [], run, exit: 0 }] } = {}) {
-  const { found } = compareRuns(install(plain), install(reflink), WORK);
-  assert.ok(found.size > 0, 'the case has a difference');
-  const { unknown, known: names, diverged } = splitKnown({
-    found,
-    plain: install(plain),
-    reflink: install(reflink),
-    path: { status, reason },
-    workDir: WORK,
-    npmVersion,
-    npmMajor,
-    run,
-    history,
-    testCase: { packages, ...testCase },
-  });
-  return [names, unknown.size, diverged];
-}
-
 test('skips exactly what a known difference explains', () => {
   const audited = '\nadded 1 package, and audited 2 packages in 1s\n\nfound 0 vulnerabilities\n';
   const funding = '\n1 package is looking for funding\n  run `npm fund` for details\n';
@@ -261,6 +236,9 @@ test('skips exactly what a known difference explains', () => {
   });
   assert.deepEqual(known(spare(true), spare(), resolved), [[271], 0, true]);
   assert.deepEqual(known(spare(true, false), spare(undefined, false), resolved)[0], [], 'not bundled');
+  const saved = (flags) => ({ packages: { 'node_modules/a': { inBundle: true, ...flags } } });
+  assert.deepEqual(known(saved({ extraneous: true }), saved({ optional: true }), resolved), [[271], 0, true]);
+  assert.deepEqual(known(saved({}), saved({ optional: true }), resolved)[0], [], 'something needs it');
 
   const claims = { packages: { 'node_modules/a': { optional: true, os: ['win32'], bin: { tool: 'cli.js' } } } };
   const linked = (name) => ({ ...claims, tree: `l node_modules/.bin/${name} -> ../b/cli.js\n` });
@@ -268,6 +246,15 @@ test('skips exactly what a known difference explains', () => {
   assert.deepEqual(known(claims, linked('other'), { npmMajor: 10 })[0], []);
   assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.1' })[0], ['bin of a skipped package']);
   assert.deepEqual(known(claims, linked('tool'), { npmVersion: '11.6.2' })[0], [], 'fixed in npm');
+
+  const locked = { 'node_modules/b': { version: '1.0.0', bundleDependencies: ['x'], dependencies: { p: '1' } }, 'node_modules/p': { peer: true }, 'node_modules/q': { peer: true } };
+  const peer = (name, value) => ({ packages: locked, hidden: JSON.stringify({ packages: { [`node_modules/${name}`]: { peer: value } } }) });
+  const [cleared, bundles] = ['peer flag in the Hidden Lockfile', (own) => ({ npmVersion: '11.6.2', packages: { b: { '1.0.0': own } } })];
+  assert.deepEqual(known(peer('p'), peer('p', true), bundles({})), [[cleared], 0, true]);
+  assert.deepEqual(known(peer('p', true), peer('p'), bundles({}))[0], [], 'only npm has the flag');
+  assert.deepEqual(known(peer('q'), peer('q', true), bundles({}))[0], [], 'the bundler does not need it');
+  assert.deepEqual(known(peer('p'), peer('p', true), bundles({ $bundled: { x: '1.0.0' } }))[0], [], 'the tarball has the bundle');
+  assert.deepEqual(known(peer('p'), peer('p', true), { ...bundles({}), npmVersion: '11.6.3' })[0], [], 'fixed in npm');
 
   const warnings = (...names) => ({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   const [early, late] = [warnings('tarball t', 'deprecated d', 'ERESOLVE e'), warnings('deprecated d', 'tarball t', 'ERESOLVE e')];
@@ -633,6 +620,12 @@ test('adds up the skipped and the bundled packages that npm counts', () => {
   const rules = ['ideallyInert packages', 'bundled package counted as added'];
   assert.deepEqual(known(adds(5, skipped), adds(3, {})), [rules, 0, true]);
   assert.ok(known(adds(6, skipped), adds(3, {}))[1] > 0, 'one more than both');
+
+  const linked = { status: 'done-after-resolve', testCase: { npmrc: { 'install-strategy': 'linked' } } };
+  const says = (counts) => ({ stdout: `\n${counts}udited 5 packages in 2s\n` });
+  assert.deepEqual(known(says('added 1 package, and a'), says('up to date, a'), linked), [['added count with linked'], 0, false]);
+  assert.deepEqual(known(says('up to date, a'), says('added 1 package, and a'), linked)[0], [], 'npm-reflink counts more');
+  assert.deepEqual(known(says('added 1 package, and changed 1 package, and a'), says('up to date, a'), linked)[0], [], 'npm changed one too');
 });
 
 test('skips npm ci only when it rejects what npm wrote for an override', () => {

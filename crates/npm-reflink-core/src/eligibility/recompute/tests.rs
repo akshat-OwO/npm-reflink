@@ -183,22 +183,97 @@ fn an_unchanged_bundle_is_extraneous_when_only_a_skipped_package_needs_it() {
             "optional": true, "os": ["win32"], "optionalDependencies": {"host": "1.0.0"},
         })),
     });
-    let mut installed = packages.clone();
-    for missing in ["", "node_modules/skipped"] {
-        installed.as_object_mut().unwrap().remove(missing);
-    }
-    for (npm, expected) in [
-        (NPM_10, "extraneous"),
-        ("11.2.0", "extraneous"),
-        ("11.6.1", "optional"),
+    let mut skipped_bundles_too = packages.clone();
+    skipped_bundles_too["node_modules/skipped"]["bundleDependencies"] = json!(["host"]);
+    let mut bundler_goes_too = packages.clone();
+    bundler_goes_too["node_modules/skipped"]["dependencies"] = json!({"holder": "1.0.0"});
+    bundler_goes_too["node_modules/holder"] = package(
+        "holder",
+        json!({"optional": true, "bundleDependencies": ["host"], "dependencies": {"host": "1.0.0"}}),
+    );
+    bundler_goes_too["node_modules/holder/node_modules/host"] =
+        json!({"version": "1.0.0", "inBundle": true, "optional": true});
+    let mut holder_has_another = bundler_goes_too.clone();
+    holder_has_another["node_modules/holder"]["bundleDependencies"] = json!(["other"]);
+    holder_has_another["node_modules/holder"]["dependencies"] = json!({"other": "1.0.0"});
+    holder_has_another["node_modules/holder/node_modules/other"] = holder_has_another
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/holder/node_modules/host")
+        .unwrap();
+    for (skipped, packages, npm, expected) in [
+        ("plain", &packages, NPM_10, "extraneous"),
+        ("plain", &packages, "11.2.0", "extraneous"),
+        ("plain", &packages, "11.6.1", "optional"),
+        ("a bundler", &skipped_bundles_too, NPM_10, "optional"),
+        ("a bundler", &skipped_bundles_too, "11.2.0", "optional"),
+        (
+            "above a bundle with the same host",
+            &bundler_goes_too,
+            NPM_10,
+            "optional",
+        ),
+        (
+            "above a bundle with the same host",
+            &bundler_goes_too,
+            "11.2.0",
+            "optional",
+        ),
+        (
+            "above another bundle",
+            &holder_has_another,
+            NPM_10,
+            "extraneous",
+        ),
     ] {
+        let mut installed = packages.clone();
+        installed.as_object_mut().unwrap().retain(|loc, _| {
+            !loc.is_empty() && !loc.contains("/skipped") && !loc.contains("/holder")
+        });
         let dir = TempDir::new().unwrap();
         write(dir.path(), "package.json", &root);
-        for (file, lockfile) in
-            saved_by_install(dir.path(), npm, [packages.clone(), installed.clone()])
-        {
-            assert_eq!(flags(&lockfile, INNER), [expected], "npm {npm}, {file}");
-            assert_eq!(flags(&lockfile, HOST), ["optional"], "npm {npm}, {file}");
+        for (file, lockfile) in saved_by_install(dir.path(), npm, [packages.clone(), installed]) {
+            let case = format!("npm {npm}, the skipped package is {skipped}, {file}");
+            assert_eq!(flags(&lockfile, INNER), [expected], "{case}");
+            assert_eq!(flags(&lockfile, HOST), ["optional"], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_skipped_bundler_passes_the_flags_of_an_unchanged_bundle_to_its_bundler() {
+    let root = json!({"name": "project", "dependencies": {"needs": "1.0.0"}});
+    let packages = |skipped: Value| {
+        json!({
+            "": root,
+            HOST: package("host", json!({
+                "peer": true, "bundleDependencies": ["inner"],
+                "dependencies": {"inner": "1.0.0"}, "optionalDependencies": {"skipped": "1.0.0"},
+            })),
+            INNER: {"version": "1.0.0", "inBundle": true, "peer": true},
+            "node_modules/needs": package("needs", json!({"peerDependencies": {"host": "1.0.0"}})),
+            "node_modules/skipped": package("skipped", with_fields(json!({
+                "optional": true, "peer": true, "os": ["win32"], "dependencies": {"host": "1.0.0"},
+            }), skipped)),
+        })
+    };
+    let bundler = json!({"bundleDependencies": ["host"]});
+    for (skipped, packages, npm, expected) in [
+        ("plain", packages(json!({})), NPM_10, &["peer"][..]),
+        ("a bundler", packages(bundler.clone()), NPM_10, &[]),
+        ("a bundler", packages(bundler), "11.2.0", &[]),
+    ] {
+        let mut installed = packages.clone();
+        for missing in ["", "node_modules/skipped"] {
+            installed.as_object_mut().unwrap().remove(missing);
+        }
+        installed[INNER].as_object_mut().unwrap().remove("peer");
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "package.json", &root);
+        for (file, lockfile) in saved_by_install(dir.path(), npm, [packages, installed]) {
+            let case = format!("npm {npm}, the skipped package is {skipped}, {file}");
+            assert_eq!(flags(&lockfile, HOST), expected, "{case}");
+            assert_eq!(flags(&lockfile, INNER), [""; 0], "{case}");
         }
     }
 }
@@ -456,7 +531,9 @@ fn saved_by_install(
         .map_or(raw, |save| save.contents.clone());
     let mut hook: Value = serde_json::from_str(&installed).unwrap();
     for (loc, flags) in &plan.recomputed.installed_bundles {
-        flags.write_json(hook["packages"][loc].as_object_mut().unwrap());
+        if let Some(entry) = hook["packages"][loc].as_object_mut() {
+            flags.write_json(entry);
+        }
     }
     [
         ("package-lock.json", serde_json::from_str(&saved).unwrap()),
