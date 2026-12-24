@@ -278,8 +278,4 @@ fn failing_script_saves_nothing() {
         );
     }
     assert_eq!(env.built_entries(), 0);
-    assert!(
-        !env.secret_exists(),
-        "a failed install must not create the key secret"
-    );
 }

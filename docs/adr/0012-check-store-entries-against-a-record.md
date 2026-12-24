@@ -9,7 +9,8 @@ Ingestion now writes an Entry Record for each Store Entry. After an install, the
 - **Place.** `v2/records/<packages or writable-packages>/<shard>/<rest of the SHA-512>.record`. Older builds don't read that folder. Inside the entry the record would be cloned into `node_modules`. [Why not beside the entry](#where-records-are-written) is below.
 - **Contents.** A magic number and format version, the entry's SHA-512, a provenance, then each path in the order a sorted directory walk finds it: directories with their mode, files with mode, size, mtime and, for some entries, a BLAKE3 hash, symlinks with their target. A BLAKE3 checksum ends the file. The format is binary because a path can hold any byte.
 - **Provenance.** `Built` marks a Built Store Entry, whose contents only its scripts can reproduce. `Ingested` means the record describes what npm-reflink unpacked or copied, or was compared with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
-- **An install that unpacks a tarball doesn't hash it.** [Why](#why-an-install-doesnt-hash) is below. When the check unpacks a tarball itself, to compare or rebuild an entry, it hashes each file's bytes as it writes them, not what it reads back from the disk. An entry copied from a folder, because npm's cache had no tarball, and a Built Store Entry are hashed after the copy.
+- **An install that unpacks a tarball doesn't hash it.** [Why](#why-an-install-doesnt-hash) is below. When the check unpacks a tarball itself, to compare or rebuild an entry, it hashes each file's bytes as it writes them, not what it reads back from the disk. An entry copied from a folder, because npm's cache had no tarball, is hashed after the copy.
+- **A Built Store Entry is hashed by its first check.** [Why](#why-saving-a-build-doesnt-hash) is below.
 - **A migrated entry takes over the source entry's record**, sizes and mtimes included, so copying a damaged entry never makes it look sound. Only macOS migrates entries. `clonefile` keeps the mtimes. If it falls back to a plain copy, the mtimes differ and the check compares contents. If the source's record isn't filed yet when the entry is copied, the check takes it over before it compares.
 - **Order.** The record is written before the entry is renamed into place. An entry with no record comes from an older build, or its record was lost, for example because the disk was full. Both are treated the same. A filed record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
 
@@ -59,8 +60,18 @@ Run [51259369432](https://github.com/akshat-OwO/npm-reflink/actions/runs/5125936
 What this can't do:
 
 - It doesn't see contents that changed while size and mtime stayed the same. With hashes the check didn't either, because it doesn't read a file whose mtime matches.
-- A store copied without its mtimes, for example with `cp -r`, is unpacked once in the background if npm's cache is there, and fetched again if it isn't.
+- A store copied without its mtimes, for example with `cp -r` or `zip -X`, is unpacked once in the background if npm's cache is there, and fetched again if it isn't.
 - Work that wants to read every file of an entry (#225, #226) needs the tarball for entries without hashes.
+
+### Why saving a build doesn't hash
+
+npm waits until a build is saved, so that a container or CI job that ends with npm keeps it. The first version read each file of the saved copy again to hash it. On APFS that made the first install of a project with one small script package 12.0 ms slower (8.8 to 18.5, 547 rounds, run [51432516811](https://github.com/akshat-OwO/npm-reflink/actions/runs/51432516811), 24f3676 against 2dc8b27).
+
+The record written at the save has every size, mode and mtime. The first check compares those, hashes the files, compares again and adds the hashes only if nothing differed. Saving a build owes that check, as using one does. So damage between the save and the hash doesn't become the truth: a file whose size or mtime changed makes the check drop the build. Damage that keeps both stays unseen, as it does with hashes, because a check doesn't read a file whose mtime matches.
+
+A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped as with `cp -r`.
+
+A crash can leave zeros in a file whose size and mtime are right. Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
 
 ## The check
 
@@ -183,5 +194,5 @@ They have no record and keep taking the Fast-Path. The check after the first ins
 - **Hash contents on every install.** Rejected: it reads every file of every package.
 - **Hash files while unpacking them.** Dropped after the measurements [above](#why-an-install-doesnt-hash).
 - **One record file for the whole store**, as for `v2/install-scripts`. Rejected: a check updates single records, and the file would have to be rewritten for each. One file only holds the records until they are filed.
-- **Hash in the background after Ingestion.** Rejected: damage between the write and the hash would become the truth.
+- **Hash in the background after Ingestion.** Rejected for entries with a tarball, which don't need hashes. A Built Store Entry is hashed that way, but only while its files' sizes and mtimes are as recorded.
 - **Take the whole record from the tarball at check time.** Rejected: the check would unpack every new entry again, about 15 s after a first `vscode` install, npm's cache can be cleaned by then, and Built Store Entries have no tarball.

@@ -3,8 +3,8 @@ use std::{io, thread};
 use npm_reflink_core::{
     build_cache::{
         BuildExtractOutcome, BuildIngestOutcome, BuildKeyInputs, BuildRestore, BuildRestoreClaim,
-        BuildRestoreStep, InstalledDependency, PreparedBuildKey, build_staging_path, extract_built,
-        ingest_built,
+        BuildRestoreStep, BuildSave, InstalledDependency, PreparedBuildKey, build_staging_path,
+        extract_built, ingest_built,
     },
     extract::ExtractService,
     fast_path::FsIdentity,
@@ -45,7 +45,7 @@ pub(super) fn build_extract(
         if let BuildRestoreStep::Staged(claim) = step {
             notify(&staged_message(id, &claim))?;
         }
-        test_stall(step);
+        test_stall(step.as_str());
         Ok(())
     };
     match extract_built(
@@ -72,6 +72,7 @@ pub(super) fn build_ingest(
     service: &ExtractService<Materializer>,
     request: &Value,
     id: &Value,
+    notify: &dyn Fn(&Value) -> io::Result<()>,
 ) -> Value {
     let (prepared, src, npm_umask) = match (
         parse_build_key(request),
@@ -90,15 +91,22 @@ pub(super) fn build_ingest(
         (Ok(node_modules), Ok(dependencies)) => (node_modules, dependencies),
         (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
     };
-    let store = service.bridge().store();
+    test_stall("reading-project");
+    let project_is_read = || {
+        let _ = notify(&json!({ "id": id, "projectIsRead": true }));
+        test_stall("project-read");
+    };
     match ingest_built(
-        store,
+        service.bridge().store(),
         service.materializer(),
-        &prepared,
-        &src,
-        &node_modules,
-        &dependencies,
-        npm_umask,
+        &BuildSave {
+            key: &prepared,
+            src: &src,
+            node_modules: &node_modules,
+            dependencies: &dependencies,
+            npm_umask,
+        },
+        &project_is_read,
     ) {
         Ok(BuildIngestOutcome::Saved) => json!({ "id": id, "ok": true, "saved": "saved" }),
         Ok(BuildIngestOutcome::Present) => {
@@ -156,15 +164,15 @@ fn staged_message(id: &Value, claim: &BuildRestoreClaim) -> Value {
     })
 }
 
-fn test_stall(step: BuildRestoreStep) {
+fn test_stall(step: &str) {
     if !cfg!(debug_assertions) {
         return;
     }
-    let Ok(raw) = std::env::var("NPM_REFLINK_TEST_BUILD_EXTRACT_STALL") else {
+    let Ok(raw) = std::env::var("NPM_REFLINK_TEST_BUILD_STALL") else {
         return;
     };
     let (name, ms) = raw.split_once(':').unwrap_or((raw.as_str(), ""));
-    if name != step.as_str() {
+    if name != step {
         return;
     }
     let ms = ms.parse::<u64>().unwrap_or(600_000);
