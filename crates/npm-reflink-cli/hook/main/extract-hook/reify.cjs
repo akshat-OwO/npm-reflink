@@ -7,7 +7,6 @@ function patchArboristReify(x) {
     postResolve,
     isolateTreeOnce,
     extractedIntegrity,
-    extractedDirs,
   } = x;
   const r = {};
   let Arborist;
@@ -114,7 +113,6 @@ function patchArboristReify(x) {
       debugLog(`isolate-tree before reify failed: ${err && err.message}`);
     }
     extractedIntegrity.clear();
-    extractedDirs.clear();
     const installed = await tryPostResolve(x, r, this, options);
     if (installed) {
       return installed;

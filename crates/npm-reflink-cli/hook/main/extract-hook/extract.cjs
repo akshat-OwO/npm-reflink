@@ -15,15 +15,9 @@ function installPacoteExtract(x) {
     needsMutableForProjectScripts,
     resolveInflight,
     recordStoreDest,
-    recordExtractedDir,
     resolvePrefetched,
     packumentIndex,
   } = x;
-  const recordOnResolve = (promise, dest) =>
-    promise.then((result) => {
-      recordExtractedDir(dest);
-      return result;
-    });
   const extract = function npmReflinkExtract(spec, dest, opts) {
     const failures =
       opts && typeof opts === 'object' && typeof opts.resolved === 'string'
@@ -59,10 +53,9 @@ function installPacoteExtract(x) {
       stats.bypass += 1;
       const fetcher = !integrity ? bridgeableFetcher(spec, dest, opts) : null;
       if (!fetcher) {
-        return recordOnResolve(originalExtract.apply(this, arguments), dest);
+        return originalExtract.apply(this, arguments);
       }
       return fetcher.extract(dest).then((result) => {
-        recordExtractedDir(dest);
         try {
           bridgeExtracted(fetcher, dest, result, opts);
         } catch (err) {
@@ -79,7 +72,7 @@ function installPacoteExtract(x) {
       (byManifest && fetcher.resolved)
     ) {
       stats.bypass += 1;
-      return recordOnResolve(originalExtract.apply(this, arguments), dest);
+      return originalExtract.apply(this, arguments);
     }
 
     ensureClient(opts);
@@ -96,7 +89,7 @@ function installPacoteExtract(x) {
           manifest = await fetcher.manifest();
         } catch {
           stats.bypass += 1;
-          return recordOnResolve(originalExtract.apply(self, args), dest);
+          return originalExtract.apply(self, args);
         }
         manifestBins = packageBinTargets(manifest);
         if (
@@ -128,7 +121,6 @@ function installPacoteExtract(x) {
       if (res && res.ok && res.hit) {
         stats.hit += 1;
         recordStoreDest(dest);
-        recordExtractedDir(dest);
         if (resolvePrefetched.has(integrity)) {
           stats.prefetched += 1;
         }
@@ -144,7 +136,6 @@ function installPacoteExtract(x) {
         `extract miss (${res ? res.reason || res.error : 'worker unavailable'}) ${dest}`,
       );
       const result = await originalExtract.apply(self, args);
-      recordExtractedDir(dest);
       if (res && res.ok && pickSha512(result && result.integrity) === integrity) {
         const ingested = await x.client.request(
           byManifest

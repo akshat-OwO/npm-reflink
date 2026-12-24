@@ -88,22 +88,6 @@ function planExtractHookBuild(arb, nodes, ctx) {
   };
   const linkedIntegrity = ctx.linkedIntegrity instanceof Map ? ctx.linkedIntegrity : new Map();
   const extracted = ctx.extractedIntegrity instanceof Map ? ctx.extractedIntegrity : new Map();
-  const extractedDirs = ctx.extractedDirs instanceof Set ? ctx.extractedDirs : null;
-  const isKept = (dep) => {
-    if (!extractedDirs) {
-      return false;
-    }
-    const owner = dep.inBundle ? bundlerOf(dep) : dep;
-    const target = path.resolve(owner.path);
-    if (extractedDirs.has(target)) {
-      return false;
-    }
-    try {
-      return !extractedDirs.has(fs.realpathSync(target));
-    } catch {
-      return true;
-    }
-  };
   const extractedIntegrity = (node) => extracted.get(path.resolve(node.path)) || null;
   const packageIntegrity = (node) => {
     if (
@@ -143,6 +127,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
     const bd = bundler && bundler.package && bundler.package.bundleDependencies;
     return Boolean(bundler && building.has(bundler) && bd && bd.length);
   };
+  const isKept = (node) => !building.has(node) && !building.has(node.inBundle && bundlerOf(node));
   const unknownBuild = (node) =>
     !isBuilt(node) &&
     !node.isLink &&
@@ -325,12 +310,11 @@ function planExtractHookBuild(arb, nodes, ctx) {
         ...(isKept(dep) ? { kept: true } : {}),
       };
     };
-    const directDeps = sub.direct.filter(([, dep]) => !runs(dep));
-    const directSet = new Set(directDeps.map(([, dep]) => dep));
+    const direct = sub.direct.filter(([, dep]) => !runs(dep));
     const keptDependencies = sub.nodes
       .slice(1)
-      .filter((dep) => !runs(dep) && !directSet.has(dep) && isKept(dep))
-      .map((dep) => toDependency(dep.name || dep.location, dep));
+      .filter((dep) => isKept(dep) && !direct.some(([, listed]) => listed === dep))
+      .map((dep) => toDependency(dep.location, dep));
     candidates.push({
       location: node.location,
       dir: path.resolve(node.path),
@@ -347,8 +331,8 @@ function planExtractHookBuild(arb, nodes, ctx) {
         config,
       },
       nodeModules,
-      dependencies: directDeps.map(([name, dep]) => toDependency(name, dep)),
-      ...(keptDependencies.length > 0 ? { keptDependencies } : {}),
+      dependencies: direct.map(([name, dep]) => toDependency(name, dep)),
+      keptDependencies,
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: options.binLinks === false ? [] : bins,

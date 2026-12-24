@@ -9,7 +9,6 @@ function patchArboristRebuild(x) {
     npmVersion,
     linkedIntegrity,
     extractedIntegrity,
-    extractedDirs,
     pendingResolutions,
     settleAll,
     ensureClient,
@@ -59,7 +58,6 @@ function patchArboristRebuild(x) {
     toolchain: () => keyToolchain(npmVersion),
     linkedIntegrity,
     extractedIntegrity,
-    extractedDirs,
   };
   const wrappedRebuild = async function npmReflinkRebuild(options = {}) {
     let session = null;

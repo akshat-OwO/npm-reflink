@@ -63,19 +63,8 @@ function installExtractHook(
   const npmConfig = captureNpmConfig(path, npmDir);
   const linkedIntegrity = new Map();
   const extractedIntegrity = new Map();
-  const extractedDirs = new Set();
   const pendingResolutions = new Set();
   const storeExtractedDirs = new Set();
-  const recordExtractedDir = (dest) => {
-    if (typeof dest === 'string' && dest.length > 0) {
-      const resolved = path.resolve(dest);
-      extractedDirs.add(resolved);
-      try {
-        extractedDirs.add(fs.realpathSync(resolved));
-      } catch {
-      }
-    }
-  };
   const recordStoreDest = (dest) => {
     if (typeof dest === 'string' && dest.length > 0) {
       const add = (dir) => {
@@ -192,8 +181,6 @@ function installExtractHook(
     spawn,
     bin,
     extractedIntegrity,
-    extractedDirs,
-    recordExtractedDir,
     pacote,
     stats,
     resolvePrefetched,

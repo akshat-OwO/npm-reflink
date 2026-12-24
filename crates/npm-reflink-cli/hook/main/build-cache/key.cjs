@@ -176,9 +176,7 @@ function buildCacheRequests(fs, worker, umask) {
         key: entry.key,
         dest: entry.dir,
         dependencies: entry.dependencies,
-        ...(entry.keptDependencies && entry.keptDependencies.length > 0
-          ? { keptDependencies: entry.keptDependencies }
-          : {}),
+        keptDependencies: entry.keptDependencies,
         umask,
       });
       if (res && res.ok && res.hit) {
@@ -218,9 +216,7 @@ function buildCacheRequests(fs, worker, umask) {
             src: entry.dir,
             nodeModules: entry.nodeModules,
             dependencies: entry.dependencies,
-            ...(entry.keptDependencies && entry.keptDependencies.length > 0
-              ? { keptDependencies: entry.keptDependencies }
-              : {}),
+            keptDependencies: entry.keptDependencies,
             umask,
           },
           { onProjectRead },
