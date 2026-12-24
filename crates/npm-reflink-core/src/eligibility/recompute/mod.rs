@@ -111,6 +111,14 @@ impl RecomputedFields {
     }
 
     pub(crate) fn add_bundled(&mut self, replanned: Self) {
+        self.changed_by_loading.retain(|loc, before| {
+            self.flags.remove(loc);
+            let still_changes = replanned.changed_by_loading.contains_key(loc);
+            if !still_changes {
+                self.flags.insert(loc.clone(), before.written());
+            }
+            still_changes
+        });
         self.flags.extend(replanned.flags);
         self.normalized.extend(replanned.normalized);
         self.drops_libc |= replanned.drops_libc;

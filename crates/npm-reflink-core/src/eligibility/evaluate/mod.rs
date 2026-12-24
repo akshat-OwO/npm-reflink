@@ -398,8 +398,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
-    let loads_bundles = effective.install_strategy != InstallStrategy::Linked
-        && !context.bundles.dep_bundler_of.is_empty();
+    let has_bundlers = !context.bundles.dep_bundler_of.is_empty()
+        || packages
+            .values()
+            .any(LockfilePackage::has_bundle_dependencies);
+    let loads_bundles = effective.install_strategy != InstallStrategy::Linked && has_bundlers;
     let bundled = loads_bundles.then_some(&nodes[..]);
     let mut recomputed = RecomputedFields::new(
         recorded_packages,

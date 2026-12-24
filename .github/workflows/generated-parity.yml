@@ -17,7 +17,7 @@ on:
       npm:
         description: "npm versions or dist-tags that take turns, space-separated"
         type: string
-        default: "10 11 latest"
+        default: "10 11.6.1 11 latest"
       seed:
         description: "Only the project of this seed, on every npm. Empty uses fresh seeds."
         type: string
@@ -60,7 +60,7 @@ jobs:
       - name: Compare generated projects
         env:
           MINUTES: ${{ inputs.minutes || '40' }}
-          NPM: ${{ inputs.npm || '10 11 latest' }}
+          NPM: ${{ inputs.npm || '10 11.6.1 11 latest' }}
           SEED: ${{ inputs.seed }}
           BASE: ${{ github.run_id }}.${{ github.run_attempt }}
         run: |
