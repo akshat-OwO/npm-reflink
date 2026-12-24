@@ -467,3 +467,55 @@ fn walk_leaves_emptied_files_uncopied_and_keeps_symlinks_to_them() {
         Path::new("bin/tool")
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_that_stops_early_is_finished_or_fails() {
+    use rustix::io::Errno;
+
+    use crate::materializer::copy_with_one_call;
+
+    type Call = Box<dyn FnOnce(&fs::File, &fs::File, u64) -> io::Result<u64>>;
+    let real = |limit: u64| -> Call {
+        Box::new(move |src, dst, len| sys::linux::copy_file_range(src, dst, len.min(limit)))
+    };
+    let failing = |errno: Errno| -> Call { Box::new(move |_, _, _| Err(errno.into())) };
+
+    let temp = TempDir::new().unwrap();
+    let contents: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+    let src = temp.path().join("src");
+    fs::write(&src, &contents).unwrap();
+    let dst = temp.path().join("dst");
+    let len = contents.len() as u64;
+    let copy = |len: u64, call: Call| {
+        let mut from = fs::File::open(&src).unwrap();
+        let mut to = fs::File::create(&dst).unwrap();
+        copy_with_one_call(&mut from, &mut to, len, call)
+    };
+
+    for (case, call) in [
+        ("whole", real(u64::MAX)),
+        ("stops after a part", real(40_000)),
+        ("copies nothing", real(0)),
+        ("EINTR", failing(Errno::INTR)),
+        ("EXDEV", failing(Errno::XDEV)),
+        ("EINVAL", failing(Errno::INVAL)),
+        ("ENOSYS", failing(Errno::NOSYS)),
+        ("EOPNOTSUPP", failing(Errno::OPNOTSUPP)),
+        ("EPERM", failing(Errno::PERM)),
+        ("EOVERFLOW", failing(Errno::OVERFLOW)),
+    ] {
+        copy(len, call).unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert!(fs::read(&dst).unwrap() == contents, "{case}");
+    }
+
+    let full_disk = copy(len, failing(Errno::NOSPC)).unwrap_err();
+    assert_eq!(full_disk.raw_os_error(), Some(Errno::NOSPC.raw_os_error()));
+
+    for limit in [u64::MAX, 40_000] {
+        let shorter = copy(len + 1, real(limit)).unwrap_err();
+        assert_eq!(shorter.kind(), io::ErrorKind::UnexpectedEof, "{limit}");
+    }
+
+    copy(0, Box::new(|_, _, _| panic!("an empty file needs no call"))).unwrap();
+}

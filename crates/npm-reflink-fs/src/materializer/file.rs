@@ -59,11 +59,13 @@ impl Materializer {
                         if sys::is_clone_fallback_error(&err)
                             && !self.reflink_failure_is_device_wide(state, dst_path, &err) =>
                     {
-                        io::copy(&mut src_file, &mut dst_file).map_err(|source| FsError::Copy {
-                            src: src_path.to_path_buf(),
-                            dst: dst_path.to_path_buf(),
-                            source,
-                        })?;
+                        copy_contents(&mut src_file, &mut dst_file, src_meta.len()).map_err(
+                            |source| FsError::Copy {
+                                src: src_path.to_path_buf(),
+                                dst: dst_path.to_path_buf(),
+                                source,
+                            },
+                        )?;
                         state.finish_private_file(&dst_file, dst_path, &src_meta)?;
                         state.used_copy = true;
                         Ok(())
@@ -89,13 +91,13 @@ impl Materializer {
                             self.materialize_hardlink_or_copy(src_path, dst_path, state)
                         } else {
                             state.strategy = WalkStrategy::Copy;
-                            io::copy(&mut src_file, &mut dst_file).map_err(|source| {
-                                FsError::Copy {
+                            copy_contents(&mut src_file, &mut dst_file, src_meta.len()).map_err(
+                                |source| FsError::Copy {
                                     src: src_path.to_path_buf(),
                                     dst: dst_path.to_path_buf(),
                                     source,
-                                }
-                            })?;
+                                },
+                            )?;
                             state.finish_private_file(&dst_file, dst_path, &src_meta)?;
                             state.used_copy = true;
                             Ok(())
@@ -226,12 +228,52 @@ fn copy_regular_file(
             dst: dst_path.to_path_buf(),
             source,
         })?;
-    io::copy(&mut src_file, &mut dst_file).map_err(|source| FsError::Copy {
-        src: src_path.to_path_buf(),
-        dst: dst_path.to_path_buf(),
-        source,
+    copy_contents(&mut src_file, &mut dst_file, src_meta.len()).map_err(|source| {
+        FsError::Copy {
+            src: src_path.to_path_buf(),
+            dst: dst_path.to_path_buf(),
+            source,
+        }
     })?;
     state.finish_private_file(&dst_file, dst_path, &src_meta)
+}
+
+fn copy_contents(src: &mut fs::File, dst: &mut fs::File, len: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return copy_with_one_call(src, dst, len, sys::linux::copy_file_range);
+    #[cfg(not(target_os = "linux"))]
+    copy_the_rest(src, dst, len, 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_with_one_call(
+    src: &mut fs::File,
+    dst: &mut fs::File,
+    len: u64,
+    copy_range: impl FnOnce(&fs::File, &fs::File, u64) -> io::Result<u64>,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let copied = match copy_range(src, dst, len) {
+        Ok(copied) => copied,
+        Err(err) if sys::linux::needs_another_copy_call(&err) => 0,
+        Err(err) => return Err(err),
+    };
+    if copied == len {
+        return Ok(());
+    }
+    copy_the_rest(src, dst, len, copied)
+}
+
+fn copy_the_rest(src: &mut fs::File, dst: &mut fs::File, len: u64, copied: u64) -> io::Result<()> {
+    if copied + io::copy(src, dst)? < len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the file became shorter while it was copied",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn create_file(path: &Path, final_mode: u32) -> io::Result<fs::File> {

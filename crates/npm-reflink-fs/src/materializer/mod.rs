@@ -24,6 +24,8 @@ use self::device_cache::CachedClone;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::device_cache::CachedHardlink;
 use self::device_cache::MaterializerInner;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use self::file::copy_with_one_call;
 #[cfg(all(test, unix))]
 pub(crate) use self::file::create_file;
 #[cfg(all(test, unix))]
