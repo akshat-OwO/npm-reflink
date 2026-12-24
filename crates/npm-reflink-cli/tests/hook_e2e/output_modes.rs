@@ -1,5 +1,7 @@
 use super::*;
 
+const YARN_LOCK_WARNING: &str =
+    "npm warn npm-reflink found yarn.lock. Updating it is not supported, so it was left as it is\n";
 const FUNDING: &str = "\n2 packages are looking for funding\n  run `npm fund` for details\n";
 
 #[test]
@@ -24,6 +26,8 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
         )
     };
     let _reg = create_warm_fixture(proj.path(), cache.path(), serde_json::Value::Null);
+    let yarn_lock = proj.path().join("yarn.lock");
+    fs::write(&yarn_lock, "# yarn lockfile v1\n").unwrap();
 
     for extra in [
         vec!["ci", "--no-audit", "--no-fund", "--silent"],
@@ -36,6 +40,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
             stderr_str(&out).contains("[npm-reflink] fast-path status=done"),
             "{extra:?} should still run Fast-Path"
         );
+        assert!(!stderr_str(&out).contains("yarn.lock"), "{extra:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             "",
@@ -58,6 +63,8 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
         .unwrap();
     assert!(quiet_out.status.success());
     assert!(stderr_str(&quiet_out).contains("[npm-reflink] fast-path status=done"));
+    assert_eq!(stderr_str(&quiet_out).matches(YARN_LOCK_WARNING).count(), 1);
+    fs::remove_file(&yarn_lock).unwrap();
     let quiet_stdout = String::from_utf8_lossy(&quiet_out.stdout);
     assert!(
         quiet_stdout.starts_with("\nadded 3 packages in "),
@@ -287,6 +294,7 @@ fn a_converted_lockfile_is_saved_and_reported_as_npm_does() {
         serde_json::Value::Null,
         serde_json::json!({"postinstall": "node -e \"console.error('root script')\""}),
     ] {
+        let with_yarn_lock = !scripts.is_null();
         let install = |hooked: bool| {
             let proj = TempDir::new().unwrap();
             let registry = create_warm_fixture(proj.path(), cache.path(), scripts.clone());
@@ -301,6 +309,9 @@ fn a_converted_lockfile_is_saved_and_reported_as_npm_does() {
             let npmrc = proj.path().join(".npmrc");
             let config = fs::read_to_string(&npmrc).unwrap() + "lockfile-version=3\n";
             fs::write(&npmrc, config).unwrap();
+            if with_yarn_lock {
+                fs::write(proj.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+            }
             let mut cmd = if hooked {
                 hooked_npm_cmd(
                     proj.path(),
@@ -335,7 +346,12 @@ fn a_converted_lockfile_is_saved_and_reported_as_npm_does() {
                     && !line.starts_with("npm-reflink: copy-on-write fallback for devices")
             })
             .collect();
-        assert_eq!(shown, plain_stderr);
+        assert_eq!(
+            shown.matches(YARN_LOCK_WARNING).count(),
+            usize::from(with_yarn_lock),
+            "{shown}"
+        );
+        assert_eq!(shown.replace(YARN_LOCK_WARNING, ""), plain_stderr);
         assert_eq!(lock, plain_lock);
     }
 }

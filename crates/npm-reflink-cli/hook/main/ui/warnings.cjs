@@ -8,6 +8,16 @@ const UI_SGR = {
   red: '38;5;167',
 };
 
+const YARN_LOCK_WARNING = [
+  'npm-reflink',
+  'found yarn.lock. Updating it is not supported, so it was left as it is',
+];
+
+function yarnLockWarnings(fs, path, where) {
+  const found = fs.statSync(path.join(where, 'yarn.lock'), { throwIfNoEntry: false });
+  return found && found.size > 0 ? [YARN_LOCK_WARNING] : [];
+}
+
 function showsWarnings(loglevel) {
   return loglevel !== 'silent' && loglevel !== 'error';
 }
