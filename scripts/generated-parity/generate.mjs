@@ -1,3 +1,4 @@
+import { levelsCase } from '../seed-check/levels.mjs';
 // Builds a random npm project from a seed. The same seed gives the same case everywhere: nothing here
 // reads the clock, the platform or the environment.
 //
@@ -383,6 +384,7 @@ function addNestedPeer(random, files, packages) {
 }
 
 export function generateCase(seed) {
+  if (String(seed).startsWith('levels-')) return levelsCase(String(seed));
   const random = new Random(seed);
   const npmrc = {};
   if (random.chance(25)) npmrc['install-strategy'] = 'linked';
