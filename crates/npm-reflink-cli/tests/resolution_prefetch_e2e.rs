@@ -95,6 +95,9 @@ fn versions() -> Vec<Version> {
 }
 
 #[cfg(test)]
+const GZIP_HEADER_MTIME: usize = 4;
+
+#[cfg(test)]
 struct Fixture {
     scratch: TempDir,
     registry: LocalTarballRegistry,
@@ -143,8 +146,7 @@ impl Fixture {
                 }
                 let (mut tgz, integrity) = build_tgz(&files);
                 if corrupt == Some(v.name) {
-                    let last = tgz.len() - 1;
-                    tgz[last] ^= 0xff;
+                    tgz[GZIP_HEADER_MTIME] ^= 0xff;
                 }
                 let path = tarball_path(v.name, v.version);
                 manifest["dist"] = json!({

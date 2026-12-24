@@ -306,6 +306,7 @@ pub(crate) fn publish_in_place(
     if opts.post_resolve() {
         result.diff = Some(ResultDiff {
             added: delta.added.iter().cloned().collect(),
+            uncounted: BTreeSet::new(),
             changed: delta.changed.iter().cloned().collect(),
             changed_then_removed: delta.changed_then_removed.iter().cloned().collect(),
             removed: delta.counted_removed().cloned().collect(),

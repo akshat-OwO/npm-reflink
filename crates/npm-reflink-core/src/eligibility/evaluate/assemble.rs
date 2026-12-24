@@ -57,7 +57,7 @@ pub(super) fn assemble(
         packages,
         workspace_paths,
         all_packages,
-        pruned_set,
+        mut pruned_set,
         orphaned_extraneous,
         mut recomputed,
         resolved_by_npm,
@@ -106,6 +106,7 @@ pub(super) fn assemble(
         )
     };
 
+    pruned_set.retain(|loc| !unpack_skips.reads_back(loc));
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
     let needs_format =
@@ -133,13 +134,30 @@ pub(super) fn assemble(
     } else {
         BTreeMap::new()
     };
+    if let Some(version) = &effective.refused_lockfile_version {
+        sink.report(IneligibleReason::LockfileFormatMismatch {
+            detail: format!("npm doesn't accept `lockfile-version={version}`"),
+        })?;
+    }
+    let outdated_format = if saves_lockfile && !resolved_by_npm {
+        outdated_format(
+            lockfile,
+            lockfile_version,
+            effective.lockfile_version.as_deref(),
+            all_packages,
+            &pruned_set,
+        )
+    } else {
+        None
+    };
     let save_inputs = || SaveInputs {
         raw: lockfile_raw,
-        lockfile_version,
         cwd,
         manifests,
         needs_format,
         recomputes,
+        lockfile_version,
+        outdated_format: outdated_format.as_ref(),
         entry_edits: &entry_edits,
         unmodeled: &unmodeled,
     };
@@ -149,7 +167,8 @@ pub(super) fn assemble(
             || !always_bin_edits.is_empty()
             || (saves_lockfile && !top_entries.is_empty())
             || needs_format
-            || recomputes)
+            || recomputes
+            || outdated_format.is_some())
     {
         saved_lockfile_pair(
             sink,
@@ -314,4 +333,15 @@ fn rewritten_root_name(
         None => Cow::Owned(crate::extraneous::name_from_folder(cwd?)?),
     };
     (lockfile.name.as_deref() != Some(name.as_ref())).then(|| name.into_owned())
+}
+
+pub(super) fn by_depth(nodes: Vec<PlannedNode>) -> Vec<PlannedNode> {
+    let mut by_depth: Vec<(usize, PlannedNode)> = nodes
+        .into_iter()
+        .map(|node| (node_modules_depth(&node.path), node))
+        .collect();
+    by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
+        a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
+    });
+    by_depth.into_iter().map(|(_, node)| node).collect()
 }

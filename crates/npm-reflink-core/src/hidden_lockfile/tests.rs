@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{cmp::Ordering, collections::BTreeMap, fs, time::SystemTime};
 
 #[cfg(unix)]
@@ -5,7 +7,13 @@ use serde_json::json;
 
 use super::{rewrite::REPLACE_TMP_SEQ, *};
 #[cfg(unix)]
-use crate::eligibility::{Eligibility, NpmConfig, Platform};
+use crate::{
+    eligibility::{
+        Eligibility, IntegrityDirs, NpmConfig, NpmRuntime, Platform,
+        evaluate_dir_with_integrity_dirs,
+    },
+    store::{Integrity, Store},
+};
 use crate::{
     json_format::JsonFormat,
     lockfile::{Lockfile, ProjectManifests},
@@ -137,6 +145,47 @@ struct ListedSkip {
     folder: Option<&'static str>,
     other_bundler: Option<OtherBundler>,
     up_to_date: bool,
+}
+
+#[cfg(unix)]
+fn plan_with_stored_bundle(dir: &Path, case: &ListedSkip, bundled: [&str; 2]) -> Box<Plan> {
+    let store = Store::new(dir.join("store"));
+    let integrity = Integrity::parse(&format!("sha512-{}==", "A".repeat(86))).unwrap();
+    let write_manifest = |folder: PathBuf, name: &str, version: &str| {
+        fs::create_dir_all(&folder).unwrap();
+        let manifest = json!({"name": name, "version": version}).to_string();
+        fs::write(folder.join("package.json"), manifest).unwrap();
+    };
+    for loc in bundled {
+        let (_, name) = split_nm_dir_and_entry(loc).unwrap();
+        let folder = store.entry_path(&integrity).join("node_modules").join(name);
+        write_manifest(folder, name, "1.0.0");
+    }
+    let npm_dir = dir.join("npm");
+    write_manifest(npm_dir.clone(), "npm", case.npm);
+    let mut argv = vec!["install".to_owned()];
+    argv.extend(case.args.iter().map(|arg| (*arg).to_owned()));
+    let evaluated = evaluate_dir_with_integrity_dirs(
+        dir,
+        None,
+        &argv,
+        Platform::new(case.os, "x64", None::<String>),
+        &BTreeMap::new(),
+        None,
+        Some(&NpmRuntime {
+            node_exec_path: dir.join("node"),
+            npm_dir,
+            node_version: Some("v22.0.0".to_owned()),
+        }),
+        &IntegrityDirs {
+            store_dir: Some(store.root().to_owned()),
+            ..IntegrityDirs::default()
+        },
+    );
+    match evaluated.decision {
+        Eligibility::Eligible(plan) => plan,
+        other => panic!("npm {}: {}: {other:?}", case.npm, case.label),
+    }
 }
 
 #[cfg(unix)]
@@ -351,7 +400,6 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             "packages": packages,
         });
         let lock_raw = lockfile.to_string();
-        let lock = Lockfile::parse(&lock_raw).unwrap();
         let root_raw = root.to_string();
         let manifests = ProjectManifests {
             raw_text: BTreeMap::new(),
@@ -360,13 +408,6 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
                 .unwrap()
                 .into_owned(),
             workspaces: BTreeMap::new(),
-        };
-        let config = NpmConfig::new(Platform::new(case.os, "x64", None::<String>))
-            .with_npm_version(case.npm);
-        let Eligibility::Eligible(plan) =
-            Eligibility::evaluate("install", case.args, &config, &lock, &manifests)
-        else {
-            panic!("{label}: expected eligible");
         };
 
         let tmp = npm_reflink_testing::TempDir::new().unwrap();
@@ -395,6 +436,8 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             fs::write(nm.join("tool/package.json"), manifest).unwrap();
         }
         fs::write(tmp.path().join("package-lock.json"), &lock_raw).unwrap();
+        fs::write(tmp.path().join("package.json"), &root_raw).unwrap();
+        let plan = plan_with_stored_bundle(tmp.path(), &case, [BUNDLED, EXTRA]);
         let hidden = lockfile["packages"].as_object_mut().unwrap();
         hidden.retain(|loc, _| INSTALLED.contains(&loc.as_str()));
         hidden.extend(case.listed.as_object().unwrap().clone());

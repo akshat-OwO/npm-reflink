@@ -457,25 +457,6 @@ test('skips a deprecation warning on npm 10 only below a skipped package', () =>
   assert.deepEqual(shared[0], [], 'an installed package needs it too');
 });
 
-test('skips a package missing from a bundle only when it has a bundle itself', () => {
-  const at = 'node_modules/a/node_modules/c';
-  const run = (inBundle, added, { own = ['d'] } = {}) => ({
-    packages: { 'node_modules/a': { version: '1.0.0', bundleDependencies: ['b'] }, [at]: { inBundle: true, bundleDependencies: own } },
-    hidden: JSON.stringify({ packages: { [at]: { inBundle } } }),
-    stdout: `\nadded ${added} packages in 2s\n`,
-  });
-  const rule = ['package missing from a bundle, with a bundle of its own'];
-  const inTarball = (...names) => ({ a: { '1.0.0': { $bundled: Object.fromEntries(names.map((name) => [name, '1.0.0'])) } } });
-  const resolved = { status: 'done-after-resolve', run: ['install'], packages: inTarball('b') };
-  assert.deepEqual(known(run(true, 2), run(undefined, 3), resolved), [rule, 0, true]);
-  assert.equal(known(run(true, 2), run(undefined, 4), resolved)[1], 2, 'two more than npm');
-  assert.deepEqual(known(run(true, 2), run(undefined, 3), { packages: inTarball('b') })[0], [], 'npm did not resolve it');
-  assert.deepEqual(known(run(true, 2, { own: null }), run(undefined, 3, { own: null }), resolved)[0], [], 'it has no bundle');
-  const shipped = { ...resolved, packages: inTarball('b', 'c', 'd') };
-  assert.deepEqual(known(run(true, 2), run(undefined, 2), shipped).slice(0, 2), [[], 1], 'the tarball has it');
-  assert.deepEqual(known(run(true, 2), run(undefined, 3), shipped)[0], [], 'the tarball has it, with another count');
-});
-
 test('skips the bundled package that `--omit` deletes, and no other', () => {
   const at = 'node_modules/a/node_modules/b';
   const entry = { version: '1.0.0', extraneous: true, inBundle: true };
@@ -514,27 +495,9 @@ test('skips the bundled package that `--omit` deletes, and no other', () => {
   assert.equal(printed('removed 1 package', 'up to date'), 0);
   assert.equal(printed('removed 2 packages', 'up to date'), 2, 'more than npm deletes');
   assert.equal(printed('removed 1 package', 'added 1 package'), 2, 'another count');
+  assert.notEqual(printed('removed 1 package', 'up to date (unexpected output)'), 0, 'other text on the line');
   assert.deepEqual(names({ ...entry, extraneous: undefined, optional: true }), [], 'npm still knows who needs it');
   assert.deepEqual(names({ ...entry, inBundle: undefined }), [], 'not bundled');
-});
-
-test('skips only the lockfile entries of what a skipped package bundles', () => {
-  const skipped = {
-    'node_modules/a': { optional: true, os: ['win32'], bundleDependencies: ['b'] },
-    'node_modules/c': { bundleDependencies: ['b'] },
-  };
-  const tree = 'd node_modules/c 0755\n';
-  const lost = (at) => [{ packages: { ...skipped, [at]: { inBundle: true } }, tree }, { packages: skipped, tree }];
-  const resolved = { npmMajor: 10, status: 'done-after-resolve', run: ['install'] };
-  assert.deepEqual(known(...lost('node_modules/a/node_modules/b'), resolved), [[288], 0, true]);
-  assert.deepEqual(known(...lost('node_modules/a/node_modules/b'), { ...resolved, npmMajor: 11 })[0], [], 'npm 10 only');
-  assert.deepEqual(known(...lost('node_modules/c/node_modules/b'), resolved)[0], [], 'installed');
-  const [npm, ours] = lost('node_modules/a/node_modules/b');
-  const fetched = { ...skipped, 'node_modules/a/node_modules/b': { resolved: 'b.tgz' } };
-  assert.deepEqual(known({ ...npm, packages: fetched }, ours, resolved)[0], [], 'from the registry');
-  const dev = (at, flag) => ({ packages: { ...skipped, [at]: { dev: flag } }, tree });
-  assert.deepEqual(known(dev('node_modules/c/node_modules/a'), dev('node_modules/c/node_modules/a', true), resolved), [[288], 0, true]);
-  assert.deepEqual(known(dev('node_modules/d'), dev('node_modules/d', true), resolved)[0], [], 'no version of it bundles anything');
 });
 
 test('skips the copy that npm drops from a workspace, and no other', () => {

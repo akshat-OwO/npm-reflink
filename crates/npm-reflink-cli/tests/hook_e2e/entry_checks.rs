@@ -78,10 +78,15 @@ fn waiting_checks(store: &Path) -> Vec<String> {
         .args(["-axww", "-o", "pid=,command="])
         .output()
         .unwrap();
+    let spellings = [store.to_path_buf(), store.canonicalize().unwrap()];
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|line| line.contains(" check-entries "))
-        .filter(|line| line.contains(store.to_str().unwrap()))
+        .filter(|line| {
+            spellings
+                .iter()
+                .any(|store| line.contains(store.to_str().unwrap()))
+        })
         .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
         .collect()
 }

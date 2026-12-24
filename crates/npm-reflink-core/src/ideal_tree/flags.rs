@@ -282,13 +282,13 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         self.unset_from(bundler, flags, walk);
     }
 
-    pub(crate) fn calc_skipped_bundlers(
+    pub(crate) fn calc_skipped_bundlers<'s>(
         &self,
-        skipped: &BTreeSet<String>,
+        skipped: impl Iterator<Item = &'s String>,
         flags: &mut [DepFlags],
         walk: FlagWalk,
     ) {
-        let mut bundlers: Vec<&String> = skipped.iter().collect();
+        let mut bundlers: Vec<&String> = skipped.collect();
         bundlers.sort_by_key(|loc| crate::eligibility::node_modules_depth(loc));
         let bundlers: Vec<usize> = bundlers
             .into_iter()

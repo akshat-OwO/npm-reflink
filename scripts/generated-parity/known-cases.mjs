@@ -215,20 +215,6 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', null), set('dependencies', 'b', '1.0.0'), { remove: 'package-lock.json' })],
   },
   {
-    // The tarball of `a` lacks the `c` that its bundled `b` needs. npm says "added 2 packages", and
-    // npm-reflink 3.
-    known: 'package missing from a bundle, with a bundle of its own',
-    npm: [10, 11, 12],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0', c: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
-      b: { '1.0.0': { dependencies: { c: '*' } } },
-      c: { '1.0.0': { dependencies: { d: '1.0.0' }, bundleDependencies: ['d'], $bundled: { d: '1.0.0' } }, '2.0.0': {} },
-      d: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', c: '2.0.0' } }) },
-    steps: [step('install', { remove: 'package-lock.json' })],
-  },
-  {
     // npm says "added 4 packages" and npm-reflink says 3. The trees are the same. The skipped `d` needs
     // the package that is already there under the name `c-alias`.
     known: 'added count with linked',
@@ -326,18 +312,6 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { e: '1.0.0' } }) },
     steps: [step('install', { remove: 'package-lock.json' })],
-  },
-  {
-    // npm skips `a`, and with it `b`. npm's package-lock.json has the `c` that `b` bundles.
-    known: 288,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } },
-      b: { '1.0.0': { bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({}) },
-    steps: [step('install', set('optionalDependencies', 'a', '1.0.0'))],
   },
   {
     // npm says that the bundled `d` is deprecated. `b` needs a newer `c` than the one in the bundle.

@@ -214,6 +214,8 @@ pub(crate) enum LockfileSaveReason {
 pub struct LockfileSave {
     pub file: String,
     pub contents: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted: Option<(u32, u32)>,
     #[serde(skip)]
     pub(crate) reason: LockfileSaveReason,
 }
@@ -223,6 +225,7 @@ impl LockfileSave {
         Self {
             file: "package-lock.json".to_owned(),
             contents: String::new(),
+            converted: None,
             reason: LockfileSaveReason::Recomputed,
         }
     }
@@ -350,6 +353,7 @@ impl Plan {
         Ok(Some(LockfileSave {
             file: fresh.file.clone(),
             contents,
+            converted: fresh.converted,
             reason: fresh.reason,
         }))
     }

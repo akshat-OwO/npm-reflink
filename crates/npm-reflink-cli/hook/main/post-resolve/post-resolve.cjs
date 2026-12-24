@@ -128,19 +128,6 @@ function postResolveSetFlags(node, flags) {
   node.devOptional ||= node.dev || node.optional;
 }
 
-function postResolveFlagsOutsideBundles(result, tree) {
-  let changed = false;
-  for (const [location, flags] of Object.entries((result && result.flagsOutsideBundles) || {})) {
-    const node = tree.inventory.get(location);
-    if (node) {
-      const before = postResolveFlagBits(node);
-      postResolveSetFlags(node, flags);
-      changed ||= postResolveFlagBits(node) !== before;
-    }
-  }
-  return changed;
-}
-
 function postResolveRecorded(node) {
   return JSON.stringify([node.resolved || null, node.integrity || null, postResolveFlagBits(node)]);
 }
@@ -203,9 +190,8 @@ function postResolveLocation(node) {
 
 function postResolvePlaced(result) {
   const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
-  return new Set(
-    ['added', 'changed'].flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])),
-  );
+  const keys = ['added', 'uncounted', 'changed'];
+  return new Set(keys.flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])));
 }
 
 function postResolveMarkGyp(result, tree) {
@@ -228,12 +214,7 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
     if (node.root !== tree || !placed.has(postResolveLocation(node))) {
       continue;
     }
-    const resolved = new Set(node.children.keys());
-    const loader = new arb.constructor({ ...arb.options, path: node.path });
-    await loader.loadActual({
-      root: node,
-      transplantFilter: (child) => Boolean(child.package._id) && !resolved.has(child.name),
-    });
+    await postResolveLoadBundle(arb, node, node.path, new Set(node.children.keys()));
     loaded += 1;
   }
   return loaded;
@@ -352,7 +333,7 @@ function handOffQuickAudit(AuditReport, tree, audit) {
 function postResolveNormalizeBins(result, tree, normalize) {
   const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
   let changed = false;
-  for (const key of ['added', 'changed']) {
+  for (const key of ['added', 'uncounted', 'changed']) {
     const locations = Array.isArray(lists[key]) ? lists[key] : [];
     for (const location of locations) {
       const node = typeof location === 'string' ? tree.inventory.get(location) : null;

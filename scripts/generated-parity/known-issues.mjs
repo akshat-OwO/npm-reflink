@@ -181,7 +181,7 @@ function moreAdded(npm, ours) {
   return after - before;
 }
 
-const SUMMARY = /^(?:up to date|(?:added|removed|changed) \d+ packages?)\b.*$/m;
+const SUMMARY = /^(?:up to date|(?:added|removed|changed) \d+ packages?)(?:, (?:and )?(?:removed|changed|audited) \d+ packages?)* in \S+$/m;
 
 /** The counts of npm's summary line, and the output without that line. */
 function summaryCounts(text) {
@@ -504,30 +504,6 @@ export const RULES = [
     },
   },
   {
-    // npm marks a package as bundled when a bundled one next to it needs it, even if the tarball lacks
-    // it, and so the packages inside it. It installs one that has a bundle itself, but doesn't count it.
-    known: 'package missing from a bundle, with a bundle of its own',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status }, workDir, testCase }) {
-      if (status !== 'done-after-resolve') return [];
-      const packages = lockedPackages(plain);
-      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
-        if (!packages[location]?.inBundle || !packages[location].bundleDependencies || !text.endsWith(': true -> (absent)')) return false;
-        for (let inside = location; inside.includes('/node_modules/'); ) {
-          const parent = inside.slice(0, inside.lastIndexOf('/node_modules/'));
-          const { name = packageName(parent), version, bundleDependencies } = packages[parent] ?? {};
-          const { $bundled } = testCase.packages[name]?.[version] ?? {};
-          if (bundleDependencies && $bundled) return !Object.hasOwn($bundled, packageName(inside));
-          inside = parent;
-        }
-        return false;
-      });
-      const more = moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir));
-      return keysOf(flags.length > 0 && more === flags.length ? [...flags, ...entriesOf(found, 'stdout')] : flags);
-    },
-  },
-  {
     // npm prints both kinds of warning while it extracts packages, and the Extract Hook is faster.
     known: 'order of tarball warnings',
     explains({ found, plain, reflink, npmMajor, workDir, testCase }) {
@@ -633,26 +609,6 @@ export const RULES = [
         .filter((file) => !linked.includes(file));
       return keysOf(
         entriesOf(found, 'node_modules').filter(([, { text }]) => unlinked.includes(/^~ (\S+): mode 0755 -> 0644$/.exec(text)?.[1])),
-      );
-    },
-  },
-  {
-    // On npm 10, package-lock.json doesn't get what a package bundles when a skipped one needs it, and
-    // another version of a skipped package that bundles something can get `dev`.
-    known: 288,
-    explains({ found, plain, npmMajor, path: { status } }) {
-      if (npmMajor !== 10 || !['done-after-resolve', 'noop'].includes(status)) return [];
-      const packages = lockedPackages(plain);
-      const absent = new Set(absentPackages(plain));
-      const bundlers = [...skippedPackages(plain)].filter((at) => absent.has(at) && packages[at].bundleDependencies);
-      return keysOf(
-        entriesOf(found, 'package-lock', 'hidden-lockfile').filter(([, { kind, at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\](?:\["(\w+)"\])?$/.exec(at) ?? [];
-          if (!packages[location]) return false;
-          if (field === 'dev') return text.endsWith(': (absent) -> true') && bundlers.some((bundler) => packageName(bundler) === packageName(location));
-          if (field || kind !== 'package-lock' || !isBundled(packages, location) || !text.endsWith(' -> (absent)')) return false;
-          return bundlers.some((bundler) => location.startsWith(`${bundler}/node_modules/`));
-        }),
       );
     },
   },

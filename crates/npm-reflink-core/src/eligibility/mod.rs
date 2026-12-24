@@ -41,6 +41,7 @@ use dep_flags::*;
 use dev_engines::*;
 use edge_order::*;
 use engines::*;
+pub use evaluate::SkippedBundler;
 use evaluate::*;
 pub(crate) use evaluate::{UnpackSkips, counted_as_bundled};
 pub use funding::FundingCount;
@@ -97,10 +98,10 @@ use crate::{
         Sha1Digest, TarballRewrite,
     },
     lockfile::{
-        BinField, BinNormalization, DependencyMap, EnginesField, Lockfile, LockfilePackage,
-        Manifest, PeerDependencyMeta, ProjectManifests, StringOrList, location_folder_name,
-        matches_workspace_patterns, name_from_folder, parse_workspace_patterns,
-        workspace_pattern_supported,
+        BinField, BinNormalization, DependencyMap, EnginesField, LegacyDependencies, Lockfile,
+        LockfileFormat, LockfilePackage, Manifest, PeerDependencyMeta, ProjectManifests,
+        StringOrList, location_folder_name, matches_workspace_patterns, name_from_folder,
+        parse_workspace_patterns, workspace_pattern_supported,
     },
     nopt, npm_semver, npm_support,
     store::Integrity,

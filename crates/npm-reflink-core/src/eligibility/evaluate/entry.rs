@@ -54,6 +54,8 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             workspace_paths,
             inert,
             missing_from_bundles,
+            shadowed,
+            unread_bundlers,
             omission,
             cwd,
             manifests,
@@ -84,9 +86,11 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     })?;
                 }
                 self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
-                continue;
+                if !unread_bundlers.contains(loc_str) {
+                    continue;
+                }
             }
-            if missing_from_bundles.contains(loc_str) {
+            if missing_from_bundles.contains(loc_str) || shadowed.contains(loc_str) {
                 continue;
             }
 
@@ -236,7 +240,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
 
             let mut blocked = false;
-            if entry.has_shrinkwrap {
+            if entry.has_shrinkwrap && !(entry.optional && unread_bundlers.contains(loc_str)) {
                 self.sink.report(IneligibleReason::NestedShrinkwrap {
                     path: loc_str.to_owned(),
                 })?;
