@@ -191,7 +191,8 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
   }
 }
 
-function linkBinPhase(fs, path, spawnSync, bin, where, links, trashedLocations) {
+function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
+  const { fs, path, spawnSync, bin } = h;
   const pending = links.filter((link) => {
     if (
       trashedLocations.has(link.nodePath) ||
@@ -200,16 +201,20 @@ function linkBinPhase(fs, path, spawnSync, bin, where, links, trashedLocations) 
       return false;
     }
     const pkgRoot = link.workspaceTarget || link.storeTarget || link.nodePath;
+    const target = path.resolve(where, pkgRoot, link.targetRelInPkg);
     try {
-      fs.lstatSync(path.resolve(where, pkgRoot, link.targetRelInPkg));
+      fs.lstatSync(target);
     } catch {
       return false;
     }
     try {
-      return fs.readlinkSync(path.resolve(where, link.linkRelPath)) !== link.symlinkTarget;
+      if (fs.readlinkSync(path.resolve(where, link.linkRelPath)) !== link.symlinkTarget) {
+        return true;
+      }
     } catch {
       return true;
     }
+    return createdByInstall && needsBinFix(fs, target);
   });
   if (pending.length === 0) {
     return;
@@ -229,6 +234,27 @@ function linkBinPhase(fs, path, spawnSync, bin, where, links, trashedLocations) 
     );
   }
   debugLog(`bin phase: re-pointed ${(res.stdout || '').trim()} of ${pending.length} .bin link(s)`);
+}
+
+function needsBinFix(fs, file) {
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile()) {
+    return false;
+  }
+  const execMode = 0o777 & ~process.umask();
+  const executable = isStoreFile(stat)
+    ? (stat.mode & 0o111) === 0o111
+    : (stat.mode & execMode) === execMode;
+  return !executable || hasWindowsHashbang(fs, file);
+}
+
+function isStoreFile(stat) {
+  return stat.nlink > 1 && (stat.mode & 0o222) === 0;
 }
 
 const INTERRUPT_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };

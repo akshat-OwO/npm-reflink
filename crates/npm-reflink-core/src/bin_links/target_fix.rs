@@ -1,5 +1,48 @@
 use super::*;
 
+pub(super) fn fix_replaced_bin_target(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
+    if is_shared_inside_project(path)? && !is_windows_hashbang_file(path)? {
+        return make_executable(path, umask);
+    }
+    fix_bin_target(path, umask)
+}
+
+#[cfg(unix)]
+fn is_shared_inside_project(path: &Path) -> Result<bool, BinLinksError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let meta = fs::metadata(path).map_err(|source| BinLinksError::Io {
+        operation: "metadata",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let read_only_as_in_store = meta.permissions().mode() & 0o222 == 0;
+    Ok(meta.is_file() && meta.nlink() > 1 && !read_only_as_in_store)
+}
+
+#[cfg(not(unix))]
+fn is_shared_inside_project(_path: &Path) -> Result<bool, BinLinksError> {
+    Ok(false)
+}
+
+fn make_executable(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(umask.exec_mode())).map_err(
+            |source| BinLinksError::Io {
+                operation: "set_permissions",
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, umask);
+    Ok(())
+}
+
 pub(super) fn fix_bin_target(path: &Path, umask: Umask) -> Result<(), BinLinksError> {
     if is_windows_hashbang_file(path)? {
         rewrite_dos2unix_hashbang(path, umask)?;
@@ -115,15 +158,8 @@ pub(super) fn ensure_executable_without_mutating_store(
         return atomic_replace_executable_file(path, &bytes, umask);
     }
 
-    let exec_mode = umask.exec_mode();
-    if mode != exec_mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(exec_mode)).map_err(|source| {
-            BinLinksError::Io {
-                operation: "set_permissions",
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+    if mode != umask.exec_mode() {
+        make_executable(path, umask)?;
     }
     Ok(())
 }

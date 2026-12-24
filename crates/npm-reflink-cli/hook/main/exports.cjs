@@ -54,4 +54,6 @@ module.exports = {
   npmScriptConcurrency,
   scriptPhaseBatches,
   runPlannedScripts,
+  linkBinPhase,
+  patchBinLinksFixBin,
 };

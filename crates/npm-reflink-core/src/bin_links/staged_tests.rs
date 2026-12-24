@@ -107,3 +107,47 @@ fn workspace_bin_into_node_modules_follows_the_staged_tree() {
         assert_eq!(mode(&tool), 0o755, "a file: dependency keeps its own tree");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_command_shares_its_execute_bit_inside_the_project_only() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let meta = |file: &Path| fs::metadata(file).unwrap();
+    for (case, mode, shared_after) in [
+        ("a dependency's own file", 0o644, true),
+        ("a Package Store file", 0o444, false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path();
+        let package = project.join("node_modules/tool");
+        let command = package.join("cli.js");
+        let other = project.join("node_modules/dep/index.js");
+        for file in [&command, &other] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        fs::write(&other, b"console.log('dep')\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
+        fs::hard_link(&other, &command).unwrap();
+
+        let bin = PlannedBinLink {
+            link_rel_path: "node_modules/.bin/tool".to_owned(),
+            bin_dir_rel: "node_modules/.bin".to_owned(),
+            symlink_target: "../tool/cli.js".to_owned(),
+            node_path: "node_modules/tool".to_owned(),
+            target_rel_in_pkg: "cli.js".to_owned(),
+            workspace_target: None,
+            store_target: None,
+        };
+        fix_replaced_bins(project, &[bin], Umask::new(0o022)).unwrap();
+
+        assert_eq!(meta(&command).mode() & 0o777, 0o755, "{case}");
+        assert_eq!(
+            meta(&command).ino() == meta(&other).ino(),
+            shared_after,
+            "{case}"
+        );
+        let other_mode = if shared_after { 0o755 } else { mode };
+        assert_eq!(meta(&other).mode() & 0o777, other_mode, "{case}");
+    }
+}

@@ -61,6 +61,8 @@ pub struct BuildPackageKey {
     pub peer: bool,
     #[serde(default)]
     pub dev_optional: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked_bins: Vec<String>,
     pub subtree: String,
 }
 
@@ -135,6 +137,9 @@ impl BuildKeyInputs {
             "devOptional",
             (self.package.dev_optional && !self.package.dev && !self.package.optional).into(),
         );
+        if !self.package.unlinked_bins.is_empty() {
+            fields.insert("unlinkedBins", self.package.unlinked_bins.clone().into());
+        }
         let private = json!({
             "config": config,
             "resolved": self.package.resolved,

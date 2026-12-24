@@ -236,7 +236,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
     }
     return [...(node.children ? node.children.values() : [])].some((child) => child.inBundle);
   };
-  const binTargets = (pkg) => {
+  const binMap = (pkg) => {
     let bin = pkg && pkg.bin;
     try {
       const normalized = ctx.normalizeBin && ctx.normalizeBin({ name: pkg.name, bin });
@@ -246,14 +246,34 @@ function planExtractHookBuild(arb, nodes, ctx) {
     } catch {
     }
     if (typeof bin === 'string') {
-      return [bin];
+      return { [String(pkg.name).split('/').at(-1)]: bin };
     }
     return bin && typeof bin === 'object'
-      ? Object.values(bin).filter((t) => typeof t === 'string')
-      : [];
+      ? Object.fromEntries(Object.entries(bin).filter(([, t]) => typeof t === 'string'))
+      : {};
   };
+  const binTargets = (pkg) => Object.values(binMap(pkg));
   const hasBins = (node) => binTargets(node.package).length > 0;
-  const linkedBins = (node) => (options.binLinks === false ? [] : binTargets(node.package));
+  const mayLink = (node) => installed(node) && isBuilt(node);
+  const getsLink = binLinkOwners({ fs, path, binMap, mayLink });
+  const linkedBins = (node) => {
+    if (options.binLinks === false) {
+      return [];
+    }
+    const bins = binMap(node.package);
+    return [
+      ...new Set(Object.keys(bins).filter((name) => getsLink(node, name)).map((n) => bins[n])),
+    ];
+  };
+  const unlinkedBins = (node, owner) => {
+    if (options.binLinks === false) {
+      return [];
+    }
+    const linked = linkedBins(node);
+    return [...new Set(binTargets(node.package))]
+      .filter((target) => !linked.includes(target))
+      .map((target) => `${owner}:${target}`);
+  };
 
   const candidates = [];
   for (const node of first) {
@@ -310,6 +330,10 @@ function planExtractHookBuild(arb, nodes, ctx) {
         dev: Boolean(node.dev),
         peer: Boolean(node.peer),
         devOptional: Boolean(node.devOptional && !node.dev && !node.optional),
+        unlinkedBins: [
+          ...unlinkedBins(node, ''),
+          ...sub.direct.flatMap(([name, dep]) => unlinkedBins(dep, name)),
+        ].sort(utf8Compare),
         subtree: sub.digest,
         config,
       },
@@ -328,14 +352,49 @@ function planExtractHookBuild(arb, nodes, ctx) {
         }),
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
-      bins: options.binLinks === false ? [] : bins,
+      bins: linkedBins(node).map((target) => path.resolve(node.path, target)),
     });
   }
   return candidates.length > 0 ? candidates : null;
 }
 
+function binLinkOwners({ fs, path, binMap, mayLink }) {
+  const ownersOf = new Map();
+  const newOwners = (parent) => {
+    if (!ownersOf.has(parent)) {
+      const owners = new Map();
+      const siblings = [...parent.children.values()]
+        .filter((node) => !node.isLink && node.package && node.package.bin && mayLink(node))
+        .sort((a, b) => a.path.localeCompare(b.path, 'en'));
+      for (const node of siblings) {
+        for (const name of Object.keys(binMap(node.package))) {
+          if (!owners.has(name)) {
+            owners.set(name, node);
+          }
+        }
+      }
+      ownersOf.set(parent, owners);
+    }
+    return ownersOf.get(parent);
+  };
+  return (node, name) => {
+    if (node.isInStore || !node.parent || !node.parent.children) {
+      return true;
+    }
+    const link = path.join(node.parent.path, 'node_modules', '.bin', name);
+    let target;
+    try {
+      target = path.resolve(path.dirname(link), fs.readlinkSync(link));
+    } catch {
+      const owner = newOwners(node.parent).get(name);
+      return !owner || owner === node;
+    }
+    return target.startsWith(`${node.path}${path.sep}`);
+  };
+}
+
 function extractHookBuildSession({ fs, path, candidates, worker, umask, trash, linkDirs }) {
-  const requests = buildCacheRequests(fs, worker, umask);
+  const requests = buildCacheRequests(fs, path, worker, umask);
   const byDir = new Map(candidates.map((entry) => [entry.dir, entry]));
   const isAtOrBelow = (inner, outer) => inner === outer || inner.startsWith(`${outer}${path.sep}`);
   const isRemoved = (entry) => [...trash].some((removed) => isAtOrBelow(entry.dir, removed));

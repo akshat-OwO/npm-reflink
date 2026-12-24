@@ -110,6 +110,7 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | All | When `npm install` only changes whether an installed package is a dev dependency, `node_modules/.package-lock.json` keeps the old `dev` flag. `package-lock.json` gets the new one. |
 | All | `npm ci` deletes a workspace's `node_modules` folder when nothing belongs in it. npm leaves the empty folder. |
 | All | When two packages that another one bundles have a command of the same name, npm makes both files executable. npm-reflink does that only for the one that `.bin` links to. |
+| All | When a dependency's `preinstall` script replaces its command's file with a hardlink to a file of another package, npm makes that shared file executable. If npm-reflink hardlinked the file from the Package Store, only the command becomes executable, as a file of its own. |
 | All | When a tarball lacks a package that its bundled packages need, and that package has bundled dependencies itself, npm installs it without counting it in "added N packages". npm-reflink counts it. |
 | All | npm can warn that a bundled package is deprecated when it resolves the dependencies again. npm-reflink doesn't repeat that warning. |
 | All | When the registry's `deprecated` value is an empty object or list, npm warns, but leaves the value out of `package-lock.json`. When npm resolves the dependencies first, npm-reflink prints no warning for it. |

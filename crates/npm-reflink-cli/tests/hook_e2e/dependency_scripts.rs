@@ -377,7 +377,7 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
         "name": "gen-bin",
         "version": "1.0.0",
         "license": "MIT",
-        "bin": { "gen-tool": "gen.js" },
+        "bin": { "gen-tool": "gen.js", "kept-tool": "kept.js" },
         "scripts": {
             "preinstall": "node make.js",
             "postinstall": "gen-tool > used.txt"
@@ -391,9 +391,10 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
         ),
         (
             "make.js",
-            b"require('node:fs').writeFileSync('gen.js', \"#!/usr/bin/env node\\nconsole.log('gen')\\n\");\n",
+            b"const fs = require('node:fs');\nfs.writeFileSync('gen.js', \"#!/usr/bin/env node\\nconsole.log('gen')\\n\");\nfs.rmSync('kept.js');\nfs.writeFileSync('kept.js', '#!/usr/bin/env node\\n');\n",
             0o644,
         ),
+        ("kept.js", b"#!/usr/bin/env node\n", 0o755),
     ]);
     write_cacache_blob(cache.path(), &gen_int, &gen_tgz);
     let mut routes = BTreeMap::new();
@@ -408,15 +409,16 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
             &serde_json::json!({
                 "name": "ws",
                 "version": "1.0.0",
-                "bin": { "ws-tool": "ws.js" },
+                "bin": { "ws-tool": "ws.js", "ws-kept": "kept.js" },
                 "scripts": { "prepare": "node make.js" }
             }),
         );
         fs::write(
             dir.join("packages/ws/make.js"),
-            "require('node:fs').writeFileSync('ws.js', \"#!/usr/bin/env node\\nconsole.log('ws')\\n\");\n",
+            "const fs = require('node:fs');\nfs.writeFileSync('ws.js', \"#!/usr/bin/env node\\nconsole.log('ws')\\n\");\nfs.rmSync('kept.js');\nfs.writeFileSync('kept.js', '#!/usr/bin/env node\\n');\n",
         )
         .unwrap();
+        fs::write(dir.join("packages/ws/kept.js"), "#!/usr/bin/env node\n").unwrap();
         write_json_file(
             &dir.join("package.json"),
             &serde_json::json!({
@@ -448,13 +450,13 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
                         "integrity": gen_int.to_sri(),
                         "hasInstallScript": true,
                         "license": "MIT",
-                        "bin": { "gen-tool": "gen.js" }
+                        "bin": { "gen-tool": "gen.js", "kept-tool": "kept.js" }
                     },
                     "node_modules/ws": { "resolved": "packages/ws", "link": true },
                     "packages/ws": {
                         "name": "ws",
                         "version": "1.0.0",
-                        "bin": { "ws-tool": "ws.js" }
+                        "bin": { "ws-tool": "ws.js", "ws-kept": "kept.js" }
                     }
                 }
             }),
@@ -508,8 +510,16 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
         fs::read_to_string(h_proj.path().join("root-ws.txt")).unwrap(),
         "ws\n"
     );
-    for bin in ["gen-tool", "ws-tool"] {
+    for bin in ["gen-tool", "kept-tool", "ws-tool", "ws-kept"] {
         let rel = format!("node_modules/.bin/{bin}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mode = |dir: &Path| fs::metadata(dir.join(&rel)).unwrap().permissions().mode();
+            assert_eq!(mode(v_proj.path()) & 0o777, 0o755, "{rel} with vanilla npm");
+            assert_eq!(mode(h_proj.path()), mode(v_proj.path()), "{rel}");
+        }
         assert_eq!(
             fs::read_link(h_proj.path().join(&rel)).ok(),
             fs::read_link(v_proj.path().join(&rel)).ok(),
