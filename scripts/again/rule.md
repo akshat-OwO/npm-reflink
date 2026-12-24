@@ -106,3 +106,13 @@ As the tenth run, with `cache` at a merge of main and "Keep the filled compile c
 - Each block deletes npm's compile cache. `first` is the next install, `second` starts as soon as it ended, `later` half a second after that. `after-npm-ls` follows an untimed `npm ls`, the only command that fills the cache for `main` and `v060`.
 
 The user accepted `first` up to 40 ms slower than `v060`, and up to 10 ms above `plain` in any row. Every row of `cache` above `plain` is reported, by the median and its interval. `cache` must not be slower than `main` or `v060` in the other kinds, and in no kind of `fastmid:install`.
+
+# Thirteenth run: three more cases npm resolves, written before its data
+
+Arms, kinds, npm versions, limits and rules of the twelfth run. `fast` (4 packages) and `fastmid` (400 packages), with a warm npm cache and store:
+
+- `nolock:install` and `nolockmid:install`: the same projects with `package-lock=false` and nothing to do. npm resolves in every install.
+- `fast:edit` and `fastmid:edit`: `package.json` gets a range for a package that is already installed for another one. npm changes only the lockfile. The first run of the binary plans the kept lockfile and finds no answer.
+- `fast:stale` and `fastmid:stale`: a lockfile written with `--legacy-peer-deps` holds `core@1.0.0`, and another package needs a newer one as its peer. The first run prepares an answer, npm then installs `core@1.0.1`, and the answer isn't used.
+
+After each timed `edit` and `stale` the harness puts back `package.json`, both lockfiles and `core`, without running npm.

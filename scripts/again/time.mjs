@@ -6,10 +6,22 @@ import { writeProject } from "../generated-parity/project.mjs";
 
 const [work, bins, scenario, out, setupsText = "4", roundsText = "15"] = process.argv.slice(2);
 const [name, timed] = scenario.split(":");
-const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
+const noLock = name.startsWith("nolock");
+const project = JSON.parse(fs.readFileSync(new URL(`${name.replace("nolock", "fast")}.json`, import.meta.url)));
+if (noLock) project.npmrc["package-lock"] = "false";
 project.packages.added = { "1.0.0": {} };
 const adds = timed === "add";
-const command = adds ? "install added" : timed;
+const edits = timed === "edit";
+const stale = timed === "stale";
+if (stale) {
+  project.packages.core = { "1.0.0": {}, "1.0.1": {} };
+  project.packages.needs = { "1.0.0": { peerDependencies: { core: "^1.0.1" } } };
+  Object.assign(project.files["package.json"].dependencies, { core: "1.0.0", needs: "1.0.0" });
+}
+const LEGACY = stale ? " --legacy-peer-deps" : "";
+const command = adds ? "install added" : edits || stale ? "install" : timed;
+const direct = project.files["package.json"].dependencies;
+const promoted = Object.keys(project.packages).find((one) => one !== "added" && !direct[one]);
 const BINARY = { plain: null, "plain-again": null, ...Object.fromEntries(fs.readdirSync(bins).sort().map((label) => [label, label])) };
 const PACKED = new Map();
 for (const kind of (process.env.PACK_KINDS || "pack").split(" ")) {
@@ -75,9 +87,39 @@ const wasAdded = (arm) => fs.existsSync(path.join(at(arm, "app"), "node_modules/
 function save(arm) {
   for (const file of SAVED) fs.copyFileSync(path.join(at(arm, "app"), file), at(arm, path.basename(file)));
 }
+function edit(arm) {
+  const file = path.join(at(arm, "app"), "package.json");
+  const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+  manifest.dependencies[promoted] = "^1.0.0";
+  fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
+}
+function takeBack(arm) {
+  const lock = JSON.parse(fs.readFileSync(path.join(at(arm, "app"), "package-lock.json"), "utf8"));
+  if (lock.packages[""].dependencies[promoted] !== "^1.0.0") throw new Error(`${arm}: the edit isn't in the lockfile`);
+  putBack(arm);
+}
+function widen(folder) {
+  for (const [name, at] of [["package.json", (json) => json], ["package-lock.json", (json) => json.packages[""]]]) {
+    const file = path.join(folder, name);
+    const json = JSON.parse(fs.readFileSync(file, "utf8"));
+    at(json).dependencies.core = "^1.0.0";
+    fs.writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`);
+  }
+}
+const coreOf = (arm) => path.join(at(arm, "app"), "node_modules/core");
+function downgrade(arm) {
+  const { version } = JSON.parse(fs.readFileSync(path.join(coreOf(arm), "package.json"), "utf8"));
+  if (version !== "1.0.1") throw new Error(`${arm}: core is still ${version}`);
+  fs.rmSync(coreOf(arm), { recursive: true });
+  fs.cpSync(at(arm, "core"), coreOf(arm), { recursive: true });
+  putBack(arm);
+}
 function takeOut(arm) {
   if (!wasAdded(arm)) throw new Error(`${arm}: nothing was added`);
   fs.rmSync(path.join(at(arm, "app"), "node_modules/added"), { recursive: true });
+  putBack(arm);
+}
+function putBack(arm) {
   for (const file of SAVED) {
     const target = path.join(at(arm, "app"), file);
     fs.rmSync(target);
@@ -97,31 +139,47 @@ function setUp(number) {
     }
     writeProject(at(arm, "app"), project);
     const lock = path.join(root, "package-lock.json");
-    if (!fs.existsSync(lock)) {
+    if (!noLock && !fs.existsSync(lock)) {
       const real = BINARY[arm];
       BINARY[arm] = null;
-      npm(arm, "install");
+      npm(arm, `install${LEGACY}`);
       BINARY[arm] = real;
       fs.copyFileSync(path.join(at(arm, "app"), "package-lock.json"), lock);
       fs.rmSync(at(arm, "app"), { recursive: true });
       fs.mkdirSync(at(arm, "app"));
       writeProject(at(arm, "app"), project);
     }
-    fs.copyFileSync(lock, path.join(at(arm, "app"), "package-lock.json"));
-    npm(arm, "ci");
-    npm(arm, "install");
-    npm(arm, "install");
+    if (!noLock) fs.copyFileSync(lock, path.join(at(arm, "app"), "package-lock.json"));
+    npm(arm, `${noLock ? "install" : "ci"}${LEGACY}`);
+    npm(arm, `install${LEGACY}`);
+    npm(arm, `install${LEGACY}`);
     if (adds) {
       save(arm);
       npm(arm, command);
       takeOut(arm);
     }
+    if (stale) {
+      widen(at(arm, "app"));
+      save(arm);
+      fs.cpSync(coreOf(arm), at(arm, "core"), { recursive: true });
+      npm(arm, command);
+      downgrade(arm);
+    }
+    if (edits) {
+      save(arm);
+      edit(arm);
+      npm(arm, command);
+      takeBack(arm);
+      edit(arm);
+    }
     if (number === 0) {
       const last = npm(arm, command, { NPM_REFLINK_DEBUG: "1" });
-      result.states[arm] = { tree: tree(arm), said: last.stdout.trim(), log: last.stderr.split("\n").filter((l) => l.includes("[npm-reflink]")).slice(-6) };
+      result.states[arm] = { tree: tree(arm), said: last.stdout.trim(), log: last.stderr.split("\n").filter((l) => l.includes("[npm-reflink]")).slice(-14) };
       console.log(arm, JSON.stringify({ ...result.states[arm], tree: result.states[arm].tree.length }, null, 1));
       if (adds) takeOut(arm);
-    }
+      if (edits) takeBack(arm);
+      if (stale) downgrade(arm);
+    } else if (edits) putBack(arm);
   }
   spawnSync("sync", ["-f", work]);
   sleep(3000);
@@ -134,9 +192,12 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
       sleep(500);
       fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
       const time = (kind) => {
+        if (edits) edit(arm);
         const { ms, cpu } = npm(arm, command);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
         if (adds) takeOut(arm);
+        if (edits) takeBack(arm);
+        if (stale) downgrade(arm);
       };
       time("first");
       time("second");
