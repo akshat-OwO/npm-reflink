@@ -1,9 +1,10 @@
 // What counts as a parity difference between two npm runs of one project, and what is noise.
 //
 // A run is what run.mjs records about one npm process:
-//   { exit, stdout, stderr, tree, locks }
+//   { exit, stdout, stderr, tree, locks, keptYarnLock }
 // `exit` is a number, a signal name or `timeout`. `tree` is tree-manifest.cjs output for the whole
-// checkout. `locks` maps lockfile paths in that checkout to their text.
+// checkout. `locks` maps lockfile paths in that checkout to their text. `keptYarnLock` is the path of
+// the yarn.lock next to them when the run left it unchanged.
 
 import { createRequire } from 'node:module';
 
@@ -13,6 +14,11 @@ const HOOK_PREFIX = '[npm-reflink]';
 // Debug mode prints this on every filesystem without copy-on-write clones. `settle` would discard it
 // too, but only after running both sides again.
 const DEBUG_NOTICE = 'npm-reflink: copy-on-write fallback for devices ';
+
+// npm-reflink says that it leaves the project's yarn.lock as it is, where npm updates it
+// (docs/platforms.md, "Other limitations").
+const YARN_LOCK_WARNING =
+  'npm warn npm-reflink found yarn.lock. Updating it is not supported, so it was left as it is';
 
 // npm ended without a verdict on the project: the network or the registry failed, or npm crashed.
 // Anything else npm rejects, such as ERESOLVE or E404, is a result to compare.
@@ -199,8 +205,13 @@ export function compareRuns(a, b, workDir) {
   const add = (kind, key, text) => found.set(`${kind}\0${key}`, { kind, text });
 
   if (a.exit !== b.exit) add('exit', '', `exit ${a.exit} -> ${b.exit}`);
+  const output = (run, stream) => normalizeOutput(run[stream], workDir);
+  const stderr = output(b, 'stderr');
+  const warning = b.keptYarnLock ? stderr.indexOf(YARN_LOCK_WARNING) : -1;
+  if (warning !== -1) stderr.splice(warning, 1);
   const trees = compareTrees(a.tree, b.tree);
   for (const { path, lines } of trees.differences) {
+    if (warning !== -1 && path === b.keptYarnLock && lines[0].includes(': contents differ ')) continue;
     const kind = treeKind(path);
     const [before, after] = [a.locks[path], b.locks[path]];
     if (before !== undefined && after !== undefined && before !== after && !lines[0].includes(': mode ')) {
@@ -211,14 +222,8 @@ export function compareRuns(a, b, workDir) {
       add(kind, `${path}\0${lines[0].includes(': mode ') ? 'mode' : ''}`, lines.join('\n'));
     }
   }
-  for (const stream of ['stdout', 'stderr']) {
-    outputDifferences(
-      stream,
-      normalizeOutput(a[stream], workDir),
-      normalizeOutput(b[stream], workDir),
-      add,
-    );
-  }
+  outputDifferences('stdout', output(a, 'stdout'), output(b, 'stdout'), add);
+  outputDifferences('stderr', output(a, 'stderr'), stderr, add);
   return { found, hardlinkReadonly: trees.hardlinkReadonly };
 }
 

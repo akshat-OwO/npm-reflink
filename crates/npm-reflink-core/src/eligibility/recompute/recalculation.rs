@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 
 use super::*;
 use crate::{
-    eligibility::evaluate::Packages,
+    eligibility::evaluate::{KnownPackages, Packages},
     ideal_tree::{FlagWalk, shared_link_targets},
 };
 
@@ -11,6 +11,7 @@ pub(in crate::eligibility) struct FlagRecalculation<'c> {
     config: &'c NpmConfig,
     root_differs: &'c dyn Fn() -> bool,
     workspace_paths: &'c BTreeSet<String>,
+    is_final_tree: bool,
     happens: OnceCell<Option<bool>>,
 }
 
@@ -20,18 +21,24 @@ impl<'c> FlagRecalculation<'c> {
         config: &'c NpmConfig,
         root_differs: &'c dyn Fn() -> bool,
         workspace_paths: &'c BTreeSet<String>,
+        known: KnownPackages<'_>,
     ) -> Self {
         Self {
             cmd,
             config,
             root_differs,
             workspace_paths,
+            is_final_tree: known.is_final_tree,
             happens: OnceCell::new(),
         }
     }
 
     pub(in crate::eligibility) fn walk(&self) -> FlagWalk {
         self.config.flag_walk()
+    }
+
+    pub(in crate::eligibility) fn is_final_tree(&self) -> bool {
+        self.is_final_tree
     }
 
     pub(super) fn keeps_installed_packages(&self) -> bool {
@@ -43,6 +50,9 @@ impl<'c> FlagRecalculation<'c> {
     }
 
     pub(in crate::eligibility) fn happens(&self) -> Option<bool> {
+        if self.is_final_tree {
+            return Some(false);
+        }
         *self.happens.get_or_init(|| match self.cmd {
             InstallCommand::Install => Some(true),
             InstallCommand::Ci => match self.config.ci_recalculates_flags() {

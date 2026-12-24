@@ -19,7 +19,7 @@ use crate::{
     },
     git_cache::{GitKeyInputs, GitMemo, GitRecord, GitSource, PackWarning},
     lockfile::Lockfile,
-    store::{Integrity, Store},
+    store::Store,
     umask::Umask,
 };
 
@@ -87,7 +87,7 @@ pub(crate) enum GitResolution {
 pub(crate) struct GitKeyed {
     pub(crate) found: Vec<(usize, GitRecord)>,
     pub(crate) probes: Vec<GitProbeRequest>,
-    pub(crate) candidates: Vec<Integrity>,
+    pub(crate) candidates: Vec<(usize, GitRecord)>,
     pub(crate) prepare: Vec<usize>,
 }
 
@@ -139,7 +139,8 @@ pub(crate) fn resolve_git_nodes(
                             location: node.path.clone(),
                             name: node.name.clone(),
                             resolved: resolved.clone(),
-                            has_integrity: integrity.as_deref().is_some_and(|i| !i.is_empty()),
+                            has_integrity: !plan.is_linked()
+                                && integrity.as_deref().is_some_and(|i| !i.is_empty()),
                             root_dependency: *root_dependency,
                         }),
                         _ => None,
@@ -203,7 +204,7 @@ pub(crate) fn resolve_git_nodes(
             });
             keyed
                 .candidates
-                .extend(recorded.into_iter().map(|(_, record)| record.integrity));
+                .extend(recorded.into_iter().map(|(_, record)| (i, record)));
         } else if let Some((_, record)) = recorded.into_iter().next() {
             keyed.found.push((i, record));
         }

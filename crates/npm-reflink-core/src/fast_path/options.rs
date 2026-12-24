@@ -9,7 +9,7 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-    eligibility::{IntegrityDirs, NpmRuntime, Platform},
+    eligibility::{ExtraneousFlags, IntegrityDirs, NpmRuntime, Platform},
     fast_path::{DEBUG_ENV, git::GitKeys, result::FastPathStatus},
     lockfile::{BinField, name_from_folder, normalize_bin_field},
 };
@@ -43,6 +43,7 @@ pub struct ResolvedLockfile {
     pub unsupported: Option<Arc<BTreeSet<String>>>,
     pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
     pub link_bins: Arc<BTreeMap<String, BTreeMap<String, String>>>,
+    pub extraneous: Arc<ExtraneousFlags>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -60,6 +61,8 @@ struct ResolvedTreeFacts<'a> {
     dep_order: BTreeMap<String, crate::linked::ManifestKeyOrder>,
     #[serde(default, borrow)]
     link_bins: BTreeMap<String, BinField<'a>>,
+    #[serde(default)]
+    extraneous: ExtraneousFlags,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +91,7 @@ impl ResolvedLockfile {
             unsupported: facts.unsupported.map(Arc::new),
             dep_order: Arc::new(facts.dep_order),
             link_bins: Arc::new(link_bins),
+            extraneous: Arc::new(facts.extraneous),
         })
     }
 }
@@ -116,6 +120,10 @@ impl FastPathOptions {
                 .resolved_lockfile
                 .as_ref()
                 .map(|r| Arc::clone(&r.link_bins)),
+            resolved_extraneous: self
+                .resolved_lockfile
+                .as_ref()
+                .map(|r| Arc::clone(&r.extraneous)),
         }
     }
 
