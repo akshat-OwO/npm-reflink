@@ -5,6 +5,7 @@ pub(super) type EdgeMap<'a> = BTreeMap<&'a str, Vec<(&'a str, bool)>>;
 pub(crate) struct LockfileGraph<'a> {
     pub(super) edges_out: EdgeMap<'a>,
     pub(super) edges_in: EdgeMap<'a>,
+    pub(super) ending_at_inner_links: Option<Box<(EdgeMap<'a>, EdgeMap<'a>)>>,
     pub(super) incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
     pub(crate) raw_edges: Vec<Vec<RawEdge<'a>>>,
     pub(crate) missing: Vec<MissingDependency<'a>>,
@@ -41,6 +42,7 @@ pub(crate) fn build_lockfile_graph<'a>(
     let mut specs: Vec<Vec<&'a str>> = vec![Vec::new(); locs.len()];
     let mut raw_edges: Vec<Vec<RawEdge<'a>>> = vec![Vec::new(); locs.len()];
     let mut missing: Vec<MissingDependency<'a>> = Vec::new();
+    let mut has_inner_links = false;
     let mut candidate = String::new();
 
     for (i, (&loc_str, entry)) in locs.iter().zip(&entries).enumerate() {
@@ -78,6 +80,7 @@ pub(crate) fn build_lockfile_graph<'a>(
                 peer,
             });
             let target = resolve_link_target_index(&locs, entries[found]).unwrap_or(found);
+            has_inner_links |= target != found && is_inside_node_modules(locs[target]);
             outs[i].push((locs[target], is_optional));
             ins[target].push((loc_str, is_optional));
             specs[target].push(spec);
@@ -85,12 +88,33 @@ pub(crate) fn build_lockfile_graph<'a>(
     }
 
     LockfileGraph {
+        ending_at_inner_links: has_inner_links
+            .then(|| Box::new(edges_ending_at_inner_links(&locs, &entries, &raw_edges))),
         edges_out: by_location(&locs, outs),
         edges_in: by_location(&locs, ins),
         incoming_specs: by_location(&locs, specs),
         raw_edges,
         missing,
     }
+}
+
+fn edges_ending_at_inner_links<'a>(
+    locs: &[&'a str],
+    entries: &[&LockfilePackage<'_>],
+    raw_edges: &[Vec<RawEdge<'a>>],
+) -> (EdgeMap<'a>, EdgeMap<'a>) {
+    let (mut edges_out, mut edges_in) = (EdgeMap::new(), EdgeMap::new());
+    for (&from, edges) in locs.iter().zip(raw_edges) {
+        for edge in edges {
+            let to = resolve_link_target_index(locs, entries[edge.to])
+                .map(|target| locs[target])
+                .filter(|target| !is_inside_node_modules(target))
+                .unwrap_or(locs[edge.to]);
+            edges_out.entry(from).or_default().push((to, edge.optional));
+            edges_in.entry(to).or_default().push((from, edge.optional));
+        }
+    }
+    (edges_out, edges_in)
 }
 
 fn by_location<'a, T>(locs: &[&'a str], lists: Vec<Vec<T>>) -> BTreeMap<&'a str, Vec<T>> {
@@ -171,6 +195,13 @@ pub(super) fn set_dep_candidate(candidate: &mut String, parent: &str, dep_name: 
     }
     candidate.push_str("node_modules/");
     candidate.push_str(dep_name);
+}
+
+pub(super) fn outer_link_target<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    entry: &LockfilePackage<'_>,
+) -> Option<&'a str> {
+    resolve_link_target(packages, entry).filter(|target| !is_inside_node_modules(target))
 }
 
 pub(crate) fn resolve_link_target<'a>(

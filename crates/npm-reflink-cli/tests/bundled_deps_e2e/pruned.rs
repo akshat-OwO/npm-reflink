@@ -129,13 +129,163 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
     );
 }
 
+#[test]
+fn skipped_packages_a_bundle_shadows_match_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let package = |name, version, fields| Published {
+        name,
+        version,
+        fields,
+        bundled: &[],
+    };
+    assert_installs_match_npm(
+        "a skipped package, and what only that one needs",
+        &[
+            Published {
+                name: "outer",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "inner": "^1.0.0", "keeper": "1.0.0" },
+                    "optionalDependencies": { "leaf": "^1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                bundled: &[("inner", "1.0.0"), ("leaf", "2.0.0")],
+            },
+            package("inner", "1.0.0", json!({})),
+            package(
+                "leaf",
+                "1.0.0",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "extra": "1.0.0", "shared": "1.0.0" },
+                }),
+            ),
+            package("leaf", "2.0.0", json!({})),
+            package("extra", "1.0.0", json!({})),
+            package("shared", "1.0.0", json!({})),
+            package(
+                "keeper",
+                "1.0.0",
+                json!({ "dependencies": { "shared": "1.0.0" } }),
+            ),
+        ],
+        &[(Step::Install, "status=done")],
+    );
+}
+
+#[test]
+fn npm_10_leaves_libc_of_bundled_packages_out_of_its_lockfiles() {
+    if !assert_npm_available() || npm_major_version() != Some(10) {
+        return;
+    }
+    assert_installs_match_npm(
+        "a bundled package with `libc`",
+        &[
+            Published {
+                name: "outer",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "inner": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                bundled: &[("inner", "1.0.0")],
+            },
+            Published {
+                name: "inner",
+                version: "1.0.0",
+                fields: json!({ "libc": ["glibc"] }),
+                bundled: &[],
+            },
+        ],
+        &[(Step::Install, "status=done"), (Step::Ci, "status=done")],
+    );
+}
+
+#[test]
+fn npm_10_changes_flags_from_a_skipped_bundler() {
+    if !assert_npm_available() || npm_major_version() != Some(10) {
+        return;
+    }
+    let package = |name, fields, bundled| Published {
+        name,
+        version: "1.0.0",
+        fields,
+        bundled,
+    };
+    assert_installs_match_npm(
+        "a bundler that only a peer dependency needs from now on",
+        &[
+            package(
+                "outer",
+                json!({ "peerDependencies": { "host": "1.0.0" } }),
+                &[],
+            ),
+            package(
+                "host",
+                json!({
+                    "dependencies": { "inner": "1.0.0" },
+                    "optionalDependencies": { "skipped": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                &[("inner", "1.0.0")],
+            ),
+            package("inner", json!({}), &[]),
+            package(
+                "skipped",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "host": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                &[("inner", "1.0.0")],
+            ),
+        ],
+        &[
+            (Step::Add("host"), "status=done"),
+            (Step::Remove("host"), "status=noop"),
+        ],
+    );
+}
+
+#[test]
+fn bundled_packages_for_another_platform_are_installed_as_npm_does() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    assert_installs_match_npm(
+        "a required package that only a tarball carries",
+        &[
+            Published {
+                name: "outer",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "inner": "1.0.0" },
+                    "bundleDependencies": ["inner"],
+                }),
+                bundled: &[("inner", "1.0.0")],
+            },
+            Published {
+                name: "inner",
+                version: "1.0.0",
+                fields: json!({ "os": ["npm-reflink-nowhere"] }),
+                bundled: &[],
+            },
+        ],
+        &[(Step::Install, "status=done")],
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
     Install,
     LockWithNpmThenOmitDev,
     Reinstall,
+    Ci,
     Add(&'static str),
+    Remove(&'static str),
 }
 
 fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step, &str)]) {
@@ -162,7 +312,14 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         if let Step::Add(name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
-        let mut args = vec!["install"];
+        if let Step::Remove(name) = step {
+            pkg["dependencies"].as_object_mut().unwrap().remove(*name);
+        }
+        let (command, fast_path) = match step {
+            Step::Ci => ("ci", "[npm-reflink] fast-path"),
+            _ => ("install", "post-resolve fast-path:"),
+        };
+        let mut args = vec![command];
         if matches!(step, Step::LockWithNpmThenOmitDev) {
             pkg["devDependencies"] = pkg["dependencies"].take();
             pkg["dependencies"] = json!({ "extra": "1.0.0" });
@@ -203,12 +360,12 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             .output()
             .unwrap();
         assert_ok(&h_out, &case);
-        let keeps_node_modules = index > 0 && !matches!(step, Step::Reinstall);
+        let keeps_node_modules = index > 0 && !matches!(step, Step::Reinstall | Step::Ci);
         if keeps_node_modules {
             assert_eq!(npm_summary(&h_out), npm_summary(&v_out), "{case}");
         }
         assert!(
-            stderr_str(&h_out).contains(&format!("post-resolve fast-path: {path}")),
+            stderr_str(&h_out).contains(&format!("{fast_path} {path}")),
             "{case}: {}",
             stderr_str(&h_out)
         );

@@ -13,6 +13,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) optional_sets: &'a OptionalSets<'a>,
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
+    pub(super) missing_from_bundles: &'a BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
@@ -51,7 +52,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     sink: &mut S,
     lookup: &mut dyn IntegrityLookup,
     resolved_by_npm: bool,
-    known_skips: Option<KnownSkips<'_>>,
+    known: KnownPackages<'_>,
 ) -> Result<Plan, IneligibleReason> {
     let cmd = match InstallCommand::parse(command) {
         Some(cmd) => cmd,
@@ -197,6 +198,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
 
     let edge_names = EdgeNames {
+        cwd,
         manifests,
         workspace_paths: &workspace_paths,
         legacy_peer_deps: effective.legacy_peer_deps,
@@ -270,7 +272,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         optional_sets: &optional_sets,
         omission: &omission,
         host: (opt_os, opt_cpu, opt_libc),
-        known: known_skips,
+        known: known.skips,
         effective: &effective,
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
     };
@@ -280,6 +282,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         platform,
         libc: host_libc,
         engines: effective.engine_strict || effective.engine_strict_configured,
+        unpacked: known.unpacked,
     };
     host_checks.report_rejected_projects(
         sink,
@@ -302,6 +305,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         optional_sets: &optional_sets,
         bundles,
         inert: &inert,
+        missing_from_bundles: &unpack_skips.missing_from_bundles,
         omission: &omission,
         manifests,
         cwd,
@@ -340,13 +344,14 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let unpacks_first = std::cell::OnceCell::new();
     let unpacks_before_omitting =
         || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
-    let skipped_parent_dirs = skipped_parent_dirs(
+    let mut skipped_parent_dirs = skipped_parent_dirs(
         &skip_inputs,
         &unpacks_before_omitting,
         &inert,
         &omitted,
         &nodes,
     );
+    skipped_parent_dirs.extend(unpack_skips.missing_from_bundles.iter().cloned());
     let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
     let left_out_in_tree = if cmd == InstallCommand::Install {
         left_out_in_tree(&skip_inputs, &unpacks_before_omitting, &inert, &omitted)
@@ -403,6 +408,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         config,
     )
     .without(&optional_peers);
+    recomputed.forgets_skipped = loads_bundles && forgets_skipped(config, &skip_inputs, &inert);
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }
@@ -466,8 +472,8 @@ mod rejected;
 pub(super) use rejected::HostChecks;
 
 mod skipped;
-pub(crate) use skipped::KnownSkips;
 use skipped::*;
+pub(crate) use skipped::{KnownPackages, KnownSkips};
 
 mod unpacking;
 use unpacking::*;

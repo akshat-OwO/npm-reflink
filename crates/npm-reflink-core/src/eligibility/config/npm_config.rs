@@ -334,6 +334,10 @@ impl NpmConfig {
         }
     }
 
+    pub(crate) fn lists_skipped_packages(&self) -> bool {
+        self.version().is_none_or(|version| version >= (11, 3, 0))
+    }
+
     pub(crate) fn records_libc(&self) -> bool {
         match self.npm_major {
             Some(major) if major != 11 => major > 11,
