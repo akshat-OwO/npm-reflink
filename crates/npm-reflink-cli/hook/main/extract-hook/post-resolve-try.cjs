@@ -205,16 +205,25 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
+  const flagsChanged = postResolveFlagsOutsideBundles(result, tree);
   const bundlesPruned = postResolveDropBelowBundled({
     belowBundled,
     installed,
     installedInBundles,
     result,
   });
+  const fetchedBundled = postResolveFetchedBundled(bundlers.loaded, result);
+  const manifestsReplaced =
+    fetchedBundled.length > 0 &&
+    postResolveUseInstalledManifests(
+      fetchedBundled,
+      cleanHiddenLockfilePackages(await readHiddenLockfile(fs, path, arb.path), arb.path, path),
+    );
   const bundlesRead =
     bundlers.loaded.length > 0 &&
     postResolveReadBundles({
       bundlers: bundlers.loaded,
+      nodes: tree.inventory.values(),
       result,
       installed,
       isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
@@ -229,7 +238,13 @@ async function tryPostResolve(x, r, arb, options) {
     }
   }
   const treeChanged =
-    binsChanged || gypMarked || bundlesPruned || bundlesRead || bundlesLoaded > 0;
+    binsChanged ||
+    gypMarked ||
+    flagsChanged ||
+    bundlesPruned ||
+    manifestsReplaced ||
+    bundlesRead ||
+    bundlesLoaded > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]

@@ -69,7 +69,6 @@ fn work_off(
     };
     store.make_record_folders()?;
     pending.resume();
-    merge()?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
     let mut has_checked_doubt = false;
     while !pending.installs().is_empty()

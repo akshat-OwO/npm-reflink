@@ -14,7 +14,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use thiserror::Error;
 
-use crate::umask::Umask;
+use crate::{build_cache::secret::SecretCreation, umask::Umask};
 
 pub const STORE_DIR_ENV: &str = "NPM_REFLINK_DIR";
 
@@ -103,6 +103,7 @@ pub struct Store {
     checks: Arc<Checks>,
     deletion: Arc<DeletionWatch>,
     sync: Arc<SyncState>,
+    pub(crate) secret_creation: Arc<SecretCreation>,
     pub(crate) marked_in_use: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
 }
@@ -131,6 +132,7 @@ impl Store {
             checks: Arc::default(),
             deletion: Arc::default(),
             sync: Arc::default(),
+            secret_creation: Arc::default(),
             marked_in_use: Arc::default(),
             held_read_lock: Arc::default(),
         }
@@ -241,13 +243,12 @@ mod install_scripts;
 pub use install_scripts::{INSTALL_SCRIPT_RECORD_FILE, InstallScriptRecord};
 
 mod modes;
-use modes::{
-    create_symlink, ensure_dir_read_only, finalize_staged_tree, is_dir_read_only,
-    set_dir_writable_entry_mode,
-};
 pub(crate) use modes::{
-    ensure_dir_owner_writable, lexical_target_within_root, remove_tree_force, seal_dir_read_only,
-    seal_entry_root,
+    create_symlink, ensure_dir_owner_writable, lexical_target_within_root, remove_tree_force,
+    seal_dir_read_only, seal_entry_root,
+};
+use modes::{
+    ensure_dir_read_only, finalize_staged_tree, is_dir_read_only, set_dir_writable_entry_mode,
 };
 
 #[cfg(test)]

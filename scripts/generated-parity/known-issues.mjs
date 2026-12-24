@@ -172,7 +172,7 @@ const withoutAudit = (text) =>
     .replace(/^(.*?),(?: and)? audited \d+ packages? in /m, (_, counts) => `${counts.replace(/, (?=\w+ \d+ packages?$)/, ', and ')} in `)
     .replace(/\nfound 0 vulnerabilities\n/, '');
 
-const ADDED = /^added (\d+) packages?(?:, )?/m;
+const ADDED = /^(?:up to date|added (\d+) packages?)(?:, (?:and )?)?/m;
 
 /** How many more packages npm-reflink says it added, or 0 when anything else differs. */
 function moreAdded(npm, ours) {
@@ -226,15 +226,17 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`.
+    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`, and get the
+    // flags npm leaves out next to it.
     known: 271,
     explains({ found, plain, path }) {
       if (!path.reason) return [];
       const packages = lockedPackages(plain);
       return keysOf(
         entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["extraneous"\]$/.exec(at)?.[1];
-          return packages[location]?.inBundle === true && text.endsWith(': true -> (absent)');
+          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(extraneous|dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
+          if (packages[location]?.inBundle !== true) return false;
+          return field === 'extraneous' ? text.endsWith(': true -> (absent)') : packages[location].extraneous && text.endsWith(': (absent) -> true');
         }),
       );
     },
@@ -535,6 +537,7 @@ export const RULES = [
   {
     // With `linked`, npm also counts a package it didn't add, below a skipped optional one.
     known: 'added count with linked',
+    docs: ACCEPTED,
     explains({ found, plain, reflink, path, workDir, testCase }) {
       if (path.status !== 'done-after-resolve' || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
       return moreAdded(outputOf(plain, workDir), outputOf(reflink, workDir)) < 0 ? keysOf(entriesOf(found, 'stdout')) : [];

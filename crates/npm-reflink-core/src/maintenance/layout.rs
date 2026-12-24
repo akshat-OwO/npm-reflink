@@ -56,6 +56,10 @@ pub(super) fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     if real_dir_or_missing(&packument_dir)? {
         scan_packument_dir(&packument_dir, &mut layout)?;
     }
+    let git_memo_dir = version_dir.join(GIT_MEMO_DIR_NAME);
+    if real_dir_or_missing(&git_memo_dir)? {
+        scan_git_memo_dir(&git_memo_dir, &mut layout)?;
+    }
     let trash_dir = store.trash_dir();
     if real_dir_or_missing(&trash_dir)? {
         for (name, path) in sorted_real_dirs(&trash_dir)? {
@@ -223,6 +227,26 @@ fn scan_packument_dir(packument_dir: &Path, layout: &mut Layout) -> Result<(), M
                 size: meta.len(),
                 last_used,
             });
+        }
+    }
+    Ok(())
+}
+
+fn scan_git_memo_dir(git_memo_dir: &Path, layout: &mut Layout) -> Result<(), MaintenanceError> {
+    let shards = sorted_real_dirs(git_memo_dir)?;
+    for dir in shards
+        .iter()
+        .map(|(_, shard)| shard.as_path())
+        .chain([git_memo_dir])
+    {
+        for (name, path, file_type) in sorted_children(dir)? {
+            if file_type.is_file()
+                && name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+            {
+                layout.staging.extend(staging_dir(path)?);
+            }
         }
     }
     Ok(())

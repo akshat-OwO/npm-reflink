@@ -18,3 +18,5 @@ mod platform;
 mod registry_urls;
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod unread_bundles;

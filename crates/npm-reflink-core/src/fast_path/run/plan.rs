@@ -287,7 +287,7 @@ pub(super) fn noop_or_in_place(
         ctx.timings.noop_check = t_noop.elapsed();
         if tree_state.is_some_and(|tree| tree.installed_bundles_differ) {
             ctx.plan
-                .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
+                .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests, None)
                 .map_err(FastPathError::InstalledBundles)?;
         }
         if let Some(tree) = tree_state
@@ -353,11 +353,16 @@ pub(super) fn noop_or_in_place(
             match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
                 Ok((delta, lock)) => {
                     let mut full = ctx.plan.clone();
-                    if delta.installed_bundles_differ() {
-                        full.use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests)
-                            .map_err(FastPathError::InstalledBundles)?;
-                    }
                     let keep = delta.staged();
+                    if delta.keeps_bundles(&full, &keep) {
+                        full.use_installed_bundles(
+                            &opts.cwd,
+                            &ctx.lockfile_raw,
+                            &ctx.manifests,
+                            Some(&keep),
+                        )
+                        .map_err(FastPathError::InstalledBundles)?;
+                    }
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));

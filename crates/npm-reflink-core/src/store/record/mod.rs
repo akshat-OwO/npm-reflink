@@ -95,7 +95,7 @@ pub enum RecordState {
 
 #[derive(Debug)]
 pub enum ContentHashes {
-    LeftToTheTarball,
+    LeftToTheCheck,
     Taken(BTreeMap<OsString, ContentHash>),
 }
 
@@ -162,6 +162,23 @@ impl EntryRecord {
             provenance,
             paths,
         })
+    }
+
+    pub(super) fn awaits_hashes(&self) -> bool {
+        self.provenance == Provenance::Built
+            && self
+                .paths
+                .iter()
+                .any(|recorded| matches!(recorded.node, RecordedNode::File { hash: None, .. }))
+    }
+
+    pub(super) fn with_hashes_of(mut self, root: &Path) -> io::Result<Self> {
+        for RecordedPath { path, node } in &mut self.paths {
+            if let RecordedNode::File { hash, .. } = node {
+                *hash = Some(tree::hash_file(&root.join(path))?);
+            }
+        }
+        Ok(self)
     }
 
     pub(super) fn read(path: &Path) -> Option<Self> {

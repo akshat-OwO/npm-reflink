@@ -16,7 +16,7 @@ impl Materializer {
         dst: &Path,
         pair: DevicePair,
         masks: Masks,
-        source: Source,
+        source: Source<'_>,
     ) -> Result<Option<Backend>, FsError> {
         let cached = self.get_cached(pair);
         if matches!(cached.clone, Some(CachedClone::Unsupported(_))) {

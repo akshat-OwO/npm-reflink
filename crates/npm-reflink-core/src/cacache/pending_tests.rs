@@ -293,12 +293,24 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
 
 #[test]
 fn a_waiting_check_ends_when_the_store_is_deleted() {
+    static WAITS: AtomicBool = AtomicBool::new(false);
+
     let installed = Installed::new();
     let store = &installed.env.store;
-    installed.owe("/app", None);
-    let check = check_in_background(store, once_idle_for(NEVER_IDLE));
-    let merged = [installed.pending_dir().join("merged")];
-    wait_until("the check to wait", || installed.pending_files() == merged);
+    let npm = NpmProcess {
+        pid: 1,
+        namespace: None,
+    };
+    installed.owe("/app", Some(&npm));
+    let wait = CheckWait {
+        is_running: |_| {
+            WAITS.store(true, Ordering::Relaxed);
+            true
+        },
+        ..once_idle_for(NEVER_IDLE)
+    };
+    let check = check_in_background(store, wait);
+    wait_until("the check to wait", || WAITS.load(Ordering::Relaxed));
     make_writable_recursive(store.root()).unwrap();
     fs::remove_dir_all(store.root()).unwrap();
     assert!(check.recv_timeout(DEADLINE).unwrap());
@@ -308,6 +320,7 @@ fn a_waiting_check_ends_when_the_store_is_deleted() {
 #[test]
 fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     static NPM_RUNS: AtomicBool = AtomicBool::new(true);
+    static WAITS: AtomicBool = AtomicBool::new(false);
 
     let installed = Installed::new();
     let store = &installed.env.store;
@@ -317,6 +330,7 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
         namespace: None,
     };
     installed.owe("/app", Some(&npm));
+    let owed = installed.pending_files();
     drop(store.try_evict_guard().unwrap());
     let install = Store::new(store.root());
     let guard = install.read_guard().unwrap();
@@ -324,11 +338,20 @@ fn a_check_waits_for_npm_and_for_installs_and_gives_way_to_new_ones() {
     let wait = CheckWait {
         idle: IDLE,
         idle_before_sync: IDLE,
-        is_running: |_| NPM_RUNS.load(Ordering::Relaxed),
+        is_running: |_| {
+            WAITS.store(true, Ordering::Relaxed);
+            NPM_RUNS.load(Ordering::Relaxed)
+        },
     };
     let check = check_in_background(store, wait);
     drop(guard);
+    wait_until("the check to wait", || WAITS.load(Ordering::Relaxed));
     assert!(check.recv_timeout(IDLE * 3).is_err(), "npm still runs");
+    assert_eq!(
+        installed.pending_files(),
+        owed,
+        "the check worked through the list while npm still ran"
+    );
     let guard = install.read_guard().unwrap();
     NPM_RUNS.store(false, Ordering::Relaxed);
     assert!(check.recv_timeout(IDLE * 3).is_err(), "the store is in use");
