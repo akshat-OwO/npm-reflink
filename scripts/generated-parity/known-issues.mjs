@@ -448,6 +448,33 @@ export const RULES = [
     },
   },
   {
+    // npm 11.6.2 and later forgets the target of a link in the folder of a package it skips, with the
+    // packages in the target's folder. They are installed, but neither listed nor counted.
+    known: 'target of a link in a skipped package',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status, reason }, npmVersion, workDir }) {
+      if (order(npmVersion, '11.6.2') < 0) return [];
+      const packages = lockedPackages(plain);
+      const skipped = [...skippedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked))].filter((at) => !isInstalled(plain, at));
+      const targets = Object.keys(packages)
+        .filter((at) => packages[at].link && skipped.some((parent) => at.startsWith(`${parent}/node_modules/`)))
+        .map((at) => packages[at].resolved)
+        .filter((target) => target.includes('node_modules/'));
+      const entries = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+        if (!location || !text.includes(': (absent) -> {')) return false;
+        const belongs = targets.some((target) => location === target || location.startsWith(`${target}/node_modules/`));
+        return belongs && [plain, reflink].every((run) => isInstalled(run, location));
+      });
+      if (entries.length === 0) return [];
+      const [npm, ours] = [plain, reflink].map((run) => outputOf(run, workDir));
+      const [before, after] = [['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const explained =
+        sameCounts(before, after, 'removed', 'changed') && ['added', 'audited'].every((count) => growsBy(before[count], after[count], entries.length));
+      return keysOf([...entries, ...(explained ? entriesOf(found, 'stdout') : [])]);
+    },
+  },
+  {
     // npm's two lockfiles disagree about a package whose bundler doesn't list it: only the Hidden
     // Lockfile has `inBundle`. After npm resolved the tree, npm-reflink's has it in neither.
     known: 'inBundle flag in the Hidden Lockfile',

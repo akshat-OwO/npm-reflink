@@ -599,6 +599,42 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ stderr: tar }, {}, linked)[0], [], 'the install did not fail');
 });
 
+test('knows the target of a link in a skipped package that npm forgets', () => {
+  const packages = {
+    'node_modules/b': { version: '2.0.0' },
+    'node_modules/b/node_modules/a': { version: '1.0.0' },
+    'node_modules/b/node_modules/skip': { version: '1.0.0', optional: true, os: ['win32'] },
+    'node_modules/b/node_modules/skip/node_modules/b': { resolved: 'node_modules/b', link: true },
+    'node_modules/c': { version: '1.0.0' },
+  };
+  const targets = ['node_modules/b', 'node_modules/b/node_modules/a'];
+  const tree = [...targets, 'node_modules/c'].map((at) => `f ${at}/package.json 0644 1 ${'a'.repeat(64)} links=1\n`).join('');
+  const lists = (names, summary, changes = {}) => ({
+    packages,
+    tree,
+    hidden: JSON.stringify({ packages: Object.fromEntries(names.map((at) => [at, packages[at]])) }),
+    stdout: `\n${summary} in 2s\n`,
+    ...changes,
+  });
+  const npm = lists(['node_modules/c'], 'added 1 package');
+  const ours = lists([...targets, 'node_modules/c'], 'added 3 packages');
+  const rule = 'target of a link in a skipped package';
+  for (const npmVersion of ['11.6.2', '12.0.0']) assert.deepEqual(known(npm, ours, { npmVersion }), [[rule], 0, true], npmVersion);
+  assert.deepEqual(known(npm, ours, { npmVersion: '11.6.1' })[0], [], 'older npm');
+  const audited = [lists(['node_modules/c'], 'added 1 package, and audited 2 packages'), lists([...targets, 'node_modules/c'], 'added 3 packages, and audited 4 packages')];
+  assert.deepEqual(known(...audited, { status: 'done-after-resolve', reason: 'out of sync' }), [[rule], 0, true]);
+
+  assert.equal(known(npm, { ...ours, stdout: '\nadded 4 packages in 2s\n' })[1], 2, 'more than the targets');
+  assert.equal(known(npm, { ...ours, stdout: '\nadded 3 packages, and removed 1 package in 2s\n' })[1], 2, 'another count');
+  assert.equal(known(npm, { ...npm, stdout: ours.stdout })[1], 2, 'only the count');
+  assert.deepEqual(known(lists(targets, 'added 3 packages'), ours).slice(0, 2), [[], 1], 'a package that is no target');
+  assert.deepEqual(known(ours, npm)[0], [], 'npm-reflink forgets them');
+  const missing = tree.split('\n').slice(1).join('\n');
+  assert.equal(known({ ...npm, tree: missing }, { ...ours, tree: missing })[1], 3, 'not on disk');
+  const installed = `${tree}f node_modules/b/node_modules/skip/package.json 0644 1 ${'a'.repeat(64)} links=1\n`;
+  assert.deepEqual(known({ ...npm, tree: installed }, { ...ours, tree: installed })[0], [], 'nothing is skipped');
+});
+
 test('adds up the skipped and the bundled packages that npm counts', () => {
   const packages = { 'node_modules/a': { bundleDependencies: ['b'] }, 'node_modules/a/node_modules/c': {} };
   const adds = (added, hidden) => ({ packages, stdout: `\nadded ${added} packages in 2s\n`, hidden: JSON.stringify({ packages: hidden }) });
