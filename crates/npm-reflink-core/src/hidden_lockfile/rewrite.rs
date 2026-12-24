@@ -75,9 +75,10 @@ pub(crate) fn keep_listed_skips(
     if let Some(packages) = kept.get_mut("packages").and_then(Value::as_object_mut) {
         for loc in &plan.listed_skips {
             let listed = current["packages"].get(loc);
-            let marked = listed.is_some_and(|entry| entry["ideallyInert"] == true);
+            let survives = plan.unpack_skips.never_marked.contains(loc)
+                || listed.is_some_and(|entry| entry["ideallyInert"] == true);
             let entry = match skip_entries {
-                SkipEntries::DropsBundled if !marked => None,
+                SkipEntries::DropsBundled if !survives => None,
                 SkipEntries::AddsBundled => listed.or_else(|| lockfile["packages"].get(loc)),
                 _ => listed,
             };

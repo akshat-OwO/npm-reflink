@@ -151,6 +151,16 @@ pub(super) fn skipped_packages<'a>(
         .flat_map(|loc| packages_inside(packages, loc))
         .map(|(loc, _)| loc)
         .collect();
+    let in_unsupported: BTreeSet<&str> = unsupported
+        .iter()
+        .flat_map(|loc| packages_inside(packages, loc))
+        .map(|(loc, _)| loc)
+        .collect();
+    (skips.never_marked, skips.marked_at_times) = nested
+        .iter()
+        .filter(|loc| !skipped.contains(*loc))
+        .map(|loc| (*loc).to_owned())
+        .partition(|loc| in_unsupported.contains(loc.as_str()));
     skipped.extend(nested);
     skips.bundled.extend(
         skipped

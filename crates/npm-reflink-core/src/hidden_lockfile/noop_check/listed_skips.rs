@@ -1,10 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap, fs, io, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, fs, io, ops::Bound, path::Path};
 
 use crate::{
     eligibility::Plan,
-    hidden_lockfile::HIDDEN_LOCKFILE_REL,
-    lockfile::{Lockfile, LockfilePackage},
-    reconcile::is_unchanged_left_out,
+    lockfile::LockfilePackage,
+    reconcile::{is_same_left_out, left_out_links_exist},
 };
 
 type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
@@ -26,7 +25,11 @@ impl SkipEntries {
 pub(super) struct ListedSkips {
     pub(super) count: usize,
     unmarked: usize,
+    dropped_when_reread: usize,
     missing: usize,
+    never_marked_missing: bool,
+    without_link: usize,
+    bundler_without_link: bool,
 }
 
 impl ListedSkips {
@@ -34,21 +37,41 @@ impl ListedSkips {
         let mut found = Self {
             count: 0,
             unmarked: 0,
+            dropped_when_reread: 0,
             missing: 0,
+            never_marked_missing: false,
+            without_link: 0,
+            bundler_without_link: false,
         };
         let mut unlisted_outside_bundles = false;
         for loc in &plan.listed_skips {
             let bundled = plan.unpack_skips.bundled.contains(loc);
-            let Some(entry) = hidden.get(loc.as_str()) else {
+            let never_marked = plan.unpack_skips.never_marked.contains(loc);
+            let marked_at_times = plan.unpack_skips.marked_at_times.contains(loc);
+            let entry = hidden.get(loc.as_str());
+            if marked_at_times && !entry.is_some_and(|entry| entry.ideally_inert) {
+                return None;
+            }
+            let Some(entry) = entry else {
                 found.missing += 1;
                 unlisted_outside_bundles |= !bundled;
+                found.never_marked_missing |= never_marked;
                 continue;
             };
-            if !is_absent_as_locked(cwd, plan, loc, entry) || !(entry.ideally_inert || bundled) {
+            let locked = plan.left_out_in_tree.get(loc)?;
+            if !is_same_left_out(entry, locked)
+                || !is_absent(&cwd.join(loc))
+                || !(entry.ideally_inert || bundled)
+            {
                 return None;
+            }
+            if !bundled && !left_out_links_exist(cwd, loc, locked) {
+                found.without_link += 1;
+                found.bundler_without_link |= has_packages_inside(hidden, loc);
             }
             found.count += 1;
             found.unmarked += usize::from(!entry.ideally_inert);
+            found.dropped_when_reread += usize::from(!entry.ideally_inert && !never_marked);
         }
         let consistent =
             found.count == 0 || (!unlisted_outside_bundles && found.unmarked < found.count);
@@ -68,38 +91,46 @@ impl ListedSkips {
             .count()
     }
 
+    pub(super) fn counted_as_changed(&self, newer_workspace: bool) -> usize {
+        if newer_workspace || self.npm_rereads_the_tree() {
+            0
+        } else {
+            self.without_link
+        }
+    }
+
     pub(super) fn after_install(&self, plan: &Plan, newer_workspace: bool) -> Option<SkipEntries> {
         if self.count == 0 {
             return Some(SkipEntries::NotListed);
         }
         let rereads = newer_workspace || self.npm_rereads_the_tree();
-        let same_after_rereading = self.unmarked == 0 && self.missing == 0;
-        if rereads && plan.marks_bundled_skips && !same_after_rereading {
+        if !rereads {
+            return (!self.bundler_without_link).then_some(if self.missing > 0 {
+                SkipEntries::AddsBundled
+            } else {
+                SkipEntries::Kept
+            });
+        }
+        let changes = self.dropped_when_reread > 0 || self.missing > 0;
+        if self.never_marked_missing || (plan.marks_bundled_skips && changes) {
             return None;
         }
-        Some(match (rereads, self.unmarked > 0, self.missing > 0) {
-            (false, _, true) => SkipEntries::AddsBundled,
-            (true, true, _) => SkipEntries::DropsBundled,
-            _ => SkipEntries::Kept,
+        Some(if self.dropped_when_reread > 0 {
+            SkipEntries::DropsBundled
+        } else {
+            SkipEntries::Kept
         })
     }
 }
 
-fn is_absent_as_locked(cwd: &Path, plan: &Plan, loc: &str, entry: &LockfilePackage<'_>) -> bool {
-    plan.left_out_in_tree
-        .get(loc)
-        .is_some_and(|locked| is_unchanged_left_out(cwd, loc, entry, locked))
-        && fs::symlink_metadata(cwd.join(loc))
-            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+fn is_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
-pub(super) fn lists_inert_packages(cwd: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)) else {
-        return false;
-    };
-    Lockfile::parse(&raw).is_ok_and(|hidden| {
-        hidden
-            .packages
-            .is_some_and(|packages| packages.values().any(|entry| entry.ideally_inert))
-    })
+fn has_packages_inside(hidden: &Packages<'_>, loc: &str) -> bool {
+    let folder = format!("{loc}/node_modules/");
+    hidden
+        .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|(inside, _)| inside.starts_with(folder.as_str()))
 }

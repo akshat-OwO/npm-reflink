@@ -207,6 +207,12 @@ impl<'a> Manifest<'a> {
             .is_some_and(|cmd| !cmd.is_empty())
     }
 
+    pub(crate) fn has_dependencies_script(&self) -> bool {
+        ["predependencies", "dependencies", "postdependencies"]
+            .iter()
+            .any(|event| self.scripts.get(*event).is_some_and(|cmd| !cmd.is_empty()))
+    }
+
     pub fn has_install_lifecycle_script(&self, package_dir: &Path) -> bool {
         if INSTALL_LIFECYCLE_SCRIPT_EVENTS
             .iter()

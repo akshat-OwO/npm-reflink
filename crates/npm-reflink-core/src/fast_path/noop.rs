@@ -367,6 +367,7 @@ pub(crate) fn publish_noop(
     let cwd = opts.cwd.as_path();
     let umask = materializer.umask();
     res.added = tree.counted_as_added;
+    res.changed = tree.counted_as_changed;
     let save = hidden_lockfile_save(
         cwd,
         lockfile_raw,
@@ -425,10 +426,7 @@ pub(crate) fn publish_noop(
 }
 
 pub(crate) fn root_has_project_scripts(root: &Manifest<'_>, cwd: &Path) -> bool {
-    root.has_install_lifecycle_script(cwd)
-        || ["predependencies", "dependencies", "postdependencies"]
-            .iter()
-            .any(|event| root.scripts.get(*event).is_some_and(|cmd| !cmd.is_empty()))
+    root.has_install_lifecycle_script(cwd) || root.has_dependencies_script()
 }
 
 pub(crate) fn project_has_any_scripts(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {

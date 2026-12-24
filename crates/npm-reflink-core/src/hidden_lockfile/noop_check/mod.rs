@@ -35,6 +35,7 @@ pub(crate) struct NoopTree {
     pub(crate) installed_bundles_differ: bool,
     pub(crate) skip_entries: SkipEntries,
     pub(crate) counted_as_added: usize,
+    pub(crate) counted_as_changed: usize,
     pub(crate) reread_at: Option<SystemTime>,
 }
 
@@ -60,6 +61,7 @@ pub(crate) fn noop_tree_state(
         installed_bundles_differ: false,
         skip_entries: SkipEntries::NotListed,
         counted_as_added: 0,
+        counted_as_changed: 0,
         reread_at: None,
     };
     let up_to_date = match plan.linked.as_ref() {
