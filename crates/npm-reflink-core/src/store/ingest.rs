@@ -257,7 +257,7 @@ impl Store {
                 drop(saving);
                 return guard.give_way_to(saved_first);
             }
-            saving
+            saving?
         };
         if let Some(record) = &record {
             let recorded = crate::fault::step("entry-recorded", || {
@@ -318,16 +318,26 @@ impl Store {
         }
     }
 
-    fn lock_shard(&self, integrity: &Integrity, kind: EntryKind) -> Option<fs::File> {
-        let shard = fs::File::open(self.shard_dir(integrity, kind)).ok()?;
+    fn lock_shard(
+        &self,
+        integrity: &Integrity,
+        kind: EntryKind,
+    ) -> Result<Option<fs::File>, StoreError> {
+        let path = self.shard_dir(integrity, kind);
+        let Ok(shard) = fs::File::open(&path) else {
+            return Ok(None);
+        };
         let started = Instant::now();
         while matches!(shard.try_lock(), Err(TryLockError::WouldBlock)) {
             if started.elapsed() >= LONGEST_WAIT_FOR_A_SAVE {
-                return None;
+                return Err(StoreError::Lock {
+                    path,
+                    source: io::ErrorKind::TimedOut.into(),
+                });
             }
             std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
         }
-        Some(shard)
+        Ok(Some(shard))
     }
 
     pub(super) fn finalize_staged<T>(

@@ -72,7 +72,11 @@ fn an_entry_saved_twice_at_once_keeps_the_record_of_the_save_that_stayed() {
 #[cfg(unix)]
 #[test]
 fn no_other_save_gets_between_the_record_of_a_build_and_its_rename() {
-    for (case, dir, kind) in stores() {
+    let cases = [false, true]
+        .into_iter()
+        .flat_map(|gives_up| stores().map(|store| (gives_up, store)));
+    for (gives_up, (case, dir, kind)) in cases {
+        let case = &format!("{case}, second gives up={gives_up}");
         let first = open(&dir, kind);
         let before_the_rename = first.sync.is_marked.lock().unwrap();
         std::thread::scope(|scope| {
@@ -89,15 +93,62 @@ fn no_other_save_gets_between_the_record_of_a_build_and_its_rename() {
             );
             let (staged, is_staged) = std::sync::mpsc::channel();
             let second = open(&dir, kind);
-            scope.spawn(move || {
+            let second = scope.spawn(move || {
                 second.ingest_build(&INTEGRITY, |staging| {
                     fill_at(staging, SECOND)?;
                     staged.send(()).map_err(io::Error::other)
                 })
             });
             is_staged.recv().unwrap();
-            drop(before_the_rename);
+            if gives_up {
+                let saved = second.join().unwrap();
+                assert!(matches!(saved, Err(StoreError::Lock { .. })), "{case}");
+                drop(before_the_rename);
+            } else {
+                drop(before_the_rename);
+                assert!(second.join().unwrap().is_ok(), "{case}");
+            }
         });
         assert_kept_with_the_record_of_the_first(case, &dir, kind);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_shard_is_free_while_a_save_deletes_its_losing_copy() {
+    const FILES: usize = 2000;
+    let kind = EntryKind::ReadOnly;
+    let was_free_while_deleting = || {
+        let dir = TempDir::new().unwrap();
+        let (staged, is_staged) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let losing = open(&dir, kind).ingest_build(&INTEGRITY, |staging| {
+                    open(&dir, kind).ingest_build(&INTEGRITY, fill).unwrap();
+                    fill(staging)?;
+                    for file in 0..FILES {
+                        fs::write(staging.join("lib").join(file.to_string()), "")?;
+                    }
+                    staged.send(staging.join("lib")).map_err(io::Error::other)
+                });
+                losing.unwrap();
+            });
+            let losing = is_staged.recv().unwrap();
+            let shard = losing.ancestors().nth(2).unwrap();
+            let shard = fs::File::open(shard).unwrap();
+            while let Ok(left) = fs::read_dir(&losing) {
+                if left.count() < FILES && shard.try_lock().is_ok() {
+                    return losing.exists();
+                }
+            }
+            false
+        })
+    };
+    let started = Instant::now();
+    while !was_free_while_deleting() {
+        assert!(
+            started.elapsed() < RELEASE_DEADLINE,
+            "the lock was never free before the copy was gone"
+        );
     }
 }
