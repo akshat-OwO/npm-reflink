@@ -209,13 +209,16 @@ export const RULES = [
     },
   },
   {
-    // After npm resolved the tree and nothing had to be installed, the Hidden Lockfile keeps its old
-    // flags. npm writes the ones it also saves in package-lock.json.
+    // When nothing has to be installed, the Hidden Lockfile keeps its old flags. npm writes the ones it
+    // also saves in package-lock.json. Unless npm resolved the tree, a project with bundled packages has
+    // no such difference.
     known: 'old flags in the Hidden Lockfile',
     docs: ACCEPTED,
-    explains({ found, plain, path }) {
-      if (path.status !== 'noop' || !path.reason) return [];
+    explains({ found, plain, path, run }) {
+      if (path.status !== 'noop') return [];
       const packages = lockedPackages(plain);
+      const hasBundle = Object.keys(packages).some((at) => isBundled(packages, at) && isInstalled(plain, at));
+      if (!path.reason && (run[0] !== 'install' || hasBundle)) return [];
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
           const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(dev|optional|devOptional|peer|extraneous)"\]$/.exec(at) ?? [];

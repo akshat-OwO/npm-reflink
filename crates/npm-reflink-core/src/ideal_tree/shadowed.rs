@@ -37,13 +37,11 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
             if is_absent[from] {
                 edges.clear();
             }
-            if edges
-                .iter()
-                .any(|edge| is_absent[edge.to] && self.shadows_another(edge.to))
-            {
-                return None;
-            }
-            edges.retain(|edge| !is_absent[edge.to]);
+            edges.retain_mut(|edge| {
+                let present = self.first_present(edge.to, is_absent);
+                edge.to = present.unwrap_or(edge.to);
+                present.is_some()
+            });
         }
         let mut root_edges = self.root_edges.clone();
         root_edges.retain(|edge| !is_absent[edge.to]);
@@ -58,13 +56,14 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         })
     }
 
-    fn shadows_another(&self, node: usize) -> bool {
-        self.parents[node].is_some_and(|parent| {
-            self.locs[node]
-                .strip_prefix(self.locs[parent])
-                .and_then(|rest| rest.strip_prefix('/'))
-                .is_some_and(|child| self.resolve_above(parent, child).is_some())
-        })
+    fn first_present(&self, node: usize, is_absent: &[bool]) -> Option<usize> {
+        let mut found = node;
+        while is_absent[found] {
+            let parent = self.parents[found]?;
+            let child = self.locs[found].strip_prefix(self.locs[parent])?;
+            found = self.resolve_above(parent, child.strip_prefix('/')?)?;
+        }
+        Some(found)
     }
 
     fn shadowed_by_bundles(&self, bundlers: &[usize]) -> Vec<usize> {

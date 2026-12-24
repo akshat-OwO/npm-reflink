@@ -131,10 +131,9 @@ impl RecomputedFields {
         self.root_name.is_none() && self.locations().next().is_none()
     }
 
-    fn only_repeats(&self, recorded: &BTreeMap<String, DepFlags>) -> bool {
-        let is_repeated = |(loc, flags): (&String, &DepFlags)| {
-            recorded.get(loc).is_none_or(|old| flags.saves_like(*old))
-        };
+    fn only_repeats(&self, nodes: &[PlannedNode], recorded: &BTreeMap<String, DepFlags>) -> bool {
+        let is_repeated =
+            |loc: &str, flags: DepFlags| recorded.get(loc).is_none_or(|old| flags.saves_like(*old));
         self.root_name.is_none()
             && !self.drops_libc
             && self.normalized.is_empty()
@@ -142,7 +141,14 @@ impl RecomputedFields {
             && self.gyp.is_empty()
             && self.undepended.is_empty()
             && self.installed_tarballs.is_empty()
-            && self.flags.iter().all(is_repeated)
+            && self
+                .flags
+                .iter()
+                .all(|(loc, flags)| is_repeated(loc, *flags))
+            && nodes.iter().all(|node| {
+                self.flags.contains_key(&node.path)
+                    || is_repeated(&node.path, DepFlags::of_planned(node))
+            })
     }
 
     fn locations(&self) -> impl Iterator<Item = &str> {

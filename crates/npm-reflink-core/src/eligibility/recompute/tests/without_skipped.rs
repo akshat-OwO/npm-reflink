@@ -77,3 +77,74 @@ fn a_repeated_install_reads_the_tree_only_when_leaving_out_skipped_packages_chan
         }
     }
 }
+
+#[test]
+fn a_repeated_install_keeps_the_hidden_lockfile_only_when_no_flag_in_it_is_old() {
+    let depends = json!({"dependencies": {"host": "1.0.0"}});
+    let lock = |packages: &Value| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
+    for npm in [NPM_10, NPM_12] {
+        for (installed_flags, is_current) in [(&[][..], true), (&["dev"], false)] {
+            let dir = TempDir::new().unwrap();
+            let dir = dir.path();
+            let [packages, mut installed] = project_with_skipped(dir, "host", depends.clone(), &[]);
+            installed["node_modules/needs"] =
+                with_flags(installed["node_modules/needs"].take(), installed_flags);
+            write(dir, "package-lock.json", &lock(&packages));
+            write(dir, HIDDEN_LOCKFILE_REL, &lock(&installed));
+            let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+            let manifests = ProjectManifests::load_from_dir(dir).unwrap();
+            let mut plan = planned(dir, npm, "install");
+            plan.use_installed_bundles(dir, &raw, &manifests, None)
+                .unwrap();
+            assert_eq!(
+                plan.recomputed.is_in_hidden_lockfile, is_current,
+                "npm {npm}, `needs` was installed with {installed_flags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dependency_on_a_skipped_copy_counts_for_the_installed_package_it_shadows() {
+    const SKIPPED: &str = "node_modules/needs/node_modules";
+    for (shadowed, reads_tree) in [("skipped", false), ("host", true)] {
+        let dir = TempDir::new().unwrap();
+        let dir = dir.path();
+        let needs = json!({"optionalDependencies": {shadowed: "2.0.0"}});
+        let [mut packages, mut installed] = project_with_skipped(dir, "needs", needs, &["dev"]);
+        let workspace = json!({
+            "name": "w", "version": "1.0.0",
+            "dependencies": {"needs": "1.0.0"}, "devDependencies": {"tool": "1.0.0"},
+        });
+        write(dir, "packages/w/package.json", &workspace);
+        packages["packages/w"] = workspace;
+        packages["node_modules/skipped"]["dev"] = json!(true);
+        let tool = json!({
+            "dev": true,
+            "dependencies": {"host": "1.0.0"}, "optionalDependencies": {"skipped": "1.0.0"},
+        });
+        packages["node_modules/tool"] = package("tool", tool);
+        installed["node_modules/tool"] = packages["node_modules/tool"].clone();
+        let copy = json!({"version": "2.0.0", "optional": true, "os": ["win32"]});
+        packages[format!("{SKIPPED}/{shadowed}")] = package(shadowed, copy);
+        let lockfile = json!({
+            "name": "project", "lockfileVersion": 3, "requires": true, "packages": packages,
+        });
+        write(dir, "package-lock.json", &lockfile);
+        let hidden = json!({"lockfileVersion": 3, "packages": installed}).to_string();
+        let installed = Lockfile::parse(&hidden).unwrap().packages.unwrap();
+        for npm in [NPM_10, NPM_12] {
+            let plan = planned(dir, npm, "install");
+            assert!(
+                plan.recomputed.flags.is_empty(),
+                "npm {npm}: {:?}",
+                plan.recomputed
+            );
+            assert_eq!(
+                plan.installed_bundles_differ(&installed),
+                reads_tree,
+                "npm {npm}, the skipped copy shadows `{shadowed}`"
+            );
+        }
+    }
+}

@@ -1,7 +1,7 @@
 use std::ops::Bound;
 
 use super::*;
-use crate::reconcile::unchanged_in_tree;
+use crate::{hidden_lockfile::split_nm_dir_and_entry, reconcile::unchanged_in_tree};
 
 pub(super) struct SkipInputs<'s, 'a> {
     pub(super) packages: &'a Packages<'a>,
@@ -235,7 +235,10 @@ pub(super) fn forgets_skipped(
     queue.extend(bundlers);
     let mut seen: BTreeSet<(&str, bool)> = queue.iter().copied().collect();
     while let Some((from, is_loaded)) = queue.pop() {
-        for &(to, _) in edges_out.get(from).into_iter().flatten() {
+        let is_skipped = !is_loaded && skipped.contains(from);
+        let shadowed = is_skipped.then(|| next_copy_above(inputs.packages, from));
+        let needed = edges_out.get(from).into_iter().flatten().map(|(to, _)| *to);
+        for to in needed.chain(shadowed.flatten()) {
             if is_in_kept_bundle(to) || is_loaded && !skipped.contains(to) {
                 return true;
             }
@@ -245,6 +248,20 @@ pub(super) fn forgets_skipped(
         }
     }
     false
+}
+
+fn next_copy_above<'a>(packages: &'a Packages<'a>, loc: &str) -> Option<&'a str> {
+    let (_, name) = split_nm_dir_and_entry(loc)?;
+    let mut holder = parent_resolve_dir(loc);
+    let mut candidate = String::new();
+    while !holder.is_empty() {
+        holder = parent_resolve_dir(holder);
+        set_dep_candidate(&mut candidate, holder, name);
+        if let Some((found, _)) = packages.get_key_value(candidate.as_str()) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(super) fn left_out_in_tree(

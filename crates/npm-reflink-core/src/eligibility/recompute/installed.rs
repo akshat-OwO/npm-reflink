@@ -111,7 +111,7 @@ impl Plan {
             locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
         });
         self.recomputed.is_in_hidden_lockfile =
-            updated_in_place.is_none() && self.recomputed.only_repeats(&recorded);
+            updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);
         Ok(())
     }
 
