@@ -199,9 +199,13 @@ main().catch((err) => {
 
 #[test]
 fn hook_runs_dependency_scripts_per_phase_like_arborist() {
+    run_in_node(SCRIPT);
+}
+
+fn run_in_node(script: &str) {
     let tmp = TempDir::new().unwrap();
     let out = Command::new("node")
-        .args(["-e", SCRIPT])
+        .args(["-e", script])
         .arg(hook_bundle_path())
         .env("TMPDIR", tmp.path())
         .env_remove("NODE_OPTIONS")
@@ -213,4 +217,95 @@ fn hook_runs_dependency_scripts_per_phase_like_arborist() {
         String::from_utf8_lossy(&out.stdout),
         stderr_str(&out),
     );
+}
+
+const BIN_FIXES: &str = r##"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { linkBinPhase, patchBinLinksFixBin } = require(process.argv[1]);
+
+process.umask(0o022);
+const project = () => {
+  const where = fs.mkdtempSync(path.join(os.tmpdir(), 'bin-fixes-'));
+  for (const dir of ['node_modules/.bin', 'node_modules/tool', 'node_modules/dep']) {
+    fs.mkdirSync(path.join(where, dir), { recursive: true });
+  }
+  fs.symlinkSync('../tool/cli.js', path.join(where, 'node_modules/.bin/tool'));
+  return where;
+};
+const link = {
+  linkRelPath: 'node_modules/.bin/tool',
+  symlinkTarget: '../tool/cli.js',
+  nodePath: 'node_modules/tool',
+  targetRelInPkg: 'cli.js',
+};
+
+for (const [label, content, mode, linked, createdByInstall, sent, npmMajor = 11] of [
+  ['executable', '#!/usr/bin/env node\n', 0o755, false, true, false],
+  ['writable by all', '#!/usr/bin/env node\n', 0o777, false, true, true],
+  ['writable by all, npm 12', '#!/usr/bin/env node\n', 0o777, false, true, false, 12],
+  ['not executable, npm 12', '#!/usr/bin/env node\n', 0o644, false, true, true, 12],
+  ['not executable', '#!/usr/bin/env node\n', 0o644, false, true, true],
+  ['Windows line ending', '#!/usr/bin/env node\r\n', 0o755, false, true, true],
+  ['executable Package Store file', '#!/usr/bin/env node\n', 0o555, true, true, false],
+  ['link older than the install', '#!/usr/bin/env node\n', 0o644, false, false, false],
+]) {
+  const where = project();
+  const file = path.join(where, 'node_modules/tool/cli.js');
+  fs.writeFileSync(file, content);
+  fs.chmodSync(file, mode);
+  if (linked) {
+    fs.linkSync(file, path.join(where, 'store-file'));
+  }
+  const calls = [];
+  const spawnSync = (bin, args, options) => {
+    calls.push(JSON.parse(options.input));
+    return { status: 0, stdout: '0' };
+  };
+  const h = { fs, path, spawnSync, bin: 'x', npmMajor };
+  linkBinPhase(h, where, [link], new Set(), createdByInstall);
+  assert.deepEqual(calls, sent ? [[link]] : [], `case ${label}`);
+}
+
+const npmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-'));
+const fixBin = path.join(npmDir, 'node_modules/bin-links/lib/fix-bin.js');
+fs.mkdirSync(path.dirname(fixBin), { recursive: true });
+fs.writeFileSync(
+  fixBin,
+  "module.exports = async (file) => require('node:fs').chmodSync(file, 0o755);",
+);
+const storeExtractedDirs = new Set();
+patchBinLinksFixBin({ npmDir, path, fs, storeExtractedDirs });
+
+const main = async () => {
+  for (const [label, mode, shared, otherMode] of [
+    ["a dependency's own file", 0o644, true, 0o755],
+    ['a Package Store file', 0o444, false, 0o444],
+  ]) {
+    const where = fs.realpathSync(project());
+    const command = path.join(where, 'node_modules/tool/cli.js');
+    const other = path.join(where, 'node_modules/dep/index.js');
+    storeExtractedDirs.add(path.dirname(command) + path.sep);
+    fs.writeFileSync(other, "console.log('dep')\n");
+    fs.chmodSync(other, mode);
+    fs.linkSync(other, command);
+    await require(fixBin)(command);
+    const [mine, theirs] = [fs.statSync(command), fs.statSync(other)];
+    assert.equal(mine.mode & 0o777, 0o755, `case ${label}`);
+    assert.equal(mine.ino === theirs.ino, shared, `case ${label}: one file`);
+    assert.equal(theirs.mode & 0o777, otherMode, `case ${label}: the other name`);
+  }
+};
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+
+#[test]
+#[cfg(unix)]
+fn a_command_a_script_replaced_is_made_executable_as_npm_does() {
+    run_in_node(BIN_FIXES);
 }

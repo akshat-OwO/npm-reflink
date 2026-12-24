@@ -91,7 +91,7 @@ function createBuildCache({
       bins: Array.isArray(c.bins) ? c.bins.map((t) => path.resolve(where, c.location, t)) : [],
     }));
   const hits = new Set();
-  const requests = buildCacheRequests(fs, worker, umask);
+  const requests = buildCacheRequests(fs, path, worker, umask);
   let saving = true;
   return {
     hits,
@@ -164,7 +164,7 @@ function canonicalJson(value) {
   );
 }
 
-function buildCacheRequests(fs, worker, umask) {
+function buildCacheRequests(fs, path, worker, umask) {
   const stats = { hit: 0, miss: 0, saved: 0, skipped: 0 };
   const publishing = [];
   const reason = (res) => (res ? res.reason || res.error : 'worker unavailable');
@@ -175,6 +175,7 @@ function buildCacheRequests(fs, worker, umask) {
         op: 'build-extract',
         key: entry.key,
         dest: entry.dir,
+        linkedBins: (entry.bins || []).map((file) => path.relative(entry.dir, file)),
         dependencies: entry.dependencies,
         umask,
       });

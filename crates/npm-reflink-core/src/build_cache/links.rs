@@ -180,6 +180,13 @@ impl PlannedLinks {
             .map(Self)
     }
 
+    pub(super) fn source(&self, path: &Path) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(_, linked)| linked == path)
+            .map(|(source, _)| source.as_path())
+    }
+
     pub(super) fn apply(&self, staging: &Path) -> io::Result<()> {
         fs::remove_dir_all(staging.join("node_modules"))?;
         for (source, path) in &self.0 {

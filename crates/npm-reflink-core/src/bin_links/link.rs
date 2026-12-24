@@ -157,6 +157,23 @@ pub fn relink_bins(
     Ok(relinked)
 }
 
+pub fn fix_replaced_bins(
+    cwd: &Path,
+    bins: &[PlannedBinLink],
+    umask: Umask,
+) -> Result<(), BinLinksError> {
+    let mut targets = TargetCache::default();
+    for bin in bins {
+        validate_relink(bin)?;
+        let pkg_root = join_posix(cwd, bin.package_rel());
+        let target_abs = join_posix(&pkg_root, &bin.target_rel_in_pkg);
+        if let Some(canonical_target) = targets.existing_bin_target(&pkg_root, &target_abs, bin)? {
+            fix_replaced_bin_target(&canonical_target, umask)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn bins_to_relink<'a>(
     cwd: &Path,
     bins: &'a [PlannedBinLink],
