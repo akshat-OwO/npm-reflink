@@ -352,6 +352,7 @@ pub(super) fn with_dep_flags<'a>(
         ),
         package_order: lockfile.package_order.clone(),
         top_entry_text: lockfile.top_entry_text.clone(),
+        format: lockfile.format,
     }
 }
 

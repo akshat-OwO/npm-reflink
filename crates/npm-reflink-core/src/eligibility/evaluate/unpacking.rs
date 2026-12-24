@@ -10,6 +10,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) leaves_a_bundle: bool,
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
+    pub(crate) missing_bundlers: BTreeSet<String>,
 }
 
 pub(super) struct UnpackInputs<'s, 'a> {
@@ -182,11 +183,9 @@ pub(super) fn skipped_while_unpacking<'a>(
     }
     let skips = UnpackSkips {
         bundled,
-        never_marked: BTreeSet::new(),
-        marked_at_times: BTreeSet::new(),
-        leaves_a_bundle: false,
         unread_bundlers: unread.into_iter().map(str::to_owned).collect(),
         missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
+        ..UnpackSkips::default()
     };
     (in_lockfile, skips)
 }
