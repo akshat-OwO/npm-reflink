@@ -239,7 +239,31 @@ fn npm_10_loads_the_bundles_of_packages_it_skips() {
         shrinkwrapped("hollow", json!({ "dependencies": {} }), json!({})),
         package("inner", "1.0.0", json!({})),
         package("unneeded", "1.0.0", json!({})),
-        package("extra", "1.0.0", json!({})),
+        package(
+            "holder",
+            "1.0.0",
+            json!({ "optionalDependencies": { "unfit": "1.0.0" } }),
+        ),
+        package(
+            "unfit",
+            "1.0.0",
+            json!({ "os": ["npm-reflink-nowhere"], "dependencies": { "hider": "1.0.0" } }),
+        ),
+        Published {
+            name: "hider",
+            version: "1.0.0",
+            fields: json!({
+                "dependencies": { "hidden": "1.0.0" },
+                "bundleDependencies": ["hidden"],
+            }),
+            bundled: &[("hidden", "1.0.0"), ("below-hidden", "1.0.0")],
+        },
+        package(
+            "hidden",
+            "1.0.0",
+            json!({ "dependencies": { "below-hidden": "1.0.0" } }),
+        ),
+        package("below-hidden", "1.0.0", json!({})),
     ];
     assert_installs_match_npm(
         "npm resolves the tree",
@@ -248,7 +272,9 @@ fn npm_10_loads_the_bundles_of_packages_it_skips() {
             (Step::Install, "status=done"),
             (Step::Repeat, "status=noop"),
             (Step::Ci, "status=done"),
-            (Step::Add("extra"), "status=done"),
+            (Step::Add("hidden"), "status=done"),
+            (Step::Replace("hidden", "holder"), "status=done"),
+            (Step::Remove("holder"), "status=done"),
         ],
     );
     for skipped in ["shrunk", "blocked/node_modules/nested"] {
@@ -376,6 +402,7 @@ enum Step {
     Ci,
     Add(&'static str),
     Remove(&'static str),
+    Replace(&'static str, &'static str),
 }
 
 fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step, &str)]) {
@@ -399,10 +426,10 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
 
     for (index, (step, path)) in steps.iter().enumerate() {
         let case = format!("{case}, step {index}: {step:?}");
-        if let Step::Add(name) = step {
+        if let Step::Add(name) | Step::Replace(_, name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
-        if let Step::Remove(name) = step {
+        if let Step::Remove(name) | Step::Replace(name, _) = step {
             pkg["dependencies"].as_object_mut().unwrap().remove(*name);
         }
         let (command, fast_path) = match step {

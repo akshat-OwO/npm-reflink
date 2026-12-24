@@ -1,35 +1,41 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
+use crate::store::{Integrity, Store};
 
-#[test]
-fn a_listed_bundle_is_read_only_when_it_can_change_what_npm_skips() {
-    let dir = npm_reflink_testing::TempDir::new().unwrap();
-    let npm_dir = dir.path().join("npm");
+fn npm_10(dir: &Path) -> NpmRuntime {
+    let npm_dir = dir.join("npm");
     fs::create_dir_all(&npm_dir).unwrap();
     fs::write(
         npm_dir.join("package.json"),
         r#"{"name":"npm","version":"10.9.11"}"#,
     )
     .unwrap();
-    let runtime = NpmRuntime {
+    NpmRuntime {
         node_exec_path: PathBuf::new(),
         npm_dir,
         node_version: None,
+    }
+}
+
+fn entry(name: &str, fields: Value) -> Value {
+    let mut entry = json!({
+        "version": "1.0.0",
+        "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+        "optional": true,
+    });
+    let Value::Object(fields) = fields else {
+        unreachable!("{name}: {fields}")
     };
-    let entry = |name: &str, fields: serde_json::Value| {
-        let mut entry = json!({
-            "version": "1.0.0",
-            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
-            "integrity": format!("sha512-{}==", "A".repeat(86)),
-            "optional": true,
-        });
-        entry
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        entry
-    };
+    entry.as_object_mut().unwrap().extend(fields);
+    entry
+}
+
+#[test]
+fn a_listed_bundle_is_read_only_when_it_can_change_what_npm_skips() {
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
+    let runtime = npm_10(dir.path());
     let bundler = json!({
         "dependencies": { "copy": "1.0.0", "beside": "1.0.0" },
         "bundleDependencies": ["copy"],
@@ -88,5 +94,155 @@ fn a_listed_bundle_is_read_only_when_it_can_change_what_npm_skips() {
             unreachable!("{label}: {decision:?}")
         };
         assert_eq!(plan.unpack_skips.unread_bundlers, expected, "{label}");
+    }
+}
+
+#[test]
+fn npm_removes_packages_that_only_a_skipped_bundle_with_its_own_copy_needs() {
+    const HIDDEN: &str = "node_modules/hidden";
+    const BELOW: &str = "node_modules/below";
+    let user = |fields| json!({ "node_modules/user": entry("user", fields) });
+    let needs_hidden = || json!({ "dependencies": { "hidden": "1.0.0" } });
+    let workspace = |name: &str, folder: Value| {
+        let link = json!({ "resolved": "packages/w", "link": true });
+        let mut packages = json!({ "packages/w": folder });
+        packages[format!("node_modules/{name}")] = link;
+        packages
+    };
+    let workspaces = || json!({ "workspaces": ["packages/*"] });
+    let uses_user = || json!({ "dependencies": { "user": "1.0.0" } });
+    let both: &[&str] = &[HIDDEN, BELOW];
+    for (label, root_fields, others, stays) in [
+        ("only the bundle needs them", json!({}), json!({}), &[][..]),
+        (
+            "the lockfile lists a part of the bundle",
+            json!({}),
+            json!({
+                HIDDEN: entry("hidden", json!({ "optionalDependencies": { "below": "1.0.0" } })),
+                "node_modules/bundler/node_modules/below":
+                    { "version": "1.0.0", "inBundle": true, "optional": true },
+            }),
+            &[],
+        ),
+        ("the project needs it", needs_hidden(), json!({}), both),
+        (
+            "the project needs what it depends on",
+            json!({ "dependencies": { "below": "1.0.0" } }),
+            json!({}),
+            &[BELOW],
+        ),
+        (
+            "a workspace needs it",
+            workspaces(),
+            workspace(
+                "w",
+                json!({ "name": "w", "version": "1.0.0", "dependencies": { "hidden": "1.0.0" } }),
+            ),
+            both,
+        ),
+        (
+            "it is a workspace",
+            workspaces(),
+            workspace(
+                "hidden",
+                json!({ "name": "hidden", "version": "1.0.0", "dependencies": { "below": "1.0.0" } }),
+            ),
+            both,
+        ),
+        (
+            "another package needs it",
+            uses_user(),
+            user(needs_hidden()),
+            both,
+        ),
+        (
+            "a peer dependency needs it",
+            uses_user(),
+            user(json!({ "peerDependencies": { "hidden": "1.0.0" } })),
+            both,
+        ),
+    ] {
+        let dir = npm_reflink_testing::TempDir::new().unwrap();
+        let dir = dir.path();
+        let mut root = json!({
+            "name": "root", "version": "1.0.0",
+            "optionalDependencies": { "unfit": "1.0.0" },
+        });
+        root.as_object_mut()
+            .unwrap()
+            .extend(root_fields.as_object().unwrap().clone());
+        let mut packages = json!({
+            "": root,
+            "node_modules/unfit": entry("unfit", json!({
+                "dependencies": { "bundler": "1.0.0" }, "os": ["npm-reflink-nowhere"],
+            })),
+            "node_modules/bundler": entry("bundler", json!({
+                "dependencies": { "hidden": "1.0.0" }, "bundleDependencies": ["hidden"],
+            })),
+            HIDDEN: entry("hidden", json!({ "dependencies": { "below": "1.0.0" } })),
+            BELOW: entry("below", json!({})),
+        });
+        packages
+            .as_object_mut()
+            .unwrap()
+            .extend(others.as_object().unwrap().clone());
+        let lockfile = json!({
+            "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": packages,
+        });
+        fs::write(dir.join("package.json"), root.to_string()).unwrap();
+        fs::write(dir.join("package-lock.json"), lockfile.to_string()).unwrap();
+        if let Some(folder) = packages.get("packages/w") {
+            fs::create_dir_all(dir.join("packages/w")).unwrap();
+            fs::write(dir.join("packages/w/package.json"), folder.to_string()).unwrap();
+        }
+        let store = Store::new(dir.join("store"));
+        let integrity = Integrity::parse(&format!("sha512-{}==", "A".repeat(86))).unwrap();
+        for (name, fields) in [
+            ("hidden", json!({ "dependencies": { "below": "1.0.0" } })),
+            ("below", json!({})),
+        ] {
+            let folder = store.entry_path(&integrity).join("node_modules").join(name);
+            let mut manifest = json!({ "name": name, "version": "1.0.0" });
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("package.json"), manifest.to_string()).unwrap();
+        }
+        let decision = |command: &str| {
+            evaluate_dir_with_integrity_dirs(
+                dir,
+                None,
+                &[command.to_owned()],
+                test_platform(),
+                &BTreeMap::new(),
+                None,
+                Some(&npm_10(dir)),
+                &IntegrityDirs {
+                    store_dir: Some(store.root().to_owned()),
+                    ..IntegrityDirs::default()
+                },
+            )
+            .decision
+        };
+        let install = decision("install");
+        assert!(
+            matches!(
+                install,
+                Eligibility::Ineligible(IneligibleReason::ManifestOutOfSync { .. })
+            ),
+            "{label}: npm changes the lockfile, but {install:?}"
+        );
+        let ci = decision("ci");
+        let Eligibility::Eligible(plan) = ci else {
+            unreachable!("{label}: {ci:?}")
+        };
+        let installed: Vec<&str> = [HIDDEN, BELOW]
+            .into_iter()
+            .filter(|loc| plan.nodes.iter().any(|node| node.path == *loc))
+            .collect();
+        assert_eq!(installed, stays, "{label}");
     }
 }

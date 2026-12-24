@@ -17,13 +17,14 @@ pub(crate) struct UnpackSkips {
     pub(crate) read_for_lockfile: Vec<PlannedNode>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
     pub(crate) skipped_after_unpacking: BTreeMap<String, SkippedBundler>,
-    pub(super) unlisted: Option<UnlistedBundled>,
+    pub(super) shadowed: BTreeSet<String>,
+    pub(super) unsaved: Option<UnsavedChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct UnlistedBundled {
-    pub(super) bundler: String,
-    pub(super) contents: String,
+pub(super) struct UnsavedChange {
+    pub(super) path: String,
+    pub(super) detail: String,
 }
 
 #[derive(Clone, Copy)]
@@ -208,9 +209,17 @@ pub(super) fn skipped_while_unpacking<'a>(
             }
         }
     }
+    let unpacked_bundlers: Vec<&str> = bundlers_by_depth(inputs)
+        .into_values()
+        .flatten()
+        .filter(|loc| !matches!(bundles.get(loc), Some(Bundle::OnDisk(_))))
+        .collect();
+    let shadowed = tree.prune_shadowed(&unpacked_bundlers);
+    skipped.retain(|loc| !shadowed.contains(loc));
+    unread.retain(|loc| !shadowed.contains(loc));
     let mut never_checked: BTreeSet<&str> = BTreeSet::new();
     for loc in unsupported {
-        if skipped.contains(loc) || tree.required.contains(loc) {
+        if shadowed.contains(loc) || skipped.contains(loc) || tree.required.contains(loc) {
             continue;
         }
         if tree.counts_as_bundled(loc) {
@@ -248,9 +257,10 @@ pub(super) fn skipped_while_unpacking<'a>(
             (loc.to_owned(), bundler)
         })
         .collect();
-    let unlisted = match inputs.writer {
-        LockfileWriter::FastPath { recorded } => {
-            skipped_after_unpacking.iter().find_map(|(loc, skipped)| {
+    let unsaved = match inputs.writer {
+        LockfileWriter::FastPath { recorded } => skipped_after_unpacking
+            .iter()
+            .find_map(|(loc, skipped)| {
                 let dir = skipped.store_entry.as_deref()?;
                 let is_unlisted = |loc: &str| !loc.is_empty() && !recorded.contains_key(loc);
                 let bundled = packages_in(loc)
@@ -266,16 +276,30 @@ pub(super) fn skipped_while_unpacking<'a>(
                         .find(|loc| is_unlisted(loc))
                         .map(|loc| format!("`{loc}` from its shrinkwrap"))
                 })?;
-                Some(UnlistedBundled {
-                    bundler: loc.clone(),
-                    contents,
+                Some(UnsavedChange {
+                    path: loc.clone(),
+                    detail: format!(
+                        "npm unpacks this package before it skips it, and adds its {contents}"
+                    ),
                 })
             })
-        }
+            .or_else(|| {
+                shadowed.first().map(|loc| UnsavedChange {
+                    path: (*loc).to_owned(),
+                    detail:
+                        "only bundled packages with a copy of their own depend on this package, \
+                         so npm removes it"
+                            .to_owned(),
+                })
+            }),
         LockfileWriter::Nobody | LockfileWriter::Npm => None,
     };
     let mut in_lockfile = BTreeSet::new();
-    let mut bundled = BTreeSet::new();
+    let mut bundled: BTreeSet<String> = shadowed
+        .iter()
+        .filter(|loc| in_dependency_bundle(inputs.packages, loc))
+        .map(|loc| (*loc).to_owned())
+        .collect();
     for loc in skipped {
         if unread.contains(loc) {
             continue;
@@ -304,7 +328,8 @@ pub(super) fn skipped_while_unpacking<'a>(
             .collect(),
         missing_from_bundles: never_checked.into_iter().map(str::to_owned).collect(),
         skipped_after_unpacking,
-        unlisted,
+        shadowed: shadowed.into_iter().map(str::to_owned).collect(),
+        unsaved,
         ..UnpackSkips::default()
     };
     (in_lockfile, skips)

@@ -137,6 +137,68 @@ impl<'t> UnpackedTree<'t> {
             .collect()
     }
 
+    pub(super) fn prune_shadowed(&mut self, bundlers: &[&'t str]) -> BTreeSet<&'t str> {
+        let mut shadowed: BTreeSet<&str> = BTreeSet::new();
+        for bundler in bundlers {
+            let holder = parent_resolve_dir(bundler);
+            let children = self.children(bundler);
+            let names = children.into_iter().map(location_folder_name);
+            shadowed.extend(names.filter_map(|name| self.find(holder, name)));
+        }
+        let mut queue: Vec<&str> = shadowed.iter().copied().collect();
+        while let Some(from) = queue.pop() {
+            for &(to, _) in self.edges_out.get(from).into_iter().flatten() {
+                if is_inside_node_modules(to) && shadowed.insert(to) {
+                    queue.push(to);
+                }
+            }
+        }
+        loop {
+            let needed: Vec<&str> = shadowed
+                .iter()
+                .copied()
+                .filter(|loc| {
+                    let end = self.edge_end(loc);
+                    let dependents = self.edges_in.get(end).into_iter().flatten();
+                    self.workspace_paths.contains(end)
+                        || dependents
+                            .into_iter()
+                            .any(|(from, _)| !shadowed.contains(from))
+                })
+                .collect();
+            if needed.is_empty() {
+                break;
+            }
+            shadowed.retain(|loc| !needed.contains(loc));
+        }
+        let inside: Vec<&str> = shadowed.iter().flat_map(|loc| self.contents(loc)).collect();
+        shadowed.extend(inside);
+        for loc in &shadowed {
+            for (to, _) in self.edges_out.remove(loc).unwrap_or_default() {
+                self.unlink(loc, to);
+            }
+            self.loaded.remove(loc);
+            self.replaced.insert(loc);
+        }
+        shadowed
+    }
+
+    fn contents(&self, loc: &str) -> Vec<&'t str> {
+        let folder = format!("{loc}/node_modules/");
+        let loaded = self.loaded.keys().copied();
+        packages_inside(self.packages, loc)
+            .map(|(inside, _)| inside)
+            .filter(|inside| !self.replaced.contains(inside))
+            .chain(loaded.filter(|inside| inside.starts_with(&folder)))
+            .collect()
+    }
+
+    fn children(&self, bundler: &str) -> Vec<&'t str> {
+        let mut children = self.contents(bundler);
+        children.retain(|loc| parent_resolve_dir(loc) == bundler);
+        children
+    }
+
     fn unlink(&mut self, from: &str, to: &str) {
         if let Some(edges) = self.edges_out.get_mut(from) {
             edges.retain(|&(loc, _)| loc != to);
@@ -165,6 +227,18 @@ impl<'t> UnpackedTree<'t> {
     }
 
     fn resolve(&self, from: &str, name: &str) -> Option<&'t str> {
+        self.find(from, name).map(|loc| self.edge_end(loc))
+    }
+
+    fn edge_end(&self, loc: &'t str) -> &'t str {
+        self.packages
+            .get(loc)
+            .filter(|_| !self.loaded.contains_key(loc))
+            .and_then(|entry| outer_link_target(self.packages, entry))
+            .unwrap_or(loc)
+    }
+
+    fn find(&self, from: &str, name: &str) -> Option<&'t str> {
         let mut candidate = String::new();
         let mut parent = from;
         loop {
@@ -172,10 +246,10 @@ impl<'t> UnpackedTree<'t> {
             if let Some((loc, _)) = self.loaded.get_key_value(candidate.as_str()) {
                 return Some(loc);
             }
-            if let Some((loc, entry)) = self.packages.get_key_value(candidate.as_str())
+            if let Some((loc, _)) = self.packages.get_key_value(candidate.as_str())
                 && !self.replaced.contains(loc.as_ref())
             {
-                return outer_link_target(self.packages, entry).or(Some(loc));
+                return Some(loc);
             }
             if parent.is_empty() {
                 return None;

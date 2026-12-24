@@ -62,20 +62,28 @@ fn lists_bundle<'a>(
         resolve_raw_dep_location(packages, from, name)
             .is_some_and(|to| registry_spec_valid(to, &packages[to], spec) != Some(false))
     };
+    let folder = format!("{bundler}/node_modules/");
+    let uses_outer_copy = || {
+        entry.normalized_bundle_dependencies().iter().any(|name| {
+            resolve_raw_dep_location(packages, bundler, name)
+                .is_some_and(|to| !to.starts_with(&folder))
+        })
+    };
     let can_be_skipped = entry.optional || entry.dev_optional;
     let lists_contents = (!entry.has_bundle_dependencies() || bundled().next().is_some())
         && (!entry.has_shrinkwrap || packages_inside(packages, bundler).next().is_some());
     lists_contents
         && (!can_be_skipped
-            || std::iter::once((bundler, entry))
-                .chain(bundled())
-                .all(|(from, entry)| {
-                    edge_specs(entry, false, inputs.effective.legacy_peer_deps)
-                        .into_iter()
-                        .all(|(name, (spec, is_optional))| {
-                            is_optional || resolves(from, name, spec)
-                        })
-                }))
+            || !uses_outer_copy()
+                && std::iter::once((bundler, entry))
+                    .chain(bundled())
+                    .all(|(from, entry)| {
+                        edge_specs(entry, false, inputs.effective.legacy_peer_deps)
+                            .into_iter()
+                            .all(|(name, (spec, is_optional))| {
+                                is_optional || resolves(from, name, spec)
+                            })
+                    }))
 }
 
 fn read_bundle(

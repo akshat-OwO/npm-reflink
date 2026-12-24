@@ -149,11 +149,8 @@ pub(super) fn skipped_packages<'a>(
         &unsupported,
         lookup,
     );
-    if let Some(UnlistedBundled { bundler, contents }) = skips.unlisted.take() {
-        sink.report(IneligibleReason::ManifestOutOfSync {
-            path: bundler,
-            detail: format!("npm unpacks this package before it skips it, and adds its {contents}"),
-        })?;
+    if let Some(UnsavedChange { path, detail }) = skips.unsaved.take() {
+        sink.report(IneligibleReason::ManifestOutOfSync { path, detail })?;
     }
     let nested: Vec<&str> = skipped
         .iter()

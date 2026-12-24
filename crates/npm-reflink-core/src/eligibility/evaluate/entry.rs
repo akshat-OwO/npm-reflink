@@ -54,6 +54,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             workspace_paths,
             inert,
             missing_from_bundles,
+            shadowed,
             unread_bundlers,
             omission,
             cwd,
@@ -89,7 +90,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     continue;
                 }
             }
-            if missing_from_bundles.contains(loc_str) {
+            if missing_from_bundles.contains(loc_str) || shadowed.contains(loc_str) {
                 continue;
             }
 

@@ -14,6 +14,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
     pub(super) missing_from_bundles: &'a BTreeSet<String>,
+    pub(super) shadowed: &'a BTreeSet<String>,
     pub(super) unread_bundlers: &'a BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) manifests: &'a ProjectManifests<'a>,
@@ -308,6 +309,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bundles,
         inert: &inert,
         missing_from_bundles: &unpack_skips.missing_from_bundles,
+        shadowed: &unpack_skips.shadowed,
         unread_bundlers: &unpack_skips.unread_bundlers,
         omission: &omission,
         manifests,
@@ -398,11 +400,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &orphaned_extraneous,
     )?;
     let skipped_bundles = &unpack_skips.skipped_after_unpacking;
-    let has_bundlers = !(context.bundles.dep_bundler_of.is_empty() && skipped_bundles.is_empty())
-        || packages
-            .values()
-            .any(LockfilePackage::has_bundle_dependencies);
-    let loads_bundles = effective.install_strategy != InstallStrategy::Linked && has_bundlers;
+    let loads_bundles = effective.install_strategy != InstallStrategy::Linked
+        && (!skipped_bundles.is_empty() || context.bundles.has_bundlers(packages));
     let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles));
     let forgets = loads_bundles && forgets_skipped(config, &skip_inputs, &inert, skipped_bundles);
     let mut recomputed = RecomputedFields::new(
