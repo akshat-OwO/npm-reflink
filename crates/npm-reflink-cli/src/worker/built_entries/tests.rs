@@ -130,6 +130,7 @@ impl Fixture {
             Layout::Bundled => node_modules.join("bundler/node_modules/dep"),
         };
         write_dependency(&dependency);
+        set_mode(&dependency.join("NOTICE"), 0o755);
         Project {
             package,
             dependency,
@@ -271,7 +272,7 @@ fn a_link_to_a_changed_dependency_file_is_not_saved() {
 #[test]
 fn a_build_that_changed_a_dependency_is_not_saved() {
     type Build = fn(&Project);
-    let cases: [(&str, Build); 6] = [
+    let cases: [(&str, Build); 7] = [
         ("moved a file out", |p| {
             fs::rename(p.dependency.join("bin/tool"), p.package.join("bin/run")).unwrap();
         }),
@@ -289,6 +290,9 @@ fn a_build_that_changed_a_dependency_is_not_saved() {
         }),
         ("made a file not executable", |p| {
             set_mode(&p.dependency.join("bin/tool"), 0o644);
+        }),
+        ("took the execute bit npm gave a bin", |p| {
+            set_mode(&p.dependency.join("NOTICE"), 0o644);
         }),
     ];
     for layout in [Layout::Hoisted, Layout::Bundled] {
@@ -341,9 +345,7 @@ fn a_link_to_a_file_npm_made_executable_is_restored() {
     let fixture = Fixture::new(Layout::Hoisted);
     let project = |name| {
         let project = fixture.project(name);
-        let published = project.dependency.join("NOTICE");
-        set_mode(&published, 0o755);
-        (published, project)
+        (project.dependency.join("NOTICE"), project)
     };
     let (source, built) = project("built");
     link(&source, &built.package.join("bin/run"));
@@ -352,10 +354,9 @@ fn a_link_to_a_file_npm_made_executable_is_restored() {
     let (source, restored) = project("restored");
     assert_eq!(fixture.restore(&restored, true), "hit");
     assert!(same_file(&source, &restored.package.join("bin/run")));
-    assert_eq!(
-        fixture.restore(&fixture.project("not-executable"), true),
-        "no-link-target"
-    );
+    let (source, not_executable) = project("not-executable");
+    set_mode(&source, 0o644);
+    assert_eq!(fixture.restore(&not_executable, true), "no-link-target");
 }
 
 #[test]

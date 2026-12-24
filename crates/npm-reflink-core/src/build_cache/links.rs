@@ -67,16 +67,13 @@ pub(super) fn check_dependencies_unchanged(
         if !unchanged {
             return Err(format!("the files of {} changed", dependency.name));
         }
-        let made_executable_by_npm = |path: &Path, from: &fs::Metadata| {
-            !is_executable(from) && dependency.linked_bins.contains(path)
-        };
         let changed_by_a_script =
             published
                 .iter()
                 .zip(&installed)
                 .find(|((_, from), (path, meta))| {
-                    is_executable(from) != is_executable(meta)
-                        && !made_executable_by_npm(path, from)
+                    let made_executable_by_npm = dependency.linked_bins.contains(path);
+                    is_executable(meta) != (made_executable_by_npm || is_executable(from))
                 });
         if let Some((_, (path, _))) = changed_by_a_script {
             return Err(format!(

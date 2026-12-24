@@ -612,8 +612,13 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
         workspace_target: None,
         store_target: None,
     };
-    let candidates =
-        plan_build_candidates(&plan, &packages, &scripts, &[bin], Path::new("/nonexistent"));
+    let candidates = plan_build_candidates(
+        &plan,
+        &packages,
+        &scripts,
+        &[bin],
+        Path::new("/nonexistent"),
+    );
     let dependency = |name: &str, location: &str, integrity: String| BuildDependency {
         name: name.to_owned(),
         location: location.to_owned(),
