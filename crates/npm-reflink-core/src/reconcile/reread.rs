@@ -18,7 +18,7 @@ const SAVED_LOCKFILES: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
 pub(crate) fn npm_rereads_the_same_tree(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {
     only_linked_folders_outside_node_modules(hidden)
         && saved_lockfiles_describe_kept_packages(cwd, hidden, plan)
-        && installed_packages_match(cwd, hidden)
+        && installed_packages_match(cwd, hidden, plan)
 }
 
 fn only_linked_folders_outside_node_modules(hidden: &Packages<'_>) -> bool {
@@ -75,10 +75,14 @@ struct Installed<'a> {
     version: Option<Cow<'a, str>>,
 }
 
-fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>) -> bool {
+fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {
     hidden
         .par_iter()
-        .filter(|(loc, entry)| !entry.link && is_inside_node_modules(loc))
+        .filter(|(loc, entry)| {
+            !entry.link
+                && is_inside_node_modules(loc)
+                && !(plan.listed_skips.contains(loc.as_ref()) && !cwd.join(loc.as_ref()).exists())
+        })
         .all(|(loc, entry)| {
             let Ok(raw) = fs::read_to_string(cwd.join(loc.as_ref()).join("package.json")) else {
                 return false;

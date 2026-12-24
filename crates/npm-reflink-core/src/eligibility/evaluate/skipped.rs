@@ -151,6 +151,16 @@ pub(super) fn skipped_packages<'a>(
         .flat_map(|loc| packages_inside(packages, loc))
         .map(|(loc, _)| loc)
         .collect();
+    let in_unsupported: BTreeSet<&str> = unsupported
+        .iter()
+        .flat_map(|loc| packages_inside(packages, loc))
+        .map(|(loc, _)| loc)
+        .collect();
+    (skips.never_marked, skips.marked_at_times) = nested
+        .iter()
+        .filter(|loc| !skipped.contains(*loc))
+        .map(|loc| (*loc).to_owned())
+        .partition(|loc| in_unsupported.contains(loc.as_str()));
     skipped.extend(nested);
     skips.bundled.extend(
         skipped
@@ -158,7 +168,29 @@ pub(super) fn skipped_packages<'a>(
             .filter(|loc| in_dependency_bundle(packages, loc))
             .map(|loc| (*loc).to_owned()),
     );
+    skips.leaves_a_bundle = leaves_a_bundle(inputs, &skipped);
     Ok((skipped, skips))
+}
+
+fn leaves_a_bundle(inputs: &SkipInputs<'_, '_>, skipped: &BTreeSet<&str>) -> bool {
+    let (edges_out, _) = inputs.optional_sets.edges();
+    let mut needed: BTreeSet<&str> = inputs.workspace_paths.iter().map(String::as_str).collect();
+    needed.insert("");
+    let mut queue: Vec<&str> = needed.iter().copied().collect();
+    while let Some(from) = queue.pop() {
+        for &(to, _) in edges_out.get(from).into_iter().flatten() {
+            if !skipped.contains(to) && needed.insert(to) {
+                queue.push(to);
+            }
+        }
+    }
+    inputs.packages.iter().any(|(loc, entry)| {
+        let loc = loc.as_ref();
+        entry.in_bundle
+            && !skipped.contains(loc)
+            && !needed.contains(loc)
+            && in_dependency_bundle(inputs.packages, loc)
+    })
 }
 
 pub(super) fn packages_inside<'a>(

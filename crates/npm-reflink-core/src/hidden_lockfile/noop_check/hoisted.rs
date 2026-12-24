@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::SystemTime};
 
 use super::{
     ExpectedEntry, HiddenEntries, NoopTree, has_any_non_dot_entry, integrity_matches,
-    is_empty_tree_up_to_date, mtime_not_newer, raw_bin_diff_paths_exist, verify_nm_dir_entries,
+    is_empty_tree_up_to_date, listed_skips::ListedSkips, mtime_not_newer, raw_bin_diff_paths_exist,
+    verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
@@ -144,8 +145,12 @@ pub(super) fn is_hoisted_tree_up_to_date(
         })
         .collect();
 
+    let Some(listed_skips) = ListedSkips::find(cwd, plan, hidden_pkgs) else {
+        return false;
+    };
     if hidden_pkgs.len()
         != plan.nodes.len()
+            + listed_skips.count
             + workspace_targets.len()
             + plan.orphaned_extraneous.len()
             + omitted_outside_nm.len()
@@ -290,13 +295,24 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
-    if newer_workspace && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan) {
+    if (newer_workspace || listed_skips.npm_rereads_the_tree())
+        && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan)
+    {
         return false;
     }
+    let Some(skip_entries) = listed_skips.after_install(plan, newer_workspace) else {
+        return false;
+    };
+    let counted_as_added = listed_skips.counted_as_added(plan, newer_workspace);
+    let (counted_as_changed, bin_dirs) = listed_skips.changed(newer_workspace);
 
     *tree = NoopTree {
         entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
         installed_bundles_differ: plan.installed_bundles_differ(hidden_pkgs),
+        skip_entries,
+        counted_as_added,
+        counted_as_changed,
+        bin_dirs,
         reread_at: newer_workspace.then_some(checked_at),
     };
     true
