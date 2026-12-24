@@ -5,6 +5,7 @@ use super::*;
 const TOUCH_HIDDEN_LOCKFILE: &str = "touch node_modules/.package-lock.json";
 const TOUCH_LOCKFILE: &str = "touch package-lock.json";
 const REMOVE_PACKAGE_ONCE: &str = "[ -e removed ] || rm -r node_modules/changer; touch removed";
+const REMOVE_COMMAND_ONCE: &str = "[ -e removed ] || rm node_modules/.bin/ws-tool; touch removed";
 const LOSE_EXECUTE_BIT: &str = "chmod 644 ws/cli.js";
 
 fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> PathBuf {
@@ -21,16 +22,20 @@ fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> PathBuf {
 }
 
 fn project_npm_resolves_every_time() -> Files {
+    project_that_resolves(["ws", "keep", "changer"])
+}
+
+fn project_that_resolves([workspace, needed, other]: [&str; 3]) -> Files {
     let root = json!({
         "name": "resolves",
         "version": "1.0.0",
         "workspaces": ["ws"],
-        "dependencies": { "keep": "^1.0.0", "changer": "^1.0.0" },
+        "dependencies": { needed: "^1.0.0", other: "^1.0.0" },
     });
     let workspace = json!({
-        "name": "ws",
+        "name": workspace,
         "version": "1.0.0",
-        "peerDependencies": { "keep": "^01.0.0" },
+        "peerDependencies": { needed: "^01.0.0" },
         "bin": { "ws-tool": "cli.js" },
     });
     vec![
@@ -46,7 +51,8 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
         return;
     }
     let h = Harness::new();
-    let files = project_npm_resolves_every_time();
+    let unscoped = project_npm_resolves_every_time();
+    let scoped = project_that_resolves(["@my/ws", "@scope/extra", "@gone/pkg"]);
     for (case, before, after_a_run, runs) in [
         ("nothing-changed", "", "", 1),
         (
@@ -65,13 +71,20 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
             "",
             2,
         ),
+        ("scoped-nothing-changed", "", "", 1),
+        ("scoped-command-removed-since", "", REMOVE_COMMAND_ONCE, 2),
     ] {
+        let files = if case.starts_with("scoped") {
+            &scoped
+        } else {
+            &unscoped
+        };
         let vanilla = h.dir(&format!("{case}-vanilla"));
         let hooked = h.dir(&format!("{case}-hooked"));
         let log = h.tmp.path().join(format!("{case}.log"));
         let mut outputs = Vec::new();
         for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
-            write_project(dir, &files);
+            write_project(dir, files);
             h.npm(dir, hook, &["install"]);
             let since = if hook { "" } else { after_a_run };
             let shell = Command::new("sh")
@@ -216,6 +229,7 @@ fn a_fast_path_install_never_fills_npms_compile_cache() {
             .npm_cmd(&dir, true)
             .env("TMPDIR", &temp)
             .env_remove("NODE_COMPILE_CACHE")
+            .env_remove("NODE_DISABLE_COMPILE_CACHE")
             .arg("install")
             .output()
             .unwrap();

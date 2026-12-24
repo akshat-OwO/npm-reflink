@@ -20,7 +20,7 @@ use crate::{
         preflight::post_resolve_noop_declines,
         result::{FastPathResult, FastPathStatus},
     },
-    hidden_lockfile::{HIDDEN_LOCKFILE_REL, noop_tree_state},
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, noop_tree_state, split_nm_dir_and_entry},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,19 +73,21 @@ impl NpmSkips {
 }
 
 fn package_folders(cwd: &Path, plan: &Plan) -> Option<BTreeMap<String, FileStamp>> {
+    let mut folders = BTreeSet::new();
+    let mut commands = BTreeSet::new();
+    for node in &plan.nodes {
+        let (modules, _) = split_nm_dir_and_entry(&node.path)?;
+        folders.insert(modules);
+        folders.insert(node.path.rsplit_once('/')?.0);
+        commands.insert(format!("{modules}/.bin"));
+    }
     let mut stamps = BTreeMap::new();
-    let parents = plan
-        .nodes
-        .iter()
-        .filter_map(|node| Path::new(&node.path).parent());
-    for folder in parents.collect::<BTreeSet<_>>() {
-        stamps.insert(
-            folder.to_str()?.to_owned(),
-            FileStamp::of(&cwd.join(folder))?,
-        );
-        let commands = folder.join(".bin");
-        if let Some(stamp) = FileStamp::of(&cwd.join(&commands)) {
-            stamps.insert(commands.to_str()?.to_owned(), stamp);
+    for folder in folders {
+        stamps.insert(folder.to_owned(), FileStamp::of(&cwd.join(folder))?);
+    }
+    for folder in commands {
+        if let Some(stamp) = FileStamp::of(&cwd.join(&folder)) {
+            stamps.insert(folder, stamp);
         }
     }
     Some(stamps)
