@@ -133,19 +133,17 @@ impl<'a> EdgeNames<'a> {
     }
 
     fn sort_as_in_linked_folder(&self, folder: &str, names: &mut [&str]) {
-        let Some(path) = self.cwd.map(|cwd| cwd.join(folder).join("package.json")) else {
-            return;
-        };
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some((path, raw)) = self.cwd.and_then(|cwd| read_local_manifest(cwd, folder)) else {
             return;
         };
         let Ok(manifest) = Manifest::parse_with_path(&raw, &path) else {
             return;
         };
-        let written: Vec<&str> =
+        let written: BTreeMap<&str, usize> =
             DeclaredDependencies::of_manifest(&manifest, self.legacy_peer_deps)
                 .in_edge_order()
+                .zip(0..)
                 .collect();
-        names.sort_by_key(|name| written.iter().position(|other| other == name));
+        names.sort_by_key(|name| written.get(name));
     }
 }

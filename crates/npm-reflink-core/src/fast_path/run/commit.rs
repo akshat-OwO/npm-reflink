@@ -232,10 +232,14 @@ pub(super) fn finish(
     let counted = plan.nodes.iter().filter(|node| match node.kind {
         PlannedNodeKind::Bundled { .. } => false,
         PlannedNodeKind::Link { .. } => !plan.is_linked(),
-        _ => !plan.unlisted.contains(&node.path),
+        _ => {
+            !plan.unlisted.contains(&node.path)
+                && !plan.unpack_skips.missing_bundlers.contains(&node.path)
+        }
     });
     let diff = opts.post_resolve().then(|| ResultDiff {
         added: counted.clone().map(|node| node.path.clone()).collect(),
+        uncounted: plan.unpack_skips.missing_bundlers.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
         ..ResultDiff::default()
     });

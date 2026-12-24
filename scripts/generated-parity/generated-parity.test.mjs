@@ -457,25 +457,6 @@ test('skips a deprecation warning on npm 10 only below a skipped package', () =>
   assert.deepEqual(shared[0], [], 'an installed package needs it too');
 });
 
-test('skips a package missing from a bundle only when it has a bundle itself', () => {
-  const at = 'node_modules/a/node_modules/c';
-  const run = (inBundle, added, { own = ['d'] } = {}) => ({
-    packages: { 'node_modules/a': { version: '1.0.0', bundleDependencies: ['b'] }, [at]: { inBundle: true, bundleDependencies: own } },
-    hidden: JSON.stringify({ packages: { [at]: { inBundle } } }),
-    stdout: `\nadded ${added} packages in 2s\n`,
-  });
-  const rule = ['package missing from a bundle, with a bundle of its own'];
-  const inTarball = (...names) => ({ a: { '1.0.0': { $bundled: Object.fromEntries(names.map((name) => [name, '1.0.0'])) } } });
-  const resolved = { status: 'done-after-resolve', run: ['install'], packages: inTarball('b') };
-  assert.deepEqual(known(run(true, 2), run(undefined, 3), resolved), [rule, 0, true]);
-  assert.equal(known(run(true, 2), run(undefined, 4), resolved)[1], 2, 'two more than npm');
-  assert.deepEqual(known(run(true, 2), run(undefined, 3), { packages: inTarball('b') })[0], [], 'npm did not resolve it');
-  assert.deepEqual(known(run(true, 2, { own: null }), run(undefined, 3, { own: null }), resolved)[0], [], 'it has no bundle');
-  const shipped = { ...resolved, packages: inTarball('b', 'c', 'd') };
-  assert.deepEqual(known(run(true, 2), run(undefined, 2), shipped).slice(0, 2), [[], 1], 'the tarball has it');
-  assert.deepEqual(known(run(true, 2), run(undefined, 3), shipped)[0], [], 'the tarball has it, with another count');
-});
-
 test('skips the bundled package that `--omit` deletes, and no other', () => {
   const at = 'node_modules/a/node_modules/b';
   const entry = { version: '1.0.0', extraneous: true, inBundle: true };

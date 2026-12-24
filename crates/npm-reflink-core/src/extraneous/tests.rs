@@ -221,6 +221,11 @@ fn raw_top_entry_check_defers_every_slot_the_full_check_rewrites() {
     }
 }
 
+const V3: SavedHeader = SavedHeader {
+    version: 3,
+    lists_legacy: false,
+};
+
 fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
     let lock = Lockfile::parse(raw).unwrap();
     let pruned: BTreeSet<&str> = locs.iter().copied().collect();
@@ -232,7 +237,7 @@ fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
         &BTreeMap::new(),
         lock.packages.as_ref().unwrap(),
         &format,
-        format.matches_text(raw),
+        (!format.matches_text(raw)).then_some(V3),
     )
 }
 
@@ -311,7 +316,7 @@ fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
         &BTreeMap::new(),
         lock.packages.as_ref().unwrap(),
         &sp2,
-        sp2.matches_text(raw),
+        (!sp2.matches_text(raw)).then_some(V3),
     )
     .unwrap();
     let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";

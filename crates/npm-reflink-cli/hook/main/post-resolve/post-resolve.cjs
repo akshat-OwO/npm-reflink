@@ -203,9 +203,8 @@ function postResolveLocation(node) {
 
 function postResolvePlaced(result) {
   const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
-  return new Set(
-    ['added', 'changed'].flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])),
-  );
+  const keys = ['added', 'uncounted', 'changed'];
+  return new Set(keys.flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])));
 }
 
 function postResolveMarkGyp(result, tree) {
@@ -352,7 +351,7 @@ function handOffQuickAudit(AuditReport, tree, audit) {
 function postResolveNormalizeBins(result, tree, normalize) {
   const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
   let changed = false;
-  for (const key of ['added', 'changed']) {
+  for (const key of ['added', 'uncounted', 'changed']) {
     const locations = Array.isArray(lists[key]) ? lists[key] : [];
     for (const location of locations) {
       const node = typeof location === 'string' ? tree.inventory.get(location) : null;

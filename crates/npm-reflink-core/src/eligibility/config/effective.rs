@@ -33,6 +33,7 @@ pub(in crate::eligibility) struct EffectiveConfig {
     pub(in crate::eligibility) npm_major: Option<u32>,
     pub(in crate::eligibility) save: Option<bool>,
     pub(in crate::eligibility) lockfile_version: Option<String>,
+    pub(in crate::eligibility) refused_lockfile_version: Option<String>,
     pub(in crate::eligibility) config_warnings: Vec<ConfigWarning>,
 }
 
@@ -415,6 +416,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         npm_major: config.npm_major,
         save,
         lockfile_version,
+        refused_lockfile_version: refused_lockfile_version(&layers),
         config_warnings,
     })
 }
