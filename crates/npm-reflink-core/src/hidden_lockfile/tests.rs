@@ -1,5 +1,8 @@
 use std::{cmp::Ordering, collections::BTreeMap, fs, time::SystemTime};
 
+#[cfg(unix)]
+use serde_json::json;
+
 use super::{rewrite::REPLACE_TMP_SEQ, *};
 #[cfg(unix)]
 use crate::eligibility::{Eligibility, NpmConfig, Platform};
@@ -113,6 +116,176 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
     std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
     settle();
     assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+}
+
+#[cfg(unix)]
+struct ListedSkip {
+    label: &'static str,
+    npm: &'static str,
+    args: &'static [&'static str],
+    os: &'static str,
+    tool_installed: bool,
+    listed: serde_json::Value,
+    folder: Option<&'static str>,
+    up_to_date: bool,
+}
+
+#[cfg(unix)]
+#[test]
+fn noop_check_accepts_the_skipped_packages_npm_lists() {
+    let entry = |name: &str, fields: serde_json::Value| {
+        let mut entry = json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": format!("sha512-{}==", "A".repeat(86)),
+        });
+        let fields = fields.as_object().unwrap().clone();
+        entry.as_object_mut().unwrap().extend(fields);
+        entry
+    };
+    let tool = entry(
+        "tool",
+        json!({"optionalDependencies": {"tool-win32": "1.0.0", "tool-aix": "1.0.0"}}),
+    );
+    let skipped = json!({
+        "node_modules/tool-aix": entry("tool-aix", json!({"optional": true, "os": ["aix"]})),
+        "node_modules/tool-win32": entry(
+            "tool-win32",
+            json!({"optional": true, "os": ["win32"], "bin": {"tool-win32": "tool.exe"}}),
+        ),
+    });
+    let mut inert = skipped.clone();
+    for entry in inert.as_object_mut().unwrap().values_mut() {
+        entry["ideallyInert"] = json!(true);
+    }
+    let mut one_unmarked = inert.clone();
+    one_unmarked["node_modules/tool-aix"] = skipped["node_modules/tool-aix"].clone();
+    let mut one_unlisted = inert.clone();
+    one_unlisted
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/tool-aix");
+    let mut one_older = inert.clone();
+    one_older["node_modules/tool-aix"]["version"] = json!("0.9.0");
+
+    let listed = |label, npm, up_to_date| ListedSkip {
+        label,
+        npm,
+        args: &[],
+        os: "linux",
+        tool_installed: true,
+        listed: inert.clone(),
+        folder: None,
+        up_to_date,
+    };
+    for case in [
+        listed("npm keeps the entries", "11.3.0", true),
+        listed("npm keeps the entries", "11.6.1", true),
+        listed("npm drops the entries", "11.2.0", false),
+        listed("npm drops the entries", "11.6.2", false),
+        ListedSkip {
+            tool_installed: false,
+            ..listed("nothing is installed", "11.6.1", true)
+        },
+        ListedSkip {
+            listed: one_unmarked,
+            ..listed("npm rereads the tree", "11.6.1", false)
+        },
+        ListedSkip {
+            listed: one_unlisted,
+            ..listed("npm adds an entry", "11.6.1", false)
+        },
+        ListedSkip {
+            listed: one_older,
+            ..listed("another version is locked", "11.6.1", false)
+        },
+        ListedSkip {
+            folder: Some("tool-aix"),
+            ..listed("one is on disk", "11.6.1", false)
+        },
+        ListedSkip {
+            args: &["--omit=optional"],
+            ..listed("npm omits them now", "11.6.1", false)
+        },
+        ListedSkip {
+            os: "win32",
+            ..listed("one fits this machine", "11.6.1", false)
+        },
+    ] {
+        let label = format!("npm {}: {}", case.npm, case.label);
+        let mut packages = skipped.clone();
+        let root = if case.tool_installed {
+            packages["node_modules/tool"] = tool.clone();
+            json!({"name": "demo", "version": "1.0.0", "dependencies": {"tool": "1.0.0"}})
+        } else {
+            let optional = &tool["optionalDependencies"];
+            json!({"name": "demo", "version": "1.0.0", "optionalDependencies": optional})
+        };
+        packages[""] = root.clone();
+        let mut lockfile = json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages,
+        });
+        let lock_raw = lockfile.to_string();
+        let lock = Lockfile::parse(&lock_raw).unwrap();
+        let root_raw = root.to_string();
+        let manifests = ProjectManifests {
+            raw_text: BTreeMap::new(),
+            root_format: Default::default(),
+            root: crate::lockfile::Manifest::parse(&root_raw)
+                .unwrap()
+                .into_owned(),
+            workspaces: BTreeMap::new(),
+        };
+        let config = NpmConfig::new(Platform::new(case.os, "x64", None::<String>))
+            .with_npm_version(case.npm);
+        let Eligibility::Eligible(plan) =
+            Eligibility::evaluate("install", case.args, &config, &lock, &manifests)
+        else {
+            panic!("{label}: expected eligible");
+        };
+
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
+        let nm = tmp.path().join("node_modules");
+        fs::create_dir_all(nm.join(".bin")).unwrap();
+        fs::write(nm.join(".bin/tool-win32"), "").unwrap();
+        for folder in case
+            .folder
+            .into_iter()
+            .chain(case.tool_installed.then_some("tool"))
+        {
+            fs::create_dir(nm.join(folder)).unwrap();
+        }
+        let hidden = lockfile["packages"].as_object_mut().unwrap();
+        hidden.retain(|loc, _| loc == "node_modules/tool");
+        hidden.extend(case.listed.as_object().unwrap().clone());
+        let hidden_path = nm.join(HIDDEN_LOCKFILE_NAME);
+        fs::write(&hidden_path, lockfile.to_string()).unwrap();
+        assert_eq!(
+            is_tree_up_to_date(tmp.path(), &plan, &manifests),
+            case.up_to_date,
+            "{label}"
+        );
+        if case.up_to_date {
+            let formatted = format_hidden_lockfile(&lock_raw, &plan, &manifests).unwrap();
+            let kept =
+                keep_listed_skips(&formatted, &lockfile.to_string(), &plan, &manifests).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&kept).unwrap()["packages"],
+                lockfile["packages"],
+                "{label}"
+            );
+            fs::remove_file(nm.join(".bin/tool-win32")).unwrap();
+            fs::write(&hidden_path, lockfile.to_string()).unwrap();
+            assert!(
+                !is_tree_up_to_date(tmp.path(), &plan, &manifests),
+                "{label}, but its command is missing, so npm changes it"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

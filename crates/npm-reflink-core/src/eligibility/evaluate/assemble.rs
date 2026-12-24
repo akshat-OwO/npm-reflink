@@ -225,6 +225,15 @@ pub(super) fn assemble(
         skipped_bundlers,
         left_out_in_tree,
         inert: inert.iter().map(|loc| (*loc).to_owned()).collect(),
+        listed_skips: if config.marks_skipped_packages() {
+            inert
+                .iter()
+                .filter(|loc| !omission.contains(loc))
+                .map(|loc| (*loc).to_owned())
+                .collect()
+        } else {
+            BTreeSet::new()
+        },
         unpack_skips,
         deprecations,
         funding,

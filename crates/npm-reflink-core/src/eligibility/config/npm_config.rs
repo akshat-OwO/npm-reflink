@@ -338,6 +338,11 @@ impl NpmConfig {
         self.version().is_none_or(|version| version >= (11, 3, 0))
     }
 
+    pub(crate) fn marks_skipped_packages(&self) -> bool {
+        self.version()
+            .is_some_and(|version| ((11, 3, 0)..(11, 6, 2)).contains(&version))
+    }
+
     pub(crate) fn records_libc(&self) -> bool {
         match self.npm_major {
             Some(major) if major != 11 => major > 11,

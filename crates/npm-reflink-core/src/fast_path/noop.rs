@@ -28,7 +28,7 @@ use crate::{
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, NoopTree,
         en_locale_cmp, format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
-        noop_tree_state, rewrite_hidden_lockfile_format,
+        keep_listed_skips, noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -321,13 +321,18 @@ fn hidden_lockfile_save(
     if text_current {
         return Ok(unchanged);
     }
-    let expected = format_hidden_lockfile_with_mode(
+    let mut expected = format_hidden_lockfile_with_mode(
         lockfile_raw,
         plan,
         manifests,
         HiddenBinMode::PreserveRaw,
     )?;
     let current = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
+    if tree.lists_skips
+        && let Some(current) = &current
+    {
+        expected = keep_listed_skips(&expected, current, plan, manifests)?;
+    }
     Ok(if current.as_deref() == Some(expected.as_str()) {
         unchanged
     } else {

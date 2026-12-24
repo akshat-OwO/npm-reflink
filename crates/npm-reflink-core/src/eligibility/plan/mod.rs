@@ -114,6 +114,8 @@ pub struct Plan {
     #[serde(skip)]
     pub inert: BTreeSet<String>,
     #[serde(skip)]
+    pub listed_skips: BTreeSet<String>,
+    #[serde(skip)]
     pub(crate) unpack_skips: UnpackSkips,
     #[serde(skip)]
     pub deprecations: BTreeMap<String, crate::fast_path::Deprecation>,

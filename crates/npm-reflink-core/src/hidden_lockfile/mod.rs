@@ -17,6 +17,7 @@ use thiserror::Error;
 pub(crate) use self::{
     format::format_hidden_lockfile_with_mode,
     noop_check::{HiddenEntries, NoopTree, noop_tree_state},
+    rewrite::keep_listed_skips,
     stringify::{en_locale_cmp, stringify_nice, stringify_nice_nested, sw_entry_cmp, sw_key_cmp},
 };
 pub use self::{

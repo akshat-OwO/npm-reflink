@@ -82,7 +82,7 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
     }
 }
 
-pub(super) fn is_unchanged_left_out(
+pub(crate) fn is_unchanged_left_out(
     cwd: &Path,
     loc: &str,
     entry: &LockfilePackage<'_>,

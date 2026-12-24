@@ -51,6 +51,32 @@ pub fn rewrite_hidden_lockfile_format(
     Ok(HiddenLockfileRewrite::Rewritten)
 }
 
+pub(crate) fn keep_listed_skips(
+    formatted: &str,
+    current: &str,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> Result<String, HiddenLockfileError> {
+    let parse = |text: &str| {
+        serde_json::from_str::<Value>(text)
+            .map_err(|source| HiddenLockfileError::ParseSource { source })
+    };
+    let mut kept = parse(formatted)?;
+    let current = parse(current)?;
+    if let Some(packages) = kept.get_mut("packages").and_then(Value::as_object_mut) {
+        for loc in &plan.listed_skips {
+            if let Some(entry) = current["packages"].get(loc) {
+                packages.insert(loc.clone(), entry.clone());
+            }
+        }
+    }
+    stringify_nice(
+        &kept,
+        SW_KEY_ORDER,
+        &hidden_lockfile_format(plan, manifests),
+    )
+}
+
 pub(super) static REPLACE_TMP_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 

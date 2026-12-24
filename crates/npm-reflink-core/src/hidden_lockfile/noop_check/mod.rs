@@ -31,6 +31,7 @@ pub(crate) enum HiddenEntries {
 pub(crate) struct NoopTree {
     pub(crate) entries: HiddenEntries,
     pub(crate) installed_bundles_differ: bool,
+    pub(crate) lists_skips: bool,
     pub(crate) reread_at: Option<SystemTime>,
 }
 
@@ -54,6 +55,7 @@ pub(crate) fn noop_tree_state(
     let mut tree = NoopTree {
         entries: HiddenEntries::Current,
         installed_bundles_differ: false,
+        lists_skips: false,
         reread_at: None,
     };
     let up_to_date = match plan.linked.as_ref() {

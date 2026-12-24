@@ -86,6 +86,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         skipped_bundlers: Default::default(),
         left_out_in_tree: Default::default(),
         inert: Default::default(),
+        listed_skips: Default::default(),
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
