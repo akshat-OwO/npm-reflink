@@ -22,6 +22,7 @@ for (let bits = 0; bits < 2 ** FLAGS.length; bits++) {
   const flags = Object.fromEntries(FLAGS.map((flag, i) => [flag, Boolean(bits & (1 << i))]));
   states.push(flags, { ...flags, ...tarball });
 }
+const outside = { children: new Map(), edgesOut: new Map() };
 const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlags, calcDepFlags }) => {
   const inner = {
     ...{ resolved: null, integrity: null, ...before },
@@ -33,12 +34,18 @@ const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlag
     package: { version: '1.0.0' },
     inBundle: true,
     children: new Map(),
+    edgesOut: new Map(),
   };
-  const bundler = { location: 'node_modules/bundler', children: new Map([['inner', inner]]) };
+  const bundler = {
+    location: 'node_modules/bundler',
+    children: new Map([['inner', inner]]),
+    edgesOut: new Map(),
+  };
   const written = () => JSON.stringify(Shrinkwrap.metaFromNode(inner, '/p'));
   const was = written();
   const reported = postResolveReadBundles({
     bundlers: [bundler],
+    nodes: [bundler, inner, outside],
     result: { diff: { added: placed, changed: [] }, bundleFlags },
     installed,
     isOnDisk: () => isOnDisk,
@@ -71,6 +78,13 @@ const skipped = { dev: true, optional: true };
 const { reported, inner } = read(skipped, { installed: { [LOCATION]: skipped } });
 assert.deepEqual([reported, inner.devOptional], [false, true]);
 
+const marksPeer = read({}, {
+  placed: ['node_modules/bundler'],
+  isOnDisk: false,
+  calcDepFlags: () => { outside.peer = true; },
+});
+assert.equal(marksPeer.reported, true, 'npm marks a package that only the bundle needs as a peer');
+
 const [bundler, { resolved }] = ['node_modules/bundler', tarball];
 const locked = { ...tarball, optional: true, devOptional: true };
 for (const [what, options, expected] of [
@@ -86,6 +100,62 @@ for (const [what, options, expected] of [
 }
 "#;
 
+    run_with_npm_dir(SCRIPT);
+}
+
+#[test]
+fn a_bundled_package_npm_fetched_again_is_saved_as_installed() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { postResolveFetchedBundled, postResolveUseInstalledManifests } = require(process.argv[1]);
+const arborist = path.dirname(
+  require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] }),
+);
+const Node = require(path.join(arborist, 'lib', 'node.js'));
+const Shrinkwrap = require(path.join(arborist, 'lib', 'shrinkwrap.js'));
+
+const at = (name) => `node_modules/bundler/node_modules/${name}`;
+const packed = { version: '1.0.0', inBundle: true, dependencies: { kept: '^1.0.0' } };
+const fromRegistry = {
+  ...{ name: 'fetched', version: '1.0.0', dependencies: { kept: '^1.0.0' } },
+  ...{ _from: 'fetched@latest', _integrity: 'sha512-AAAA', deprecated: 'fetched is old' },
+};
+const load = () => {
+  const root = new Node({ path: '/p', pkg: { dependencies: { bundler: '1.0.0' } } });
+  const pkg = {
+    ...{ name: 'bundler', version: '1.0.0' },
+    ...{ dependencies: { fetched: '*' }, bundleDependencies: ['fetched'] },
+  };
+  const bundler = new Node({ parent: root, name: 'bundler', pkg });
+  const fetched = new Node({ parent: bundler, name: 'fetched', pkg: fromRegistry });
+  fetched.integrity = null;
+  const kept = new Node({ parent: bundler, name: 'kept', pkg: { name: 'kept', version: '1.0.0' } });
+  return { bundler, fetched, kept };
+};
+const found = ({ bundler }, added = []) =>
+  postResolveFetchedBundled([bundler], { diff: { added, changed: [] } });
+
+const tree = load();
+assert.deepEqual(found(tree), [tree.fetched]);
+assert.deepEqual(found(tree, ['node_modules/bundler']), [tree.fetched], 'its bundler is unpacked');
+assert.deepEqual(found(tree, [at('fetched')]), [], 'it was downloaded on its own');
+
+for (const installed of [null, {}, { [at('fetched')]: { link: true, resolved: 'x' } }]) {
+  assert.equal(postResolveUseInstalledManifests([tree.fetched], installed), false);
+  assert.equal(tree.fetched.package, fromRegistry);
+}
+assert.equal(postResolveUseInstalledManifests([tree.fetched], { [at('fetched')]: packed }), true);
+const { version, dependencies, ...others } = Shrinkwrap.metaFromNode(tree.fetched, '/p');
+assert.deepEqual([version, dependencies], [packed.version, packed.dependencies]);
+assert.deepEqual(['integrity', 'deprecated', 'name'].filter((key) => key in others), []);
+assert.equal(tree.fetched.edgesOut.get('kept').to, tree.kept);
+"#;
+
+    run_with_npm_dir(SCRIPT);
+}
+
+fn run_with_npm_dir(script: &str) {
     if !assert_npm_available() {
         return;
     }
@@ -97,7 +167,7 @@ for (const [what, options, expected] of [
         return;
     };
     let out = Command::new("node")
-        .args(["-e", SCRIPT])
+        .args(["-e", script])
         .arg(hook_bundle_path())
         .arg(&npm_dir)
         .output()
