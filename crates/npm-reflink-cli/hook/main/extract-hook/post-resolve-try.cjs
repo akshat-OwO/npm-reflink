@@ -77,22 +77,18 @@ async function tryPostResolve(x, r, arb, options) {
       }
     }
     await Promise.all(lookups);
-    const downloads = [];
-    const pending = new Map();
-    for (const node of tree.inventory.values()) {
-      const sha512 = pickSha512(node.integrity);
-      if (sha512 && resolveDownloading.has(sha512)) {
-        if (fresh) {
-          pending.set(sha512, resolveInflight.get(sha512));
-        } else {
-          downloads.push(resolveInflight.get(sha512));
-        }
-      }
+    const downloadOf = (node) => resolveInflight.get(pickSha512(node.integrity));
+    const downloads = [...tree.inventory.values()].filter(downloading);
+    const awaited = fresh ? postResolveAwaitedFirst(downloads, arb.options) : downloads;
+    if (awaited.length > 0) {
+      debugLog(`post-resolve fast-path: waiting for ${awaited.length} downloads`);
+      await Promise.all(awaited.map(downloadOf));
     }
-    if (downloads.length > 0) {
-      debugLog(`post-resolve fast-path: waiting for ${downloads.length} downloads`);
-      await Promise.all(downloads);
-    }
+    const pending = new Map(
+      downloads
+        .filter(downloading)
+        .map((node) => [pickSha512(node.integrity), downloadOf(node)]),
+    );
 
     let format = tree.package[Symbol.for('indent')];
     if (format === undefined) {
@@ -207,7 +203,6 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
-  const flagsChanged = postResolveFlagsOutsideBundles(result, tree);
   const bundlesPruned = postResolveDropBelowBundled({
     belowBundled,
     installed,
@@ -221,31 +216,45 @@ async function tryPostResolve(x, r, arb, options) {
       fetchedBundled,
       cleanHiddenLockfilePackages(await readHiddenLockfile(fs, path, arb.path), arb.path, path),
     );
-  const bundlesRead =
-    bundlers.loaded.length > 0 &&
+  const calcDepFlags = (...args) =>
+    require(path.join(arboristLib, 'calc-dep-flags.js'))(...args);
+  const readBundles = (loaded) =>
     postResolveReadBundles({
-      bundlers: bundlers.loaded,
+      bundlers: loaded,
       nodes: tree.inventory.values(),
       result,
       installed,
       isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
-      calcDepFlags: require(path.join(arboristLib, 'calc-dep-flags.js')),
+      calcDepFlags,
     });
+  const placed = postResolvePlaced(result);
+  const isPlaced = (bundler) => placed.has(postResolveLocation(bundler));
+  const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
+  const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
+  const skippedLoaded = await postResolveLoadSkippedBundles({
+    arb,
+    tree,
+    skipped: skippedBundlers,
+    calcDepFlags,
+  });
+  const placedRead = readBundles(bundlers.loaded.filter(isPlaced));
   let bundlesLoaded = 0;
   if (bundlers.unloaded.length > 0) {
     bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
-    postResolveDropShadowed(bundlers.unloaded, result);
-    if (AuditReport) {
-      audit = AuditReport.load(tree, { ...arb.options });
-    }
+  }
+  const shadowsChanged = postResolveDropShadowed(bundlers, skippedBundlers, result);
+  if (AuditReport && (bundlers.unloaded.length > 0 || skippedLoaded || shadowsChanged)) {
+    audit = AuditReport.load(tree, { ...arb.options });
   }
   const treeChanged =
     binsChanged ||
     gypMarked ||
-    flagsChanged ||
     bundlesPruned ||
     manifestsReplaced ||
-    bundlesRead ||
+    skippedLoaded ||
+    shadowsChanged ||
+    keptRead ||
+    placedRead ||
     bundlesLoaded > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'

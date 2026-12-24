@@ -314,18 +314,6 @@ const CASES = [
     steps: [step('install', { remove: 'package-lock.json' })],
   },
   {
-    // npm skips `a`, and with it `b`. npm's package-lock.json has the `c` that `b` bundles.
-    known: 288,
-    npm: [10],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } },
-      b: { '1.0.0': { bundleDependencies: ['c'], $bundled: { c: '1.0.0' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({}) },
-    steps: [step('install', set('optionalDependencies', 'a', '1.0.0'))],
-  },
-  {
     // npm says that the bundled `d` is deprecated. `b` needs a newer `c` than the one in the bundle.
     known: 'deprecated package in a bundle',
     npm: [11, 12],

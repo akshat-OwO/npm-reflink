@@ -315,6 +315,17 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
     });
     let link_to_bundler = serde_json::json!({ "resolved": "node_modules/bundler", "link": true });
 
+    let needs_fork = serde_json::json!({ "optionalDependencies": { "fork": "1.0.0" } });
+    let mut listed_needs_fork = plain_copy.clone();
+    listed_needs_fork["optionalDependencies"] = needs_fork["optionalDependencies"].clone();
+    let listed_fork = serde_json::json!({
+        "version": "1.0.0",
+        "resolved": "https://registry.npmjs.org/fork/-/fork-1.0.0.tgz",
+        "integrity": format!("sha512-{}==", "A".repeat(86)),
+        "inBundle": true,
+        "optional": true,
+    });
+
     let cases = [
         (
             "the tarball has the copy",
@@ -527,6 +538,22 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             Err("optionalDependencies"),
         ),
         (
+            "the tarball replaces a listed copy from the registry",
+            vec![
+                (
+                    "bundler",
+                    &bundler,
+                    vec![("copy", &needs_fork), ("fork", &needs_bundler)],
+                ),
+                ("elsewhere", &nowhere_needs_bundler, vec![]),
+            ],
+            vec![
+                ("node_modules/bundler/node_modules/copy", &listed_needs_fork),
+                ("node_modules/bundler/node_modules/fork", &listed_fork),
+            ],
+            Err("optionalDependencies"),
+        ),
+        (
             "a skipped package beside the copy links back to the bundler",
             vec![
                 ("bundler", &bundler_beside_nowhere, vec![("copy", &plain)]),
@@ -598,7 +625,11 @@ fn npm_10_skips_packages_after_reading_the_bundles() {
             let needed_by_listed = listed
                 .iter()
                 .any(|(_, entry)| entry["dependencies"].get(name).is_some());
-            if needed_by_listed || *folder != name {
+            let is_bundler_of_another = name == "bundler"
+                && packages
+                    .iter()
+                    .any(|(_, fields, _)| fields["dependencies"].get(name).is_some());
+            if needed_by_listed || is_bundler_of_another || *folder != name {
                 continue;
             }
             let field = if is_required {

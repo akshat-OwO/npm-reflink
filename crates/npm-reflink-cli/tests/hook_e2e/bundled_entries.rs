@@ -154,3 +154,36 @@ assert.equal(tree.fetched.edgesOut.get('kept').to, tree.kept);
 
     run_with_npm_dir(SCRIPT);
 }
+
+#[test]
+fn a_bundle_behind_a_registry_mirror_is_downloaded_before_the_install_starts() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { postResolveAwaitedFirst } = require(process.argv[1]);
+
+const registry = 'https://mirror.example/';
+const at = (host, name, fields = {}) =>
+  ({ name, resolved: `https://${host}/${name}/-/${name}-1.0.0.tgz`, package: {}, ...fields });
+const npmjs = 'registry.npmjs.org';
+const bundles = { package: { bundleDependencies: ['inner'] } };
+const bundler = at(npmjs, 'bundler', { optional: true, ...bundles });
+const shrunk = at(npmjs, 'shrunk', { optional: true, hasShrinkwrap: true });
+const required = at(npmjs, 'required', bundles);
+const plain = at(npmjs, 'plain', { optional: true });
+const mirrored = at('mirror.example', 'mirrored', { optional: true, ...bundles });
+const ordinary = at('mirror.example', 'ordinary');
+for (const [what, downloads, options, expected] of [
+  ['nothing downloads', [], { registry }, []],
+  ['only the bundle is missing', [bundler, shrunk], { registry }, [bundler, shrunk]],
+  ['the install follows the others', [ordinary, bundler, mirrored], { registry }, [bundler]],
+  ['npm needs a package it installs', [bundler, plain], { registry }, []],
+  ['npm needs a required bundler', [bundler, required], { registry }, []],
+  ['npm keeps the URL', [bundler], { registry, replaceRegistryHost: 'never' }, []],
+  ['no mirror', [bundler], { registry: `https://${npmjs}/` }, []],
+]) {
+  assert.deepEqual(postResolveAwaitedFirst(downloads, options), expected, what);
+}
+"#;
+
+    run_with_npm_dir(SCRIPT);
+}

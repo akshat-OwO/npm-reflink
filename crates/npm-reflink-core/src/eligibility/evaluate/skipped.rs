@@ -12,6 +12,7 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) known: Option<KnownSkips<'s>>,
     pub(super) effective: &'s EffectiveConfig,
     pub(super) kept_tree: Option<&'s Path>,
+    pub(super) writer: LockfileWriter<'a>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -42,6 +43,7 @@ pub(super) fn skipped_packages<'a>(
         known,
         effective,
         kept_tree,
+        writer,
     } = *inputs;
     let (known_skips, known_unsupported) = match known {
         Some(KnownSkips::ByNpm(skips) | KnownSkips::WhileUnpacking(skips)) => (Some(skips), None),
@@ -148,10 +150,14 @@ pub(super) fn skipped_packages<'a>(
             omission,
             effective,
             kept_tree,
+            writer,
         },
         &unsupported,
         lookup,
     );
+    if let Some(UnsavedChange { path, detail }) = skips.unsaved.take() {
+        sink.report(IneligibleReason::ManifestOutOfSync { path, detail })?;
+    }
     let nested: Vec<&str> = skipped
         .iter()
         .flat_map(|loc| packages_inside(packages, loc))
@@ -200,7 +206,7 @@ fn leaves_a_bundle(inputs: &SkipInputs<'_, '_>, skipped: &BTreeSet<&str>) -> boo
     })
 }
 
-pub(super) fn packages_inside<'a>(
+pub(in crate::eligibility) fn packages_inside<'a>(
     packages: &'a Packages<'a>,
     loc: &str,
 ) -> impl Iterator<Item = (&'a str, &'a LockfilePackage<'a>)> {
@@ -256,7 +262,7 @@ pub(super) fn forgets_skipped(
     config: &NpmConfig,
     inputs: &SkipInputs<'_, '_>,
     skipped: &BTreeSet<&str>,
-    skipped_bundlers: &BTreeSet<String>,
+    skipped_bundlers: &BTreeMap<String, SkippedBundler>,
 ) -> bool {
     if skipped.is_empty() {
         return false;
@@ -269,7 +275,7 @@ pub(super) fn forgets_skipped(
         let entry = inputs.packages.get(loc);
         !skipped.contains(loc) && entry.is_some_and(|entry| entry.in_bundle)
     };
-    let bundlers = skipped_bundlers.iter().map(|loc| (loc.as_str(), true));
+    let bundlers = skipped_bundlers.keys().map(|loc| (loc.as_str(), true));
     let mut queue: Vec<(&str, bool)> = skipped.iter().map(|loc| (*loc, false)).collect();
     queue.extend(bundlers);
     let mut seen: BTreeSet<(&str, bool)> = queue.iter().copied().collect();

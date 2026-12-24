@@ -14,6 +14,8 @@ pub(super) struct PlanContext<'a> {
     pub(super) bundles: BundleIndex<'a>,
     pub(super) inert: &'a BTreeSet<&'a str>,
     pub(super) missing_from_bundles: &'a BTreeSet<String>,
+    pub(super) shadowed: &'a BTreeSet<String>,
+    pub(super) unread_bundlers: &'a BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
@@ -275,8 +277,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         known: known.skips,
         effective: &effective,
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
+        writer: LockfileWriter::new(cmd, &effective, resolved_by_npm, all_packages),
     };
-    let (inert, unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
+    let (inert, mut unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
 
     let host_checks = HostChecks {
         platform,
@@ -306,6 +309,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bundles,
         inert: &inert,
         missing_from_bundles: &unpack_skips.missing_from_bundles,
+        shadowed: &unpack_skips.shadowed,
+        unread_bundlers: &unpack_skips.unread_bundlers,
         omission: &omission,
         manifests,
         cwd,
@@ -341,6 +346,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         bin_dir_step,
         ..
     } = builder;
+    let (read_for_lockfile, nodes) =
+        set_aside_skipped(nodes, &unpack_skips.unread_bundlers, &inert);
+    unpack_skips.read_for_lockfile = read_for_lockfile;
     let unpacks_first = std::cell::OnceCell::new();
     let unpacks_before_omitting =
         || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
@@ -381,14 +389,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
     }
 
-    let mut by_depth: Vec<(usize, PlannedNode)> = nodes
-        .into_iter()
-        .map(|node| (node_modules_depth(&node.path), node))
-        .collect();
-    by_depth.sort_by(|(a_depth, a), (b_depth, b)| {
-        a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
-    });
-    let nodes: Vec<PlannedNode> = by_depth.into_iter().map(|(_, node)| node).collect();
+    let nodes = by_depth(nodes);
 
     let bins = classify_bins(
         sink,
@@ -398,18 +399,15 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &pruned_set,
         &orphaned_extraneous,
     )?;
-    let has_bundlers = !context.bundles.dep_bundler_of.is_empty()
-        || packages
-            .values()
-            .any(LockfilePackage::has_bundle_dependencies);
-    let loads_bundles = effective.install_strategy != InstallStrategy::Linked && has_bundlers;
-    let bundled = loads_bundles.then_some(&nodes[..]);
-    let forgets = loads_bundles && forgets_skipped(config, &skip_inputs, &inert, &skipped_bundlers);
-    let forgotten = forgets.then_some(&skipped_bundlers);
+    let skipped_bundles = &unpack_skips.skipped_after_unpacking;
+    let loads_bundles = effective.install_strategy != InstallStrategy::Linked
+        && (!skipped_bundles.is_empty() || context.bundles.has_bundlers(packages));
+    let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles));
+    let forgets = loads_bundles && forgets_skipped(config, &skip_inputs, &inert, skipped_bundles);
     let mut recomputed = RecomputedFields::new(
         recorded_packages,
         recomputed_flags,
-        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgotten),
+        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgets),
         config,
     )
     .without(&optional_peers);
@@ -476,10 +474,12 @@ mod rejected;
 pub(super) use rejected::HostChecks;
 
 mod skipped;
+pub(super) use skipped::packages_inside;
 use skipped::*;
 pub(crate) use skipped::{KnownPackages, KnownSkips};
 
 mod unpacking;
+pub use unpacking::SkippedBundler;
 use unpacking::*;
 pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
 

@@ -43,7 +43,7 @@ function dispatchFastPath(h) {
             );
             return;
           }
-          fallBackToNpm(outcome.fallback);
+          fallBackToNpm(outcome.fallback, outcome.postResolve);
           runNpm();
         });
       return {};

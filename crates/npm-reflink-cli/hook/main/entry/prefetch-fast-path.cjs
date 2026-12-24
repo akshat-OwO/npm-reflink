@@ -15,6 +15,7 @@ function attachPrefetchFastPath(h) {
     debug,
     runFastPath,
     reportReasons,
+    postResolveRun,
   } = h;
   const prefetchFastPath = async (first) => {
     if (!Array.isArray(first.prefetch) || first.prefetch.length === 0) {
@@ -139,7 +140,10 @@ function attachPrefetchFastPath(h) {
           continue;
         }
         reportReasons(res.result);
-        return { fallback: `status=${status} reason=${res.result.reason || 'unknown'}` };
+        return {
+          fallback: `status=${status} reason=${res.result.reason || 'unknown'}`,
+          postResolve: postResolveRun(res.result),
+        };
       }
     } finally {
       if (session) {
