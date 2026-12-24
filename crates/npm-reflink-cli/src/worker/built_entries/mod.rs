@@ -32,9 +32,12 @@ pub(super) fn build_extract(
             return error_response(id.clone(), &msg);
         }
     };
-    let dependencies = match parse_dependencies(request) {
-        Ok(dependencies) => dependencies,
-        Err(msg) => return error_response(id.clone(), &msg),
+    let (dependencies, kept_dependencies) = match (
+        parse_dependencies(request, "dependencies"),
+        parse_dependencies(request, "keptDependencies"),
+    ) {
+        (Ok(dependencies), Ok(kept_dependencies)) => (dependencies, kept_dependencies),
+        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
     };
     let tag = format!("{}-b{}", std::process::id(), id_tag(id));
     let Some(staging) = build_staging_path(&dest, &tag) else {
@@ -54,6 +57,7 @@ pub(super) fn build_extract(
         &BuildRestore {
             key: &prepared,
             dependencies: &dependencies,
+            kept_dependencies: &kept_dependencies,
             dest: &dest,
             staging: &staging,
             npm_umask,
@@ -84,12 +88,17 @@ pub(super) fn build_ingest(
             return error_response(id.clone(), &msg);
         }
     };
-    let (node_modules, dependencies) = match (
+    let (node_modules, dependencies, kept_dependencies) = match (
         parse_string_list(request, "nodeModules"),
-        parse_dependencies(request),
+        parse_dependencies(request, "dependencies"),
+        parse_dependencies(request, "keptDependencies"),
     ) {
-        (Ok(node_modules), Ok(dependencies)) => (node_modules, dependencies),
-        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+        (Ok(node_modules), Ok(dependencies), Ok(kept_dependencies)) => {
+            (node_modules, dependencies, kept_dependencies)
+        }
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
     };
     test_stall("reading-project");
     let project_is_read = || {
@@ -104,6 +113,7 @@ pub(super) fn build_ingest(
             src: &src,
             node_modules: &node_modules,
             dependencies: &dependencies,
+            kept_dependencies: &kept_dependencies,
             npm_umask,
         },
         &project_is_read,
@@ -126,11 +136,11 @@ fn parse_build_key(request: &Value) -> Result<PreparedBuildKey, String> {
     inputs.prepare().map_err(|e| e.to_string())
 }
 
-fn parse_dependencies(request: &Value) -> Result<Vec<InstalledDependency>, String> {
-    let list = match request.get("dependencies") {
+fn parse_dependencies(request: &Value, field: &str) -> Result<Vec<InstalledDependency>, String> {
+    let list = match request.get(field) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
-        Some(_) => return Err("`dependencies` must be a list".to_owned()),
+        Some(_) => return Err(format!("`{field}` must be a list")),
     };
     list.iter()
         .map(|dependency| {
@@ -138,6 +148,11 @@ fn parse_dependencies(request: &Value) -> Result<Vec<InstalledDependency>, Strin
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or("missing `name` of a dependency")?;
+            let kept = match dependency.get("kept") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(kept)) => *kept,
+                Some(_) => return Err("`kept` must be a boolean".to_owned()),
+            };
             Ok(InstalledDependency {
                 name: name.to_owned(),
                 dir: absolute_path(dependency, "dir")?,
@@ -151,6 +166,7 @@ fn parse_dependencies(request: &Value) -> Result<Vec<InstalledDependency>, Strin
                     .into_iter()
                     .map(Into::into)
                     .collect(),
+                kept,
             })
         })
         .collect()

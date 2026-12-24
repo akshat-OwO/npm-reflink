@@ -42,16 +42,16 @@ function tree(spec) {
   return nodes;
 }
 const run = { install: 'node build.js' };
-const ctx = (gate = () => true) => ({
+const ctx = (gate = () => true, extractedDirs = null) => ({
   fs, path, crypto, config: () => ({ cli: {} }), scriptGate: () => gate, normalizeBin: null,
-  toolchain: () => ({ npmVersion: '0.0.0' }),
+  toolchain: () => ({ npmVersion: '0.0.0' }), extractedDirs,
 });
 // `kept`: locations an earlier install left in place, so this `rebuild` doesn't build them.
-const plan = (nodes, { options = {}, trash = [], gate, kept = [] } = {}) => {
+const plan = (nodes, { options = {}, trash = [], gate, kept = [], extractedDirs = null } = {}) => {
   const arb = { options };
   arb[Symbol.for('trashList')] = new Set(trash.map((loc) => path.join(ROOT, loc)));
   const building = [...nodes.values()].filter((n) => !kept.includes(n.location));
-  return planExtractHookBuild(arb, building, ctx(gate)) || [];
+  return planExtractHookBuild(arb, building, ctx(gate, extractedDirs)) || [];
 };
 const digest = (spec, loc = 'node_modules/p', opts) => {
   const found = plan(tree(spec), opts).find((c) => c.location === loc);
@@ -106,6 +106,23 @@ const out = {
     'node_modules/b': { integrity: sri(7), deps: ['c'], bundleDependencies: ['c'], scripts: run },
     'node_modules/b/node_modules/c': { inBundle: true, scripts: run },
   })).map((c) => c.location),
+  keptDirect: plan(tree(base), {
+    kept: ['node_modules/d', 'node_modules/e'],
+    extractedDirs: new Set([path.join(ROOT, 'node_modules/p')]),
+  }).map((c) => ({
+    deps: c.dependencies.map((d) => ({ name: d.name, kept: Boolean(d.kept) })),
+    keptDeps: (c.keptDependencies || []).map((d) => ({ name: d.name, kept: Boolean(d.kept) })),
+  })),
+  freshDirect: plan(tree(base), {
+    extractedDirs: new Set([
+      path.join(ROOT, 'node_modules/p'),
+      path.join(ROOT, 'node_modules/d'),
+      path.join(ROOT, 'node_modules/e'),
+    ]),
+  }).map((c) => ({
+    deps: c.dependencies.map((d) => ({ name: d.name, kept: Boolean(d.kept) })),
+    hasKeptDeps: Boolean(c.keptDependencies),
+  })),
 };
 process.stdout.write(JSON.stringify(out));
 "#;
@@ -159,5 +176,19 @@ process.stdout.write(JSON.stringify(out));
         r["bundled"],
         json!(["node_modules/p"]),
         "a bundler and its bundled children are never candidates"
+    );
+    assert_eq!(
+        r["keptDirect"],
+        json!([{
+            "deps": [{ "name": "d", "kept": true }],
+            "keptDeps": [{ "name": "e", "kept": true }],
+        }])
+    );
+    assert_eq!(
+        r["freshDirect"],
+        json!([{
+            "deps": [{ "name": "d", "kept": false }],
+            "hasKeptDeps": false,
+        }])
     );
 }

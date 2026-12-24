@@ -317,7 +317,138 @@ fn a_dependency_bin_npm_fixed_counts_as_unchanged() {
         "#!/usr/bin/env node\n",
         0o755,
     );
-    assert_eq!(fixture.save(&built, true), "saved");
+    let mut request = fixture.request("build-ingest", &built, true);
+    request["dependencies"][0]["bins"] = json!(["NOTICE", "bin/cli"]);
+    let answer = super::build_ingest(&fixture.service, &request, &json!(1), &|_| Ok(()));
+    assert_eq!(answer["saved"], "saved", "{answer}");
+
+    let mut non_bin = fixture.request("build-ingest", &fixture.project("non-bin"), true);
+    write_file(
+        &fixture.dir.path().join("non-bin/node_modules/dep/bin/cli"),
+        "#!/usr/bin/env node\n",
+        0o755,
+    );
+    let answer = super::build_ingest(&fixture.service, &non_bin, &json!(2), &|_| Ok(()));
+    assert_eq!(answer["saved"], "skipped", "{answer}");
+    non_bin["dependencies"][0]["bins"] = json!(["NOTICE", "bin/cli"]);
+    let answer = super::build_ingest(&fixture.service, &non_bin, &json!(3), &|_| Ok(()));
+    assert_eq!(answer["saved"], "present", "{answer}");
+}
+
+#[test]
+fn edited_or_unchecked_kept_dependencies_miss_and_are_not_saved() {
+    let save_with = |fixture: &Fixture, req: &Value| {
+        super::build_ingest(&fixture.service, req, &json!(1), &|_| Ok(()))["saved"].clone()
+    };
+    let restore_with = |fixture: &Fixture, req: &Value| {
+        let answer = super::build_extract(&fixture.service, req, &json!(1), &|_| Ok(()));
+        assert_eq!(answer["ok"], true, "{answer}");
+        match answer["hit"].as_bool().unwrap() {
+            true => json!("hit"),
+            false => answer["reason"].clone(),
+        }
+    };
+
+    let fixture = Fixture::new(Layout::Hoisted);
+    let saved_project = fixture.project("saved");
+    assert_eq!(fixture.save(&saved_project, true), "saved");
+
+    type Edit = fn(&Project);
+    let edits: [(&str, Edit); 5] = [
+        ("same size", |p| {
+            write_file(&p.dependency.join("bin/tool"), "naitve tool", 0o755);
+        }),
+        ("one byte shorter", |p| {
+            write_file(&p.dependency.join("bin/tool"), "native too", 0o755);
+        }),
+        ("longer", |p| {
+            write_file(&p.dependency.join("bin/tool"), "native tool edited", 0o755);
+        }),
+        ("non-bin crlf stripped", |p| {
+            write_file(
+                &p.dependency.join("bin/cli"),
+                "#!/usr/bin/env node\n",
+                0o755,
+            );
+        }),
+        ("symlink replacement", |p| {
+            let target = p.dependency.join("bin/tool");
+            fs::remove_file(&target).unwrap();
+            symlink("cli", target).unwrap();
+        }),
+    ];
+    for (case, edit) in edits {
+        let project = fixture.project(case);
+        let mut req = fixture.request("build-extract", &project, true);
+        edit(&project);
+        req["dependencies"][0]["kept"] = json!(true);
+        assert_eq!(restore_with(&fixture, &req), "dependency-changed", "{case}");
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .dir
+                    .path()
+                    .join(case)
+                    .join("node_modules/pkg/bin/run")
+            )
+            .unwrap(),
+            "script",
+            "{case}"
+        );
+
+        let save_dir = format!("save-{case}");
+        let save_project = fixture.project(&save_dir);
+        edit(&save_project);
+        let save_req = fixture.request("build-ingest", &save_project, true);
+        assert_eq!(save_with(&fixture, &save_req), "skipped", "{case}");
+    }
+
+    let clean = fixture.project("clean-kept");
+    write_file(
+        &clean.dependency.join("bin/cli"),
+        "#!/usr/bin/env node\n",
+        0o755,
+    );
+    let mut clean_req = fixture.request("build-extract", &clean, true);
+    clean_req["dependencies"][0]["kept"] = json!(true);
+    clean_req["dependencies"][0]["bins"] = json!(["NOTICE", "bin/cli"]);
+    assert_eq!(restore_with(&fixture, &clean_req), "hit");
+
+    let missing_store = Fixture::new(Layout::HoistedWithoutStoreEntry);
+    let fresh = missing_store.project("fresh");
+    assert_eq!(missing_store.save(&fresh, true), "saved");
+    let mut kept_missing = missing_store.request("build-extract", &fresh, true);
+    kept_missing["dependencies"][0]["kept"] = json!(true);
+    assert_eq!(
+        restore_with(&missing_store, &kept_missing),
+        "dependency-changed"
+    );
+    let mut kept_missing_save = missing_store.request("build-ingest", &fresh, true);
+    kept_missing_save["dependencies"][0]["kept"] = json!(true);
+    assert_eq!(save_with(&missing_store, &kept_missing_save), "skipped");
+
+    let trans_fixture = Fixture::new(Layout::Hoisted);
+    let trans_dir = trans_fixture.dir.path().join("trans/node_modules/trans");
+    write_dependency(&trans_dir);
+    set_mode(&trans_dir.join("NOTICE"), 0o755);
+    let trans_base = trans_fixture.project("trans");
+    let mut trans_save = trans_fixture.request("build-ingest", &trans_base, true);
+    trans_save["keptDependencies"] = json!([{
+        "name": "trans",
+        "dir": trans_dir,
+        "integrity": sri(DEPENDENCY).to_sri(),
+        "bins": ["NOTICE"],
+        "kept": true,
+    }]);
+    assert_eq!(save_with(&trans_fixture, &trans_save), "saved");
+    write_file(&trans_dir.join("bin/tool"), "naitve tool", 0o755);
+    assert_eq!(save_with(&trans_fixture, &trans_save), "skipped");
+    let mut trans_restore = trans_fixture.request("build-extract", &trans_base, true);
+    trans_restore["keptDependencies"] = trans_save["keptDependencies"].clone();
+    assert_eq!(
+        restore_with(&trans_fixture, &trans_restore),
+        "dependency-changed"
+    );
 }
 
 #[test]

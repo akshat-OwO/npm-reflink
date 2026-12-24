@@ -2,6 +2,7 @@ use super::*;
 
 const LINK_RECORD: &str = ".npm-reflink-links.json";
 const CARRIAGE_RETURN_NPM_REMOVES: u64 = 1;
+const HASHBANG_PREFIX_LEN: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledDependency {
@@ -10,6 +11,7 @@ pub struct InstalledDependency {
     pub integrity: Integrity,
     pub bundle_path: PathBuf,
     pub linked_bins: BTreeSet<PathBuf>,
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,39 +50,87 @@ fn stays_inside(path: &Path) -> bool {
 pub(super) fn check_dependencies_unchanged(
     store: &Store,
     dependencies: &[InstalledDependency],
+    kept_dependencies: &[InstalledDependency],
 ) -> Result<(), String> {
-    for dependency in dependencies {
-        let Some(entry) = store.lookup(&dependency.integrity) else {
-            continue;
+    for dependency in dependencies.iter().chain(kept_dependencies) {
+        check_dependency_unchanged(store, dependency)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_kept_dependencies(
+    store: &Store,
+    dependencies: &[InstalledDependency],
+    kept_dependencies: &[InstalledDependency],
+) -> Result<(), String> {
+    for dependency in dependencies
+        .iter()
+        .chain(kept_dependencies)
+        .filter(|dependency| dependency.kept)
+    {
+        check_dependency_unchanged(store, dependency)?;
+    }
+    Ok(())
+}
+
+fn check_dependency_unchanged(
+    store: &Store,
+    dependency: &InstalledDependency,
+) -> Result<(), String> {
+    let Some(entry) = store.lookup(&dependency.integrity) else {
+        return if dependency.kept {
+            Err(format!(
+                "cannot check kept dependency {} without a Store Entry",
+                dependency.name
+            ))
+        } else {
+            Ok(())
         };
-        let published = list_files(&entry.path().join(&dependency.bundle_path))?;
-        let installed = list_files(&dependency.dir)?;
-        let unchanged = published.len() == installed.len()
-            && published
-                .iter()
-                .zip(&installed)
-                .all(|((published, from), (installed, meta))| {
-                    let removed = from.len().checked_sub(meta.len());
-                    published.as_os_str() == installed.as_os_str()
-                        && removed.is_some_and(|bytes| bytes <= CARRIAGE_RETURN_NPM_REMOVES)
-                });
-        if !unchanged {
+    };
+    let published_root = entry.path().join(&dependency.bundle_path);
+    let published = package_entries(&published_root)?;
+    let installed = package_entries(&dependency.dir)?;
+    if published.len() != installed.len() {
+        return Err(format!("the files of {} changed", dependency.name));
+    }
+    for ((pub_path, pub_entry), (inst_path, inst_entry)) in published.iter().zip(&installed) {
+        if pub_path.as_os_str() != inst_path.as_os_str() {
             return Err(format!("the files of {} changed", dependency.name));
         }
-        let changed_by_a_script =
-            published
-                .iter()
-                .zip(&installed)
-                .find(|((_, from), (path, meta))| {
-                    let made_executable_by_npm = dependency.linked_bins.contains(path);
-                    is_executable(meta) != (made_executable_by_npm || is_executable(from))
-                });
-        if let Some((_, (path, _))) = changed_by_a_script {
-            return Err(format!(
-                "`{}` of {} has another execute bit",
-                path.display(),
-                dependency.name
-            ));
+        match (pub_entry, inst_entry) {
+            (PackageEntry::Symlink(from), PackageEntry::Symlink(to)) if from == to => {}
+            (PackageEntry::File(from), PackageEntry::File(meta)) => {
+                let is_linked_bin = dependency.linked_bins.contains(inst_path);
+                if is_executable(meta) != (is_linked_bin || is_executable(from)) {
+                    return Err(format!(
+                        "`{}` of {} has another execute bit",
+                        inst_path.display(),
+                        dependency.name
+                    ));
+                }
+                let matches = if from.len() == meta.len() {
+                    shared_file_id(from).is_some_and(|id| Some(id) == shared_file_id(meta))
+                        || same_bytes(
+                            &published_root.join(pub_path),
+                            &dependency.dir.join(inst_path),
+                        )
+                        .unwrap_or(false)
+                } else if is_linked_bin
+                    && from.len().checked_sub(meta.len()) == Some(CARRIAGE_RETURN_NPM_REMOVES)
+                {
+                    is_dos2unix_hashbang(
+                        &published_root.join(pub_path),
+                        &dependency.dir.join(inst_path),
+                    )
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !matches {
+                    return Err(format!("the files of {} changed", dependency.name));
+                }
+            }
+            _ => return Err(format!("the files of {} changed", dependency.name)),
         }
     }
     Ok(())
@@ -213,9 +263,57 @@ pub(super) fn package_files(dir: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata
     Ok(files)
 }
 
+enum PackageEntry {
+    File(fs::Metadata),
+    Symlink(PathBuf),
+}
+
+fn package_entries(dir: &Path) -> Result<Vec<(PathBuf, PackageEntry)>, String> {
+    let mut entries = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let read = fs::read_dir(dir.join(&rel))
+            .map_err(|err| format!("cannot list `{}`: {err}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|err| format!("cannot list `{}`: {err}", dir.display()))?;
+            let name = entry.file_name();
+            if rel.as_os_str().is_empty() && name == "node_modules" {
+                continue;
+            }
+            let path = rel.join(name);
+            let file_type = entry
+                .file_type()
+                .map_err(|err| format!("cannot read `{}`: {err}", path.display()))?;
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file() {
+                let meta = entry
+                    .metadata()
+                    .map_err(|err| format!("cannot read `{}`: {err}", path.display()))?;
+                entries.push((path, PackageEntry::File(meta)));
+            } else if file_type.is_symlink() {
+                let target = fs::read_link(entry.path())
+                    .map_err(|err| format!("cannot read `{}`: {err}", path.display()))?;
+                entries.push((path, PackageEntry::Symlink(target)));
+            } else {
+                return Err(format!(
+                    "`{}` is not a file, directory, or symlink",
+                    path.display()
+                ));
+            }
+        }
+    }
+    entries.sort_by(|(a, _), (b, _)| a.as_os_str().cmp(b.as_os_str()));
+    Ok(entries)
+}
+
 pub(super) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     let mut a = io::BufReader::with_capacity(64 * 1024, fs::File::open(a)?);
     let mut b = io::BufReader::with_capacity(64 * 1024, fs::File::open(b)?);
+    same_bytes_reader(&mut a, &mut b)
+}
+
+fn same_bytes_reader<R: io::BufRead, S: io::BufRead>(a: &mut R, b: &mut S) -> io::Result<bool> {
     loop {
         let (left, right) = (a.fill_buf()?, b.fill_buf()?);
         let len = left.len().min(right.len());
@@ -228,6 +326,48 @@ pub(super) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
         a.consume(len);
         b.consume(len);
     }
+}
+
+fn is_dos2unix_hashbang(published: &Path, installed: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    let mut from = io::BufReader::with_capacity(64 * 1024, fs::File::open(published)?);
+    let mut head = [0u8; HASHBANG_PREFIX_LEN];
+    let mut head_len = 0;
+    while head_len < head.len() {
+        let n = from.read(&mut head[head_len..])?;
+        if n == 0 {
+            break;
+        }
+        head_len += n;
+    }
+    let prefix = &head[..head_len];
+    if prefix.len() < 4 || prefix[0] != b'#' || prefix[1] != b'!' {
+        return Ok(false);
+    }
+    let Some(nl_pos) = prefix.iter().position(|&b| b == b'\n') else {
+        return Ok(false);
+    };
+    if nl_pos < 3 || prefix[nl_pos - 1] != b'\r' {
+        return Ok(false);
+    }
+    let mut to = io::BufReader::with_capacity(64 * 1024, fs::File::open(installed)?);
+    let mut expected = [0u8; HASHBANG_PREFIX_LEN];
+    let expected_len = head_len - 1;
+    let mut got = 0;
+    while got < expected_len {
+        let n = to.read(&mut expected[got..expected_len])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        got += n;
+    }
+    let cr_pos = nl_pos - 1;
+    if expected[..cr_pos] != prefix[..cr_pos] || expected[cr_pos..expected_len] != prefix[nl_pos..]
+    {
+        return Ok(false);
+    }
+    same_bytes_reader(&mut from, &mut to)
 }
 
 fn is_executable_mode(mode: u32) -> bool {

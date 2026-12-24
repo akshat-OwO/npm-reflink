@@ -88,6 +88,22 @@ function planExtractHookBuild(arb, nodes, ctx) {
   };
   const linkedIntegrity = ctx.linkedIntegrity instanceof Map ? ctx.linkedIntegrity : new Map();
   const extracted = ctx.extractedIntegrity instanceof Map ? ctx.extractedIntegrity : new Map();
+  const extractedDirs = ctx.extractedDirs instanceof Set ? ctx.extractedDirs : null;
+  const isKept = (dep) => {
+    if (!extractedDirs) {
+      return false;
+    }
+    const owner = dep.inBundle ? bundlerOf(dep) : dep;
+    const target = path.resolve(owner.path);
+    if (extractedDirs.has(target)) {
+      return false;
+    }
+    try {
+      return !extractedDirs.has(fs.realpathSync(target));
+    } catch {
+      return true;
+    }
+  };
   const extractedIntegrity = (node) => extracted.get(path.resolve(node.path)) || null;
   const packageIntegrity = (node) => {
     if (
@@ -298,6 +314,23 @@ function planExtractHookBuild(arb, nodes, ctx) {
     ) {
       nodeModules = [...nodeModules, '.bin'].sort(utf8Compare);
     }
+    const toDependency = (name, dep) => {
+      const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
+      return {
+        name,
+        dir: path.resolve(dep.path),
+        integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
+        bundlePath,
+        bins: linkedBins(dep),
+        ...(isKept(dep) ? { kept: true } : {}),
+      };
+    };
+    const directDeps = sub.direct.filter(([, dep]) => !runs(dep));
+    const directSet = new Set(directDeps.map(([, dep]) => dep));
+    const keptDependencies = sub.nodes
+      .slice(1)
+      .filter((dep) => !runs(dep) && !directSet.has(dep) && isKept(dep))
+      .map((dep) => toDependency(dep.name || dep.location, dep));
     candidates.push({
       location: node.location,
       dir: path.resolve(node.path),
@@ -314,18 +347,8 @@ function planExtractHookBuild(arb, nodes, ctx) {
         config,
       },
       nodeModules,
-      dependencies: sub.direct
-        .filter(([, dep]) => !runs(dep))
-        .map(([name, dep]) => {
-          const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
-          return {
-            name,
-            dir: path.resolve(dep.path),
-            integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
-            bundlePath,
-            bins: linkedBins(dep),
-          };
-        }),
+      dependencies: directDeps.map(([name, dep]) => toDependency(name, dep)),
+      ...(keptDependencies.length > 0 ? { keptDependencies } : {}),
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: options.binLinks === false ? [] : bins,
