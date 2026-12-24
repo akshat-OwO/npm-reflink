@@ -26,6 +26,9 @@ test('knows the command that npm adds because only a skipped package needs it', 
   assert.deepEqual(adds(locked(), { run: ['ci'] })[0], [], 'npm ci');
   assert.deepEqual(adds(locked(), { history: [{ edits: [], run, exit: 0 }] })[0], [], 'the first install');
   assert.deepEqual(adds(locked({}, {}))[0], [], 'a package without a command');
+  const commanding = locked();
+  commanding['node_modules/a'] = { ...skip, bin: { a: 'a.js' } };
+  assert.deepEqual(adds(commanding)[0], [], 'the skipped package has a command too');
   for (const section of ['dependencies', 'devDependencies', 'optionalDependencies']) {
     assert.deepEqual(adds(locked({ [section]: { a: '1.0.0', b: '1.0.0' } }))[0], [], `the project needs it in ${section}`);
   }

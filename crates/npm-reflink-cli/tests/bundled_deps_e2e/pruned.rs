@@ -485,12 +485,14 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             .unwrap();
         assert_ok(&h_out, &case);
         let keeps_node_modules = index > 0 && !matches!(step, Step::Reinstall | Step::Ci);
-        let lists_skipped = |project: &Path| {
-            lists_ideally_inert(&fs::read(project.join("node_modules/.package-lock.json")).unwrap())
-        };
-        let only_npm_counts_skipped = lists_skipped(&vanilla) && !lists_skipped(&hooked);
-        if keeps_node_modules && !only_npm_counts_skipped {
-            assert_eq!(npm_summary(&h_out), npm_summary(&v_out), "{case}");
+        if keeps_node_modules {
+            let only_npm_lists = listed_skipped(&vanilla) - listed_skipped(&hooked);
+            assert_summaries_match(
+                &npm_summary(&v_out),
+                &npm_summary(&h_out),
+                only_npm_lists,
+                &case,
+            );
         }
         assert!(
             stderr_str(&h_out).contains(&format!("{fast_path} {path}")),
@@ -504,6 +506,35 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         );
         assert_saves_match(&case, &vanilla, &hooked);
     }
+}
+
+fn listed_skipped(project: &Path) -> usize {
+    let raw = fs::read(project.join("node_modules/.package-lock.json")).unwrap();
+    let lock: Value = serde_json::from_slice(&raw).unwrap();
+    lock["packages"].as_object().unwrap().len() - installed_hidden_packages(&raw).len()
+}
+
+fn assert_summaries_match(npm: &str, hooked: &str, only_npm_lists: usize, case: &str) {
+    let added_and_rest = |summary: &str| {
+        let Some(counts) = summary.strip_prefix("added ") else {
+            return (0, summary.to_owned());
+        };
+        let (added, rest) = counts.split_once(' ').unwrap();
+        let rest = rest
+            .trim_start_matches("packages")
+            .trim_start_matches("package");
+        (added.parse::<usize>().unwrap(), format!("added{rest}"))
+    };
+    if only_npm_lists == 0 {
+        assert_eq!(hooked, npm, "{case}");
+        return;
+    }
+    let (added, rest) = added_and_rest(hooked);
+    assert_eq!(
+        (added + only_npm_lists, rest),
+        added_and_rest(npm),
+        "{case}: npm also counts the skipped packages it lists"
+    );
 }
 
 fn lockfile_without_contents_of(package: &str, lockfile: &[u8], case: &str) -> Vec<u8> {

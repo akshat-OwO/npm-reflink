@@ -459,7 +459,9 @@ export const RULES = [
       const excluded = excludedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked));
       const projects = Object.keys(packages).filter((at) => !at.includes('node_modules/'));
       const needed = withDependencies(packages, projects, excluded);
-      const added = [...withDependencies(packages, excluded)].filter(
+      // A skipped package with a command of its own takes what it needs along when npm skips it again.
+      const [silent, commanding] = [false, true].map((has) => excluded.filter((at) => Boolean(packages[at].bin) === has));
+      const added = [...withDependencies(packages, silent, commanding)].filter(
         (at) => packages[at].bin && !needed.has(at) && isInstalled(plain, at) && !isInstalled(reflink, at),
       );
       const belongs = (file) => added.some((at) => file === at || file.startsWith(`${at}/`));
