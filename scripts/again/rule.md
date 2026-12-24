@@ -116,3 +116,5 @@ Arms, kinds, npm versions, limits and rules of the twelfth run. `fast` (4 packag
 - `fast:stale` and `fastmid:stale`: a lockfile written with `--legacy-peer-deps` holds `core@1.0.0`, and another package needs a newer one as its peer. The first run prepares an answer, npm then installs `core@1.0.1`, and the answer isn't used.
 
 After each timed `edit` and `stale` the harness puts back `package.json`, both lockfiles and `core`, without running npm.
+
+The arm `noprep` is `cache` without the prepared answer: the first run of the binary never plans the kept lockfile. `cache` - `noprep` is what preparing costs in `edit` and `stale`, where no answer is used, and in `nolock`, where none is prepared. `peer:install` runs again with this arm, to show what a used answer saves.

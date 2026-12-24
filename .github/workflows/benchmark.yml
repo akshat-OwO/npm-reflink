@@ -4,6 +4,7 @@ on:
     inputs:
       main: { type: string, required: true }
       cache: { type: string, required: true }
+      noprep: { type: string, default: "" }
       npm: { type: string, default: '["10.9.11","11.21.3","12.2.3"]' }
       scenarios: { type: string, default: "fallback:install peer:install mid:install mid:ci" }
       setups: { type: string, default: "4" }
@@ -29,6 +30,9 @@ jobs:
         with: { ref: "${{ inputs.main }}", path: src/main }
       - uses: actions/checkout@v7
         with: { ref: "${{ inputs.cache }}", path: src/cache }
+      - uses: actions/checkout@v7
+        if: inputs.noprep != ''
+        with: { ref: "${{ inputs.noprep }}", path: src/noprep }
       - uses: actions/setup-node@v7
         with: { node-version: "26.15.1" }
       - run: npm install --global npm@${{ matrix.npm }}
@@ -37,7 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for label in main cache; do
+          for label in main cache ${{ inputs.noprep != '' && 'noprep' || '' }}; do
             mkdir -p "$RUNNER_TEMP/bins/$label"
             (cd "src/$label" && git log --oneline -1 && rustup toolchain install --profile minimal && cargo build --release -p npm-reflink-cli)
             cp "src/$label/target/release/npm-reflink" "$RUNNER_TEMP/bins/$label/"
