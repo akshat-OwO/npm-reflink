@@ -55,6 +55,21 @@ async function tryPostResolve(x, r, arb, options) {
     const bundlers = linked
       ? { unloaded: [], loaded: [], fromBundles: [] }
       : postResolveBundlers(tree);
+    if (!fresh && bundlers.loaded.length > 0) {
+      const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
+      const platform = { arboristLib, options: opts, path, ci };
+      const rejected = postResolveRejectedInBundle(bundlers, {
+        tree,
+        installed,
+        isDownloaded: (node) => !packagesNotDownloaded(tree, platform).has(node),
+        legacyPeerDeps: Boolean(arb.legacyPeerDeps),
+        npa: load('npm-package-arg'),
+        semver: load('semver'),
+      });
+      if (rejected) {
+        return why_(`bundled-version-rejected: ${rejected}`);
+      }
+    }
     const belowBundled = postResolveBelowBundled(bundlers, { installed, options: arb.options });
     const installedInBundles = await postResolveInstalledInBundles(arb, belowBundled, installed);
     const downloading = (node) => {
