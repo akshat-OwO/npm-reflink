@@ -1,10 +1,13 @@
-function postResolveHasGit(tree) {
-  for (const node of tree.inventory.values()) {
-    if (!node.isLink && isGitResolved(node.resolved)) {
-      return true;
-    }
+function postResolveInstallsGit(tree, context) {
+  const wanted = [...tree.inventory.values()].filter(
+    (node) =>
+      !node.isLink && isGitResolved(node.resolved) && !isOmittedPackage(node, context.options),
+  );
+  if (wanted.length === 0) {
+    return false;
   }
-  return false;
+  const skipped = packagesNotDownloaded(tree, context);
+  return wanted.some((node) => !skipped.has(node));
 }
 
 function postResolveGitSession(x, arb) {

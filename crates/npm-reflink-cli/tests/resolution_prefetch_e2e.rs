@@ -183,10 +183,10 @@ impl Fixture {
     }
 
     fn project(&self, label: &str) -> PathBuf {
-        self.project_with(label, &json!({}))
+        self.project_with(label, "dependencies", &json!({}))
     }
 
-    fn project_with(&self, label: &str, extra: &Value) -> PathBuf {
+    fn project_with(&self, label: &str, section: &str, extra: &Value) -> PathBuf {
         let dir = self.scratch.path().join("projects").join(label);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -203,7 +203,7 @@ impl Fixture {
         });
         if let Value::Object(extra) = extra {
             for (name, spec) in extra {
-                root["dependencies"][name] = spec.clone();
+                root[section][name] = spec.clone();
             }
         }
         fs::write(
@@ -602,33 +602,34 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
 
 #[test]
 fn a_download_that_fails_while_staging_leaves_the_install_and_its_error_to_npm() {
-    if !assert_npm_available() {
+    if !assert_npm_available() || !git_available() {
         return;
     }
     let fast_retries = [
+        ("npm_config_allow_git", "all"),
         ("npm_config_fetch_retry_mintimeout", "10"),
         ("npm_config_fetch_retry_maxtimeout", "100"),
     ];
     let fx = Fixture::serving(Some("big-blob"));
-    let vanilla = fx.project("vanilla");
+    let package = ("package.json", r#"{"name":"dev-tool","version":"1.0.0"}"#);
+    let git_tool = bare_git_dependency(fx.scratch.path(), "dev-tool", &[package]);
+    let omitted_git = json!({ "dev-tool": git_tool });
+    let flags = ["install", "--no-audit", "--no-fund", "--omit=dev"];
+    let vanilla = fx.project_with("vanilla", "devDependencies", &omitted_git);
     let v = isolated_npm_cmd(&vanilla, fx.scratch.path(), &fx.cache("vanilla"))
-        .args(["install", "--no-audit", "--no-fund"])
+        .args(flags)
         .envs(fast_retries)
         .output()
         .unwrap();
     assert!(!v.status.success(), "{}", stderr_str(&v));
     assert!(stderr_str(&v).contains("EINTEGRITY"), "{}", stderr_str(&v));
 
-    let hooked = fx.project("hooked");
+    let hooked = fx.project_with("hooked", "devDependencies", &omitted_git);
     let (wrapper, release) = fx.held_stream_ingest();
     let out = output_releasing(
-        fx.hooked_cmd(
-            &hooked,
-            &fx.cache("hooked"),
-            &["install", "--no-audit", "--no-fund"],
-        )
-        .env("NPM_REFLINK_BIN", &wrapper)
-        .envs(fast_retries),
+        fx.hooked_cmd(&hooked, &fx.cache("hooked"), &flags)
+            .env("NPM_REFLINK_BIN", &wrapper)
+            .envs(fast_retries),
         120,
         Some((STAGING_WHILE_DOWNLOADING, &release)),
     );
@@ -696,7 +697,7 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     if !active_npm_defines_allow_remote() {
         return;
     }
-    let with_remote = fx.project_with("with-remote", &remote_deps);
+    let with_remote = fx.project_with("with-remote", "dependencies", &remote_deps);
     fx.vanilla(
         &with_remote,
         &["install", "--allow-remote=all", "--no-audit", "--no-fund"],
@@ -717,7 +718,7 @@ fn allow_remote_none_prefetches_only_what_npm_may_fetch() {
     );
     assert!(!fx.take_requests().contains(&tarball_path("extra", "1.0.0")));
 
-    let hooked = fx.project_with("hooked-remote", &remote_deps);
+    let hooked = fx.project_with("hooked-remote", "dependencies", &remote_deps);
     fs::copy(
         with_remote.join("package-lock.json"),
         hooked.join("package-lock.json"),

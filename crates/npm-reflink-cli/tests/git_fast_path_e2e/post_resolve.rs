@@ -96,11 +96,11 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
         assert_eq!(warm.prepared, 0, "{label}: {log}");
     };
     assert_warm("warm", ignore);
-    let record = |label: &str, flags: &[&str], records: usize| {
+    let record = |label: &str, flags: &[&str], net: Net, records: usize| {
         let project = f.project(label, true);
         let args = [&["install"], flags].concat();
         let out = f
-            .hooked_args_cmd(&project, PRIVATE, &[], &args)
+            .hooked_args_cmd(&project, net, &[], &args)
             .output()
             .unwrap();
         assert_ok(&out, label);
@@ -110,7 +110,7 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
     let mut records = 2;
     if active_npm_supports_modern_linked_layout() {
         let linked = &["--ignore-scripts", "--install-strategy=linked"];
-        records = record("linked-first", linked, records + 2);
+        records = record("linked-first", linked, PRIVATE, records + 2);
         assert_warm("linked", linked);
     }
 
@@ -155,7 +155,11 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
     }
 
     if npm_major_version().unwrap_or(0) < 12 {
-        record("scripts-first", &[], records + 2);
+        records += 1;
+        wait_for_git_records(&f.store, records);
+        records = record("scripts-first", &[], PRIVATE, records + 2);
+        records = record("scripts-tarball", &[], TARBALL, records + 1);
+        assert_eq!(git_record_count(&f.store), records);
         let scripts = install_both(&f, "scripts", &[all], PRIVATE, &[]);
         let log = &scripts.log;
         assert!(
@@ -166,7 +170,7 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
         );
         assert!(
             !log.contains("hook git probes: "),
-            "npm waits for no probe when it installs: {log}"
+            "a script runs whichever source the host has: {log}"
         );
         assert!(
             scripts

@@ -30,7 +30,7 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{
             ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
-            plan::resolve_plan_scripts,
+            plan::resolve_plan_scripts, read_pkg_install_scripts,
         },
         store_access::collect_unique_integrities,
     },
@@ -138,11 +138,14 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
     store: &Store,
     git_locations: &BTreeSet<String>,
 ) -> Result<bool, FastPathError> {
-    if keyed.candidates.len() != keyed.probes.len() {
-        return Ok(false);
-    }
+    let mut fewest_scripts = keyed.candidates.clone();
+    fewest_scripts.sort_by_cached_key(|(_, record)| {
+        store
+            .lookup(&record.integrity)
+            .is_some_and(|entry| !read_pkg_install_scripts(entry.path(), false).is_empty())
+    });
     let mut plan = ctx.plan.clone();
-    let records = keyed.found.iter().chain(&keyed.candidates).cloned();
+    let records = keyed.found.iter().cloned().chain(fewest_scripts);
     resolve_found_git_nodes(&mut plan, records.collect());
     let entries = collect_unique_integrities(&plan)?
         .into_iter()
