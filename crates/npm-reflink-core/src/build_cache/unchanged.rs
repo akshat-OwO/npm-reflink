@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use rayon::prelude::*;
 
 use super::{
@@ -104,6 +106,7 @@ fn check_folder(
                 let removed = from_meta.len().checked_sub(meta.len());
                 let unchanged = if removed == Some(0) {
                     !dependency.kept
+                        || same_exact_mtime(&from_meta, &meta)
                         || same_bytes(&from.entry.path(), &to.entry.path()).unwrap_or(false)
                 } else {
                     is_linked_bin
@@ -170,6 +173,16 @@ fn same_inode_number(a: &Listed, b: &Listed) -> bool {
 #[cfg(not(unix))]
 fn same_inode_number(_a: &Listed, _b: &Listed) -> bool {
     false
+}
+
+fn same_exact_mtime(published: &fs::Metadata, installed: &fs::Metadata) -> bool {
+    let (Ok(published), Ok(installed)) = (published.modified(), installed.modified()) else {
+        return false;
+    };
+    let is_whole_second = published
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    published == installed && !is_whole_second
 }
 
 fn is_dos2unix_hashbang(published: &Path, installed: &Path) -> io::Result<bool> {

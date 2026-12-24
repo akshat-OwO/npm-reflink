@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use npm_reflink_core::{
@@ -187,7 +187,12 @@ impl Fixture {
         self.answer(&self.request("build-extract", project, records_links))
     }
 
-    fn write_build_of_v0_6(&self, project: &Project, records_links: bool, output: &str) {
+    fn write_build_of_an_older_release(
+        &self,
+        project: &Project,
+        records_links: bool,
+        output: &str,
+    ) {
         let secret = fs::read(self.dir.path().join("store/v2/git/hmac-key")).unwrap();
         let request = self.request("build-extract", project, records_links);
         let key = super::parse_build_key(&request).unwrap();
@@ -500,14 +505,87 @@ fn edited_or_unchecked_kept_dependencies_miss_and_are_not_saved() {
 }
 
 #[test]
-fn a_build_saved_by_v0_6_is_made_again_once() {
+fn a_kept_file_is_read_unless_its_size_and_exact_time_are_the_stores() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let saved_project = fixture.project("saved");
+    assert_eq!(fixture.save(&saved_project, true), "saved");
+    let entry = fixture.service.bridge().store().lookup(&sri(DEPENDENCY));
+    let published = entry.unwrap().path().to_path_buf();
+    let set_time = |path: &Path, time: SystemTime| {
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    };
+    let exact = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    let whole_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    for hardlinked in [false, true] {
+        for (case, text, stores_time, time, outcome) in [
+            ("unedited", TOOL, exact, exact, "hit"),
+            (
+                "unedited, other time",
+                TOOL,
+                exact,
+                exact + Duration::from_nanos(1000),
+                "hit",
+            ),
+            (
+                "edited",
+                "naitve tool",
+                exact,
+                exact + Duration::from_nanos(1000),
+                "dependency-changed",
+            ),
+            (
+                "edited, a time cut to the second",
+                "naitve tool",
+                whole_second,
+                whole_second,
+                "dependency-changed",
+            ),
+            (
+                "edited, other size",
+                "native tools",
+                exact,
+                exact,
+                "dependency-changed",
+            ),
+            (
+                "edited, old time put back",
+                "naitve tool",
+                exact,
+                exact,
+                "hit",
+            ),
+        ] {
+            let case = format!("{case}, hardlinked: {hardlinked}");
+            let project = fixture.project(&case);
+            if hardlinked {
+                for file in ["package.json", "LICENSE", "empty.c", "bin/cli", "bin/tool"] {
+                    link(&published.join(file), &project.dependency.join(file));
+                }
+            }
+            let tool = project.dependency.join("bin/tool");
+            set_time(&published.join("bin/tool"), stores_time);
+            if !hardlinked || text != TOOL {
+                fs::remove_file(&tool).unwrap();
+                write_file(&tool, text, 0o755);
+                set_time(&tool, time);
+            }
+            let mut request = fixture.request("build-extract", &project, true);
+            request["dependencies"][0]["kept"] = json!(true);
+            assert_eq!(fixture.answer(&request), outcome, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_build_saved_by_an_older_release_is_made_again_once() {
     for records_links in [false, true] {
         let fixture = Fixture::new(Layout::Hoisted);
         let first = fixture.project("first");
         let output = first.package.join("built.txt");
         assert_eq!(fixture.restore(&first, records_links), "not-recorded");
         wait_for_key_secret(&fixture);
-        fixture.write_build_of_v0_6(&first, records_links, "from an edited dependency");
+        fixture.write_build_of_an_older_release(&first, records_links, "from an edited dependency");
 
         assert_eq!(fixture.restore(&first, records_links), "not-recorded");
         assert!(!output.exists(), "records_links: {records_links}");

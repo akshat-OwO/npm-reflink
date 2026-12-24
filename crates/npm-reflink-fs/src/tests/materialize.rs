@@ -150,6 +150,36 @@ fn sample_modes(dir: &Path) -> [u32; 5] {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn private_files_keep_the_mtimes_of_the_store_entry() {
+    use std::time::{Duration, SystemTime};
+
+    let temp = TempDir::new().unwrap();
+    let store_root = temp.path().join("store");
+    fs::create_dir_all(&store_root).unwrap();
+    let entry = ingest_read_only_sample_entry(&store_root, "timed", 0x67);
+    let files = ["package.json", "lib/nested/data.bin", "lib/empty.txt"];
+    let time = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    for file in files {
+        let file = fs::File::open(entry.path().join(file)).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    let dst = temp.path().join("private");
+    let backend = Materializer::with_umask(Umask::new(0o022))
+        .materialize_entry(&entry, &dst, Mode::Mutable, Umask::default())
+        .unwrap();
+    if backend != Backend::Clonefile {
+        eprintln!("skipping the mtime check: tempdir backend was {backend}");
+        return;
+    }
+    for file in files {
+        let meta = fs::metadata(dst.join(file)).unwrap();
+        assert_eq!(meta.modified().unwrap(), time, "{file}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn clone_skips_the_walk_only_for_writable_entries_under_umask_022() {
     use std::os::unix::fs::PermissionsExt as _;
 
