@@ -208,6 +208,11 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             ..listed("npm omits them now", "11.6.1", false)
         },
         ListedSkip {
+            args: &["--omit=optional"],
+            tool_installed: false,
+            ..listed("npm omits all of them now", "11.6.1", false)
+        },
+        ListedSkip {
             os: "win32",
             ..listed("one fits this machine", "11.6.1", false)
         },

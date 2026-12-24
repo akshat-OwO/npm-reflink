@@ -7,7 +7,9 @@ use super::{
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
-    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
+    hidden_lockfile::{
+        HIDDEN_LOCKFILE_NAME, HIDDEN_LOCKFILE_REL, MTIME_JITTER, split_nm_dir_and_entry,
+    },
     lockfile::{Lockfile, LockfilePackage, ProjectManifests},
     reconcile::{is_unchanged_left_out, npm_rereads_the_same_tree},
 };
@@ -19,7 +21,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     tree: &mut NoopTree,
 ) -> bool {
     if plan.nodes.is_empty() && plan.skipped_parent_dirs.is_empty() {
-        return is_empty_tree_up_to_date(cwd, manifests);
+        return is_empty_tree_up_to_date(cwd, manifests) && !lists_inert_packages(cwd);
     }
 
     let root_nm = cwd.join("node_modules");
@@ -309,6 +311,17 @@ pub(super) fn is_hoisted_tree_up_to_date(
         reread_at: newer_workspace.then_some(checked_at),
     };
     true
+}
+
+fn lists_inert_packages(cwd: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)) else {
+        return false;
+    };
+    Lockfile::parse(&raw).is_ok_and(|hidden| {
+        hidden
+            .packages
+            .is_some_and(|packages| packages.values().any(|entry| entry.ideally_inert))
+    })
 }
 
 fn npm_lists_skipped(cwd: &Path, plan: &Plan, loc: &str, entry: &LockfilePackage<'_>) -> bool {
