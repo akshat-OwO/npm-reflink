@@ -7,6 +7,9 @@ import { writeProject } from "../generated-parity/project.mjs";
 const [work, bins, scenario, out, setupsText = "4", roundsText = "15"] = process.argv.slice(2);
 const [name, timed] = scenario.split(":");
 const project = JSON.parse(fs.readFileSync(new URL(`${name}.json`, import.meta.url)));
+project.packages.added = { "1.0.0": {} };
+const adds = timed === "add";
+const command = adds ? "install added" : timed;
 const BINARY = { plain: null, "plain-again": null, ...Object.fromEntries(fs.readdirSync(bins).sort().map((label) => [label, label])) };
 const PACKED = new Map();
 for (const kind of (process.env.PACK_KINDS || "pack").split(" ")) {
@@ -54,7 +57,7 @@ function npm(arm, command, extra = {}) {
   const before = childCpu();
   const start = process.hrtime.bigint();
   const [program, ...first] = process.env.ONE_CORE ? ["taskset", "-c", "1", "npm"] : ["npm"];
-  const res = spawnSync(program, [...first, command], { cwd: at(arm, "app"), env, encoding: "utf8" });
+  const res = spawnSync(program, [...first, ...command.split(" ")], { cwd: at(arm, "app"), env, encoding: "utf8" });
   const ms = Number(process.hrtime.bigint() - start) / 1e6;
   if (res.status !== 0) throw new Error(`npm ${command} (${arm}): ${res.stderr.slice(-3000)}`);
   return { ms, cpu: childCpu() - before, stdout: res.stdout, stderr: res.stderr };
@@ -66,6 +69,20 @@ function shuffled(list) {
     [o[i], o[j]] = [o[j], o[i]];
   }
   return o;
+}
+const SAVED = ["package.json", "package-lock.json", "node_modules/.package-lock.json"];
+const wasAdded = (arm) => fs.existsSync(path.join(at(arm, "app"), "node_modules/added"));
+function save(arm) {
+  for (const file of SAVED) fs.copyFileSync(path.join(at(arm, "app"), file), at(arm, path.basename(file)));
+}
+function takeOut(arm) {
+  if (!wasAdded(arm)) throw new Error(`${arm}: nothing was added`);
+  fs.rmSync(path.join(at(arm, "app"), "node_modules/added"), { recursive: true });
+  for (const file of SAVED) {
+    const target = path.join(at(arm, "app"), file);
+    fs.rmSync(target);
+    fs.copyFileSync(at(arm, path.basename(file)), target);
+  }
 }
 const tree = (arm) => spawnSync("find", ["node_modules", "-name", "package.json"], { cwd: at(arm, "app"), encoding: "utf8" }).stdout.trim().split("\n").sort().join(" ");
 
@@ -94,10 +111,16 @@ function setUp(number) {
     npm(arm, "ci");
     npm(arm, "install");
     npm(arm, "install");
+    if (adds) {
+      save(arm);
+      npm(arm, command);
+      takeOut(arm);
+    }
     if (number === 0) {
-      const last = npm(arm, "install", { NPM_REFLINK_DEBUG: "1" });
+      const last = npm(arm, command, { NPM_REFLINK_DEBUG: "1" });
       result.states[arm] = { tree: tree(arm), said: last.stdout.trim(), log: last.stderr.split("\n").filter((l) => l.includes("[npm-reflink]")).slice(-6) };
-      console.log(arm, JSON.stringify(result.states[arm], null, 1));
+      console.log(arm, JSON.stringify({ ...result.states[arm], tree: result.states[arm].tree.length }, null, 1));
+      if (adds) takeOut(arm);
     }
   }
   spawnSync("sync", ["-f", work]);
@@ -109,27 +132,19 @@ for (let setup = 0; setup < Number(setupsText); setup++) {
   for (let round = 0; round < Number(roundsText); round++) {
     for (const arm of shuffled(ARMS)) {
       sleep(500);
-      const wipe = () => {
-        for (const cache of ["tmp/node-compile-cache", "store/v2/compile-cache"]) {
-          fs.rmSync(at(arm, cache), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
-        }
-      };
-      const settle = () => sleep(Number(process.env.SETTLE_MS || 1500));
+      fs.rmSync(at(arm, "tmp/node-compile-cache"), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
       const time = (kind) => {
-        const { ms, cpu } = npm(arm, timed);
+        const { ms, cpu } = npm(arm, command);
         result.installs.push({ setup, round, arm, kind, ms, cpu });
+        if (adds) takeOut(arm);
       };
-      wipe();
-      time("empty");
-      time("at-once");
-      settle();
-      wipe();
-      npm(arm, timed);
-      settle();
-      time("second-run");
+      time("first");
+      time("second");
+      sleep(500);
+      time("later");
       npm(arm, "ls");
-      time("filled");
-      settle();
+      sleep(500);
+      time("after-npm-ls");
     }
   }
   fs.writeFileSync(out, JSON.stringify(result));

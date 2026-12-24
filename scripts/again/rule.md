@@ -96,3 +96,13 @@ The rule at the top decides for `cache` - `plain` and `cache-paths` - `plain`.
 As the tenth run, with `cache` at a merge of main and "Keep the filled compile cache in the store": the detached process writes to `v2/compile-cache` in the Package Store instead of the folder for temporary files. `empty` and `second-run` delete both folders. `filled` uses npm's own folder, `second-run` the one in the store.
 
 `mid:install` is added: an install with nothing to do, which the Fast-Path answers. There `cache` must not be slower than `v060` or `main` in any kind.
+
+# Twelfth run: always on with the search in the hook, written before its data
+
+`cache` is `t3/cheaper-hand-over`: the hook turns npm's compile cache on in every install npm resolves, so the first install fills it, and finds npm's modules without Node's search. Arms: `plain`, `plain-again`, `v060`, `main`, `cache`. npm 10.9.11, 11.21.3 and 12.2.3, ext4, all cores, 4 setups with 15 rounds.
+
+- Projects with nothing to do: `fallback` (4 packages, npm does everything), `peer` (4 packages, npm resolves), `mid` (400 packages, npm does everything), `fastmid` (400 packages, the Fast-Path answers).
+- `npm install added`, a package the project doesn't have yet, with a lockfile and a warm npm cache and store: `fast` (4 packages) and `fastmid`. Before the next install the harness deletes the package and puts back `package.json` and both lockfiles, without running npm.
+- Each block deletes npm's compile cache. `first` is the next install, `second` starts as soon as it ended, `later` half a second after that. `after-npm-ls` follows an untimed `npm ls`, the only command that fills the cache for `main` and `v060`.
+
+The user accepted `first` up to 40 ms slower than `v060`, and up to 10 ms above `plain` in any row. Every row of `cache` above `plain` is reported, by the median and its interval. `cache` must not be slower than `main` or `v060` in the other kinds, and in no kind of `fastmid:install`.
