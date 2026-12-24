@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use super::*;
 
 const TOUCH_HIDDEN_LOCKFILE: &str = "touch node_modules/.package-lock.json";
+const TOUCH_LOCKFILE: &str = "touch package-lock.json";
 
 fn logging_binary(dir: &Path, log: &Path, after_a_run: &str) -> std::io::Result<PathBuf> {
     let binary = dir.join("npm-reflink-logged");
@@ -50,6 +51,7 @@ fn an_unchanged_tree_needs_one_run_of_the_binary() {
             TOUCH_HIDDEN_LOCKFILE,
             2,
         ),
+        ("lockfile-written-since", None, TOUCH_LOCKFILE, 2),
         ("package-missing", Some("node_modules/changer"), "", 2),
     ] {
         let vanilla = h.dir(&format!("{case}-vanilla"));
