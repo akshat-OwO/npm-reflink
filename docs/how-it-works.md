@@ -138,6 +138,7 @@ Dependencies with `preinstall`, `install`, or `postinstall` scripts often redo t
 - A later install with the same key restores that entry and skips the package's scripts.
 - The key covers the package's integrity, its resolved dependency graph, the npm and Node versions, the platform, `NODE_ENV`, and npm's resolved config. The project's location is not in the key, so worktrees share builds. When two packages have a command of the same name, npm links one of them and makes only that one's file executable, so the key also names the commands of the package and its direct dependencies that npm doesn't link. A saved build whose linked command isn't executable is a miss.
 - A key names dependencies by integrity, so it can't tell that someone edited one in `node_modules`. `npm install` keeps such a package. Before the worker restores or saves a build, it compares every package in its dependency graph that npm kept with its Store Entry, contents included. If one differs or has no Store Entry, the script runs and the build isn't saved. If a kept package has install scripts itself, its folder can't be compared with a tarball, so the packages that depend on it are always built. Packages the install has just unpacked aren't compared before a restore, so `npm ci` pays nothing.
+- Builds saved by v0.6.0 or earlier are ignored, because those releases didn't compare dependencies and may have saved a build made from an edited one. After the upgrade, each package's install scripts run once more, and the new build is used from then on.
 - Some scripts replace a file with a hardlink to a file of a dependency, as esbuild does with its binary. The entry records that link instead of a copy, and a restore links the two files again. On npm's normal path, npm makes a dependency's bin executable only after the restore, so when a package ships that bin without the execute bit, a script that links to it runs on every install.
 - The root project's scripts, workspace scripts, and scripts the Script Policy blocks always run as usual.
 
@@ -198,7 +199,7 @@ What this leaves uncovered:
 - A store npm-reflink can't write to, such as a read-only one. Nothing in it is repaired or reported.
 - An edit that keeps a file's size and puts its mtime back goes unnoticed.
 - A store copied without its mtimes, for example with `cp -r`, can't be verified if npm's cache is gone. Its packages then count as damaged and are downloaded again.
-- Damage from before this release, in an entry whose tarball npm's cache no longer has. That includes every Built Store Entry.
+- Damage from before this release, in an entry whose tarball npm's cache no longer has.
 
 ### Store Entries after a power loss
 
