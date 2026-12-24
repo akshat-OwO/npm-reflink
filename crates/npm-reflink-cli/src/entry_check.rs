@@ -22,6 +22,7 @@ use crate::{cli::CheckEntriesArgs, detached::detached_command, stdio::errln};
 const TEST_WAIT_ENV: &str = "NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK";
 const TEST_IDLE_ENV: &str = "NPM_REFLINK_TEST_ENTRY_CHECK_IDLE_MS";
 const IDLE_BEFORE_CHECK: Duration = Duration::from_secs(5);
+const PLACED_BEFORE_A_PROCESS_STARTS: usize = 100;
 
 pub(crate) fn run_check_entries_cmd(args: CheckEntriesArgs) -> ExitCode {
     npm_reflink_fs::run_in_background();
@@ -103,11 +104,14 @@ fn owe_check_now(
     npm: Option<NpmProcess>,
 ) -> io::Result<CheckStarting> {
     let (packages_placed, until_placed) = mpsc::channel();
+    let outlasts_the_start = used.entries.len() > PLACED_BEFORE_A_PROCESS_STARTS;
     let thread = std::thread::Builder::new()
         .name("entry-check".to_owned())
         .spawn(move || {
             if owe_check(&used, &project, started, npm.as_ref()).is_ok() {
-                let _ = until_placed.recv();
+                if outlasts_the_start {
+                    let _ = until_placed.recv();
+                }
                 let _ = start_check(&used.store_root);
             }
         })?;
