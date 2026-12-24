@@ -29,17 +29,6 @@ const CASES = [
     steps: [step('ci'), step('install', set('dependencies', 'b', '^1.0.0'))],
   },
   {
-    // npm marks the bundled `b` as extraneous in both lockfiles. npm-reflink doesn't.
-    known: 271,
-    npm: [10, 11, 12],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
-      b: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0' } }) },
-    steps: [step('ci'), step('install', set('dependencies', 'a', null), { remove: 'package-lock.json' })],
-  },
-  {
     // npm 10 links no `tool`, because the skipped `a` claims the name. The Fast-Path links `b`'s.
     known: 'bin of a skipped package',
     npm: [10, 11],
