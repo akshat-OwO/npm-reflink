@@ -380,25 +380,40 @@ fn a_check_killed_at_any_step_leaves_a_store_the_next_install_can_use() {
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn an_entry_too_damaged_to_link_is_repaired_even_when_the_run_fails() {
-    let sandbox = Sandbox::new();
-    let (first, _) = sandbox.install(&[]);
-    let pristine = installed(&first);
-    let entry = sandbox.entry();
-    unlock(&entry);
-    std::os::unix::fs::symlink("nowhere", entry.join("dangling")).unwrap();
+    for waits_for_check in [true, false] {
+        let sandbox = Sandbox::new();
+        let (first, _) = sandbox.install(&[]);
+        let pristine = installed(&first);
+        let entry = sandbox.entry();
+        unlock(&entry);
+        let dangling = entry.join("dangling");
+        std::os::unix::fs::symlink("nowhere", &dangling).unwrap();
 
-    let project = sandbox.project();
-    let may_clone_whole_folders =
-        entry.starts_with(sandbox.store.path().join("v2/writable-packages"));
-    let out = sandbox.fast_path(&project, &[]).output().unwrap();
-    let installed_damage = out.status.success();
-    assert!(!installed_damage || may_clone_whole_folders);
-    assert_eq!(
-        project.path().join("node_modules").exists(),
-        installed_damage
-    );
+        let project = sandbox.project();
+        let may_clone_whole_folders =
+            entry.starts_with(sandbox.store.path().join("v2/writable-packages"));
+        let mut fast_path = sandbox.fast_path(&project, &[]);
+        if !waits_for_check {
+            fast_path
+                .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+                .env(ENTRY_CHECK_IDLE_ENV, "0");
+        }
+        let out = fast_path.output().unwrap();
+        let installed_damage = out.status.success();
+        assert!(!installed_damage || may_clone_whole_folders);
+        assert_eq!(
+            project.path().join("node_modules").exists(),
+            installed_damage
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while dangling.is_symlink() || !entry.exists() {
+            assert!(!waits_for_check, "the run ended before the repair");
+            assert!(Instant::now() < deadline, "no check was started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
-    let (after, answer) = sandbox.install(&[]);
-    assert_eq!(answer["status"], "done", "{answer}");
-    assert_eq!(installed(&after), pristine);
+        let (after, answer) = sandbox.install(&[]);
+        assert_eq!(answer["status"], "done", "{answer}");
+        assert_eq!(installed(&after), pristine);
+    }
 }

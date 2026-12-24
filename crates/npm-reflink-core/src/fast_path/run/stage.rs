@@ -325,6 +325,7 @@ pub(super) fn stage_and_materialize<'r>(
     )?;
     create_skipped_parent_dirs(&opts.cwd, plan, &staged_nm_roots, materializer.umask())?;
     ctx.timings.materialize = t_mat.elapsed();
+    super::tell_packages_placed();
 
     let t_bins = Instant::now();
     mark_manifest_bins_executable(

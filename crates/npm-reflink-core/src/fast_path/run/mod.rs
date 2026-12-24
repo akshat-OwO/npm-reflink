@@ -130,19 +130,30 @@ struct OpenedStore {
     bridge: Option<CacacheBridge>,
 }
 
-type UsedEntriesListener = Box<dyn Fn(UsedEntries) + Send + Sync>;
-
-static USED_ENTRIES_LISTENER: OnceLock<UsedEntriesListener> = OnceLock::new();
-
-pub fn set_used_entries_listener(listener: UsedEntriesListener) -> bool {
-    USED_ENTRIES_LISTENER.set(listener).is_ok()
+pub enum InstallProgress {
+    UsesEntries(UsedEntries),
+    PackagesPlaced,
 }
 
-fn tell_used_entries_listener(bridge: Option<&CacacheBridge>) {
-    if let Some(listener) = USED_ENTRIES_LISTENER.get()
+type InstallProgressListener = Box<dyn Fn(InstallProgress) + Send + Sync>;
+
+static INSTALL_PROGRESS_LISTENER: OnceLock<InstallProgressListener> = OnceLock::new();
+
+pub fn set_install_progress_listener(listener: InstallProgressListener) -> bool {
+    INSTALL_PROGRESS_LISTENER.set(listener).is_ok()
+}
+
+fn tell_used_entries(bridge: Option<&CacacheBridge>) {
+    if let Some(listener) = INSTALL_PROGRESS_LISTENER.get()
         && let Some(used) = bridge.and_then(CacacheBridge::take_used)
     {
-        listener(used);
+        listener(InstallProgress::UsesEntries(used));
+    }
+}
+
+fn tell_packages_placed() {
+    if let Some(listener) = INSTALL_PROGRESS_LISTENER.get() {
+        listener(InstallProgress::PackagesPlaced);
     }
 }
 
@@ -287,7 +298,7 @@ fn install_from_store(
         return stage::publish_empty_plan(ctx, store, required_nm_roots);
     }
 
-    tell_used_entries_listener(bridge.as_ref());
+    tell_used_entries(bridge.as_ref());
     let stage::Staged {
         mut staging_guard,
         entries,
