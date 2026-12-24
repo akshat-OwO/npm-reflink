@@ -130,7 +130,7 @@ const CASES = [
   },
   {
     // The second install adds `b`, which only the skipped `a` needs. npm does the first one, because the
-    // tarball URLs name another registry.
+    // tarball URLs name another registry. npm 11.3.0 to 11.5.2 differs too, but fails on these URLs here.
     known: 'command only a skipped package needs',
     npm: [11],
     versions: ['11.6.0', '11.6.1'],

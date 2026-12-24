@@ -448,12 +448,13 @@ export const RULES = [
     },
   },
   {
-    // npm lists the packages it skipped, and what only they need, in the Hidden Lockfile. Its next
-    // `npm install` misses the command of such a dependency and installs the package.
+    // npm 11.3.0 to 11.6.1 lists the packages it skipped, and what only they need, in the Hidden Lockfile.
+    // Its next `npm install` misses the command of such a dependency and installs the package.
     known: 'command only a skipped package needs',
     docs: ACCEPTED,
     explains({ found, plain, reflink, npmVersion, run, history }) {
-      if (!['11.6.0', '11.6.1'].includes(npmVersion) || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      if (order(npmVersion, '11.3.0') < 0 || order(npmVersion, '11.6.2') >= 0) return [];
+      if (run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
       const packages = lockedPackages(plain);
       const excluded = excludedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked));
       const projects = Object.keys(packages).filter((at) => !at.includes('node_modules/'));

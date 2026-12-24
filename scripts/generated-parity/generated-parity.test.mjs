@@ -596,9 +596,9 @@ test('knows the command that npm adds because only a skipped package needs it', 
   const again = { npmVersion: '11.6.1', status: 'noop', run, history: [{ edits: [], run: ['ci'], exit: 0 }, { edits: [], run, exit: 0 }] };
   const adds = (packages, options = {}, ours = kept) => known({ packages, tree }, { packages, tree: ours }, { ...again, ...options });
   const rule = 'command only a skipped package needs';
-  for (const npmVersion of ['11.6.0', '11.6.1']) assert.deepEqual(adds(locked(), { npmVersion }), [[rule], 0, true], npmVersion);
+  for (const npmVersion of ['11.3.0', '11.5.2', '11.6.1']) assert.deepEqual(adds(locked(), { npmVersion }), [[rule], 0, true], npmVersion);
 
-  for (const npmVersion of ['11.5.2', '11.6.2', '12.0.0']) assert.deepEqual(adds(locked(), { npmVersion })[0], [], npmVersion);
+  for (const npmVersion of ['11.2.0', '11.6.2', '12.0.0']) assert.deepEqual(adds(locked(), { npmVersion })[0], [], npmVersion);
   assert.deepEqual(adds(locked(), { run: ['ci'] })[0], [], 'npm ci');
   assert.deepEqual(adds(locked(), { history: [{ edits: [], run, exit: 0 }] })[0], [], 'the first install');
   assert.deepEqual(adds(locked({}, {}))[0], [], 'a package without a command');
