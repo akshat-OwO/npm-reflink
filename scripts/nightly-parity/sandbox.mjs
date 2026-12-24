@@ -9,6 +9,7 @@
 // `ignore-scripts` is also in the environment for the npm processes npm starts itself.
 
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -94,6 +95,69 @@ function storeFiles(store) {
   return files;
 }
 
+const pick = (...parts) => createHash('sha256').update(parts.join('\0')).digest().readUInt32BE(0);
+
+/**
+ * Leaves the store as a power loss before the first sync could: every entry is in doubt, some files
+ * are empty, some records are gone. New files replace the damaged ones, so hardlinks elsewhere keep
+ * their contents.
+ */
+async function losePower(store, round) {
+  const v2 = path.join(store, 'v2');
+  const sync = path.join(v2, 'sync');
+  if (!fs.existsSync(sync)) return { entries: 0, damaged: 0, records: 0 };
+  fs.rmSync(path.join(v2, 'check.lock'), { force: true });
+  await delay(100);
+  for (const name of fs.readdirSync(sync)) fs.rmSync(path.join(sync, name), { force: true });
+  fs.writeFileSync(path.join(sync, 'boot-lost'), '');
+  const count = { entries: 0, damaged: 0, records: 0 };
+  for (const kind of ['packages', 'writable-packages']) {
+    const dir = path.join(v2, kind);
+    // compare-trees.cjs recognizes a stored file in a checkout by its other links.
+    if (fs.existsSync(dir)) spawnSync('cp', ['-al', dir, path.join(store, `kept-${kind}-${round}`)]);
+    for (const shard of unlessGone(() => fs.readdirSync(dir), [])) {
+      if (shard.startsWith('.tmp-')) continue;
+      for (const name of fs.readdirSync(path.join(dir, shard))) {
+        const entry = path.join(dir, shard, name);
+        if (name.startsWith('.tmp-') || !fs.lstatSync(entry).isDirectory()) continue;
+        count.entries += 1;
+        if (pick(round, entry) % 3 !== 0) continue;
+        const files = fs
+          .readdirSync(entry, { recursive: true, withFileTypes: true })
+          .filter((file) => file.isFile())
+          .map((file) => path.join(file.parentPath, file.name))
+          .sort();
+        if (files.length === 0) continue;
+        const file = files[pick(round, entry, 'file') % files.length];
+        const { mode } = fs.lstatSync(file);
+        const parent = path.dirname(file);
+        const parentMode = fs.lstatSync(parent).mode;
+        fs.chmodSync(parent, parentMode | 0o700);
+        fs.rmSync(file);
+        if (pick(round, entry, 'gone') % 4 !== 0) {
+          fs.writeFileSync(file, '');
+          fs.chmodSync(file, mode & 0o7777);
+        }
+        fs.chmodSync(parent, parentMode & 0o7777);
+        count.damaged += 1;
+      }
+    }
+  }
+  if (pick(round, 'records') % 5 === 0) {
+    const records = path.join(v2, 'records');
+    const files = unlessGone(() => fs.readdirSync(records, { recursive: true, withFileTypes: true }), [])
+      .filter((file) => file.isFile())
+      .map((file) => path.join(file.parentPath, file.name));
+    const fresh = path.join(v2, 'new-records');
+    if (fs.existsSync(fresh)) files.push(fresh);
+    for (const at of files) {
+      fs.truncateSync(at, Math.floor(fs.statSync(at).size / 2));
+      count.records += 1;
+    }
+  }
+  return count;
+}
+
 export class Sandbox {
   // Package Store -> its files when the last install that used it ended.
   #stores = new Map();
@@ -151,8 +215,9 @@ export class Sandbox {
       npm_config_userconfig: this.npmrc,
       npm_config_globalconfig: `${this.npmrc}-global`,
       npm_config_update_notifier: 'false',
-      npm_config_ignore_scripts: 'true',
-      npm_config_script_shell: this.noShell,
+      ...(process.env.NR_BUILDS
+        ? { npm_config_ignore_scripts: 'false', ...(this.npmMajor >= 12 && { npm_config_dangerously_allow_all_scripts: 'true' }) }
+        : { npm_config_ignore_scripts: 'true', npm_config_script_shell: this.noShell }),
       npm_config_git: this.git,
       ...this.env,
     };
@@ -295,12 +360,21 @@ export class Sandbox {
   /** One npm process in `cwd`, a folder of the checkout, as earlier installs left it. */
   async npmIn(side, cwd, { args, timeoutMs, log }) {
     const store = side.hook ? path.join(this.workDir, side.dir, 'store') : null;
-    if (store) this.checkStore(store);
+    if (store) {
+      this.checkStore(store);
+      this.round = (this.round ?? 0) + 1;
+      const lost = process.env.NR_DAMAGE ? await losePower(store, this.round) : { entries: 0 };
+      if (lost.entries > 0) fs.appendFileSync(process.env.POWER_LOG, `${JSON.stringify(lost)}\n`);
+    }
     const [stdout, stderr] = ['stdout', 'stderr'].map((name) => path.join(this.logs, `${log}.${name}`));
     const started = Date.now();
     const exit = await run('npm', args, { cwd, env: this.npmEnv(side), stdout, stderr, timeoutMs });
     const ms = Date.now() - started;
     if (store) this.recordStore(store);
+    if (store && process.env.BUILD_LOG) {
+      const count = (text) => fs.readFileSync(stderr, 'utf8').split(text).length - 1;
+      fs.appendFileSync(process.env.BUILD_LOG, `${JSON.stringify({ hits: count('build hit '), misses: count('build miss '), saves: count('build save ') - count('build save skipped') - count('build save failed'), skipped: count('build save skipped'), fastPath: count('fast-path status=done') })}\n`);
+    }
 
     const locks = {};
     for (const name of ['package-lock.json', 'node_modules/.package-lock.json']) {

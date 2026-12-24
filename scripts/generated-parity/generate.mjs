@@ -185,7 +185,7 @@ function makePackages(random) {
       if (random.chance(6)) definition.deprecated = `${name} ${version} is old`;
       if (random.chance(10)) definition.funding = random.pick(['https://example.com/a', { url: 'https://example.com/b' }]);
       if (random.chance(8)) definition.engines = { node: random.pick(['>=10', '>=99']) };
-      if (random.chance(8)) definition.scripts = { install: 'node index.js' };
+      if (random.chance(process.env.NR_BUILDS ? 35 : 8)) definition.scripts = { install: 'node index.js' };
     }
   }
   for (const [id, target] of Object.entries(targets)) {

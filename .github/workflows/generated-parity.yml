@@ -22,12 +22,25 @@ on:
         description: "Only the project of this seed, on every npm. Empty uses fresh seeds."
         type: string
         default: ""
+      base:
+        type: string
+        default: ""
+      builds:
+        type: boolean
+        default: false
+      damage:
+        type: boolean
+        default: false
+      binary:
+        description: "Commit to build npm-reflink from, instead of this one"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.run_id }}
 
 jobs:
   compare:
@@ -54,7 +67,13 @@ jobs:
           package-manager-cache: false
 
       - name: Build release binary
-        run: cargo build --release --locked -p npm-reflink-cli
+        run: |
+          if [ -n "${{ inputs.binary }}" ]; then
+            git fetch -q --depth 1 origin "${{ inputs.binary }}"
+            git restore --source FETCH_HEAD -- crates Cargo.toml Cargo.lock
+            git log -1 --oneline FETCH_HEAD
+          fi
+          cargo build --release --locked -p npm-reflink-cli
 
       # The base of the seeds is the run's ID, so a run's log is enough to repeat it.
       - name: Compare generated projects
@@ -62,7 +81,9 @@ jobs:
           MINUTES: ${{ inputs.minutes || '40' }}
           NPM: ${{ inputs.npm || '10 11.6.1 11 latest' }}
           SEED: ${{ inputs.seed }}
-          BASE: ${{ github.run_id }}.${{ github.run_attempt }}
+          BASE: ${{ inputs.base || format('{0}.{1}', github.run_id, github.run_attempt) }}
+          NR_BUILDS: ${{ inputs.builds && '1' || '' }}
+          NR_DAMAGE: ${{ inputs.damage && '1' || '' }}
         run: |
           set -euo pipefail
           args=(--out "$RUNNER_TEMP/results" --jobs 4)
@@ -71,13 +92,15 @@ jobs:
           if [ -n "$SEED" ]; then
             args+=(--seed "$SEED")
           else
-            args+=(--known --base "$BASE" --minutes "$MINUTES")
+            args+=(--base "$BASE" --minutes "$MINUTES")
           fi
+          export POWER_LOG="$RUNNER_TEMP/power.log" BUILD_LOG="$RUNNER_TEMP/build.log"; touch "$POWER_LOG" "$BUILD_LOG"
           status=0
           node scripts/generated-parity/run.mjs "${args[@]}" || status=$?
           if [ -f "$RUNNER_TEMP/results/summary.md" ]; then
             cat "$RUNNER_TEMP/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
+          for log in "$POWER_LOG" "$BUILD_LOG"; do python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; print(sys.argv[1].split("/")[-1], len(r), {k: sum(x[k] for x in r) for k in (r[0] if r else {})})' "$log" | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/results/counts.txt"; done
           exit "$status"
 
       - name: Upload results

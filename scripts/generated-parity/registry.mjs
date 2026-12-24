@@ -67,7 +67,8 @@ function manifestOf(name, version, definition) {
 function addFiles(files, folder, packages, name, version) {
   const { manifest, bundled, binMode } = manifestOf(name, version, packages[name][version]);
   files.push([`${folder}/package.json`, `${JSON.stringify(manifest, null, 2)}\n`, 0o644]);
-  files.push([`${folder}/index.js`, `module.exports = '${name}@${version}';\n`, 0o644]);
+  const builds = process.env.NR_BUILDS && manifest.scripts?.install ? `require('fs').writeFileSync(__dirname + '/built.js', 'built ${name}@${version}\\n'.repeat(50));\n` : '';
+  files.push([`${folder}/index.js`, `module.exports = '${name}@${version}';\n${builds}`, 0o644]);
   const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin ?? {});
   for (const bin of new Set(bins)) {
     const content = `#!/usr/bin/env node\nconsole.log('${name}@${version} ${bin}');\n`;
