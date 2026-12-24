@@ -604,18 +604,36 @@ fn a_candidate_lists_direct_dependencies_whose_files_no_script_changes() {
         script("node_modules/bundler/node_modules/placed"),
         script("node_modules/scripted"),
     ];
-    let candidates =
-        plan_build_candidates(&plan, &packages, &scripts, &[], Path::new("/nonexistent"));
+    let bin = PlannedBinLink {
+        link_rel_path: "node_modules/.bin/hoisted".to_owned(),
+        bin_dir_rel: "node_modules/.bin".to_owned(),
+        symlink_target: "../hoisted/cli.js".to_owned(),
+        node_path: "node_modules/hoisted".to_owned(),
+        target_rel_in_pkg: "cli.js".to_owned(),
+        workspace_target: None,
+        store_target: None,
+    };
+    let candidates = plan_build_candidates(
+        &plan,
+        &packages,
+        &scripts,
+        &[bin],
+        Path::new("/nonexistent"),
+    );
     let dependency = |name: &str, location: &str, integrity: String| BuildDependency {
         name: name.to_owned(),
         location: location.to_owned(),
         integrity,
         bundle_path: None,
+        bins: Vec::new(),
     };
     assert_eq!(
         candidates[0].dependencies,
         [
-            dependency("hoisted", "node_modules/hoisted", sri(3)),
+            BuildDependency {
+                bins: vec!["cli.js".to_owned()],
+                ..dependency("hoisted", "node_modules/hoisted", sri(3))
+            },
             dependency("nested", "node_modules/built/node_modules/nested", sri(2)),
         ]
     );
