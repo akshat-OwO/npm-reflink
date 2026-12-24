@@ -1,3 +1,4 @@
+mod lockfile_layout;
 mod missing_bundles;
 mod without_skipped;
 
