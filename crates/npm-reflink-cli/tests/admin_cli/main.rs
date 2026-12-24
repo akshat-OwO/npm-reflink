@@ -6,6 +6,9 @@ mod common;
 #[cfg(unix)]
 mod parity;
 
+#[cfg(test)]
+mod verify;
+
 use std::{
     fs,
     io::Write as _,
@@ -80,7 +83,9 @@ fn cli_without_arguments_is_silent_and_help_lists_public_commands() {
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    for public in ["enable", "disable", "status", "gc", "doctor", "hook"] {
+    for public in [
+        "enable", "disable", "status", "verify", "gc", "doctor", "hook",
+    ] {
         assert!(commands.contains(&public), "missing {public}: {help}");
     }
     for internal in [

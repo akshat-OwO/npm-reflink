@@ -106,10 +106,10 @@ impl Store {
             return Ok(());
         };
         let set_aside = pause::without(|| {
-            if !self.set_aside(&entry, identity, &damage, used.project) {
+            if !self.set_aside(&entry, identity, &damage, Some(used.project)) {
                 return Ok(false);
             }
-            self.rebuild(integrity, kind, unpack).map(|()| true)
+            self.rebuild(integrity, kind, unpack).map(|_| true)
         })?;
         if !set_aside {
             return Ok(());
@@ -150,17 +150,17 @@ impl Store {
         compared
     }
 
-    pub(super) fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+    pub(crate) fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         self.ensure_not_being_deleted()?;
         set_mode_and_keep_execute_bits(path, mode)
     }
 
-    fn rebuild(
+    pub(crate) fn rebuild(
         &self,
         integrity: &Integrity,
         kind: EntryKind,
         unpack: UnpackTarball<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut has_tarball = true;
         let rebuilt = self.ingest_as(
             integrity,
@@ -178,8 +178,9 @@ impl Store {
             },
         );
         match rebuilt {
+            Ok(_) => Ok(true),
             Err(err) if has_tarball => Err(err),
-            _ => Ok(()),
+            Err(_) => Ok(false),
         }
     }
 
@@ -273,7 +274,7 @@ impl Store {
             .map_err(record_err)
     }
 
-    pub(super) fn unpack_expected(
+    pub(crate) fn unpack_expected(
         &self,
         entry: &StoreEntry,
         staging: &Path,
@@ -349,7 +350,7 @@ impl Store {
             .map_err(record_err)?;
         self.announce(&(kind, integrity), &staging)?;
         let replaced = pause::without(|| {
-            self.set_aside(entry, identity, &damage, used.project)
+            self.set_aside(entry, identity, &damage, Some(used.project))
                 && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
         });
         if replaced {

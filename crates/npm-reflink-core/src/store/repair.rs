@@ -118,12 +118,12 @@ impl Store {
         locked(&self.checks.ingested).insert((entry.kind, entry.integrity));
     }
 
-    pub(super) fn set_aside(
+    pub(crate) fn set_aside(
         &self,
         entry: &StoreEntry,
         checked: Option<FsIdentity>,
         damage: &Damage,
-        project: &Path,
+        notice_project: Option<&Path>,
     ) -> bool {
         if self.is_being_deleted() {
             return false;
@@ -154,13 +154,15 @@ impl Store {
         };
         if !self.is_being_deleted() {
             let _ = self.log_repair(&repair);
-            let _ = append_line(
-                &self.repair_notice_path(),
-                &RepairNotice {
-                    repair,
-                    project: project.to_path_buf(),
-                },
-            );
+            if let Some(project) = notice_project {
+                let _ = append_line(
+                    &self.repair_notice_path(),
+                    &RepairNotice {
+                        repair,
+                        project: project.to_path_buf(),
+                    },
+                );
+            }
         }
         crate::fault::point("check-set-aside");
         let _ = remove_tree_force(&aside);

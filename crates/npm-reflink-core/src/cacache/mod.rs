@@ -144,6 +144,7 @@ pub use pending::{InstallUse, NpmProcess, PENDING_CHECKS_DIR};
 mod quiet;
 
 mod used;
+pub(crate) use used::unpack_cached;
 pub use used::{CheckWait, UsedEntries, check_pending};
 
 mod bridge;

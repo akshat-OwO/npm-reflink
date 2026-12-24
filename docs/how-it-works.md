@@ -179,6 +179,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 - A Store Entry never changes after Ingestion.
 - On a store miss, npm-reflink first unpacks the tarball from npm's cache, `_cacache`. npm-reflink never goes to the network itself ([ADR 0002](adr/0002-delegate-network-fetches-to-npm.md)).
 - `npm-reflink gc` deletes entries that no install used recently.
+- `npm-reflink verify` checks every Store Entry on demand against its Entry Record and npm's cache, and `npm-reflink verify --repair` removes or rebuilds damaged entries.
 
 ### Checking Store Entries
 
@@ -189,6 +190,9 @@ npm checks a tarball's hash each time it reads its cache. npm-reflink does the s
 - **Damage.** A damaged entry is set aside and built again from npm's cache. If npm's cache lacks the tarball, the next install downloads it. A Built Store Entry or a prepared Git dependency counts as missing, so its scripts or `prepare` run again. Every saved build is dropped too, because it could have been made from the damaged files. The next install prints a warning that names the package and the project that used it.
 - **Permissions.** A changed mode alone isn't damage, because a package's script can change it through a hardlink. The check puts the mode back without a warning, also in the projects that share the file. The exception is an added execute bit. It stays in the store and is written to the record, because a program that a script or tool made executable has to keep running.
 - **Entries without a record**, left by an older release or because the disk was full, still take the Fast-Path. The check after the first install that uses one unpacks its tarball from npm's cache, compares the two, and replaces the entry if they differ. Without the tarball, it records the entry as it is.
+
+- `npm-reflink doctor` checks the installation and points to `npm-reflink verify` for store integrity.
+- `npm-reflink verify` takes the Store Lock like `gc`, files `v2/new-records` when `v2/check.lock` is free, and compares every non-legacy entry without trusting mtime alone. Entries without content hashes are compared against npm's local cache tarball when present, or reported as `unverified` when metadata matches and the tarball is absent. Entries without a record are reported as `no-record`. `Adopted` entries are labeled because they prove less. Mode-only changes are not damage and `--repair` restores modes while keeping added execute bits. `--repair` logs to `v2/repairs`, drops every saved build, rebuilds from npm's cache when available without going to the network, and reminds users that existing `node_modules` holding hardlinks to damaged entries need a reinstall.
 
 What this leaves uncovered:
 
@@ -245,7 +249,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 
 | Directory | What it holds |
 | --- | --- |
-| `crates/npm-reflink-cli/src/` | The `npm-reflink` binary. `cli.rs` defines the commands. `fast_path/` runs a Fast-Path Install for the hook. `worker/` is the stdio worker of the Extract Hook; [the worker protocol](worker-protocol.md) defines its requests. `admin/` holds `enable`, `disable`, `status`, `gc`, `doctor` and the shell profile. `admin/scratch/` copies a project and installs the copy for `doctor --benchmark` and `doctor --parity`, and `admin/parity/` compares the two installs. `hook/` renders the hook files and writes them. `progress.rs` draws the progress display during `fast-path`. |
+| `crates/npm-reflink-cli/src/` | The `npm-reflink` binary. `cli.rs` defines the commands. `fast_path/` runs a Fast-Path Install for the hook. `worker/` is the stdio worker of the Extract Hook; [the worker protocol](worker-protocol.md) defines its requests. `admin/` holds `enable`, `disable`, `status`, `verify`, `gc`, `doctor` and the shell profile. `admin/scratch/` copies a project and installs the copy for `doctor --benchmark` and `doctor --parity`, and `admin/parity/` compares the two installs. `hook/` renders the hook files and writes them. `progress.rs` draws the progress display during `fast-path`. |
 | `crates/npm-reflink-cli/hook/` | The hook's JavaScript, bundled by `crates/npm-reflink-cli/build.rs`. See [The hook bundle](#the-hook-bundle). |
 | `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
 | `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree, swaps it into `node_modules` under the project lock, and clears what an interrupted install left (`recover.rs`). `sys/` holds the platform syscalls. |

@@ -212,10 +212,12 @@ mod lookup;
 use lookup::is_real_dir;
 
 mod ingest;
+pub(crate) use ingest::StagingGuard;
 use ingest::{Phase, RecordTo, StagedContents};
 
 mod record;
 use record::Found;
+pub(crate) use record::{Compared, ContentCheck, scan_tree};
 pub use record::{
     ContentHash, ContentHashes, Damage, DamageKind, ENTRY_RECORD_EXTENSION, EntryRecord, Mtime,
     NEW_RECORDS_FILE, Provenance, RECORDS_DIR, RecordState, RecordedNode, RecordedPath,
@@ -244,12 +246,10 @@ pub use install_scripts::{INSTALL_SCRIPT_RECORD_FILE, InstallScriptRecord};
 
 mod modes;
 pub(crate) use modes::{
-    create_symlink, ensure_dir_owner_writable, lexical_target_within_root, remove_tree_force,
-    seal_dir_read_only, seal_entry_root,
+    create_symlink, ensure_dir_owner_writable, ensure_dir_read_only, lexical_target_within_root,
+    remove_tree_force, seal_dir_read_only, seal_entry_root,
 };
-use modes::{
-    ensure_dir_read_only, finalize_staged_tree, is_dir_read_only, set_dir_writable_entry_mode,
-};
+use modes::{finalize_staged_tree, is_dir_read_only, set_dir_writable_entry_mode};
 
 #[cfg(test)]
 mod tests;

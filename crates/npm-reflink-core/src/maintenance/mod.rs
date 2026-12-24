@@ -49,6 +49,9 @@ pub enum MaintenanceError {
     #[error("the Package Store at `{root}` is in use by an install")]
     Busy { root: PathBuf },
 
+    #[error("a background Entry Check is running for the Package Store at `{root}`")]
+    CheckBusy { root: PathBuf },
+
     #[error("the filesystem holding the Package Store at `{root}` does not support file locks")]
     LockUnsupported { root: PathBuf },
 
@@ -115,6 +118,12 @@ pub use usage::usage;
 mod gc;
 pub use gc::collect_garbage;
 
+mod verify;
+pub use verify::{
+    EntryProvenance, EntryStatus, RepairAction, VerifiedEntry, VerifyOptions, VerifyReport,
+    verify_store,
+};
+
 mod layout;
 #[cfg(test)]
 use layout::sorted_real_dirs;
@@ -122,3 +131,6 @@ use layout::{PackumentIndexFile, scan};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod verify_tests;

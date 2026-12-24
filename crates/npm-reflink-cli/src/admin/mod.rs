@@ -10,6 +10,7 @@ mod parity;
 mod profile;
 mod scratch;
 mod status;
+mod verify;
 
 use std::{
     collections::BTreeMap,
@@ -50,6 +51,19 @@ pub struct DisableArgs {}
 
 #[derive(Debug, Args)]
 pub struct StatusArgs {}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    #[arg(
+        long,
+        help = "Set damaged entries aside, rebuild from npm's cache where possible, and drop \
+                saved builds. Never accesses the network"
+    )]
+    repair: bool,
+
+    #[arg(long, help = "Print the report as JSON")]
+    json: bool,
+}
 
 #[derive(Debug, Args)]
 pub struct GcArgs {
@@ -113,6 +127,18 @@ pub fn run_status(_args: StatusArgs) -> ExitCode {
     report(AdminEnv::from_process().and_then(|env| {
         let text = status::render(&env, &status::gather(&env)?);
         Ok(print_out(&text, ExitCode::SUCCESS))
+    }))
+}
+
+pub fn run_verify(args: VerifyArgs) -> ExitCode {
+    report(AdminEnv::from_process().and_then(|env| {
+        let (out, failed) = verify::run(&env, args.repair, args.json)?;
+        let code = if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+        Ok(print_out(&out, code))
     }))
 }
 

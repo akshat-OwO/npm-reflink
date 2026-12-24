@@ -43,6 +43,7 @@ In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment setting
 | Command | What it does |
 | --- | --- |
 | `npm-reflink status` | Shows Package Store usage, the last [repair](#damaged-packages-in-the-store), and whether the hook is active in this shell. |
+| `npm-reflink verify [--repair] [--json]` | Checks every Store Entry against its Entry Record, reports damaged, unverified, and unrecorded entries, and optionally repairs damage from npm's cache. See [Verify the Package Store](#verify-the-package-store). |
 | `npm-reflink doctor` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support, and npm. Prints a fix for each problem. |
 | `npm-reflink doctor --json` | Prints the same report as JSON. |
 | `npm-reflink doctor --benchmark [--runs N]` | Times `npm ci` on this project with and without npm-reflink. See [Benchmark your project](#benchmark-your-project). |
@@ -123,6 +124,22 @@ npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `
 - Instead of more than three warnings you get one. It names up to three packages, how many more there were, and every project to run `npm ci` in.
 - Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
 - `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
+- Run `npm-reflink verify` to check every Store Entry on demand.
+
+### Verify the Package Store
+
+`npm-reflink verify` checks every Store Entry against its Entry Record. It takes the Store Lock while it runs, so it reports that the store is busy if an install is running. It never accesses the network.
+
+- It files pending records from `v2/new-records` first when no background Entry Check holds `v2/check.lock`. If a background check holds the lock, a read-only `verify` notes that those records were not filed, and `verify --repair` exits with an error so the two processes do not race.
+- For entries whose record has content hashes, it hashes every file and checks paths, types, sizes, and symlink targets without trusting modification times.
+- For unpacked entries without content hashes, it unpacks the tarball from npm's cache and compares contents. If npm's cache no longer has the tarball and metadata still matches, the entry is reported as `unverified` rather than `verified` or `damaged`.
+- Entries with no Entry Record are reported as `no-record`, not as `verified` or `damaged`.
+- `Adopted` records were created as found without a tarball to compare against, so they prove less than `Ingested` or `Built` records. `verify` counts and labels them separately.
+- A changed file mode alone is not damage. `verify --repair` restores the mode while keeping any added execute bit.
+- Add `--repair` to set damaged entries aside, rebuild them from npm's cache when the tarball is available, log repairs to `v2/repairs`, and drop every saved build because a build made from damaged files has a sound record of its own.
+- Add `--json` for machine-readable output.
+- `verify` exits non-zero whenever it finds damage, with or without `--repair`.
+- Existing `node_modules` directories holding hardlinks to a damaged entry still contain the damaged files after repair and need a reinstall, for example `npm ci`.
 
 Until the check has run, installs can use a damaged copy:
 
