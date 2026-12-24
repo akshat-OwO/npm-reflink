@@ -242,9 +242,11 @@ const link = {
   targetRelInPkg: 'cli.js',
 };
 
-for (const [label, content, mode, linked, createdByInstall, sent] of [
+for (const [label, content, mode, linked, createdByInstall, sent, npmMajor = 11] of [
   ['executable', '#!/usr/bin/env node\n', 0o755, false, true, false],
   ['writable by all', '#!/usr/bin/env node\n', 0o777, false, true, true],
+  ['writable by all, npm 12', '#!/usr/bin/env node\n', 0o777, false, true, false, 12],
+  ['not executable, npm 12', '#!/usr/bin/env node\n', 0o644, false, true, true, 12],
   ['not executable', '#!/usr/bin/env node\n', 0o644, false, true, true],
   ['Windows line ending', '#!/usr/bin/env node\r\n', 0o755, false, true, true],
   ['executable Package Store file', '#!/usr/bin/env node\n', 0o555, true, true, false],
@@ -262,7 +264,8 @@ for (const [label, content, mode, linked, createdByInstall, sent] of [
     calls.push(JSON.parse(options.input));
     return { status: 0, stdout: '0' };
   };
-  linkBinPhase({ fs, path, spawnSync, bin: 'x' }, where, [link], new Set(), createdByInstall);
+  const h = { fs, path, spawnSync, bin: 'x', npmMajor };
+  linkBinPhase(h, where, [link], new Set(), createdByInstall);
   assert.deepEqual(calls, sent ? [[link]] : [], `case ${label}`);
 }
 

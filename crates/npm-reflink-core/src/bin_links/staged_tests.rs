@@ -115,17 +115,20 @@ fn a_replaced_command_shares_its_execute_bit_inside_the_project_only() {
 
     let meta = |file: &Path| fs::metadata(file).unwrap();
     let (unix, windows) = ("#!/usr/bin/env node\n", "#!/usr/bin/env node\r\n");
-    for (case, mode, content, shared_after, other_mode) in [
-        ("a dependency's own file", 0o644, unix, true, 0o755),
+    for (case, umask, mode, content, shared_after, other_mode) in [
+        ("a dependency's own file", 0o022, 0o644, unix, true, 0o755),
         (
-            "one with a Windows line ending",
-            0o644,
-            windows,
-            false,
-            0o755,
+            "one only its owner may use",
+            0o077,
+            0o600,
+            unix,
+            true,
+            0o700,
         ),
-        ("a Package Store file", 0o444, unix, false, 0o444),
+        ("a Windows line ending", 0o022, 0o644, windows, false, 0o755),
+        ("a Package Store file", 0o022, 0o444, unix, false, 0o444),
     ] {
+        let umask = Umask::new(umask);
         let tmp = TempDir::new().unwrap();
         let project = tmp.path();
         let package = project.join("node_modules/tool");
@@ -147,9 +150,9 @@ fn a_replaced_command_shares_its_execute_bit_inside_the_project_only() {
             workspace_target: None,
             store_target: None,
         };
-        fix_replaced_bins(project, &[bin], Umask::new(0o022)).unwrap();
+        fix_replaced_bins(project, &[bin], umask).unwrap();
 
-        assert_eq!(meta(&command).mode() & 0o777, 0o755, "{case}");
+        assert_eq!(meta(&command).mode() & 0o777, umask.exec_mode(), "{case}");
         assert_eq!(
             meta(&command).ino() == meta(&other).ino(),
             shared_after,

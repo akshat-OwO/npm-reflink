@@ -192,7 +192,7 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
 }
 
 function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
-  const { fs, path, spawnSync, bin } = h;
+  const { fs, path, spawnSync, bin, npmMajor } = h;
   const pending = links.filter((link) => {
     if (
       trashedLocations.has(link.nodePath) ||
@@ -214,7 +214,7 @@ function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
     } catch {
       return true;
     }
-    return createdByInstall && needsBinFix(fs, target);
+    return createdByInstall && needsBinFix(fs, target, npmMajor);
   });
   if (pending.length === 0) {
     return;
@@ -236,7 +236,7 @@ function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
   debugLog(`bin phase: re-pointed ${(res.stdout || '').trim()} of ${pending.length} .bin link(s)`);
 }
 
-function needsBinFix(fs, file) {
+function needsBinFix(fs, file, npmMajor) {
   let stat;
   try {
     stat = fs.statSync(file);
@@ -247,9 +247,11 @@ function needsBinFix(fs, file) {
     return false;
   }
   const execMode = 0o777 & ~process.umask();
+  const npmKeepsExtraBits = npmMajor >= 12;
+  const checkedBits = npmKeepsExtraBits ? execMode : 0o777;
   const executable = isStoreFile(stat)
     ? (stat.mode & 0o111) === 0o111
-    : (stat.mode & 0o777) === execMode;
+    : (stat.mode & checkedBits) === execMode;
   return !executable || hasWindowsHashbang(fs, file);
 }
 
