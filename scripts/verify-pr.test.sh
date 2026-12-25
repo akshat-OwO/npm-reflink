@@ -216,5 +216,34 @@ else
   not_ok "clean-scratch.sh --dry-run unexpected behavior" "$dry_out"
 fi
 
+# Leading ./ on named relative targets is allowed (while standalone ./ and protected targets stay blocked).
+rel_base="${TMP_ROOT}/rel-base"
+mkdir -p "${rel_base}/cache-test/sub"
+printf 'ok\n' > "${rel_base}/cache-test/sub/a"
+(cd "$rel_base" && HOME="$fake_home" "$CLEAN_SCRATCH" ./cache-test)
+if [ ! -e "${rel_base}/cache-test" ]; then
+  ok "clean-scratch.sh removes leading ./ relative targets"
+else
+  not_ok "clean-scratch.sh failed to remove ./cache-test"
+fi
+set +e
+rel_dot_err="$(cd "$rel_base" && HOME="$fake_home" "$CLEAN_SCRATCH" ./ 2>&1)"
+rel_dot_rc=$?
+set -e
+if [ "$rel_dot_rc" -ne 0 ] && [[ "$rel_dot_err" == *"refusing"* ]]; then
+  ok "clean-scratch.sh still refuses ./"
+else
+  not_ok "clean-scratch.sh did not refuse ./" "rc=${rel_dot_rc}" "err=${rel_dot_err}"
+fi
+set +e
+rel_store_err="$(cd "$fake_home" && HOME="$fake_home" "$CLEAN_SCRATCH" ./.npm-reflink 2>&1)"
+rel_store_rc=$?
+set -e
+if [ "$rel_store_rc" -ne 0 ] && [[ "$rel_store_err" == *"refusing"* ]]; then
+  ok "clean-scratch.sh still refuses ./.npm-reflink in HOME"
+else
+  not_ok "clean-scratch.sh did not refuse ./.npm-reflink" "rc=${rel_store_rc}" "err=${rel_store_err}"
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -197,10 +197,16 @@ is_protected_path() {
 }
 
 validate_target() {
-  local raw="$1"
+  local raw="$1" trimmed
   [ -n "$raw" ] || die "refusing empty path"
-  case "/${raw}/" in
-    */./*|*/../*)
+  trimmed="$(strip_trailing_slashes "$raw")"
+  case "/${trimmed}/" in
+    */../*)
+      die "refusing relative traversal path '${raw}'"
+      ;;
+  esac
+  case "$trimmed" in
+    "."|*/.)
       die "refusing relative traversal path '${raw}'"
       ;;
   esac
