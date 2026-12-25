@@ -254,23 +254,33 @@ try {
     let commented_out = "// enableCompileCache()\n/* enableCompileCache() */\n";
     let always = [true; 4];
     let never = [false; 4];
-    for (index, (case, lib_cli, env, used)) in [
-        ("npm turns it on", NPM_TURNS_IT_ON, None, always),
+    let once_npm_filled_it = [false, false, true, false];
+    for (index, (case, platform, lib_cli, env, used)) in [
+        ("npm turns it on", "linux", NPM_TURNS_IT_ON, None, always),
+        (
+            "npm turns it on, on macOS",
+            "darwin",
+            NPM_TURNS_IT_ON,
+            None,
+            once_npm_filled_it,
+        ),
         (
             "the user names a folder",
+            "linux",
             NPM_TURNS_IT_ON,
             Some(("NODE_COMPILE_CACHE", own)),
             always,
         ),
         (
             "the user turns it off",
+            "linux",
             NPM_TURNS_IT_ON,
             Some(("NODE_DISABLE_COMPILE_CACHE", "1")),
             never,
         ),
-        ("npm doesn't know it", "", None, never),
-        ("npm only mentions it", commented_out, None, never),
-        ("npm names a folder", &with_folder, None, never),
+        ("npm doesn't know it", "linux", "", None, never),
+        ("npm only mentions it", "linux", commented_out, None, never),
+        ("npm names a folder", "linux", &with_folder, None, never),
     ]
     .into_iter()
     .enumerate()
@@ -278,10 +288,15 @@ try {
         let tmp = scratch.path().join(format!("tmp-{index}"));
         fs::create_dir(&tmp).unwrap();
         fs::write(npm.join("lib/cli.js"), lib_cli).unwrap();
+        let on_platform = scratch.path().join("platform.cjs");
+        let text =
+            format!("Object.defineProperty(process, 'platform', {{ value: '{platform}' }});");
+        fs::write(&on_platform, text).unwrap();
         let install_npm = || fs::write(arborist.join("index.js"), "").unwrap();
         install_npm();
         let node = |hook: Option<&Path>, command: &str| {
             let mut cmd = Command::new("node");
+            cmd.arg("--require").arg(&on_platform);
             if let Some(hook) = hook {
                 cmd.arg("--require").arg(hook);
             }
