@@ -290,6 +290,11 @@ fn npm_10_loads_the_bundles_of_packages_it_skips() {
             ],
         );
     }
+    assert_installs_match_npm(
+        "the Package Store is behind a symlink",
+        &published,
+        &[(Step::InstallWithSymlinkedStore, "status=done")],
+    );
 }
 
 #[test]
@@ -469,6 +474,7 @@ enum Step {
     LockWithNpm,
     LockWithoutContentsOf(&'static str),
     Install,
+    InstallWithSymlinkedStore,
     LockWithNpmThenOmitDev,
     Reinstall,
     Repeat,
@@ -526,6 +532,10 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             pkg["devDependencies"] = pkg["dependencies"].take();
             pkg["dependencies"] = json!({ "extra": "1.0.0" });
             args.push("--omit=dev");
+        }
+        if matches!(step, Step::InstallWithSymlinkedStore) {
+            fs::create_dir(work.path().join("real-store")).unwrap();
+            std::os::unix::fs::symlink("real-store", &store).unwrap();
         }
         for project in [&vanilla, &hooked] {
             fs::write(
