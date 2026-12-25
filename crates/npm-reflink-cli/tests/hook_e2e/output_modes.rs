@@ -4,6 +4,68 @@ const YARN_LOCK_WARNING: &str =
     "npm warn npm-reflink found yarn.lock. Updating it is not supported, so it was left as it is\n";
 const FUNDING: &str = "\n2 packages are looking for funding\n  run `npm fund` for details\n";
 
+fn contains_ansi_sgr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'm' {
+                return true;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+fn ansi_sgr_detection_distinguishes_color_from_progress_redraws() {
+    let cases = [
+        ("plain text", "npm-reflink v1.0.0", false),
+        (
+            "progress redraws over 200ms",
+            "\r\u{1b}[2K✓ Read lockfile · 3 packages  5ms\r\n\u{1b}[1A\u{1b}[2KLinked 3 packages",
+            false,
+        ),
+        (
+            "other cursor escapes",
+            "\u{1b}[0K\u{1b}[3A\u{1b}[?25lhello\u{1b}[?25h",
+            false,
+        ),
+        ("unterminated csi", "prefix \u{1b}[38;5;132", false),
+        ("bare escape", "prefix \u{1b}", false),
+        ("empty sgr reset", "plain\u{1b}[m", true),
+        ("zero sgr reset", "plain\u{1b}[0m", true),
+        ("bold style", "\u{1b}[1mnpm-reflink\u{1b}[22m", true),
+        ("256-color mark", "\u{1b}[38;5;132m⣤\u{1b}[39m", true),
+        ("colon truecolor", "\u{1b}[38:2::132:0:64mx\u{1b}[39m", true),
+        (
+            "sgr after redraw escapes",
+            "\r\u{1b}[2K\u{1b}[38;5;78m✓\u{1b}[39m Read lockfile\r\n\u{1b}[1A",
+            true,
+        ),
+        (
+            "sgr after incomplete escape",
+            "\u{1b}[2\u{1b}[31mred\u{1b}[39m",
+            true,
+        ),
+    ];
+    for (case, input, expected) in cases {
+        assert_eq!(contains_ansi_sgr(input), expected, "{case}: {input:?}");
+    }
+}
+
 #[test]
 fn hook_output_modes_silent_quiet_json_and_tty() {
     if !assert_npm_available() {
@@ -155,7 +217,7 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
                 "the UI replaces npm's summary line: {text:?}"
             );
             assert!(
-                raw.contains("\u{1b}[38;5;132m"),
+                contains_ansi_sgr(&raw) && raw.contains("\u{1b}[38;5;132m"),
                 "the mark is plum: {raw:?}"
             );
 
@@ -174,11 +236,8 @@ fn hook_output_modes_silent_quiet_json_and_tty() {
             let no_color = run_in_pty(&tty_cmd(&[], true)).unwrap();
             assert!(no_color.status.success());
             let no_color_raw = String::from_utf8_lossy(&no_color.stdout);
-            let without_redraws = no_color_raw
-                .replace("\u{1b}[2K", "")
-                .replace("\u{1b}[1A", "");
             assert!(
-                without_redraws.contains("npm-reflink v") && !without_redraws.contains('\u{1b}'),
+                no_color_raw.contains("npm-reflink v") && !contains_ansi_sgr(&no_color_raw),
                 "NO_COLOR turns color off: {no_color_raw:?}"
             );
 

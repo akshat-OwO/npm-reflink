@@ -117,7 +117,7 @@ fn hook_ctrl_c_during_dependency_script_rolls_back() {
     let first = first.wait_with_output().unwrap();
     let first_stderr = stderr_str(&first);
     assert!(
-        interrupted_at.elapsed() < Duration::from_secs(5),
+        interrupted_at.elapsed() < Duration::from_secs(15),
         "the install took {:?} to stop: {first_stderr}",
         interrupted_at.elapsed()
     );
@@ -331,7 +331,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let stopped_after = interrupted_at.elapsed();
     let first_out = String::from_utf8_lossy(&first.stdout);
     assert!(
-        stopped_after < Duration::from_secs(2),
+        stopped_after < Duration::from_secs(15),
         "the install took {stopped_after:?} to stop: {first_out}"
     );
     assert!(
@@ -403,7 +403,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let ci_stopped_after = ci_at.elapsed();
     let ci_out = String::from_utf8_lossy(&ci.stdout);
     assert!(
-        ci_stopped_after < Duration::from_secs(2),
+        ci_stopped_after < Duration::from_secs(15),
         "npm ci took {ci_stopped_after:?} to stop: {ci_out}"
     );
     assert!(

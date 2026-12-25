@@ -661,18 +661,25 @@ fn an_entry_checked_after_an_install_used_it_is_not_checked_again_for_that_insta
     let dir = TempDir::new().unwrap();
     let kind = EntryKind::ReadOnly;
     let entry = ingest(&open(&dir, kind), &INTEGRITY);
-    let earlier = used_now();
-    std::thread::sleep(Duration::from_millis(20));
     assert_eq!(after_check(&dir, kind), Some(kind));
     make_writable(&entry.path().join("lib"));
     edit(&entry.path().join("lib/index.js"), "");
 
     let store = open(&dir, kind);
+    let checked_at = store.last_checked(&(kind, INTEGRITY)).unwrap();
+    let earlier = Use {
+        project: Path::new("/app"),
+        before: checked_at - Duration::from_secs(60),
+    };
     store
         .check_entry(&INTEGRITY, kind, &earlier, &not_cached)
         .unwrap();
     assert!(store.lookup(&INTEGRITY).is_some());
-    std::thread::sleep(Duration::from_millis(20));
+
+    fs::File::open(store.entry_record_path(&INTEGRITY, kind))
+        .unwrap()
+        .set_modified(checked_at - Duration::from_secs(60))
+        .unwrap();
     store
         .check_entry(&INTEGRITY, kind, &used_now(), &not_cached)
         .unwrap();
