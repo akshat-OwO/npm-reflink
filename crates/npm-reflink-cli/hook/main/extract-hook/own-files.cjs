@@ -1,4 +1,5 @@
 const GIVE_OWN_FILES_TIMEOUT_MS = 30 * 60_000;
+const FIRST_NPM_MAJOR_IGNORING_PREPARE = 11;
 
 function warnSharedFiles(message) {
   process.emit('log', 'warn', 'npm-reflink', stripControl(message));
@@ -67,6 +68,46 @@ function attachOwnFiles(x) {
       given.set(root, hardlinksOff ? give(root, opts) : giveBeforeScripts(root, opts));
     }
     return given.get(root);
+  };
+  const preparedLinks = new WeakMap();
+  const linksWithPrepare = (tree) => {
+    if (!tree || !tree.inventory) {
+      return [];
+    }
+    if (!preparedLinks.has(tree)) {
+      const links = [...tree.inventory.values()].filter((node) => {
+        const { scripts } = (node.isLink && !node.isStoreLink && node.target.package) || {};
+        return Boolean(scripts && scripts.prepare);
+      });
+      preparedLinks.set(tree, links);
+    }
+    return preparedLinks.get(tree);
+  };
+  x.preparesLinksAnyway = () => {
+    const arb = x.activeArborist;
+    if (
+      !arb ||
+      arb.options.binLinks === false ||
+      Number.parseInt(x.npmVersion, 10) >= FIRST_NPM_MAJOR_IGNORING_PREPARE
+    ) {
+      return false;
+    }
+    const { filterSet } = arb.diff || {};
+    return linksWithPrepare(arb.idealTree).some(
+      (link) => !filterSet || filterSet.size === 0 || filterSet.has(link),
+    );
+  };
+  x.isPrepareOfLink = ({ event, path: folder }) => {
+    if (event !== 'prepare' || typeof folder !== 'string') {
+      return false;
+    }
+    const arb = x.activeArborist;
+    return (
+      !arb ||
+      linksWithPrepare(arb.idealTree).some(
+        (link) => path.resolve(link.target.path) === path.resolve(folder),
+      )
+    );
   };
   x.renewOwnFiles = async (prefix, opts) => {
     const trees = await given.get(path.resolve(prefix));

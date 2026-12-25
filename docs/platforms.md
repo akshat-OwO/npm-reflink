@@ -39,7 +39,7 @@ The store and the project must be on the same filesystem for clones and hardlink
 A package needs private files when any of these is true:
 
 - Its install scripts run in this install. With `--ignore-scripts`, or when the Script Policy skips them, the package is hardlinked like any other.
-- The install runs root or workspace lifecycle scripts, such as `patch-package`.
+- The install runs root or workspace lifecycle scripts, such as `patch-package`. When npm 10 does the install, it runs the `prepare` script of a workspace or a linked `file:` folder even with `--ignore-scripts`, and that counts too.
 - On Linux, your umask hides files from group or others.
 - `NPM_REFLINK_HARDLINKS=0` is set.
 

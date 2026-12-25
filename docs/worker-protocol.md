@@ -123,7 +123,7 @@ It makes sure that the project's own scripts can't write to a file something els
 - It skips a file or folder it isn't allowed to read, copies the rest and then answers with an error. After any other failure, such as a full disk, it stops and answers with an error. Each file it had copied by then keeps its copy, and the next request copies only the rest.
 - With an error the scripts may run on shared files, so it queues the project's Store Entries for the next [check](#check-entries).
 
-The hook sends it with hardlinks on, before `Arborist#reify` and before `@npmcli/run-script`, when an install npm finishes or `npm rebuild` runs the project's or a workspace's scripts. It has 30 minutes, as `give` has. The hook only logs a failure with `NPM_REFLINK_DEBUG=1`, and npm goes on. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead.
+The hook sends it with hardlinks on, before `Arborist#reify` and before `@npmcli/run-script`, when an install npm finishes or `npm rebuild` runs the project's or a workspace's scripts. With `--ignore-scripts` on npm 10 it sends it before the first `prepare` script of a linked folder. It has 30 minutes, as `give` has. The hook only logs a failure with `NPM_REFLINK_DEBUG=1`, and npm goes on. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead.
 
 ### `own-files`
 
