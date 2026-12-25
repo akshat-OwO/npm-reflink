@@ -190,6 +190,14 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
+  if (
+    !fresh &&
+    hiddenText &&
+    !opts.ignoreScripts &&
+    hasRootLifecycleScripts(fs, path, arb.path, ROOT_LIFECYCLE_EVENTS)
+  ) {
+    return declineAfterAudit("the project's own scripts");
+  }
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
   const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb) : null);
   const run = () =>
