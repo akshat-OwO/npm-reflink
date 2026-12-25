@@ -3,7 +3,10 @@ use std::{collections::BTreeSet, path::Path};
 #[cfg(unix)]
 use self::skipped::Skipped;
 #[cfg(unix)]
-use crate::{fast_path::isolation::aliasing::load_lockfile_digests, git_cache::GitMemo};
+use crate::{
+    fast_path::isolation::aliasing::{LOCKFILES, digests_in},
+    git_cache::GitMemo,
+};
 use crate::{fast_path::materializer::PackageMaterializer, store::Store, umask::Umask};
 
 #[cfg(unix)]
@@ -233,9 +236,13 @@ pub fn note_entries_in_use(cwd: &Path, store: &Store) {
 
 #[cfg(unix)]
 pub fn note_entries_in_use(cwd: &Path, store: &Store) {
-    let digests = load_lockfile_digests(cwd);
-    let mut integrities: BTreeSet<_> = digests.integrities.into_values().collect();
-    if !digests.git.is_empty() {
+    let lockfiles = LOCKFILES.map(|lockfile| digests_in(cwd, &[lockfile]));
+    let has_git = lockfiles.iter().any(|digests| !digests.git.is_empty());
+    let mut integrities: BTreeSet<_> = lockfiles
+        .into_iter()
+        .flat_map(|digests| digests.integrities.into_values())
+        .collect();
+    if has_git {
         integrities.extend(GitMemo::new(store.root()).recorded_integrities());
     }
     let entries: Vec<_> = integrities

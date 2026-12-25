@@ -5,9 +5,8 @@ use std::{
 
 #[cfg(unix)]
 use aliasing::{
-    LockfileDigests, dir_has_shared_inode, dir_needs_isolation, entry_paths,
+    LOCKFILES, LockfileDigests, digests_in, dir_has_shared_inode, dir_needs_isolation, entry_paths,
     find_aliased_store_entry, git_memo_alias, isolate_hardlinked_files_in_dir,
-    load_lockfile_digests,
 };
 
 use crate::{
@@ -104,7 +103,7 @@ fn store_dirs_for_installed_dir(
     lockfile_digests: &mut Option<LockfileDigests>,
     git_entries: &mut Option<Vec<PathBuf>>,
 ) -> Vec<PathBuf> {
-    let digests = lockfile_digests.get_or_insert_with(|| load_lockfile_digests(cwd));
+    let digests = lockfile_digests.get_or_insert_with(|| digests_in(cwd, &LOCKFILES));
     let rel = dir.strip_prefix(cwd).ok().and_then(|p| p.to_str());
     let lockfile_entry = rel
         .and_then(|rel| digests.integrities.get(rel))

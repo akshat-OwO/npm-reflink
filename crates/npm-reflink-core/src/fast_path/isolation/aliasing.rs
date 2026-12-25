@@ -89,9 +89,15 @@ pub(crate) struct LockfileDigests {
     pub(crate) actual: BTreeSet<String>,
 }
 
-pub(crate) fn load_lockfile_digests(cwd: &Path) -> LockfileDigests {
+pub(crate) const LOCKFILES: [&str; 3] = [
+    "node_modules/.package-lock.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+];
+
+pub(crate) fn digests_in(cwd: &Path, lockfiles: &[&str]) -> LockfileDigests {
     let mut out = LockfileDigests::default();
-    for rel in ["node_modules/.package-lock.json", "package-lock.json"] {
+    for &rel in lockfiles {
         let Ok(bytes) = fs::read(cwd.join(rel)) else {
             continue;
         };
