@@ -51,6 +51,7 @@ Run `npm ci` and `npm install` as usual. Nothing goes in your project, and there
 | Check that your project installs the same as with npm | `npm-reflink doctor --parity` |
 | See why an install fell back to npm | `npm-reflink plan --all-reasons -- ci` |
 | Show store size and hook status | `npm-reflink status` |
+| Check the store for damaged packages | `npm-reflink verify` |
 | Delete packages unused for 30 days | `npm-reflink gc` |
 | Remove the hook from your shell profile | `npm-reflink disable` |
 

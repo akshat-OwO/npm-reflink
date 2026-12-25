@@ -43,6 +43,25 @@ impl IntegrityMemo {
     pub fn put(&self, key: &MemoKey<'_>, value: FoundIntegrity) -> io::Result<()> {
         write_record(&self.dir, &key.render(), &value.to_sri())
     }
+
+    pub(crate) fn known_sha1s(&self) -> BTreeMap<Integrity, Sha1Digest> {
+        let files_in = |dir: &Path| {
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|file| file.path())
+        };
+        files_in(&self.dir)
+            .flat_map(|shard| files_in(&shard))
+            .filter_map(|record| {
+                let record = fs::read_to_string(record).ok()?;
+                let (_, value) = record.split_once('\n')?;
+                let found = FoundIntegrity::parse(value.strip_suffix('\n')?)?;
+                Some((found.sha512, found.sha1?))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]

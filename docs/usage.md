@@ -43,6 +43,7 @@ In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment setting
 | Command | What it does |
 | --- | --- |
 | `npm-reflink status` | Shows Package Store usage, the last [repair](#damaged-packages-in-the-store), and whether the hook is active in this shell. |
+| `npm-reflink verify [--repair] [--json]` | Checks every Store Entry against its Entry Record, reports damaged, unverified, and unrecorded entries, and optionally repairs damage from npm's cache. See [Verify the Package Store](#verify-the-package-store). |
 | `npm-reflink doctor` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support, and npm. Prints a fix for each problem. |
 | `npm-reflink doctor --json` | Prints the same report as JSON. |
 | `npm-reflink doctor --benchmark [--runs N]` | Times `npm ci` on this project with and without npm-reflink. See [Benchmark your project](#benchmark-your-project). |
@@ -123,6 +124,7 @@ npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `
 - Instead of more than three warnings you get one. It names up to three packages, how many more there were, and every project to run `npm ci` in.
 - Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
 - `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
+- Run `npm-reflink verify` to check every Store Entry on demand.
 
 Until the check has run, installs can use a damaged copy:
 
@@ -132,6 +134,22 @@ Until the check has run, installs can use a damaged copy:
 If you copy the store, keep the modification times (`cp -a`, not `cp -r` or `zip -X`) or copy npm's cache too. Otherwise npm-reflink can't tell whether the packages are intact. It downloads them again, and the warning says that a file has a new modification time. Saved builds aren't in npm's cache. A build that no check has seen yet is dropped after such a copy, together with the other saved builds, and the packages' install scripts run again.
 
 [Checking Store Entries](how-it-works.md#checking-store-entries) says what the check doesn't cover.
+
+### Verify the Package Store
+
+`npm-reflink verify` checks every Store Entry against its Entry Record. It pauses while an install uses the store, and an install that starts meanwhile doesn't wait for it. It never accesses the network.
+
+- For entries whose record has content hashes, it hashes every file and checks paths, types, sizes, and symlink targets without trusting modification times.
+- For unpacked entries without content hashes, it unpacks the tarball from npm's cache and compares contents. If npm's cache doesn't have the tarball and metadata still matches, the entry is reported as `unverified` rather than `verified` or `damaged`. Once the background check has written the store to the disk, about a minute after an install, `verify` also saves the content hashes, so later runs don't unpack again.
+- An entry with no Entry Record, or with an `Adopted` one, is compared with the tarball in npm's cache too. Without the tarball, an entry with no record is reported as `no-record`.
+- `Adopted` records were created as found without a tarball to compare against, so they prove less than `Ingested` or `Built` records. `verify` counts and labels those it can't compare with a tarball separately.
+- A changed file mode alone is not damage. `verify --repair` restores the mode while keeping any added execute bit.
+- Add `--repair` to set damaged entries aside, rebuild them from npm's cache when the tarball is available, log repairs to `v2/repairs`, and drop every saved build because a build made from damaged files has a sound record of its own.
+- A repair locks the store for one package at a time. `verify` waits as long as an install uses the store, and says so after two seconds.
+- Add `--json` for machine-readable output. The text output lists at most 10 entries without damage.
+- A repair needs every saved build to be moved away, because one could be made from the damaged entry. If a build can't be moved, for example because it belongs to root after a `sudo npm ci`, the damage stays reported and `verify` names the folder.
+- `verify` exits non-zero if damage is left or a file can't be read. After a complete repair it exits with 0.
+- Existing `node_modules` directories holding hardlinks to a damaged entry still contain the damaged files after repair and need a reinstall, for example `npm ci`.
 
 ## Find out why an install falls back
 

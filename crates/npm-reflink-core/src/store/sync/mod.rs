@@ -53,6 +53,16 @@ type Confirmed = BTreeMap<EntryKey, EntryIdentity>;
 type Trusted = BTreeSet<(EntryKey, EntryIdentity)>;
 type Present = BTreeMap<EntryKey, Option<EntryIdentity>>;
 
+#[derive(Debug)]
+pub(crate) struct SyncedEntries(Confirmed);
+
+impl SyncedEntries {
+    pub(crate) fn include(&self, key: &EntryKey, entry: &Path) -> bool {
+        let confirmed = self.0.get(key);
+        confirmed.is_some() && confirmed == identity_of(entry).as_ref()
+    }
+}
+
 #[cfg(unix)]
 fn identity_of(entry: &Path) -> Option<EntryIdentity> {
     use std::os::unix::fs::MetadataExt as _;
@@ -143,7 +153,7 @@ fn parse(text: &str) -> Option<Confirmed> {
     lines.lines().map(parse_line).collect()
 }
 
-fn folders_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) fn folders_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let found = match fs::read_dir(dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         found => found?,
@@ -158,7 +168,7 @@ fn folders_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(folders)
 }
 
-fn integrity_at(entry: &Path) -> Option<Integrity> {
+pub(super) fn integrity_at(entry: &Path) -> Option<Integrity> {
     let rest = entry.file_name()?.to_str()?;
     let shard = entry.parent()?.file_name()?.to_str()?;
     Integrity::from_hex(shard, rest)
@@ -210,6 +220,10 @@ impl Store {
             .as_deref()
             .and_then(parse)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn synced_entries(&self) -> SyncedEntries {
+        SyncedEntries(self.confirmed())
     }
 
     fn present(&self) -> io::Result<Present> {

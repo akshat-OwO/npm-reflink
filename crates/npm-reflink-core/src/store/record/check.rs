@@ -25,7 +25,7 @@ pub struct Damage {
 }
 
 impl Damage {
-    pub(in crate::store) fn new(path: &Path, kind: DamageKind) -> Self {
+    pub(crate) fn new(path: &Path, kind: DamageKind) -> Self {
         Self {
             path: path.to_path_buf(),
             kind,
@@ -57,14 +57,14 @@ impl fmt::Display for Damage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::store) enum ContentCheck {
+pub(crate) enum ContentCheck {
     WhenStatDiffers,
     WhenMtimeDiffers,
     Always,
 }
 
 #[derive(Debug)]
-pub(in crate::store) enum Compared {
+pub(crate) enum Compared {
     Same,
     SameContents(EntryRecord),
     NeedsTarball(PathBuf),
@@ -72,7 +72,7 @@ pub(in crate::store) enum Compared {
 }
 
 impl EntryRecord {
-    pub(in crate::store) fn with_execute_bits_of(&self, other: &Self) -> Self {
+    pub(crate) fn with_execute_bits_of(&self, other: &Self) -> Self {
         let execute_bits: BTreeMap<&Path, u32> = other
             .paths
             .iter()
@@ -93,7 +93,7 @@ impl EntryRecord {
         combined
     }
 
-    pub(in crate::store) fn has_every_hash(&self) -> bool {
+    pub(crate) fn has_every_hash(&self) -> bool {
         self.paths
             .iter()
             .all(|recorded| !matches!(recorded.node, RecordedNode::File { hash: None, .. }))
@@ -114,7 +114,7 @@ impl EntryRecord {
             })
     }
 
-    pub(in crate::store) fn compare(
+    pub(crate) fn compare(
         &self,
         root: &Path,
         found: &[Found],
