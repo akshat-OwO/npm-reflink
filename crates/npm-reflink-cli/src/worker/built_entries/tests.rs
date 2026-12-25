@@ -4,16 +4,18 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use npm_reflink_core::{
     extract::ExtractService,
+    git_cache::KeySecret,
     store::{Integrity, Store},
 };
 use npm_reflink_fs::Materializer;
 use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha512};
 
 use crate::worker::{WorkerOptions, open_service};
 
@@ -185,6 +187,44 @@ impl Fixture {
         self.answer(&self.request("build-extract", project, records_links))
     }
 
+    fn write_build_of_an_older_release(
+        &self,
+        project: &Project,
+        records_links: bool,
+        output: &str,
+    ) {
+        let secret = fs::read(self.dir.path().join("store/v2/git/hmac-key")).unwrap();
+        let request = self.request("build-extract", project, records_links);
+        let key = super::parse_build_key(&request).unwrap();
+        let mut key: Value =
+            serde_json::from_str(&key.render(&KeySecret::from_bytes(&secret).unwrap())).unwrap();
+        key["v"] = json!(2);
+        let domains: &[&[u8]] = &[
+            b"npm-reflink built store entry\0",
+            b"npm-reflink built store entry with a link record\0",
+        ];
+        for domain in domains {
+            let mut hasher = Sha512::new();
+            hasher.update(domain);
+            hasher.update(key.to_string());
+            let id = Integrity::from_sha512_bytes(hasher.finalize().into());
+            self.service
+                .bridge()
+                .store()
+                .ingest_with(&id, |staging| {
+                    write_package(staging);
+                    write_file(&staging.join("built.txt"), output, 0o644);
+                    write_file(
+                        &staging.join("node_modules/.npm-reflink-links.json"),
+                        "[]",
+                        0o644,
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
     fn answer(&self, request: &Value) -> Value {
         let answer = super::build_extract(&self.service, request, &json!(1), &|_| Ok(()));
         assert_eq!(answer["ok"], true, "{answer}");
@@ -192,6 +232,15 @@ impl Fixture {
             true => json!("hit"),
             false => answer["reason"].clone(),
         }
+    }
+}
+
+fn wait_for_key_secret(fixture: &Fixture) {
+    let secret = fixture.dir.path().join("store/v2/git/hmac-key");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::metadata(&secret).map_or(0, |meta| meta.len()) < 32 {
+        assert!(Instant::now() < deadline, "no key secret after a miss");
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -320,7 +369,237 @@ fn a_dependency_bin_npm_fixed_counts_as_unchanged() {
         "#!/usr/bin/env node\n",
         0o755,
     );
-    assert_eq!(fixture.save(&built, true), "saved");
+    let mut request = fixture.request("build-ingest", &built, true);
+    request["dependencies"][0]["bins"] = json!(["NOTICE", "bin/cli"]);
+    let answer = super::build_ingest(&fixture.service, &request, &json!(1), &|_| Ok(()));
+    assert_eq!(answer["saved"], "saved", "{answer}");
+
+    let mut non_bin = fixture.request("build-ingest", &fixture.project("non-bin"), true);
+    write_file(
+        &fixture.dir.path().join("non-bin/node_modules/dep/bin/cli"),
+        "#!/usr/bin/env node\n",
+        0o755,
+    );
+    let answer = super::build_ingest(&fixture.service, &non_bin, &json!(2), &|_| Ok(()));
+    assert_eq!(answer["saved"], "skipped", "{answer}");
+    non_bin["dependencies"][0]["bins"] = json!(["NOTICE", "bin/cli"]);
+    let answer = super::build_ingest(&fixture.service, &non_bin, &json!(3), &|_| Ok(()));
+    assert_eq!(answer["saved"], "present", "{answer}");
+}
+
+#[test]
+fn edited_or_unchecked_kept_dependencies_miss_and_are_not_saved() {
+    let save_with = |fixture: &Fixture, req: &Value| {
+        super::build_ingest(&fixture.service, req, &json!(1), &|_| Ok(()))["saved"].clone()
+    };
+    let restore_with = |fixture: &Fixture, req: &Value| {
+        let answer = super::build_extract(&fixture.service, req, &json!(1), &|_| Ok(()));
+        assert_eq!(answer["ok"], true, "{answer}");
+        match answer["hit"].as_bool().unwrap() {
+            true => json!("hit"),
+            false => answer["reason"].clone(),
+        }
+    };
+
+    let fixture = Fixture::new(Layout::Hoisted);
+    let saved_project = fixture.project("saved");
+    assert_eq!(fixture.save(&saved_project, true), "saved");
+
+    type Edit = fn(&Project);
+    let edits: [(&str, Edit); 5] = [
+        ("same size", |p| {
+            write_file(&p.dependency.join("bin/tool"), "naitve tool", 0o755);
+        }),
+        ("one byte shorter", |p| {
+            write_file(&p.dependency.join("bin/tool"), "native too", 0o755);
+        }),
+        ("longer", |p| {
+            write_file(&p.dependency.join("bin/tool"), "native tool edited", 0o755);
+        }),
+        ("non-bin crlf stripped", |p| {
+            write_file(
+                &p.dependency.join("bin/cli"),
+                "#!/usr/bin/env node\n",
+                0o755,
+            );
+        }),
+        ("symlink replacement", |p| {
+            let target = p.dependency.join("bin/tool");
+            fs::remove_file(&target).unwrap();
+            symlink("cli", target).unwrap();
+        }),
+    ];
+    for (case, edit) in edits {
+        let project = fixture.project(case);
+        let mut req = fixture.request("build-extract", &project, true);
+        edit(&project);
+        req["dependencies"][0]["kept"] = json!(true);
+        assert_eq!(restore_with(&fixture, &req), "dependency-changed", "{case}");
+        assert_eq!(
+            fs::read_to_string(
+                fixture
+                    .dir
+                    .path()
+                    .join(case)
+                    .join("node_modules/pkg/bin/run")
+            )
+            .unwrap(),
+            "script",
+            "{case}"
+        );
+
+        let save_dir = format!("save-{case}");
+        let save_project = fixture.project(&save_dir);
+        edit(&save_project);
+        let mut save_req = fixture.request("build-ingest", &save_project, true);
+        save_req["dependencies"][0]["kept"] = json!(true);
+        assert_eq!(save_with(&fixture, &save_req), "skipped", "{case}");
+    }
+
+    let clean = fixture.project("clean-kept");
+    write_file(
+        &clean.dependency.join("bin/cli"),
+        "#!/usr/bin/env node\n",
+        0o755,
+    );
+    let mut clean_req = fixture.request("build-extract", &clean, true);
+    clean_req["dependencies"][0]["kept"] = json!(true);
+    clean_req["dependencies"][0]["bins"] = json!(["NOTICE", "bin/cli"]);
+    assert_eq!(restore_with(&fixture, &clean_req), "hit");
+
+    let missing_store = Fixture::new(Layout::HoistedWithoutStoreEntry);
+    let fresh = missing_store.project("fresh");
+    assert_eq!(missing_store.save(&fresh, true), "saved");
+    let mut kept_missing = missing_store.request("build-extract", &fresh, true);
+    kept_missing["dependencies"][0]["kept"] = json!(true);
+    assert_eq!(
+        restore_with(&missing_store, &kept_missing),
+        "dependency-changed"
+    );
+    let mut kept_missing_save = missing_store.request("build-ingest", &fresh, true);
+    kept_missing_save["dependencies"][0]["kept"] = json!(true);
+    assert_eq!(save_with(&missing_store, &kept_missing_save), "skipped");
+
+    let trans_fixture = Fixture::new(Layout::Hoisted);
+    let trans_dir = trans_fixture.dir.path().join("trans/node_modules/trans");
+    write_dependency(&trans_dir);
+    set_mode(&trans_dir.join("NOTICE"), 0o755);
+    let trans_base = trans_fixture.project("trans");
+    let mut trans_save = trans_fixture.request("build-ingest", &trans_base, true);
+    trans_save["keptDependencies"] = json!([{
+        "name": "trans",
+        "dir": trans_dir,
+        "integrity": sri(DEPENDENCY).to_sri(),
+        "bins": ["NOTICE"],
+        "kept": true,
+    }]);
+    assert_eq!(save_with(&trans_fixture, &trans_save), "saved");
+    write_file(&trans_dir.join("bin/tool"), "naitve tool", 0o755);
+    assert_eq!(save_with(&trans_fixture, &trans_save), "skipped");
+    let mut trans_restore = trans_fixture.request("build-extract", &trans_base, true);
+    trans_restore["keptDependencies"] = trans_save["keptDependencies"].clone();
+    assert_eq!(
+        restore_with(&trans_fixture, &trans_restore),
+        "dependency-changed"
+    );
+}
+
+#[test]
+fn a_kept_file_is_read_unless_its_size_and_exact_time_are_the_stores() {
+    let fixture = Fixture::new(Layout::Hoisted);
+    let saved_project = fixture.project("saved");
+    assert_eq!(fixture.save(&saved_project, true), "saved");
+    let entry = fixture.service.bridge().store().lookup(&sri(DEPENDENCY));
+    let published = entry.unwrap().path().to_path_buf();
+    let set_time = |path: &Path, time: SystemTime| {
+        fs::File::open(path).unwrap().set_modified(time).unwrap();
+    };
+    let exact = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    let whole_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+    for hardlinked in [false, true] {
+        for (case, text, stores_time, time, outcome) in [
+            ("unedited", TOOL, exact, exact, "hit"),
+            (
+                "unedited, other time",
+                TOOL,
+                exact,
+                exact + Duration::from_nanos(1000),
+                "hit",
+            ),
+            (
+                "edited",
+                "naitve tool",
+                exact,
+                exact + Duration::from_nanos(1000),
+                "dependency-changed",
+            ),
+            (
+                "edited, a time cut to the second",
+                "naitve tool",
+                whole_second,
+                whole_second,
+                "dependency-changed",
+            ),
+            (
+                "edited, other size",
+                "native tools",
+                exact,
+                exact,
+                "dependency-changed",
+            ),
+            (
+                "edited, old time put back",
+                "naitve tool",
+                exact,
+                exact,
+                "hit",
+            ),
+        ] {
+            let case = format!("{case}, hardlinked: {hardlinked}");
+            let project = fixture.project(&case);
+            if hardlinked {
+                for file in ["package.json", "LICENSE", "empty.c", "bin/cli", "bin/tool"] {
+                    link(&published.join(file), &project.dependency.join(file));
+                }
+            }
+            let tool = project.dependency.join("bin/tool");
+            set_time(&published.join("bin/tool"), stores_time);
+            if !hardlinked || text != TOOL {
+                fs::remove_file(&tool).unwrap();
+                write_file(&tool, text, 0o755);
+                set_time(&tool, time);
+            }
+            let mut request = fixture.request("build-extract", &project, true);
+            request["dependencies"][0]["kept"] = json!(true);
+            assert_eq!(fixture.answer(&request), outcome, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_build_saved_by_an_older_release_is_made_again_once() {
+    for records_links in [false, true] {
+        let fixture = Fixture::new(Layout::Hoisted);
+        let first = fixture.project("first");
+        let output = first.package.join("built.txt");
+        assert_eq!(fixture.restore(&first, records_links), "not-recorded");
+        wait_for_key_secret(&fixture);
+        fixture.write_build_of_an_older_release(&first, records_links, "from an edited dependency");
+
+        assert_eq!(fixture.restore(&first, records_links), "not-recorded");
+        assert!(!output.exists(), "records_links: {records_links}");
+
+        write_file(&output, "from the published dependency", 0o644);
+        assert_eq!(fixture.save(&first, records_links), "saved");
+        let second = fixture.project("second");
+        assert_eq!(fixture.restore(&second, records_links), "hit");
+        assert_eq!(
+            fs::read_to_string(second.package.join("built.txt")).unwrap(),
+            "from the published dependency",
+            "records_links: {records_links}"
+        );
+    }
 }
 
 #[test]
@@ -430,11 +709,7 @@ fn a_miss_creates_the_key_secret_before_the_save_needs_it() {
     let secret = fixture.dir.path().join("store/v2/git/hmac-key");
     assert!(!secret.exists());
     assert_eq!(fixture.restore(&project, true), "not-recorded");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while fs::metadata(&secret).map_or(0, |meta| meta.len()) < 32 {
-        assert!(Instant::now() < deadline, "no key secret after a miss");
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_key_secret(&fixture);
     let created = fs::read(&secret).unwrap();
     assert_eq!(fixture.save(&project, true), "saved");
     assert_eq!(fs::read(&secret).unwrap(), created);

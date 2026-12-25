@@ -1,0 +1,228 @@
+use std::time::SystemTime;
+
+use rayon::prelude::*;
+
+use super::{
+    links::{is_executable, same_bytes, same_bytes_reader, shared_file_id},
+    *,
+};
+
+const CARRIAGE_RETURN_NPM_REMOVES: u64 = 1;
+const HASHBANG_PREFIX_LEN: usize = 2048;
+
+pub(super) fn check_dependencies_unchanged(
+    store: &Store,
+    dependencies: &[InstalledDependency],
+    kept_dependencies: &[InstalledDependency],
+) -> Result<(), String> {
+    dependencies
+        .par_iter()
+        .chain(kept_dependencies)
+        .try_for_each(|dependency| check_dependency_unchanged(store, dependency))
+}
+
+pub(super) fn check_kept_dependencies(
+    store: &Store,
+    dependencies: &[InstalledDependency],
+    kept_dependencies: &[InstalledDependency],
+) -> Result<(), String> {
+    dependencies
+        .par_iter()
+        .chain(kept_dependencies)
+        .filter(|dependency| dependency.kept)
+        .try_for_each(|dependency| check_dependency_unchanged(store, dependency))
+}
+
+fn check_dependency_unchanged(
+    store: &Store,
+    dependency: &InstalledDependency,
+) -> Result<(), String> {
+    let Some(entry) = store.lookup(&dependency.integrity) else {
+        return if dependency.kept {
+            Err(format!(
+                "cannot check kept dependency {} without a Store Entry",
+                dependency.name
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    let published = entry.path().join(&dependency.bundle_path);
+    check_folder(&published, Path::new(""), dependency)
+}
+
+fn check_folder(
+    published_root: &Path,
+    rel: &Path,
+    dependency: &InstalledDependency,
+) -> Result<(), String> {
+    let changed = || format!("the files of {} changed", dependency.name);
+    let cannot_read = |err: io::Error| {
+        format!(
+            "cannot compare `{}` of {}: {err}",
+            rel.display(),
+            dependency.name
+        )
+    };
+    let published = list_folder(&published_root.join(rel), rel).map_err(cannot_read)?;
+    let installed = list_folder(&dependency.dir.join(rel), rel).map_err(cannot_read)?;
+    let same_names = published.len() == installed.len()
+        && published
+            .iter()
+            .zip(&installed)
+            .all(|(from, to)| from.name == to.name && from.kind == to.kind);
+    if !same_names {
+        return Err(changed());
+    }
+    let mut holds_hardlinks = false;
+    for (from, to) in published.iter().zip(&installed) {
+        match from.kind {
+            Kind::Folder => {}
+            Kind::Symlink => {
+                let target = |listed: &Listed| fs::read_link(listed.entry.path());
+                if target(from).map_err(cannot_read)? != target(to).map_err(cannot_read)? {
+                    return Err(changed());
+                }
+            }
+            Kind::File => {
+                let path = rel.join(&to.name);
+                let is_linked_bin = dependency.linked_bins.contains(&path);
+                if holds_hardlinks && !is_linked_bin && same_inode_number(from, to) {
+                    continue;
+                }
+                let from_meta = from.entry.metadata().map_err(cannot_read)?;
+                let meta = to.entry.metadata().map_err(cannot_read)?;
+                if is_executable(&meta) != (is_linked_bin || is_executable(&from_meta)) {
+                    return Err(format!(
+                        "`{}` of {} has another execute bit",
+                        path.display(),
+                        dependency.name
+                    ));
+                }
+                if shared_file_id(&from_meta).is_some_and(|id| Some(id) == shared_file_id(&meta)) {
+                    holds_hardlinks = true;
+                    continue;
+                }
+                let removed = from_meta.len().checked_sub(meta.len());
+                let unchanged = if removed == Some(0) {
+                    !dependency.kept
+                        || same_exact_mtime(&from_meta, &meta)
+                        || same_bytes(&from.entry.path(), &to.entry.path()).unwrap_or(false)
+                } else {
+                    is_linked_bin
+                        && removed == Some(CARRIAGE_RETURN_NPM_REMOVES)
+                        && is_dos2unix_hashbang(&from.entry.path(), &to.entry.path())
+                            .unwrap_or(false)
+                };
+                if !unchanged {
+                    return Err(changed());
+                }
+            }
+        }
+    }
+    installed
+        .par_iter()
+        .filter(|listed| listed.kind == Kind::Folder)
+        .try_for_each(|folder| check_folder(published_root, &rel.join(&folder.name), dependency))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Folder,
+    File,
+    Symlink,
+}
+
+struct Listed {
+    name: OsString,
+    kind: Kind,
+    entry: fs::DirEntry,
+}
+
+fn list_folder(dir: &Path, rel: &Path) -> io::Result<Vec<Listed>> {
+    let mut listed = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if rel.as_os_str().is_empty() && name == "node_modules" {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        let kind = if file_type.is_dir() {
+            Kind::Folder
+        } else if file_type.is_file() {
+            Kind::File
+        } else if file_type.is_symlink() {
+            Kind::Symlink
+        } else {
+            return Err(io::Error::other("not a file, directory, or symlink"));
+        };
+        listed.push(Listed { name, kind, entry });
+    }
+    listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Ok(listed)
+}
+
+#[cfg(unix)]
+fn same_inode_number(a: &Listed, b: &Listed) -> bool {
+    use std::os::unix::fs::DirEntryExt as _;
+
+    a.entry.ino() == b.entry.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode_number(_a: &Listed, _b: &Listed) -> bool {
+    false
+}
+
+fn same_exact_mtime(published: &fs::Metadata, installed: &fs::Metadata) -> bool {
+    let (Ok(published), Ok(installed)) = (published.modified(), installed.modified()) else {
+        return false;
+    };
+    let is_whole_second = published
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    published == installed && !is_whole_second
+}
+
+fn is_dos2unix_hashbang(published: &Path, installed: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    let mut from = io::BufReader::with_capacity(64 * 1024, fs::File::open(published)?);
+    let mut head = [0u8; HASHBANG_PREFIX_LEN];
+    let mut head_len = 0;
+    while head_len < head.len() {
+        let n = from.read(&mut head[head_len..])?;
+        if n == 0 {
+            break;
+        }
+        head_len += n;
+    }
+    let prefix = &head[..head_len];
+    if prefix.len() < 4 || prefix[0] != b'#' || prefix[1] != b'!' {
+        return Ok(false);
+    }
+    let Some(nl_pos) = prefix.iter().position(|&b| b == b'\n') else {
+        return Ok(false);
+    };
+    if nl_pos < 3 || prefix[nl_pos - 1] != b'\r' {
+        return Ok(false);
+    }
+    let mut to = io::BufReader::with_capacity(64 * 1024, fs::File::open(installed)?);
+    let mut expected = [0u8; HASHBANG_PREFIX_LEN];
+    let expected_len = head_len - 1;
+    let mut got = 0;
+    while got < expected_len {
+        let n = to.read(&mut expected[got..expected_len])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        got += n;
+    }
+    let cr_pos = nl_pos - 1;
+    if expected[..cr_pos] != prefix[..cr_pos] || expected[cr_pos..expected_len] != prefix[nl_pos..]
+    {
+        return Ok(false);
+    }
+    same_bytes_reader(&mut from, &mut to)
+}

@@ -1,6 +1,7 @@
 use super::{
-    links::{RecordedLink, check_dependencies_unchanged, find_links, record_links},
+    links::{RecordedLink, find_links, record_links},
     secret::secret_or_create,
+    unchanged::check_dependencies_unchanged,
     *,
 };
 
@@ -17,6 +18,7 @@ pub struct BuildSave<'a> {
     pub src: &'a Path,
     pub node_modules: &'a [String],
     pub dependencies: &'a [InstalledDependency],
+    pub kept_dependencies: &'a [InstalledDependency],
     pub npm_umask: Umask,
 }
 
@@ -31,10 +33,11 @@ pub fn ingest_built(
         src,
         node_modules,
         dependencies,
+        kept_dependencies,
         npm_umask,
     } = *save;
     let umask = materializer.umask().union(npm_umask);
-    let checked = check_dependencies_unchanged(store, dependencies)
+    let checked = check_dependencies_unchanged(store, dependencies, kept_dependencies)
         .and_then(|()| find_links(store, src, dependencies))
         .and_then(|links| {
             check_built_folder(src, node_modules, &links, umask)?;

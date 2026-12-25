@@ -1,20 +1,11 @@
+#[cfg(unix)]
+use std::time::Instant;
 use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
-#[cfg(unix)]
-use std::time::Instant;
 
-#[cfg(unix)]
-use crate::{
-    fast_path::{
-        isolation::kept::KeptPackages,
-        options::{debug_log, ms},
-        store_access::resolve_store_root_for_opts,
-    },
-    store::Store,
-};
 use crate::{
     eligibility::{NpmRuntime, Plan, PlannedNodeKind},
     fast_path::{
@@ -26,6 +17,15 @@ use crate::{
     lockfile::ProjectManifests,
     reconcile::keeps_package_without_its_bin,
     umask::Umask,
+};
+#[cfg(unix)]
+use crate::{
+    fast_path::{
+        isolation::kept::KeptPackages,
+        options::{debug_log, ms},
+        store_access::resolve_store_root_for_opts,
+    },
+    store::Store,
 };
 
 pub(super) mod hoisted;

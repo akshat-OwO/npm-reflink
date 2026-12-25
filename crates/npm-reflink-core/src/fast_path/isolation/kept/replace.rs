@@ -59,8 +59,7 @@ pub(super) fn replace_with_private_copies(
     let modules = cwd.join("node_modules");
     let _modified = KeepsModified::of(&modules);
     let staging = Staging {
-        path: create_in_place_staging(materializer, &modules)
-            .map_err(|err| err.to_string())?,
+        path: create_in_place_staging(materializer, &modules).map_err(|err| err.to_string())?,
         materializer,
     };
     let copies: Vec<(PathBuf, &Path)> = groups

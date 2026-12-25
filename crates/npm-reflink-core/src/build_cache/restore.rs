@@ -2,6 +2,7 @@ use super::{
     adopt::{adopt, lost_a_link},
     links::PlannedLinks,
     secret::start_creating_secret,
+    unchanged::check_kept_dependencies,
     *,
 };
 
@@ -13,6 +14,7 @@ pub enum BuildExtractOutcome {
     NoIdentity,
     LostLink,
     NoLinkTarget,
+    DependencyChanged,
     CommandNotExecutable,
 }
 
@@ -25,6 +27,7 @@ impl BuildExtractOutcome {
             Self::NoIdentity => "no-identity",
             Self::LostLink => "lost-link",
             Self::NoLinkTarget => "no-link-target",
+            Self::DependencyChanged => "dependency-changed",
             Self::CommandNotExecutable => "command-not-executable",
         }
     }
@@ -71,6 +74,7 @@ impl BuildRestoreStep {
 pub struct BuildRestore<'a> {
     pub key: &'a PreparedBuildKey,
     pub dependencies: &'a [InstalledDependency],
+    pub kept_dependencies: &'a [InstalledDependency],
     pub linked_bins: &'a [String],
     pub dest: &'a Path,
     pub staging: &'a Path,
@@ -86,6 +90,7 @@ pub fn extract_built(
     let BuildRestore {
         key,
         dependencies,
+        kept_dependencies,
         linked_bins,
         dest,
         staging,
@@ -116,6 +121,9 @@ pub fn extract_built(
     let Some(entry) = find() else {
         return Ok(BuildExtractOutcome::NotRecorded);
     };
+    if check_kept_dependencies(store, dependencies, kept_dependencies).is_err() {
+        return Ok(BuildExtractOutcome::DependencyChanged);
+    }
     let entry = if entry.kind() == EntryKind::ReadOnly {
         store.migrate(&entry).unwrap_or(entry)
     } else {

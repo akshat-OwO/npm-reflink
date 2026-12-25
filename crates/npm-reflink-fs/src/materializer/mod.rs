@@ -23,12 +23,19 @@ pub(crate) use self::clone::clone_has_npm_modes;
 use self::device_cache::CachedClone;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::device_cache::CachedHardlink;
-use self::{device_cache::MaterializerInner, file::create_private_file};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use self::file::copy_with_one_call;
+pub(crate) use self::file::create_file;
 #[cfg(all(test, unix))]
 pub(crate) use self::walk::WalkStrategy;
+use self::{
+    device_cache::MaterializerInner,
+    file::{OWNER_ONLY, copy_contents},
+};
 use crate::{
     Backend, DevicePair, FsError, INGESTION_UMASK, Mode, hardlinks_disabled_by_env, process_umask,
-    sys, validate::apply_file_permissions,
+    sys,
+    validate::{apply_file_permissions, copy_mtime},
 };
 #[cfg(target_os = "linux")]
 use crate::{backend::classify_fallback, probe::is_definitive_clone_unsupported_error};
@@ -167,7 +174,7 @@ impl Materializer {
         dst: &Path,
         contents_umask: Umask,
     ) -> Result<(), FsError> {
-        let mut dst_file = create_private_file(dst).map_err(|source| FsError::Copy {
+        let mut dst_file = create_file(dst, OWNER_ONLY).map_err(|source| FsError::Copy {
             src: src.to_path_buf(),
             dst: dst.to_path_buf(),
             source,
@@ -221,16 +228,16 @@ impl Materializer {
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
         if !cloned {
-            io::copy(&mut src_file, dst_file).map_err(|source| FsError::Copy {
-                src: src.to_path_buf(),
-                dst: dst.to_path_buf(),
-                source,
+            copy_contents(&mut src_file, dst_file, src_meta.len()).map_err(|source| {
+                FsError::Copy {
+                    src: src.to_path_buf(),
+                    dst: dst.to_path_buf(),
+                    source,
+                }
             })?;
         }
         apply_file_permissions(dst_file, dst, &src_meta, contents_umask)?;
-        let _ = src_meta
-            .modified()
-            .and_then(|modified| dst_file.set_modified(modified));
+        copy_mtime(&src_meta, dst_file);
         Ok(())
     }
 
