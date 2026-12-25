@@ -81,6 +81,9 @@ async function tryPostResolve(x, r, arb, options) {
         return why_(`bundled-version-rejected: ${rejected}`);
       }
     }
+    if (!fresh && postResolveKeepInstalledBundles(bundlers, { tree, installed })) {
+      bundlers = postResolveBundlers(tree);
+    }
     const belowBundled = postResolveBelowBundled(bundlers, { installed, options: arb.options });
     const installedInBundles = await postResolveInstalledInBundles(arb, belowBundled, installed);
     const downloading = (node) => {

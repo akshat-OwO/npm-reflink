@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 pub(super) use self::{bundled::*, recalculation::*};
 use super::{evaluate::Packages, *};
 use crate::{
-    extraneous::js_truthy,
+    extraneous::{has_lines_as_by_npm, js_truthy},
     fast_path::is_truthy_meta_value,
     hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
     ideal_tree::{DepFlags, FlagWalk},
@@ -31,7 +31,9 @@ pub(crate) struct RecomputedFields {
     pub(crate) root_name: Option<String>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
-    pub(crate) skipped_change_flags: bool,
+    pub(crate) installed_tree_changes_flags: bool,
+    pub(crate) repeats_installed: bool,
+    pub(crate) changes_installed_bundles: bool,
     pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
@@ -108,6 +110,7 @@ impl RecomputedFields {
             self.normalized.retain(kept);
             self.read_from_disk.retain(kept);
             self.changed_by_loading.retain(|loc, _| kept(loc));
+            self.repeats_installed = false;
         }
         self
     }
@@ -124,6 +127,12 @@ impl RecomputedFields {
         self.flags.extend(replanned.flags);
         self.normalized.extend(replanned.normalized);
         self.drops_libc |= replanned.drops_libc;
+    }
+
+    pub(crate) fn keeps_hidden_lockfile(&self, post_resolve: bool) -> bool {
+        (post_resolve && !self.changes_installed_bundles)
+            || self.is_empty()
+            || self.is_in_hidden_lockfile
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -148,6 +157,17 @@ impl RecomputedFields {
                 self.flags.contains_key(&node.path)
                     || is_repeated(&node.path, DepFlags::of_planned(node))
             })
+    }
+
+    fn repeats_lockfile(&self, lockfile: &Lockfile<'_>, raw: &str) -> bool {
+        let mut locked = lockfile.packages.iter().flatten();
+        lockfile.lockfile_version == Some(3)
+            && self.only_repeats(&[], &BTreeMap::new())
+            && locked.all(|(loc, entry)| {
+                let flags = self.flags.get(loc.as_ref());
+                flags.is_none_or(|flags| flags.correction_of(entry).is_none())
+            })
+            && has_lines_as_by_npm(raw)
     }
 
     fn locations(&self) -> impl Iterator<Item = &str> {

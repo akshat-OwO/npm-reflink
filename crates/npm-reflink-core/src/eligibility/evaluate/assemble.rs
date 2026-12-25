@@ -152,6 +152,7 @@ pub(super) fn assemble(
     };
     let save_inputs = || SaveInputs {
         raw: lockfile_raw,
+        version: lockfile.version.as_deref(),
         cwd,
         manifests,
         needs_format,

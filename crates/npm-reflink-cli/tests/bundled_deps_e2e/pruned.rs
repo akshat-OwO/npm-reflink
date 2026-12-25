@@ -394,6 +394,76 @@ fn bundled_packages_for_another_platform_are_installed_as_npm_does() {
     );
 }
 
+#[test]
+fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let bundler = |name, mut fields: Value| {
+        fields["dependencies"] = json!({ "inner": "1.0.0" });
+        fields["bundleDependencies"] = json!(["inner"]);
+        Published {
+            name,
+            version: "1.0.0",
+            fields,
+            bundled: &[("inner", "1.0.0")],
+        }
+    };
+    let package = |name, fields| Published {
+        name,
+        version: "1.0.0",
+        fields,
+        bundled: &[],
+    };
+    assert_installs_match_npm(
+        "bundlers that stay installed without a lockfile",
+        &[
+            bundler("outer", json!({ "peerDependencies": { "host": "1.0.0" } })),
+            bundler("host", json!({})),
+            package("inner", json!({})),
+        ],
+        &[
+            (Step::Install, "status=done"),
+            (Step::RemoveWithLockfile("outer"), "status=noop"),
+            (Step::WithoutLockfile, "status=noop"),
+            (Step::NpmWithoutLockfile, ""),
+            (Step::WithoutLockfile, "status=noop"),
+        ],
+    );
+    let mut steps = vec![
+        (Step::Install, "status=done"),
+        (Step::RequireAfterBuild("outer", "1.x"), "status=noop"),
+        (Step::Repeat, "status=noop"),
+        (Step::RepeatWithWrongFlag, "status=noop"),
+    ];
+    if npm_major_version() != Some(10) {
+        steps.push((Step::RepeatWithMovedField, "status=noop"));
+    }
+    assert_installs_match_npm(
+        "a bundler that only a skipped package needs",
+        &[
+            package(
+                "outer",
+                json!({
+                    "optionalDependencies": { "skipped": "1.0.0" },
+                    "peerDependencies": { "host": "1.0.0" },
+                    "peerDependenciesMeta": { "host": { "optional": true } },
+                }),
+            ),
+            package(
+                "skipped",
+                json!({
+                    "os": ["npm-reflink-nowhere"],
+                    "dependencies": { "host": "1.0.0" },
+                }),
+            ),
+            bundler("host", json!({})),
+            package("inner", json!({})),
+        ],
+        &steps,
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     LockWithNpm,
@@ -402,9 +472,15 @@ enum Step {
     LockWithNpmThenOmitDev,
     Reinstall,
     Repeat,
+    RepeatWithWrongFlag,
+    RepeatWithMovedField,
     Ci,
     Add(&'static str),
     Remove(&'static str),
+    RemoveWithLockfile(&'static str),
+    WithoutLockfile,
+    NpmWithoutLockfile,
+    RequireAfterBuild(&'static str, &'static str),
     Replace(&'static str, &'static str),
 }
 
@@ -432,12 +508,17 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         if let Step::Add(name) | Step::Replace(_, name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
-        if let Step::Remove(name) | Step::Replace(name, _) = step {
+        if let Step::RequireAfterBuild(name, range) = step {
+            pkg["dependencies"][name] = json!(range);
+        }
+        if let Step::Remove(name) | Step::RemoveWithLockfile(name) | Step::Replace(name, _) = step {
             pkg["dependencies"].as_object_mut().unwrap().remove(*name);
         }
         let (command, fast_path) = match step {
             Step::Ci => ("ci", "[npm-reflink] fast-path"),
-            Step::Repeat => ("install", "[npm-reflink] fast-path"),
+            Step::Repeat | Step::RepeatWithWrongFlag | Step::RepeatWithMovedField => {
+                ("install", "[npm-reflink] fast-path")
+            }
             _ => ("install", "post-resolve fast-path:"),
         };
         let mut args = vec![command];
@@ -452,6 +533,32 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 serde_json::to_vec_pretty(&pkg).unwrap(),
             )
             .unwrap();
+            if matches!(
+                step,
+                Step::RemoveWithLockfile(_) | Step::WithoutLockfile | Step::NpmWithoutLockfile
+            ) {
+                fs::remove_file(project.join("package-lock.json")).unwrap();
+            }
+            if matches!(step, Step::RepeatWithWrongFlag | Step::RepeatWithMovedField) {
+                let lockfile = project.join("package-lock.json");
+                let saved = fs::read_to_string(&lockfile).unwrap();
+                let mut lines: Vec<&str> = saved.lines().collect();
+                let line_of = |start| lines.iter().position(|line| line.trim_start() == start);
+                if matches!(step, Step::RepeatWithWrongFlag) {
+                    let inner = line_of("\"node_modules/host/node_modules/inner\": {").unwrap();
+                    lines.insert(inner + 2, "      \"dev\": true,");
+                } else {
+                    let moved = line_of("\"requires\": true,").unwrap();
+                    lines.swap(moved - 1, moved);
+                }
+                fs::write(&lockfile, lines.join("\n") + "\n").unwrap();
+            }
+            if let Step::RequireAfterBuild(name, _) = step {
+                let hidden = project.join("node_modules/.package-lock.json");
+                let mut lock: Value = serde_json::from_slice(&fs::read(&hidden).unwrap()).unwrap();
+                lock["packages"][format!("node_modules/{name}")]["hasInstallScript"] = json!(true);
+                fs::write(&hidden, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
+            }
             if matches!(step, Step::Reinstall) {
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();
             }
@@ -479,6 +586,14 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             .output()
             .unwrap();
         assert_ok(&v_out, &case);
+        if matches!(step, Step::NpmWithoutLockfile) {
+            let out = isolated_npm_cmd(&hooked, &scratch, &vanilla_cache)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_ok(&out, &case);
+            continue;
+        }
         let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
             .args(&args)
             .output()
