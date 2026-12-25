@@ -139,6 +139,10 @@ fn a_repeated_install_reads_bundles_again_unless_both_lockfiles_list_the_same() 
 
     let extra = || with_flags(entry("extra", json!({})), &["optional"]);
     let with_extra = with_fields(root(), json!({"optionalDependencies": {"extra": "1.0.0"}}));
+    let with_both = with_fields(
+        root(),
+        json!({"optionalDependencies": {"extra": "1.0.0", "skipped": "1.0.0"}}),
+    );
     let with_link = with_fields(
         root(),
         json!({"dependencies": {"other": "1.0.0", "own": "file:folders/own"}}),
@@ -167,6 +171,17 @@ fn a_repeated_install_reads_bundles_again_unless_both_lockfiles_list_the_same() 
                     packages["node_modules/extra"] =
                         with_fields(extra(), json!({"os": ["npm-reflink-nowhere"]}));
                 });
+            }),
+        ),
+        (
+            "both list a skipped package, and only package-lock.json an installed one",
+            &with_both,
+            lockfiles(|both| {
+                both.package_lock["packages"][""] = with_both.clone();
+                in_both(both, |packages| {
+                    packages["node_modules/skipped"] = skipped();
+                });
+                both.package_lock["packages"]["node_modules/extra"] = extra();
             }),
         ),
         (

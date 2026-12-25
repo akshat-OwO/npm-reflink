@@ -166,14 +166,25 @@ impl Plan {
             return false;
         }
         let mut found = 0;
+        let mut only_listed = Vec::new();
         for entry in listed {
             if hidden.next_if_eq(&entry).is_some() {
                 found += 1;
-            } else if self.nodes.iter().any(|node| is_entry_of(entry, &node.path)) {
+            } else if let Some(loc) = location_of(entry) {
+                only_listed.push(loc);
+            } else {
                 return false;
             }
         }
-        hidden.next().is_none() && found == self.nodes.len()
+        if hidden.next().is_some() || found != self.nodes.len() {
+            return false;
+        }
+        let only_listed: BTreeSet<&str> = only_listed.into_iter().collect();
+        only_listed.is_empty()
+            || !self
+                .nodes
+                .iter()
+                .any(|node| only_listed.contains(node.path.as_str()))
     }
 
     fn installed_tarballs(
@@ -282,9 +293,7 @@ impl Plan {
     }
 }
 
-fn is_entry_of(entry: &str, loc: &str) -> bool {
-    entry
-        .strip_prefix("    \"")
-        .and_then(|rest| rest.strip_prefix(loc))
-        .is_some_and(|rest| rest.starts_with("\": {\n"))
+fn location_of(entry: &str) -> Option<&str> {
+    let (loc, _) = entry.strip_prefix("    \"")?.split_once("\": {\n")?;
+    Some(loc)
 }
