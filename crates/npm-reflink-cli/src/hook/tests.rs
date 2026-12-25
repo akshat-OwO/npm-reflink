@@ -272,6 +272,7 @@ fn main_module_is_ascii_so_v8_keeps_it_in_one_byte_strings() {
     assert!(MAIN_TEMPLATE.is_ascii());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn ensure_hook_file_refuses_real_home_under_test_sandbox_and_allows_temp_home() {
     use npm_reflink_core::store::{TEST_SANDBOX_ENV, real_user_home, test_sandbox_active};

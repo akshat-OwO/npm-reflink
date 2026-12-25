@@ -1,3 +1,4 @@
+#[cfg(debug_assertions)]
 use std::{ffi::CStr, os::unix::ffi::OsStringExt as _, path::PathBuf};
 #[cfg(not(target_os = "macos"))]
 use std::{fs, io};
@@ -7,6 +8,7 @@ pub(in crate::store) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(debug_assertions)]
 pub(in crate::store) fn passwd_home_dir() -> Option<PathBuf> {
     let uid = effective_uid();
     let mut buf_len = 4096usize;

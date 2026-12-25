@@ -201,16 +201,18 @@ release_lock() {
   ACTIVE_LOCK_DIR=""
 }
 
+PROVISIONED_NPM_BIN=""
+
 ensure_npm_prefix() {
   local spec="$1"
+  PROVISIONED_NPM_BIN=""
   if [ "$spec" = "current" ]; then
-    printf '\n'
     return 0
   fi
   local prefix="${NPM_CACHE_ROOT}/npm-${spec}"
   if [ -f "${prefix}/.ready" ] && [ -x "${prefix}/bin/npm" ]; then
     log "Reusing cached npm@${spec} prefix ($(cat "${prefix}/.ready")) at ${prefix}"
-    printf '%s\n' "${prefix}/bin"
+    PROVISIONED_NPM_BIN="${prefix}/bin"
     return 0
   fi
 
@@ -221,7 +223,7 @@ ensure_npm_prefix() {
   if [ -f "${prefix}/.ready" ] && [ -x "${prefix}/bin/npm" ]; then
     log "Reusing cached npm@${spec} prefix ($(cat "${prefix}/.ready")) at ${prefix}"
     release_lock "$lock_dir"
-    printf '%s\n' "${prefix}/bin"
+    PROVISIONED_NPM_BIN="${prefix}/bin"
     return 0
   fi
 
@@ -244,7 +246,7 @@ ensure_npm_prefix() {
 
   release_lock "$lock_dir"
   log "Cached npm@${spec} (${resolved_ver}) at ${prefix}"
-  printf '%s\n' "${prefix}/bin"
+  PROVISIONED_NPM_BIN="${prefix}/bin"
 }
 
 USE_NEXTEST=0
@@ -305,7 +307,8 @@ log "Using symlinked TMPDIR=${TMPDIR} (backing dir: ${REAL_TMP})"
 
 FIRST_NPM_BIN=""
 for spec in "${NPM_SPECS[@]}"; do
-  npm_bin="$(ensure_npm_prefix "$spec")"
+  ensure_npm_prefix "$spec"
+  npm_bin="$PROVISIONED_NPM_BIN"
   if [ -z "$FIRST_NPM_BIN" ]; then
     FIRST_NPM_BIN="$npm_bin"
   fi

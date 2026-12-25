@@ -98,7 +98,7 @@ fn disable_deletes_only_profiles_enable_created_and_never_symlinks() {
     assert!(!dotfiles.join("new.fish").exists());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn profile_writes_refuse_real_home_and_real_zdotdir_under_test_sandbox() {
     use std::collections::BTreeMap;

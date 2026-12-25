@@ -128,6 +128,7 @@ pub fn enable(
     let targets = enable_targets(env, shells)?;
     let mut resolved_targets = Vec::with_capacity(targets.len());
     for (shell, path) in targets {
+        ensure_sandbox_profile_allowed(&path).map_err(AdminError::from_sandbox)?;
         let resolved = resolve_symlinks(&path).map_err(profile_err("resolve", &path))?;
         ensure_sandbox_profile_allowed(&resolved).map_err(AdminError::from_sandbox)?;
         resolved_targets.push((shell, path, resolved));
@@ -169,6 +170,7 @@ pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
         fish_conf(env),
     ];
     for path in candidates {
+        ensure_sandbox_profile_allowed(&path).map_err(AdminError::from_sandbox)?;
         let resolved = resolve_symlinks(&path).map_err(profile_err("resolve", &path))?;
         if !seen.insert(resolved.clone()) {
             continue;

@@ -212,10 +212,11 @@ mod error;
 pub use error::StoreError;
 
 mod sandbox;
+#[cfg(debug_assertions)]
+pub use sandbox::TEST_SANDBOX_ENV;
 pub use sandbox::{
-    TEST_SANDBOX_ENV, ensure_sandbox_home_allowed, ensure_sandbox_home_io,
-    ensure_sandbox_profile_allowed, ensure_sandbox_store_allowed, ensure_sandbox_store_io,
-    real_user_home, test_sandbox_active,
+    ensure_sandbox_home_allowed, ensure_sandbox_home_io, ensure_sandbox_profile_allowed,
+    ensure_sandbox_store_allowed, ensure_sandbox_store_io, real_user_home, test_sandbox_active,
 };
 
 mod entry;

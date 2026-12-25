@@ -407,6 +407,7 @@ impl GitMemo {
     }
 
     pub fn put(&self, key: &GitKey, record: &GitRecord) -> io::Result<()> {
+        crate::store::ensure_sandbox_store_io(&self.dir)?;
         write_record(&self.dir, key.render(), &record.render()?)
     }
 

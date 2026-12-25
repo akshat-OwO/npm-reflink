@@ -1,12 +1,10 @@
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+#[cfg(all(not(unix), debug_assertions))]
+use std::path::PathBuf;
+use std::{fs, io, path::Path, time::SystemTime};
 
 use super::FilesystemKind;
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), debug_assertions))]
 pub(in crate::store) fn passwd_home_dir() -> Option<PathBuf> {
     None
 }

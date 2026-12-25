@@ -457,7 +457,7 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
     assert_eq!(out.status.code(), Some(1));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn test_sandbox_refuses_cli_writes_to_real_home_and_allows_temp_home() {
     use npm_reflink_core::store::{TEST_SANDBOX_ENV, real_user_home};

@@ -1,12 +1,16 @@
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
 use npm_reflink_testing::TempDir;
 
 use super::{
-    TEST_SANDBOX_ENV, check_home_path_against, check_profile_path_against,
-    check_store_path_against, real_user_home, test_sandbox_active,
+    TEST_SANDBOX_ENV,
+    active::{check_home_path_against, check_profile_path_against, check_store_path_against},
+    real_user_home, test_sandbox_active,
 };
-use crate::store::{DEFAULT_STORE_DIR_NAME, Integrity, Store, StoreError};
+use crate::{
+    git_cache::{GitKey, GitKeyInputs, GitMemo, GitRecord, GitSource, KeySecret, Toolchain},
+    store::{DEFAULT_STORE_DIR_NAME, Integrity, Store, StoreError},
+};
 
 #[test]
 fn store_guard_blocks_real_home_paths_and_allows_temp_sandboxes() {
@@ -93,6 +97,68 @@ fn store_guard_blocks_real_home_paths_and_allows_temp_sandboxes() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn relocated_store_and_symlinked_profiles_are_still_blocked() {
+    let root = TempDir::new().unwrap();
+    let real_home = root.path().join("real-home");
+    let dotfiles = real_home.join("dotfiles");
+    let external_volume = root.path().join("external-volume/npm-store");
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::create_dir_all(dotfiles.join("fish/conf.d")).unwrap();
+    fs::create_dir_all(real_home.join(".config")).unwrap();
+    fs::create_dir_all(external_volume.join("v2")).unwrap();
+    fs::write(dotfiles.join("zshrc"), "# real dotfiles\n").unwrap();
+
+    std::os::unix::fs::symlink(&external_volume, real_home.join(DEFAULT_STORE_DIR_NAME)).unwrap();
+    std::os::unix::fs::symlink(dotfiles.join("zshrc"), real_home.join(".zshrc")).unwrap();
+    std::os::unix::fs::symlink(dotfiles.join("fish"), real_home.join(".config/fish")).unwrap();
+
+    for (case, target) in [
+        (
+            "relocated store link",
+            real_home.join(DEFAULT_STORE_DIR_NAME),
+        ),
+        (
+            "relocated store child via link",
+            real_home.join(DEFAULT_STORE_DIR_NAME).join("v2/packages"),
+        ),
+        ("relocated store destination", external_volume.clone()),
+        (
+            "relocated store destination child",
+            external_volume.join("v2/packages"),
+        ),
+    ] {
+        assert!(
+            matches!(
+                check_store_path_against(&target, &real_home),
+                Err(StoreError::SandboxRefused { .. })
+            ),
+            "{case}: expected relocated store path to be blocked"
+        );
+    }
+
+    for (case, profile) in [
+        ("symlinked zshrc in real home", real_home.join(".zshrc")),
+        (
+            "symlinked fish conf in real home",
+            real_home.join(".config/fish/conf.d/npm-reflink.fish"),
+        ),
+        (
+            "relocated fish conf destination",
+            dotfiles.join("fish/conf.d/npm-reflink.fish"),
+        ),
+    ] {
+        assert!(
+            matches!(
+                check_profile_path_against(&profile, &real_home),
+                Err(StoreError::SandboxRefused { .. })
+            ),
+            "{case}: expected symlinked profile path to be blocked"
+        );
+    }
+}
+
 #[test]
 fn home_and_profile_guards_block_real_home_and_allow_temp_homes() {
     let root = TempDir::new().unwrap();
@@ -172,7 +238,7 @@ fn root_as_real_home_does_not_block_system_temp_dirs() {
 }
 
 #[test]
-fn store_write_refuses_real_user_home_under_test_sandbox() {
+fn store_and_git_memo_writes_refuse_real_user_home_under_test_sandbox() {
     assert!(
         test_sandbox_active(),
         "{TEST_SANDBOX_ENV}=1 must be active in cargo test"
@@ -181,7 +247,8 @@ fn store_write_refuses_real_user_home_under_test_sandbox() {
         return;
     };
     let integrity = Integrity::from_sha512_bytes([0x5au8; 64]);
-    let blocked_store = Store::new(real_home.join(DEFAULT_STORE_DIR_NAME));
+    let blocked_root = real_home.join(DEFAULT_STORE_DIR_NAME);
+    let blocked_store = Store::new(&blocked_root);
     let err = blocked_store
         .ingest_with(&integrity, |dir| {
             fs::create_dir_all(dir)?;
@@ -199,6 +266,50 @@ fn store_write_refuses_real_user_home_under_test_sandbox() {
         ),
         "read_guard must refuse real user store under test sandbox"
     );
+    let install_err = blocked_store
+        .record_install_scripts(&[(integrity, false)])
+        .unwrap_err();
+    assert_eq!(install_err.kind(), io::ErrorKind::PermissionDenied);
+
+    let secret = KeySecret::from_bytes(&[7u8; 32]).unwrap();
+    let key = GitKey::new(
+        &GitKeyInputs {
+            resolved: "git+https://example.com/repo.git#0123456789abcdef0123456789abcdef01234567"
+                .to_owned(),
+            source: Some(GitSource::Clone),
+            toolchain: Toolchain {
+                npm_version: "11.0.0".to_owned(),
+                node_version: "v22.0.0".to_owned(),
+                node_abi: "127".to_owned(),
+                platform: "linux".to_owned(),
+                arch: "x64".to_owned(),
+                libc: None,
+                node_env: None,
+            },
+            ignore_scripts: true,
+            config: Some(serde_json::json!({
+                "default": {},
+                "builtin": {},
+                "global": {},
+                "user": {},
+                "env": {},
+                "rawEnv": {},
+                "cli": [],
+            })),
+        },
+        &secret,
+    )
+    .unwrap();
+    let memo_err = GitMemo::new(&blocked_root)
+        .put(
+            &key,
+            &GitRecord {
+                integrity,
+                warnings: Vec::new(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(memo_err.kind(), io::ErrorKind::PermissionDenied);
 
     let temp = TempDir::new().unwrap();
     let allowed_store = Store::new(temp.path().join(DEFAULT_STORE_DIR_NAME));

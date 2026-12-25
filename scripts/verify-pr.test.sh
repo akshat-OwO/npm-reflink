@@ -101,6 +101,29 @@ else
   not_ok "verify-pr.sh --clean-prefixes left cache directory behind"
 fi
 
+# Verify failed npm provisioning cleans up its lock and staging directory.
+stub_bin="${TMP_ROOT}/failing-npm-bin"
+fail_cache="${TMP_ROOT}/fail-cache"
+mkdir -p "$stub_bin" "$fail_cache"
+cat > "${stub_bin}/npm" <<'EOF'
+#!/usr/bin/env bash
+echo "simulated npm install failure" >&2
+exit 1
+EOF
+chmod +x "${stub_bin}/npm"
+set +e
+PATH="${stub_bin}:${PATH}" NPM_REFLINK_NPM_CACHE="$fail_cache" \
+  "$VERIFY_PR" --skip-gate --skip-tmpfs --skip-hardlinks-off --npm 99 >/dev/null 2>&1
+prov_rc=$?
+set -e
+fail_leftovers="$(find "$fail_cache" -mindepth 1 2>/dev/null || true)"
+if [ "$prov_rc" -ne 0 ] && [ -z "$fail_leftovers" ]; then
+  ok "verify-pr.sh cleans up lock and staging dir when npm provisioning fails"
+else
+  not_ok "verify-pr.sh left lock/staging behind after provisioning failure" \
+    "rc=${prov_rc}" "leftovers=${fail_leftovers}"
+fi
+
 # --- clean-scratch.sh safety & read-only removal -----------------------------------------------
 
 if "$CLEAN_SCRATCH" --help | grep -q -- "--dry-run"; then
@@ -110,11 +133,14 @@ else
 fi
 
 fake_home="${TMP_ROOT}/fake-home"
-mkdir -p "${fake_home}/.npm-reflink/v2/packages"
+mkdir -p "${fake_home}/.npm-reflink/v2/packages" "${fake_home}/child"
 home_link="${TMP_ROOT}/link-to-home"
 ln -s "$fake_home" "$home_link"
+work_dir="${TMP_ROOT}/work"
+mkdir -p "$work_dir"
+ln -s "${fake_home}/child" "${work_dir}/link"
 
-for dangerous in "/" "/tmp" "$fake_home" "${fake_home}/.npm-reflink" "${fake_home}/.npm-reflink/v2" "$REPO_ROOT" "$home_link" "." ".."; do
+for dangerous in "/" "/tmp" "$fake_home" "${fake_home}/.npm-reflink" "${fake_home}/.npm-reflink/v2" "$REPO_ROOT" "$home_link" "${work_dir}/link/../.npm-reflink" "." ".."; do
   set +e
   err="$(HOME="$fake_home" "$CLEAN_SCRATCH" "$dangerous" 2>&1)"
   rc=$?
@@ -130,6 +156,28 @@ if [ -d "${fake_home}/.npm-reflink/v2/packages" ]; then
   ok "clean-scratch.sh left protected directories untouched after refusals"
 else
   not_ok "clean-scratch.sh modified protected directory"
+fi
+
+# Test relocated ~/.npm-reflink symlink protection.
+reloc_home="${TMP_ROOT}/reloc-home"
+reloc_store="${TMP_ROOT}/reloc-volume/store"
+mkdir -p "$reloc_home" "${reloc_store}/v2"
+ln -s "$reloc_store" "${reloc_home}/.npm-reflink"
+for dangerous in "${reloc_home}/.npm-reflink" "$reloc_store" "${reloc_store}/v2"; do
+  set +e
+  err="$(HOME="$reloc_home" "$CLEAN_SCRATCH" "$dangerous" 2>&1)"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ] && [[ "$err" == *"refusing"* ]]; then
+    ok "clean-scratch.sh refuses relocated store path '${dangerous}'"
+  else
+    not_ok "clean-scratch.sh did not refuse relocated store '${dangerous}'" "rc=${rc}" "err=${err}"
+  fi
+done
+if [ -d "${reloc_store}/v2" ]; then
+  ok "clean-scratch.sh left relocated store untouched"
+else
+  not_ok "clean-scratch.sh modified relocated store"
 fi
 
 # Test read-only Store Entry cleanup WITHOUT mutating hardlinked external files.
