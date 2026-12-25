@@ -4,7 +4,7 @@ mod packument;
 mod tarball;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt, fs, io,
     io::{Read as _, Write as _},
     marker::PhantomData,

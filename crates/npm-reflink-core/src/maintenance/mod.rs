@@ -115,6 +115,14 @@ pub use usage::usage;
 mod gc;
 pub use gc::collect_garbage;
 
+mod verify;
+pub use verify::{VerifyOptions, verify_store};
+
+mod repair_lock;
+
+mod verify_report;
+pub use verify_report::{EntryProvenance, EntryStatus, RepairAction, VerifiedEntry, VerifyReport};
+
 mod layout;
 #[cfg(test)]
 use layout::sorted_real_dirs;
@@ -122,3 +130,6 @@ use layout::{PackumentIndexFile, scan};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod verify_tests;

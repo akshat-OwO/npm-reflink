@@ -38,6 +38,11 @@ pub(crate) enum Command {
     #[command(about = "Show Package Store usage and whether the hook is active in this shell")]
     Status(admin::StatusArgs),
 
+    #[command(
+        about = "Verify every Store Entry against its Entry Record and optionally repair damage"
+    )]
+    Verify(admin::VerifyArgs),
+
     #[command(about = "Delete Store Entries that have not been used recently")]
     Gc(admin::GcArgs),
 

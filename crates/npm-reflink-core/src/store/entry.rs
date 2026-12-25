@@ -4,10 +4,10 @@ pub const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone)]
 pub struct StoreEntry {
-    pub(super) integrity: Integrity,
-    pub(super) path: PathBuf,
-    pub(super) kind: EntryKind,
-    pub(super) last_used: Option<SystemTime>,
+    pub(crate) integrity: Integrity,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: EntryKind,
+    pub(crate) last_used: Option<SystemTime>,
 }
 
 impl PartialEq for StoreEntry {

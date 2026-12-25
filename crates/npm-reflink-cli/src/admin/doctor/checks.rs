@@ -89,7 +89,11 @@ pub(super) fn store_check(env: &AdminEnv) -> Check {
     let fix = format!("fix the permissions or set {STORE_DIR_ENV} to a writable directory");
     match fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => match probe_writable(&root) {
-            Ok(()) => Check::new(Level::Ok, "store", format!("{shown} is writable")),
+            Ok(()) => Check::new(
+                Level::Ok,
+                "store",
+                format!("{shown} is writable; run `npm-reflink verify` to check entries"),
+            ),
             Err(err) => Check::new(
                 Level::Fail,
                 "store",

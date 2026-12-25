@@ -201,7 +201,7 @@ impl CacacheBridge {
     }
 }
 
-fn unpack_cached(
+pub(crate) fn unpack_cached(
     caches: &[CacacheBridge],
     integrity: Integrity,
     sha1: Option<Sha1Digest>,
