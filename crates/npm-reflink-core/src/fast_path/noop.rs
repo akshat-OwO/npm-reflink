@@ -315,7 +315,6 @@ fn hidden_lockfile_save(
         && plan.top_entries.is_empty()
         && match tree.entries {
             HiddenEntries::Current => plan.recomputed.keeps_hidden_lockfile(post_resolve),
-            HiddenEntries::FlagsBuiltGyp => post_resolve,
             HiddenEntries::Stale => false,
         }
         && !hidden_lockfile_needs_format(cwd, plan, manifests)?;

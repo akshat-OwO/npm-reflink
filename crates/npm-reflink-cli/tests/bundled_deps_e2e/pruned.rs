@@ -432,7 +432,7 @@ fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
     );
     let mut steps = vec![
         (Step::Install, "status=done"),
-        (Step::Require("outer", "1.x"), "status=noop"),
+        (Step::RequireAfterBuild("outer", "1.x"), "status=noop"),
         (Step::Repeat, "status=noop"),
         (Step::RepeatWithWrongFlag, "status=noop"),
     ];
@@ -480,7 +480,7 @@ enum Step {
     RemoveWithLockfile(&'static str),
     WithoutLockfile,
     NpmWithoutLockfile,
-    Require(&'static str, &'static str),
+    RequireAfterBuild(&'static str, &'static str),
     Replace(&'static str, &'static str),
 }
 
@@ -508,7 +508,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         if let Step::Add(name) | Step::Replace(_, name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
-        if let Step::Require(name, range) = step {
+        if let Step::RequireAfterBuild(name, range) = step {
             pkg["dependencies"][name] = json!(range);
         }
         if let Step::Remove(name) | Step::RemoveWithLockfile(name) | Step::Replace(name, _) = step {
@@ -552,6 +552,12 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                     lines.swap(moved - 1, moved);
                 }
                 fs::write(&lockfile, lines.join("\n") + "\n").unwrap();
+            }
+            if let Step::RequireAfterBuild(name, _) = step {
+                let hidden = project.join("node_modules/.package-lock.json");
+                let mut lock: Value = serde_json::from_slice(&fs::read(&hidden).unwrap()).unwrap();
+                lock["packages"][format!("node_modules/{name}")]["hasInstallScript"] = json!(true);
+                fs::write(&hidden, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
             }
             if matches!(step, Step::Reinstall) {
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();

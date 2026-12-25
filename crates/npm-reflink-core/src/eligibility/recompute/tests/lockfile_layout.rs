@@ -46,6 +46,10 @@ fn a_repeated_install_restores_the_layout_npm_gives_the_lockfile() {
         ("a line of spaces", "      \"inBundle\": true,\n      \n"),
         ("another line break", "      \"inBundle\": true,\r\n"),
         ("a space at the end", "      \"inBundle\": true, \n"),
+        (
+            "a comma on its own line",
+            "      \"inBundle\": true\n      ,\n",
+        ),
     ] {
         let changed = by_npm.replace(line, to);
         assert_ne!(changed, by_npm, "{layout}");

@@ -84,7 +84,7 @@ pub(crate) fn has_lines_as_by_npm(raw: &str) -> bool {
         if matches!(value, "{" | "[") {
             last_in_open.push(None);
         } else if value.len() > 2 && value.starts_with(['{', '['])
-            || serde_json::from_str(value).map_or("", RawValue::get) != value
+            || serde_json::from_str(value).map_or(true, |parsed: &RawValue| parsed.get() != value)
         {
             return false;
         }
