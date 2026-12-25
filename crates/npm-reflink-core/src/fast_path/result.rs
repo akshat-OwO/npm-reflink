@@ -214,6 +214,8 @@ pub struct FastPathResult {
     pub rules_out_linked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_unchanged: Option<Box<IfUnchanged>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub installs_if_confirmed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ResultDiff>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -302,6 +304,7 @@ impl FastPathResult {
             post_resolve: false,
             rules_out_linked: false,
             if_unchanged: None,
+            installs_if_confirmed: false,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
             skipped: None,
@@ -362,6 +365,7 @@ impl FastPathResult {
             post_resolve: false,
             rules_out_linked: false,
             if_unchanged: None,
+            installs_if_confirmed: false,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
             skipped: None,
@@ -416,6 +420,7 @@ impl FastPathResult {
             post_resolve: false,
             rules_out_linked: false,
             if_unchanged: None,
+            installs_if_confirmed: false,
             diff: None,
             bundle_flags: BTreeMap::new(),
             skipped: None,

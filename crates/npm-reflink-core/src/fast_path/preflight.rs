@@ -165,9 +165,11 @@ pub(crate) fn fill_store_integrity(
 }
 
 pub(crate) fn post_resolve_noop_declines(opts: &FastPathOptions, res: &FastPathResult) -> bool {
-    opts.post_resolve()
-        && res.status == FastPathStatus::Noop
-        && (!res.scripts.is_empty() || !res.script_plan.is_empty() || !res.bin_phases.is_empty())
+    opts.post_resolve() && res.status == FastPathStatus::Noop && noop_runs_scripts(res)
+}
+
+pub(crate) fn noop_runs_scripts(res: &FastPathResult) -> bool {
+    !res.scripts.is_empty() || !res.script_plan.is_empty() || !res.bin_phases.is_empty()
 }
 
 pub(crate) fn can_commit_plan_safely(

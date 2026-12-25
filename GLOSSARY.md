@@ -68,6 +68,10 @@ _Avoid_: packument cache, metadata cache, packument digest
 The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, and of the `gitignore-fallback` warning npm printed while packing it, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
 _Avoid_: git cache, prepared cache, git index
 
+**npm Answer**:
+The record in the Package Store (`<store>/v2/npm-answers`) of what npm asked, and a digest of what it was told, about tag, Git and URL dependencies that only a bundled package satisfies, kept per project so that the next install repeats only those questions ([ADR 0016](docs/adr/0016-remember-npms-answers-for-packages-it-cannot-check.md)).
+_Avoid_: resolution cache, answer cache, resolution memo
+
 **Built Store Entry**:
 A Store Entry holding a dependency's package folder after its install scripts ran, named by a key of the package's integrity, its resolved dependency graph, the npm, Node, and platform it was built with, and npm's resolved config, so a later install, on the Fast-Path or on npm's normal path, can skip those scripts.
 _Avoid_: side-effects cache, build cache entry, prebuilt package
