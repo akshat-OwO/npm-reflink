@@ -3,9 +3,7 @@ function attachConfirmation(h) {
   const { fpArgs, prefetchArgs, runFastPath, gitFastPath, prefetchFastPath } = h;
   const { prefetchWorker } = h;
 
-  const installConfirmed = async (npmConfig, leaveToNpm) => {
-    const separator = fpArgs.indexOf('--');
-    fpArgs.splice(separator === -1 ? fpArgs.length : separator, 0, CONFIRMED_BY_NPM);
+  const installLockfile = async (npmConfig, leaveToNpm) => {
     const { result, error, spawnError } = runFastPath(prefetchArgs);
     if (!result) {
       return { fallback: error || spawnError };
@@ -18,7 +16,13 @@ function attachConfirmation(h) {
     }
     return result.status === 'done' || result.status === 'noop'
       ? { result, npmConfig }
-      : leaveToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`);
+      : leaveToNpm(`status=${result.status} reason=${result.reason || 'unknown'}`, result);
+  };
+
+  const installConfirmed = (npmConfig, leaveToNpm) => {
+    const separator = fpArgs.indexOf('--');
+    fpArgs.splice(separator === -1 ? fpArgs.length : separator, 0, CONFIRMED_BY_NPM);
+    return installLockfile(npmConfig, (why) => leaveToNpm(why));
   };
 
   const areCopied = async (commits) => {
@@ -28,27 +32,49 @@ function attachConfirmation(h) {
     return hasPreparedCopies({ ...ctx, probesHosted }, npmVersion, worker, commits);
   };
 
-  const forgetAnswer = (first) =>
-    fs.rmSync(npmAnswerFile(path, cwd, first.installsIfConfirmed), { force: true });
+  const forgetAnswer = (isCi) => fs.rmSync(npmAnswerFile(path, cwd, isCi), { force: true });
+
+  const savedAnswer = (isCi) => {
+    if (process.env.NPM_REFLINK_POST_RESOLVE === '0') {
+      return null;
+    }
+    const answer = readNpmAnswer(fs, path, cwd, isCi);
+    if (!answer) {
+      return null;
+    }
+    const { files } = answer;
+    try {
+      if (sameDigests(files, digestFiles(fs, path, cwd, Object.keys(files)))) {
+        return answer;
+      }
+      debugLog('npm resolves again: the project changed');
+      forgetAnswer(isCi);
+    } catch (err) {
+      debugLog(`npm resolves again: ${err && (err.code || err.message)}`);
+    }
+    return null;
+  };
 
   const confirmedByNpm = async (first, answer) => {
-    const leaveToNpm = (why) => ({
+    const isCi = first.installsIfConfirmed === true;
+    const leaveToNpm = (why, run = first) => ({
       fallback: `npm resolves again: ${why}`,
-      postResolve: postResolveRun(first),
-      rulesOutLinked: first.rulesOutLinked === true,
+      postResolve: postResolveRun(run),
+      rulesOutLinked: run.rulesOutLinked === true,
     });
     const startedAt = Date.now();
     try {
-      if (!sameDigests(answer.files, digestFiles(fs, path, cwd, Object.keys(answer.files)))) {
-        forgetAnswer(first);
-        return leaveToNpm('the project changed');
-      }
       findNpmModulesFaster(npmDir);
       loadRareModulesWhenUsed(npmDir);
       const npmConfig = await loadNpmConfig({ path, npmDir, npmVersion, command: parsed.command });
       const { config } = npmConfig.captured;
       if (npmAnswerInputs({ config, npmDir, npmVersion }) !== answer.inputs) {
-        return leaveToNpm('its config changed');
+        if (!isCi) {
+          return leaveToNpm('its config changed');
+        }
+        debugLog('npm resolves again: its config changed');
+        forgetAnswer(isCi);
+        return await installLockfile(npmConfig, leaveToNpm);
       }
       const configuredAt = Date.now();
       installPackumentIndexHook(fs, path, npmDir);
@@ -57,7 +83,7 @@ function attachConfirmation(h) {
       const npm = { pacote: load('pacote'), npa: load('npm-package-arg') };
       const loadedAt = Date.now();
       if (!(await npmStillAnswersTheSame(npm, npmConfig.flat, answer.questions))) {
-        forgetAnswer(first);
+        forgetAnswer(isCi);
         return leaveToNpm('a package it asked for changed');
       }
       const commits = answer.questions.filter(({ kind }) => kind === 'commit');
@@ -69,8 +95,8 @@ function attachConfirmation(h) {
           ` (config ${configuredAt - startedAt}, pacote ${loadedAt - configuredAt},` +
           ` ${answer.questions.length} questions ${Date.now() - loadedAt})`,
       );
-      touchNpmAnswer(fs, path, cwd, first.installsIfConfirmed);
-      if (first.installsIfConfirmed) {
+      touchNpmAnswer(fs, path, cwd, isCi);
+      if (isCi) {
         return await installConfirmed(npmConfig, leaveToNpm);
       }
       if (!isAsFirstRunSaw(fs, path, cwd, first.ifUnchanged)) {
@@ -82,5 +108,5 @@ function attachConfirmation(h) {
       return leaveToNpm(err && (err.code || err.message));
     }
   };
-  Object.assign(h, { confirmedByNpm });
+  Object.assign(h, { confirmedByNpm, savedAnswer });
 }

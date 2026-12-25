@@ -112,8 +112,8 @@ function attachFastPathRun(h) {
     const args = fpArgs.filter((arg) => !notAfterResolving.includes(arg));
     const sep = args.indexOf('--');
     args.splice(sep === -1 ? args.length : sep, 0, '--resolved-lockfile-stdin');
-    const { ifUnchanged, installsIfConfirmed = false } = answer;
-    return { args, timeout, cwd, ifUnchanged, installsIfConfirmed };
+    const { ifUnchanged, installsIfConfirmed = false, rulesOutLinked = false } = answer;
+    return { args, timeout, cwd, ifUnchanged, installsIfConfirmed, rulesOutLinked };
   };
 
   const reportReasons = (res) => {

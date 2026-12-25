@@ -1,3 +1,13 @@
+const INTERRUPTED_BESIDE_TREE = 'node_modules.npm-reflink-';
+
+function hasInterruptedInstall(fs, cwd) {
+  try {
+    return fs.readdirSync(cwd).some((name) => name.startsWith(INTERRUPTED_BESIDE_TREE));
+  } catch {
+    return true;
+  }
+}
+
 function dispatchFastPath(h) {
   const {
     fallBackToNpm,
@@ -10,6 +20,7 @@ function dispatchFastPath(h) {
     gitFastPath,
     prefetchFastPath,
     confirmedByNpm,
+    savedAnswer,
     cwd,
     postResolveRun,
     reportReasons,
@@ -61,11 +72,20 @@ function dispatchFastPath(h) {
   if (retired > 0) {
     debugLog(`retired ${retired} node_modules an interrupted install left aside`);
   }
-  const packages = isBinaryOfThisHook(fs, bin) ? packagesToAdd(parsed, npmDir) : [];
+  const isOwnBinary = isBinaryOfThisHook(fs, bin);
+  const packages = isOwnBinary ? packagesToAdd(parsed, npmDir) : [];
   if (packages.length > 0) {
     const reason = `positional package arguments are not eligible: ${JSON.stringify(packages)}`;
     printStatusWithoutRun(`fallback reason=${JSON.stringify(reason)}`);
     fallBackToNpm(`status=fallback reason=${reason}`);
+    return;
+  }
+  const mayAskFirst = isOwnBinary && parsed.command === 'ci' && !hasInterruptedInstall(fs, cwd);
+  const answerForCi = mayAskFirst ? savedAnswer(true) : null;
+  if (answerForCi) {
+    const { rulesOutLinked } = answerForCi;
+    const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
+    deferToMain(() => confirmedByNpm(first, answerForCi));
     return;
   }
   const first = runFastPath(prefetchArgs);
@@ -89,10 +109,7 @@ function dispatchFastPath(h) {
     deferToMain(() => prefetchFastPath(result));
     return;
   }
-  const answer =
-    mayUseNpmAnswer(result) && process.env.NPM_REFLINK_POST_RESOLVE !== '0'
-      ? readNpmAnswer(fs, path, cwd, result.installsIfConfirmed)
-      : null;
+  const answer = mayUseNpmAnswer(result) ? savedAnswer(result.installsIfConfirmed) : null;
   if (answer) {
     deferToMain(() => confirmedByNpm(result, answer));
     return;

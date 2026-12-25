@@ -34,8 +34,11 @@ fn a_tag_that_only_a_bundled_package_satisfies_is_checked_as_npm_does() {
         .serve(&bundling_host("latest", &["1.1.0", "1.0.0"]));
     let moved = format!("{NOT_CONFIRMED}a package it asked for changed");
     both.install(&["install"], &moved);
+    let interrupted = format!("node_modules.npm-reflink-old-{}-1", finished_process());
+    both.write(&format!("{interrupted}/file"), "");
     for path in [moved.as_str(), "resolves `part` again"] {
         let rejected = both.install(&["ci"], path);
+        assert!(!both.hooked.join(&interrupted).exists());
         assert!(!rejected.status.success(), "npm rejects the lockfile");
         assert!(!stderr_str(&rejected).contains(SAVED));
     }
@@ -179,6 +182,16 @@ fn a_git_branch_and_a_url_that_only_a_bundled_package_satisfies_are_asked_for_ag
             assert!(!refused.status.success(), "npm 12 refuses `{spec}`");
         }
     }
+}
+
+fn finished_process() -> u32 {
+    let mut child = std::process::Command::new("node")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    child.id()
 }
 
 fn package(name: &'static str, version: &'static str, fields: Value) -> Published {

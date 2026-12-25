@@ -157,6 +157,7 @@ function expectNpmAnswer(x, root) {
         inputs: npmAnswerInputs({ config: npmConfig.config, npmDir, npmVersion }),
         files: before,
         questions: npmQuestions.questions,
+        rulesOutLinked: postResolve.rulesOutLinked,
       });
       debugLog(`npm answer: saved, ${npmQuestions.questions.length} questions`);
     } catch (err) {
