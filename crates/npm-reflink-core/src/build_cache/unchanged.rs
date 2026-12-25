@@ -4,7 +4,6 @@ use rayon::prelude::*;
 
 use super::{
     links::{is_executable, same_bytes, same_bytes_reader, shared_file_id},
-    recorded::is_as_recorded,
     *,
 };
 
@@ -48,9 +47,6 @@ fn check_dependency_unchanged(
             Ok(())
         };
     };
-    if dependency.kept && is_as_recorded(store, &entry, dependency) {
-        return Ok(());
-    }
     let published = entry.path().join(&dependency.bundle_path);
     check_folder(&published, Path::new(""), dependency)
 }

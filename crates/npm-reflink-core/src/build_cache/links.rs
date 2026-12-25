@@ -203,7 +203,7 @@ pub(super) fn same_bytes_reader<R: io::BufRead, S: io::BufRead>(
     }
 }
 
-pub(super) fn is_executable_mode(mode: u32) -> bool {
+fn is_executable_mode(mode: u32) -> bool {
     mode & 0o100 != 0
 }
 

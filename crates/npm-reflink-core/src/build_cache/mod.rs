@@ -3,7 +3,6 @@ mod candidates;
 mod ingest;
 mod key;
 mod links;
-mod recorded;
 mod restore;
 pub(crate) mod secret;
 mod unchanged;
@@ -92,6 +91,3 @@ fn io_err<'a>(
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-#[cfg(unix)]
-mod unchanged_tests;

@@ -41,7 +41,7 @@ pub struct Mtime {
 }
 
 impl Mtime {
-    pub(crate) fn of(meta: &fs::Metadata) -> io::Result<Self> {
+    pub(super) fn of(meta: &fs::Metadata) -> io::Result<Self> {
         let modified = meta.modified()?;
         Ok(match modified.duration_since(UNIX_EPOCH) {
             Ok(after) => Self {
