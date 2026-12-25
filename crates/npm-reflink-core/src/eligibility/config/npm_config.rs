@@ -1,5 +1,8 @@
 use super::*;
-use crate::ideal_tree::FlagWalk;
+use crate::{
+    counters::{self, Counter},
+    ideal_tree::FlagWalk,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpmConfig {
@@ -120,6 +123,7 @@ impl NpmConfig {
             .node_exec_path
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty())?;
+        counters::inc(Counter::SpawnNodeVersion);
         let out = std::process::Command::new(node).arg("-v").output().ok()?;
         if !out.status.success() {
             return None;

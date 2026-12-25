@@ -6,12 +6,14 @@ use std::{
 };
 
 use crate::{
+    counters::{self, Counter},
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, MTIME_JITTER},
     lockfile::{Lockfile, LockfilePackage},
 };
 
 pub(super) fn read_hidden_lockfile(cwd: &Path) -> Result<(String, SystemTime), String> {
     let path = cwd.join(HIDDEN_LOCKFILE_REL);
+    counters::inc(Counter::FsLstat);
     let meta = fs::symlink_metadata(&path)
         .map_err(|_| "node_modules has no Hidden Lockfile".to_owned())?;
     if !meta.file_type().is_file() {
@@ -121,6 +123,7 @@ impl NoNewerWalk<'_> {
     fn visit(&mut self, rel: &str) -> bool {
         self.seen.insert(rel.to_owned());
         let abs = self.cwd.join(rel);
+        counters::inc(Counter::FsLstat);
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             return false;
         };
@@ -146,6 +149,7 @@ impl NoNewerWalk<'_> {
         };
         let parent_abs = self.cwd.join(&parent_rel);
         if parent_rel != rel {
+            counters::inc(Counter::FsLstat);
             match fs::symlink_metadata(&parent_abs) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(_) => return false,
@@ -153,6 +157,7 @@ impl NoNewerWalk<'_> {
                 Err(_) => return false,
             }
         }
+        counters::inc(Counter::FsReaddir);
         let Ok(entries) = fs::read_dir(&parent_abs) else {
             return true;
         };
@@ -192,6 +197,7 @@ impl NoNewerWalk<'_> {
             let Some(target_rel) = relative_to(&self.cwd, &target) else {
                 continue;
             };
+            counters::inc(Counter::FsStat);
             let is_dir = fs::metadata(&target).is_ok_and(|m| m.is_dir());
             if is_dir && !self.seen.contains(&target_rel) && !self.visit(&target_rel) {
                 return false;

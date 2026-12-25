@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     bin_links::plan_bin_links,
+    counters::{self, Counter},
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
@@ -91,6 +92,7 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
     if plan.is_linked() {
         return Err("install-strategy=linked updates through `plan_linked_reconcile`".to_owned());
     }
+    counters::inc(Counter::FsLstat);
     if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
         return Err("node_modules is not a folder".to_owned());
     }
@@ -154,6 +156,7 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
             delta.added.insert((*loc).to_owned());
             continue;
         };
+        counters::inc(Counter::KeptPkgCheck);
         if is_unchanged(entry, node) && bins_in_place(cwd, plan, node) {
             kept.insert(loc);
         } else {

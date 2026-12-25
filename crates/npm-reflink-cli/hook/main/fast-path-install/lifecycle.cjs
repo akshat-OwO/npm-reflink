@@ -168,6 +168,7 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
     return false;
   }
   try {
+    incHookCounter('spawn_rollback_publication');
     const res = spawnSync(bin, ['rollback-publication', '--cwd', where, '--command', command], {
       encoding: 'utf8',
       input: JSON.stringify(publishedTrees),
@@ -175,6 +176,7 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
       timeout: 120_000,
       windowsHide: true,
     });
+    forwardCounterLines(res.stderr);
     if (res.error || res.status !== 0) {
       debugLog(
         `rollback: failed (${(res.error && res.error.message) || `status ${res.status}`}` +
@@ -219,6 +221,7 @@ function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
   if (pending.length === 0) {
     return;
   }
+  incHookCounter('spawn_relink_bins');
   const res = spawnSync(bin, ['relink-bins', '--cwd', where], {
     encoding: 'utf8',
     input: JSON.stringify(pending),
@@ -226,6 +229,7 @@ function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
     timeout: 120_000,
     windowsHide: true,
   });
+  forwardCounterLines(res.stderr);
   if (res.error || res.status !== 0) {
     throw new Error(
       `npm-reflink relink-bins failed (` +

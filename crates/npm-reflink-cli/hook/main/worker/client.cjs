@@ -243,8 +243,9 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     if (cacheDir) {
       args.push('--cacache-dir', cacheDir);
     }
+    incHookCounter('spawn_worker');
     child = spawn(bin, args, {
-      stdio: ['pipe', 'pipe', isDebugEnabled() ? 'inherit' : 'ignore'],
+      stdio: ['pipe', 'pipe', isDebugEnabled() || isCountersEnabled() ? 'inherit' : 'ignore'],
       windowsHide: true,
     });
     child.on('error', (err) => markDead(`spawn error ${err && (err.code || err.message)}`));

@@ -13,6 +13,7 @@ use std::{
 };
 
 use npm_reflink_core::{
+    counters::{self, Counter},
     store::{EntryKind, StoreEntry},
     umask::Umask,
 };
@@ -123,7 +124,9 @@ impl Materializer {
             root: self.umask,
             contents: self.umask.union(npm_umask),
         };
-        self.materialize_masked(src, dst, mode, masks, Source::Tree)
+        let backend = self.materialize_masked(src, dst, mode, masks, Source::Tree)?;
+        record_pkg_backend(backend);
+        Ok(backend)
     }
 
     pub fn materialize_entry(
@@ -141,7 +144,9 @@ impl Materializer {
             EntryKind::ReadOnly => Source::ReadOnlyEntry,
             EntryKind::Writable => Source::WritableEntry,
         };
-        self.materialize_masked(entry.path(), dst, mode, masks, source)
+        let backend = self.materialize_masked(entry.path(), dst, mode, masks, source)?;
+        record_pkg_backend(backend);
+        Ok(backend)
     }
 
     pub fn isolate_hardlinked_file(
@@ -275,6 +280,7 @@ impl Materializer {
         masks: Masks,
         source: Source<'_>,
     ) -> Result<Backend, FsError> {
+        counters::inc(Counter::FsStat);
         let src_meta = fs::metadata(src).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 FsError::SourceNotDirectory {
@@ -294,6 +300,7 @@ impl Materializer {
         }
 
         let dst_parent = existing_parent(dst)?;
+        counters::inc(Counter::FsStat);
         let dst_parent_meta = fs::metadata(dst_parent).map_err(|source| FsError::Metadata {
             path: dst_parent.to_path_buf(),
             source,
@@ -305,6 +312,7 @@ impl Materializer {
             });
         }
 
+        counters::inc(Counter::FsLstat);
         match fs::symlink_metadata(dst) {
             Ok(_) => {
                 return Err(FsError::DestinationExists {
@@ -340,6 +348,16 @@ impl Materializer {
 
         self.materialize_for_pair(src, dst, mode, pair, masks, source)
     }
+}
+
+fn record_pkg_backend(backend: Backend) {
+    let counter = match backend {
+        Backend::Clonefile => Counter::PkgClonefile,
+        Backend::Reflink => Counter::PkgReflink,
+        Backend::Hardlink => Counter::PkgHardlink,
+        Backend::Copy => Counter::PkgCopy,
+    };
+    counters::inc(counter);
 }
 
 fn existing_parent(dst: &Path) -> Result<&Path, FsError> {

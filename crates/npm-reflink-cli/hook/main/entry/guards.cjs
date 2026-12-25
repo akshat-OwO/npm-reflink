@@ -154,6 +154,7 @@ function hookContext() {
   }
 
   const debug = isDebugEnabled();
+  const counters = isCountersEnabled();
   const fpArgs = [
     'fast-path',
     '--cwd',
@@ -191,6 +192,7 @@ function hookContext() {
     spawnSync,
     bin,
     debug,
+    counters,
     timeout,
     installWithNpm,
     cwd,

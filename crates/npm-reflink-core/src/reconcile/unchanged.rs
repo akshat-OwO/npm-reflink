@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use super::hidden_lockfile_trust::{installed_packages, read_hidden_lockfile};
 use crate::{
+    counters::{self, Counter},
     eligibility::{
         InstallCommand, LeftOutPackage, Plan, PlannedNode, PlannedNodeKind, normalize_relpath,
     },
@@ -103,10 +104,10 @@ pub(crate) fn is_same_left_out(entry: &LockfilePackage<'_>, left_out: &LeftOutPa
 
 pub(crate) fn left_out_links_exist(cwd: &Path, loc: &str, left_out: &LeftOutPackage) -> bool {
     split_nm_dir_and_entry(loc).is_none_or(|(nm_dir, _)| {
-        left_out
-            .bins
-            .iter()
-            .all(|name| cwd.join(format!("{nm_dir}/.bin/{name}")).exists())
+        left_out.bins.iter().all(|name| {
+            counters::inc(Counter::FsStat);
+            cwd.join(format!("{nm_dir}/.bin/{name}")).exists()
+        })
     })
 }
 
@@ -119,6 +120,7 @@ pub(crate) fn unchanged_in_tree<'l>(
         .iter()
         .copied()
         .filter(|loc| {
+            counters::inc(Counter::FsLstat);
             fs::symlink_metadata(cwd.join(loc)).is_ok_and(|meta| meta.file_type().is_dir())
         })
         .collect();
@@ -180,12 +182,16 @@ pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool
 }
 
 fn bin_exists(cwd: &Path, nm_dir: &str, name: &str) -> bool {
+    counters::inc(Counter::FsStat);
     fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
 }
 
 fn lacks_bin_file(cwd: &Path, node: &PlannedNode, target: &str) -> bool {
-    !matches!(node.kind, PlannedNodeKind::Link { .. })
-        && fs::symlink_metadata(cwd.join(&node.path).join(target)).is_err()
+    if matches!(node.kind, PlannedNodeKind::Link { .. }) {
+        return false;
+    }
+    counters::inc(Counter::FsLstat);
+    fs::symlink_metadata(cwd.join(&node.path).join(target)).is_err()
 }
 
 pub(crate) fn keeps_package_without_its_bin(

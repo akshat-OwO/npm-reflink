@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{LoadedProject, RunCtx, add_skips, finished, plan::preflight};
 use crate::{
+    counters::{self, Counter},
     eligibility::{Plan, PlanIfUnchanged},
     fast_path::{
         materializer::PackageMaterializer,
@@ -52,6 +53,7 @@ pub(crate) enum NpmSkips {
 
 impl FileStamp {
     fn of(file: &Path) -> Option<Self> {
+        counters::inc(Counter::FsStat);
         let meta = fs::metadata(file).ok()?;
         let since_epoch = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(Self {

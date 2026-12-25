@@ -196,6 +196,7 @@ function discardTrees(fs, path, trees, bin) {
   }
   try {
     const { spawn } = require('node:child_process');
+    incHookCounter('spawn_reap_trash');
     const child = spawn(bin, ['reap-trash', '--store-dir', store, '--', ...parked], {
       cwd: store,
       detached: true,

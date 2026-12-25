@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use super::is_unchanged;
 use crate::{
+    counters::{self, Counter},
     eligibility::{Plan, PlannedNodeKind, is_inside_node_modules},
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::{Lockfile, LockfilePackage},
@@ -81,9 +82,13 @@ fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> b
         .filter(|(loc, entry)| {
             !entry.link
                 && is_inside_node_modules(loc)
-                && !(plan.listed_skips.contains(loc.as_ref()) && !cwd.join(loc.as_ref()).exists())
+                && !(plan.listed_skips.contains(loc.as_ref()) && {
+                    counters::inc(Counter::FsStat);
+                    !cwd.join(loc.as_ref()).exists()
+                })
         })
         .all(|(loc, entry)| {
+            counters::inc(Counter::KeptPkgCheck);
             let Ok(raw) = fs::read_to_string(cwd.join(loc.as_ref()).join("package.json")) else {
                 return false;
             };

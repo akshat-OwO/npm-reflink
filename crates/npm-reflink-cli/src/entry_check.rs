@@ -9,6 +9,7 @@ use std::{
 
 use npm_reflink_core::{
     cacache::{CheckWait, InstallUse, NpmProcess, UsedEntries, check_pending},
+    counters::{self, Counter},
     fast_path::set_used_entries_listener,
     store::{SKIP_SYNC_ENV, Store},
 };
@@ -116,6 +117,7 @@ pub(crate) fn spawn_entry_check(
     }
     let mut cmd = detached_command("check-entries", &used.store_root)?;
     npm_reflink_fs::keep_open_files_from_children();
+    counters::inc(Counter::SpawnCheckEntries);
     if waits_for_check {
         return cmd
             .env(TEST_IDLE_ENV, "0")
@@ -135,6 +137,7 @@ pub(crate) fn start_unattended_checks(store: &Store) {
 pub(crate) fn start_checks(store: &Store) {
     if let Ok(mut cmd) = detached_command("check-entries", store.root()) {
         npm_reflink_fs::keep_open_files_from_children();
+        counters::inc(Counter::SpawnCheckEntries);
         let _ = cmd.spawn();
     }
 }

@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, process::ExitCode};
 
 use npm_reflink_core::{
+    counters::{self, Counter},
     fast_path::{DeferredTrash, SYNC_DELETE_ENV},
     store::Store,
 };
@@ -35,6 +36,7 @@ pub(crate) fn spawn_or_reap_trash(trash: &DeferredTrash) {
     if trash.entries.is_empty() {
         return;
     }
+    counters::inc(Counter::SpawnReapTrash);
     let spawned = detached_command("reap-trash", &trash.store_root)
         .and_then(|mut cmd| cmd.arg("--").args(&trash.entries).spawn());
     if spawned.is_err() {

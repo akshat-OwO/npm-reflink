@@ -1,10 +1,17 @@
 use super::*;
+use crate::counters::{self, Counter};
 
 impl Store {
     pub fn lookup(&self, integrity: &Integrity) -> Option<StoreEntry> {
-        self.lookup_kind(integrity, EntryKind::Writable)
+        counters::inc(Counter::StoreLookup);
+        let found = self
+            .lookup_kind(integrity, EntryKind::Writable)
             .or_else(|| self.lookup_kind(integrity, EntryKind::ReadOnly))
-            .or_else(|| self.adopt_legacy(integrity))
+            .or_else(|| self.adopt_legacy(integrity));
+        if found.is_some() {
+            counters::inc(Counter::StoreHit);
+        }
+        found
     }
 
     pub(super) fn lookup_kind(&self, integrity: &Integrity, kind: EntryKind) -> Option<StoreEntry> {
@@ -26,6 +33,7 @@ impl Store {
             return None;
         }
         let path = shard_dir.join(&hex[2..]);
+        counters::inc(Counter::FsLstat);
         let meta = fs::symlink_metadata(&path).ok()?;
         if !meta.is_dir() {
             return None;
@@ -83,6 +91,7 @@ impl Store {
 }
 
 pub(super) fn is_real_dir(path: &Path) -> bool {
+    counters::inc(Counter::FsLstat);
     fs::symlink_metadata(path)
         .map(|meta| meta.is_dir())
         .unwrap_or(false)
@@ -92,6 +101,7 @@ pub(super) fn is_real_dir(path: &Path) -> bool {
 fn tree_has_executable_file(dir: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
 
+    counters::inc(Counter::FsReaddir);
     let Ok(entries) = fs::read_dir(dir) else {
         return true;
     };
@@ -105,6 +115,7 @@ fn tree_has_executable_file(dir: &Path) -> bool {
         let found = if file_type.is_dir() {
             tree_has_executable_file(&entry.path())
         } else if file_type.is_file() {
+            counters::inc(Counter::FsStat);
             entry
                 .metadata()
                 .map_or(true, |meta| meta.permissions().mode() & 0o111 != 0)

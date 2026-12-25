@@ -1,5 +1,7 @@
 use std::{fs, io, path::Path};
 
+use npm_reflink_core::counters::{self, Counter};
+
 use super::{Masks, Materializer, Source, device_cache::CachedClone, existing_parent};
 use crate::{
     Backend, DevicePair, FsError,
@@ -91,11 +93,18 @@ pub(crate) fn clone_has_npm_modes(clone: &Path, masks: Masks) -> bool {
 
     masks.root == WRITABLE_ENTRY_UMASK
         && masks.contents == WRITABLE_ENTRY_UMASK
-        && fs::symlink_metadata(clone).is_ok_and(|meta| {
-            meta.is_dir() && meta.permissions().mode() & 0o7777 == WRITABLE_ENTRY_UMASK.dir_mode()
-        })
-        && fs::symlink_metadata(clone.join("package.json")).is_ok_and(|meta| {
-            let mode = meta.permissions().mode() & 0o7777;
-            meta.is_file() && mode == WRITABLE_ENTRY_UMASK.file_mode(mode)
-        })
+        && {
+            counters::inc(Counter::FsLstat);
+            fs::symlink_metadata(clone).is_ok_and(|meta| {
+                meta.is_dir()
+                    && meta.permissions().mode() & 0o7777 == WRITABLE_ENTRY_UMASK.dir_mode()
+            })
+        }
+        && {
+            counters::inc(Counter::FsLstat);
+            fs::symlink_metadata(clone.join("package.json")).is_ok_and(|meta| {
+                let mode = meta.permissions().mode() & 0o7777;
+                meta.is_file() && mode == WRITABLE_ENTRY_UMASK.file_mode(mode)
+            })
+        }
 }

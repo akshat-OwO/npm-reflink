@@ -99,6 +99,13 @@ const HANDLED_COMMANDS = [
   const main = new Module(file, module);
   main.filename = file;
   main.paths = Module._nodeModulePaths(__dirname);
+  if (process.env.NPM_REFLINK_COUNTERS === '1') {
+    main.npmReflinkLoad = [
+      Buffer.byteLength(source, 'utf8'),
+      cachedData ? cachedData.length : 0,
+      cachedData !== undefined && !script.cachedDataRejected ? 1 : 0,
+    ];
+  }
   require.cache[file] = main;
   if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {
     process.once('exit', () => {

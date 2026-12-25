@@ -75,6 +75,67 @@ function isDebugEnabled() {
   return Boolean(val && val !== '0');
 }
 
+function isCountersEnabled() {
+  return process.env.NPM_REFLINK_COUNTERS === '1';
+}
+
+function initHookCounters() {
+  if (!isCountersEnabled() || process.env.NPM_REFLINK === '0') {
+    return;
+  }
+  const load = Array.isArray(module.npmReflinkLoad) ? module.npmReflinkLoad : null;
+  let bundleBytes = load ? load[0] : 0;
+  if (!load && typeof __filename === 'string') {
+    try {
+      bundleBytes = require('node:fs').statSync(__filename).size;
+    } catch {
+    }
+  }
+  const cacheHit = load && load[2] === 1 ? 1 : 0;
+  const bag = {
+    source: 'hook',
+    hook_bundle_bytes: bundleBytes,
+    hook_v8_cache_bytes: load ? load[1] : 0,
+    hook_v8_cache_hit: cacheHit,
+    hook_v8_cache_miss: cacheHit ? 0 : 1,
+    hook_compiled: 1,
+    spawn_fast_path: 0,
+    spawn_worker: 0,
+    spawn_ingest_stream: 0,
+    spawn_reap_trash: 0,
+    spawn_relink_bins: 0,
+    spawn_rollback_publication: 0,
+  };
+  module.npmReflinkCounters = bag;
+  process.once('exit', () => {
+    try {
+      process.stderr.write(`[npm-reflink] counters ${JSON.stringify(bag)}\n`);
+    } catch {
+    }
+  });
+}
+
+function incHookCounter(name, delta = 1) {
+  const bag = module.npmReflinkCounters;
+  if (bag && Object.hasOwn(bag, name)) {
+    bag[name] += delta;
+  }
+}
+
+function forwardCounterLines(stderr) {
+  if (!isCountersEnabled() || typeof stderr !== 'string' || !stderr) {
+    return;
+  }
+  for (const line of stderr.split('\n')) {
+    if (line.startsWith('[npm-reflink] counters ')) {
+      try {
+        process.stderr.write(`${line}\n`);
+      } catch {
+      }
+    }
+  }
+}
+
 const prefetchTimeline = { lastByte: 0, lastStored: 0 };
 
 function noteTimeline(field) {

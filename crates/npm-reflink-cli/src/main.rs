@@ -24,9 +24,11 @@ use cli::{Cli, Command, HookArgs, HookCommand};
 use stdio::{errln, print_out};
 
 fn main() -> ExitCode {
+    npm_reflink_core::counters::init_from_env();
     npm_reflink_fs::process_umask();
     let cli = Cli::parse();
-    match cli.command {
+    let source = command_counter_source(&cli.command);
+    let code = match cli.command {
         None => ExitCode::SUCCESS,
         Some(Command::Plan(args)) => plan::run_plan(args),
         Some(Command::FastPath(args)) => fast_path::run_fast_path_cmd(args),
@@ -49,6 +51,32 @@ fn main() -> ExitCode {
         }
         Some(Command::ReapTrash(args)) => trash::run_reap_trash_cmd(args),
         Some(Command::CheckEntries(args)) => entry_check::run_check_entries_cmd(args),
+    };
+    if let Some(source) = source
+        && let Some(line) = npm_reflink_core::counters::format_line(source)
+    {
+        errln!("{line}");
+    }
+    code
+}
+
+fn command_counter_source(command: &Option<Command>) -> Option<&'static str> {
+    match command {
+        None | Some(Command::Hook(_)) => None,
+        Some(Command::Plan(_)) => Some("plan"),
+        Some(Command::FastPath(_)) => Some("fast-path"),
+        Some(Command::Enable(_)) => Some("enable"),
+        Some(Command::Disable(_)) => Some("disable"),
+        Some(Command::Status(_)) => Some("status"),
+        Some(Command::Verify(_)) => Some("verify"),
+        Some(Command::Gc(_)) => Some("gc"),
+        Some(Command::Doctor(_)) => Some("doctor"),
+        Some(Command::RollbackPublication(_)) => Some("rollback-publication"),
+        Some(Command::RelinkBins(_)) => Some("relink-bins"),
+        Some(Command::Worker(_)) => Some("worker"),
+        Some(Command::IngestStream(_)) => Some("ingest-stream"),
+        Some(Command::ReapTrash(_)) => Some("reap-trash"),
+        Some(Command::CheckEntries(_)) => Some("check-entries"),
     }
 }
 

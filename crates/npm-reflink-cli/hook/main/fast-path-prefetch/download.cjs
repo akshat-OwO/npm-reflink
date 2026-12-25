@@ -29,8 +29,9 @@ async function downloadIntoStore({
       const start = () => {
         let out = '';
         try {
+          incHookCounter('spawn_ingest_stream');
           child = spawn(bin, ['ingest-stream', '--integrity', integrity], {
-            stdio: ['pipe', 'pipe', 'ignore'],
+            stdio: ['pipe', 'pipe', isCountersEnabled() ? 'inherit' : 'ignore'],
             windowsHide: true,
           });
         } catch {
