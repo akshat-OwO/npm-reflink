@@ -1,6 +1,7 @@
 use std::{fs::TryLockError, time::Instant};
 
 use super::{record::EntryRecord, *};
+use crate::store_lock::LockedFile;
 
 const LONGEST_WAIT_FOR_A_SAVE: Duration = Duration::from_secs(2);
 const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_micros(100);
@@ -324,7 +325,7 @@ impl Store {
         &self,
         integrity: &Integrity,
         kind: EntryKind,
-    ) -> Result<Option<fs::File>, StoreError> {
+    ) -> Result<Option<LockedFile>, StoreError> {
         let path = self.shard_dir(integrity, kind);
         let Ok(shard) = fs::File::open(&path) else {
             return Ok(None);
@@ -339,7 +340,7 @@ impl Store {
             }
             std::thread::sleep(LOOK_AT_THE_LOCK_EVERY);
         }
-        Ok(Some(shard))
+        Ok(Some(LockedFile::new(shard)))
     }
 
     pub(super) fn finalize_staged<T>(

@@ -1,24 +1,9 @@
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use npm_reflink_testing::TempDir;
 
 use super::{gc::retire_entry, *};
-use crate::{
-    store::{LRU_TOUCH_INTERVAL, StoreEntry},
-    store_lock::tests::RELEASE_DEADLINE,
-};
-
-fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, MaintenanceError> {
-    let start = Instant::now();
-    loop {
-        match super::collect_garbage(store, opts) {
-            Err(MaintenanceError::Busy { .. }) if start.elapsed() < RELEASE_DEADLINE => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            result => return result,
-        }
-    }
-}
+use crate::store::{LRU_TOUCH_INTERVAL, StoreEntry};
 
 fn integrity(seed: u8) -> Integrity {
     let mut digest = [0u8; 64];

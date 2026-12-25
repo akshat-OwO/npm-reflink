@@ -632,9 +632,14 @@ fn a_sync_waits_for_a_longer_quiet_time_than_the_check_and_starts_over_after_an_
 
     drop(Store::new(store.root()).read_guard().unwrap());
     let used = store.last_use().unwrap();
+    let reset_before_sync = started.elapsed() < IDLE_BEFORE_SYNC;
     assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(has_synced());
-    assert!(used.elapsed().unwrap() >= IDLE_BEFORE_SYNC);
+    if reset_before_sync {
+        assert!(used.elapsed().unwrap() >= IDLE_BEFORE_SYNC);
+    } else {
+        assert!(started.elapsed() >= IDLE_BEFORE_SYNC);
+    }
 }
 
 #[test]

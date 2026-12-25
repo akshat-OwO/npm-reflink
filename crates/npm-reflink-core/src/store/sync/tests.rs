@@ -400,6 +400,7 @@ fn an_install_goes_on_when_another_process_never_lets_go_of_the_vouched_list() {
     });
     let result = finished.recv_timeout(Duration::from_secs(10));
     assert_eq!(result, Ok(([true; 3], true)), "one wait, then as before");
+    vouched.unlock().unwrap();
     drop(vouched);
 }
 
@@ -458,6 +459,7 @@ fn an_entry_that_failed_its_comparison_is_not_used_although_the_vouched_list_is_
         damaged.path().is_dir(),
         "another process may be replacing it"
     );
+    vouched.unlock().unwrap();
     drop(vouched);
 }
 
@@ -528,6 +530,7 @@ fn a_check_records_no_hashes_of_a_build_it_could_not_settle() {
     let store = env.store(Some(AFTER));
     check(&store, &build);
     assert!(!has_hashes(&store, &build));
+    vouched.unlock().unwrap();
     drop(vouched);
     assert!(!finds(&env.store(Some(AFTER)), 7));
 }

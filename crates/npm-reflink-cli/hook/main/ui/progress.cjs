@@ -25,18 +25,20 @@ function fitLine(line, columns) {
   const max = Math.max(0, columns - 1);
   let out = '';
   let visible = 0;
+  let styled = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch === '\x1b') {
       const m = /^\x1b\[[0-9;]*[A-Za-z]/.exec(line.slice(i));
       if (m) {
+        styled = true;
         out += m[0];
         i += m[0].length - 1;
         continue;
       }
     }
     if (visible === max) {
-      return `${out}\x1b[0m`;
+      return styled ? `${out}\x1b[0m` : out;
     }
     out += ch;
     visible += 1;

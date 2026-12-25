@@ -154,7 +154,15 @@ pub fn ensure_hook_file(home: &Path, recorded_bin: Option<&Path>) -> io::Result<
     Ok(hook_path)
 }
 
-fn lock_hook_dir(dir: &Path) -> Option<File> {
+struct HookDirLock(File);
+
+impl Drop for HookDirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_hook_dir(dir: &Path) -> Option<HookDirLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -163,7 +171,7 @@ fn lock_hook_dir(dir: &Path) -> Option<File> {
         .open(dir.join(LOCK_FILENAME))
         .ok()?;
     file.lock().ok()?;
-    Some(file)
+    Some(HookDirLock(file))
 }
 
 fn remove_stale_main_modules(dir: &Path, current: &str) {

@@ -9,6 +9,7 @@ use crate::{
     integrity_lookup::Sha1Digest,
     pause,
     store::{EntryKey, EntryKind, SyncRound, Use},
+    store_lock::LockedFile,
 };
 
 const LOOK_AT_THE_LOCK_EVERY: Duration = Duration::from_millis(100);
@@ -176,7 +177,7 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
 }
 
 impl Store {
-    pub(crate) fn try_check_lock(&self) -> Option<fs::File> {
+    pub(crate) fn try_check_lock(&self) -> Option<LockedFile> {
         let lock = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -185,13 +186,19 @@ impl Store {
             .ok()?;
         match lock.try_lock() {
             Err(fs::TryLockError::WouldBlock) => None,
-            Ok(()) | Err(fs::TryLockError::Error(_)) => Some(lock),
+            Ok(()) | Err(fs::TryLockError::Error(_)) => Some(LockedFile::new(lock)),
         }
     }
 
     fn is_check_lock_held(&self) -> bool {
-        fs::File::open(self.check_lock_path())
-            .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
+        fs::File::open(self.check_lock_path()).is_ok_and(|lock| match lock.try_lock_shared() {
+            Ok(()) => {
+                let _ = lock.unlock();
+                false
+            }
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(fs::TryLockError::Error(_)) => false,
+        })
     }
 
     pub fn has_unattended_checks(&self) -> bool {
