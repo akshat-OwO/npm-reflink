@@ -120,9 +120,10 @@ fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
     let entry = npm.join("bin/npm-cli.js");
     let require = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
     let limited = format!("--stack-trace-limit=7 {require}");
-    let other_path = "Object.defineProperty(process, 'execPath', { value: '/other/node' });";
     let preload = scratch.path().join("other-node.cjs");
-    fs::write(&preload, other_path).unwrap();
+    let other_node = "Object.defineProperty(process, 'execPath', { value: '/other/node' });\n\
+        process.env.NODE_OPTIONS = process.env.ONLY_THE_HOOK;\n";
+    fs::write(&preload, other_node).unwrap();
     let another_node = format!("--require={} {require}", preload.display()).replace('\\', "/");
     let caches = || -> BTreeMap<_, _> {
         dir_names(hook.parent().unwrap())
@@ -138,14 +139,18 @@ fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
         ("only the hook", &require, None),
         ("a V8 flag in NODE_OPTIONS", &limited, None),
         ("a V8 flag on the command line", &require, Some("--no-opt")),
-        ("another preloaded module", &another_node, None),
+        ("another Node with only the hook", &another_node, None),
     ];
     let start = |(case, options, flag): (&str, &String, Option<&str>)| {
         let args: Vec<_> = flag
             .into_iter()
             .chain([entry.to_str().unwrap(), "ci"])
             .collect();
-        let ran = run_node(&args, &[("NODE_OPTIONS", options.as_str())]).is_some();
+        let env = [
+            ("NODE_OPTIONS", options.as_str()),
+            ("ONLY_THE_HOOK", require.as_str()),
+        ];
+        let ran = run_node(&args, &env).is_some();
         assert!(ran || std::env::var_os("CI").is_none(), "{case}: no Node");
         ran
     };
@@ -153,8 +158,9 @@ fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
         return;
     }
     let written = caches();
-    assert!(
-        written.len() >= 3,
+    assert_eq!(
+        written.len(),
+        starts.len(),
         "caches overwrite each other: {written:?}"
     );
     assert!(starts.into_iter().all(start));

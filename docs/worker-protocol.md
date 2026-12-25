@@ -149,7 +149,7 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 
 ## `check-entries`
 
-`npm-reflink check-entries --store-dir <dir>` is a one-shot command, not a worker op. A Fast-Path Install and the worker each write a file to `<store>/v2/pending-checks/` and then start the command in its own process group. A Fast-Path Install doesn't start it while another process holds `<store>/v2/check.lock`.
+`npm-reflink check-entries --store-dir <dir>` is a one-shot command, not a worker op. A Fast-Path Install and the worker each write a file to `<store>/v2/pending-checks/` and then start the command in its own process group. Neither starts it while another process holds `<store>/v2/check.lock`.
 
 - The file's first line is a JSON array of installs: the project, npm's `_cacache` directory, npm's process id and PID namespace, when the install started and finished, and since when its check is owed. The other lines list the Store Entries they used, one `<index of the install> <directory under v2> <sha512 sri> [<sha1 sri>]` each. The SHA-1 is the lockfile's, under which npm's cache may hold the tarball.
 - The command takes `<store>/v2/check.lock`, or exits if another process holds it. After it lets go of the lock, the holder looks for new files once more, so a file that an install left to it is never forgotten. `gc` and `verify` hold the lock for a moment too, and start the command at their end if files are left. The holder waits until each listed npm has exited, for up to an hour, and the store is quiet. It merges all files into `merged`, renames that to `checking` while it works, and deletes it afterwards.
