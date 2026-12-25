@@ -16,10 +16,14 @@ pub(super) use macos::{
 };
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{is_apfs, read_attributes_in_bulk};
+#[cfg(all(not(unix), debug_assertions))]
+pub(super) use other::passwd_home_dir;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) use other::{boot_id, created_at, filesystem_kind, snapshot_id, sync_filesystem_of};
 #[cfg(unix)]
 pub(super) use unix::effective_uid;
+#[cfg(all(unix, debug_assertions))]
+pub(super) use unix::passwd_home_dir;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(super) use unix::verify_no_directory_acl;
 

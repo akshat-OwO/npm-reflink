@@ -456,3 +456,43 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn test_sandbox_refuses_cli_writes_to_real_home_and_allows_temp_home() {
+    use npm_reflink_core::store::{TEST_SANDBOX_ENV, real_user_home};
+
+    let Some(real_home) = real_user_home() else {
+        return;
+    };
+    let sb = Sandbox::new();
+    let cases: &[(&str, &[&str])] = &[
+        ("hook path", &["hook", "path"]),
+        ("enable", &["enable", "--shell", "zsh"]),
+        ("disable", &["disable"]),
+        ("gc", &["gc", "--dry-run"]),
+        ("verify", &["verify"]),
+    ];
+    for (case, args) in cases {
+        let out = sb.run(
+            args,
+            &[("HOME", &real_home), (TEST_SANDBOX_ENV, Path::new("1"))],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{case}: expected sandbox refusal against real home `{}`",
+            real_home.display()
+        );
+        assert!(
+            stderr.contains(TEST_SANDBOX_ENV),
+            "{case}: stderr missing `{TEST_SANDBOX_ENV}`:\n{stderr}"
+        );
+    }
+
+    let ok_out = sb.ok(&["hook", "path"], &[(TEST_SANDBOX_ENV, Path::new("1"))]);
+    assert_eq!(
+        PathBuf::from(ok_out.trim()),
+        sb.home.join(".npm-reflink/hook.cjs")
+    );
+}

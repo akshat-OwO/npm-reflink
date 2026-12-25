@@ -65,7 +65,9 @@ static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn default_store_root() -> Result<PathBuf, StoreError> {
     let env_dir = std::env::var_os(STORE_DIR_ENV);
     let home = home_dir_from_env();
-    resolve_store_root(env_dir.as_deref(), home.as_deref())
+    let root = resolve_store_root(env_dir.as_deref(), home.as_deref())?;
+    ensure_sandbox_store_allowed(&root)?;
+    Ok(root)
 }
 
 fn home_dir_from_env() -> Option<OsString> {
@@ -150,6 +152,10 @@ impl Store {
         &self.root
     }
 
+    pub fn ensure_sandbox_write_allowed(&self) -> Result<(), StoreError> {
+        ensure_sandbox_store_allowed(&self.root)
+    }
+
     pub fn entries_dir(&self) -> PathBuf {
         self.entries_dir_of(EntryKind::ReadOnly)
     }
@@ -206,6 +212,14 @@ pub use integrity::{Integrity, IntegrityError};
 
 mod error;
 pub use error::StoreError;
+
+mod sandbox;
+#[cfg(debug_assertions)]
+pub use sandbox::TEST_SANDBOX_ENV;
+pub use sandbox::{
+    ensure_sandbox_home_allowed, ensure_sandbox_home_io, ensure_sandbox_profile_allowed,
+    ensure_sandbox_store_allowed, ensure_sandbox_store_io, real_user_home, test_sandbox_active,
+};
 
 mod entry;
 pub use entry::{LRU_TOUCH_INTERVAL, PlainCopier, StoreEntry, TreeCopier};
