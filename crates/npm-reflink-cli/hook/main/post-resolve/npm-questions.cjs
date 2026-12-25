@@ -22,11 +22,13 @@ function replyTo(kind, manifest) {
     : manifest._resolved;
 }
 
+const SHOWN_LEVELS = new Set(['notice', 'warn', 'error']);
+
 function recordNpmQuestions(pacote) {
-  const asked = { questions: [], opts: null, warned: false, unrepeatable: false };
+  const asked = { questions: [], opts: null, printed: false, unrepeatable: false };
   const { manifest } = pacote;
   process.on('log', (level) => {
-    asked.warned ||= level === 'warn' || level === 'error';
+    asked.printed ||= SHOWN_LEVELS.has(level);
   });
   pacote.manifest = function npmReflinkManifest(spec, opts) {
     const reply = manifest.apply(this, arguments);
@@ -54,9 +56,9 @@ function recordNpmQuestions(pacote) {
   return asked;
 }
 
-function whyNotRepeatable({ questions, warned, unrepeatable }) {
-  if (warned) {
-    return 'npm printed a warning';
+function whyNotRepeatable({ questions, printed, unrepeatable }) {
+  if (printed) {
+    return 'npm printed a notice or a warning';
   }
   if (unrepeatable) {
     return 'npm asked for more than a package, URL or Git commit';
@@ -72,9 +74,9 @@ function shareRepliesWithNpm(pacote) {
   const { packument } = proto;
   const { manifest } = pacote;
   const replies = new Map();
-  let warned = false;
+  let printed = false;
   const listen = (level) => {
-    warned ||= level === 'warn' || level === 'error';
+    printed ||= SHOWN_LEVELS.has(level);
   };
   process.on('log', listen);
   let sharing = true;
@@ -101,10 +103,10 @@ function shareRepliesWithNpm(pacote) {
   return () => {
     sharing = false;
     process.off('log', listen);
-    if (warned) {
+    if (printed) {
       replies.clear();
     }
-    return !warned;
+    return !printed;
   };
 }
 

@@ -84,7 +84,7 @@ function attachConfirmation(h) {
       const loadedAt = Date.now();
       if (!(await npmStillAnswersTheSame(npm, npmConfig.flat, answer.questions))) {
         forgetAnswer(isCi);
-        return leaveToNpm('a package it asked for changed');
+        return leaveToNpm('its answer changed or came with a message');
       }
       const commits = answer.questions.filter(({ kind }) => kind === 'commit');
       if (commits.length > 0 && !(await areCopied(commits))) {

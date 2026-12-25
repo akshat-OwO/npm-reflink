@@ -1,7 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::*;
 
+const NOTICE: &str = "a message from the registry";
 const SAVED: &str = "npm answer: saved";
 const CONFIRMED: &str = "npm answer: confirmed";
 const NOT_CONFIRMED: &str = "npm resolves again: ";
@@ -32,7 +36,7 @@ fn a_tag_that_only_a_bundled_package_satisfies_is_checked_as_npm_does() {
 
     both.registry
         .serve(&bundling_host("latest", &["1.1.0", "1.0.0"]));
-    let moved = format!("{NOT_CONFIRMED}a package it asked for changed");
+    let moved = format!("{NOT_CONFIRMED}its answer changed or came with a message");
     both.install(&["install"], &moved);
     let interrupted = format!("node_modules.npm-reflink-old-{}-1", finished_process());
     both.write(&format!("{interrupted}/file"), "");
@@ -53,7 +57,11 @@ fn a_tag_that_only_a_bundled_package_satisfies_is_checked_as_npm_does() {
         "npm needs the registry to check the tag"
     );
     both.registry.serve(&newest_last());
-    both.install(&["ci"], CONFIRMED);
+    both.registry.notify(true);
+    let noticed = both.install(&["ci"], &moved);
+    assert_eq!(stderr_str(&noticed).matches(NOTICE).count(), 1);
+    both.registry.notify(false);
+    both.install(&["ci"], SAVED);
 
     both.write_npmrc("legacy-peer-deps=true\n");
     both.install(&["ci"], &format!("{NOT_CONFIRMED}its config changed"));
@@ -174,7 +182,7 @@ fn a_git_branch_and_a_url_that_only_a_bundled_package_satisfies_are_asked_for_ag
         both.install(&["ci"], SAVED);
         both.install(&["ci"], CONFIRMED);
         change();
-        let changed = format!("{NOT_CONFIRMED}a package it asked for changed");
+        let changed = format!("{NOT_CONFIRMED}its answer changed or came with a message");
         both.install(&["ci"], &changed);
         if npm_major_version() >= Some(12) {
             both.write_npmrc(&format!("{allow}=none\n"));
@@ -249,27 +257,42 @@ fn replace_repository(repo: &Path) -> String {
 struct Registry {
     server: LocalTarballRegistry,
     routes: Arc<Mutex<Option<Routes>>>,
+    notifies: Arc<AtomicBool>,
 }
 
 impl Registry {
     fn start(published: &[Published]) -> Self {
         let routes: Arc<Mutex<Option<Routes>>> = Arc::default();
-        let served = Arc::clone(&routes);
+        let notifies = Arc::new(AtomicBool::new(false));
+        let (served, notified) = (Arc::clone(&routes), Arc::clone(&notifies));
         let server = LocalTarballRegistry::serve_http(|_| {
             move |path: &str, _: &str| match &*served.lock().unwrap() {
-                Some(routes) => routes
-                    .get(path)
-                    .map(|body| HttpReply::ok("application/json", body.clone())),
+                Some(routes) => routes.get(path).map(|body| {
+                    let mut reply = HttpReply::ok("application/json", body.clone());
+                    if notified.load(Ordering::Relaxed) {
+                        reply.headers.push(("npm-notice", NOTICE.to_owned()));
+                        reply.headers.push(("cache-control", "no-store".to_owned()));
+                    }
+                    reply
+                }),
                 None => Some(HttpReply::status("503 Service Unavailable")),
             }
         });
-        let registry = Self { server, routes };
+        let registry = Self {
+            server,
+            routes,
+            notifies,
+        };
         registry.serve(published);
         registry
     }
 
     fn serve(&self, published: &[Published]) {
         *self.routes.lock().unwrap() = Some(routes_of(&self.server.url(""), published));
+    }
+
+    fn notify(&self, notifies: bool) {
+        self.notifies.store(notifies, Ordering::Relaxed);
     }
 
     fn fail(&self) {
