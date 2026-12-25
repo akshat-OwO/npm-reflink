@@ -289,6 +289,7 @@ async function tryPostResolve(x, r, arb, options) {
   const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
   const skippedLoaded = await postResolveLoadSkippedBundles({
+    fs,
     arb,
     tree,
     skipped: skippedBundlers,
