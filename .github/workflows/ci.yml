@@ -394,10 +394,13 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Lint shell scripts
-        run: shellcheck install.sh scripts/release/*.sh
+        run: shellcheck -x install.sh scripts/release/*.sh scripts/verify-pr.sh scripts/clean-scratch.sh scripts/verify-pr.test.sh
 
       - name: Test the release resolve script
         run: scripts/release/resolve.test.sh
+
+      - name: Test the PR verification and scratch cleanup scripts
+        run: scripts/verify-pr.test.sh
 
       - name: Test the npm launcher
         run: node --test scripts/release/launcher.test.cjs

@@ -377,6 +377,7 @@ impl GitMemo {
         if let Some(secret) = self.secret()? {
             return Ok(secret);
         }
+        crate::store::ensure_sandbox_store_io(&self.dir)?;
         fs::create_dir_all(&self.dir)?;
         let mut bytes = [0u8; SECRET_LEN];
         getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
@@ -406,6 +407,7 @@ impl GitMemo {
     }
 
     pub fn put(&self, key: &GitKey, record: &GitRecord) -> io::Result<()> {
+        crate::store::ensure_sandbox_store_io(&self.dir)?;
         write_record(&self.dir, key.render(), &record.render()?)
     }
 

@@ -5,7 +5,7 @@ use npm_reflink_core::{
     maintenance::{
         EntryProvenance, EntryStatus, RepairAction, VerifyOptions, VerifyReport, verify_store,
     },
-    store::Store,
+    store::{Store, ensure_sandbox_store_allowed},
 };
 
 use super::{AdminEnv, AdminError, doctor};
@@ -18,6 +18,7 @@ const MOST_LISTED_WITHOUT_DAMAGE: usize = 10;
 
 pub fn run(env: &AdminEnv, repair: bool, json: bool) -> Result<(String, bool), AdminError> {
     let root = env.store_root();
+    ensure_sandbox_store_allowed(&root).map_err(AdminError::from_sandbox)?;
     let npm = doctor::find_npm(env);
     let cacache = doctor::npm_cache_dir(env, npm.as_ref()).join(CACACHE_DIR_NAME);
     let store = Store::new(&root);

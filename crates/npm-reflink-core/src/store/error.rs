@@ -14,6 +14,13 @@ pub enum StoreError {
     )]
     StoreRootUnavailable,
 
+    #[error("refusing to write under real user home `{real_home}` at `{path}` while `{env}=1`")]
+    SandboxRefused {
+        path: PathBuf,
+        real_home: PathBuf,
+        env: &'static str,
+    },
+
     #[error("ingestion source `{path}` for `{integrity}` is not a directory")]
     SourceNotDirectory { integrity: Integrity, path: PathBuf },
 

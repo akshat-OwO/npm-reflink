@@ -84,6 +84,7 @@ impl Store {
     }
 
     fn prepare_trash_dir(&self) -> io::Result<PathBuf> {
+        ensure_sandbox_store_io(&self.root)?;
         let version_dir = self.root.join(STORE_VERSION_DIR);
         let trash_dir = self.trash_dir();
         let ensure_not_symlink = |dir: &Path| -> io::Result<()> {
@@ -112,6 +113,7 @@ impl Store {
     }
 
     pub fn remove_trash_entry(&self, name: &OsStr) -> io::Result<()> {
+        ensure_sandbox_store_io(&self.root)?;
         let Some(name_str) = name.to_str() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

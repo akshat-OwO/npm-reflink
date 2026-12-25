@@ -67,6 +67,9 @@ struct Verifier<'a> {
 }
 
 pub fn verify_store(store: &Store, opts: &VerifyOptions) -> Result<VerifyReport, MaintenanceError> {
+    if opts.repair {
+        store.ensure_sandbox_write_allowed().map_err(Box::new)?;
+    }
     if !store.root().is_dir() {
         return Ok(VerifyReport::default());
     }
