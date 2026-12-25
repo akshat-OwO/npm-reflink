@@ -3,6 +3,7 @@ mod comments;
 mod hook;
 mod modtree;
 mod safety;
+mod silent_drop;
 mod size;
 mod syntax;
 #[cfg(test)]

@@ -132,4 +132,7 @@ use layout::{PackumentIndexFile, scan};
 mod tests;
 
 #[cfg(test)]
+mod repair_model_tests;
+
+#[cfg(test)]
 mod verify_tests;

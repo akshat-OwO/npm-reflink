@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum StrippedPath {
+pub(in crate::cacache) enum StrippedPath {
     Root,
     Relative(Vec<String>),
 }
@@ -114,7 +114,10 @@ pub(super) fn extract_tar_stream<R: Read>(
     Ok(archive.into_inner())
 }
 
-fn normalize_and_strip_path(raw: &[u8], strip: usize) -> Result<StrippedPath, String> {
+pub(in crate::cacache) fn normalize_and_strip_path(
+    raw: &[u8],
+    strip: usize,
+) -> Result<StrippedPath, String> {
     if raw.is_empty() {
         return Err("path is empty".to_owned());
     }

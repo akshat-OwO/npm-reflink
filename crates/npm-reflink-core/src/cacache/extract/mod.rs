@@ -1,4 +1,6 @@
 mod tar;
+#[cfg(test)]
+pub(super) use tar::{StrippedPath, normalize_and_strip_path};
 use tar::{extract_tar_stream, set_dir_mode};
 
 use super::*;
