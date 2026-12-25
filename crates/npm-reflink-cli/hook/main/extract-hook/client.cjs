@@ -57,17 +57,14 @@ function attachExtractClient(x) {
     }
   }
   function needsMutableForProjectScripts(opts) {
+    if (scriptsIgnored(opts)) {
+      return Promise.resolve(x.preparesLinksAnyway());
+    }
     if (x.projectMutablePromise) {
       return x.projectMutablePromise;
     }
     x.projectMutablePromise = (async () => {
-      if (opts && opts.ignoreScripts === true) {
-        return false;
-      }
       const cfg = npmConfig && npmConfig.config;
-      if (cfg && typeof cfg.get === 'function' && cfg.get('ignore-scripts')) {
-        return false;
-      }
       const prefix =
         (cfg && typeof cfg.localPrefix === 'string' && cfg.localPrefix) || process.cwd();
       const hasInstallScript = (dir, pkg, events) => {

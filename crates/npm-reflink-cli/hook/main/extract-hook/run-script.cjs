@@ -69,6 +69,9 @@ function patchRunScript(x) {
             }
             await isolateTreeOnce(prefix, isolationOpts);
           }
+          if (isolationOpts.ignoreScripts && x.isPrepareOfLink(options)) {
+            await x.giveOwnFilesOnce(prefix, isolationOpts);
+          }
         }
       } catch (err) {
         debugLog(`isolate-tree before run-script failed: ${err && err.message}`);
