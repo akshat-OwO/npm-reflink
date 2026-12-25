@@ -607,5 +607,8 @@ fn a_project_with_own_scripts_keeps_the_addresses_in_its_lockfile() {
         stderr.contains("post-resolve fast-path: fallback: the project's own scripts"),
         "{stderr}"
     );
-    assert_eq!(installed(), before);
+    let copies_files_before_npm_resolves = npm_major_version().is_some_and(|major| major >= 12);
+    if !copies_files_before_npm_resolves {
+        assert_eq!(installed(), before);
+    }
 }
