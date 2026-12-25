@@ -43,6 +43,14 @@ A package needs private files when any of these is true:
 - On Linux, your umask hides files from group or others.
 - `NPM_REFLINK_HARDLINKS=0` is set.
 
+The first `npm install` after you set `NPM_REFLINK_HARDLINKS=0` gives every file of an existing `node_modules` its own copy, also in packages the install doesn't change. That includes files hardlinked to somewhere other than the Package Store, such as pnpm's store. Their contents stay as they are, and your edits too. It prints this warning first, unless `--silent` or `--loglevel=error` hides npm's warnings:
+
+```text
+npm warn npm-reflink NPM_REFLINK_HARDLINKS=0: this node_modules shares files with other folders, such as the npm-reflink store. Giving every file its own copy; this happens once.
+```
+
+That install can take longer than plain npm, and on a filesystem without clones the copies need as much disk space as the files. If a file can't be copied, for example because the disk is full, a second warning says why and that files may still be shared. npm then installs as usual, and the next install tries again.
+
 Before npm runs a dependency's lifecycle scripts later, during `npm install`, `npm ci` or `npm rebuild`, the hook gives that package private files if it still holds hardlinks into the Package Store.
 
 `npm-reflink doctor` reports whether the current directory and the store support clones.
@@ -74,6 +82,7 @@ These send an install to npm's normal path, with the Extract Hook, before `node_
 | --- | --- |
 | npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there. See [IDEs and CI](usage.md#ides-and-ci). |
 | Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. So can a package's install script run outside npm after an install that skipped it, such as `node node_modules/esbuild/install.js`. If you or a script make such a file writable, it can become read-only again after a later install, in this or another project. An execute bit you or a tool adds stays, and later projects get it too: once `electron-builder` has made `7za` from `7zip-bin` executable in one project, it is `0555` or `0755` in the next, where npm gives `0644`. | Set `NPM_REFLINK_HARDLINKS=0`, or run the script with `npm rebuild <package>`. |
+| The first `npm install` with `NPM_REFLINK_HARDLINKS=0` over a `node_modules` that shares files prints a warning npm doesn't print, and copies those files. | Nothing: it happens once. Or run `npm ci`, which builds a new tree without the warning. |
 | An install straight from `package-lock.json` doesn't run npm's audit, so npm's "audited N packages" and "found N vulnerabilities" lines are missing. A Fast-Path Install after npm resolves the tree, such as one without a lockfile, still audits. | Run `npm audit`, or `npm ci --audit`, which hands the install to npm. Set `audit=true` in `.npmrc` to do that on every install. |
 | npm updates a `yarn.lock` next to `package-lock.json` on every install. npm-reflink leaves the file as it is and prints a warning, so its versions can fall behind `package-lock.json`. Without a `package-lock.json`, npm still takes the versions from `yarn.lock`. An install that goes to npm updates it as usual. | Delete `yarn.lock` if you don't use Yarn, or run plain npm without the hook to update it. |
 | With `--prefer-online`, npm-reflink reuses local tarballs even if the registry would now reject the request. | Run plain npm without the hook to check registry access. |

@@ -51,6 +51,7 @@ packument-index/wrap-pick.cjs
 packument-index/wrap-fetch.cjs
 extract-hook/install.cjs
 extract-hook/client.cjs
+extract-hook/own-files.cjs
 extract-hook/run-script.cjs
 extract-hook/fix-bin.cjs
 extract-hook/reify.cjs

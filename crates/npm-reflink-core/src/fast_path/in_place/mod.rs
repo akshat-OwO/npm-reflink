@@ -8,11 +8,12 @@ use crate::{
     eligibility::{NpmRuntime, Plan, PlannedNodeKind},
     fast_path::{
         in_place::mount::same_mount, materializer::PackageMaterializer,
-        noop::project_has_any_scripts, options::FastPathOptions, publish::set_dir_mode,
-        result::FastPathError,
+        noop::project_has_any_scripts, options::FastPathOptions, preflight::effective_npm_major,
+        publish::set_dir_mode, result::FastPathError,
     },
     fault,
-    lockfile::ProjectManifests,
+    lockfile::{Manifest, ProjectManifests},
+    reconcile::keeps_package_without_its_bin,
     umask::Umask,
 };
 
@@ -23,6 +24,7 @@ pub(super) mod mount;
 pub(crate) struct InPlace {
     pub(crate) full: Box<Plan>,
     pub(crate) delta: InPlaceDelta,
+    pub(crate) checked_trees: Option<BTreeSet<String>>,
     pub(crate) _lock: Box<dyn Send>,
 }
 
@@ -87,11 +89,14 @@ pub(crate) fn plan_in_place(
     manifests: &ProjectManifests<'_>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(InPlaceDelta, Box<dyn Send>), String> {
-    if !materializer.hardlinks_enabled() {
-        return Err("hardlinks are off, so kept packages need private files".to_owned());
-    }
     if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
         return Err("the project runs lifecycle scripts".to_owned());
+    }
+    if !materializer.hardlinks_enabled()
+        && plan.ignore_scripts
+        && npm_prepares_linked_folders_anyway(opts, plan)
+    {
+        return Err("this npm runs `prepare` in linked folders with --ignore-scripts".to_owned());
     }
     if plan.is_linked() {
         if !opts
@@ -121,6 +126,46 @@ pub(crate) fn plan_in_place(
         InPlaceDelta::Hoisted(crate::reconcile::plan_reconcile(&opts.cwd, plan)?)
     };
     Ok((delta, lock))
+}
+
+fn npm_prepares_linked_folders_anyway(opts: &FastPathOptions, plan: &Plan) -> bool {
+    effective_npm_major(opts) < 11
+        && plan.nodes.iter().any(|node| {
+            matches!(&node.kind, PlannedNodeKind::Link { link_target }
+                if has_prepare_script(&opts.cwd.join(link_target)))
+        })
+}
+
+fn has_prepare_script(folder: &Path) -> bool {
+    let path = folder.join("package.json");
+    fs::read_to_string(&path).is_ok_and(|raw| {
+        Manifest::parse_with_path(&raw, &path).is_ok_and(|manifest| {
+            manifest
+                .scripts
+                .get("prepare")
+                .is_some_and(|cmd| !cmd.is_empty())
+        })
+    })
+}
+
+pub(crate) fn check_kept_commands(
+    opts: &FastPathOptions,
+    full: &Plan,
+    delta: &InPlaceDelta,
+    materializer: &dyn PackageMaterializer,
+) -> Result<(), String> {
+    let staged = delta.staged();
+    let stages_git = || {
+        full.nodes.iter().any(|node| {
+            matches!(node.kind, PlannedNodeKind::Git { .. }) && staged.contains(node.path.as_str())
+        })
+    };
+    if (!materializer.hardlinks_enabled() || opts.post_resolve() && stages_git())
+        && keeps_package_without_its_bin(&opts.cwd, full, &staged)
+    {
+        return Err("npm reinstalls a kept package whose bin file is missing".to_owned());
+    }
+    Ok(())
 }
 
 pub(crate) struct CreatedDirs {

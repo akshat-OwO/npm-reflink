@@ -71,6 +71,11 @@ pub trait PackageMaterializer: Send + Sync {
         Ok(())
     }
 
+    fn copy_private(&self, src: &Path, dst: &Path, contents_umask: Umask) -> io::Result<()> {
+        let _ = (src, dst, contents_umask);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         let _ = dir;
         false
@@ -78,6 +83,15 @@ pub trait PackageMaterializer: Send + Sync {
 
     fn clear_hardlink_marker(&self, dir: &Path) {
         let _ = dir;
+    }
+
+    fn own_files_record(&self, node_modules: &Path) -> Option<Vec<u8>> {
+        let _ = node_modules;
+        None
+    }
+
+    fn write_own_files_record(&self, node_modules: &Path, record: &[u8]) {
+        let _ = (node_modules, record);
     }
 
     fn hardlinks_enabled(&self) -> bool {

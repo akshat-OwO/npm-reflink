@@ -1,6 +1,8 @@
 mod fs_matrix;
 mod materialize;
 #[cfg(unix)]
+mod own_files;
+#[cfg(unix)]
 mod umask;
 
 use std::{

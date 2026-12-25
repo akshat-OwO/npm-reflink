@@ -23,13 +23,15 @@ pub(crate) use self::clone::clone_has_npm_modes;
 use self::device_cache::CachedClone;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::device_cache::CachedHardlink;
-use self::device_cache::MaterializerInner;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::file::copy_with_one_call;
-#[cfg(all(test, unix))]
 pub(crate) use self::file::create_file;
 #[cfg(all(test, unix))]
 pub(crate) use self::walk::WalkStrategy;
+use self::{
+    device_cache::MaterializerInner,
+    file::{OWNER_ONLY, copy_contents},
+};
 use crate::{
     Backend, DevicePair, FsError, INGESTION_UMASK, Mode, hardlinks_disabled_by_env, process_umask,
     sys,
@@ -148,15 +150,6 @@ impl Materializer {
         contents_umask: Umask,
     ) -> Result<(), FsError> {
         let parent = existing_parent(path)?;
-        let mut src_file = fs::File::open(path).map_err(|source| FsError::Io {
-            operation: "open",
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let src_meta = src_file.metadata().map_err(|source| FsError::Metadata {
-            path: path.to_path_buf(),
-            source,
-        })?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".npm-reflink-iso-")
             .tempfile_in(parent)
@@ -165,6 +158,46 @@ impl Materializer {
                 dst: parent.to_path_buf(),
                 source,
             })?;
+        let tmp_path = tmp.path().to_path_buf();
+        self.write_private_copy(path, tmp.as_file_mut(), &tmp_path, contents_umask)?;
+        tmp.persist(path).map_err(|err| FsError::Io {
+            operation: "rename",
+            path: path.to_path_buf(),
+            source: err.error,
+        })?;
+        Ok(())
+    }
+
+    pub fn copy_private(
+        &self,
+        src: &Path,
+        dst: &Path,
+        contents_umask: Umask,
+    ) -> Result<(), FsError> {
+        let mut dst_file = create_file(dst, OWNER_ONLY).map_err(|source| FsError::Copy {
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+            source,
+        })?;
+        self.write_private_copy(src, &mut dst_file, dst, contents_umask)
+    }
+
+    fn write_private_copy(
+        &self,
+        src: &Path,
+        dst_file: &mut fs::File,
+        dst: &Path,
+        contents_umask: Umask,
+    ) -> Result<(), FsError> {
+        let mut src_file = fs::File::open(src).map_err(|source| FsError::Io {
+            operation: "open",
+            path: src.to_path_buf(),
+            source,
+        })?;
+        let src_meta = src_file.metadata().map_err(|source| FsError::Metadata {
+            path: src.to_path_buf(),
+            source,
+        })?;
 
         #[cfg(target_os = "linux")]
         let cloned = {
@@ -175,7 +208,7 @@ impl Materializer {
             };
             let cached = self.get_cached(pair);
             if !matches!(cached.clone, Some(CachedClone::Unsupported(_))) {
-                match sys::linux::ficlone(&src_file, tmp.as_file()) {
+                match sys::linux::ficlone(&src_file, dst_file) {
                     Ok(()) => {
                         if cached.clone.is_none() && src_meta.len() > 0 {
                             self.record_clone_supported(pair, Backend::Reflink);
@@ -195,20 +228,16 @@ impl Materializer {
         #[cfg(not(target_os = "linux"))]
         let cloned = false;
         if !cloned {
-            io::copy(&mut src_file, tmp.as_file_mut()).map_err(|source| FsError::Copy {
-                src: path.to_path_buf(),
-                dst: tmp.path().to_path_buf(),
-                source,
+            copy_contents(&mut src_file, dst_file, src_meta.len()).map_err(|source| {
+                FsError::Copy {
+                    src: src.to_path_buf(),
+                    dst: dst.to_path_buf(),
+                    source,
+                }
             })?;
         }
-        apply_file_permissions(tmp.as_file(), tmp.path(), &src_meta, contents_umask)?;
-        copy_mtime(&src_meta, tmp.as_file());
-        drop(src_file);
-        tmp.persist(path).map_err(|err| FsError::Io {
-            operation: "rename",
-            path: path.to_path_buf(),
-            source: err.error,
-        })?;
+        apply_file_permissions(dst_file, dst, &src_meta, contents_umask)?;
+        copy_mtime(&src_meta, dst_file);
         Ok(())
     }
 

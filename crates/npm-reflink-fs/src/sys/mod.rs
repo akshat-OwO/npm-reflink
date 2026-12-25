@@ -254,6 +254,30 @@ pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     }
 }
 
+pub(crate) fn own_files_record(node_modules: &Path) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::own_files_record(node_modules)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::own_files_record(node_modules)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        fallback::own_files_record(node_modules)
+    }
+}
+
+pub(crate) fn write_own_files_record(node_modules: &Path, record: &[u8]) {
+    #[cfg(target_os = "macos")]
+    macos::write_own_files_record(node_modules, record);
+    #[cfg(target_os = "linux")]
+    linux::write_own_files_record(node_modules, record);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fallback::write_own_files_record(node_modules, record);
+}
+
 pub(crate) fn clear_hardlink_marker(dir: &Path) {
     #[cfg(target_os = "macos")]
     macos::clear_hardlink_marker(dir);

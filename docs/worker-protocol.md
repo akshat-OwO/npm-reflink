@@ -119,7 +119,19 @@ With `dependencies` and optional `keptDependencies`, a file of `src` that is the
 
 It runs `npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd` on `cwd`: every Store-backed read-only hardlinked file in the existing `node_modules` trees under `cwd` gets a private copy, so a script or npm can't write through a hardlink into the Package Store. That covers the root `node_modules`, workspace and nested `node_modules`, and `install-strategy=linked` `.store` entries. It never follows symlinks and never changes files a vanilla install created.
 
-The hook sends it before `Arborist#reify` and before `@npmcli/run-script` on installs that fall back to npm, when project lifecycle scripts are enabled or `NPM_REFLINK_HARDLINKS=0` is set. A failure is only logged by the hook.
+The hook sends it before `Arborist#reify` and before `@npmcli/run-script` on installs that fall back to npm, when project lifecycle scripts are enabled. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead. A failure is only logged by the hook.
+
+### `own-files`
+
+`{"id":15,"op":"own-files","step":"check","cwd":"/abs","umask":0}` → `{"id":15,"ok":true,"done":false,"shared":8033,"recorded":false,"trees":["node_modules"]}`.
+
+The hook sends it with `NPM_REFLINK_HARDLINKS=0`, where it would send `isolate-tree` otherwise. It uses `npm_reflink_core::fast_path::OwnFiles` on every `node_modules` of the project: the root's, the workspaces' and the ones the lockfiles list packages in.
+
+- `check` changes no file. `shared` counts the files that have a hardlink outside these folders. `done` is true when there are none and nothing an earlier hardlinked install left has to be cleaned up. `recorded` is true when the attribute on `node_modules` answered. `trees` lists the folders it knows, whether they exist or not.
+- `give` takes the project lock and copies those files. It answers `"given":8033`, or an error that names the file that couldn't be read or copied. It has 30 minutes, because the copies can be several GB.
+- `renew`, with the `trees` of the `check`, records the tree again after npm wrote the Hidden Lockfile. It records nothing when the project has a `node_modules` that isn't in `trees`.
+
+The hook prints a warning between `check` and `give`, and another one when either fails.
 
 ### `isolate-package`
 

@@ -97,12 +97,14 @@ function installExtractHook(
       return isolatedPrefixes.get(resolved);
     }
     const promise = (async () => {
-      if (!fs.existsSync(path.join(resolved, 'node_modules'))) {
+      if (process.env.NPM_REFLINK_HARDLINKS === '0') {
+        await x.giveOwnFilesOnce(resolved, opts);
         return;
       }
-      const hardlinksDisabled = process.env.NPM_REFLINK_HARDLINKS === '0';
-      const needsPrivate = hardlinksDisabled || (await needsMutableForProjectScripts(opts));
-      if (!needsPrivate) {
+      if (
+        !fs.existsSync(path.join(resolved, 'node_modules')) ||
+        !(await needsMutableForProjectScripts(opts))
+      ) {
         return;
       }
       ensureClient(opts);
@@ -209,6 +211,7 @@ function installExtractHook(
     originalExtract,
   });
   attachExtractClient(x);
+  attachOwnFiles(x);
   const { needsMutableForProjectScripts, ensureClient } = x;
   x.runScriptHooked = patchRunScript(x);
   patchBinLinksFixBin(x);
