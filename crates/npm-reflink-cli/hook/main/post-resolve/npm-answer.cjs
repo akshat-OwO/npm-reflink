@@ -9,7 +9,8 @@ function sha256(text) {
 
 function npmAnswerFile(path, root, isCi) {
   const store = storeRootOf(path);
-  return store && path.join(store, 'v2', 'npm-answers', sha256(root) + (isCi ? '-ci' : ''));
+  const name = Buffer.from(blake3Base64(Buffer.from(root)), 'base64').toString('hex');
+  return store && path.join(store, 'v2', 'npm-answers', name + (isCi ? '-ci' : ''));
 }
 
 function mayUseNpmAnswer({ ifUnchanged, installsIfConfirmed }) {
