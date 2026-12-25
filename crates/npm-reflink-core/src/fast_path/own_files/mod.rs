@@ -90,16 +90,11 @@ impl<'a> OwnFiles<'a> {
 
     pub(crate) fn give_what_can_be_read(&self, lock: ProjectLock) -> Result<Given, String> {
         let recorded = self.is_recorded();
-        let mut files = 0;
-        if !recorded {
-            let skipped = Skipped::what_cannot_be_read();
-            if !self.check_every_file(&skipped)?.is_done() {
-                files = self.give_every_file(&skipped, lock)?;
-            }
-            if let Some(why) = skipped.first() {
-                return Err(why.clone());
-            }
-        }
+        let files = if recorded {
+            0
+        } else {
+            self.give_every_file(&Skipped::what_cannot_be_read(), lock)?
+        };
         Ok(Given {
             files,
             recorded,
@@ -115,9 +110,11 @@ impl<'a> OwnFiles<'a> {
             }
             ProjectLock::Held => None,
         };
+        let before = record::state(self.cwd, &self.trees);
         let found = walk::walk(self, skipped)?;
-        let shared = found.shared;
-        if copies::replace_with_copies(&found, self.materializer, self.umask, skipped)? {
+        if found.has_leftovers()
+            && copies::replace_with_copies(&found, self.materializer, self.umask, skipped)?
+        {
             for package in &found.marked {
                 self.materializer.clear_hardlink_marker(package);
             }
@@ -125,11 +122,15 @@ impl<'a> OwnFiles<'a> {
         if let Some(why) = skipped.first() {
             return Err(why.clone());
         }
-        let after = self.check_every_file(skipped)?;
-        if after.is_done() {
-            Ok(shared)
-        } else {
-            Err(format!("{} files are still shared", after.shared))
+        self.record_unless_changed(before.as_deref());
+        Ok(found.shared)
+    }
+
+    fn record_unless_changed(&self, before: Option<&str>) {
+        if let Some(before) = before
+            && record::state(self.cwd, &self.trees).as_deref() == Some(before)
+        {
+            self.write(before);
         }
     }
 
@@ -154,12 +155,8 @@ impl<'a> OwnFiles<'a> {
         let before = record::state(self.cwd, &self.trees);
         let found = walk::walk(self, skipped)?;
         let checked = self.checked(found.shared, found.has_leftovers());
-        if checked.is_done()
-            && skipped.first().is_none()
-            && let Some(before) = before
-            && record::state(self.cwd, &self.trees).as_ref() == Some(&before)
-        {
-            self.write(&before);
+        if checked.is_done() && skipped.first().is_none() {
+            self.record_unless_changed(before.as_deref());
         }
         Ok(checked)
     }

@@ -106,12 +106,14 @@ pub(crate) fn revalidate_under_lock(
             .map_err(FastPathError::InstalledBundles)?;
     }
     let plan = with_installed_bundles.as_ref().unwrap_or(plan);
-    let own_files = OwnFiles::new(
-        &opts.cwd,
-        collect_top_nm_roots(plan),
-        materializer,
-        Umask::new(plan.npm_umask),
-    );
+    let own_files = || {
+        OwnFiles::new(
+            &opts.cwd,
+            collect_top_nm_roots(plan),
+            materializer,
+            Umask::new(plan.npm_umask),
+        )
+    };
     if let Some(noop_tree) = noop_tree
         && let Some(mut res) = build_noop_or_fallback(
             opts,
@@ -159,7 +161,7 @@ pub(crate) fn revalidate_under_lock(
             }
             let mut checked_trees = None;
             if need_isolate {
-                checked_trees = own_files.give_what_can_be_read(ProjectLock::Held).ok();
+                checked_trees = own_files().give_what_can_be_read(ProjectLock::Held).ok();
                 if checked_trees.is_none() {
                     note_entries_in_use(&opts.cwd, store);
                 }
@@ -188,7 +190,7 @@ pub(crate) fn revalidate_under_lock(
                 )));
             }
             if let Some(checked) = checked_trees {
-                own_files.renew(&checked.trees);
+                own_files().renew(&checked.trees);
             }
         }
         return Ok(Some(res));
@@ -199,7 +201,7 @@ pub(crate) fn revalidate_under_lock(
                 && (!materializer.hardlinks_enabled()
                     || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
             {
-                let _ = own_files.give_what_can_be_read(ProjectLock::Held);
+                let _ = own_files().give_what_can_be_read(ProjectLock::Held);
             }
             EXISTING_TREE_REASON
         } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {

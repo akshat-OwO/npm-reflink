@@ -249,7 +249,7 @@ for (const file of ['index.js', 'dist/node_modules/deeper/index.js', 'build/tool
 }
 "#;
 
-fn with_own_script(files: &Files, event: &str, script: &str) -> Files {
+fn with_script_that_edits(files: &Files, event: &str, script: &str) -> Files {
     let mut files = files.clone();
     let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
     manifest["scripts"] = json!({ event: script });
@@ -306,7 +306,7 @@ fn a_projects_own_scripts_edit_no_file_another_project_uses() {
             write_project(dir, &old);
             h.npm(dir, hook, &["ci"]);
             share_files_with(&other, dir, hook);
-            write_project(dir, &with_own_script(to, event, "node edit.js"));
+            write_project(dir, &with_script_that_edits(to, event, "node edit.js"));
         }
         let plain = h.npm(&vanilla, false, &[command]);
         let out = h.npm(&hooked, true, &[command]);
@@ -348,7 +348,7 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
         h.npm(&dir, true, &["ci"]);
         share_files_with(&other, &dir, true);
         let script = "node edit.js writable";
-        write_project(&dir, &with_own_script(&old, "postinstall", script));
+        write_project(&dir, &with_script_that_edits(&old, "postinstall", script));
         let out = h
             .npm_cmd(&dir, true)
             .env("NPM_REFLINK_TEST_FAULT", "shared-file-copied@1=ENOSPC")
