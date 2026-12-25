@@ -98,9 +98,16 @@ pub(in crate::store) fn sync_filesystem_of(dir: &Path) -> io::Result<()> {
 }
 
 pub(in crate::store) fn filesystem_kind(dir: &Path) -> Option<FilesystemKind> {
+    filesystem_kind_of(&fs::File::open(dir).ok()?)
+}
+
+pub(crate) fn is_apfs(dir: &fs::File) -> bool {
+    filesystem_kind_of(dir) == Some(FilesystemKind::Local)
+}
+
+fn filesystem_kind_of(dir: &fs::File) -> Option<FilesystemKind> {
     use std::os::unix::io::AsRawFd as _;
 
-    let dir = fs::File::open(dir).ok()?;
     let mut found = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `dir.as_raw_fd()` is a valid open descriptor, and `found` is writable memory sized for
     // one `struct statfs`.
@@ -116,6 +123,37 @@ pub(in crate::store) fn filesystem_kind(dir: &Path) -> Option<FilesystemKind> {
     } else {
         FilesystemKind::Other
     })
+}
+
+pub(crate) fn read_attributes_in_bulk(
+    dir: &fs::File,
+    common: u32,
+    file: u32,
+    buffer: &mut [u8],
+) -> Option<usize> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: common,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: file,
+        forkattr: 0,
+    };
+    // SAFETY: `dir.as_raw_fd()` is a valid open descriptor, `wanted` is an initialized `attrlist`, and
+    // `buffer` is writable for the length passed with it. All three outlive the call.
+    let count = unsafe {
+        libc::getattrlistbulk(
+            dir.as_raw_fd(),
+            (&raw mut wanted).cast(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            0,
+        )
+    };
+    usize::try_from(count).ok()
 }
 
 pub(in crate::store) fn snapshot_id(_file: &Path) -> u64 {

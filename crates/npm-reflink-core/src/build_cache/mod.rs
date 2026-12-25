@@ -1,4 +1,8 @@
 pub(crate) mod adopt;
+#[cfg(target_os = "macos")]
+mod bulk;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod bulk_entries;
 mod candidates;
 mod ingest;
 mod key;
@@ -89,5 +93,11 @@ fn io_err<'a>(
     }
 }
 
+#[cfg(test)]
+#[cfg(unix)]
+mod bulk_entries_tests;
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod bulk_tests;
 #[cfg(test)]
 mod tests;
