@@ -2,6 +2,42 @@ use super::*;
 use crate::{eligibility::evaluate::Packages, ideal_tree::FlagGraph};
 
 impl FlagRecalculation<'_> {
+    pub(super) fn repeats_installed_tree<'g, 'a: 'g>(
+        &self,
+        graph: &FlagGraph<'g, 'a>,
+        nodes: &[PlannedNode],
+        packages: &Packages<'_>,
+        bundled: &BTreeSet<usize>,
+        fields: &RecomputedFields,
+    ) -> bool {
+        let is_bundled = |loc: &String| graph.index_of(loc).is_some_and(|at| bundled.contains(&at));
+        let is_package = |(loc, entry): (&Cow<'_, str>, &LockfilePackage<'_>)| {
+            loc.is_empty() || is_inside_node_modules(loc) && !entry.link
+        };
+        if fields.flags.is_empty()
+            || !fields.changed_by_loading.is_empty()
+            || !fields.read_from_disk.is_empty()
+            || !fields.flags.keys().all(is_bundled)
+            || !self.keeps_installed_packages()
+            || !packages.iter().all(is_package)
+            || self.resets_installed_flags()
+        {
+            return false;
+        }
+        let is_absent = absent_packages(graph, nodes, packages);
+        let installed = is_absent.contains(&true).then(|| graph.without(&is_absent));
+        let flags = match &installed {
+            Some(None) => return false,
+            Some(Some(installed)) => installed.calc_recorded(self.walk()),
+            None => graph.calc_recorded(self.walk()),
+        };
+        packages
+            .values()
+            .enumerate()
+            .filter(|(at, _)| bundled.contains(at))
+            .all(|(at, entry)| flags[at].correction_of(entry).is_none())
+    }
+
     pub(super) fn changes_in_installed_tree<'g, 'a: 'g>(
         &self,
         graph: &FlagGraph<'g, 'a>,
@@ -25,15 +61,7 @@ impl FlagRecalculation<'_> {
                 planned[at] = flags.loaded_by(walk);
             }
         }
-        let mut is_absent: Vec<bool> = packages
-            .keys()
-            .map(|loc| is_inside_node_modules(loc))
-            .collect();
-        for node in nodes {
-            if let Some(at) = graph.index_of(&node.path) {
-                is_absent[at] = false;
-            }
-        }
+        let is_absent = absent_packages(graph, nodes, packages);
         let Some(mut installed) = graph.without(&is_absent) else {
             return true;
         };
@@ -51,4 +79,21 @@ impl FlagRecalculation<'_> {
         let mut pairs = loaded.into_iter().zip(planned);
         pairs.any(|(loaded, planned)| !loaded.saves_like(planned))
     }
+}
+
+fn absent_packages<'g, 'a: 'g>(
+    graph: &FlagGraph<'g, 'a>,
+    nodes: &[PlannedNode],
+    packages: &Packages<'_>,
+) -> Vec<bool> {
+    let mut is_absent: Vec<bool> = packages
+        .keys()
+        .map(|loc| is_inside_node_modules(loc))
+        .collect();
+    for node in nodes {
+        if let Some(at) = graph.index_of(&node.path) {
+            is_absent[at] = false;
+        }
+    }
+    is_absent
 }

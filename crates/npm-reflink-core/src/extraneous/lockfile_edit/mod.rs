@@ -72,7 +72,7 @@ pub(crate) fn has_lines_as_by_npm(raw: &str) -> bool {
             last_in_open.pop();
             continue;
         }
-        let (key, value) = line.split_once("\": ").unwrap_or(("", line));
+        let (key, value) = key_and_value(line).unwrap_or(("", line));
         if let (Some(name), Some(last)) = (key.strip_prefix('"'), last_in_open.last_mut()) {
             let is_object = value.starts_with('{');
             if let Some((before, was_object)) = last.replace((name, is_object))
@@ -84,7 +84,9 @@ pub(crate) fn has_lines_as_by_npm(raw: &str) -> bool {
         if matches!(value, "{" | "[") {
             last_in_open.push(None);
         } else if value.len() > 2 && value.starts_with(['{', '['])
-            || serde_json::from_str(value).map_or(true, |parsed: &RawValue| parsed.get() != value)
+            || !is_plain_string(value)
+                && serde_json::from_str(value)
+                    .map_or(true, |parsed: &RawValue| parsed.get() != value)
         {
             return false;
         }
@@ -92,6 +94,25 @@ pub(crate) fn has_lines_as_by_npm(raw: &str) -> bool {
     !["\\u", "\\/", "\\\": "]
         .iter()
         .any(|escape| raw.contains(escape))
+}
+
+fn key_and_value(line: &str) -> Option<(&str, &str)> {
+    let first_end = line.bytes().skip(1).position(|byte| byte == b'"')? + 1;
+    let (key, rest) = line.split_at(first_end);
+    match rest.as_bytes() {
+        [b'"', b':', b' ', ..] => Some((key, &rest[3..])),
+        _ => line.split_once("\": "),
+    }
+}
+
+fn is_plain_string(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|text| {
+            text.bytes()
+                .all(|byte| byte >= b' ' && !matches!(byte, b'"' | b'\\'))
+        })
 }
 
 pub(crate) fn edit_lockfile_entries(

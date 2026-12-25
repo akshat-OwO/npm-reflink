@@ -1,5 +1,6 @@
 mod lockfile_layout;
 mod missing_bundles;
+mod same_text;
 mod without_skipped;
 
 use npm_reflink_testing::TempDir;

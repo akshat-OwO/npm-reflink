@@ -87,6 +87,7 @@ pub(super) fn outdated_format(
 
 pub(super) struct SaveInputs<'s> {
     pub(super) raw: Option<&'s str>,
+    pub(super) version: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,
     pub(super) manifests: &'s ProjectManifests<'s>,
     pub(super) needs_format: bool,
@@ -202,14 +203,20 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
     let rewrite = || -> Option<(String, String)> {
         let raw = inputs.raw?;
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let lock: BTreeMap<String, &RawValue> = match serde_json::from_str(raw) {
-            Ok(lock) => lock,
-            Err(err) => {
-                return Some((
-                    String::new(),
-                    format!("the lockfile could not be parsed: {err}"),
-                ));
-            }
+        let version = match inputs.version {
+            Some(version) => Some(serde_json::Value::from(version)),
+            None if !raw.contains("null") => None,
+            None => match serde_json::from_str::<BTreeMap<String, &RawValue>>(raw) {
+                Ok(lock) => lock
+                    .get("version")
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok()),
+                Err(err) => {
+                    return Some((
+                        String::new(),
+                        format!("the lockfile could not be parsed: {err}"),
+                    ));
+                }
+            },
         };
         if let Some(loc) = inputs.unmodeled.first() {
             return Some((
@@ -235,8 +242,6 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         let Some(root_pkg) = root_pkg else {
             return Some((String::new(), "its `package.json` can't be read".to_owned()));
         };
-        let version = lock.get("version");
-        let version = version.and_then(|raw| serde_json::from_str(raw.get()).ok());
         if let Some(why) = crate::extraneous::root_header_rewrite(version.as_ref(), &root_pkg) {
             return Some((String::new(), why));
         }

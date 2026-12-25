@@ -230,6 +230,14 @@ fn the_root_name_and_version_come_from_package_json() {
     }
     let plan = project.plan(NPM_12, &["install"]);
     assert_eq!(j(&plan.lockfile_save.unwrap().contents)["name"], folder);
+
+    project.lock["version"] = Value::Null;
+    project.write_lockfile();
+    let decision = eval_with_npm(project.dir.path(), NPM_12, &["install"]);
+    assert!(
+        matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains("npm rewrites the lockfile's `version`")),
+        "{decision:?}"
+    );
 }
 
 fn project_with_a_dependency_reached_twice(root: Value) -> Project {

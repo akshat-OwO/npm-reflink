@@ -32,6 +32,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
     pub(crate) installed_tree_changes_flags: bool,
+    pub(crate) repeats_installed: bool,
     pub(crate) changes_installed_bundles: bool,
     pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
@@ -109,6 +110,7 @@ impl RecomputedFields {
             self.normalized.retain(kept);
             self.read_from_disk.retain(kept);
             self.changed_by_loading.retain(|loc, _| kept(loc));
+            self.repeats_installed = false;
         }
         self
     }

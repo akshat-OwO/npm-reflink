@@ -98,6 +98,10 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 fields.read_from_disk.insert(loc.to_string());
             }
         }
+        fields.repeats_installed = skipped_bundlers.is_empty()
+            && self
+                .recalculation
+                .repeats_installed_tree(graph, nodes, packages, &loaded, fields);
         fields.forgets_skipped = self.forgets_skipped;
         if self.forgets_skipped || resolved_by_npm {
             fields.installed_tree_changes_flags = self.recalculation.keeps_installed_packages()
