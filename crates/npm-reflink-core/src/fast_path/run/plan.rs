@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
 use super::{LoadedProject, Pass, RunCtx, unchanged::answer_if_unchanged};
 use crate::{
+    cacache::UsedEntries,
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, Plan, PlannedNodeKind,
         evaluate_dir_skipping, written_workspaces,
@@ -11,7 +12,6 @@ use crate::{
         POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, SHARED_FILES_REASON,
         UNSAFE_COMMIT_REASON,
         in_place::{InPlace, check_kept_commands, plan_in_place},
-        isolation::isolate_hardlinked_packages,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -20,20 +20,19 @@ use crate::{
         },
         noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
-        own_files::{Checked, OwnFiles},
+        own_files::{Checked, OwnFiles, ProjectLock, note_entries_in_use},
         prefetch_session::EarlyStaging,
         preflight::{
             can_commit_plan_safely, check_script_policy_preflight, fill_store_integrity,
             post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
-        store_access::resolve_store_root_for_opts,
+        store_access::{open_cacache_bridge, open_store},
     },
     hidden_lockfile::{NoopTree, noop_tree_state},
     npm_support::blocked_npm_major,
     progress,
     reconcile::keeps_package_without_its_bin,
-    store::Store,
     umask::Umask,
 };
 
@@ -259,7 +258,7 @@ pub(super) fn preflight(
             && code == ROOT_PREINSTALL_REASON
             && ctx.materializer.hardlinks_enabled()
         {
-            let _ = isolate_before_scripts(ctx);
+            let _ = give_own_files_before_scripts(ctx);
         }
         return ControlFlow::Break(ctx.emit_fallback(&code).with_all_reasons(opts, &ctx.owned));
     }
@@ -309,15 +308,29 @@ pub(super) fn own_files<'a>(ctx: &RunCtx<'a>, planned: BTreeSet<String>) -> OwnF
     )
 }
 
-fn isolate_before_scripts(ctx: &RunCtx<'_>) -> Result<(), FastPathError> {
-    let store = resolve_store_root_for_opts(ctx.opts).ok().map(Store::new);
-    isolate_hardlinked_packages(
-        &ctx.opts.cwd,
-        &ctx.plan,
-        store.as_ref(),
-        ctx.materializer,
-        true,
-    )
+fn give_own_files_before_scripts(ctx: &RunCtx<'_>) -> Option<BTreeSet<String>> {
+    let start = Instant::now();
+    let given =
+        own_files(ctx, collect_top_nm_roots(&ctx.plan)).give_what_can_be_read(ProjectLock::Take);
+    if ctx.opts.debug {
+        let done = match &given {
+            Ok(given) if given.recorded => "recorded".to_owned(),
+            Ok(given) => format!("copied {} files", given.files),
+            Err(why) => format!("some may still be shared: {why}"),
+        };
+        debug_log(format_args!(
+            "[npm-reflink] own files: {done}, before scripts in {:.2}ms",
+            ms(start.elapsed())
+        ));
+    }
+    given.ok().map(|given| given.trees)
+}
+
+fn entries_scripts_may_change(ctx: &RunCtx<'_>) -> Option<UsedEntries> {
+    let store = open_store(ctx.opts, ctx.materializer.tree_copier()).ok()?;
+    let bridge = open_cacache_bridge(store, ctx.opts, &ctx.config).ok()?;
+    note_entries_in_use(&ctx.opts.cwd, bridge.store());
+    bridge.take_used()
 }
 
 fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
@@ -330,7 +343,7 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
         && !ctx.plan.ignore_scripts
         && project_has_any_scripts(&opts.cwd, &ctx.manifests)
     {
-        let _ = isolate_before_scripts(ctx);
+        let _ = give_own_files_before_scripts(ctx);
     }
     ctx.emit_fallback(EXISTING_TREE_REASON)
 }
@@ -413,7 +426,10 @@ pub(super) fn noop_or_in_place(
                         return Ok(ControlFlow::Break(ctx.emit_fallback(SHARED_FILES_REASON)));
                     }
                 } else if runs_scripts {
-                    isolate_before_scripts(ctx)?;
+                    checked_trees = give_own_files_before_scripts(ctx);
+                    if checked_trees.is_none() {
+                        res.used_entries = entries_scripts_may_change(ctx);
+                    }
                 }
                 let lock = if opts.post_resolve() {
                     NoopLock::Acquire

@@ -5,20 +5,21 @@ use crate::{
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_SCRIPTS_REASON,
         UNSAFE_COMMIT_REASON,
-        isolation::isolate_hardlinked_packages,
+        materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
             project_has_any_scripts, publish_noop, root_has_project_scripts,
         },
         options::{FastPathOptions, PhaseTimings, debug_log},
+        own_files::{OwnFiles, ProjectLock, note_entries_in_use},
         preflight::{can_commit_plan_safely, post_resolve_noop_declines},
         result::{FastPathError, FastPathResult, FastPathStatus},
-        store_access::resolve_store_root_for_opts,
     },
     hidden_lockfile::noop_tree_state,
     policy::Policy,
     store::Store,
+    umask::Umask,
 };
 
 pub(crate) fn lock_error_fallback(
@@ -88,6 +89,7 @@ pub(crate) fn revalidate_under_lock(
     npm_major: u32,
     required_nm_roots: &BTreeSet<String>,
     materializer: &dyn PackageMaterializer,
+    store: &Store,
     timings: &PhaseTimings,
     total_start: Instant,
 ) -> Result<Option<FastPathResult>, FastPathError> {
@@ -104,6 +106,12 @@ pub(crate) fn revalidate_under_lock(
             .map_err(FastPathError::InstalledBundles)?;
     }
     let plan = with_installed_bundles.as_ref().unwrap_or(plan);
+    let own_files = OwnFiles::new(
+        &opts.cwd,
+        collect_top_nm_roots(plan),
+        materializer,
+        Umask::new(plan.npm_umask),
+    );
     if let Some(noop_tree) = noop_tree
         && let Some(mut res) = build_noop_or_fallback(
             opts,
@@ -149,15 +157,12 @@ pub(crate) fn revalidate_under_lock(
                     elapsed,
                 )));
             }
+            let mut checked_trees = None;
             if need_isolate {
-                let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-                let _ = isolate_hardlinked_packages(
-                    &opts.cwd,
-                    plan,
-                    store.as_ref(),
-                    materializer,
-                    false,
-                );
+                checked_trees = own_files.give_what_can_be_read(ProjectLock::Held).ok();
+                if checked_trees.is_none() {
+                    note_entries_in_use(&opts.cwd, store);
+                }
             }
             if !publish_noop(
                 opts,
@@ -182,26 +187,26 @@ pub(crate) fn revalidate_under_lock(
                     elapsed,
                 )));
             }
+            if let Some(checked) = checked_trees {
+                own_files.renew(&checked.trees);
+            }
         }
         return Ok(Some(res));
     }
-    let reason = if is_install
-        && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots)
-    {
-        if !opts.post_resolve()
-            && (!materializer.hardlinks_enabled()
-                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
-        {
-            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-            let _ =
-                isolate_hardlinked_packages(&opts.cwd, plan, store.as_ref(), materializer, false);
-        }
-        EXISTING_TREE_REASON
-    } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
-        UNSAFE_COMMIT_REASON
-    } else {
-        return Ok(None);
-    };
+    let reason =
+        if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots) {
+            if !opts.post_resolve()
+                && (!materializer.hardlinks_enabled()
+                    || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
+            {
+                let _ = own_files.give_what_can_be_read(ProjectLock::Held);
+            }
+            EXISTING_TREE_REASON
+        } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
+            UNSAFE_COMMIT_REASON
+        } else {
+            return Ok(None);
+        };
     let elapsed = total_start.elapsed();
     if opts.debug {
         timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);

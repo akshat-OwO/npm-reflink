@@ -70,6 +70,7 @@ pub(super) fn commit_publication(
             ctx.npm_major,
             required_nm_roots,
             materializer,
+            store,
             &ctx.timings,
             ctx.total_start,
         )? {

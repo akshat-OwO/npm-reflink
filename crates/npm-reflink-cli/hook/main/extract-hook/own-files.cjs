@@ -7,17 +7,15 @@ function warnSharedFiles(message) {
 function attachOwnFiles(x) {
   const { path } = x;
   const given = new Map();
-  const ask = async (step, prefix, opts, extra = {}, local = {}) => {
+  const ask = async (request, prefix, opts, local = {}) => {
     const client = x.ensureClient(opts);
     const res = client.dead
       ? null
       : await client.request(
           {
-            op: 'own-files',
-            step,
+            ...request,
             cwd: prefix,
             umask: typeof opts.umask === 'number' ? opts.umask : undefined,
-            ...extra,
           },
           local,
         );
@@ -28,7 +26,7 @@ function attachOwnFiles(x) {
   };
   const give = async (prefix, opts) => {
     try {
-      const checked = await ask('check', prefix, opts);
+      const checked = await ask({ op: 'own-files', step: 'check' }, prefix, opts);
       if (checked.done) {
         return checked.trees;
       }
@@ -38,7 +36,9 @@ function attachOwnFiles(x) {
             ' the npm-reflink store. Giving every file its own copy; this happens once.',
         );
       }
-      const res = await ask('give', prefix, opts, {}, { timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS });
+      const res = await ask({ op: 'own-files', step: 'give' }, prefix, opts, {
+        timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS,
+      });
       debugLog(`own files: copied ${res.given} files in ${prefix}`);
       return checked.trees;
     } catch (err) {
@@ -49,10 +49,22 @@ function attachOwnFiles(x) {
       return null;
     }
   };
+  const giveBeforeScripts = async (prefix, opts) => {
+    try {
+      const res = await ask({ op: 'isolate-tree' }, prefix, opts, {
+        timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS,
+      });
+      return res.trees || null;
+    } catch (err) {
+      debugLog(`own files: some may still be shared: ${err && err.message}`);
+      return null;
+    }
+  };
   x.giveOwnFilesOnce = (prefix, opts) => {
     const root = path.resolve(prefix);
     if (!given.has(root)) {
-      given.set(root, give(root, opts));
+      const hardlinksOff = process.env.NPM_REFLINK_HARDLINKS === '0';
+      given.set(root, hardlinksOff ? give(root, opts) : giveBeforeScripts(root, opts));
     }
     return given.get(root);
   };
@@ -62,7 +74,7 @@ function attachOwnFiles(x) {
       return;
     }
     try {
-      await ask('renew', path.resolve(prefix), opts, { trees });
+      await ask({ op: 'own-files', step: 'renew', trees }, path.resolve(prefix), opts);
     } catch (err) {
       debugLog(`own files: not recorded: ${err && err.message}`);
     }

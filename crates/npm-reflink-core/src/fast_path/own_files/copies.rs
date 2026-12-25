@@ -8,7 +8,10 @@ use std::{
 
 use rayon::prelude::*;
 
-use super::walk::{Found, SharedFile, Tree};
+use super::{
+    skipped::Skipped,
+    walk::{Found, SharedFile, Tree},
+};
 use crate::{
     fast_path::{in_place::create_in_place_staging, materializer::PackageMaterializer},
     fault,
@@ -57,7 +60,8 @@ pub(super) fn replace_with_copies(
     found: &Found,
     materializer: &dyn PackageMaterializer,
     umask: Umask,
-) -> Result<(), String> {
+    skipped: &Skipped,
+) -> Result<bool, String> {
     let changed: Vec<&Tree> = found
         .trees
         .iter()
@@ -68,6 +72,7 @@ pub(super) fn replace_with_copies(
         .flat_map(|tree| tree.node_modules.ancestors().take(2))
         .map(KeepsModified::of)
         .collect();
+    let shared: usize = changed.iter().map(|tree| tree.files.len()).sum();
     let mut stagings = Vec::new();
     let mut by_folder: BTreeMap<&Path, Copies<'_>> = BTreeMap::new();
     for tree in changed {
@@ -76,15 +81,18 @@ pub(super) fn replace_with_copies(
                 .map_err(|err| err.to_string())?,
             materializer,
         };
-        for (copy, installed) in copy_all(&staging.path, &tree.files, materializer, umask)? {
+        for (copy, installed) in copy_all(&staging.path, &tree.files, materializer, umask, skipped)?
+        {
             let folder = installed.parent().unwrap_or(&tree.node_modules);
             by_folder.entry(folder).or_default().push((copy, installed));
         }
         stagings.push(staging);
     }
-    by_folder
+    let replaced = by_folder
         .into_par_iter()
-        .try_for_each(|(folder, copies)| replace_in_folder(folder, &copies))
+        .map(|(folder, copies)| replace_in_folder(folder, &copies, skipped))
+        .try_reduce(|| 0, |all, more| Ok(all + more))?;
+    Ok(replaced == shared)
 }
 
 fn copy_all<'f>(
@@ -92,23 +100,26 @@ fn copy_all<'f>(
     files: &'f [SharedFile],
     materializer: &dyn PackageMaterializer,
     umask: Umask,
+    skipped: &Skipped,
 ) -> Result<Copies<'f>, String> {
     files
         .par_chunks(COPIES_PER_FOLDER)
         .enumerate()
         .map(|(index, files)| {
             let folder = staging.join(index.to_string());
-            fs::create_dir(&folder).map_err(uncopied(&folder))?;
+            Skipped::nothing().copied(&folder, fs::create_dir(&folder))?;
             files
                 .iter()
                 .enumerate()
-                .map(|(index, file)| {
+                .filter_map(|(index, file)| {
                     let copy = folder.join(index.to_string());
-                    fault::step("shared-file-copied", || {
+                    let copied = fault::step("shared-file-copied", || {
                         copy_file(file, &copy, materializer, umask)
-                    })
-                    .map_err(uncopied(&file.path))?;
-                    Ok((copy, file.path.as_path()))
+                    });
+                    match skipped.copied(&file.path, copied) {
+                        Ok(copied) => copied.map(|()| Ok((copy, file.path.as_path()))),
+                        Err(why) => Some(Err(why)),
+                    }
                 })
                 .collect::<Result<Copies<'f>, String>>()
         })
@@ -131,14 +142,16 @@ fn copy_file(
     fs::set_permissions(copy, fs::Permissions::from_mode(file.mode))
 }
 
-fn replace_in_folder(folder: &Path, copies: &[(PathBuf, &Path)]) -> Result<(), String> {
+fn replace_in_folder(
+    folder: &Path,
+    copies: &[(PathBuf, &Path)],
+    skipped: &Skipped,
+) -> Result<usize, String> {
     let _modified = KeepsModified::of(folder);
-    copies.iter().try_for_each(|(copy, installed)| {
-        fault::step("shared-file-replaced", || fs::rename(copy, installed))
-            .map_err(uncopied(installed))
-    })
-}
-
-fn uncopied(path: &Path) -> impl Fn(io::Error) -> String + '_ {
-    move |err| format!("`{}` can't get its own copy ({err})", path.display())
+    let mut replaced = 0;
+    for (copy, installed) in copies {
+        let renamed = fault::step("shared-file-replaced", || fs::rename(copy, installed));
+        replaced += usize::from(skipped.copied(installed, renamed)?.is_some());
+    }
+    Ok(replaced)
 }

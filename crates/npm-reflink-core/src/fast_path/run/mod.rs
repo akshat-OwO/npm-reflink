@@ -171,7 +171,7 @@ pub(crate) fn run_fast_path_inner(
         }
     };
     result.repaired = store.take_repair_notices();
-    result.used_entries = used;
+    result.used_entries = result.used_entries.take().or(used);
     Ok(result)
 }
 

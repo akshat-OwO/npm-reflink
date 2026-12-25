@@ -288,3 +288,37 @@ fn a_folder_that_takes_no_attribute_is_searched_each_time() {
     );
     assert_eq!(recorded, None);
 }
+
+#[test]
+fn before_scripts_whatever_can_be_read_gets_its_own_copy() {
+    let project = Project::new();
+    project.link("plain", 0o444, "node_modules/plain/index.js");
+    project.link("hidden", 0o444, "node_modules/.cache/hidden/file");
+    project.link("half hidden", 0o444, "node_modules/.cache/hidden/linked");
+    project.link("half hidden", 0o444, "node_modules/plain/linked");
+    let hidden = project.path("node_modules/.cache/hidden");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        return;
+    }
+
+    let strict = project.own_files().give();
+    let copied_by_strict = meta(&project.path("node_modules/plain/index.js")).nlink() == 1;
+    let given = project.own_files().give_before_scripts();
+    let recorded = project.record();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(strict.is_err());
+    assert!(!copied_by_strict);
+    assert!(given.unwrap_err().contains(".cache/hidden"));
+    assert_eq!(recorded, None);
+    for file in ["index.js", "linked"] {
+        let file = project.path("node_modules/plain").join(file);
+        assert_eq!(meta(&file).nlink(), 1, "{}", file.display());
+    }
+
+    let given = project.own_files().give_before_scripts().unwrap();
+    assert_eq!((given.files, given.recorded), (2, false));
+    let given = project.own_files().give_before_scripts().unwrap();
+    assert_eq!((given.files, given.recorded), (0, true));
+}

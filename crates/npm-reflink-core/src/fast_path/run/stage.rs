@@ -241,6 +241,7 @@ pub(super) fn publish_empty_plan(
         ctx.npm_major,
         required_nm_roots,
         materializer,
+        store,
         &ctx.timings,
         ctx.total_start,
     )? {
