@@ -22,8 +22,6 @@ use crate::{
 
 #[cfg(unix)]
 pub(super) mod aliasing;
-#[cfg(unix)]
-pub(crate) mod kept;
 
 pub(crate) fn isolate_hardlinked_packages(
     cwd: &Path,
@@ -140,7 +138,7 @@ pub(crate) fn isolate_hardlinked_packages(
 }
 
 #[cfg(unix)]
-fn is_real_dir_under(root: &Path, rel: &str) -> bool {
+pub(crate) fn is_real_dir_under(root: &Path, rel: &str) -> bool {
     let mut cur = root.to_path_buf();
     for component in rel.split('/') {
         if component.is_empty() || component == "." || component == ".." {
@@ -339,7 +337,7 @@ fn store_dirs_for_installed_dir(
 }
 
 #[cfg(unix)]
-fn lock_project(
+pub(crate) fn lock_project(
     materializer: &dyn PackageMaterializer,
     root_nm: PathBuf,
 ) -> Result<Option<Box<dyn Send>>, FastPathError> {

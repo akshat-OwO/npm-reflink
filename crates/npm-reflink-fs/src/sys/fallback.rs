@@ -32,3 +32,9 @@ pub(crate) fn has_hardlink_marker(_dir: &Path) -> bool {
 }
 
 pub(crate) fn clear_hardlink_marker(_dir: &Path) {}
+
+pub(crate) fn own_files_record(_node_modules: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+pub(crate) fn write_own_files_record(_node_modules: &Path, _record: &[u8]) {}

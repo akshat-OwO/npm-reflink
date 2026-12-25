@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use super::RunCtx;
+use super::{RunCtx, plan::own_files};
 use crate::{
     eligibility::PlannedNodeKind,
     fast_path::{
@@ -176,6 +176,14 @@ pub(super) fn commit_publication(
         }
         if staged_hidden_path.is_some() {
             let _ = touch_file_now(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
+        }
+        let is_fresh = !preserve_dots || published_trees.iter().all(|tree| !tree.existed);
+        if is_fresh && !materializer.hardlinks_enabled() {
+            let published = published_trees
+                .iter()
+                .map(|tree| tree.path.clone())
+                .collect();
+            own_files(ctx, BTreeSet::new()).renew(&published);
         }
         for tree in &mut published_trees {
             tree.identity = fs_identity(&opts.cwd.join(&tree.path));

@@ -191,10 +191,17 @@ async function tryPostResolve(x, r, arb, options) {
     return decline(why);
   };
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
-  const git = installsGit && !foretold ? postResolveGitSession(x, arb) : null;
-  const answer = foretold
-    ? { result: foretold }
-    : await runPostResolve(x, r, `${lockJson}\0${JSON.stringify(facts)}`, pending, git);
+  const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb) : null);
+  const run = () =>
+    runPostResolve(x, r, `${lockJson}\0${JSON.stringify(facts)}`, pending, git);
+  let git = startGit();
+  let answer = foretold ? { result: foretold } : await run();
+  if (answer.result && answer.result.reason === 'shared-files') {
+    if (await x.giveOwnFilesOnce(arb.path, opts)) {
+      git = startGit();
+      answer = await run();
+    }
+  }
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +

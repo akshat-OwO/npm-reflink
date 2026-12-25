@@ -4,6 +4,7 @@ mod extract;
 mod git_memo;
 mod ingest_stream;
 mod integrity_memo;
+mod own_files;
 mod packument_index;
 mod request;
 
@@ -203,6 +204,7 @@ fn handle_request(
     match op {
         "ping" => json!({ "id": id, "ok": true }),
         "isolate-tree" => extract::isolate_tree(service, request, id),
+        "own-files" => own_files::own_files(service, request, id),
         "isolate-package" => extract::isolate_package(service, request, id),
         "extract" => extract::extract(service, request, id),
         "git-lookup" => git_memo::git_lookup(service, request, id),

@@ -89,6 +89,26 @@ pub(crate) fn clear_hardlink_marker(dir: &Path) {
     let _ = rustix::fs::lremovexattr(dir, HARDLINK_MARKER_XATTR);
 }
 
+const OWN_FILES_XATTR: &str = "user.npm_reflink.own_files";
+
+const OWN_FILES_RECORD_MAX: usize = 512;
+
+pub(crate) fn own_files_record(node_modules: &Path) -> Option<Vec<u8>> {
+    let mut record = vec![0; OWN_FILES_RECORD_MAX];
+    let len = rustix::fs::lgetxattr(node_modules, OWN_FILES_XATTR, record.as_mut_slice()).ok()?;
+    record.truncate(len);
+    Some(record)
+}
+
+pub(crate) fn write_own_files_record(node_modules: &Path, record: &[u8]) {
+    let _ = rustix::fs::lsetxattr(
+        node_modules,
+        OWN_FILES_XATTR,
+        record,
+        rustix::fs::XattrFlags::empty(),
+    );
+}
+
 pub(crate) fn is_pid_dead(pid: u32) -> bool {
     if pid == 0 {
         return false;

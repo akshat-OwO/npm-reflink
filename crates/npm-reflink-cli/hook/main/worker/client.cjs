@@ -288,9 +288,10 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
     const id = nextId;
     nextId += 1;
     return new Promise((resolve) => {
+      const limit = Math.max(timeoutMs, (local && local.timeoutMs) || 0);
       const timer = setTimeout(
-        () => markDead(`request ${id} timed out after ${timeoutMs}ms`),
-        timeoutMs,
+        () => markDead(`request ${id} timed out after ${limit}ms`),
+        limit,
       );
       if (typeof timer.unref === 'function') {
         timer.unref();

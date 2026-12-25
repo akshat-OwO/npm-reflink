@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::time::Instant;
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -18,15 +16,6 @@ use crate::{
     reconcile::keeps_package_without_its_bin,
     umask::Umask,
 };
-#[cfg(unix)]
-use crate::{
-    fast_path::{
-        isolation::kept::KeptPackages,
-        options::{debug_log, ms},
-        store_access::resolve_store_root_for_opts,
-    },
-    store::Store,
-};
 
 pub(super) mod hoisted;
 pub(super) mod linked;
@@ -35,6 +24,7 @@ pub(super) mod mount;
 pub(crate) struct InPlace {
     pub(crate) full: Box<Plan>,
     pub(crate) delta: InPlaceDelta,
+    pub(crate) checked_trees: Option<BTreeSet<String>>,
     pub(crate) _lock: Box<dyn Send>,
 }
 
@@ -46,14 +36,6 @@ pub(crate) enum InPlaceDelta {
 impl InPlaceDelta {
     pub(crate) fn keeps_bundles(&self, plan: &Plan, staged: &BTreeSet<&str>) -> bool {
         matches!(self, Self::Hoisted(delta) if delta.installed_bundles_differ || plan.keeps_bundles(staged))
-    }
-
-    fn replaced(&self) -> BTreeSet<&str> {
-        let (changed, gone) = match self {
-            Self::Hoisted(delta) => (&delta.changed, &delta.removed),
-            Self::Linked(delta) => (&delta.changed, &delta.orphans),
-        };
-        changed.iter().chain(gone).map(String::as_str).collect()
     }
 
     pub(crate) fn staged(&self) -> BTreeSet<&str> {
@@ -140,37 +122,22 @@ pub(crate) fn plan_in_place(
     Ok((delta, lock))
 }
 
-pub(crate) fn check_kept_packages(
+pub(crate) fn check_kept_commands(
     opts: &FastPathOptions,
     full: &Plan,
     delta: &InPlaceDelta,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(), String> {
-    let needs_private_files = !materializer.hardlinks_enabled();
-    if (needs_private_files || (opts.post_resolve() && full.has_git_nodes()))
-        && keeps_package_without_its_bin(&opts.cwd, full, &delta.staged())
+    let staged = delta.staged();
+    let stages_git = || {
+        full.nodes.iter().any(|node| {
+            matches!(node.kind, PlannedNodeKind::Git { .. }) && staged.contains(node.path.as_str())
+        })
+    };
+    if (!materializer.hardlinks_enabled() || opts.post_resolve() && stages_git())
+        && keeps_package_without_its_bin(&opts.cwd, full, &staged)
     {
         return Err("npm reinstalls a kept package whose bin file is missing".to_owned());
-    }
-    #[cfg(unix)]
-    if needs_private_files {
-        let start = Instant::now();
-        let store = resolve_store_root_for_opts(opts)
-            .map(Store::new)
-            .map_err(|err| err.to_string())?;
-        let files = KeptPackages {
-            cwd: &opts.cwd,
-            plan: full,
-            replaced: &delta.replaced(),
-            store: &store,
-        }
-        .make_private(materializer)?;
-        if opts.debug {
-            debug_log(format_args!(
-                "[npm-reflink] in-place update: gave {files} kept files private copies in {:.2}ms",
-                ms(start.elapsed())
-            ));
-        }
     }
     Ok(())
 }

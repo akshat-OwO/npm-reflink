@@ -102,6 +102,14 @@ impl PackageMaterializer for Materializer {
         sys::clear_hardlink_marker(dir);
     }
 
+    fn own_files_record(&self, node_modules: &Path) -> Option<Vec<u8>> {
+        sys::own_files_record(node_modules)
+    }
+
+    fn write_own_files_record(&self, node_modules: &Path, record: &[u8]) {
+        sys::write_own_files_record(node_modules, record);
+    }
+
     fn hardlinks_enabled(&self) -> bool {
         Materializer::hardlinks_enabled(self)
     }

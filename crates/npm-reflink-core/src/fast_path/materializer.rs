@@ -85,6 +85,15 @@ pub trait PackageMaterializer: Send + Sync {
         let _ = dir;
     }
 
+    fn own_files_record(&self, node_modules: &Path) -> Option<Vec<u8>> {
+        let _ = node_modules;
+        None
+    }
+
+    fn write_own_files_record(&self, node_modules: &Path, record: &[u8]) {
+        let _ = (node_modules, record);
+    }
+
     fn hardlinks_enabled(&self) -> bool {
         true
     }
