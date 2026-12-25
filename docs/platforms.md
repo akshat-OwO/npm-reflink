@@ -51,6 +51,8 @@ npm warn npm-reflink NPM_REFLINK_HARDLINKS=0: this node_modules shares files wit
 
 That install can take longer than plain npm, and on a filesystem without clones the copies need as much disk space as the files. If a file can't be copied, for example because the disk is full, a second warning says why and that files may still be shared. npm then installs as usual, and the next install tries again.
 
+Before the project's own or a workspace's lifecycle scripts run, every file of an existing `node_modules` that is still shared gets its own copy too, without a message. `npm run` doesn't do this, so a script you start by hand can still meet read-only hardlinked files.
+
 Before npm runs a dependency's lifecycle scripts later, during `npm install`, `npm ci` or `npm rebuild`, the hook gives that package private files if it still holds hardlinks into the Package Store.
 
 `npm-reflink doctor` reports whether the current directory and the store support clones.
