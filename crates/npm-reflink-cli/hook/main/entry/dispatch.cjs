@@ -80,9 +80,8 @@ function dispatchFastPath(h) {
     fallBackToNpm(`status=fallback reason=${reason}`);
     return;
   }
-  const mayAskFirst = isOwnBinary && parsed.command === 'ci' && !hasInterruptedInstall(fs, cwd);
-  const answerForCi = mayAskFirst ? savedAnswer(true) : null;
-  if (answerForCi) {
+  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedAnswer(true) : null;
+  if (answerForCi && !hasInterruptedInstall(fs, cwd)) {
     const { rulesOutLinked } = answerForCi;
     const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
     deferToMain(() => confirmedByNpm(first, answerForCi));
