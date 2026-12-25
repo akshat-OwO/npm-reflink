@@ -46,6 +46,14 @@ async function tryPostResolve(x, r, arb, options) {
   if (installed === null) {
     return decline("Hidden Lockfile needs npm's loader");
   }
+  if (
+    !fresh &&
+    hiddenText &&
+    !opts.ignoreScripts &&
+    hasRootLifecycleScripts(fs, path, arb.path, ROOT_LIFECYCLE_EVENTS)
+  ) {
+    return decline("the project's own scripts");
+  }
   const tree = await arb.buildIdealTree({ ...options, complete: false });
   const why_ = (why) => ({ why });
   const prepare = async () => {
@@ -190,14 +198,6 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
-  if (
-    !fresh &&
-    hiddenText &&
-    !opts.ignoreScripts &&
-    hasRootLifecycleScripts(fs, path, arb.path, ROOT_LIFECYCLE_EVENTS)
-  ) {
-    return declineAfterAudit("the project's own scripts");
-  }
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
   const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb) : null);
   const run = () =>
