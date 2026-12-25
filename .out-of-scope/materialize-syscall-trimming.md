@@ -98,6 +98,15 @@ What remains is `link`, `clonefile`, `FICLONE`, `mkdir` and create work in the k
 
 A future proposal should start from a kernel-level profile of a real install that shows a call other than `link`, clone, `mkdir` or create taking more than a few percent of the package batch.
 
+## Allowed since #354: checking once per package instead of always setting the mode
+
+Skipping the mode check stays ruled out. What changed is how private files and folders get their mode:
+
+- A private file is created with its final mode, without write access for others. `fstat` then checks the mode, and `fchmod` runs when it differs.
+- Within one package, a file mode that came out right once isn't checked again, and folders skip their `chmod` once one of them came out right. The package's own folder always gets its `chmod`, which also clears an inherited setgid bit. While a mode comes out wrong, as with a stricter npm `umask`, a process umask of 002 or some default ACLs, every file and folder is still checked and corrected.
+
+This was measured in a case the limits above list as not measured: every package gets private files. With `NPM_REFLINK_HARDLINKS=0`, a warm `npm ci` of 522 packages (12,788 files) on btrfs took 3.4 ms less of about 467 ms with one check per package than with one per file (95 % interval 1.5 to 5.7 ms, 5 GitHub runners, npm 12.2.3). That made up for setting each file's mtime ([ADR 0015](../docs/adr/0015-trust-size-and-mtime-of-kept-files.md)). Hardlinked installs weren't timed with it, and the finding above that they gain nothing measurable stands.
+
 ## Prior requests
 
 - [#171](https://github.com/akshat-OwO/npm-reflink/issues/171): "Reduce redundant filesystem operations during package materialization"

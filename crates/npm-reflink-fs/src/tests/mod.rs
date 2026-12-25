@@ -45,11 +45,14 @@ fn create_sample_package(root: &Path, name: &str) {
     fs::write(&bin_path, "#!/usr/bin/env node\nconsole.log('hi');\n").unwrap();
     let owner_exec = root.join("bin/owner.sh");
     fs::write(&owner_exec, "#!/bin/sh\n").unwrap();
+    let later_exec = root.join("lib/run.sh");
+    fs::write(&later_exec, "#!/bin/sh\n").unwrap();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&later_exec, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&owner_exec, fs::Permissions::from_mode(0o744)).unwrap();
         std::os::unix::fs::symlink("../lib/index.js", root.join("bin/link-index.js")).unwrap();
     }

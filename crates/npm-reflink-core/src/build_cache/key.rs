@@ -1,6 +1,6 @@
 use super::*;
 
-const BUILD_KEY_VERSION: u32 = 2;
+const BUILD_KEY_VERSION: u32 = 3;
 
 const ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry\0";
 

@@ -1,7 +1,6 @@
 use super::*;
 
 const LINK_RECORD: &str = ".npm-reflink-links.json";
-const CARRIAGE_RETURN_NPM_REMOVES: u64 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledDependency {
@@ -10,6 +9,7 @@ pub struct InstalledDependency {
     pub integrity: Integrity,
     pub bundle_path: PathBuf,
     pub linked_bins: BTreeSet<PathBuf>,
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,47 +43,6 @@ impl RecordedLink {
 fn stays_inside(path: &Path) -> bool {
     path.components()
         .all(|part| matches!(part, std::path::Component::Normal(_)))
-}
-
-pub(super) fn check_dependencies_unchanged(
-    store: &Store,
-    dependencies: &[InstalledDependency],
-) -> Result<(), String> {
-    for dependency in dependencies {
-        let Some(entry) = store.lookup(&dependency.integrity) else {
-            continue;
-        };
-        let published = list_files(&entry.path().join(&dependency.bundle_path))?;
-        let installed = list_files(&dependency.dir)?;
-        let unchanged = published.len() == installed.len()
-            && published
-                .iter()
-                .zip(&installed)
-                .all(|((published, from), (installed, meta))| {
-                    let removed = from.len().checked_sub(meta.len());
-                    published.as_os_str() == installed.as_os_str()
-                        && removed.is_some_and(|bytes| bytes <= CARRIAGE_RETURN_NPM_REMOVES)
-                });
-        if !unchanged {
-            return Err(format!("the files of {} changed", dependency.name));
-        }
-        let changed_by_a_script =
-            published
-                .iter()
-                .zip(&installed)
-                .find(|((_, from), (path, meta))| {
-                    let made_executable_by_npm = dependency.linked_bins.contains(path);
-                    is_executable(meta) != (made_executable_by_npm || is_executable(from))
-                });
-        if let Some((_, (path, _))) = changed_by_a_script {
-            return Err(format!(
-                "`{}` of {} has another execute bit",
-                path.display(),
-                dependency.name
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn list_files(dir: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, String> {
@@ -223,6 +182,13 @@ pub(super) fn package_files(dir: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata
 pub(super) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
     let mut a = io::BufReader::with_capacity(64 * 1024, fs::File::open(a)?);
     let mut b = io::BufReader::with_capacity(64 * 1024, fs::File::open(b)?);
+    same_bytes_reader(&mut a, &mut b)
+}
+
+pub(super) fn same_bytes_reader<R: io::BufRead, S: io::BufRead>(
+    a: &mut R,
+    b: &mut S,
+) -> io::Result<bool> {
     loop {
         let (left, right) = (a.fill_buf()?, b.fill_buf()?);
         let len = left.len().min(right.len());
@@ -242,14 +208,14 @@ fn is_executable_mode(mode: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn is_executable(meta: &fs::Metadata) -> bool {
+pub(super) fn is_executable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
 
     is_executable_mode(meta.permissions().mode())
 }
 
 #[cfg(not(unix))]
-fn is_executable(_meta: &fs::Metadata) -> bool {
+pub(super) fn is_executable(_meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -266,13 +232,13 @@ fn is_store_read_only(_meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn shared_file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn shared_file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
 
     (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn shared_file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn shared_file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
