@@ -12,33 +12,41 @@ import { generateCase } from './generate.mjs';
 import { describeCase } from './project.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
-import { failsLike, shrink, signatureOf } from './shrink.mjs';
+import { parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
 import { failures, nameOf, renderSummary } from './summary.mjs';
+import { exitCodeFor, summarizeTriage, triageCase, verifyShrunkRegression } from './triage.mjs';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
 
-  --seed <seed>       Only the project of this seed. Repeatable.
-  --case <file>       Only the project in this file, such as the case.json of a failure.
-  --known             Also install the project of each known difference, and fail when one no longer
-                      differs. Without other seeds, only these.
-  --base <text>       Generate the seeds <text>-0, <text>-1, ... Default: the time.
-  --cases <n>         How many seeds to generate. Default: 30, or no limit with --minutes.
-  --minutes <n>       Start no new project after this time, and stop shrinking.
-  --npm <version>     npm version or dist-tag to install and test. Repeatable: the seeds take turns.
-                      Default: npm on PATH.
-  --npm-bin <dir>     Folder with the npm command to test. Repeatable, like --npm.
-  --bin <path>        npm-reflink binary. Default: target/release/npm-reflink.
-  --jobs <n>          Projects at a time, each with one npm process. Default: 2.
-  --out <dir>         results.json, and a folder per failure. Default: target/generated-parity.
-  --work-dir <dir>    New scratch directory on the filesystem to test. Deleted at the end.
-                      Default: a directory next to --out.
-  --no-shrink         Report failures as generated.
-  --control           Compare plain npm with plain npm. Every difference is the harness's fault.
+  --seed <seed>          Only the project of this seed. Repeatable.
+  --case <file>          Only the project in this file, such as the case.json of a failure.
+  --known                Also install the project of each known difference, and fail when one no longer
+                         differs. Without other seeds, only these.
+  --base <text>          Generate the seeds <text>-0, <text>-1, ... Default: the time.
+  --cases <n>            How many seeds to generate. Default: 30, or no limit with --minutes.
+  --minutes <n>          Start no new project after this time, and stop shrinking.
+  --npm <version>        npm version or dist-tag to install and test. Repeatable: the seeds take turns.
+                         Default: npm on PATH.
+  --npm-bin <dir>        Folder with the npm command to test. Repeatable, like --npm.
+  --bin <path>           npm-reflink binary. Default: target/release/npm-reflink.
+  --baseline-bin <path>  Baseline npm-reflink binary for differential triage. Replays differing seeds
+                         against this binary and classifies each into new-regression, pre-existing,
+                         npm-flake, or known. Exits 1 only on new-regression (or stopped known cases).
+  --jobs <n>             Projects at a time, each with one npm process. Default: 2.
+  --out <dir>            results.json, and a folder per failure. Default: target/generated-parity.
+  --work-dir <dir>       New scratch directory on the filesystem to test. Deleted at the end.
+                         Default: a directory next to --out.
+  --no-shrink            Report failures as generated.
+  --shrink-kind <kind>   Preserve only these difference kind(s) while shrinking. Repeatable or
+                         comma-separated (${SHRINK_KINDS.join(', ')}).
+  --assert-no-hardlinks  Run with NPM_REFLINK_HARDLINKS=0 and fail if node_modules retains hardlinked
+                         files (links > 1) on steps where plain npm exited 0.
+  --control              Compare plain npm with plain npm. Every difference is the harness's fault.
 
 Exits 1 when an install has a difference that isn't known, a known one stopped, or no project could be
-compared.`;
+compared. With --baseline-bin, exits 1 only on new-regression, a stopped known case, or 0 compared.`;
 
 const SHRINK_MINUTES = 6;
 
@@ -53,11 +61,14 @@ function options() {
       npm: { type: 'string', multiple: true, default: [] },
       'npm-bin': { type: 'string', multiple: true, default: [] },
       bin: { type: 'string', default: path.join(REPO_ROOT, 'target', 'release', 'npm-reflink') },
+      'baseline-bin': { type: 'string' },
       jobs: { type: 'string', default: '2' },
       out: { type: 'string', default: path.join(REPO_ROOT, 'target', 'generated-parity') },
       'work-dir': { type: 'string' },
       known: { type: 'boolean' },
       'no-shrink': { type: 'boolean' },
+      'shrink-kind': { type: 'string', multiple: true, default: [] },
+      'assert-no-hardlinks': { type: 'boolean' },
       control: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -74,6 +85,13 @@ function options() {
   if (!fs.existsSync(values.bin)) {
     throw new Error(`no npm-reflink binary at '${values.bin}'; build one or pass --bin`);
   }
+  if (values['baseline-bin'] !== undefined) {
+    if (values.control) throw new Error('--baseline-bin cannot be combined with --control');
+    if (!fs.existsSync(values['baseline-bin'])) {
+      throw new Error(`no baseline npm-reflink binary at '${values['baseline-bin']}'`);
+    }
+  }
+  values.shrinkKinds = parseShrinkKinds(values['shrink-kind']);
   return values;
 }
 
@@ -155,9 +173,14 @@ async function main() {
         HTTP_PROXY: 'http://127.0.0.1:1',
         HTTPS_PROXY: 'http://127.0.0.1:1',
         NO_PROXY: '127.0.0.1',
+        ...(values['assert-no-hardlinks'] ? { NPM_REFLINK_HARDLINKS: '0' } : {}),
       };
       const sandbox = new Sandbox({ workDir: path.join(workDir, `job-${id}`), bin: values.bin, env });
       await sandbox.prepare();
+      const baselineSandbox = values['baseline-bin']
+        ? new Sandbox({ workDir: path.join(workDir, `job-${id}-baseline`), bin: values['baseline-bin'], env })
+        : null;
+      if (baselineSandbox) await baselineSandbox.prepare();
       for (let next = queue.next(); !next.done && !broken && Date.now() < deadline; next = queue.next()) {
         const testCase = next.value;
         // A chosen project runs on every npm, a known one on those that have it. The others take turns.
@@ -166,37 +189,118 @@ async function main() {
         else if (!values.seed.includes(testCase.seed) && !values.case) chosen = [npms[index++ % npms.length]];
         for (const npm of chosen) {
           sandbox.useNpm(npm.binDir);
-          const runner = new CaseRunner({ sandbox, registry, npmVersion: npm.version, npmMajor: npm.major, control: values.control });
-          results.push(await check(runner, testCase, npm.version));
+          const runner = new CaseRunner({
+            sandbox,
+            registry,
+            npmVersion: npm.version,
+            npmMajor: npm.major,
+            control: values.control,
+            assertNoHardlinks: Boolean(values['assert-no-hardlinks']),
+          });
+          let baselineRunner = null;
+          if (baselineSandbox) {
+            baselineSandbox.useNpm(npm.binDir);
+            baselineRunner = new CaseRunner({
+              sandbox: baselineSandbox,
+              registry,
+              npmVersion: npm.version,
+              npmMajor: npm.major,
+              assertNoHardlinks: Boolean(values['assert-no-hardlinks']),
+            });
+          }
+          results.push(await check(runner, baselineRunner, testCase, npm.version));
         }
       }
     };
-    const check = async (runner, testCase, npm) => {
+    const recordFailure = async (runner, baselineRunner, entry, testCase, result, npm) => {
+      let small = testCase;
+      let finalResult = result;
+      if (!values['no-shrink']) {
+        const requiredSignatures = values.shrinkKinds.length === 0 ? (entry.triage?.newSignatures ?? []) : [];
+        const until = Math.min(deadline, Date.now() + SHRINK_MINUTES * 60_000);
+        const shrunk = await shrink(testCase, result, {
+          run: (c, o) => runner.run(c, o),
+          deadline: until,
+          shrinkKinds: values.shrinkKinds,
+          requiredSignatures,
+        });
+        if (shrunk.tries > 0) {
+          const again = await runner.run(shrunk.testCase);
+          const valid = await verifyShrunkRegression({
+            originalResult: result,
+            candidateCase: shrunk.testCase,
+            candidateResult: again,
+            headRunner: runner,
+            baselineRunner,
+            shrinkKinds: values.shrinkKinds,
+            requiredSignatures,
+            control: values.control,
+          });
+          if (valid) [small, finalResult] = [shrunk.testCase, again];
+        }
+      }
+      const last = finalResult.steps.at(-1);
+      entry.failure = {
+        signature: signatureOf(finalResult),
+        size: JSON.stringify(small).length,
+        description: describeCase(small),
+        path: last.path,
+        step: finalResult.steps.length,
+        differences: last.differences.slice(0, 12).map((d) => ({ ...d, text: d.text.slice(0, 400) })),
+        differenceCount: last.differences.length,
+      };
+      const [text] = failures([entry]);
+      writeFailure(out, `${testCase.seed}-npm-${npm}`, { original: testCase, small, result: finalResult, text });
+      console.log(`\n${text}\n`);
+    };
+    const check = async (runner, baselineRunner, testCase, npm) => {
       let result = await runner.run(testCase);
       const { status, reason } = result;
       const { seed, known, publicTarballs } = testCase;
-      const entry = { seed, npm, known, publicTarballs, status, reason, steps: result.steps };
-      if (status === 'different') {
-        let small = testCase;
-        if (!values['no-shrink']) {
-          const until = Math.min(deadline, Date.now() + SHRINK_MINUTES * 60_000);
-          const shrunk = await shrink(testCase, result, { run: (c, o) => runner.run(c, o), deadline: until });
-          const again = await runner.run(shrunk.testCase);
-          if (failsLike(result, again)) [small, result] = [shrunk.testCase, again];
+      const entry = {
+        seed,
+        npm,
+        known,
+        publicTarballs,
+        ...(values['assert-no-hardlinks'] ? { assertNoHardlinks: true } : {}),
+        status,
+        reason,
+        steps: result.steps,
+      };
+      const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
+      if (baselineRunner) {
+        const triage = await triageCase({
+          testCase,
+          headResult: result,
+          headRunner: runner,
+          baselineRunner,
+          control: values.control,
+        });
+        entry.triage = triage;
+        if (triage.verdict === 'new-regression') {
+          await recordFailure(runner, baselineRunner, entry, testCase, result, npm);
+        } else if (triage.verdict === 'stopped') {
+          entry.status = 'stopped';
+          entry.failure = {
+            stopped: known,
+            signature: [`${nameOf(known)} no longer differs`],
+            size: JSON.stringify(testCase).length,
+            description: describeCase(testCase),
+          };
+          console.log(`\n${failures([entry])[0]}\n`);
+        } else if (triage.verdict === 'pre-existing') {
+          console.log(`${seed}, npm ${npm}: pre-existing (step ${triage.step}: ${triage.signature.join('; ')}) [${paths}]`);
+        } else if (triage.verdict === 'npm-flake') {
+          entry.status = 'identical';
+          console.log(`${seed}, npm ${npm}: npm-flake (${triage.detail}) [${paths}]`);
+        } else if (triage.verdict === 'known') {
+          console.log(`${seed}, npm ${npm}: identical (known: ${triage.known.map(nameOf).join(', ')}) [${paths}]`);
+        } else {
+          const why = reason ? ` (${reason})` : '';
+          console.log(`${seed}, npm ${npm}: ${entry.status}${why} [${paths}]`);
         }
-        const last = result.steps.at(-1);
-        entry.failure = {
-          signature: signatureOf(result),
-          size: JSON.stringify(small).length,
-          description: describeCase(small),
-          path: last.path,
-          step: result.steps.length,
-          differences: last.differences.slice(0, 12).map((d) => ({ ...d, text: d.text.slice(0, 400) })),
-          differenceCount: last.differences.length,
-        };
-        const [text] = failures([entry]);
-        writeFailure(out, `${testCase.seed}-npm-${npm}`, { original: testCase, small, result, text });
-        console.log(`\n${text}\n`);
+      } else if (status === 'different') {
+        await recordFailure(runner, null, entry, testCase, result, npm);
       } else {
         const names = [...new Set(entry.steps.flatMap((step) => step.known))];
         if (hasStopped(testCase, result) && !values.control) {
@@ -209,7 +313,6 @@ async function main() {
           };
           console.log(`\n${failures([entry])[0]}\n`);
         }
-        const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
         const why = reason ? ` (${reason})` : '';
         console.log(`${seed}, npm ${npm}: ${entry.status}${why} [${paths}] ${names.map(nameOf).join(', ')}`);
       }
@@ -228,12 +331,15 @@ async function main() {
     await setup.remove('.');
   }
   if (broken) throw broken;
+  const isDifferential = Boolean(values['baseline-bin']);
   fs.writeFileSync(path.join(out, 'results.json'), `${JSON.stringify(results)}\n`);
-  const summary = renderSummary(results);
+  if (isDifferential) {
+    fs.writeFileSync(path.join(out, 'triage.json'), `${JSON.stringify(summarizeTriage(results), null, 2)}\n`);
+  }
+  const summary = renderSummary(results, { differential: isDifferential });
   fs.writeFileSync(path.join(out, 'summary.md'), summary);
   console.log(`\n${summary}`);
-  const compared = results.filter(({ status }) => status !== 'skipped');
-  return compared.length === 0 || compared.some(({ failure }) => failure) ? 1 : 0;
+  return exitCodeFor(results, { differential: isDifferential });
 }
 
 process.exitCode = await main();

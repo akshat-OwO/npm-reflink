@@ -1,6 +1,9 @@
 use super::*;
 
 pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, MaintenanceError> {
+    if !opts.dry_run {
+        store.ensure_sandbox_write_allowed().map_err(Box::new)?;
+    }
     let evict_guard = if opts.dry_run {
         None
     } else {

@@ -28,6 +28,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 npm-reflink-testing.workspace = true
+proptest.workspace = true
+stateright.workspace = true
 
 [lints]
 workspace = true

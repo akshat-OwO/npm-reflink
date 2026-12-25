@@ -20,10 +20,11 @@ pub enum Rule {
     NoDocAttr,
     HookManifest,
     HookHeader,
+    SilentErrorDrop,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 11] = [
+    pub const ALL: [Rule; 12] = [
         Rule::MaxLines,
         Rule::JsLineWidth,
         Rule::NoComments,
@@ -35,6 +36,7 @@ impl Rule {
         Rule::NoDocAttr,
         Rule::HookManifest,
         Rule::HookHeader,
+        Rule::SilentErrorDrop,
     ];
 
     pub fn id(self) -> &'static str {
@@ -50,6 +52,7 @@ impl Rule {
             Rule::NoDocAttr => "L9",
             Rule::HookManifest => "L10",
             Rule::HookHeader => "L11",
+            Rule::SilentErrorDrop => "L12",
         }
     }
 
@@ -66,6 +69,7 @@ impl Rule {
             Rule::NoDocAttr => "no-doc-attr",
             Rule::HookManifest => "hook-manifest",
             Rule::HookHeader => "hook-header",
+            Rule::SilentErrorDrop => "silent-error-drop",
         }
     }
 }

@@ -101,10 +101,29 @@ A full test run leaves the temp directory as it found it, also when tests fail.
 - **Wait for a worker that outlives npm.** The worker writes Packument Indexes after npm exits, and would create a deleted store again. With `NPM_REFLINK_DEBUG=1` it inherits npm's stderr, so `Command::output()` returns only when it has exited. Without debug, wait for the index files before the test ends.
 - **Give a Node script its own `TMPDIR`.** If the script calls `mkdtemp` in `os.tmpdir()`, start it with `TMPDIR` set to a `TempDir`, so its folders go even when it throws.
 - **npm's compile cache is in `target/`.** npm writes compiled JavaScript to the temp directory unless `NODE_COMPILE_CACHE` is set. `.cargo/config.toml` sets it for `cargo test`, unless you set it yourself.
+- **Real-`$HOME` test sandbox guard.** `.cargo/config.toml` sets `NPM_REFLINK_TEST_SANDBOX=1` for `cargo test`. In debug/test builds (`cfg(debug_assertions)`), `hook`, `admin` (`enable`, `disable`, `gc`, `verify`), `store`, `git_cache` and `packument_index` write paths refuse targets that resolve directly under the OS user's real home (including `~/.npm-reflink`, relocated store symlinks and shell profiles) before touching disk, while allowing temporary `HOME` and store directories (including nested runner temp dirs). Compiled out of release builds (zero overhead).
+- **Safe scratch cleanup.** Use `scripts/clean-scratch.sh <path>...` (supports `--dry-run`) to delete scratch folders containing read-only `0555`/`0444` Store Entries. It restores directory write bits without changing modes on hardlinked files or following symlinks, and refuses dangerous paths (`/`, `$HOME`, `$HOME/.npm-reflink`, top-level system dirs, repo root).
 
 - **Keep the `TempDir` alive.** In `Store::new(TempDir::new().unwrap().path())` the folder is deleted at the end of the statement, and the code under test creates it again. Bind the `TempDir` to a variable first.
 
 CI runs the suite with `TMPDIR` set to an empty folder and fails if anything is left in it. To check a change yourself, do the same and list the folder afterwards.
+
+## Local PR verification
+
+Use `scripts/verify-pr.sh` as one command before pushing a pull request:
+
+```bash
+scripts/verify-pr.sh --quick                     # Rust gate + tests under symlinked TMPDIR
+scripts/verify-pr.sh                             # + Linux /dev/shm non-CoW check + HARDLINKS=0
+scripts/verify-pr.sh --full                      # + npm 10,11,latest + parity.sh (--profile e2e)
+scripts/verify-pr.sh --npm 10,latest --test foo  # targeted filter across specific npm majors
+scripts/verify-pr.sh --clean-prefixes            # delete shared npm prefix cache
+```
+
+- **Shared locked npm prefix cache:** `--npm` provisions and reuses prefixes under `${NPM_REFLINK_NPM_CACHE:-$HOME/.cache/npm-reflink-dev/npm}` with atomic lock directories so concurrent threads never clobber each other.
+- **Symlinked `TMPDIR`:** sets `TMPDIR` through a symlink (`link-tmp -> real-tmp`) on both Linux and macOS to catch `/var/folders -> /private/var` canonicalization bugs locally, and fails if any test leaks files into it.
+- **Non-CoW and private-file checks:** on Linux with a writable non-CoW `/dev/shm`, runs `npm-reflink-fs` (`NPM_REFLINK_TEST_EXPECT=hardlink`) and `fast_path_cli` on `tmpfs` to emulate ext4; also exercises `NPM_REFLINK_HARDLINKS=0` with `NPM_REFLINK_TEST_SANDBOX=1`.
+- **Fast e2e builds (`[profile.e2e]`):** `cargo build --profile e2e -p npm-reflink-cli` builds `target/e2e/npm-reflink` with release optimizations (`lto = false`, `codegen-units = 16`, `debug = 0`, `strip = false`) so local parity runs stay fast without changing `[profile.release]`.
 
 ## Testing against real npm
 
@@ -160,6 +179,9 @@ node scripts/generated-parity/run.mjs --npm 11 --seed 1797940000-12    # one pro
 node scripts/generated-parity/run.mjs --case case.json                 # a shrunk project
 node scripts/generated-parity/run.mjs --npm 10 --npm 11 --npm latest --minutes 10
 node scripts/generated-parity/run.mjs --npm 10 --npm 11 --npm latest --known   # only the known differences
+node scripts/generated-parity/run.mjs --baseline-bin /path/to/main-bin --cases 30  # differential triage
+node scripts/generated-parity/run.mjs --seed 1797940000-12 --shrink-kind mode      # shrink a specific diff kind
+node scripts/generated-parity/run.mjs --assert-no-hardlinks --cases 30             # verify NPM_REFLINK_HARDLINKS=0
 ```
 
 - **The seed is the project.** `generate.mjs` uses only the seed, so a seed gives the same project on every machine until someone changes the generator. `case.json` in the results keeps working after that.
@@ -167,7 +189,9 @@ node scripts/generated-parity/run.mjs --npm 10 --npm 11 --npm latest --known   #
 - **Steps.** Plain npm writes the first lockfile. Then come `npm ci` with an empty cache and Package Store, and edits followed by `npm install` or `npm ci` on the same checkout. The comparison stops at the first step that differs, because the projects are no longer the same after it.
 - **The rules are the nightly run's.** `compare.mjs`, `sandbox.mjs` and `compare-trees.cjs` decide what is a difference and what is noise, and stop the run when the harness changes a stored file.
 - **npm 10 repeats more often for nested bundles.** When a tarball bundles a package that has a bundle of its own, npm 10 doesn't always install the same packages. In one such project, a package was there after 3 of 40 plain installs. Before the harness reports a difference in such a project, plain npm runs up to 30 more times, and what differs in any of them is noise.
-- **Failures shrink.** The report has a smaller project whose differences are all of kinds the generated one also had. Two bugs in one project can shrink to either one, so run the seed again after a fix.
+- **Failures shrink.** The report has a smaller project whose differences are all of kinds the generated one also had. Two bugs in one project can shrink to either one, so run the seed again after a fix. Pass `--shrink-kind <kind>` (repeatable or comma-separated: `tree`, `mode`, `lockfile`, `package-lock`, `hidden-lockfile`, `bin`, `bin-links`, `node_modules`, `project-files`, `exit`, `output`, `stdout`, `stderr`, `hook`, `hardlinks`) to lock the shrinker onto specific difference kind(s) so shrinking never collapses onto an unrelated warning or output difference.
+- **Differential baseline triage.** Pass `--baseline-bin <path>` (for example a release binary built from `main`) to replay every differing seed against the baseline binary and verify plain-npm stability. Each differing seed is classified as `new-regression`, `pre-existing`, `npm-flake`, or `known`, written to `triage.json` alongside `results.json` and summarized in a Markdown table. In differential mode, the script exits non-zero only on `new-regression`, a stopped `--known` case, or zero compared projects.
+- **No-hardlinks check.** Pass `--assert-no-hardlinks` to run with `NPM_REFLINK_HARDLINKS=0` and fail if `node_modules` retains hardlinked files (`links > 1`). The check runs only on steps where plain npm exited 0, so npm-rejected installs that leave `node_modules` untouched produce no false positives.
 - **Known differences.** A run fails only on new ones. `known-issues.mjs` has a narrow rule for each known one: an open issue, or a difference listed under "Small differences from npm" in `docs/platforms.md` or too small to list. `known-cases.mjs` has the smallest project that shows it. The nightly run installs those too, and fails when one no longer differs, so the list can't go stale. Cases marked `timing` don't always differ, so they never fail it. Delete the rule and the case in the pull request that fixes the difference.
 - **Fast-Path share.** The summary shows it by npm version and step, and says which fallback reasons `docs/platforms.md` covers. If the share drops, the run proves less. A reason the docs don't cover breaks "Warm means Fast-Path" or needs a line there.
 - **Check the harness with `--control`.** It runs plain npm on both sides, so every difference it reports is the harness's fault.

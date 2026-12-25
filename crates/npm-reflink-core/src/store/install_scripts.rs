@@ -138,6 +138,7 @@ impl Store {
     }
 
     pub fn record_install_scripts(&self, records: &[(Integrity, bool)]) -> io::Result<()> {
+        ensure_sandbox_store_io(&self.root)?;
         if records.is_empty() || !is_real_dir(&self.root.join(STORE_VERSION_DIR)) {
             return Ok(());
         }
@@ -157,6 +158,7 @@ impl Store {
     }
 
     pub fn retain_install_scripts(&self, present: &BTreeSet<Integrity>) -> io::Result<()> {
+        ensure_sandbox_store_io(&self.root)?;
         let path = self.install_script_record_path();
         let bytes = match read_record_file(&path, u64::MAX) {
             Ok(bytes) => bytes.unwrap_or_default(),

@@ -97,3 +97,43 @@ fn disable_deletes_only_profiles_enable_created_and_never_symlinks() {
     assert!(fs::symlink_metadata(&fish).unwrap().is_symlink());
     assert!(!dotfiles.join("new.fish").exists());
 }
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn profile_writes_refuse_real_home_and_real_zdotdir_under_test_sandbox() {
+    use std::collections::BTreeMap;
+
+    use npm_reflink_core::store::{real_user_home, test_sandbox_active};
+    use npm_reflink_testing::TempDir;
+
+    assert!(test_sandbox_active());
+    let Some(real_home) = real_user_home() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+
+    let real_env = AdminEnv::for_test(BTreeMap::new(), &real_home, tmp.path(), false);
+    assert!(matches!(
+        enable(&real_env, &[Shell::Zsh], false, None),
+        Err(AdminError::SandboxRefused { .. })
+    ));
+    assert!(matches!(
+        disable(&real_env),
+        Err(AdminError::SandboxRefused { .. })
+    ));
+    assert!(enable(&real_env, &[Shell::Zsh], true, None).is_ok());
+
+    let zdot_vars = BTreeMap::from([(
+        "ZDOTDIR".to_owned(),
+        real_home.to_string_lossy().into_owned(),
+    )]);
+    let leaked_zdot = AdminEnv::for_test(zdot_vars, tmp.path(), tmp.path(), false);
+    assert!(matches!(
+        enable(&leaked_zdot, &[Shell::Zsh], false, None),
+        Err(AdminError::SandboxRefused { .. })
+    ));
+    assert!(matches!(
+        disable(&leaked_zdot),
+        Err(AdminError::SandboxRefused { .. })
+    ));
+}

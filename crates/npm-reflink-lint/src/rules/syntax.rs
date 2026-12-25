@@ -48,6 +48,7 @@ pub(super) fn check(ctx: &FileCtx<'_>, out: &mut Vec<Violation>) {
     for attr in attrs::attributes(ctx.src, &code) {
         attribute(ctx, &code, attr, out);
     }
+    super::silent_drop::check(ctx, &code, out);
 }
 
 fn attribute(ctx: &FileCtx<'_>, code: &[Token], attr: Attr, out: &mut Vec<Violation>) {
