@@ -127,9 +127,13 @@ pub(crate) fn spawn_entry_check(
 }
 
 pub(crate) fn start_unattended_checks(store: &Store) {
-    if store.has_unattended_checks()
-        && let Ok(mut cmd) = detached_command("check-entries", store.root())
-    {
+    if store.has_unattended_checks() {
+        start_checks(store);
+    }
+}
+
+pub(crate) fn start_checks(store: &Store) {
+    if let Ok(mut cmd) = detached_command("check-entries", store.root()) {
         npm_reflink_fs::keep_open_files_from_children();
         let _ = cmd.spawn();
     }

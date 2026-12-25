@@ -375,7 +375,7 @@ fn a_command_that_held_the_check_lock_starts_the_checks_installs_left_to_it() {
     let lists = store.join("v2/pending-checks");
     let lock = fs::File::create(store.join("v2/check.lock")).unwrap();
 
-    for command in ["gc"] {
+    for command in ["gc", "verify"] {
         lock.lock().unwrap();
         let project = sandbox.project();
         let out = started_by_sh(&sandbox.fast_path(&project, &[]), "\"$@\"; exit $?")
@@ -389,6 +389,8 @@ fn a_command_that_held_the_check_lock_starts_the_checks_installs_left_to_it() {
         let out = Command::new(bin_path())
             .arg(command)
             .env("HOME", sandbox.scratch.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("npm_config_cache", sandbox.cache.path())
             .env("NPM_REFLINK_DIR", store)
             .env(ENTRY_CHECK_IDLE_ENV, "1")
             .output()
