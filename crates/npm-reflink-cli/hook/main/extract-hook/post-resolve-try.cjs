@@ -127,7 +127,6 @@ async function tryPostResolve(x, r, arb, options) {
       return why_(`lockfile: ${err && err.message}`);
     }
     const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
-    const lockText = `${lockJson}\0${JSON.stringify(facts)}`;
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
       try {
@@ -153,7 +152,7 @@ async function tryPostResolve(x, r, arb, options) {
       }
     }
     return {
-      lockText,
+      facts,
       lockJson,
       saveFormat,
       audit,
@@ -176,7 +175,7 @@ async function tryPostResolve(x, r, arb, options) {
     return decline(prepared.why);
   }
   const {
-    lockText,
+    facts,
     lockJson,
     saveFormat,
     AuditReport,
@@ -194,8 +193,11 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
-  const git = installsGit ? postResolveGitSession(x, arb) : null;
-  const answer = await runPostResolve(x, r, lockText, pending, git);
+  const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
+  const git = installsGit && !foretold ? postResolveGitSession(x, arb) : null;
+  const answer = foretold
+    ? { result: foretold }
+    : await runPostResolve(x, r, `${lockJson}\0${JSON.stringify(facts)}`, pending, git);
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +

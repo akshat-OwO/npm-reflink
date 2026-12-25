@@ -33,7 +33,7 @@ impl OptionalSetRule {
         }
     }
 
-    pub(super) fn skips_while_unpacking(self) -> bool {
+    pub(crate) fn skips_while_unpacking(self) -> bool {
         self == Self::RequiredEdges
     }
 }

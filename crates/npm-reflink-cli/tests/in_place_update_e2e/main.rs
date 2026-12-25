@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{self, BufReader, Read as _},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Output},
+    process::{Child, ChildStdout, Command, Output},
     time::{Duration, SystemTime},
 };
 
@@ -22,6 +22,8 @@ use updates::*;
 
 use crate::common::*;
 
+#[cfg(test)]
+mod foretold;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]

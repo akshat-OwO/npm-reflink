@@ -20,11 +20,15 @@ build-cache/extract-hook-build.cjs
 npm-patches/isolated-reifier.cjs
 npm-patches/js-source.cjs
 npm-patches/compile-cache.cjs
+npm-patches/module-search.cjs
+npm-patches/load-when-used.cjs
+cli/added-packages.cjs
 npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
 post-resolve/bundled-entries.cjs
 post-resolve/skipped-packages.cjs
 post-resolve/skipped-bundlers.cjs
+post-resolve/foretold.cjs
 hidden-lockfile/load-check.cjs
 extract-hook/interrupt-undo.cjs
 resolution-prefetch/locked-set.cjs

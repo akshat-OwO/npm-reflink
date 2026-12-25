@@ -11,9 +11,10 @@ const HEADER: &str =
 const ORDER: &str = "hook/main.order";
 const FRAGMENTS: &str = "hook/main";
 const OUT_NAME: &str = "hook.bundle.cjs";
-const PLACEHOLDERS: [&str; 5] = [
+const PLACEHOLDERS: [&str; 6] = [
     "'__NPM_REFLINK_VERSION__'",
     "'__NPM_REFLINK_BIN__'",
+    "'__NPM_REFLINK_BIN_SIZE__'",
     "'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'",
     "'__NPM_REFLINK_MINIMUM_NPM_VERSION__'",
     "__NPM_REFLINK_VERSION_COMMENT__",
@@ -64,7 +65,22 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         }
     }
     check_functions(&out)?;
-    Ok(out)
+    Ok(escape_non_ascii(&out))
+}
+
+fn escape_non_ascii(bundle: &str) -> String {
+    let mut out = String::with_capacity(bundle.len());
+    let mut units = [0; 2];
+    for c in bundle.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut units) {
+            out.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    out
 }
 
 fn check_entry(entry: &str) -> BuildResult<()> {

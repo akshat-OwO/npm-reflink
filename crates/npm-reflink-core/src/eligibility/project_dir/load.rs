@@ -24,7 +24,9 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         argv: Vec::new(),
         integrity_lookup: LookupStats::default(),
         resolvable: false,
+        if_resolved_unchanged: None,
         unresolvable_because: None,
+        rules_out_linked: false,
     };
 
     let (command, args) = match command_and_args(sink, explicit_command, raw_npm_argv, runtime) {
@@ -36,6 +38,12 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         return ineligible(IneligibleReason::UnknownNpmRuntime);
     };
     let config = NpmConfig::load(cwd, env, home, runtime, platform);
+    let rules_out_linked =
+        !config.sets_linked_strategy() && !args.args.iter().any(|arg| arg.contains("linked"));
+    let ineligible = |reason: IneligibleReason| EvaluatedDir {
+        rules_out_linked,
+        ..ineligible(reason)
+    };
     if let Some(npm) = npm_support::blocked_npm_version(config.npm_version.as_deref(), env)
         && let Err(stop) = sink.report(npm.into())
     {
@@ -207,6 +215,34 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         }
         Err(reason) => Eligibility::Ineligible(reason),
     };
+    let evaluate_as_resolved = |lookup: &mut LocalLookup, is_final_tree: bool| {
+        let mut again = CliArgv {
+            args: &argv_refs,
+            command_at: args.command_at,
+            nopt: args.nopt,
+            normalized: None,
+        };
+        evaluate_inner(
+            &command,
+            &mut again,
+            &config,
+            &config.platform,
+            &lockfile,
+            Some(&lock_raw),
+            dirs.resolved_key_orders.as_deref(),
+            &manifests,
+            Some(cwd),
+            &mut FirstReason,
+            lookup,
+            true,
+            KnownPackages {
+                is_final_tree,
+                ..KnownPackages::default()
+            },
+        )
+        .ok()
+        .map(Box::new)
+    };
     let mut resolvable = resolved.is_none()
         && InstallCommand::parse(&command) == Some(InstallCommand::Install)
         && matches!(
@@ -227,28 +263,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             )
         )
     {
-        let mut recheck = CliArgv {
-            args: &argv_refs,
-            command_at: args.command_at,
-            nopt: args.nopt,
-            normalized: None,
-        };
-        resolvable = evaluate_inner(
-            &command,
-            &mut recheck,
-            &config,
-            &config.platform,
-            &lockfile,
-            Some(&lock_raw),
-            dirs.resolved_key_orders.as_deref(),
-            &manifests,
-            Some(cwd),
-            &mut FirstReason,
-            &mut lookup,
-            true,
-            KnownPackages::default(),
-        )
-        .is_ok();
+        resolvable = evaluate_as_resolved(&mut lookup, false).is_some();
     }
     let mut unresolvable_because = None;
     if resolvable
@@ -258,6 +273,14 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         resolvable = false;
         unresolvable_because = Some(why);
     }
+    let if_resolved_unchanged = (resolvable
+        && rules_out_linked
+        && InstallCommand::parse(&command) == Some(InstallCommand::Install)
+        && cwd
+            .join(crate::hidden_lockfile::HIDDEN_LOCKFILE_REL)
+            .is_file())
+    .then(|| evaluate_as_resolved(&mut lookup, true))
+    .flatten();
     let argv = cli.normalized.take().unwrap_or(args.args);
     EvaluatedDir {
         decision,
@@ -267,6 +290,8 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         argv,
         integrity_lookup: lookup.stats,
         resolvable,
+        if_resolved_unchanged,
         unresolvable_because,
+        rules_out_linked,
     }
 }

@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 
 use crate::{
@@ -12,6 +12,9 @@ use crate::{
         HIDDEN_LOCKFILE_FORMAT_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         in_place::CreatedDirs,
         materializer::PackageMaterializer,
+        noop_save::{
+            HiddenLockfileSave, hidden_lockfile_is_older, hidden_lockfile_save, missing_dirs,
+        },
         options::{FastPathOptions, PhaseTimings, debug_log},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, lock_error_fallback},
         publish::{begin_publication, replace_hidden_lockfile},
@@ -26,9 +29,8 @@ use crate::{
         store_access::{set_file_modified, touch_file_now},
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenEntries, HiddenLockfileRewrite, NoopTree,
-        en_locale_cmp, format_hidden_lockfile_with_mode, hidden_lockfile_needs_format,
-        keep_listed_skips, noop_tree_state, rewrite_hidden_lockfile_format,
+        HIDDEN_LOCKFILE_REL, HiddenLockfileRewrite, NoopTree, en_locale_cmp,
+        hidden_lockfile_needs_format, noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -293,56 +295,6 @@ fn create_missing_dirs(cwd: &Path, dirs: &[PathBuf], umask: Umask) -> Result<(),
     touch_file_now(&cwd.join(HIDDEN_LOCKFILE_REL))
 }
 
-enum HiddenLockfileSave {
-    Keep,
-    MarkRead(SystemTime),
-    Write(String),
-}
-
-fn hidden_lockfile_save(
-    cwd: &Path,
-    lockfile_raw: &str,
-    plan: &Plan,
-    manifests: &ProjectManifests<'_>,
-    tree: NoopTree,
-    post_resolve: bool,
-) -> Result<HiddenLockfileSave, FastPathError> {
-    let unchanged = tree
-        .reread_at
-        .map_or(HiddenLockfileSave::Keep, HiddenLockfileSave::MarkRead);
-    let text_current = !tree.skip_entries.change()
-        && (!plan.has_unnormalized_bins || plan.nodes.is_empty())
-        && plan.top_entries.is_empty()
-        && match tree.entries {
-            HiddenEntries::Current => plan.recomputed.keeps_hidden_lockfile(post_resolve),
-            HiddenEntries::Stale => false,
-        }
-        && !hidden_lockfile_needs_format(cwd, plan, manifests)?;
-    if text_current {
-        return Ok(unchanged);
-    }
-    let expected = format_hidden_lockfile_with_mode(
-        lockfile_raw,
-        plan,
-        manifests,
-        HiddenBinMode::PreserveRaw,
-    )?;
-    let current = fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).ok();
-    let saved = (current.as_deref().unwrap_or_default(), lockfile_raw);
-    let expected = keep_listed_skips(expected, saved, tree.skip_entries, plan, manifests)?;
-    Ok(if current.as_deref() == Some(expected.as_str()) {
-        unchanged
-    } else {
-        HiddenLockfileSave::Write(expected)
-    })
-}
-
-fn hidden_lockfile_is_older(cwd: &Path, than: SystemTime) -> bool {
-    fs::metadata(cwd.join(HIDDEN_LOCKFILE_REL))
-        .and_then(|meta| meta.modified())
-        .is_ok_and(|mtime| mtime < than)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoopLock {
     Acquire,
@@ -367,13 +319,7 @@ pub(crate) fn publish_noop(
     let umask = materializer.umask();
     res.added = tree.counted_as_added;
     res.changed = tree.counted_as_changed;
-    let missing_dirs: Vec<PathBuf> = plan
-        .skipped_parent_dirs
-        .iter()
-        .chain(&tree.bin_dirs)
-        .map(|dir| cwd.join(dir))
-        .filter(|dir| fs::symlink_metadata(dir).is_err())
-        .collect();
+    let missing_dirs = missing_dirs(cwd, plan, &tree);
     let save = hidden_lockfile_save(
         cwd,
         lockfile_raw,
@@ -395,12 +341,10 @@ pub(crate) fn publish_noop(
         None
     };
 
-    let saves = match &save {
-        HiddenLockfileSave::Keep => false,
-        HiddenLockfileSave::MarkRead(read_at) => hidden_lockfile_is_older(cwd, *read_at),
-        HiddenLockfileSave::Write(_) => true,
-    };
-    if saves || res.bin_phases.iter().any(|phase| phase.before == 0) || !missing_dirs.is_empty() {
+    if !save.writes_nothing(cwd)
+        || res.bin_phases.iter().any(|phase| phase.before == 0)
+        || !missing_dirs.is_empty()
+    {
         begin_publication(cwd)?;
     }
 

@@ -15,7 +15,7 @@ Ingestion now writes an Entry Record for each Store Entry. After an install, the
 - **Order.** The record is written before the entry is renamed into place. An entry with no record comes from an older build, or its record was lost, for example because the disk was full. Both are treated the same. A filed record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
 - **Two saves at once.** Both write a record, but only one entry stays, and the record must be that one's. Otherwise its mtimes differ from the files, and a build, which has no tarball to compare with, counts as damaged. A build's record and rename therefore happen under a lock on its shard folder. The second save finds the first one's entry there and writes nothing. If the process dies, the system releases the lock, and the next save replaces the record. A save waits for the lock at most 2 seconds. If it's still taken then and no entry is there, the build isn't saved: the install goes on, and a later one saves it. On a filesystem without locks, saves go on without one. Entries from a tarball take no lock, because an install saves many of them. The check sorts them out when it files the records: a filed record whose mtimes match the entry isn't replaced.
 
-Work that needs to know what an entry must contain builds on this: distrusting entries that were never synced before a reboot ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which can report the two provenances and missing records apart.
+Work that needs to know what an entry must contain builds on this: distrusting entries that were never synced before a reboot ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which reports the two provenances and missing records apart ([below](#npm-reflink-verify)).
 
 ## Where records are written
 
@@ -184,6 +184,16 @@ A store of 479 packages, deleted at evenly spread moments of a check. "Records i
 **A small window is left.** `rm` can list a folder just after the check looked for signs and just before it writes there. Both failures with the fix are of this kind, each on a shard folder of the records. Closing it would take a lock that `rm` doesn't know about. `rm` then fails once, and a second `rm` succeeds, because the check has ended. The user docs say so, and the scripts here that delete a store retry.
 
 `gc` is safe: it deletes only entries it has renamed, and a check adds nothing to those. `disable` doesn't touch the store, and `reap-trash` deletes only from `v2/trash`, where a check writes nothing.
+
+## `npm-reflink verify`
+
+The Entry Check covers what installs used and trusts unchanged times. `verify` covers the whole store and reads every file ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)).
+
+- **It checks without a lock,** and pauses while an install holds the Store Lock or used the store within the last second. With the lock held for the whole run, an install that starts meanwhile would wait until every package is read. An entry can be replaced while `verify` reads it, so it reports a finding only if the folder is still the same, and otherwise looks again.
+- **A repair takes the Store Lock as `gc` does,** for one entry at a time and only to rename folders. It unpacks the fresh copy and looks for saved builds before, and deletes what it set aside after. Under the lock it lists the entries again. If one was saved meanwhile, it unlocks and looks at that one too, because an install could have built it from the damaged entry. If a saved build can't be moved away, the damaged entry stays as it is, so that a later repair still finds it.
+- **It doesn't need `v2/check.lock`.** The Entry Check's process holds it for a minute after an install. Records that aren't filed yet are read from `v2/new-records`.
+- **It saves the hashes of an entry that matched its tarball only if `v2/sync/confirmed` lists the entry.** After a power loss, an install compares an unconfirmed entry that has hashes, and unpacks one that has none ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)). Saving hashes for it could slow that install down.
+- **A replaced entry is announced and synced like a new one.** Otherwise the next boot would trust it although it may never have reached the disk.
 
 ## Entries from older builds
 

@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         Some(Command::Enable(args)) => admin::run_enable(args),
         Some(Command::Disable(args)) => admin::run_disable(args),
         Some(Command::Status(args)) => admin::run_status(args),
+        Some(Command::Verify(args)) => admin::run_verify(args),
         Some(Command::Gc(args)) => admin::run_gc(args),
         Some(Command::Doctor(args)) => admin::run_doctor(args),
         Some(Command::Hook(args)) => run_hook_cmd(args),
