@@ -26,7 +26,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct Hook {
-    placeholders: [(&'static str, String); 5],
+    placeholders: [(&'static str, String); 6],
     main_file_name: String,
     loader: String,
 }
@@ -34,6 +34,9 @@ struct Hook {
 impl Hook {
     fn new(recorded_bin: Option<&Path>) -> io::Result<Self> {
         let bin = recorded_bin.and_then(|p| p.to_str()).unwrap_or("");
+        let bin_size = recorded_bin
+            .and_then(|bin| fs::metadata(bin).ok())
+            .map_or(0, |bin| bin.len());
         let placeholders = [
             ("__NPM_REFLINK_VERSION_COMMENT__", HOOK_VERSION.to_owned()),
             (
@@ -41,6 +44,7 @@ impl Hook {
                 serde_json::to_string(HOOK_VERSION)?,
             ),
             ("'__NPM_REFLINK_BIN__'", serde_json::to_string(bin)?),
+            ("'__NPM_REFLINK_BIN_SIZE__'", bin_size.to_string()),
             (
                 "'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'",
                 serde_json::to_string(&SUPPORTED_NPM_MAJORS)?,

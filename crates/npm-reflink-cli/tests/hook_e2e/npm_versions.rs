@@ -207,7 +207,7 @@ process.exit(0);
 }
 
 #[test]
-fn npm_modules_the_hook_loads_use_the_compile_cache_npm_filled() {
+fn npm_modules_the_hook_loads_go_through_npms_compile_cache() {
     const PACOTE: &str = r"
 globalThis.atHookLoad = require('node:module').getCompileCacheDir?.() ?? null;
 ";
@@ -252,19 +252,15 @@ try {
     let own = own.to_str().unwrap();
     let with_folder = NPM_TURNS_IT_ON.replace("Cache()", "Cache('elsewhere')");
     let commented_out = "// enableCompileCache()\n/* enableCompileCache() */\n";
+    let always = [true; 4];
     let never = [false; 4];
     for (index, (case, lib_cli, env, used)) in [
-        (
-            "npm turns it on",
-            NPM_TURNS_IT_ON,
-            None,
-            [false, false, true, false],
-        ),
+        ("npm turns it on", NPM_TURNS_IT_ON, None, always),
         (
             "the user names a folder",
             NPM_TURNS_IT_ON,
             Some(("NODE_COMPILE_CACHE", own)),
-            [true; 4],
+            always,
         ),
         (
             "the user turns it off",

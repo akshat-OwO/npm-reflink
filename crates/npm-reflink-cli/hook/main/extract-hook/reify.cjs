@@ -6,6 +6,7 @@ function patchArboristReify(x) {
     arboristLib,
     postResolve,
     isolateTreeOnce,
+    treeNeedsNoIsolation,
     extractedIntegrity,
   } = x;
   const r = {};
@@ -102,6 +103,12 @@ function patchArboristReify(x) {
   r.readReifySource = readReifySource;
 
   const wrappedReify = async function npmReflinkReify(options = {}) {
+    extractedIntegrity.clear();
+    const installed = await tryPostResolve(x, r, this, options);
+    if (installed) {
+      treeNeedsNoIsolation(this.path);
+      return installed;
+    }
     try {
       const opts = { ...this.options, ...options };
       const prefix = path.resolve((typeof this.path === 'string' && this.path) || process.cwd());
@@ -111,11 +118,6 @@ function patchArboristReify(x) {
       }
     } catch (err) {
       debugLog(`isolate-tree before reify failed: ${err && err.message}`);
-    }
-    extractedIntegrity.clear();
-    const installed = await tryPostResolve(x, r, this, options);
-    if (installed) {
-      return installed;
     }
     let skippedLinkedActual = false;
     if (

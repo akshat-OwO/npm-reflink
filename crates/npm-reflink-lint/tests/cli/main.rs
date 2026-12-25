@@ -66,7 +66,7 @@ fn pre_bundle_hook_layout_is_reported_without_crashing() {
         .collect();
     assert_eq!(
         rules,
-        ["L3", "L10", "L10", "L11", "L11", "L11", "L11"],
+        ["L3", "L10", "L10", "L11", "L11", "L11", "L11", "L11"],
         "{out}"
     );
     let (code, out, _) = ws.run(&ws.root, &["crates/npm-reflink-cli/src"]);

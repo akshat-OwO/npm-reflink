@@ -12,9 +12,10 @@ const HEADER: &str =
 const ORDER: &str = "hook/main.order";
 const FRAGMENTS: &str = "hook/main";
 const OUT_NAME: &str = "hook.bundle.cjs";
-const PLACEHOLDERS: [&str; 5] = [
+const PLACEHOLDERS: [&str; 6] = [
     "'__NPM_REFLINK_VERSION__'",
     "'__NPM_REFLINK_BIN__'",
+    "'__NPM_REFLINK_BIN_SIZE__'",
     "'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'",
     "'__NPM_REFLINK_MINIMUM_NPM_VERSION__'",
     "__NPM_REFLINK_VERSION_COMMENT__",

@@ -22,6 +22,7 @@ use crate::{
         prefetch::PrefetchRequest,
         preflight::all_reasons_skipping,
         publish::rollback::PublishedTree,
+        run::IfUnchanged,
         scripts::{BinPhase, PlannedScript, UnreviewedScript},
     },
     git_cache::PackWarning,
@@ -209,6 +210,10 @@ pub struct FastPathResult {
     pub hidden_lockfile_format: Option<JsonFormat>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub post_resolve: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rules_out_linked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_unchanged: Option<Box<IfUnchanged>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ResultDiff>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -295,6 +300,8 @@ impl FastPathResult {
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
             post_resolve: false,
+            rules_out_linked: false,
+            if_unchanged: None,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
             skipped: None,
@@ -353,6 +360,8 @@ impl FastPathResult {
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
             post_resolve: false,
+            rules_out_linked: false,
+            if_unchanged: None,
             diff: None,
             bundle_flags: plan.recomputed.installed_bundles.clone(),
             skipped: None,
@@ -405,6 +414,8 @@ impl FastPathResult {
             hidden_lockfile_save: None,
             hidden_lockfile_format: None,
             post_resolve: false,
+            rules_out_linked: false,
+            if_unchanged: None,
             diff: None,
             bundle_flags: BTreeMap::new(),
             skipped: None,
