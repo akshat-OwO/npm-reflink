@@ -26,6 +26,7 @@ miette = "7.6"
 npm-reflink-core = { path = "crates/npm-reflink-core" }
 npm-reflink-fs = { path = "crates/npm-reflink-fs" }
 npm-reflink-testing = { path = "crates/npm-reflink-testing" }
+proptest = "1"
 rayon = "1"
 rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +35,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 sha3 = "0.10"
 signal-hook = { version = "0.4", default-features = false }
+stateright = "0.31"
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
@@ -50,3 +52,10 @@ expect_used = "deny"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.e2e]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = 0
+strip = false

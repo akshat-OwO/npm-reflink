@@ -21,6 +21,10 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 pub(super) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), PackumentIndexError> {
+    crate::store::ensure_sandbox_store_io(target).map_err(|source| PackumentIndexError::Io {
+        path: target.to_path_buf(),
+        source,
+    })?;
     let (Some(shard), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(PackumentIndexError::Io {
             path: target.to_path_buf(),

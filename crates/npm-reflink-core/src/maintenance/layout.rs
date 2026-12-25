@@ -1,5 +1,8 @@
 use super::*;
 
+const NPM_ANSWERS_DIR: &str = "npm-answers";
+const NPM_ANSWER_NAME_LEN: usize = 64;
+
 pub(super) struct StagingDir {
     pub(super) path: PathBuf,
     pub(super) mtime: SystemTime,
@@ -12,7 +15,7 @@ impl StagingDir {
     }
 }
 
-pub(super) struct PackumentIndexFile {
+pub(super) struct CachedFile {
     pub(super) path: PathBuf,
     pub(super) size: u64,
     pub(super) last_used: SystemTime,
@@ -28,7 +31,8 @@ pub(super) struct EntryRecordFile {
 pub(super) struct Layout {
     pub(super) entries: Vec<EntryInfo>,
     pub(super) records: Vec<EntryRecordFile>,
-    pub(super) packument_indexes: Vec<PackumentIndexFile>,
+    pub(super) packument_indexes: Vec<CachedFile>,
+    pub(super) npm_answers: Vec<CachedFile>,
     pub(super) staging: Vec<StagingDir>,
 }
 
@@ -55,6 +59,10 @@ pub(super) fn scan(store: &Store) -> Result<Layout, MaintenanceError> {
     let packument_dir = version_dir.join(PACKUMENT_INDEX_DIR);
     if real_dir_or_missing(&packument_dir)? {
         scan_packument_dir(&packument_dir, &mut layout)?;
+    }
+    let npm_answers_dir = version_dir.join(NPM_ANSWERS_DIR);
+    if real_dir_or_missing(&npm_answers_dir)? {
+        scan_npm_answers_dir(&npm_answers_dir, &mut layout)?;
     }
     let git_memo_dir = version_dir.join(GIT_MEMO_DIR_NAME);
     if real_dir_or_missing(&git_memo_dir)? {
@@ -213,23 +221,44 @@ fn scan_packument_dir(packument_dir: &Path, layout: &mut Layout) -> Result<(), M
             if Integrity::from_hex(shard_name, name).is_none() {
                 continue;
             }
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(source) => return Err(MaintenanceError::Read { path, source }),
-            };
-            let last_used = meta.modified().map_err(|source| MaintenanceError::Read {
-                path: path.clone(),
-                source,
-            })?;
-            layout.packument_indexes.push(PackumentIndexFile {
-                path,
-                size: meta.len(),
-                last_used,
-            });
+            layout.packument_indexes.extend(cached_file(path)?);
         }
     }
     Ok(())
+}
+
+fn scan_npm_answers_dir(dir: &Path, layout: &mut Layout) -> Result<(), MaintenanceError> {
+    for (name, path, file_type) in sorted_children(dir)? {
+        let Some(name) = name.to_str().filter(|_| file_type.is_file()) else {
+            continue;
+        };
+        if name.starts_with(STAGING_PREFIX) {
+            layout.staging.extend(staging_dir(path)?);
+        } else if is_lower_hex(
+            name.strip_suffix("-ci").unwrap_or(name),
+            NPM_ANSWER_NAME_LEN,
+        ) {
+            layout.npm_answers.extend(cached_file(path)?);
+        }
+    }
+    Ok(())
+}
+
+fn cached_file(path: PathBuf) -> Result<Option<CachedFile>, MaintenanceError> {
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(MaintenanceError::Read { path, source }),
+    };
+    let last_used = match meta.modified() {
+        Ok(last_used) => last_used,
+        Err(source) => return Err(MaintenanceError::Read { path, source }),
+    };
+    Ok(Some(CachedFile {
+        path,
+        size: meta.len(),
+        last_used,
+    }))
 }
 
 fn scan_git_memo_dir(git_memo_dir: &Path, layout: &mut Layout) -> Result<(), MaintenanceError> {

@@ -28,18 +28,18 @@ export const nameOf = (known) => (typeof known === 'number' ? `#${known}` : know
 
 const LINES = 12;
 
-export const replay = ({ seed, npm }) =>
-  `node scripts/generated-parity/run.mjs --npm ${npm} --seed ${seed}`;
+export const replay = ({ seed, npm, assertNoHardlinks }) =>
+  `node scripts/generated-parity/run.mjs --npm ${npm} --seed ${seed}${assertNoHardlinks ? ' --assert-no-hardlinks' : ''}`;
 
 /** One text per failing result: the seed, the shrunk project and what differs. */
 export function failures(results) {
   return results
     .filter(({ failure }) => failure)
-    .map(({ seed, npm, failure }) => {
+    .map(({ seed, npm, assertNoHardlinks, failure, triage }) => {
       if (failure.stopped !== undefined) {
         return [
           `${seed}, npm ${npm}: ${nameOf(failure.stopped)} no longer differs`,
-          `reproduce: ${replay({ seed, npm })}`,
+          `reproduce: ${replay({ seed, npm, assertNoHardlinks })}`,
           failure.description,
           'Check that it is gone, then delete its rule in known-issues.mjs, its case in known-cases.mjs and any row in docs/platforms.md.',
         ].join('\n');
@@ -49,9 +49,11 @@ export function failures(results) {
         return `  [${kind}]${intermittent ? ' (intermittent)' : ''} ${text.split('\n').join('\n    ')}`;
       });
       if (differenceCount > lines.length) lines.push(`  ... and ${differenceCount - lines.length} more`);
+      const prefix = triage?.verdict ? `[${triage.verdict}] ` : '';
       return [
-        `seed ${seed}, npm ${npm}: step ${step} differs (${taken.status}${taken.reason ? `: ${taken.reason}` : ''})`,
-        `reproduce: ${replay({ seed, npm })}`,
+        `${prefix}seed ${seed}, npm ${npm}: step ${step} differs (${taken.status}${taken.reason ? `: ${taken.reason}` : ''})`,
+        ...(triage?.detail ? [`triage: ${triage.detail}`] : []),
+        `reproduce: ${replay({ seed, npm, assertNoHardlinks })}`,
         description,
         'differences, plain npm -> npm-reflink:',
         ...lines,
@@ -90,8 +92,29 @@ function pathTable(steps) {
   return out;
 }
 
-export function renderSummary(results) {
+const TRIAGE_ROWS = ['new-regression', 'pre-existing', 'npm-flake', 'known'];
+
+function triageTable(results) {
+  const byVerdict = new Map();
+  for (const entry of results) {
+    const verdict = entry.triage?.verdict;
+    if (!verdict || verdict === 'identical' || verdict === 'skipped') continue;
+    byVerdict.set(verdict, [...(byVerdict.get(verdict) ?? []), entry]);
+  }
+  const rows = [...TRIAGE_ROWS, ...(byVerdict.has('stopped') ? ['stopped'] : [])];
+  const out = ['', '### Differential triage', '', '| Classification | Count | Seeds |', '| --- | ---: | --- |'];
+  for (const verdict of rows) {
+    const entries = byVerdict.get(verdict) ?? [];
+    const shown = entries.slice(0, 10).map(({ seed, npm }) => `\`${seed}\` (npm ${npm})`);
+    if (entries.length > shown.length) shown.push(`+${entries.length - shown.length} more`);
+    out.push(`| \`${verdict}\` | ${entries.length} | ${shown.length > 0 ? shown.join(', ') : '-'} |`);
+  }
+  return out;
+}
+
+export function renderSummary(results, { differential = false } = {}) {
   const of = (status) => results.filter((result) => result.status === status).length;
+  const isDifferential = differential || results.some(({ triage }) => triage !== undefined);
   // The known cases are there to differ, so they say nothing about the Fast-Path's share.
   const generated = results.filter(({ known }) => known === undefined);
   const steps = generated.flatMap(({ npm, publicTarballs, steps: all }) =>
@@ -106,6 +129,7 @@ export function renderSummary(results) {
     ...(results.length > generated.length
       ? ['', `Of these, ${results.length - generated.length} check a known difference. **${of('stopped')}** no longer differ.`]
       : []),
+    ...(isDifferential ? triageTable(results) : []),
     '',
     `The Fast-Path did ${fast} of the ${installed.length} installs that succeed with plain npm (${percent(fast, installed.length)}). In ${steps.length - installed.length} more steps, plain npm fails, and npm-reflink has to fail the same way.`,
     '',

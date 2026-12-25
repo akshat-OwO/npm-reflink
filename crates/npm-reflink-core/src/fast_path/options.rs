@@ -32,6 +32,7 @@ pub struct FastPathOptions {
     pub defer_delete: bool,
     pub prefetch: bool,
     pub resolved_lockfile: Option<Arc<ResolvedLockfile>>,
+    pub confirmed_by_npm: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,6 +125,7 @@ impl FastPathOptions {
                 .resolved_lockfile
                 .as_ref()
                 .map(|r| Arc::clone(&r.extraneous)),
+            confirmed_by_npm: self.confirmed_by_npm,
         }
     }
 

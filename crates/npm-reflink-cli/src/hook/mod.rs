@@ -8,7 +8,7 @@ use std::{
 
 use npm_reflink_core::{
     npm_support::{MINIMUM_NPM_VERSION, SUPPORTED_NPM_MAJORS},
-    store::DEFAULT_STORE_DIR_NAME,
+    store::{DEFAULT_STORE_DIR_NAME, ensure_sandbox_home_io, ensure_sandbox_store_io},
 };
 
 const LOADER_TEMPLATE: &str = include_str!("../../hook/loader.cjs");
@@ -127,6 +127,8 @@ pub fn refresh_stale_hook(
 pub fn ensure_hook_file(home: &Path, recorded_bin: Option<&Path>) -> io::Result<PathBuf> {
     let hook_path = hook_file_path(home);
     let dir = home.join(DEFAULT_STORE_DIR_NAME);
+    ensure_sandbox_home_io(home)?;
+    ensure_sandbox_store_io(&dir)?;
 
     let hook = Hook::new(recorded_bin)?;
     let main = hook.main();

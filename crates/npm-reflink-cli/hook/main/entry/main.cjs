@@ -11,6 +11,7 @@
     attachPrefetch(h);
     attachGitFastPath(h);
     attachPrefetchFastPath(h);
+    attachConfirmation(h);
     dispatchFastPath(h);
   } catch (err) {
     debugLog(`caught unexpected error: ${err && err.message}`);

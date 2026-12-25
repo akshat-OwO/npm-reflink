@@ -9,6 +9,7 @@ A kept file with the size and the exact mtime of the Store Entry's file counts a
 - **Known and accepted.** An edit that keeps the size and puts the old mtime back, as `touch -r` or `cp -p` can, goes unnoticed. The Build Cache then restores a build made with the unedited file. The user decided this on 2026-12-24. "A miss beats a wrong hit" stays the rule for everything else in the key.
 - **An mtime on a whole second proves nothing.** Archives and container images cut mtimes to seconds or set all of them to one date, and an edited file then has the same mtime as the store's. Such a file is read.
 - **Paths, symlink targets and execute bits** are compared either way.
+- **`getattrlistbulk` may only answer "unchanged", and only on APFS.** On macOS it reads the names, sizes, modes and mtimes of a whole folder at once. If every file of a package matches by the rules above, the package is unchanged. Anything else, such as a symlink, a file flag, an error or a whole-second mtime, sends the package to the comparison with `lstat`. On HFS+, exFAT and NFS, `getattrlistbulk` sometimes returned an older mtime than `lstat` right after an edit, so it isn't used there. On APFS it matched `lstat` after each of 4,000 edits.
 - **A differing mtime isn't an edit.** It only means that the file is read. That covers files npm unpacked itself, files the hook copied and Store Entries that were repaired.
 
 ## Why

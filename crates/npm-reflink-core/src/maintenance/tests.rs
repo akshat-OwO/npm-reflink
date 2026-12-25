@@ -96,6 +96,19 @@ fn gc_older_than_reads_the_throttled_last_use() {
     );
     assert_eq!(dry_run(Duration::ZERO), vec![integrity(1), integrity(2)]);
 
+    let answers = store.root().join("v2/npm-answers");
+    fs::create_dir_all(&answers).unwrap();
+    let answer = |digit: &str, suffix: &str| answers.join(digit.repeat(64) + suffix);
+    for (file, used) in [
+        (answer("a", ""), mins(40)),
+        (answer("b", "-ci"), mins(40)),
+        (answer("c", ""), mins(1)),
+        (answers.join("notes"), mins(40)),
+    ] {
+        fs::write(&file, "{}").unwrap();
+        set_mtime(&file, now - used);
+    }
+
     let record = |seed| store.entry_record_path(&integrity(seed), EntryKind::ReadOnly);
     store.file_new_records().unwrap();
     fs::create_dir_all(record(9).parent().unwrap()).unwrap();
@@ -114,6 +127,16 @@ fn gc_older_than_reads_the_throttled_last_use() {
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(report.removed.len(), 1);
     assert!(!throttled.path().exists());
+    assert_eq!(
+        report.removed_npm_answers,
+        [answer("a", ""), answer("b", "-ci")]
+    );
+    assert_eq!(report.kept_npm_answers, 1);
+    assert_eq!(
+        answers.read_dir().unwrap().count(),
+        2,
+        "gc keeps what it doesn't know"
+    );
     assert!(rewritten.path().is_dir());
     assert!(!record(1).exists(), "an evicted entry leaves no record");
     assert!(record(2).is_file());

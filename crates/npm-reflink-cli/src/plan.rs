@@ -57,6 +57,7 @@ fn run_plan_all_reasons(
         defer_delete: false,
         prefetch: false,
         resolved_lockfile: None,
+        confirmed_by_npm: false,
     };
     let reasons = all_reasons(&opts);
     let status = if reasons.is_empty() {

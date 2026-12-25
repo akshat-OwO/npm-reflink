@@ -29,22 +29,25 @@ function printForetoldStatus(result) {
   }
 }
 
+function isAsFirstRunSaw(fs, path, root, foretold) {
+  const saw = { ...foretold.folders };
+  saw['package-lock.json'] = foretold.lockfile;
+  saw['node_modules/.package-lock.json'] = foretold.hiddenLockfile;
+  return Object.entries(saw).every(([file, stamp]) =>
+    isFileAsStamped(fs, path.join(root, file), stamp),
+  );
+}
+
 function postResolveForetold({ fs, path, postResolve }, { root, lockJson, facts }) {
   const foretold = postResolve.ifUnchanged;
   if (!foretold) {
     return null;
   }
   try {
-    const lockfile = path.join(root, 'package-lock.json');
-    const hiddenLockfile = path.join(root, 'node_modules', '.package-lock.json');
     if (
       sameFacts(foretold, facts) &&
-      fs.readFileSync(lockfile, 'utf8') === lockJson &&
-      isFileAsStamped(fs, lockfile, foretold.lockfile) &&
-      isFileAsStamped(fs, hiddenLockfile, foretold.hiddenLockfile) &&
-      Object.entries(foretold.folders).every(([folder, stamp]) =>
-        isFileAsStamped(fs, path.join(root, folder), stamp),
-      )
+      fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8') === lockJson &&
+      isAsFirstRunSaw(fs, path, root, foretold)
     ) {
       printForetoldStatus(foretold.result);
       return foretold.result;

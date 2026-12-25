@@ -157,6 +157,7 @@ pub(super) fn test_fast_path_opts(
         defer_delete: false,
         prefetch: false,
         resolved_lockfile: None,
+        confirmed_by_npm: false,
     }
 }
 
