@@ -197,6 +197,14 @@ parent@^1.0.0:
   resolved "https://registry.npmjs.org/parent/-/parent-1.0.0.tgz"
 "#;
 
+pub(super) fn with_own_script(files: &Files) -> Files {
+    let mut files = files.clone();
+    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
+    manifest["scripts"] = json!({ "prepare": "node -v" });
+    files[0].1 = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    files
+}
+
 pub(super) fn yarn_lock(dir: &Path) -> String {
     fs::read_to_string(dir.join("yarn.lock")).unwrap()
 }

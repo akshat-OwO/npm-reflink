@@ -580,3 +580,32 @@ fn post_resolve_links_the_bins_npm_loaded_from_the_lockfile() {
         }
     }
 }
+
+#[test]
+fn a_project_with_own_scripts_keeps_the_addresses_in_its_lockfile() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let files = h.project_files("gen-own-scripts", OLD);
+    let dir = h.dir("own-scripts");
+    write_project(&dir, &files);
+    h.npm(&dir, true, &["ci"]);
+    write_project(&dir, &with_own_script(&files));
+    let lockfile = dir.join("package-lock.json");
+    let installed = || {
+        let text = fs::read_to_string(&lockfile).unwrap();
+        let mut packages = serde_json::from_str::<Value>(&text).unwrap()["packages"].take();
+        packages.as_object_mut().unwrap().remove("");
+        packages
+    };
+    let before = installed();
+    fs::remove_file(&lockfile).unwrap();
+
+    let stderr = stderr_str(&h.npm(&dir, true, &["install"]));
+    assert!(
+        stderr.contains("post-resolve fast-path: fallback: the project's own scripts"),
+        "{stderr}"
+    );
+    assert_eq!(installed(), before);
+}

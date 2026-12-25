@@ -186,18 +186,7 @@ fn updates_with_private_files_stay_private_and_match_npm() {
     let h = Harness::new();
     let one = h.project_files("gen-one", ONE_TOOL);
     let two = h.project_files("gen-two", TWO_TOOLS);
-    let own_scripts: Files = two
-        .iter()
-        .map(|(rel, text)| {
-            let scripts = "\"version\": \"1.0.0\",\n  \"scripts\": { \"prepare\": \"node -v\" },";
-            let text = if rel == "package.json" {
-                text.replace("\"version\": \"1.0.0\",", scripts)
-            } else {
-                text.clone()
-            };
-            (rel.clone(), text)
-        })
-        .collect();
+    let own_scripts = with_own_script(&one);
     let trees = Trees {
         vanilla: h.dir("private-vanilla"),
         hooked: h.dir("private-hooked"),
@@ -210,7 +199,7 @@ fn updates_with_private_files_stay_private_and_match_npm() {
         ("remove", &one, false, "install"),
         ("command-missing", &two, true, "install"),
         ("own-scripts", &own_scripts, false, "install"),
-        ("own-scripts-remove", &one, false, "install"),
+        ("own-scripts-add", &two, false, "install"),
     ] {
         for dir in [&trees.vanilla, &trees.hooked] {
             write_project(dir, files);
@@ -222,7 +211,7 @@ fn updates_with_private_files_stay_private_and_match_npm() {
         assert!(!stderr.contains(SWITCHING), "{label}: {stderr}");
         assert_eq!(
             stderr.contains("in-place update: added="),
-            matches!(label, "add" | "remove" | "own-scripts-remove"),
+            matches!(label, "add" | "remove" | "own-scripts-add"),
             "{label}: {stderr}"
         );
         if label != "first" && !command_missing {
