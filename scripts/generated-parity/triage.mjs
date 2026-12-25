@@ -1,0 +1,264 @@
+// Differential triage of generated-parity runs against a baseline npm-reflink binary.
+// Classifies each differing seed into:
+//   - new-regression: baseline matches plain npm (or fails differently), head differs consistently
+//   - pre-existing:   baseline produces the same difference against plain npm
+//   - npm-flake:      plain npm itself is non-deterministic across repeats
+//   - known:          differences are explained by known-issues.mjs
+//   - stopped:        a --known case no longer reproduces its known difference
+
+import { compareRuns, inconclusive } from '../nightly-parity/compare.mjs';
+import { hasStopped } from './known-cases.mjs';
+import { signatureOf } from './shrink.mjs';
+import { nameOf } from './summary.mjs';
+
+export const PLAIN_STABILITY_REPEATS = 2;
+
+export const TRIAGE_VERDICTS = Object.freeze([
+  'new-regression',
+  'pre-existing',
+  'npm-flake',
+  'known',
+]);
+
+const normalizePort = (text) => text.replace(/http:\/\/127\.0\.0\.1:\d+/g, 'http://127.0.0.1:<port>');
+
+const diffIdentity = ({ kind, text }) => `${kind}\0${normalizePort(text)}`;
+
+function diffEntriesOf(result) {
+  if (result.diffKeys instanceof Map) return [...result.diffKeys.entries()];
+  const last = result.steps?.at(-1);
+  return (last?.differences ?? []).map((diff) => [diffIdentity(diff), diff]);
+}
+
+/** Whether `baselineResult` reproduces every non-ignored difference in `headResult` on the same step. */
+export function sameFailure(headResult, baselineResult, { ignoreKeys = new Set() } = {}) {
+  if (headResult?.status !== 'different' || baselineResult?.status !== 'different') return false;
+  if (headResult.steps.length !== baselineResult.steps.length) return false;
+  const headDiffs = diffEntriesOf(headResult)
+    .filter(([key]) => !ignoreKeys.has(key))
+    .map(([, diff]) => diff);
+  const baselineDiffs = baselineResult.steps.at(-1)?.differences ?? [];
+  if (headDiffs.length === 0 || baselineDiffs.length === 0) return false;
+  const baselineSet = new Set(baselineDiffs.map(diffIdentity));
+  return headDiffs.every((diff) => baselineSet.has(diffIdentity(diff)));
+}
+
+/**
+ * Compares plain npm runs from two different sandboxes at `stepIndex`, normalizing the second
+ * sandbox's `workDir` so path differences never look like plain-npm flakes.
+ */
+export function crossPlainDifferences(headRuns, headWorkDir, otherRuns, otherWorkDir, stepIndex) {
+  if (!Array.isArray(headRuns) || !Array.isArray(otherRuns)) return new Map();
+  const wasCutShort = (run) => !run || run.exit === 'timeout' || Boolean(inconclusive(run, { plain: true }));
+  const headSlice = headRuns.slice(0, stepIndex + 1);
+  const otherSlice = otherRuns.slice(0, stepIndex + 1);
+  if (headSlice.length <= stepIndex || otherSlice.length <= stepIndex) return new Map();
+  if (headSlice.some(wasCutShort) || otherSlice.some(wasCutShort)) return new Map();
+  const headRun = headSlice[stepIndex];
+  let otherRun = otherSlice[stepIndex];
+  if (headWorkDir && otherWorkDir && headWorkDir !== otherWorkDir) {
+    otherRun = {
+      ...otherRun,
+      stdout: otherRun.stdout.replaceAll(otherWorkDir, headWorkDir),
+      stderr: otherRun.stderr.replaceAll(otherWorkDir, headWorkDir),
+    };
+  }
+  return compareRuns(headRun, otherRun, headWorkDir ?? '').found;
+}
+
+const explainedByPlainNoise = (keys, noise) => keys.length > 0 && keys.every((key) => noise.has(key));
+
+/**
+ * Replays `testCase` against `baselineRunner` (and verifies plain-npm stability when needed)
+ * whenever `headResult` differs from plain npm, returning a structured triage verdict.
+ */
+export async function triageCase({
+  testCase,
+  headResult,
+  headRunner,
+  baselineRunner,
+  control = false,
+  plainStabilityRepeats = PLAIN_STABILITY_REPEATS,
+}) {
+  if (headResult.status === 'skipped') {
+    return { verdict: 'skipped', detail: headResult.reason ?? 'skipped' };
+  }
+  if (headResult.status === 'identical') {
+    if (hasStopped(testCase, headResult) && !control) {
+      return {
+        verdict: 'stopped',
+        known: testCase.known,
+        detail: `${nameOf(testCase.known)} no longer differs`,
+      };
+    }
+    const knownNames = [...new Set(headResult.steps.flatMap((step) => step.known ?? []))];
+    if (knownNames.length > 0) {
+      return {
+        verdict: 'known',
+        known: knownNames,
+        detail: `matched known-issues.mjs: ${knownNames.map(nameOf).join(', ')}`,
+      };
+    }
+    if ((headResult.plainFlakes ?? 0) > 0) {
+      return {
+        verdict: 'npm-flake',
+        plainRepeats: 0,
+        detail: 'plain npm disagreed with itself on repeat',
+      };
+    }
+    return { verdict: 'identical' };
+  }
+
+  let baselineResult;
+  try {
+    baselineResult = await baselineRunner.run(testCase);
+  } finally {
+    await baselineRunner.clean?.();
+  }
+
+  const stepIndex = headResult.steps.length - 1;
+  const headKeys = diffEntriesOf(headResult).map(([key]) => key);
+  const headSignature = signatureOf(headResult);
+  const plainNoise = crossPlainDifferences(
+    headResult.plainRuns,
+    headResult.workDir,
+    baselineResult.plainRuns,
+    baselineResult.workDir,
+    stepIndex,
+  );
+
+  if (explainedByPlainNoise(headKeys, plainNoise)) {
+    return {
+      verdict: 'npm-flake',
+      baselineStatus: baselineResult.status,
+      plainRepeats: 0,
+      signature: headSignature,
+      step: headResult.steps.length,
+      detail: 'plain npm disagreed between head and baseline runs',
+    };
+  }
+
+  if (sameFailure(headResult, baselineResult, { ignoreKeys: plainNoise })) {
+    return {
+      verdict: 'pre-existing',
+      baselineStatus: 'different',
+      baselineStep: baselineResult.steps.length,
+      baselineSignature: signatureOf(baselineResult),
+      signature: headSignature,
+      step: headResult.steps.length,
+      plainRepeats: 0,
+      detail: `baseline produced the same difference on step ${baselineResult.steps.length}`,
+    };
+  }
+
+  let plainRepeats = 0;
+  const headPlainAtStep = headResult.plainRuns?.[stepIndex];
+  if (headPlainAtStep && typeof headRunner?.replayPlain === 'function') {
+    for (let i = 0; i < plainStabilityRepeats; i += 1) {
+      plainRepeats += 1;
+      const runs = await headRunner.replayPlain(testCase, {
+        lockfile: headResult.lockfile,
+        count: stepIndex + 1,
+      });
+      const extra = headRunner.plainDifferences(headPlainAtStep, runs, stepIndex);
+      for (const [key, diff] of extra) plainNoise.set(key, diff);
+      if (explainedByPlainNoise(headKeys, plainNoise)) {
+        return {
+          verdict: 'npm-flake',
+          baselineStatus: baselineResult.status,
+          plainRepeats,
+          signature: headSignature,
+          step: headResult.steps.length,
+          detail: `plain npm disagreed on stability repeat ${plainRepeats}`,
+        };
+      }
+      if (sameFailure(headResult, baselineResult, { ignoreKeys: plainNoise })) {
+        return {
+          verdict: 'pre-existing',
+          baselineStatus: 'different',
+          baselineStep: baselineResult.steps.length,
+          baselineSignature: signatureOf(baselineResult),
+          signature: headSignature,
+          step: headResult.steps.length,
+          plainRepeats,
+          detail: `baseline produced the same non-flaky difference on step ${baselineResult.steps.length}`,
+        };
+      }
+    }
+  }
+
+  const extra = baselineResult.status === 'different'
+    ? {
+        baselineStep: baselineResult.steps.length,
+        baselineSignature: signatureOf(baselineResult),
+      }
+    : {};
+  const baselineSummary = baselineResult.status === 'identical'
+    ? 'baseline matched plain npm'
+    : baselineResult.status === 'different'
+      ? `baseline differed differently on step ${baselineResult.steps.length}`
+      : `baseline skipped (${baselineResult.reason ?? 'unknown'})`;
+  const stability = plainRepeats > 0 ? `; plain npm stable across ${plainRepeats} extra repeats` : '';
+
+  return {
+    verdict: 'new-regression',
+    baselineStatus: baselineResult.status,
+    ...extra,
+    signature: headSignature,
+    step: headResult.steps.length,
+    plainRepeats,
+    detail: `${baselineSummary}${stability}`,
+  };
+}
+
+/** Grouped JSON summary of differential triage results. */
+export function summarizeTriage(results) {
+  const counts = {
+    'new-regression': 0,
+    'pre-existing': 0,
+    'npm-flake': 0,
+    known: 0,
+    stopped: 0,
+    identical: 0,
+    skipped: 0,
+  };
+  const byVerdict = {
+    'new-regression': [],
+    'pre-existing': [],
+    'npm-flake': [],
+    known: [],
+    stopped: [],
+  };
+  for (const entry of results) {
+    const verdict = entry.triage?.verdict ?? (entry.status === 'skipped' ? 'skipped' : 'identical');
+    counts[verdict] = (counts[verdict] ?? 0) + 1;
+    if (verdict in byVerdict) {
+      byVerdict[verdict].push({
+        seed: entry.seed,
+        npm: entry.npm,
+        ...(entry.triage?.step !== undefined ? { step: entry.triage.step } : {}),
+        ...(entry.triage?.signature ? { signature: entry.triage.signature } : {}),
+        ...(entry.triage?.known !== undefined ? { known: entry.triage.known } : {}),
+        ...(entry.triage?.detail ? { detail: entry.triage.detail } : {}),
+      });
+    }
+  }
+  return { counts, byVerdict };
+}
+
+/**
+ * Process exit code for a run.
+ * - Default mode: 1 if nothing was compared or any compared entry has a `failure`.
+ * - Differential mode (`--baseline-bin`): 1 only if nothing was compared, a `new-regression` was
+ *   found, or a `--known` case `stopped` reproducing.
+ */
+export function exitCodeFor(results, { differential = false } = {}) {
+  const compared = results.filter(({ status }) => status !== 'skipped');
+  if (compared.length === 0) return 1;
+  if (differential) {
+    return compared.some(({ status, triage }) => status === 'stopped' || triage?.verdict === 'new-regression')
+      ? 1
+      : 0;
+  }
+  return compared.some(({ failure }) => failure) ? 1 : 0;
+}
