@@ -31,7 +31,7 @@ Before proposing or benchmarking an optimization, check [.out-of-scope/](.out-of
 - Read `docs/agents/performance.md` before benchmarking or claiming a speedup.
 - Read `docs/agents/pull-requests.md` before filing an issue, opening, babysitting or merging a PR.
 - **zsh traps:** when the shell is zsh (the macOS default), quote globs (`--include='*.rs'`), since an unmatched one aborts the command. Write `${var}` before a colon, since `$var:r` is a modifier. Use an array or `bash -c` when a variable must split into words.
-- **Clean up large artifacts:** before handing back, check `du -sh target` and delete what you built or downloaded: `target/` (`cargo clean`, unless another task in the worktree still needs it), read-only hardlink trees and worktree scratch dirs (`scripts/clean-scratch.sh <path>...`), shared npm prefixes (`scripts/verify-pr.sh --clean-prefixes`) or `install-npm.sh` prefixes, bench work directories (`scripts/bench.sh --clean`), and the Lima VM (`scripts/sandbox.sh down`). See `docs/agents/rust.md` for optional `sccache` and worktree disk-budget hygiene. Report the space freed.
+- **Clean up large artifacts:** before handing back, check `du -sh target` and delete what you built or downloaded: `target/` (`cargo clean`, unless another task in the worktree still needs it), read-only hardlink trees and worktree scratch dirs (`scripts/clean-scratch.sh <path>...`), one-off `install-npm.sh` prefixes, bench work directories (`scripts/bench.sh --clean`), and the Lima VM (`scripts/sandbox.sh down`). Reserve `scripts/verify-pr.sh --clean-prefixes` for when all worktrees using the shared npm prefix cache are idle. See `docs/agents/rust.md` for optional `sccache` and worktree disk-budget hygiene. Report the space freed.
 
 ## Agent skills
 

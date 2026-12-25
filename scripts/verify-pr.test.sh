@@ -32,7 +32,13 @@ not_ok() {
 
 # --- Syntax & shellcheck -----------------------------------------------------------------------
 
-if bash -n "$VERIFY_PR" "$CLEAN_SCRATCH" "${SCRIPT_DIR}/verify-pr.test.sh" "$VERIFY_SKILL"; then
+syntax_ok=1
+for script in "$VERIFY_PR" "$CLEAN_SCRATCH" "${SCRIPT_DIR}/verify-pr.test.sh" "$VERIFY_SKILL"; do
+  if ! bash -n "$script"; then
+    syntax_ok=0
+  fi
+done
+if [ "$syntax_ok" -eq 1 ]; then
   ok "bash -n passes for verify-pr.sh, clean-scratch.sh, verify-pr.test.sh, and verify.sh"
 else
   not_ok "bash -n failed"

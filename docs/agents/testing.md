@@ -142,7 +142,7 @@ The e2e tests in `crates/npm-reflink-cli/tests/` drive whichever `npm` is first 
 
 A local run proves only the npm on your `PATH`. Check which one that is (`command -v npm`, `npm --version`). npm majors differ in the environment variables they set and in which builds they run, so a change can pass on one major and fail on another.
 
-Before pushing a change under `crates/npm-reflink-cli/hook/`, to Script Policy, eligibility, cache keys, config handling, or a test that drives npm, run the affected test binaries with npm 10 and npm@latest too. The easiest way is `scripts/verify-pr.sh --npm 10,latest --test <filter>` (which reuses the shared locked prefix cache). To drive a prefix manually:
+Before pushing a change under `crates/npm-reflink-cli/hook/`, to Script Policy, eligibility, cache keys, config handling, or a test that drives npm, run the affected test binaries with npm 10 and npm@latest too. For full workspace coverage across those majors using the shared locked prefix cache, run `scripts/verify-pr.sh --npm 10,latest` (avoid passing a binary name to `--test`, which is a positional test-name filter rather than `cargo test --test <binary>`). To run a single test binary directly:
 
 ```bash
 NPM10="$(scripts/e2e/install-npm.sh 10 "$TMPDIR/npm-10")"          # prints the bin directory
