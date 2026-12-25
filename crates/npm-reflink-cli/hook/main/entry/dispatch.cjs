@@ -19,8 +19,6 @@ function dispatchFastPath(h) {
     ui,
     gitFastPath,
     prefetchFastPath,
-    confirmedByNpm,
-    savedAnswer,
     cwd,
     postResolveRun,
     reportReasons,
@@ -80,11 +78,11 @@ function dispatchFastPath(h) {
     fallBackToNpm(`status=fallback reason=${reason}`);
     return;
   }
-  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedAnswer(true) : null;
+  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedNpmAnswer(h, true) : null;
   if (answerForCi && !hasInterruptedInstall(fs, cwd)) {
     const { rulesOutLinked } = answerForCi;
     const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
-    deferToMain(() => confirmedByNpm(first, answerForCi));
+    deferToMain(() => h.confirmedByNpm(first, answerForCi));
     return;
   }
   const first = runFastPath(prefetchArgs);
@@ -108,9 +106,9 @@ function dispatchFastPath(h) {
     deferToMain(() => prefetchFastPath(result));
     return;
   }
-  const answer = mayUseNpmAnswer(result) ? savedAnswer(result.installsIfConfirmed) : null;
+  const answer = mayUseNpmAnswer(result) ? savedNpmAnswer(h, result.installsIfConfirmed) : null;
   if (answer) {
-    deferToMain(() => confirmedByNpm(result, answer));
+    deferToMain(() => h.confirmedByNpm(result, answer));
     return;
   }
   if (result.status !== 'done' && result.status !== 'noop') {

@@ -124,19 +124,3 @@ function patchBinLinksFixBin(x) {
     }
   }
 }
-
-function hasWindowsHashbang(fs, file) {
-  let fd = null;
-  try {
-    fd = fs.openSync(file, 'r');
-    const buf = Buffer.alloc(2048);
-    const length = fs.readSync(fd, buf, 0, buf.length, 0);
-    return /^#![^\n]+\r\n/.test(buf.toString('latin1', 0, length));
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) {
-      fs.closeSync(fd);
-    }
-  }
-}

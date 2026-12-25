@@ -34,25 +34,17 @@ function attachConfirmation(h) {
 
   const forgetAnswer = (isCi) => fs.rmSync(npmAnswerFile(path, cwd, isCi), { force: true });
 
-  const savedAnswer = (isCi) => {
-    if (process.env.NPM_REFLINK_POST_RESOLVE === '0') {
-      return null;
-    }
-    const answer = readNpmAnswer(fs, path, cwd, isCi);
-    if (!answer) {
-      return null;
-    }
-    const { files } = answer;
+  const isForThisProject = ({ files }, isCi) => {
     try {
       if (sameDigests(files, digestFiles(fs, path, cwd, Object.keys(files)))) {
-        return answer;
+        return true;
       }
       debugLog('npm resolves again: the project changed');
       forgetAnswer(isCi);
     } catch (err) {
       debugLog(`npm resolves again: ${err && (err.code || err.message)}`);
     }
-    return null;
+    return false;
   };
 
   const confirmedByNpm = async (first, answer) => {
@@ -108,5 +100,5 @@ function attachConfirmation(h) {
       return leaveToNpm(err && (err.code || err.message));
     }
   };
-  Object.assign(h, { confirmedByNpm, savedAnswer });
+  Object.assign(h, { confirmedByNpm, isForThisProject });
 }

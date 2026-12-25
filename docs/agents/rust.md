@@ -42,9 +42,10 @@ A test file is one of `crates/*/tests/**/*.rs`, `src/**/tests.rs`, `src/**/tests
 | L7 `no-inline-test-module` | No `#[cfg(test)] mod name { ... }` in a production file. |
 | L8 `no-path-attr` | No `#[path = ...]`, except `#[path = "../common/mod.rs"] mod common;` in `tests/<name>/main.rs`. |
 | L9 `no-doc-attr` | No `#[doc = ...]` or `#![doc = ...]`. `#[doc(hidden)]` is allowed. |
-| L10 `hook-manifest` | `hook/main.order` lists every fragment under `hook/main/` exactly once and nothing else. Fragments are kebab-case `.cjs` files. |
+| L10 `hook-manifest` | `hook/main.order` lists every fragment under `hook/main/` exactly once and nothing else, except one blank line before the later part. Fragments are kebab-case `.cjs` files. |
 | L11 `hook-header` | `loader.cjs` keeps its line-1 header. `'__NPM_REFLINK_VERSION__'`, `'__NPM_REFLINK_BIN__'`, `'__NPM_REFLINK_BIN_SIZE__'`, `'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'` and `'__NPM_REFLINK_MINIMUM_NPM_VERSION__'` occur once each, in `prelude.cjs`. |
 | L12 `silent-error-drop` | No `let _ = ..` without `?` discarding the result of critical filesystem write, link, store ingest/repair, swap/rollback, lock, or Hidden Lockfile persistence calls in production Rust files. |
+| L13 `hook-parts` | Code in the first part of the hook names a function, class or constant of the later part only as `laterPart().name`, and that name exists. The later part uses no top-level `let` of the first part, and no `exports`, `__dirname` or `__filename`. Each top-level declaration names one thing. See [ADR 0018](../adr/0018-compile-the-hook-in-two-parts.md). |
 
 - **Module roots are `foo/mod.rs`.** Never put `foo.rs` beside a `foo/` directory. `clippy::self_named_module_files` denies it.
 - **Tests sit beside the module, never inline.** Write `#[cfg(test)] mod tests;` in `foo/mod.rs` and put the tests in `foo/tests.rs`, or in `foo/tests/mod.rs` and its children past 800 lines. `use super::*` works unchanged. An integration test that outgrows one file becomes a directory target ([testing guide](testing.md#where-tests-live)).

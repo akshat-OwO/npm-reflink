@@ -334,6 +334,10 @@ function createInstallProgress(startedAt) {
 let npmStderrColor = true;
 let postResolveInstalled = false;
 
+function notePostResolveInstall() {
+  postResolveInstalled = true;
+}
+
 function installProgress() {
   return globalThis[PROGRESS_KEY] || null;
 }

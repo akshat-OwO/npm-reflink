@@ -115,14 +115,20 @@ function hookContext() {
 
   const bin = resolveBinary(fs, path);
   if (parsed.rebuildOnly) {
-    installExtractHook(fs, path, npmDir, bin, npmVersion);
+    laterPart().installExtractHook(fs, path, npmDir, bin, npmVersion);
     return;
   }
   const ui = progressWanted(npmDir, process.argv.slice(2))
     ? createInstallProgress(startedAt)
     : null;
   const installWithNpm = (note, probedSources, postResolve = null, rulesOutLinked = false) => {
-    const stats = installExtractHook(
+    if (!canLoadLaterPart()) {
+      if (ui) {
+        ui.close();
+      }
+      return;
+    }
+    const stats = laterPart().installExtractHook(
       fs,
       path,
       npmDir,

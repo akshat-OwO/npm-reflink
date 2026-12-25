@@ -230,7 +230,7 @@ async function tryPostResolve(x, r, arb, options) {
       ` added=${count(result.added)} changed=${count(result.changed)}` +
       ` removed=${count(result.removed)}`,
   );
-  postResolveInstalled = true;
+  notePostResolveInstall();
 
   const warn = (...args) => {
     require(require.resolve('proc-log', { paths: [npmDir] })).log.warn(...args);

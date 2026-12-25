@@ -168,6 +168,55 @@ fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
 }
 
 #[test]
+fn both_parts_of_the_hook_come_from_the_text_read_at_the_start() {
+    let scratch = TempDir::new().unwrap();
+    let hook = ensure_hook_file(scratch.path(), None).unwrap();
+    let npm = scratch.path().join("npm");
+    fs::create_dir_all(npm.join("bin")).unwrap();
+    let too_old = r#"{"name":"npm","version":"1.0.0"}"#;
+    fs::write(npm.join("package.json"), too_old).unwrap();
+    let entry = npm.join("bin/npm-cli.js");
+    let script = r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const file = Object.keys(require.cache).find((name) => name.includes('hook-main-'));
+const text = fs.readFileSync(file, 'utf8');
+const placeOfError = ({ patchBinLinksFixBin }) => {
+  try {
+    return patchBinLinksFixBin();
+  } catch (err) {
+    return err.stack.split('\n')[1];
+  }
+};
+const hook = require.cache[file].exports;
+fs.writeFileSync(file, 'an upgrade replaced this file');
+const place = placeOfError(hook);
+for (const name of Object.getOwnPropertyNames(hook)) {
+  assert.notEqual(hook[name], undefined, name);
+  if (typeof hook[name] === 'function') {
+    assert.throws(() => hook[name].caller, TypeError, `${name} runs in sloppy mode`);
+  }
+}
+fs.writeFileSync(file, text);
+delete require.cache[file];
+assert.match(place, /hook-main-/);
+assert.equal(place, placeOfError(require(file)), 'an error names another place');
+";
+    fs::write(&entry, script).unwrap();
+    let require = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
+    for start in ["without a code cache", "with a code cache"] {
+        let ran = run_node(
+            &[entry.to_str().unwrap(), "ci"],
+            &[("NODE_OPTIONS", &require)],
+        );
+        assert!(
+            ran.is_some() || std::env::var_os("CI").is_none(),
+            "{start}: Node is required in CI"
+        );
+    }
+}
+
+#[test]
 fn loader_and_main_module_only_read_files_for_npm_entry_points() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/hook");
     let script = r"

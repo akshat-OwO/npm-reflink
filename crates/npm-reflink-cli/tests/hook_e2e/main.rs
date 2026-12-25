@@ -71,6 +71,9 @@ mod load_when_used;
 mod added_packages;
 
 #[cfg(test)]
+mod later_part;
+
+#[cfg(test)]
 mod bundled_entries;
 
 #[cfg(test)]

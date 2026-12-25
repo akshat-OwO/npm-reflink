@@ -43,7 +43,7 @@ async function finishFastPath(h, f, api, served = null) {
     let err;
     let handledByNpmLoad = false;
     let buildsRead = null;
-    let buildsPublished = null;
+    let publishedBuilds = null;
     try {
       try {
         await npm.load();
@@ -130,7 +130,7 @@ async function finishFastPath(h, f, api, served = null) {
         buildsRead = buildCache
           .save(skip)
           .catch((saveErr) => debugLog(`build save failed: ${saveErr && saveErr.message}`));
-        buildsPublished = buildsRead
+        publishedBuilds = buildsRead
           .then(() => buildCache.published())
           .then(() => buildCache.report());
         return buildsRead;
@@ -310,7 +310,7 @@ async function finishFastPath(h, f, api, served = null) {
     if (!handledByNpmLoad && npm.loaded) {
       npm.finish(err);
     }
-    await buildsPublished;
+    await publishedBuilds;
     exitHandler.exit(err);
     return;
   }

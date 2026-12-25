@@ -363,13 +363,13 @@ function installColdPackumentIngest(pk, fetchPaths) {
                 } catch {
                 }
                 if (out.indexed && out.indexPath) {
-                  const idxRes = await readPackumentIndexFile(fs, out.indexPath);
+                  const idxRes = await laterPart().readPackumentIndexFile(fs, out.indexPath);
                   if (
                     idxRes.kind === 'ok' &&
-                    validatePackumentIndex(idxRes.data, out.integrity, out.size)
+                    laterPart().validatePackumentIndex(idxRes.data, out.integrity, out.size)
                   ) {
                     state.stats.ingested += 1;
-                    return createIndexedPackument({
+                    return laterPart().createIndexedPackument({
                       fs,
                       crypto,
                       index: idxRes.data,

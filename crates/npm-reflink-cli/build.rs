@@ -45,8 +45,13 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
     check_text(ORDER, &order)?;
     let root = manifest_dir.join(FRAGMENTS);
     let mut listed = BTreeSet::new();
-    let mut out = String::from(HEADER);
+    let mut parts = [String::new(), String::new()];
+    let mut part = 0;
     for entry in order.lines() {
+        if entry.is_empty() && part == 0 {
+            part = 1;
+            continue;
+        }
         check_entry(entry)?;
         if !listed.insert(entry.to_owned()) {
             return Err(format!("{ORDER}: duplicate entry {entry}").into());
@@ -55,9 +60,11 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         let text = fs::read_to_string(&path)
             .map_err(|err| format!("{ORDER}: cannot read {}: {err}", path.display()))?;
         check_text(entry, &text)?;
-        out.push('\n');
-        out.push_str(&text);
+        parts[part].push('\n');
+        parts[part].push_str(&text);
     }
+    check_functions(&parts.concat())?;
+    let out = join_parts(&parts)?;
     let mut present = BTreeSet::new();
     collect_scripts(&root, &root, &mut present)?;
     if let Some(extra) = present.difference(&listed).next() {
@@ -69,8 +76,45 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
             return Err(format!("{placeholder} appears {count} times in the hook bundle").into());
         }
     }
-    check_functions(&out)?;
     one_byte_per_character(&out)
+}
+
+fn join_parts([first, later]: &[String; 2]) -> BuildResult<String> {
+    let shared = constant_names(first)?.join(", ");
+    let defined = constant_names(later)?.join(", ");
+    let mut out = format!("{HEADER}{first}");
+    let line = out.matches('\n').count() + 6;
+    write!(
+        out,
+        "\nfunction laterPartInputs() {{\n  return {{ line: {line}, shared: {{ {shared} }} }};\n}}\n\n\
+         function npmReflinkLaterPart(require, module, shared) {{\n'use strict';\n\
+         const {{ {shared} }} = shared;\n{later}\nreturn {{ {defined} }};\n}}\n"
+    )?;
+    Ok(out)
+}
+
+fn constant_names(part: &str) -> BuildResult<Vec<&str>> {
+    let mut names = Vec::new();
+    for line in part.lines() {
+        let rest = line.strip_prefix("async ").unwrap_or(line);
+        let Some(rest) = ["function", "const", "class"]
+            .iter()
+            .find_map(|kind| rest.strip_prefix(kind))
+            .filter(|rest| rest.starts_with([' ', '*']))
+        else {
+            continue;
+        };
+        let name = rest
+            .trim_start_matches(['*', ' '])
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .next()
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err(format!("a top-level declaration has no plain name: {line}").into());
+        }
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn one_byte_per_character(script: &str) -> BuildResult<String> {
