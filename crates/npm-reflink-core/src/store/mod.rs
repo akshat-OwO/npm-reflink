@@ -204,6 +204,8 @@ impl Store {
     reason = "platform FFI for store ownership and ACL checks"
 )]
 mod sys;
+#[cfg(target_os = "macos")]
+pub(crate) use sys::{is_apfs, read_attributes_in_bulk};
 
 mod integrity;
 pub use integrity::{Integrity, IntegrityError};
