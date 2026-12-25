@@ -188,7 +188,7 @@ fn is_satisfiable(comparators: &[Comparator]) -> bool {
     result
 }
 
-fn is_js_whitespace(c: char) -> bool {
+pub(crate) fn is_js_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r')
 }
 

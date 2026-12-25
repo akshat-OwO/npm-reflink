@@ -755,6 +755,8 @@ fn registry_spec_valid_keeps_literal_star_apart_from_wildcard_ranges() {
     let too_long = format!("^{}1.0.0", "0".repeat(260));
     for spec in [
         "^00.1.0",
+        "^\t00.1.0",
+        "^\n00.1.0",
         "^0.00.1",
         "^01.0.0-0",
         "01beta",

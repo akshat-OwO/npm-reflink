@@ -73,7 +73,7 @@ fn without_leading_zeros(raw: &str) -> Option<String> {
 fn has_caret_on_padded_zero(raw: &str) -> bool {
     raw.split('^').skip(1).any(|range| {
         range
-            .trim_start_matches([' ', 'v'])
+            .trim_start_matches(|c| c == 'v' || is_js_whitespace(c))
             .split('.')
             .find(|number| *number != "0")
             .is_some_and(|number| {

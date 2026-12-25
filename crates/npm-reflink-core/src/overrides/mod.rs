@@ -6,7 +6,7 @@ use std::{
 use crate::{
     eligibility::{IneligibleReason, edge_specs, resolve_dep_location, resolve_link_target},
     lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
-    npm_semver::{MAX_LENGTH, Range, Version},
+    npm_semver::{MAX_LENGTH, Range, Version, is_js_whitespace},
 };
 
 mod contexts;
