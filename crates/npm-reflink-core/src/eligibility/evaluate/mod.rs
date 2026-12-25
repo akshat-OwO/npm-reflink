@@ -402,7 +402,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let skipped_bundles = &unpack_skips.skipped_after_unpacking;
     let loads_bundles = effective.install_strategy != InstallStrategy::Linked
         && (!skipped_bundles.is_empty() || context.bundles.has_bundlers(packages));
-    let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles));
+    let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles, resolved_by_npm));
     let forgets = loads_bundles && forgets_skipped(config, &skip_inputs, &inert, skipped_bundles);
     let mut recomputed = RecomputedFields::new(
         recorded_packages,

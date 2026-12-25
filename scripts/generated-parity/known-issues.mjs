@@ -211,7 +211,7 @@ export const RULES = [
   {
     // When nothing has to be installed, the Hidden Lockfile keeps its old flags. npm writes the ones it
     // also saves in package-lock.json. If npm didn't resolve the tree, only a package that is or was a dev
-    // dependency may keep them, and only in a project without bundled packages.
+    // dependency may keep them, and only in a project without bundled packages. Those get npm's flags.
     known: 'old flags in the Hidden Lockfile',
     docs: ACCEPTED,
     explains({ found, plain, path, run }) {
@@ -226,27 +226,11 @@ export const RULES = [
       const changesDev = new Set(flags.filter(({ field }) => field === 'dev').map(({ location }) => location));
       return flags
         .filter(({ location, field, text }) => {
-          if (!packages[location] || (field === 'extraneous' && packages[location].extraneous)) return false;
+          if (!packages[location] || isBundled(packages, location) || (field === 'extraneous' && packages[location].extraneous)) return false;
           if (!path.reason && (!['dev', 'devOptional'].includes(field) || !changesDev.has(location))) return false;
           return text.includes(`: ${packages[location][field] === true ? 'true' : '(absent)'} -> `);
         })
         .map(({ key }) => key);
-    },
-  },
-  {
-    // After npm resolved the tree, bundled packages that nothing needs lose `extraneous`, and get the
-    // flags npm leaves out next to it.
-    known: 271,
-    explains({ found, plain, path }) {
-      if (!path.reason) return [];
-      const packages = lockedPackages(plain);
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const [, location, field] = /^\["packages"\]\["([^"]+)"\]\["(extraneous|dev|optional|devOptional|peer)"\]$/.exec(at) ?? [];
-          if (packages[location]?.inBundle !== true) return false;
-          return field === 'extraneous' ? text.endsWith(': true -> (absent)') : packages[location].extraneous && text.endsWith(': (absent) -> true');
-        }),
-      );
     },
   },
   {

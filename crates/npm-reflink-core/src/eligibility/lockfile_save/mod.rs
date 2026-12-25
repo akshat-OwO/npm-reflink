@@ -1,3 +1,5 @@
+use serde_json::value::RawValue;
+
 use super::*;
 use crate::extraneous::SavedHeader;
 
@@ -85,6 +87,7 @@ pub(super) fn outdated_format(
 
 pub(super) struct SaveInputs<'s> {
     pub(super) raw: Option<&'s str>,
+    pub(super) version: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,
     pub(super) manifests: &'s ProjectManifests<'s>,
     pub(super) needs_format: bool,
@@ -200,14 +203,20 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
     let rewrite = || -> Option<(String, String)> {
         let raw = inputs.raw?;
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let lock: serde_json::Value = match serde_json::from_str(raw) {
-            Ok(v) => v,
-            Err(err) => {
-                return Some((
-                    String::new(),
-                    format!("the lockfile could not be parsed: {err}"),
-                ));
-            }
+        let version = match inputs.version {
+            Some(version) => Some(serde_json::Value::from(version)),
+            None if !raw.contains("null") => None,
+            None => match serde_json::from_str::<BTreeMap<String, &RawValue>>(raw) {
+                Ok(lock) => lock
+                    .get("version")
+                    .and_then(|raw| serde_json::from_str(raw.get()).ok()),
+                Err(err) => {
+                    return Some((
+                        String::new(),
+                        format!("the lockfile could not be parsed: {err}"),
+                    ));
+                }
+            },
         };
         if let Some(loc) = inputs.unmodeled.first() {
             return Some((
@@ -233,7 +242,7 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         let Some(root_pkg) = root_pkg else {
             return Some((String::new(), "its `package.json` can't be read".to_owned()));
         };
-        if let Some(why) = crate::extraneous::root_header_rewrite(&lock, &root_pkg) {
+        if let Some(why) = crate::extraneous::root_header_rewrite(version.as_ref(), &root_pkg) {
             return Some((String::new(), why));
         }
         None
@@ -349,6 +358,11 @@ pub(super) fn save_recomputed(
     let (Some(raw), Some(true), None) = (inputs.raw, effective.save, inputs.left_to_npm()) else {
         return;
     };
+    if recomputed.bundle_walk.is_some() && saves.noop.is_none() && saves.fresh.is_none() {
+        saves.noop = Some(Box::new(LockfileSave::of_recomputed()));
+        saves.fresh.clone_from(&saves.noop);
+        return;
+    }
     let format = &inputs.manifests.root_format;
     let rewrite = |save: Option<&LockfileSave>| {
         let base = save.map_or(raw, |save| save.contents.as_str());
