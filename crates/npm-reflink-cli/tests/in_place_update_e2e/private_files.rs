@@ -429,6 +429,8 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
     let other = h.dir("other");
     write_project(&other, &old);
     h.npm(&other, true, &["ci"]);
+    fs::set_permissions(other.join(KEEP), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(other.join(KEEP), h.tmp.path().join("keep.js")).unwrap();
     let others = snapshot_tree(&other.join("node_modules"));
     for (label, from, to, script, command, repeated) in [
         ("fresh", &old, &old, EDIT_KEEP, "ci", false),
@@ -497,5 +499,5 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
     let later = h.dir("later");
     write_project(&later, &old);
     h.npm(&later, true, &["ci"]);
-    assert_eq!(snapshot_tree(&later.join("node_modules")), others);
+    assert_trees_match_npm(&snapshot_tree(&later.join("node_modules")), &others);
 }
