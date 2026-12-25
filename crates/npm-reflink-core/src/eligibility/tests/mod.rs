@@ -5,7 +5,11 @@ use super::*;
 #[cfg(test)]
 mod cli;
 #[cfg(test)]
+mod cli_props;
+#[cfg(test)]
 mod config_layers;
+#[cfg(test)]
+mod config_props;
 #[cfg(test)]
 mod git_edges;
 #[cfg(test)]

@@ -154,6 +154,8 @@ mod extract;
 use extract::{extract_archive_bytes, extract_archive_reader, extract_archive_stream};
 
 #[cfg(test)]
+mod path_props_tests;
+#[cfg(test)]
 mod pending_tests;
 #[cfg(test)]
 mod tests;

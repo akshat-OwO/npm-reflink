@@ -54,4 +54,6 @@ mod pruned_optional_peers;
 #[cfg(test)]
 mod recomputed_fields;
 #[cfg(test)]
+mod scale;
+#[cfg(test)]
 mod support;
