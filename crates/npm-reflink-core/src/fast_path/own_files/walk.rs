@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
 
 use rayon::prelude::*;
 
-use super::OwnFiles;
+use super::{OwnFiles, skipped::Skipped};
 use crate::fast_path::{isolation::is_store_readonly_file_mode, materializer::PackageMaterializer};
 
 type FileId = (u64, u64);
@@ -44,9 +44,10 @@ impl Found {
     }
 }
 
-pub(super) fn walk(own: &OwnFiles<'_>) -> Result<Found, String> {
+pub(super) fn walk(own: &OwnFiles<'_>, skipped: &Skipped) -> Result<Found, String> {
     let walk = Walk {
         materializer: own.materializer,
+        skipped,
         fixes_modes: own.umask.file_mode(0) & 0o200 != 0,
     };
     let mut trees = Vec::new();
@@ -82,6 +83,7 @@ pub(super) fn walk(own: &OwnFiles<'_>) -> Result<Found, String> {
 
 struct Walk<'a> {
     materializer: &'a dyn PackageMaterializer,
+    skipped: &'a Skipped,
     fixes_modes: bool,
 }
 
@@ -133,13 +135,22 @@ impl Walk<'_> {
         linked: &mut Linked,
     ) -> Result<Vec<PathBuf>, String> {
         let mut folders = Vec::new();
-        for entry in fs::read_dir(folder).map_err(unreadable(folder))? {
-            let entry = entry.map_err(unreadable(folder))?;
-            let kind = entry.file_type().map_err(unreadable(folder))?;
+        let Some(listing) = self.skipped.readable(folder, fs::read_dir(folder))? else {
+            return Ok(folders);
+        };
+        for entry in listing {
+            let Some(entry) = self.skipped.readable(folder, entry)? else {
+                continue;
+            };
+            let Some(kind) = self.skipped.readable(folder, entry.file_type())? else {
+                continue;
+            };
             if kind.is_dir() {
                 folders.push(entry.path());
             } else if kind.is_file() {
-                let meta = entry.metadata().map_err(unreadable(folder))?;
+                let Some(meta) = self.skipped.readable(folder, entry.metadata())? else {
+                    continue;
+                };
                 let mode = meta.permissions().mode() & 0o7777;
                 let has_store_mode = self.fixes_modes && is_store_readonly_file_mode(mode);
                 if meta.nlink() > 1 || marked && has_store_mode {
@@ -156,8 +167,4 @@ impl Walk<'_> {
         }
         Ok(folders)
     }
-}
-
-fn unreadable(path: &Path) -> impl Fn(io::Error) -> String + '_ {
-    move |err| format!("`{}` can't be checked ({err})", path.display())
 }

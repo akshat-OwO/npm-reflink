@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use super::{RunCtx, plan::own_files};
+use super::{RunCtx, private_files::own_files};
 use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
@@ -241,6 +241,7 @@ pub(super) fn publish_empty_plan(
         ctx.npm_major,
         required_nm_roots,
         materializer,
+        store,
         &ctx.timings,
         ctx.total_start,
     )? {

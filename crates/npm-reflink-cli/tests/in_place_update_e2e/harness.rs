@@ -117,6 +117,15 @@ impl Harness {
     }
 
     pub(super) fn workspace_files(&self, name: &str, ws_deps: &[(&str, &str)]) -> Files {
+        self.workspace_files_with(name, &[("keep", "^1.0.0")], ws_deps)
+    }
+
+    pub(super) fn workspace_files_with(
+        &self,
+        name: &str,
+        root_deps: &[(&str, &str)],
+        ws_deps: &[(&str, &str)],
+    ) -> Files {
         let dir = self.dir(name);
         write_workspace(&dir);
         let ws_manifest = json!({
@@ -134,7 +143,7 @@ impl Harness {
             "name": "in-place",
             "version": "1.0.0",
             "workspaces": ["packages/*"],
-            "dependencies": { "keep": "^1.0.0" },
+            "dependencies": deps_json(root_deps),
         });
         fs::write(
             dir.join("package.json"),
@@ -198,10 +207,15 @@ parent@^1.0.0:
 "#;
 
 pub(super) fn with_own_script(files: &Files) -> Files {
+    with_own_script_in("package.json", files)
+}
+
+pub(super) fn with_own_script_in(manifest: &str, files: &Files) -> Files {
     let mut files = files.clone();
-    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
-    manifest["scripts"] = json!({ "prepare": "node -v" });
-    files[0].1 = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    let (_, text) = files.iter_mut().find(|(path, _)| path == manifest).unwrap();
+    let mut with_script: Value = serde_json::from_str(text).unwrap();
+    with_script["scripts"] = json!({ "prepare": "node -v" });
+    *text = serde_json::to_string_pretty(&with_script).unwrap() + "\n";
     files
 }
 

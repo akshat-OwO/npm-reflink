@@ -136,10 +136,9 @@ fn an_unchanged_tree_with_private_files_is_left_to_the_binary() {
         write_project(dir, &files);
         h.npm(dir, hook, &["install"]);
     }
-    let starts_with_hardlinks = cfg!(target_os = "linux");
-    if starts_with_hardlinks {
-        assert!(shared_or_read_only(&hooked).contains(&hooked.join("node_modules/keep/index.js")));
-    }
+    let starts_with_hardlinks =
+        shared_or_read_only(&hooked).contains(&hooked.join("node_modules/keep/index.js"));
+    assert!(starts_with_hardlinks || !cfg!(target_os = "linux"));
     let becomes_a_dev_dependency = |dir: &Path| {
         let file = dir.join("package.json");
         let mut root: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();

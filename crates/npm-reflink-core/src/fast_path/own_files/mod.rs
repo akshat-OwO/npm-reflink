@@ -1,6 +1,13 @@
 use std::{collections::BTreeSet, path::Path};
 
-use crate::{fast_path::materializer::PackageMaterializer, umask::Umask};
+#[cfg(unix)]
+use self::skipped::Skipped;
+#[cfg(unix)]
+use crate::{
+    fast_path::isolation::aliasing::{LOCKFILES, digests_in},
+    git_cache::GitMemo,
+};
+use crate::{fast_path::materializer::PackageMaterializer, store::Store, umask::Umask};
 
 #[cfg(unix)]
 mod copies;
@@ -8,6 +15,8 @@ mod copies;
 mod folders;
 #[cfg(unix)]
 mod record;
+#[cfg(unix)]
+mod skipped;
 #[cfg(unix)]
 mod walk;
 
@@ -31,6 +40,19 @@ impl Checked {
     pub fn is_done(&self) -> bool {
         self.shared == 0 && !self.leftovers
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Given {
+    pub files: usize,
+    pub recorded: bool,
+    pub trees: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectLock {
+    Take,
+    Held,
 }
 
 #[cfg(unix)]
@@ -58,24 +80,61 @@ impl<'a> OwnFiles<'a> {
                 ..self.checked(0, false)
             });
         }
-        self.check_every_file()
+        self.check_every_file(&Skipped::nothing())
     }
 
     pub fn give(&self) -> Result<usize, String> {
-        let _lock =
-            super::isolation::lock_project(self.materializer, self.cwd.join("node_modules"))
-                .map_err(|err| err.to_string())?;
-        let found = walk::walk(self)?;
-        let shared = found.shared;
-        copies::replace_with_copies(&found, self.materializer, self.umask)?;
-        for package in &found.marked {
-            self.materializer.clear_hardlink_marker(package);
-        }
-        let after = self.check_every_file()?;
-        if after.is_done() {
-            Ok(shared)
+        self.give_every_file(&Skipped::nothing(), ProjectLock::Take)
+    }
+
+    pub fn give_before_scripts(&self) -> Result<Given, String> {
+        self.give_what_can_be_read(ProjectLock::Take)
+    }
+
+    pub(crate) fn give_what_can_be_read(&self, lock: ProjectLock) -> Result<Given, String> {
+        let recorded = self.is_recorded();
+        let files = if recorded {
+            0
         } else {
-            Err(format!("{} files are still shared", after.shared))
+            self.give_every_file(&Skipped::what_cannot_be_read(), lock)?
+        };
+        Ok(Given {
+            files,
+            recorded,
+            trees: self.known.clone(),
+        })
+    }
+
+    fn give_every_file(&self, skipped: &Skipped, lock: ProjectLock) -> Result<usize, String> {
+        let _lock = match lock {
+            ProjectLock::Take => {
+                super::isolation::lock_project(self.materializer, self.cwd.join("node_modules"))
+                    .map_err(|err| err.to_string())?
+            }
+            ProjectLock::Held => None,
+        };
+        let before = record::state(self.cwd, &self.trees);
+        let found = walk::walk(self, skipped)?;
+        if found.has_leftovers() {
+            copies::replace_with_copies(&found, self.materializer, self.umask, skipped)?;
+        }
+        for package in &found.marked {
+            if !skipped.is_inside(package) {
+                self.materializer.clear_hardlink_marker(package);
+            }
+        }
+        if let Some(why) = skipped.first() {
+            return Err(why.clone());
+        }
+        self.record_unless_changed(before.as_deref());
+        Ok(found.shared)
+    }
+
+    fn record_unless_changed(&self, before: Option<&str>) {
+        if let Some(before) = before
+            && record::state(self.cwd, &self.trees).as_deref() == Some(before)
+        {
+            self.write(before);
         }
     }
 
@@ -96,15 +155,12 @@ impl<'a> OwnFiles<'a> {
             && !folders::has_hardlink_marker(self.cwd, &self.trees, self.materializer)
     }
 
-    fn check_every_file(&self) -> Result<Checked, String> {
+    fn check_every_file(&self, skipped: &Skipped) -> Result<Checked, String> {
         let before = record::state(self.cwd, &self.trees);
-        let found = walk::walk(self)?;
+        let found = walk::walk(self, skipped)?;
         let checked = self.checked(found.shared, found.has_leftovers());
-        if checked.is_done()
-            && let Some(before) = before
-            && record::state(self.cwd, &self.trees).as_ref() == Some(&before)
-        {
-            self.write(&before);
+        if checked.is_done() && skipped.first().is_none() {
+            self.record_unless_changed(before.as_deref());
         }
         Ok(checked)
     }
@@ -156,7 +212,42 @@ impl<'a> OwnFiles<'a> {
         Ok(0)
     }
 
+    pub fn give_before_scripts(&self) -> Result<Given, String> {
+        self.give_what_can_be_read(ProjectLock::Take)
+    }
+
+    pub(crate) fn give_what_can_be_read(&self, lock: ProjectLock) -> Result<Given, String> {
+        let _ = lock;
+        Ok(Given {
+            trees: self.known.clone(),
+            ..Given::default()
+        })
+    }
+
     pub fn renew(&self, checked: &BTreeSet<String>) {
         let _ = checked;
     }
+}
+
+#[cfg(not(unix))]
+pub fn note_entries_in_use(cwd: &Path, store: &Store) {
+    let _ = (cwd, store);
+}
+
+#[cfg(unix)]
+pub fn note_entries_in_use(cwd: &Path, store: &Store) {
+    let lockfiles = LOCKFILES.map(|lockfile| digests_in(cwd, &[lockfile]));
+    let has_git = lockfiles.iter().any(|digests| !digests.git.is_empty());
+    let mut integrities: BTreeSet<_> = lockfiles
+        .into_iter()
+        .flat_map(|digests| digests.integrities.into_values())
+        .collect();
+    if has_git {
+        integrities.extend(GitMemo::new(store.root()).recorded_integrities());
+    }
+    let entries: Vec<_> = integrities
+        .iter()
+        .filter_map(|integrity| store.lookup(integrity))
+        .collect();
+    store.note_used(&entries);
 }

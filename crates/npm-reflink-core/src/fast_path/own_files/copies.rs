@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs, io,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -8,14 +7,17 @@ use std::{
 
 use rayon::prelude::*;
 
-use super::walk::{Found, SharedFile, Tree};
+use super::{
+    skipped::Skipped,
+    walk::{Found, SharedFile, Tree},
+};
 use crate::{
     fast_path::{in_place::create_in_place_staging, materializer::PackageMaterializer},
     fault,
     umask::Umask,
 };
 
-const COPIES_PER_FOLDER: usize = 64;
+const FOLDERS_PER_COPIES_FOLDER: usize = 16;
 
 struct Staging<'a> {
     path: PathBuf,
@@ -51,71 +53,74 @@ impl Drop for KeepsModified<'_> {
     }
 }
 
-type Copies<'f> = Vec<(PathBuf, &'f Path)>;
-
 pub(super) fn replace_with_copies(
     found: &Found,
     materializer: &dyn PackageMaterializer,
     umask: Umask,
+    skipped: &Skipped,
 ) -> Result<(), String> {
-    let changed: Vec<&Tree> = found
+    let replacing = Replacing {
+        materializer,
+        umask,
+        skipped,
+    };
+    found
         .trees
         .iter()
         .filter(|tree| !tree.files.is_empty())
-        .collect();
-    let _modified: Vec<KeepsModified<'_>> = changed
-        .iter()
-        .flat_map(|tree| tree.node_modules.ancestors().take(2))
-        .map(KeepsModified::of)
-        .collect();
-    let mut stagings = Vec::new();
-    let mut by_folder: BTreeMap<&Path, Copies<'_>> = BTreeMap::new();
-    for tree in changed {
-        let staging = Staging {
-            path: create_in_place_staging(materializer, &tree.node_modules)
-                .map_err(|err| err.to_string())?,
-            materializer,
-        };
-        for (copy, installed) in copy_all(&staging.path, &tree.files, materializer, umask)? {
-            let folder = installed.parent().unwrap_or(&tree.node_modules);
-            by_folder.entry(folder).or_default().push((copy, installed));
-        }
-        stagings.push(staging);
-    }
-    by_folder
-        .into_par_iter()
-        .try_for_each(|(folder, copies)| replace_in_folder(folder, &copies))
+        .try_for_each(|tree| replacing.in_tree(tree))
 }
 
-fn copy_all<'f>(
-    staging: &Path,
-    files: &'f [SharedFile],
-    materializer: &dyn PackageMaterializer,
+struct Replacing<'a> {
+    materializer: &'a dyn PackageMaterializer,
     umask: Umask,
-) -> Result<Copies<'f>, String> {
-    files
-        .par_chunks(COPIES_PER_FOLDER)
-        .enumerate()
-        .map(|(index, files)| {
-            let folder = staging.join(index.to_string());
-            fs::create_dir(&folder).map_err(uncopied(&folder))?;
-            files
-                .iter()
-                .enumerate()
-                .map(|(index, file)| {
-                    let copy = folder.join(index.to_string());
-                    fault::step("shared-file-copied", || {
-                        copy_file(file, &copy, materializer, umask)
-                    })
-                    .map_err(uncopied(&file.path))?;
-                    Ok((copy, file.path.as_path()))
+    skipped: &'a Skipped,
+}
+
+impl Replacing<'_> {
+    fn in_tree(&self, tree: &Tree) -> Result<(), String> {
+        let _modified: Vec<KeepsModified<'_>> = tree
+            .node_modules
+            .ancestors()
+            .take(2)
+            .map(KeepsModified::of)
+            .collect();
+        let staging = Staging {
+            path: create_in_place_staging(self.materializer, &tree.node_modules)
+                .map_err(|err| err.to_string())?,
+            materializer: self.materializer,
+        };
+        let folders: Vec<&[SharedFile]> = tree
+            .files
+            .chunk_by(|file, next| file.path.parent() == next.path.parent())
+            .collect();
+        folders
+            .par_chunks(FOLDERS_PER_COPIES_FOLDER)
+            .enumerate()
+            .try_for_each(|(index, folders)| {
+                let copies = staging.path.join(index.to_string());
+                Skipped::nothing().copied(&copies, fs::create_dir(&copies))?;
+                folders.iter().enumerate().try_for_each(|(index, files)| {
+                    self.in_folder(files, &copies.join(index.to_string()))
                 })
-                .collect::<Result<Copies<'f>, String>>()
-        })
-        .try_reduce(Vec::new, |mut all, mut more| {
-            all.append(&mut more);
-            Ok(all)
-        })
+            })
+    }
+
+    fn in_folder(&self, files: &[SharedFile], copy: &Path) -> Result<(), String> {
+        let _modified = files
+            .first()
+            .and_then(|file| file.path.parent())
+            .map(KeepsModified::of);
+        for (index, file) in files.iter().enumerate() {
+            let copy = copy.with_extension(index.to_string());
+            let copied = fault::step("shared-file-copied", || {
+                copy_file(file, &copy, self.materializer, self.umask)
+            })
+            .and_then(|()| fault::step("shared-file-replaced", || fs::rename(&copy, &file.path)));
+            self.skipped.copied(&file.path, copied)?;
+        }
+        Ok(())
+    }
 }
 
 fn copy_file(
@@ -129,16 +134,4 @@ fn copy_file(
         return Ok(());
     }
     fs::set_permissions(copy, fs::Permissions::from_mode(file.mode))
-}
-
-fn replace_in_folder(folder: &Path, copies: &[(PathBuf, &Path)]) -> Result<(), String> {
-    let _modified = KeepsModified::of(folder);
-    copies.iter().try_for_each(|(copy, installed)| {
-        fault::step("shared-file-replaced", || fs::rename(copy, installed))
-            .map_err(uncopied(installed))
-    })
-}
-
-fn uncopied(path: &Path) -> impl Fn(io::Error) -> String + '_ {
-    move |err| format!("`{}` can't get its own copy ({err})", path.display())
 }

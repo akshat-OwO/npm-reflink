@@ -30,10 +30,10 @@ pub use git::{
     GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,
     GitSessionError,
 };
-pub use isolation::{isolate_hardlinked_package_in_cwd, isolate_hardlinked_tree_in_cwd};
+pub use isolation::isolate_hardlinked_package_in_cwd;
 pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle, SwapHandleKind};
 pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
-pub use own_files::{Checked, OwnFiles};
+pub use own_files::{Checked, Given, OwnFiles, note_entries_in_use};
 pub use prefetch::PrefetchRequest;
 pub use prefetch_session::{
     PREFETCH_SESSION_REASON, PrefetchEvent, PrefetchSession, run_fast_path_with_prefetch_session,

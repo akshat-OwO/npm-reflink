@@ -1,14 +1,13 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
 
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind, Platform},
     fast_path::{
         in_place::mount::mountinfo_has_mount_point,
-        isolation::{isolate_hardlinked_packages, isolate_hardlinked_tree_in_cwd},
+        isolation::isolate_hardlinked_package_in_cwd,
         materializer::{PackageMaterializer, SwapHandle},
     },
     store::{Integrity, Store, StoreEntry},
@@ -56,7 +55,7 @@ fn mountinfo_detects_same_device_bind_mounts_and_escaped_paths() {
 
 #[cfg(unix)]
 #[test]
-fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly() {
+fn a_package_gets_private_files_only_where_it_shares_them_with_the_store() {
     use std::{
         os::unix::fs::{MetadataExt as _, PermissionsExt as _},
         sync::Mutex,
@@ -243,109 +242,37 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
     fs::hard_link(&git_user_alias, user_git.join("index.js")).unwrap();
     let git_user_ino = fs::symlink_metadata(&git_user_alias).unwrap().ino();
 
-    let make_pkg = |path: &str, integrity: &str| PlannedNode {
-        path: path.to_owned(),
-        name: path.to_owned(),
-        version: Some("1.0.0".to_owned()),
-        kind: PlannedNodeKind::Package {
-            integrity: integrity.to_owned(),
-            resolved: None,
-            derived: None,
-        },
-        mutable: false,
-        in_bundle: false,
-        has_bundle_dependencies: false,
-        optional: false,
-        dev: false,
-        peer: false,
-        dev_optional: false,
-        optional_set: Vec::new(),
-        bins: BTreeMap::new(),
-    };
-    let make_git = |path: &str| PlannedNode {
-        path: path.to_owned(),
-        name: path.to_owned(),
-        version: Some("1.0.0".to_owned()),
-        kind: PlannedNodeKind::Git {
-            resolved: "git+file:///repo#0123456789abcdef0123456789abcdef01234567".to_owned(),
-            integrity: None,
-            root_dependency: true,
-        },
-        mutable: false,
-        in_bundle: false,
-        has_bundle_dependencies: false,
-        optional: false,
-        dev: false,
-        peer: false,
-        dev_optional: false,
-        optional_set: Vec::new(),
-        bins: BTreeMap::new(),
-    };
-
-    let plan = Plan {
-        command: InstallCommand::Install,
-        lockfile_version: 3,
-        install_strategy: crate::eligibility::InstallStrategy::Hoisted,
-        ignore_scripts: false,
-        rebuild_bundle: true,
-        foreground_scripts: false,
-        strict_allow_scripts: false,
-        dangerously_allow_all_scripts: false,
-        npm_umask: 0,
-        legacy_peer_deps: false,
-        color: true,
-        loglevel: "notice".to_owned(),
-        progress: true,
-        timing: false,
-        script_shell: None,
-        omit: BTreeSet::new(),
-        platform: Platform::new("linux", "x64", None::<String>),
-        nodes: vec![
-            make_pkg("node_modules/evicted-pkg", "sha512-dummy"),
-            make_pkg("node_modules/vanilla-ro-pkg", "sha512-dummy"),
-            make_pkg("node_modules/linked-pkg", "sha512-dummy"),
-            make_pkg("node_modules/cp-lr-pkg", &cp_integrity.to_sri()),
-            make_git("node_modules/git-pkg"),
-            make_git("node_modules/unmarked-git-pkg"),
-            make_git("node_modules/user-git-pkg"),
-        ],
-        linked: None,
-        prefetch: BTreeMap::new(),
-        registry_manifests: BTreeMap::new(),
-        integrity_fetches: BTreeMap::new(),
-        omitted: Default::default(),
-        unlisted: Default::default(),
-        skipped_parent_dirs: Default::default(),
-        missing_from_bundles: Default::default(),
-        skipped_bundlers: Default::default(),
-        left_out_in_tree: Default::default(),
-        inert: Default::default(),
-        listed_skips: Default::default(),
-        marks_bundled_skips: false,
-        unpack_skips: Default::default(),
-        deprecations: BTreeMap::new(),
-        funding: crate::eligibility::FundingCount::default(),
-        engine_warnings: Vec::new(),
-        config_warnings: Vec::new(),
-        lockfile_save: None,
-        noop_lockfile_save: None,
-        has_unnormalized_bins: false,
-        node_constructor_normalizes_bin: false,
-        raw_bin_diff_checks: Box::default(),
-        orphaned_extraneous: Vec::new(),
-        materialize_bin_edits: BTreeMap::new(),
-        link_target_bins: BTreeSet::new(),
-        workspace_link_bins: BTreeMap::new(),
-        saves_lockfile: false,
-        recomputed: Default::default(),
-        top_entries: BTreeMap::new(),
-        workspace_entry_text: Default::default(),
-    };
-
     let isolator = CopyIsolator {
         marked: Mutex::new(BTreeSet::from([evicted.clone(), git_pkg.clone()])),
     };
-    isolate_hardlinked_packages(&cwd, &plan, Some(&store), &isolator, true).unwrap();
+    let isolate = |names: &[&str]| {
+        for name in names {
+            isolate_hardlinked_package_in_cwd(
+                &cwd,
+                &nm.join(name),
+                &store,
+                &isolator,
+                Umask::new(0),
+            )
+            .unwrap();
+        }
+    };
+    let lock = |packages: serde_json::Value| {
+        let lockfile = serde_json::json!({ "lockfileVersion": 3, "packages": packages });
+        fs::write(cwd.join("package-lock.json"), lockfile.to_string()).unwrap();
+    };
+    lock(serde_json::json!({
+        "node_modules/cp-lr-pkg": { "integrity": cp_integrity.to_sri() },
+    }));
+    isolate(&[
+        "evicted-pkg",
+        "vanilla-ro-pkg",
+        "linked-pkg",
+        "cp-lr-pkg",
+        "git-pkg",
+        "unmarked-git-pkg",
+        "user-git-pkg",
+    ]);
 
     let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&evicted.join("package.json")), 0o644);
@@ -401,24 +328,16 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
     let mismatch_git = nm.join("mismatch-git-pkg");
     fs::create_dir_all(mismatch_git.join("lib")).unwrap();
     fs::hard_link(&git_memo_file, mismatch_git.join("lib/index.js")).unwrap();
-    fs::write(
-        cwd.join("package-lock.json"),
-        serde_json::json!({
-            "lockfileVersion": 3,
-            "packages": {
-                "node_modules/stale-root-pkg": {
-                    "resolved": "https://registry.npmjs.org/stale-root-pkg/-/stale-root-pkg-1.0.0.tgz",
-                    "integrity": Integrity::from_sha512_bytes([0xEF; 64]).to_sri(),
-                },
-                "node_modules/mismatch-git-pkg": {
-                    "resolved": "git+ssh://git@github.com/fixture/mismatch.git#0123456789abcdef0123456789abcdef01234567",
-                    "integrity": Integrity::from_sha512_bytes([0xEE; 64]).to_sri(),
-                },
-            },
-        })
-        .to_string(),
-    )
-    .unwrap();
+    lock(serde_json::json!({
+        "node_modules/stale-root-pkg": {
+            "resolved": "https://registry.npmjs.org/stale-root-pkg/-/stale-root-pkg-1.0.0.tgz",
+            "integrity": Integrity::from_sha512_bytes([0xEF; 64]).to_sri(),
+        },
+        "node_modules/mismatch-git-pkg": {
+            "resolved": "git+ssh://git@github.com/fixture/mismatch.git#0123456789abcdef0123456789abcdef01234567",
+            "integrity": Integrity::from_sha512_bytes([0xEE; 64]).to_sri(),
+        },
+    }));
 
     let stale_root = nm.join("stale-root-pkg");
     fs::create_dir_all(stale_root.join("lib")).unwrap();
@@ -461,7 +380,13 @@ fn isolate_hardlinked_packages_handles_gc_git_symlinks_and_intentional_readonly(
     let unrelated_ino = fs::symlink_metadata(many_links.join(first_unrelated))
         .unwrap()
         .ino();
-    isolate_hardlinked_tree_in_cwd(&cwd, &store, &isolator, Umask::new(0)).unwrap();
+    isolate(&[
+        "unmarked-git-pkg",
+        "user-git-pkg",
+        "mismatch-git-pkg",
+        "stale-root-pkg",
+        "many-links-pkg",
+    ]);
     let tree_meta = fs::symlink_metadata(unmarked_git.join("lib/index.js")).unwrap();
     assert_eq!(tree_meta.nlink(), 1);
     assert_ne!(tree_meta.ino(), git_memo_ino);

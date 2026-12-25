@@ -11,26 +11,6 @@ use serde_json::{Value, json};
 
 use super::request::{absolute_path, error_response, id_tag, parse_integrity, parse_npm_umask};
 
-pub(super) fn isolate_tree(
-    service: &ExtractService<Materializer>,
-    request: &Value,
-    id: &Value,
-) -> Value {
-    let (cwd, npm_umask) = match (absolute_path(request, "cwd"), parse_npm_umask(request)) {
-        (Ok(cwd), Ok(npm_umask)) => (cwd, npm_umask),
-        (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
-    };
-    match npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd(
-        &cwd,
-        service.bridge().store(),
-        service.materializer(),
-        npm_umask,
-    ) {
-        Ok(_) => json!({ "id": id, "ok": true }),
-        Err(err) => error_response(id.clone(), &err.to_string()),
-    }
-}
-
 pub(super) fn isolate_package(
     service: &ExtractService<Materializer>,
     request: &Value,

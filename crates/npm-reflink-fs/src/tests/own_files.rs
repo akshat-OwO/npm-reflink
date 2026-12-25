@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -14,14 +15,14 @@ use npm_reflink_testing::TempDir;
 
 use crate::{Materializer, sys};
 
-struct Project {
+pub(super) struct Project {
     dir: TempDir,
-    cwd: PathBuf,
-    materializer: Materializer,
+    pub(super) cwd: PathBuf,
+    pub(super) materializer: Materializer,
 }
 
 impl Project {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let project = Self {
             cwd: dir.path().join("app"),
@@ -44,7 +45,7 @@ impl Project {
         project
     }
 
-    fn path(&self, rel: &str) -> PathBuf {
+    pub(super) fn path(&self, rel: &str) -> PathBuf {
         self.cwd.join(rel)
     }
 
@@ -54,7 +55,7 @@ impl Project {
         fs::write(path, contents).unwrap();
     }
 
-    fn store_file(&self, name: &str, mode: u32) -> PathBuf {
+    pub(super) fn store_file(&self, name: &str, mode: u32) -> PathBuf {
         let path = self.dir.path().join("store").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         if !path.exists() {
@@ -68,7 +69,7 @@ impl Project {
         path
     }
 
-    fn link(&self, name: &str, mode: u32, rel: &str) {
+    pub(super) fn link(&self, name: &str, mode: u32, rel: &str) {
         let path = self.path(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::hard_link(self.store_file(name, mode), path).unwrap();
@@ -87,12 +88,21 @@ impl Project {
         self.own_files().check().unwrap()
     }
 
-    fn record(&self) -> Option<Vec<u8>> {
+    pub(super) fn root_entries(&self) -> Vec<OsString> {
+        let mut entries: Vec<_> = fs::read_dir(&self.cwd)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    pub(super) fn record(&self) -> Option<Vec<u8>> {
         sys::own_files_record(&self.path("node_modules"))
     }
 }
 
-fn meta(path: &Path) -> fs::Metadata {
+pub(super) fn meta(path: &Path) -> fs::Metadata {
     fs::symlink_metadata(path).unwrap()
 }
 
@@ -190,12 +200,10 @@ fn every_shared_file_gets_its_own_copy_wherever_it_is() {
             "{folder}"
         );
     }
-    let mut left: Vec<_> = fs::read_dir(&project.cwd)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    left.sort();
-    assert_eq!(left, ["linked", "node_modules", "package.json", "packages"]);
+    assert_eq!(
+        project.root_entries(),
+        ["linked", "node_modules", "package.json", "packages"]
+    );
 
     assert!(project.record().is_some());
     assert!(project.check().is_done());
@@ -287,4 +295,77 @@ fn a_folder_that_takes_no_attribute_is_searched_each_time() {
             .all(|check| check.is_done() && !check.recorded)
     );
     assert_eq!(recorded, None);
+}
+
+#[test]
+fn before_scripts_whatever_can_be_read_gets_its_own_copy() {
+    let project = Project::new();
+    project.link("plain", 0o444, "node_modules/plain/index.js");
+    project.link("hidden", 0o444, "node_modules/.cache/hidden/file");
+    project.link("half hidden", 0o444, "node_modules/.cache/hidden/linked");
+    project.link("half hidden", 0o444, "node_modules/plain/linked");
+    let hidden = project.path("node_modules/.cache/hidden");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        return;
+    }
+
+    let strict = project.own_files().give();
+    let copied_by_strict = meta(&project.path("node_modules/plain/index.js")).nlink() == 1;
+    let given = project.own_files().give_before_scripts();
+    let recorded = project.record();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(strict.is_err());
+    assert!(!copied_by_strict);
+    assert!(given.unwrap_err().contains(".cache/hidden"));
+    assert_eq!(recorded, None);
+    for file in ["index.js", "linked"] {
+        let file = project.path("node_modules/plain").join(file);
+        assert_eq!(meta(&file).nlink(), 1, "{}", file.display());
+    }
+
+    let given = project.own_files().give_before_scripts().unwrap();
+    assert_eq!((given.files, given.recorded), (2, false));
+    let given = project.own_files().give_before_scripts().unwrap();
+    assert_eq!((given.files, given.recorded), (0, true));
+}
+
+#[test]
+fn only_a_package_with_an_unread_folder_stays_marked_for_the_next_install() {
+    let project = Project::new();
+    let read_only = |rel: &str| {
+        project.write(rel, "contents\n");
+        fs::set_permissions(project.path(rel), fs::Permissions::from_mode(0o444)).unwrap();
+    };
+    let [whole, partly] =
+        ["node_modules/whole", "node_modules/partly"].map(|rel| project.path(rel));
+    project.link("whole", 0o444, "node_modules/whole/index.js");
+    project.link("partly", 0o444, "node_modules/partly/index.js");
+    read_only("node_modules/partly/lib/only_link.js");
+    for package in [&whole, &partly] {
+        sys::set_hardlink_marker(package);
+    }
+    let hidden = partly.join("lib");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        return;
+    }
+
+    let given = project.own_files().give_before_scripts();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    read_only("node_modules/whole/made_by_a_script.js");
+
+    assert!(given.unwrap_err().contains("partly/lib"));
+    assert!(!sys::has_hardlink_marker(&whole));
+    assert!(sys::has_hardlink_marker(&partly));
+
+    project.own_files().give_before_scripts().unwrap();
+
+    let mode = |file: PathBuf| meta(&file).mode() & 0o7777;
+    assert_eq!(mode(hidden.join("only_link.js")), 0o644);
+    assert_eq!(mode(partly.join("index.js")), 0o644);
+    assert_eq!(mode(whole.join("made_by_a_script.js")), 0o444);
+    assert!(!sys::has_hardlink_marker(&partly));
+    assert!(project.record().is_some());
 }

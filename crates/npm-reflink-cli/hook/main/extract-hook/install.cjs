@@ -97,23 +97,12 @@ function installExtractHook(
       return isolatedPrefixes.get(resolved);
     }
     const promise = (async () => {
-      if (process.env.NPM_REFLINK_HARDLINKS === '0') {
-        await x.giveOwnFilesOnce(resolved, opts);
-        return;
-      }
       if (
-        !fs.existsSync(path.join(resolved, 'node_modules')) ||
-        !(await needsMutableForProjectScripts(opts))
+        process.env.NPM_REFLINK_HARDLINKS === '0' ||
+        (fs.existsSync(path.join(resolved, 'node_modules')) &&
+          (await needsMutableForProjectScripts(opts)))
       ) {
-        return;
-      }
-      ensureClient(opts);
-      if (x.client && !x.client.dead) {
-        await x.client.request({
-          op: 'isolate-tree',
-          cwd: resolved,
-          umask: typeof opts.umask === 'number' ? opts.umask : undefined,
-        });
+        await x.giveOwnFilesOnce(resolved, opts);
       }
     })();
     isolatedPrefixes.set(resolved, promise);

@@ -582,33 +582,47 @@ fn post_resolve_links_the_bins_npm_loaded_from_the_lockfile() {
 }
 
 #[test]
-fn a_project_with_own_scripts_keeps_the_addresses_in_its_lockfile() {
+fn a_new_lockfile_of_a_project_with_own_scripts_is_npms() {
     if !assert_npm_available() {
         return;
     }
     let h = Harness::new();
-    let files = h.project_files("gen-own-scripts", OLD);
-    let dir = h.dir("own-scripts");
-    write_project(&dir, &files);
-    h.npm(&dir, true, &["ci"]);
-    write_project(&dir, &with_own_script(&files));
-    let lockfile = dir.join("package-lock.json");
-    let installed = || {
-        let text = fs::read_to_string(&lockfile).unwrap();
-        let mut packages = serde_json::from_str::<Value>(&text).unwrap()["packages"].take();
-        packages.as_object_mut().unwrap().remove("");
-        packages
-    };
-    let before = installed();
-    fs::remove_file(&lockfile).unwrap();
-
-    let stderr = stderr_str(&h.npm(&dir, true, &["install"]));
-    assert!(
-        stderr.contains("post-resolve fast-path: fallback: the project's own scripts"),
-        "{stderr}"
+    let root = h.project_files("gen-own-scripts", OLD);
+    let workspace = h.workspace_files_with(
+        "gen-ws-own-scripts",
+        &[("changer", "1.0.0")],
+        &[("changer", "2.0.0")],
     );
-    let copies_files_before_npm_resolves = npm_major_version().is_some_and(|major| major >= 12);
-    if !copies_files_before_npm_resolves {
-        assert_eq!(installed(), before);
+    for (label, files, manifest, own_tree) in [
+        ("root", &root, "package.json", "node_modules"),
+        (
+            "workspace",
+            &workspace,
+            "packages/ws/package.json",
+            "packages/ws/node_modules",
+        ),
+    ] {
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(&format!("{label}-{side}")));
+        for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
+            write_project(dir, files);
+            h.npm(dir, hook, &["ci"]);
+            assert!(dir.join(own_tree).is_dir(), "{label}");
+            write_project(dir, &with_own_script_in(manifest, files));
+            fs::remove_file(dir.join("package-lock.json")).unwrap();
+        }
+
+        let plain = h.npm(&vanilla, false, &["install"]);
+        let out = h.npm(&hooked, true, &["install"]);
+
+        let stderr = stderr_str(&out);
+        assert_eq!(
+            stderr.contains("post-resolve fast-path: fallback: the project's own scripts"),
+            label == "root",
+            "{label}: {stderr}"
+        );
+        assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
+        let lockfile = |dir: &Path| fs::read_to_string(dir.join("package-lock.json")).unwrap();
+        assert!(lockfile(&vanilla).contains("\"integrity\""), "{label}");
+        assert_projects_match(&vanilla, &hooked);
     }
 }

@@ -3,6 +3,8 @@ mod materialize;
 #[cfg(unix)]
 mod own_files;
 #[cfg(unix)]
+mod own_files_stopped;
+#[cfg(unix)]
 mod umask;
 
 use std::{

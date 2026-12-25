@@ -239,3 +239,153 @@ fn updates_with_private_files_stay_private_and_match_npm() {
         assert_eq!(prepared, runs, "{}", dir.display());
     }
 }
+
+const EDITS_FILES: &str = r#"
+const fs = require('fs');
+for (const file of ['index.js', 'dist/node_modules/deeper/index.js', 'build/tool']) {
+  const path = `node_modules/keep/${file}`;
+  if (process.argv[2]) fs.chmodSync(path, 0o644);
+  fs.appendFileSync(path, 'edited\n');
+}
+"#;
+
+fn with_script_that_edits(files: &Files, event: &str, script: &str) -> Files {
+    let mut files = files.clone();
+    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
+    manifest["scripts"] = json!({ event: script });
+    files[0].1 = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    files.push(("edit.js".to_owned(), EDITS_FILES.to_owned()));
+    files
+}
+
+fn script_ran(dir: &Path) -> bool {
+    fs::read_to_string(dir.join("node_modules/keep/index.js"))
+        .unwrap()
+        .ends_with("edited\n")
+}
+
+fn share_files_with(other: &Path, dir: &Path, hooked: bool) {
+    add_build_output(dir);
+    for (from, to) in [
+        ("node_modules/changer/index.js", DEEPER),
+        (
+            "node_modules/changer/package.json",
+            "node_modules/keep/build/tool",
+        ),
+    ] {
+        let to = dir.join(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        if hooked {
+            fs::hard_link(other.join(from), to).unwrap();
+        } else {
+            fs::copy(dir.join(from), to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_projects_own_scripts_edit_no_file_another_project_uses() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let old = h.project_files("gen-old", OLD);
+    let new = h.project_files("gen-new", &[OLD, &[("added", "^1.0.0")]].concat());
+    let other = h.dir("other");
+    write_project(&other, &old);
+    h.npm(&other, true, &["ci"]);
+    let others = snapshot_tree(&other.join("node_modules"));
+    for (label, to, event, command) in [
+        ("unchanged", &old, "postinstall", "install"),
+        ("added", &new, "postinstall", "install"),
+        ("before", &new, "preinstall", "install"),
+        ("rebuild", &old, "postinstall", "rebuild"),
+    ] {
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(&format!("{label}-{side}")));
+        for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
+            write_project(dir, &old);
+            h.npm(dir, hook, &["ci"]);
+            share_files_with(&other, dir, hook);
+            write_project(dir, &with_script_that_edits(to, event, "node edit.js"));
+        }
+        let plain = h.npm(&vanilla, false, &[command]);
+        let out = h.npm(&hooked, true, &[command]);
+        let stderr = stderr_str(&out);
+        assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
+        assert!(!stderr.contains("npm warn"), "{label}: {stderr}");
+        let npm_runs_it = label != "rebuild" || npm_major_version() < Some(12);
+        assert_eq!(script_ran(&vanilla), npm_runs_it, "{label}: {stderr}");
+        if !npm_runs_it {
+            continue;
+        }
+        assert_eq!(
+            snapshot_tree(&other.join("node_modules")),
+            others,
+            "{label}: another project's files changed"
+        );
+        assert_projects_match(&vanilla, &hooked);
+        assert_eq!(
+            shared_or_read_only(&hooked),
+            Vec::<PathBuf>::new(),
+            "{label}: {stderr}"
+        );
+        if label == "added" {
+            let out = h.npm(&hooked, true, &["install"]);
+            let stderr = stderr_str(&out);
+            assert!(stderr.contains("own files: recorded"), "{label}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let old = h.project_files("gen-old", OLD);
+    let other = h.dir("other");
+    write_project(&other, &old);
+    h.npm(&other, true, &["ci"]);
+    for (label, command) in [("unchanged", "install"), ("rebuild", "rebuild")] {
+        let dir = h.dir(label);
+        write_project(&dir, &old);
+        h.npm(&dir, true, &["ci"]);
+        share_files_with(&other, &dir, true);
+        let script = "node edit.js writable";
+        write_project(&dir, &with_script_that_edits(&old, "postinstall", script));
+        let out = h
+            .npm_cmd(&dir, true)
+            .env("NPM_REFLINK_TEST_FAULT", "shared-file-copied=ENOSPC")
+            .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+            .env(ENTRY_CHECK_IDLE_ENV, "1")
+            .arg(command)
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(out.status.success(), "{label}: {stderr}");
+        assert_eq!(
+            stderr.contains("no space left"),
+            script_ran(&dir),
+            "{label}: {stderr}"
+        );
+        assert!(!stderr.contains("npm warn"), "{label}: {stderr}");
+
+        let edited = || {
+            store_entry_dirs(&h.tmp.path().join("store"))
+                .iter()
+                .any(|entry| {
+                    fs::read_to_string(entry.join("index.js"))
+                        .is_ok_and(|text| text.ends_with("edited\n"))
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while edited() {
+            assert!(
+                Instant::now() < deadline,
+                "{label}: the store keeps an edit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
