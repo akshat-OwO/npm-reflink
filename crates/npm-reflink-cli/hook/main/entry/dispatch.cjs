@@ -9,6 +9,8 @@ function dispatchFastPath(h) {
     ui,
     gitFastPath,
     prefetchFastPath,
+    confirmedByNpm,
+    cwd,
     postResolveRun,
     reportReasons,
     parsed,
@@ -43,7 +45,7 @@ function dispatchFastPath(h) {
             );
             return;
           }
-          fallBackToNpm(outcome.fallback, outcome.postResolve);
+          fallBackToNpm(outcome.fallback, outcome.postResolve, outcome.rulesOutLinked);
           runNpm();
         });
       return {};
@@ -85,6 +87,14 @@ function dispatchFastPath(h) {
   }
   if (result.status === 'prefetch') {
     deferToMain(() => prefetchFastPath(result));
+    return;
+  }
+  const answer =
+    result.ifUnchanged && result.ifUnchanged.confirmable && process.env.NPM_REFLINK_POST_RESOLVE !== '0'
+      ? readNpmAnswer(fs, path, cwd)
+      : null;
+  if (answer) {
+    deferToMain(() => confirmedByNpm(result, answer));
     return;
   }
   if (result.status !== 'done' && result.status !== 'noop') {

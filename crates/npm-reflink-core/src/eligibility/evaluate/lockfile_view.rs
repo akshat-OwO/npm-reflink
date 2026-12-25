@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     extraneous::is_at_or_below,
-    ideal_tree::{DepFlags, LazyFlagGraph},
+    ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
 
 pub(super) struct PrunedView<'a> {
@@ -90,6 +90,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     left_out: &BTreeSet<&str>,
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
+    confirmed_by_npm: bool,
 ) -> Result<FlaggedView<'p, 'a>, IneligibleReason> {
     let verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
@@ -111,14 +112,22 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             effective.legacy_peer_deps,
             verified.then_some(&overridden),
             &mut trusts_peer_optional,
+            match cmd {
+                InstallCommand::Ci => UncheckedSpecs::TrustedUnlessPeer,
+                _ if confirmed_by_npm => UncheckedSpecs::ConfirmedByNpm,
+                _ => UncheckedSpecs::ResolvedAgain,
+            },
             &adds_missing_optional,
         ) {
-            sink.report(IneligibleReason::ManifestOutOfSync {
-                path: edge.from,
-                detail: format!(
-                    "dependency `{}` (`{}`): {}",
-                    edge.name, edge.spec, edge.detail
-                ),
+            let detail = format!(
+                "dependency `{}` (`{}`): {}",
+                edge.name, edge.spec, edge.detail
+            );
+            let path = edge.from;
+            sink.report(if edge.unchecked {
+                IneligibleReason::UncheckedSpec { path, detail }
+            } else {
+                IneligibleReason::ManifestOutOfSync { path, detail }
             })?;
         } else if let Some(edge) = resolved_again
             .into_iter()

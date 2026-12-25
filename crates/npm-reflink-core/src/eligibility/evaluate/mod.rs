@@ -237,6 +237,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &left_out,
         overrides,
         resolved_by_npm,
+        known.unchecked_specs,
     )?;
     let recorded_packages = packages;
     let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {

@@ -50,6 +50,32 @@ pub(crate) struct ProblemEdge {
     pub name: String,
     pub spec: String,
     pub detail: String,
+    pub unchecked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UncheckedSpecs {
+    ResolvedAgain,
+    ConfirmedByNpm,
+    TrustedUnlessPeer,
+}
+
+struct Problem {
+    detail: String,
+    unchecked: bool,
+}
+
+impl Problem {
+    fn known(detail: String) -> Self {
+        Self {
+            detail,
+            unchecked: false,
+        }
+    }
+}
+
+fn npm_cannot_check(verdict: Option<bool>, locked: &LockfilePackage<'_>) -> bool {
+    verdict.is_none() && locked.resolved.is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -62,10 +88,12 @@ fn edge_problem<'a>(
     peer: Option<bool>,
     overridden: &crate::overrides::OverriddenEdges,
     trusts_peer_optional: &mut dyn FnMut() -> bool,
-) -> (Option<String>, Option<&'a str>) {
+    unchecked_specs: UncheckedSpecs,
+) -> (Option<Problem>, Option<&'a str>) {
     let peer_optional = peer == Some(true);
     let Some(raw_target) = resolve_raw_dep_location(packages, from, name) else {
-        return ((!peer_optional).then(|| UNRESOLVED.to_owned()), None);
+        let missing = (!peer_optional).then(|| Problem::known(UNRESOLVED.to_owned()));
+        return (missing, None);
     };
     let Some(raw_entry) = packages.get(raw_target) else {
         return (None, None);
@@ -89,27 +117,44 @@ fn edge_problem<'a>(
     } else {
         registry_spec_valid(target, target_entry, spec)
     };
-    let valid = !peer_local && verdict.unwrap_or(peer.is_none());
+    let unchecked = !peer_local
+        && unchecked_specs != UncheckedSpecs::TrustedUnlessPeer
+        && npm_cannot_check(verdict, raw_entry);
+    let presumed = if unchecked {
+        unchecked_specs == UncheckedSpecs::ConfirmedByNpm
+    } else {
+        peer.is_none()
+    };
+    let valid = !peer_local && verdict.unwrap_or(presumed);
     if valid || (peer_optional && trusts_peer_optional()) {
         return (None, link_target);
     }
     let version = target_entry.version.as_deref().unwrap_or("no version");
     let detail = if peer_local {
         format!("the peer is locked in its own `node_modules` at `{raw_target}` (`PEER LOCAL`)")
+    } else if unchecked {
+        format!(
+            "npm can't check locked `{target}` (`{version}`), which has no `resolved`, against it"
+        )
     } else if verdict.is_none() {
         format!("npm-reflink can't check locked `{target}` (`{version}`) against the peer spec")
     } else {
         format!("locked `{target}` (`{version}`) does not satisfy it")
     };
-    (
-        Some(format!(
+    let problem = Problem {
+        detail: format!(
             "{detail}, so npm resolves `{name}` again and may reject the install, dedupe or \
              replace packages"
-        )),
-        link_target,
-    )
+        ),
+        unchecked,
+    };
+    (Some(problem), link_target)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the lockfile graph plus what npm trusts in it"
+)]
 pub(crate) fn first_problem_edge(
     packages: &Packages<'_>,
     graph: &LockfileGraph<'_>,
@@ -117,6 +162,7 @@ pub(crate) fn first_problem_edge(
     legacy_peer_deps: bool,
     verified_overrides: Option<&crate::overrides::OverriddenEdges>,
     trusts_peer_optional: &mut dyn FnMut() -> bool,
+    unchecked_specs: UncheckedSpecs,
     adds_missing_optional: &dyn Fn() -> bool,
 ) -> Option<ProblemEdge> {
     let unverified = crate::overrides::OverriddenEdges::new();
@@ -149,7 +195,7 @@ pub(crate) fn first_problem_edge(
             } else {
                 effective_peer(entry, name, top)
             };
-            let (detail, link_target) = edge_problem(
+            let (problem, link_target) = edge_problem(
                 packages,
                 loc,
                 top,
@@ -158,13 +204,14 @@ pub(crate) fn first_problem_edge(
                 peer,
                 overridden,
                 trusts_peer_optional,
+                unchecked_specs,
             );
             if let Some(target) = link_target
                 && visited.insert(target)
             {
                 queue.push(target);
             }
-            if let Some(detail) = detail {
+            if let Some(Problem { detail, unchecked }) = problem {
                 keep(
                     &mut found,
                     ProblemEdge {
@@ -172,6 +219,7 @@ pub(crate) fn first_problem_edge(
                         name: name.to_owned(),
                         spec: spec.to_owned(),
                         detail,
+                        unchecked,
                     },
                 );
             }
@@ -180,8 +228,14 @@ pub(crate) fn first_problem_edge(
 
     let mut reached: Option<Vec<bool>> = None;
     if verified_overrides.is_some()
-        && let Some(edge) =
-            first_invalid_dependency(packages, graph, &visited, overridden, &mut reached)
+        && let Some(edge) = first_invalid_dependency(
+            packages,
+            graph,
+            &visited,
+            overridden,
+            unchecked_specs,
+            &mut reached,
+        )
     {
         keep(&mut found, edge);
     }
@@ -200,6 +254,7 @@ pub(crate) fn first_problem_edge(
                 name: dependency.name.to_owned(),
                 spec: dependency.spec.to_owned(),
                 detail: UNRESOLVED.to_owned(),
+                unchecked: false,
             },
         );
     }
@@ -224,7 +279,7 @@ pub(crate) fn first_problem_edge(
             if bundles(entry, name) {
                 continue;
             }
-            let (Some(detail), _) = edge_problem(
+            let (Some(Problem { detail, unchecked }), _) = edge_problem(
                 packages,
                 loc,
                 top,
@@ -233,6 +288,7 @@ pub(crate) fn first_problem_edge(
                 Some(optional),
                 overridden,
                 trusts_peer_optional,
+                unchecked_specs,
             ) else {
                 continue;
             };
@@ -246,6 +302,7 @@ pub(crate) fn first_problem_edge(
                     name: name.to_owned(),
                     spec: spec.to_owned(),
                     detail,
+                    unchecked,
                 },
             );
             return found;
@@ -310,6 +367,7 @@ fn first_invalid_dependency(
     graph: &LockfileGraph<'_>,
     checked: &BTreeSet<&str>,
     overridden: &crate::overrides::OverriddenEdges,
+    unchecked_specs: UncheckedSpecs,
     reached: &mut Option<Vec<bool>>,
 ) -> Option<ProblemEdge> {
     let entries: Vec<&LockfilePackage<'_>> = packages.values().collect();
@@ -324,12 +382,15 @@ fn first_invalid_dependency(
             if in_range || checked.contains(location) || bundles(entries[from], edge.name) {
                 continue;
             }
+            let verdict = registry_spec_valid(locations[edge.to], target, edge.spec);
             let in_range = !target.link
-                && registry_spec_valid(locations[edge.to], target, edge.spec) != Some(false);
+                && verdict.unwrap_or(
+                    unchecked_specs != UncheckedSpecs::ResolvedAgain || target.resolved.is_some(),
+                );
             if in_range {
                 continue;
             }
-            let (Some(detail), _) = edge_problem(
+            let (Some(Problem { detail, unchecked }), _) = edge_problem(
                 packages,
                 location,
                 false,
@@ -338,6 +399,7 @@ fn first_invalid_dependency(
                 None,
                 overridden,
                 &mut || false,
+                unchecked_specs,
             ) else {
                 continue;
             };
@@ -349,6 +411,7 @@ fn first_invalid_dependency(
                 name: edge.name.to_owned(),
                 spec: edge.spec.to_owned(),
                 detail,
+                unchecked,
             });
         }
     }

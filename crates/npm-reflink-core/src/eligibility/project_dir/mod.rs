@@ -10,9 +10,15 @@ pub struct EvaluatedDir {
     pub argv: Vec<String>,
     pub integrity_lookup: LookupStats,
     pub resolvable: bool,
-    pub if_resolved_unchanged: Option<Box<Plan>>,
+    pub if_resolved_unchanged: Option<PlanIfUnchanged>,
     pub unresolvable_because: Option<&'static str>,
     pub rules_out_linked: bool,
+}
+
+#[derive(Debug)]
+pub enum PlanIfUnchanged {
+    Resolved(Box<Plan>),
+    Confirmed(Box<Plan>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +63,7 @@ impl IntegrityDirs {
             skips: skipped.or_else(|| unsupported.map(KnownSkips::Unsupported)),
             unpacked: None,
             is_final_tree: self.resolved_by_npm(),
+            unchecked_specs: false,
         }
     }
 
@@ -384,6 +391,7 @@ pub(crate) fn evaluate_lockfile_raw(
                 .or(dirs.known_by_npm().skips),
             unpacked: Some(unpacked),
             is_final_tree: dirs.resolved_by_npm(),
+            unchecked_specs: true,
         },
     )
 }
