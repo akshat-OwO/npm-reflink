@@ -151,7 +151,35 @@ fn one_check_waits_after_many_installs_and_holds_nothing_of_npms() {
 }
 
 const WAITING_SCRIPT: &str = "node -e \"const fs = require('node:fs'); fs.writeFileSync('ready', ''); \
-    setInterval(() => fs.existsSync('release') && process.exit(+fs.readFileSync('release')), 20)\"";
+    setTimeout(() => process.exit(3), 60000); setInterval(() => { \
+    if (!fs.existsSync('package.json')) process.exit(3); \
+    if (fs.existsSync('release')) process.exit(+fs.readFileSync('release')); }, 20)\"";
+
+struct RunningGroup {
+    leader: Option<u32>,
+}
+
+impl RunningGroup {
+    fn of(leader: &std::process::Child) -> Self {
+        Self {
+            leader: Some(leader.id()),
+        }
+    }
+
+    fn has_ended(mut self) {
+        self.leader = None;
+    }
+}
+
+impl Drop for RunningGroup {
+    fn drop(&mut self) {
+        if let Some(leader) = self.leader {
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{leader}")])
+                .status();
+        }
+    }
+}
 
 #[test]
 fn a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install() {
@@ -161,10 +189,13 @@ fn a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install() {
         return;
     }
     let signal = |signal: &str, pid: &str| {
-        let sent = Command::new("kill").args([signal, pid]).status().unwrap();
+        let sent = Command::new("kill")
+            .args([signal, "--", pid])
+            .status()
+            .unwrap();
         assert!(sent.success(), "kill {signal} {pid}");
     };
-    for end in ["success", "failing script", "interrupt", "killed worker"] {
+    for end in ["success", "failing script", "signal to npm alone", "Ctrl-C"] {
         let setup = Setup::downloading(WAITING_SCRIPT);
         let store = setup.store.path();
         let install = |boot: &str| {
@@ -174,10 +205,12 @@ fn a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install() {
                 .env(ENTRY_CHECK_IDLE_ENV, "600000")
                 .env("NPM_REFLINK_TEST_BOOT_ID", boot)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .process_group(0);
             cmd
         };
         let npm = install("first").spawn().unwrap();
+        let group = RunningGroup::of(&npm);
         let project = setup.project.path();
         wait_until("npm to run the script", || project.join("ready").exists());
         let lists = || {
@@ -196,36 +229,35 @@ fn a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install() {
             "{end}: before npm ends"
         );
 
-        match end {
-            "interrupt" => signal("-INT", &npm.id().to_string()),
-            "killed worker" => {
-                let workers = running("worker", setup.cache.path());
-                assert_eq!(workers.len(), 1, "{workers:?}");
-                signal("-KILL", &workers[0]);
-            }
-            _ => {}
-        }
-        if end != "interrupt" {
-            let status = if end == "failing script" { "1" } else { "0" };
+        let release = |status: &str| {
             fs::write(project.join("release.part"), status).unwrap();
             fs::rename(project.join("release.part"), project.join("release")).unwrap();
+        };
+        match end {
+            "success" => release("0"),
+            "failing script" => release("1"),
+            "signal to npm alone" => signal("-INT", &npm.id().to_string()),
+            _ => signal("-INT", &format!("-{}", npm.id())),
         }
         let out = npm.wait_with_output().unwrap();
-        let succeeds = ["success", "killed worker"].contains(&end);
+        group.has_ended();
         assert_eq!(
             out.status.success(),
-            succeeds,
+            end == "success",
             "{end}: {}",
             stderr_str(&out)
         );
-        if end != "killed worker" {
+        if end != "Ctrl-C" {
             wait_until("the worker to start the check", || {
                 running("check-entries", store).len() == 1
             });
             continue;
         }
 
-        assert_eq!(running("check-entries", store), [""; 0]);
+        wait_until("Ctrl-C to end the worker", || {
+            running("worker", setup.cache.path()).is_empty()
+        });
+        assert_eq!(running("check-entries", store), [""; 0], "Ctrl-C");
         assert_eq!(lists(), 1);
         let installed = project.join("node_modules/alpha-pkg/index.js");
         let pristine = fs::read(&installed).unwrap();
@@ -237,6 +269,7 @@ fn a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install() {
                 fs::write(&index, "").unwrap();
             }
         }
+        release("0");
         let out = install("second").output().unwrap();
         assert_ok(&out, "npm ci after a reboot");
         assert_eq!(fs::read(&installed).unwrap(), pristine);
