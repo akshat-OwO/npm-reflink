@@ -42,13 +42,9 @@ const CRITICAL_CALLS: &[&str] = &[
     "write_lockfile_saves",
 ];
 
-const ERROR_HANDLING_METHODS: &[&str] = &[
-    "unwrap_or_else",
-    "or_else",
-    "inspect_err",
-    "expect",
-    "unwrap",
-];
+const TERMINAL_ERROR_HANDLERS: &[&str] = &["unwrap_or_else", "inspect_err", "expect", "unwrap"];
+
+const PASSTHROUGH_COMBINATORS: &[&str] = &["or_else", "and_then", "map", "map_err"];
 
 pub(super) fn check(ctx: &FileCtx<'_>, code: &[Token], out: &mut Vec<Violation>) {
     if ctx.class.test {
@@ -143,14 +139,33 @@ fn strip_enclosing_parens<'a>(src: &str, mut expr: &'a [Token]) -> &'a [Token] {
 }
 
 fn is_handled_after_call(src: &str, expr: &[Token], close: usize) -> bool {
-    if text(src, expr, close + 1) == "?" {
-        return true;
+    let mut pos = close;
+    loop {
+        if text(src, expr, pos + 1) == "?" {
+            return true;
+        }
+        if text(src, expr, pos + 1) != "." {
+            return false;
+        }
+        let Some(method) = expr.get(pos + 2).filter(|t| t.kind == Kind::Ident) else {
+            return false;
+        };
+        let Some(open) = call_open_paren(src, expr, pos + 3) else {
+            return false;
+        };
+        let Some(next_close) = matching_paren(src, expr, open) else {
+            return false;
+        };
+        let name = method.text(src);
+        if TERMINAL_ERROR_HANDLERS.contains(&name) {
+            return true;
+        }
+        if PASSTHROUGH_COMBINATORS.contains(&name) {
+            pos = next_close;
+            continue;
+        }
+        return false;
     }
-    text(src, expr, close + 1) == "."
-        && expr
-            .get(close + 2)
-            .is_some_and(|t| t.kind == Kind::Ident && ERROR_HANDLING_METHODS.contains(&t.text(src)))
-        && call_open_paren(src, expr, close + 3).is_some()
 }
 
 fn find_dropped_critical_call(src: &str, expr: &[Token]) -> Option<String> {

@@ -223,6 +223,21 @@ fn silent_error_drop_flags_critical_operations_in_production_code() {
             &[],
         ),
         (
+            "fn f() {\n    let _ = fs::write(p, b).or_else(|_| fs::write(q, b));\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() -> io::Result<()> {\n    let _ = fs::write(p, b).or_else(|_| fs::write(q, b))?;\n    Ok(())\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = fs::write(p, b).or_else(|_| fs::write(q, b)).unwrap_or_else(|e| report(e));\n}\n",
+            SRC,
+            &[],
+        ),
+        (
             "fn f() {\n    let _ = fs::copy(p, q).unwrap_or_else(|e| { report(e); 0 });\n}\n",
             SRC,
             &[],
