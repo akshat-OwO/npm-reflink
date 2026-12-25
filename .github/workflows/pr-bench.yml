@@ -22,7 +22,16 @@ on:
       profile:
         description: "Micro-benchmark profile"
         type: choice
-        options: [all, small-first, private-files, post-resolve, bundled, scripts]
+        options:
+          - all
+          - hook-noop
+          - small-warm-store
+          - small-empty-store-warm-cache
+          - small-empty-store-cold-cache
+          - private-files
+          - post-resolve
+          - bundled
+          - scripts
         default: all
       rounds:
         description: "Interleaved rounds per profile"

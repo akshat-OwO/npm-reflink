@@ -75,12 +75,31 @@ test('parseArgs parses required flags, defaults, and optional overrides', () => 
   assert.equal(custom.releaseBin, '/tmp/rel');
   assert.equal(custom.releaseSha, 'v0.9.0');
   assert.equal(custom.npmBin, '/opt/npm/bin');
-  assert.deepEqual(custom.profiles, ['small-first', 'bundled', 'post-resolve']);
+  assert.deepEqual(custom.profiles, ['small-warm-store', 'bundled', 'post-resolve']);
   assert.equal(custom.rounds, 5);
   assert.equal(custom.aaControl, false);
   assert.equal(custom.counters, false);
   assert.equal(custom.jsonOut, '/tmp/out.json');
   assert.equal(custom.seed, 42);
+
+  const emptyStoreAndNoop = parseArgs([
+    '--head-bin',
+    '/tmp/head',
+    '--head-sha',
+    '111',
+    '--base-bin',
+    '/tmp/base',
+    '--base-sha',
+    '222',
+    '--profile',
+    'hook-noop,small-empty-store-warm-cache,small-empty-store-cold-cache,small-warm-store,small-first',
+  ]);
+  assert.deepEqual(emptyStoreAndNoop.profiles, [
+    'hook-noop',
+    'small-empty-store-warm-cache',
+    'small-empty-store-cold-cache',
+    'small-warm-store',
+  ]);
 
   const explicitOn = parseArgs([
     '--head-bin',
@@ -192,12 +211,24 @@ test('stats and paired bootstrap CI detect clear shifts and no-change baselines'
     'path mismatch (base=done, head=fallback: cache-miss)',
   );
   assert.equal(
+    classifyVerdict(flatCi, null, { base: 'hook-noop', head: 'hook-noop' }),
+    'no change',
+  );
+  assert.equal(
+    classifyVerdict(flatCi, null, { base: 'done-after-prefetch', head: 'done-after-prefetch' }),
+    'no change',
+  );
+  assert.equal(
+    classifyVerdict(flatCi, null, { base: 'hook-noop', head: 'fallback: hook-not-loaded' }),
+    'path mismatch (base=hook-noop, head=fallback: hook-not-loaded)',
+  );
+  assert.equal(
     classifyVerdict(flatCi, null, { base: 'fallback: cache-miss', head: 'fallback: cache-miss' }),
     'fallback (fallback: cache-miss)',
   );
 });
 
-test('parsePathStatus distinguishes fast-path, post-resolve, and fallback', () => {
+test('parsePathStatus distinguishes fast-path, prefetch, post-resolve, hook-noop, and fallback', () => {
   assert.equal(
     parsePathStatus('[npm-reflink] fast-path status=done plan=0.40ms total=12.00ms\n'),
     'done',
@@ -208,10 +239,29 @@ test('parsePathStatus distinguishes fast-path, post-resolve, and fallback', () =
   );
   assert.equal(
     parsePathStatus(
+      '[npm-reflink] fast-path status=prefetch plan=0.20ms total=2.00ms\n' +
+        '[npm-reflink] fast-path status=done plan=0.30ms total=25.00ms\n',
+    ),
+    'done-after-prefetch',
+  );
+  assert.equal(
+    parsePathStatus(
       '[npm-reflink] fast-path status=fallback reason="missing lockfile" plan=0.10ms total=1.00ms\n' +
         '[npm-reflink] fast-path status=done plan=0.30ms total=25.00ms\n',
     ),
     'done-after-resolve',
+  );
+  assert.equal(
+    parsePathStatus('[npm-reflink-probe] hook-loaded=true main-loaded=false\n'),
+    'hook-noop',
+  );
+  assert.equal(
+    parsePathStatus('[npm-reflink-probe] hook-loaded=false main-loaded=false\n'),
+    'fallback: hook-not-loaded',
+  );
+  assert.equal(
+    parsePathStatus('[npm-reflink-probe] hook-loaded=true main-loaded=true\n'),
+    'fallback: hook-main-loaded-on-noop',
   );
   assert.equal(
     parsePathStatus('[npm-reflink] fast-path status=fallback reason="cache-miss" plan=0.10ms\n'),
@@ -286,7 +336,25 @@ test('formatMarkdownReport stamps SHAs, binary digests, metadata, and counter di
     config: { rounds: 5, aaControl: true, counters: true },
     profiles: [
       {
-        name: 'small-first',
+        name: 'hook-noop',
+        arms: {
+          base: { summary: { median: 60.0 }, pathStatus: 'hook-noop' },
+          head: { summary: { median: 60.1 }, pathStatus: 'hook-noop' },
+        },
+        comparisons: {
+          headVsBase: { deltaMs: 0.1, deltaPct: 0.2, ciLowMs: -1.0, ciHighMs: 1.0 },
+          aaControl: { deltaMs: 0.0, deltaPct: 0.0, ciLowMs: -0.8, ciHighMs: 0.8 },
+          headVsRelease: { deltaMs: 0.1, deltaPct: 0.2, ciLowMs: -1.0, ciHighMs: 1.0 },
+        },
+        verdict: 'no change',
+        counters: {
+          base: { hasCounters: false },
+          head: { hasCounters: false },
+        },
+        counterDiff: [],
+      },
+      {
+        name: 'small-warm-store',
         arms: {
           base: { summary: { median: 50.0 }, pathStatus: 'done' },
           head: { summary: { median: 48.0 }, pathStatus: 'done' },
@@ -334,7 +402,9 @@ test('formatMarkdownReport stamps SHAs, binary digests, metadata, and counter di
   assert.match(md, /darwin\/arm64, fs=`apfs`/);
   assert.match(md, /Node v24\.0\.0, npm 11\.0\.0/);
   assert.match(md, /1\.10 1\.20 1\.30/);
-  assert.match(md, /\| `small-first` \| `done` \| 50\.0 \| 48\.0 \|/);
+  assert.match(md, /\| `hook-noop` \| `hook-noop` \| 60\.0 \| 60\.1 \|/);
+  assert.match(md, /expected: no-op hook exits before loading hook-main/);
+  assert.match(md, /\| `small-warm-store` \| `done` \| 50\.0 \| 48\.0 \|/);
   assert.match(md, /\| `fs_lstat` \| 40 \| 30 \| -10 \|/);
   assert.doesNotMatch(md, /zero_metric/);
   assert.match(md, /Base binary did not emit counters/);
@@ -371,7 +441,12 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
       releaseBin: null,
       releaseSha: null,
       npmBin: null,
-      profiles: ['small-first'],
+      profiles: [
+        'hook-noop',
+        'small-warm-store',
+        'small-empty-store-warm-cache',
+        'small-empty-store-cold-cache',
+      ],
       rounds: 2,
       aaControl: true,
       counters: true,
@@ -381,38 +456,70 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
       seed: 123,
     });
 
-    assert.equal(report.profiles.length, 1);
-    const [profile] = report.profiles;
-    assert.equal(profile.name, 'small-first');
-    assert.equal(profile.arms.base.timesMs.length, 2);
-    assert.equal(profile.arms.head.timesMs.length, 2);
-    assert.equal(profile.arms['base-aa'].timesMs.length, 2);
-    assert.equal(profile.arms.base.pathStatus, 'done');
-    assert.equal(profile.arms.head.pathStatus, 'done');
-    assert.ok(Number.isFinite(profile.arms.head.summary.median));
-    assert.ok(Number.isFinite(profile.comparisons.headVsBase.ciLowMs));
-    assert.ok(Number.isFinite(profile.comparisons.aaControl.ciHighMs));
+    assert.equal(report.profiles.length, 4);
+    const byName = Object.fromEntries(report.profiles.map((p) => [p.name, p]));
 
-    const hookTotals = profile.counters.head.bySource.hook;
-    const fpTotals = profile.counters.head.bySource['fast-path'];
-    assert.ok(hookTotals && hookTotals.hook_bundle_bytes > 0, `missing hook counters: ${JSON.stringify(profile.counters.head)}`);
-    assert.ok(fpTotals, `missing fast-path counters: ${JSON.stringify(profile.counters.head)}`);
+    assert.equal(byName['hook-noop'].arms.base.pathStatus, 'hook-noop');
+    assert.equal(byName['hook-noop'].arms.head.pathStatus, 'hook-noop');
+    assert.equal(byName['hook-noop'].arms.base.timesMs.length, 2);
+
+    const warmProfile = byName['small-warm-store'];
+    assert.equal(warmProfile.arms.base.timesMs.length, 2);
+    assert.equal(warmProfile.arms.head.timesMs.length, 2);
+    assert.equal(warmProfile.arms['base-aa'].timesMs.length, 2);
+    assert.equal(warmProfile.arms.base.pathStatus, 'done');
+    assert.equal(warmProfile.arms.head.pathStatus, 'done');
+    assert.ok(Number.isFinite(warmProfile.arms.head.summary.median));
+    assert.ok(Number.isFinite(warmProfile.comparisons.headVsBase.ciLowMs));
+    assert.ok(Number.isFinite(warmProfile.comparisons.aaControl.ciHighMs));
+
+    const hookTotals = warmProfile.counters.head.bySource.hook;
+    const fpTotals = warmProfile.counters.head.bySource['fast-path'];
+    assert.ok(hookTotals && hookTotals.hook_bundle_bytes > 0, `missing hook counters: ${JSON.stringify(warmProfile.counters.head)}`);
+    assert.ok(fpTotals, `missing fast-path counters: ${JSON.stringify(warmProfile.counters.head)}`);
     const materialized =
       (fpTotals.pkg_clonefile || 0) +
       (fpTotals.pkg_reflink || 0) +
       (fpTotals.pkg_hardlink || 0) +
       (fpTotals.pkg_copy || 0);
     assert.equal(materialized, 12, `expected 12 packages materialized, got ${JSON.stringify(fpTotals)}`);
-    for (const row of profile.counterDiff) {
+    for (const row of warmProfile.counterDiff) {
       assert.equal(row.delta, 0, `same binary should have 0 delta for ${row.key}: ${JSON.stringify(row)}`);
     }
+
+    const emptyWarm = byName['small-empty-store-warm-cache'];
+    assert.equal(emptyWarm.arms.base.pathStatus, 'done');
+    assert.equal(emptyWarm.arms.head.pathStatus, 'done');
+    const emptyWarmFp = emptyWarm.counters.head.bySource['fast-path'];
+    assert.ok(
+      emptyWarmFp.store_lookup > (emptyWarmFp.store_hit || 0),
+      `expected empty-store misses before cacache hydration, got ${JSON.stringify(emptyWarmFp)}`,
+    );
+    const emptyWarmMat =
+      (emptyWarmFp.pkg_clonefile || 0) +
+      (emptyWarmFp.pkg_reflink || 0) +
+      (emptyWarmFp.pkg_hardlink || 0) +
+      (emptyWarmFp.pkg_copy || 0);
+    assert.equal(emptyWarmMat, 4, `expected 4 packages materialized, got ${JSON.stringify(emptyWarmFp)}`);
+
+    const emptyCold = byName['small-empty-store-cold-cache'];
+    assert.equal(emptyCold.arms.base.pathStatus, 'done-after-prefetch');
+    assert.equal(emptyCold.arms.head.pathStatus, 'done-after-prefetch');
+    assert.ok(
+      (emptyCold.counters.head.bySource.hook?.spawn_ingest_stream || 0) > 0 ||
+        (emptyCold.counters.head.bySource.hook?.spawn_worker || 0) > 0,
+      `expected cold-cache prefetch ingest spawn, got ${JSON.stringify(emptyCold.counters.head)}`,
+    );
 
     assert.ok(fs.existsSync(jsonOut));
     const saved = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     assert.equal(saved.builds.head.sha256, saved.builds.base.sha256);
     const md = formatMarkdownReport(saved);
     assert.match(md, /smoke-head/);
-    assert.match(md, /small-first/);
+    assert.match(md, /hook-noop/);
+    assert.match(md, /small-warm-store/);
+    assert.match(md, /small-empty-store-warm-cache/);
+    assert.match(md, /small-empty-store-cold-cache/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

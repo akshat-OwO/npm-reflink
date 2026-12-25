@@ -1,4 +1,5 @@
 (function npmReflinkHook() {
+  initHookCounters();
   try {
     const h = hookContext();
     if (!h) {

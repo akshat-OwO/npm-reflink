@@ -44,38 +44,11 @@ const HANDLED_COMMANDS = [
   const path = require('node:path');
   const file = path.join(__dirname, MAIN_MODULE);
 
-  const countersOn = process.env.NPM_REFLINK_COUNTERS === '1';
-  const hookCounters = countersOn
-    ? {
-        source: 'hook',
-        hook_bundle_bytes: 0,
-        hook_v8_cache_bytes: 0,
-        hook_v8_cache_hit: 0,
-        hook_v8_cache_miss: 0,
-        hook_compiled: 0,
-        spawn_fast_path: 0,
-        spawn_worker: 0,
-        spawn_ingest_stream: 0,
-        spawn_reap_trash: 0,
-        spawn_relink_bins: 0,
-        spawn_rollback_publication: 0,
-      }
-    : null;
-
   let source;
   try {
     source = fs.readFileSync(file, 'utf8');
   } catch {
     return;
-  }
-  if (hookCounters) {
-    hookCounters.hook_bundle_bytes = Buffer.byteLength(source, 'utf8');
-    process.once('exit', () => {
-      try {
-        process.stderr.write(`[npm-reflink] counters ${JSON.stringify(hookCounters)}\n`);
-      } catch {
-      }
-    });
   }
 
   let cacheFile = null;
@@ -118,32 +91,20 @@ const HANDLED_COMMANDS = [
     compiled = null;
   }
   if (typeof compiled !== 'function') {
-    if (hookCounters) {
-      hookCounters.hook_compiled = 1;
-      hookCounters.hook_v8_cache_miss = 1;
-    }
     module.exports = require(file);
     return;
-  }
-
-  if (hookCounters) {
-    hookCounters.hook_compiled = 1;
-    if (cachedData !== undefined) {
-      hookCounters.hook_v8_cache_bytes = cachedData.length;
-    }
-    if (cachedData !== undefined && script && !script.cachedDataRejected) {
-      hookCounters.hook_v8_cache_hit = 1;
-    } else {
-      hookCounters.hook_v8_cache_miss = 1;
-    }
   }
 
   const Module = require('node:module');
   const main = new Module(file, module);
   main.filename = file;
   main.paths = Module._nodeModulePaths(__dirname);
-  if (hookCounters) {
-    main.npmReflinkCounters = hookCounters;
+  if (process.env.NPM_REFLINK_COUNTERS === '1') {
+    main.npmReflinkLoad = [
+      source.length,
+      cachedData ? cachedData.length : 0,
+      cachedData !== undefined && !script.cachedDataRejected ? 1 : 0,
+    ];
   }
   require.cache[file] = main;
   if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {

@@ -34,11 +34,14 @@ node scripts/bench-pr.mjs \
 
 Available `--profile` values:
 
-- `small-first`: small 12-package `npm ci` with a fresh empty `$HOME` and cold hook startup on every trial.
-- `private-files`: 28-package `npm ci` with `NPM_REFLINK_HARDLINKS=0`.
-- `post-resolve`: 18-package `npm install` without a lockfile (post-resolve Fast-Path).
-- `bundled`: bundled dependencies plus regular dependencies (`npm ci`).
-- `scripts`: `npm ci` with a dependency `postinstall` script.
+- `hook-noop`: no-op `npm --version` with `NODE_OPTIONS` loading `hook.cjs` (verifies `hook.cjs` ran without loading `hook-main`, isolating loader parse/startup cost).
+- `small-warm-store` (alias `small-first`): small 12-package `npm ci` with a **warm** Package Store and npm cache, plus a fresh empty `$HOME` (cold hook V8 cache) on every trial.
+- `small-empty-store-warm-cache`: small 4-package `npm ci` with a fresh **empty** Package Store and empty `$HOME` on every trial, plus a pre-warmed `npm_config_cache` cloned cleanly per trial.
+- `small-empty-store-cold-cache`: small 4-package `npm ci` with a fresh **empty** Package Store, empty `$HOME`, and empty `npm_config_cache` on every trial (downloads from the local loopback registry via prefetch).
+- `private-files`: 28-package `npm ci` with `NPM_REFLINK_HARDLINKS=0` (warm store).
+- `post-resolve`: 18-package `npm install` without a lockfile (post-resolve Fast-Path, warm store).
+- `bundled`: bundled dependencies plus regular dependencies (`npm ci`, warm store).
+- `scripts`: `npm ci` with a dependency `postinstall` script (warm store).
 - `all`: runs every profile above.
 
 To run the same comparison on GitHub Actions Linux (ext4) and/or macOS (APFS) runners:

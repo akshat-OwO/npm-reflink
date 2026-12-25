@@ -13,7 +13,7 @@
 //     --base-bin <path> --base-sha <sha> \
 //     [--release-bin <path> --release-sha <sha>] \
 //     [--npm-bin <dir>] \
-//     [--profile <small-first|private-files|post-resolve|bundled|scripts|all>] \
+//     [--profile <hook-noop|small-warm-store|small-empty-store-warm-cache|small-empty-store-cold-cache|private-files|post-resolve|bundled|scripts|all>] \
 //     [--rounds <n>] [--aa-control | --no-aa-control] \
 //     [--counters | --no-counters] [--json-out <file>] \
 //     [--work-dir <dir>] [--keep-work-dir] [--seed <n>]
@@ -29,7 +29,19 @@ import { fileURLToPath } from 'node:url';
 import { Registry } from './generated-parity/registry.mjs';
 
 export const COUNTER_PREFIX = '[npm-reflink] counters ';
-export const PROFILE_NAMES = ['small-first', 'private-files', 'post-resolve', 'bundled', 'scripts'];
+export const PROFILE_NAMES = [
+  'hook-noop',
+  'small-warm-store',
+  'small-empty-store-warm-cache',
+  'small-empty-store-cold-cache',
+  'private-files',
+  'post-resolve',
+  'bundled',
+  'scripts',
+];
+export const PROFILE_ALIASES = {
+  'small-first': 'small-warm-store',
+};
 
 const DEFAULT_ROUNDS = 7;
 const BOOTSTRAP_SAMPLES = 2000;
@@ -45,7 +57,7 @@ function usage(message) {
       '  --base-bin <path> --base-sha <sha> \\',
       '  [--release-bin <path> --release-sha <sha>] \\',
       '  [--npm-bin <dir>] \\',
-      '  [--profile <small-first|private-files|post-resolve|bundled|scripts|all>] \\',
+      `  [--profile <${[...PROFILE_NAMES, 'all'].join('|')}>] \\`,
       '  [--rounds <n>] [--aa-control | --no-aa-control] \\',
       '  [--counters | --no-counters] [--json-out <file>] \\',
       '  [--work-dir <dir>] [--keep-work-dir] [--seed <n>]',
@@ -102,10 +114,15 @@ export function parseArgs(argv) {
           for (const name of PROFILE_NAMES) {
             if (!opts.profiles.includes(name)) opts.profiles.push(name);
           }
-        } else if (PROFILE_NAMES.includes(item)) {
-          if (!opts.profiles.includes(item)) opts.profiles.push(item);
         } else {
-          fail(`unknown profile '${item}'; expected one of ${[...PROFILE_NAMES, 'all'].join(', ')}`);
+          const resolved = PROFILE_ALIASES[item] || item;
+          if (PROFILE_NAMES.includes(resolved)) {
+            if (!opts.profiles.includes(resolved)) opts.profiles.push(resolved);
+          } else {
+            fail(
+              `unknown profile '${item}'; expected one of ${[...PROFILE_NAMES, 'all'].join(', ')}`,
+            );
+          }
         }
       }
     } else if (arg === '--rounds') {
@@ -288,14 +305,32 @@ export function classifyVerdict(comparison, aaComparison = null, paths = null) {
 export function parsePathStatus(stderr) {
   let finalStatus = null;
   let sawFallback = false;
+  let sawPrefetch = false;
   let lastFallbackReason = null;
   for (const line of String(stderr || '').split('\n')) {
+    const probeMatch =
+      /\[npm-reflink-probe\] hook-loaded=(true|false) main-loaded=(true|false)/.exec(line);
+    if (probeMatch) {
+      if (probeMatch[1] !== 'true') {
+        return 'fallback: hook-not-loaded';
+      }
+      if (probeMatch[2] === 'true') {
+        return 'fallback: hook-main-loaded-on-noop';
+      }
+      return 'hook-noop';
+    }
     const fpMatch =
       /\[npm-reflink\] fast-path status=(\S+)(?:\s+reason=("(?:\\.|[^"])*"|\S+))?/.exec(line);
     if (fpMatch) {
       const status = fpMatch[1];
       if (status === 'done' || status === 'noop') {
-        finalStatus = sawFallback ? `${status}-after-resolve` : status;
+        finalStatus = sawFallback
+          ? `${status}-after-resolve`
+          : sawPrefetch
+            ? `${status}-after-prefetch`
+            : status;
+      } else if (status === 'prefetch') {
+        sawPrefetch = true;
       } else if (status === 'fallback') {
         sawFallback = true;
         let reason = fpMatch[2] || 'unknown';
@@ -398,33 +433,107 @@ function makeLinearChainPackages(prefix, count, extra = () => ({})) {
 }
 
 function buildProfileFixture(profileName) {
-  if (profileName === 'small-first') {
+  const name = PROFILE_ALIASES[profileName] || profileName;
+
+  if (name === 'hook-noop') {
+    return {
+      name: 'hook-noop',
+      description: 'No-op `npm --version` with `NODE_OPTIONS` loading `hook.cjs` (isolates loader cost)',
+      packages: {},
+      rootManifest: null,
+      command: ['--version'],
+      env: {},
+      noProject: true,
+      isHookNoop: true,
+      freshHomeEachTrial: false,
+      freshStoreEachTrial: false,
+      freshCacheMode: 'reuse',
+      removeLockfileEachTrial: false,
+    };
+  }
+
+  if (name === 'small-warm-store') {
     const packages = makeLinearChainPackages('small', 12, (i) =>
       i % 4 === 0 ? { bin: { [`small-cli-${i}`]: 'cli.js' } } : {},
     );
     return {
-      name: 'small-first',
-      description: 'Small 12-pkg `npm ci` with fresh empty `$HOME` and cold hook startup',
+      name: 'small-warm-store',
+      description:
+        'Small 12-pkg `npm ci` with warm Package Store, fresh empty `$HOME`, and cold hook startup',
       packages,
       rootManifest: {
-        name: 'bench-small-first',
+        name: 'bench-small-warm-store',
         version: '1.0.0',
         dependencies: { 'small-pkg-01': '1.0.0' },
       },
       command: ['ci', '--no-audit', '--no-fund'],
       env: {},
+      noProject: false,
+      isHookNoop: false,
       freshHomeEachTrial: true,
+      freshStoreEachTrial: false,
+      freshCacheMode: 'reuse',
       removeLockfileEachTrial: false,
     };
   }
 
-  if (profileName === 'private-files') {
+  if (name === 'small-empty-store-warm-cache') {
+    const packages = makeLinearChainPackages('ewarm', 4, (i) =>
+      i === 4 ? { bin: { 'ewarm-cli': 'cli.js' } } : {},
+    );
+    return {
+      name: 'small-empty-store-warm-cache',
+      description:
+        'Small 4-pkg `npm ci` with fresh empty Package Store, fresh empty `$HOME`, and cloned warm npm cache',
+      packages,
+      rootManifest: {
+        name: 'bench-small-empty-store-warm-cache',
+        version: '1.0.0',
+        dependencies: { 'ewarm-pkg-01': '1.0.0' },
+      },
+      command: ['ci', '--no-audit', '--no-fund'],
+      env: {},
+      noProject: false,
+      isHookNoop: false,
+      freshHomeEachTrial: true,
+      freshStoreEachTrial: true,
+      freshCacheMode: 'clone-warm',
+      removeLockfileEachTrial: false,
+    };
+  }
+
+  if (name === 'small-empty-store-cold-cache') {
+    const packages = makeLinearChainPackages('ecold', 4, (i) =>
+      i === 4 ? { bin: { 'ecold-cli': 'cli.js' } } : {},
+    );
+    return {
+      name: 'small-empty-store-cold-cache',
+      description:
+        'Small 4-pkg `npm ci` with fresh empty Package Store, fresh empty `$HOME`, and fresh empty npm cache',
+      packages,
+      rootManifest: {
+        name: 'bench-small-empty-store-cold-cache',
+        version: '1.0.0',
+        dependencies: { 'ecold-pkg-01': '1.0.0' },
+      },
+      command: ['ci', '--no-audit', '--no-fund'],
+      env: {},
+      noProject: false,
+      isHookNoop: false,
+      freshHomeEachTrial: true,
+      freshStoreEachTrial: true,
+      freshCacheMode: 'empty',
+      removeLockfileEachTrial: false,
+    };
+  }
+
+  if (name === 'private-files') {
     const packages = makeLinearChainPackages('priv', 28, (i) =>
       i % 5 === 0 ? { bin: { [`priv-cli-${i}`]: 'bin.js' } } : {},
     );
     return {
       name: 'private-files',
-      description: '28-pkg `npm ci` with `NPM_REFLINK_HARDLINKS=0` (private files)',
+      description: '28-pkg `npm ci` with `NPM_REFLINK_HARDLINKS=0` (private files, warm store)',
       packages,
       rootManifest: {
         name: 'bench-private-files',
@@ -433,16 +542,20 @@ function buildProfileFixture(profileName) {
       },
       command: ['ci', '--no-audit', '--no-fund'],
       env: { NPM_REFLINK_HARDLINKS: '0' },
+      noProject: false,
+      isHookNoop: false,
       freshHomeEachTrial: false,
+      freshStoreEachTrial: false,
+      freshCacheMode: 'reuse',
       removeLockfileEachTrial: false,
     };
   }
 
-  if (profileName === 'post-resolve') {
+  if (name === 'post-resolve') {
     const packages = makeLinearChainPackages('res', 18);
     return {
       name: 'post-resolve',
-      description: '18-pkg `npm install` without lockfile (post-resolve Fast-Path)',
+      description: '18-pkg `npm install` without lockfile (post-resolve Fast-Path, warm store)',
       packages,
       rootManifest: {
         name: 'bench-post-resolve',
@@ -451,12 +564,16 @@ function buildProfileFixture(profileName) {
       },
       command: ['install', '--no-audit', '--no-fund'],
       env: {},
+      noProject: false,
+      isHookNoop: false,
       freshHomeEachTrial: false,
+      freshStoreEachTrial: false,
+      freshCacheMode: 'reuse',
       removeLockfileEachTrial: true,
     };
   }
 
-  if (profileName === 'bundled') {
+  if (name === 'bundled') {
     const packages = {
       ...makeLinearChainPackages('reg', 10),
       'leaf-a': { '1.0.0': {} },
@@ -483,7 +600,7 @@ function buildProfileFixture(profileName) {
     };
     return {
       name: 'bundled',
-      description: 'Bundled dependencies + regular deps `npm ci`',
+      description: 'Bundled dependencies + regular deps `npm ci` (warm store)',
       packages,
       rootManifest: {
         name: 'bench-bundled',
@@ -492,12 +609,16 @@ function buildProfileFixture(profileName) {
       },
       command: ['ci', '--no-audit', '--no-fund'],
       env: {},
+      noProject: false,
+      isHookNoop: false,
       freshHomeEachTrial: false,
+      freshStoreEachTrial: false,
+      freshCacheMode: 'reuse',
       removeLockfileEachTrial: false,
     };
   }
 
-  if (profileName === 'scripts') {
+  if (name === 'scripts') {
     const packages = {
       ...makeLinearChainPackages('scr', 10),
       'scripted-pkg': {
@@ -511,7 +632,7 @@ function buildProfileFixture(profileName) {
     };
     return {
       name: 'scripts',
-      description: '11-pkg `npm ci` with a dependency `postinstall` script',
+      description: '11-pkg `npm ci` with a dependency `postinstall` script (warm store)',
       packages,
       rootManifest: {
         name: 'bench-scripts',
@@ -520,7 +641,11 @@ function buildProfileFixture(profileName) {
       },
       command: ['ci', '--no-audit', '--no-fund'],
       env: {},
+      noProject: false,
+      isHookNoop: false,
       freshHomeEachTrial: false,
+      freshStoreEachTrial: false,
+      freshCacheMode: 'reuse',
       removeLockfileEachTrial: false,
     };
   }
@@ -615,6 +740,12 @@ function resolveBinInfo(label, binPath, sha) {
   };
 }
 
+function formatNodeRequire(filePath) {
+  return /\s/.test(filePath)
+    ? `--require="${filePath.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+    : `--require=${filePath}`;
+}
+
 function makeIsolatedEnv({
   pathVar,
   home,
@@ -624,6 +755,7 @@ function makeIsolatedEnv({
   npmrc,
   registryUrl,
   hookPath,
+  extraRequire = null,
   extraEnv = {},
   counters = false,
   debug = false,
@@ -644,8 +776,9 @@ function makeIsolatedEnv({
     NPM_REFLINK_DIR: store,
     ...extraEnv,
   };
-  if (hookPath) {
-    env.NODE_OPTIONS = `--require=${hookPath}`;
+  const requires = [hookPath, extraRequire].filter(Boolean).map(formatNodeRequire);
+  if (requires.length > 0) {
+    env.NODE_OPTIONS = requires.join(' ');
   }
   if (counters) {
     env.NPM_REFLINK_COUNTERS = '1';
@@ -808,7 +941,11 @@ export function formatMarkdownReport(report) {
         (r) => (r.base ?? 0) !== 0 || (r.head ?? 0) !== 0,
       );
       if (rows.length === 0) {
-        lines.push('_No counters emitted (neither binary supports `NPM_REFLINK_COUNTERS=1`)._');
+        if (profile.arms?.head?.pathStatus === 'hook-noop') {
+          lines.push('_No counters emitted (expected: no-op hook exits before loading hook-main)._');
+        } else {
+          lines.push('_No counters emitted (neither binary supports `NPM_REFLINK_COUNTERS=1`)._');
+        }
         lines.push('');
         continue;
       }
@@ -839,6 +976,49 @@ export function formatMarkdownReport(report) {
   }
 
   return `${lines.join('\n').trimEnd()}\n`;
+}
+
+function prepareTrialContext({ arm, fixture, suffix, cacheTemplate, pathVar }) {
+  const toClean = [];
+  let home = arm.home;
+  let hookPath = arm.hookPath;
+  if (fixture.freshHomeEachTrial) {
+    home = path.join(arm.armDir, `home-${suffix}`);
+    makeWritableAndRemove(home);
+    fs.mkdirSync(home, { recursive: true });
+    hookPath = prepareHookForArm(arm.spec.build.bin, home, pathVar);
+    toClean.push(home);
+  }
+  let store = arm.store;
+  if (fixture.freshStoreEachTrial) {
+    store = path.join(arm.armDir, `store-${suffix}`);
+    makeWritableAndRemove(store);
+    fs.mkdirSync(store, { recursive: true });
+    toClean.push(store);
+  }
+  let cache = arm.cache;
+  if (fixture.freshCacheMode === 'clone-warm') {
+    cache = path.join(arm.armDir, `cache-${suffix}`);
+    makeWritableAndRemove(cache);
+    fs.cpSync(cacheTemplate, cache, { recursive: true });
+    toClean.push(cache);
+  } else if (fixture.freshCacheMode === 'empty') {
+    cache = path.join(arm.armDir, `cache-${suffix}`);
+    makeWritableAndRemove(cache);
+    fs.mkdirSync(cache, { recursive: true });
+    toClean.push(cache);
+  }
+  return {
+    home,
+    hookPath,
+    store,
+    cache,
+    cleanup() {
+      for (const dir of toClean) {
+        makeWritableAndRemove(dir);
+      }
+    },
+  };
 }
 
 // --- Runner -------------------------------------------------------------------------------------
@@ -886,9 +1066,12 @@ export async function runBench(opts) {
     const rng = createRng(opts.seed);
     const profileResults = [];
 
-    for (const profileName of opts.profiles) {
-      const fixture = buildProfileFixture(profileName);
-      registry.serve({ packages: fixture.packages, publicTarballs: false });
+    for (const rawProfileName of opts.profiles) {
+      const fixture = buildProfileFixture(rawProfileName);
+      const profileName = fixture.name;
+      if (!fixture.noProject) {
+        registry.serve({ packages: fixture.packages, publicTarballs: false });
+      }
 
       const profileDir = path.join(workDir, `profile-${profileName}`);
       // Clear any previous run's template/lockfile/stores when reusing --work-dir so stale
@@ -896,37 +1079,90 @@ export async function runBench(opts) {
       makeWritableAndRemove(profileDir);
       fs.mkdirSync(profileDir, { recursive: true });
 
-      // Generate canonical package-lock.json once with plain npm (unless profile is lockfile-free).
-      const templateDir = path.join(profileDir, 'template');
-      fs.mkdirSync(templateDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(templateDir, 'package.json'),
-        `${JSON.stringify(fixture.rootManifest, null, 2)}\n`,
-      );
-      if (!fixture.removeLockfileEachTrial) {
-        const genHome = path.join(profileDir, 'gen-home');
-        const genCache = path.join(profileDir, 'gen-cache');
-        fs.mkdirSync(genHome, { recursive: true });
-        await runNpm({
-          npmExe,
-          args: ['install', '--package-lock-only', '--no-audit', '--no-fund'],
-          cwd: templateDir,
-          env: makeIsolatedEnv({
-            pathVar,
-            home: genHome,
-            tmp: tmpDir,
-            cache: genCache,
-            store: path.join(profileDir, 'gen-store'),
-            npmrc,
-            registryUrl: registry.url,
-          }),
-          label: `${profileName}:lockgen`,
-        });
+      let lockfileText = null;
+      let manifestText = null;
+      let cacheTemplate = null;
+      let hookProbePath = null;
+
+      if (fixture.isHookNoop) {
+        hookProbePath = path.join(profileDir, 'hook-probe.cjs');
+        fs.writeFileSync(
+          hookProbePath,
+          [
+            "'use strict';",
+            "const fs = require('node:fs');",
+            'const p = fs.realpathSync(process.env.NPM_REFLINK_PROBE_HOOK);',
+            'const loaded = Object.prototype.hasOwnProperty.call(require.cache, p);',
+            'const mainLoaded = Object.keys(require.cache).some((k) => /[\\\\/]hook-main-[^\\\\/]+\\.cjs$/.test(k));',
+            'process.stderr.write(`[npm-reflink-probe] hook-loaded=${loaded} main-loaded=${mainLoaded}\\n`);',
+            '',
+          ].join('\n'),
+        );
       }
-      const lockfileText = fixture.removeLockfileEachTrial
-        ? null
-        : fs.readFileSync(path.join(templateDir, 'package-lock.json'), 'utf8');
-      const manifestText = fs.readFileSync(path.join(templateDir, 'package.json'), 'utf8');
+
+      if (!fixture.noProject) {
+        // Generate canonical package-lock.json once with plain npm (unless profile is lockfile-free).
+        const templateDir = path.join(profileDir, 'template');
+        fs.mkdirSync(templateDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(templateDir, 'package.json'),
+          `${JSON.stringify(fixture.rootManifest, null, 2)}\n`,
+        );
+        if (!fixture.removeLockfileEachTrial) {
+          const genHome = path.join(profileDir, 'gen-home');
+          const genCache = path.join(profileDir, 'gen-cache');
+          fs.mkdirSync(genHome, { recursive: true });
+          await runNpm({
+            npmExe,
+            args: ['install', '--package-lock-only', '--no-audit', '--no-fund'],
+            cwd: templateDir,
+            env: makeIsolatedEnv({
+              pathVar,
+              home: genHome,
+              tmp: tmpDir,
+              cache: genCache,
+              store: path.join(profileDir, 'gen-store'),
+              npmrc,
+              registryUrl: registry.url,
+            }),
+            label: `${profileName}:lockgen`,
+          });
+        }
+        lockfileText = fixture.removeLockfileEachTrial
+          ? null
+          : fs.readFileSync(path.join(templateDir, 'package-lock.json'), 'utf8');
+        manifestText = fs.readFileSync(path.join(templateDir, 'package.json'), 'utf8');
+
+        if (fixture.freshCacheMode === 'clone-warm') {
+          cacheTemplate = path.join(profileDir, 'cache-template');
+          const seedProj = path.join(profileDir, 'cache-seed-project');
+          const seedHome = path.join(profileDir, 'cache-seed-home');
+          fs.mkdirSync(cacheTemplate, { recursive: true });
+          fs.mkdirSync(seedProj, { recursive: true });
+          fs.mkdirSync(seedHome, { recursive: true });
+          fs.writeFileSync(path.join(seedProj, 'package.json'), manifestText);
+          if (lockfileText !== null) {
+            fs.writeFileSync(path.join(seedProj, 'package-lock.json'), lockfileText);
+          }
+          await runNpm({
+            npmExe,
+            args: fixture.command,
+            cwd: seedProj,
+            env: makeIsolatedEnv({
+              pathVar,
+              home: seedHome,
+              tmp: tmpDir,
+              cache: cacheTemplate,
+              store: path.join(profileDir, 'cache-seed-store'),
+              npmrc,
+              registryUrl: registry.url,
+            }),
+            label: `${profileName}:cache-seed`,
+          });
+          makeWritableAndRemove(seedProj);
+          makeWritableAndRemove(seedHome);
+        }
+      }
 
       // Prepare each arm's isolated store, npm cache, hook, and warm up once.
       const arms = {};
@@ -942,6 +1178,7 @@ export async function runBench(opts) {
         const hookPath = prepareHookForArm(spec.build.bin, home, pathVar);
 
         const resetProject = () => {
+          if (fixture.noProject) return;
           makeWritableAndRemove(path.join(proj, 'node_modules'));
           fs.writeFileSync(path.join(proj, 'package.json'), manifestText);
           if (lockfileText !== null) {
@@ -951,27 +1188,7 @@ export async function runBench(opts) {
           }
         };
 
-        // Warm-up pass populates store & npm cache (and V8 hook cache for non-freshHome profiles).
-        resetProject();
-        await runNpm({
-          npmExe,
-          args: fixture.command,
-          cwd: proj,
-          env: makeIsolatedEnv({
-            pathVar,
-            home,
-            tmp: tmpDir,
-            cache,
-            store,
-            npmrc,
-            registryUrl: registry.url,
-            hookPath,
-            extraEnv: fixture.env,
-          }),
-          label: `${profileName}:${spec.id}:warmup`,
-        });
-
-        arms[spec.id] = {
+        const arm = {
           spec,
           armDir,
           home,
@@ -982,6 +1199,39 @@ export async function runBench(opts) {
           resetProject,
           timesMs: [],
         };
+
+        // Warm-up pass populates warm stores/caches (or warms OS binary pages for fresh-store profiles).
+        resetProject();
+        const warmupTrial = prepareTrialContext({
+          arm,
+          fixture,
+          suffix: 'warmup',
+          cacheTemplate,
+          pathVar,
+        });
+        try {
+          await runNpm({
+            npmExe,
+            args: fixture.command,
+            cwd: proj,
+            env: makeIsolatedEnv({
+              pathVar,
+              home: warmupTrial.home,
+              tmp: tmpDir,
+              cache: warmupTrial.cache,
+              store: warmupTrial.store,
+              npmrc,
+              registryUrl: registry.url,
+              hookPath: warmupTrial.hookPath,
+              extraEnv: fixture.env,
+            }),
+            label: `${profileName}:${spec.id}:warmup`,
+          });
+        } finally {
+          warmupTrial.cleanup();
+        }
+
+        arms[spec.id] = arm;
       }
 
       // Randomized interleaved timed rounds with NPM_REFLINK_COUNTERS unset.
@@ -990,77 +1240,82 @@ export async function runBench(opts) {
         for (const armId of order) {
           const arm = arms[armId];
           arm.resetProject();
-
-          let trialHome = arm.home;
-          let trialHook = arm.hookPath;
-          if (fixture.freshHomeEachTrial) {
-            trialHome = path.join(arm.armDir, `home-r${round}`);
-            makeWritableAndRemove(trialHome);
-            fs.mkdirSync(trialHome, { recursive: true });
-            trialHook = prepareHookForArm(arm.spec.build.bin, trialHome, pathVar);
+          const trial = prepareTrialContext({
+            arm,
+            fixture,
+            suffix: `r${round}`,
+            cacheTemplate,
+            pathVar,
+          });
+          try {
+            const { elapsedMs } = await runNpm({
+              npmExe,
+              args: fixture.command,
+              cwd: arm.proj,
+              env: makeIsolatedEnv({
+                pathVar,
+                home: trial.home,
+                tmp: tmpDir,
+                cache: trial.cache,
+                store: trial.store,
+                npmrc,
+                registryUrl: registry.url,
+                hookPath: trial.hookPath,
+                extraEnv: fixture.env,
+                counters: false,
+              }),
+              label: `${profileName}:${armId}:r${round}`,
+            });
+            arm.timesMs.push(elapsedMs);
+          } finally {
+            trial.cleanup();
           }
+        }
+      }
 
-          const { elapsedMs } = await runNpm({
+      // Separate untimed diagnostic pass (verifies each arm took the expected path).
+      for (const spec of armSpecs) {
+        if (spec.id === 'base-aa') continue;
+        const arm = arms[spec.id];
+        arm.resetProject();
+        const trial = prepareTrialContext({
+          arm,
+          fixture,
+          suffix: 'diag',
+          cacheTemplate,
+          pathVar,
+        });
+        try {
+          const diagExtraEnv = fixture.isHookNoop
+            ? { ...fixture.env, NPM_REFLINK_PROBE_HOOK: trial.hookPath }
+            : fixture.env;
+          const { stdout, stderr } = await runNpm({
             npmExe,
             args: fixture.command,
             cwd: arm.proj,
             env: makeIsolatedEnv({
               pathVar,
-              home: trialHome,
+              home: trial.home,
               tmp: tmpDir,
-              cache: arm.cache,
-              store: arm.store,
+              cache: trial.cache,
+              store: trial.store,
               npmrc,
               registryUrl: registry.url,
-              hookPath: trialHook,
-              extraEnv: fixture.env,
+              hookPath: trial.hookPath,
+              extraRequire: fixture.isHookNoop ? hookProbePath : null,
+              extraEnv: diagExtraEnv,
               counters: false,
+              debug: !fixture.isHookNoop,
             }),
-            label: `${profileName}:${armId}:r${round}`,
+            label: `${profileName}:${spec.id}:diag`,
           });
-          arm.timesMs.push(elapsedMs);
-
-          if (fixture.freshHomeEachTrial) {
-            makeWritableAndRemove(trialHome);
-          }
-        }
-      }
-
-      // Separate untimed diagnostic pass (verifies each arm took the expected Fast-Path).
-      for (const spec of armSpecs) {
-        if (spec.id === 'base-aa') continue;
-        const arm = arms[spec.id];
-        arm.resetProject();
-        let trialHome = arm.home;
-        let trialHook = arm.hookPath;
-        if (fixture.freshHomeEachTrial) {
-          trialHome = path.join(arm.armDir, 'home-diag');
-          makeWritableAndRemove(trialHome);
-          fs.mkdirSync(trialHome, { recursive: true });
-          trialHook = prepareHookForArm(arm.spec.build.bin, trialHome, pathVar);
-        }
-        const { stderr } = await runNpm({
-          npmExe,
-          args: fixture.command,
-          cwd: arm.proj,
-          env: makeIsolatedEnv({
-            pathVar,
-            home: trialHome,
-            tmp: tmpDir,
-            cache: arm.cache,
-            store: arm.store,
-            npmrc,
-            registryUrl: registry.url,
-            hookPath: trialHook,
-            extraEnv: fixture.env,
-            counters: false,
-            debug: true,
-          }),
-          label: `${profileName}:${spec.id}:diag`,
-        });
-        arm.pathStatus = parsePathStatus(stderr);
-        if (fixture.freshHomeEachTrial) {
-          makeWritableAndRemove(trialHome);
+          const status = parsePathStatus(stderr);
+          arm.pathStatus =
+            fixture.isHookNoop && status === 'hook-noop' && stdout.trim() !== npmVersion
+              ? 'fallback: unexpected-noop-output'
+              : status;
+        } finally {
+          trial.cleanup();
         }
       }
 
@@ -1070,35 +1325,35 @@ export async function runBench(opts) {
         for (const armId of ['base', 'head']) {
           const arm = arms[armId];
           arm.resetProject();
-          let trialHome = arm.home;
-          let trialHook = arm.hookPath;
-          if (fixture.freshHomeEachTrial) {
-            trialHome = path.join(arm.armDir, 'home-counters');
-            makeWritableAndRemove(trialHome);
-            fs.mkdirSync(trialHome, { recursive: true });
-            trialHook = prepareHookForArm(arm.spec.build.bin, trialHome, pathVar);
-          }
-          const { stderr } = await runNpm({
-            npmExe,
-            args: fixture.command,
-            cwd: arm.proj,
-            env: makeIsolatedEnv({
-              pathVar,
-              home: trialHome,
-              tmp: tmpDir,
-              cache: arm.cache,
-              store: arm.store,
-              npmrc,
-              registryUrl: registry.url,
-              hookPath: trialHook,
-              extraEnv: fixture.env,
-              counters: true,
-            }),
-            label: `${profileName}:${armId}:counters`,
+          const trial = prepareTrialContext({
+            arm,
+            fixture,
+            suffix: 'counters',
+            cacheTemplate,
+            pathVar,
           });
-          counters[armId] = parseCounterLines(stderr);
-          if (fixture.freshHomeEachTrial) {
-            makeWritableAndRemove(trialHome);
+          try {
+            const { stderr } = await runNpm({
+              npmExe,
+              args: fixture.command,
+              cwd: arm.proj,
+              env: makeIsolatedEnv({
+                pathVar,
+                home: trial.home,
+                tmp: tmpDir,
+                cache: trial.cache,
+                store: trial.store,
+                npmrc,
+                registryUrl: registry.url,
+                hookPath: trial.hookPath,
+                extraEnv: fixture.env,
+                counters: true,
+              }),
+              label: `${profileName}:${armId}:counters`,
+            });
+            counters[armId] = parseCounterLines(stderr);
+          } finally {
+            trial.cleanup();
           }
         }
       }
