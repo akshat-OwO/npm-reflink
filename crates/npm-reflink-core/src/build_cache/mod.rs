@@ -92,5 +92,6 @@ fn io_err<'a>(
 
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod unchanged_tests;
