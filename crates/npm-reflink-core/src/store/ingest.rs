@@ -364,7 +364,7 @@ impl Store {
         })
     }
 
-    pub(super) fn unique_staging_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
+    pub(crate) fn unique_staging_path(&self, integrity: &Integrity, kind: EntryKind) -> PathBuf {
         let hex = integrity.hex();
         let hex16 = &hex[..16];
         let pid = std::process::id();
@@ -421,16 +421,16 @@ fn is_rename_race_error(err: &io::Error) -> bool {
     )
 }
 
-pub(super) struct StagingGuard {
+pub(crate) struct StagingGuard {
     path: Option<PathBuf>,
 }
 
 impl StagingGuard {
-    pub(super) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.path = None;
     }
 

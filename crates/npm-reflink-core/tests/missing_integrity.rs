@@ -68,12 +68,7 @@ impl Project {
         IntegrityDirs {
             store_dir: Some(self.store.clone()),
             cacache_dir: Some(self.cacache.clone()),
-            fetch_misses: false,
-            resolved_lockfile: None,
-            resolved_key_orders: None,
-            resolved_skips: None,
-            resolved_unsupported: None,
-            resolved_link_bins: None,
+            ..IntegrityDirs::default()
         }
     }
 

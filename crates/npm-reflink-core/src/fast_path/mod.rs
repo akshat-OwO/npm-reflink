@@ -7,6 +7,7 @@ mod materialize;
 mod materializer;
 pub(crate) mod metadata_ops;
 mod noop;
+mod noop_save;
 mod options;
 mod prefetch;
 mod prefetch_session;
@@ -46,8 +47,8 @@ pub use result::{
     Deprecation, FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations,
 };
 pub use run::{
-    run_fast_path, run_fast_path_with_git_session, set_used_entries_listener,
-    take_entries_a_failed_run_used,
+    FileStamp, IfUnchanged, run_fast_path, run_fast_path_with_git_session,
+    set_used_entries_listener, take_entries_a_failed_run_used,
 };
 pub use scripts::{BinPhase, LifecycleEvent, PlannedScript, ScriptEventCommand, UnreviewedScript};
 
@@ -66,6 +67,8 @@ pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";
 pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 
 pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
+
+pub const POST_RESOLVE_HARDLINKS_REASON: &str = "post-resolve-hardlinks";
 
 pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
 

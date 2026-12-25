@@ -150,7 +150,7 @@ impl Store {
         compared
     }
 
-    pub(super) fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
+    pub(crate) fn restore_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
         self.ensure_not_being_deleted()?;
         set_mode_and_keep_execute_bits(path, mode)
     }
@@ -225,21 +225,22 @@ impl Store {
                         && let Some(record) = EntryRecord::read(&path)
                         && record.provenance == Provenance::Built
                         && Some(&record.integrity) != kept
+                        && let Some(aside) = self.retire_build(&record.integrity, kind)
                     {
-                        self.retire_build(&record.integrity, kind);
+                        let _ = remove_tree_force(&aside);
                     }
                 }
             }
         }
     }
 
-    fn retire_build(&self, integrity: &Integrity, kind: EntryKind) {
+    pub(crate) fn retire_build(&self, integrity: &Integrity, kind: EntryKind) -> Option<PathBuf> {
         let path = self.entry_path_of(integrity, kind);
         let aside = self.unique_staging_path(integrity, kind);
         let _ = ensure_dir_owner_writable(&path);
-        if crate::fs_ops::rename_managed(&path, &aside).is_ok() {
-            let _ = remove_tree_force(&aside);
-        }
+        crate::fs_ops::rename_managed(&path, &aside)
+            .is_ok()
+            .then_some(aside)
     }
 
     fn record_unrecorded(
@@ -273,7 +274,7 @@ impl Store {
             .map_err(record_err)
     }
 
-    pub(super) fn unpack_expected(
+    pub(crate) fn unpack_expected(
         &self,
         entry: &StoreEntry,
         staging: &Path,

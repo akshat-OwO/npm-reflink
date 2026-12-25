@@ -38,6 +38,11 @@ pub(crate) enum Command {
     #[command(about = "Show Package Store usage and whether the hook is active in this shell")]
     Status(admin::StatusArgs),
 
+    #[command(
+        about = "Verify every Store Entry against its Entry Record and optionally repair damage"
+    )]
+    Verify(admin::VerifyArgs),
+
     #[command(about = "Delete Store Entries that have not been used recently")]
     Gc(admin::GcArgs),
 
@@ -284,7 +289,8 @@ pub(crate) struct FastPathArgs {
                 after a run answered `git`): print each `git`, `git_probe`, or `prefetch` answer \
                 as one JSON line, then read the hook's `GitKeys` as one JSON line from `stdin` \
                 and continue the same run with them, until the final answer. Closing `stdin` \
-                instead ends the run as a fallback"
+                instead ends the run as a fallback. With `--resolved-lockfile-stdin`, the \
+                lockfile comes first"
     )]
     pub(crate) git_session: bool,
 
@@ -371,7 +377,7 @@ pub(crate) struct FastPathArgs {
 
     #[arg(
         long,
-        conflicts_with_all = ["git_session", "git_keys_stdin"],
+        conflicts_with = "git_keys_stdin",
         group = "staging_owner",
         help = "Read from `stdin` the lockfile npm's Arborist resolved for this `npm install` \
                 and is about to save, and install it in place of the project's \

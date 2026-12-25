@@ -8,7 +8,6 @@ function attachGitFastPath(h) {
     npmDir,
     npmVersion,
     parsed,
-    probeGitSources,
     prefetchArgs,
     prefetchInGitSession,
     reportReasons,
@@ -118,41 +117,11 @@ function attachGitFastPath(h) {
       if (nodes.length === 0) {
         return { fallback: 'status=git without Git dependencies' };
       }
-      const keys = { nodes: {} };
-      const fetchers = new Map();
-      const warnings = [];
-      for (const node of nodes) {
-        let fetcher;
-        try {
-          fetcher = ctx.getFetcher(`${node.name}@${node.resolved}`, {
-            ...ctx.opts,
-            resolved: node.resolved,
-            integrity: null,
-            _isRoot: Boolean(node.rootDependency),
-          });
-        } catch (err) {
-          return { fallback: `git-key: ${node.location}: ${err && (err.code || err.message)}` };
-        }
-        const facts = gitFetchFacts(ctx.pacote, fetcher, ctx.env, ctx.canTellSource);
-        const config = facts.cacheable ? gitChildConfig(ctx.captured, fetcher, ctx.env) : null;
-        if (!config) {
-          return { fallback: `git-key: ${node.location} has no Git Memo key` };
-        }
-        keys.nodes[node.location] = {
-          key: {
-            ...keyToolchain(npmVersion, ctx.env),
-            resolved: node.resolved,
-            ignoreScripts: Boolean(ctx.opts.ignoreScripts),
-            config,
-          },
-          hosted: facts.hosted,
-        };
-        fetchers.set(node.location, { fetcher, tarballUrl: facts.tarballUrl });
-        if (node.hasIntegrity) {
-          warnings.push(`skipping integrity check for git dependency ${fetcher.spec.fetchSpec}`);
-        }
+      const asked = gitSessionKeys(ctx, npmVersion, nodes, keysStart);
+      if (asked.fallback) {
+        return asked;
       }
-      debugLog(`git keys: ${nodes.length} in ${Date.now() - keysStart}ms`);
+      const { keys, fetchers, warnings } = asked;
       session.send(keys);
       if (ui) {
         ui.start('Installing from store');
@@ -165,13 +134,12 @@ function attachGitFastPath(h) {
       ) {
         if (res.result.status === 'git_probe') {
           const probes = Array.isArray(res.result.gitProbe) ? res.result.gitProbe : [];
-          const probed = await probeGitSources(
-            ctx,
+          const probed = await probeGitSources(h, ctx, {
             probes,
             fetchers,
             keys,
-            prefetchArgs.length > 0,
-          );
+            allowMissing: prefetchArgs.length > 0,
+          });
           if (probed.fallback) {
             return probed;
           }

@@ -2,6 +2,19 @@
 'use strict';
 
 const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
+const HANDLED_COMMANDS = [
+  'install',
+  'i',
+  'add',
+  'ci',
+  'clean-install',
+  'update',
+  'up',
+  'upgrade',
+  'udpate',
+  'rebuild',
+  'rb',
+];
 
 (function npmReflinkLoader() {
   if (process.env.NPM_REFLINK === '0') {
@@ -24,6 +37,10 @@ const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
     return;
   }
 
+  if (!process.argv.slice(2).some((arg) => HANDLED_COMMANDS.includes(arg))) {
+    return;
+  }
+
   const path = require('node:path');
   const file = path.join(__dirname, MAIN_MODULE);
 
@@ -36,7 +53,17 @@ const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
 
   let cacheFile = null;
   try {
-    const tag = require('node:v8').cachedDataVersionTag();
+    const hasOnlyThisHook =
+      process.execArgv.length === 0 &&
+      /^\s*--require[\s=]("[^"]*"|[^\s"]+)\s*$/.test(process.env.NODE_OPTIONS || '');
+    let tag = 0;
+    if (hasOnlyThisHook) {
+      for (let i = 0; i < process.execPath.length; i++) {
+        tag = (Math.imul(tag, 31) + process.execPath.charCodeAt(i)) | 0;
+      }
+    } else {
+      tag = require('node:v8').cachedDataVersionTag();
+    }
     if (Number.isInteger(tag)) {
       const hex = (tag >>> 0).toString(16).padStart(8, '0');
       cacheFile = `${file}.${process.version}-${process.platform}-${process.arch}-${hex}.v8cache`;

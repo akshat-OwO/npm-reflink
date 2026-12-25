@@ -217,7 +217,8 @@ jobs:
           NPM_REFLINK_TEST_NPM_VERSION="$npm_version" cargo nextest run --workspace --no-fail-fast
 
       # The hook works out the name of a file in Node's module compile cache, which Node doesn't
-      # document. This test compares it with a cache that Node wrote.
+      # document. The first test compares it with a cache that Node wrote. The others check
+      # how the hook finds and loads npm's modules, because it replaces internal functions of Node.
       - name: Install Node 22
         if: matrix.os == 'ubuntu-latest'
         uses: actions/setup-node@v7
@@ -225,9 +226,9 @@ jobs:
           node-version: 22
           package-manager-cache: false
 
-      - name: Check the compile cache of Node 22
+      - name: Check the compile cache and module loading of Node 22
         if: matrix.os == 'ubuntu-latest'
-        run: cargo nextest run -p npm-reflink-cli --test hook_e2e npm_modules_the_hook_loads_use_the_compile_cache_npm_filled
+        run: cargo nextest run -p npm-reflink-cli --test hook_e2e npm_modules_the_hook_loads_go_through_npms_compile_cache modules_of_npm_are_found_where_node_finds_them npm_loads_signature_checks_and_query_code_when_it_uses_them
 
       - name: Install Node 24
         if: matrix.os == 'ubuntu-latest'
@@ -236,9 +237,9 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Check the compile cache of Node 24
+      - name: Check the compile cache and module loading of Node 24
         if: matrix.os == 'ubuntu-latest'
-        run: cargo nextest run -p npm-reflink-cli --test hook_e2e npm_modules_the_hook_loads_use_the_compile_cache_npm_filled
+        run: cargo nextest run -p npm-reflink-cli --test hook_e2e npm_modules_the_hook_loads_go_through_npms_compile_cache modules_of_npm_are_found_where_node_finds_them npm_loads_signature_checks_and_query_code_when_it_uses_them
 
       # Apple's developer tools keep their own cache, xcrun_db, in the temp folder.
       - name: Check that the tests left nothing behind
@@ -405,7 +406,7 @@ jobs:
         run: node --test scripts/nightly-parity/nightly-parity.test.mjs
 
       - name: Test the generated parity scripts
-        run: node --test scripts/generated-parity/generated-parity.test.mjs
+        run: node --test scripts/generated-parity/generated-parity.test.mjs scripts/generated-parity/skipped-packages.test.mjs
 
       # nightly-npm.yml runs only on a schedule, so its version choice and issue handling are
       # tested here.

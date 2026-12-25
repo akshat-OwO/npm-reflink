@@ -4,7 +4,7 @@ use super::*;
 use crate::pause;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::store) struct Found {
+pub(crate) struct Found {
     pub(in crate::store) path: PathBuf,
     pub(in crate::store) node: FoundNode,
 }
@@ -27,7 +27,7 @@ impl FoundNode {
     }
 }
 
-pub(in crate::store) fn scan_tree(root: &Path) -> io::Result<Vec<Found>> {
+pub(crate) fn scan_tree(root: &Path) -> io::Result<Vec<Found>> {
     let mut found = Vec::new();
     scan_dir(root, Path::new(""), &mut found)?;
     Ok(found)

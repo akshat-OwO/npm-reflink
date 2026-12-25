@@ -111,6 +111,9 @@ pub(crate) fn spawn_entry_check(
         started,
         npm: npm.filter(|_| !waits_for_check),
     })?;
+    if !waits_for_check && used.is_awaited_by_a_check() {
+        return Ok(());
+    }
     let mut cmd = detached_command("check-entries", &used.store_root)?;
     npm_reflink_fs::keep_open_files_from_children();
     if waits_for_check {
@@ -121,6 +124,19 @@ pub(crate) fn spawn_entry_check(
             .map(drop);
     }
     cmd.spawn().map(drop)
+}
+
+pub(crate) fn start_unattended_checks(store: &Store) {
+    if store.has_unattended_checks() {
+        start_checks(store);
+    }
+}
+
+pub(crate) fn start_checks(store: &Store) {
+    if let Ok(mut cmd) = detached_command("check-entries", store.root()) {
+        npm_reflink_fs::keep_open_files_from_children();
+        let _ = cmd.spawn();
+    }
 }
 
 #[cfg(unix)]

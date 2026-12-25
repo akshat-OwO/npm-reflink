@@ -219,7 +219,7 @@ fn set_entry_file_mode(
     FoundNode::file(&meta, entry_file_mode(0, modes)).map_err(set_permissions_err)
 }
 
-pub(super) fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
+pub(crate) fn ensure_dir_read_only(path: &Path, integrity: Integrity) -> Result<(), StoreError> {
     seal_dir_read_only(path).map_err(|source| StoreError::SetPermissions {
         integrity,
         path: path.to_path_buf(),

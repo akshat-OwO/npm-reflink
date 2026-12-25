@@ -45,7 +45,7 @@ What a Store Entry must contain, kept in `v2/records`: every path with its type,
 _Avoid_: manifest, checksum file, entry metadata
 
 **Entry Check**:
-Comparing each Store Entry an install used with its Entry Record, by `stat`, and by contents where an mtime differs. It runs once npm has exited and no install uses the store. Until then it is owed, and listed in `v2/pending-checks`.
+Comparing each Store Entry an install used with its Entry Record, by `stat`, and by contents where an mtime differs. It runs once npm has exited and no install uses the store. Until then it is owed, and listed in `v2/pending-checks`. `npm-reflink verify` makes the same comparison for the whole Package Store and reads every file.
 _Avoid_: verification, scan, audit
 
 **Confirmed Store Entry**:

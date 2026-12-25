@@ -62,11 +62,23 @@ mod npm_versions;
 mod resolution_wrappers;
 
 #[cfg(test)]
+mod module_search;
+
+#[cfg(test)]
+mod load_when_used;
+
+#[cfg(test)]
+mod added_packages;
+
+#[cfg(test)]
 mod bundled_entries;
 
 #[cfg(test)]
 #[cfg(unix)]
 mod prefetch_skips;
+
+#[cfg(test)]
+mod post_resolve_limit;
 
 #[cfg(unix)]
 use pty::*;

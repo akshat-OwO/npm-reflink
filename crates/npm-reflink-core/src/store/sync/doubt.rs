@@ -153,11 +153,7 @@ impl Store {
             .as_ref()
     }
 
-    pub(in crate::store) fn announce(
-        &self,
-        key: &EntryKey,
-        staging: &Path,
-    ) -> Result<(), StoreError> {
+    pub(crate) fn announce(&self, key: &EntryKey, staging: &Path) -> Result<(), StoreError> {
         let announced = self.mark_unsynced().and_then(|()| {
             let (Some(doubt), Some(identity)) = (self.doubt(), identity_of(staging)) else {
                 return Ok(());

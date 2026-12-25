@@ -4,12 +4,13 @@ use std::{
     time::Instant,
 };
 
-use super::{Pass, RunCtx};
+use super::{Pass, RunCtx, stage::runs_scripts_whatever_the_probe_finds};
 use crate::{
     cacache::{CacacheBridge, sha1_content_path},
     eligibility::PlannedNodeKind,
     fast_path::{
         CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
+        POST_RESOLVE_SCRIPTS_REASON,
         git::{
             GitPrepareRequest, GitResolution, GitSession, resolve_found_git_nodes,
             resolve_git_nodes,
@@ -78,7 +79,7 @@ pub(super) fn ensure_store_entries(
                 integrities.push(record.integrity);
             }
             if !opts.prefetch && !keyed.probes.is_empty() {
-                integrities.extend(keyed.candidates.iter().copied());
+                integrities.extend(keyed.candidates.iter().map(|(_, record)| record.integrity));
             }
             integrities.sort();
             integrities.dedup();
@@ -208,6 +209,18 @@ pub(super) fn ensure_store_entries(
                         .collect();
                     prefetch_answer(&ctx.plan, elapsed, requests, prepare, keyed.probes)
                 } else {
+                    if opts.post_resolve()
+                        && runs_scripts_whatever_the_probe_finds(
+                            ctx,
+                            &keyed,
+                            store,
+                            &git_locations,
+                        )?
+                    {
+                        return Ok(ControlFlow::Break(
+                            ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
+                        ));
+                    }
                     let mut result = FastPathResult::fallback(String::new(), elapsed);
                     result.status = FastPathStatus::GitProbe;
                     result.reason = None;

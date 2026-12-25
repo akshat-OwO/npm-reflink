@@ -7,7 +7,8 @@ use crate::{
 const PRELUDE: &str = "const HOOK_VERSION = '__NPM_REFLINK_VERSION__';\n\
                        const MINIMUM_NPM_VERSION = '__NPM_REFLINK_MINIMUM_NPM_VERSION__';\n\
                        const SUPPORTED_NPM_MAJORS = '__NPM_REFLINK_SUPPORTED_NPM_MAJORS__';\n\
-                       const RECORDED_BIN = '__NPM_REFLINK_BIN__';\n";
+                       const RECORDED_BIN = '__NPM_REFLINK_BIN__';\n\
+                       const RECORDED_BIN_SIZE = '__NPM_REFLINK_BIN_SIZE__';\n";
 
 fn tree(order: Option<&str>, fragments: &[(&str, &str)]) -> HookTree {
     HookTree {
@@ -59,6 +60,7 @@ fn pre_bundle_layout_reports_instead_of_failing() {
         [
             row(HookManifest, "hook.cjs", 1),
             row(HookManifest, "main.order", 1),
+            row(HookHeader, "main/prelude.cjs", 1),
             row(HookHeader, "main/prelude.cjs", 1),
             row(HookHeader, "main/prelude.cjs", 1),
             row(HookHeader, "main/prelude.cjs", 1),

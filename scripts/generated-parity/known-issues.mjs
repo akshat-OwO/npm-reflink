@@ -3,8 +3,8 @@
 // or a short name when nobody plans to fix it. `docs` is the section that tells users about it. Keep each
 // rule narrow, give it a case in known-cases.mjs, and delete both when the difference is gone.
 //
-// Three open issues need no rule, because no generated project has what they need: #249 (a workspace
-// bin that is a symlink), #252 (an uncompressed tarball) and #253 (yarn.lock).
+// Two open issues need no rule, because no generated project has what they need: #249 (a workspace
+// bin that is a symlink) and #252 (an uncompressed tarball).
 
 import path from 'node:path';
 import { normalizeOutput } from '../nightly-parity/compare.mjs';
@@ -44,14 +44,14 @@ function resolveFrom(packages, location, name) {
   }
 }
 
-/** `locations`, and every package they depend on. */
-function withDependencies(packages, locations) {
+/** `locations`, and every package they depend on, not through a package in `without`. */
+function withDependencies(packages, locations, without = []) {
   const reached = new Set(locations);
   for (const location of reached) {
-    const { dependencies, optionalDependencies, peerDependencies } = packages[location];
-    for (const name of Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies })) {
+    const { dependencies, devDependencies, optionalDependencies, peerDependencies } = packages[location];
+    for (const name of Object.keys({ ...dependencies, ...devDependencies, ...optionalDependencies, ...peerDependencies })) {
       const target = resolveFrom(packages, location, name);
-      if (target) reached.add(target);
+      if (target && !without.includes(target)) reached.add(target);
     }
   }
   return reached;
@@ -445,6 +445,60 @@ export const RULES = [
           .trim();
       const fewer = -moreAdded(summary(['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm), summary(ours));
       return keysOf([...entries, ...stderr, ...(fewer > 0 && fewer <= inert.length ? entriesOf(found, 'stdout') : [])]);
+    },
+  },
+  {
+    // npm 11.3.0 to 11.6.1 lists the packages it skipped, and what only they need, in the Hidden Lockfile.
+    // Its next `npm install` misses the command of such a dependency and installs the package.
+    known: 'command only a skipped package needs',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, npmVersion, run, history }) {
+      if (order(npmVersion, '11.3.0') < 0 || order(npmVersion, '11.6.2') >= 0) return [];
+      if (run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+      const packages = lockedPackages(plain);
+      const excluded = excludedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked));
+      const projects = Object.keys(packages).filter((at) => !at.includes('node_modules/'));
+      const needed = withDependencies(packages, projects, excluded);
+      // A skipped package with a command of its own takes what it needs along when npm skips it again.
+      const [silent, commanding] = [false, true].map((has) => excluded.filter((at) => Boolean(packages[at].bin) === has));
+      const added = [...withDependencies(packages, silent, commanding)].filter(
+        (at) => packages[at].bin && !needed.has(at) && isInstalled(plain, at) && !isInstalled(reflink, at),
+      );
+      const belongs = (file) => added.some((at) => file === at || file.startsWith(`${at}/`));
+      return keysOf(
+        entriesOf(found, 'node_modules', 'bin-links').filter(([, { kind, path: file, text }]) => {
+          if (!text.startsWith('- ')) return false;
+          if (kind === 'bin-links' && text.startsWith('- l ')) return belongs(binOwner(text));
+          return belongs(file) || (text.startsWith('- d ') && added.some((at) => at.startsWith(`${file}/`)));
+        }),
+      );
+    },
+  },
+  {
+    // npm 11.6.2 and later forgets the target of a link in the folder of a package it skips, with the
+    // packages in the target's folder. They are installed, but neither listed nor counted.
+    known: 'target of a link in a skipped package',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, path: { status, reason }, npmVersion, workDir }) {
+      if (order(npmVersion, '11.6.2') < 0) return [];
+      const packages = lockedPackages(plain);
+      const skipped = [...skippedPackages(plain, (locked) => isForOtherPlatform(locked) || excludesNode(locked))].filter((at) => !isInstalled(plain, at));
+      const targets = Object.keys(packages)
+        .filter((at) => packages[at].link && skipped.some((parent) => at.startsWith(`${parent}/node_modules/`)))
+        .map((at) => packages[at].resolved)
+        .filter((target) => target.includes('node_modules/'));
+      const entries = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
+        const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+        if (!location || !text.includes(': (absent) -> {')) return false;
+        const belongs = targets.some((target) => location === target || location.startsWith(`${target}/node_modules/`));
+        return belongs && [plain, reflink].every((run) => isInstalled(run, location));
+      });
+      if (entries.length === 0) return [];
+      const [npm, ours] = [plain, reflink].map((run) => outputOf(run, workDir));
+      const [before, after] = [['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const explained =
+        sameCounts(before, after, 'removed', 'changed') && ['added', 'audited'].every((count) => growsBy(before[count], after[count], entries.length));
+      return keysOf([...entries, ...(explained ? entriesOf(found, 'stdout') : [])]);
     },
   },
   {

@@ -9,12 +9,15 @@ use super::{
 mod check;
 mod format;
 mod log;
+mod logged;
 mod tree;
 
-pub(super) use check::{Compared, ContentCheck};
+pub(crate) use check::{Compared, ContentCheck};
 pub use check::{Damage, DamageKind};
 pub use log::NEW_RECORDS_FILE;
-pub(super) use tree::{Found, FoundNode, scan_tree};
+pub(crate) use logged::LoggedRecords;
+pub(crate) use tree::scan_tree;
+pub(super) use tree::{Found, FoundNode};
 
 pub const RECORDS_DIR: &str = "records";
 
@@ -230,7 +233,7 @@ impl Store {
         }
     }
 
-    pub(super) fn write_entry_record(
+    pub(crate) fn write_entry_record(
         &self,
         record: &EntryRecord,
         kind: EntryKind,

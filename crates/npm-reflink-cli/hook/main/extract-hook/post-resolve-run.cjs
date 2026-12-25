@@ -1,4 +1,4 @@
-function runPostResolve(x, r, input, pending = new Map()) {
+function runPostResolve(x, r, input, pending = new Map(), git = null) {
   const { postResolve, spawn, bin, path, fs, resolvePrefetched } = x;
   const following = pending.size > 0;
   return new Promise((resolve) => {
@@ -39,6 +39,7 @@ function runPostResolve(x, r, input, pending = new Map()) {
       '--staging-tag',
       stagingTag,
       ...(following ? ['--prefetch-session', '--prefetch'] : []),
+      ...(git ? ['--git-session'] : []),
     );
     const announced = new Set();
     let child;
@@ -116,6 +117,31 @@ function runPostResolve(x, r, input, pending = new Map()) {
       debugLog(`post-resolve fast-path: downloads finished in ${Date.now() - waitStart}ms`);
       send({ fetched: true });
     };
+    const followGitSession = async (line) => {
+      let question = null;
+      try {
+        question = JSON.parse(line);
+      } catch {
+      }
+      if (!git.asks(question)) {
+        answerText += `${line}\n`;
+        return;
+      }
+      let reply;
+      gate.pause();
+      try {
+        reply = await git.reply(question);
+      } catch (err) {
+        reply = { fallback: `git session failed (${err && err.message})` };
+      }
+      if (reply.fallback) {
+        sessionWhy = reply.fallback;
+        end();
+        return;
+      }
+      gate.resume();
+      send(reply.keys);
+    };
     const gate = postResolveGrant({
       timeout: postResolve.timeout,
       grant: () => {
@@ -162,6 +188,8 @@ function runPostResolve(x, r, input, pending = new Map()) {
         } else if (following && !opened) {
           opened = true;
           followSession(trimmed);
+        } else if (git) {
+          followGitSession(trimmed);
         } else {
           answerText += `${line}\n`;
         }

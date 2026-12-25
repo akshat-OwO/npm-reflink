@@ -1,36 +1,39 @@
 use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
-use super::{Pass, RunCtx};
+use super::{LoadedProject, Pass, RunCtx, unchanged::answer_if_unchanged};
 use crate::{
     eligibility::{
-        Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
+        Eligibility, FirstReason, IneligibleReason, InstallCommand, Plan, PlannedNodeKind,
         evaluate_dir_skipping, written_workspaces,
     },
     fast_path::{
-        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
-        POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, UNSAFE_COMMIT_REASON,
+        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_HARDLINKS_REASON,
+        POST_RESOLVE_LOCKFILE_SAVE_REASON, POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON,
+        UNSAFE_COMMIT_REASON,
         in_place::{InPlace, plan_in_place},
-        isolation::isolate_hardlinked_packages,
+        isolation::{isolate_hardlinked_packages, isolate_hardlinked_tree_in_cwd},
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
             project_has_any_scripts, publish_noop, root_has_project_scripts,
         },
+        noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
         prefetch_session::EarlyStaging,
         preflight::{
-            can_commit_plan_safely, check_script_policy_preflight, effective_npm_major,
-            fill_store_integrity, post_resolve_noop_declines,
+            can_commit_plan_safely, check_script_policy_preflight, fill_store_integrity,
+            post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
-        store_access::resolve_store_root_for_opts,
+        store_access::{resolve_store_root_for_opts, touch_file_now},
     },
-    hidden_lockfile::noop_tree_state,
+    hidden_lockfile::{HIDDEN_LOCKFILE_REL, noop_tree_state},
     npm_support::blocked_npm_major,
-    policy::ScriptPolicy,
     progress,
+    reconcile::keeps_package_without_its_bin,
     store::Store,
+    umask::Umask,
 };
 
 fn recover_interrupted(
@@ -124,6 +127,7 @@ pub(super) fn evaluate<'r>(
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
     let resolvable = evaluated.resolvable;
+    let rules_out_linked = evaluated.rules_out_linked;
     if opts.debug
         && let Some(why) = evaluated.unresolvable_because
     {
@@ -155,6 +159,23 @@ pub(super) fn evaluate<'r>(
             let mut result =
                 FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned);
             result.post_resolve = resolvable;
+            result.rules_out_linked = rules_out_linked;
+            if let Some(plan) = evaluated.if_resolved_unchanged
+                && let (Some(config), Some(lockfile_raw), Some(manifests)) = (
+                    evaluated.config,
+                    evaluated.lockfile_raw,
+                    evaluated.manifests,
+                )
+            {
+                let project = LoadedProject {
+                    config,
+                    lockfile_raw,
+                    manifests,
+                    argv: evaluated.argv,
+                };
+                result.if_unchanged =
+                    answer_if_unchanged(opts, materializer, project, plan).map(Box::new);
+            }
             return Ok(ControlFlow::Break(result));
         }
     };
@@ -189,28 +210,19 @@ pub(super) fn evaluate<'r>(
         path: opts.cwd.join("package.json"),
         source: io::Error::other("missing loaded manifests for eligible plan"),
     })?;
-    let argv_refs: Vec<&str> = evaluated.argv.iter().map(String::as_str).collect();
-
-    let npm_major = effective_npm_major(opts);
-    let policy = ScriptPolicy::resolve(npm_major, &manifests.root, &config, &argv_refs);
-
-    Ok(ControlFlow::Continue(RunCtx {
-        opts,
-        materializer,
-        total_start,
-        timings,
-        owned,
-        plan_only,
-        plan,
+    let project = LoadedProject {
         config,
         lockfile_raw,
         manifests,
         argv: evaluated.argv,
-        npm_major,
-        policy,
-        pass,
-        reads_bundles: false,
-    }))
+    };
+    let mut ctx = RunCtx::new(opts, materializer, project, plan);
+    ctx.total_start = total_start;
+    ctx.timings = timings;
+    ctx.owned = owned;
+    ctx.plan_only = plan_only;
+    ctx.pass = pass;
+    Ok(ControlFlow::Continue(ctx))
 }
 
 pub(super) fn preflight(
@@ -270,6 +282,16 @@ pub(super) fn preflight(
     ControlFlow::Continue(required_nm_roots)
 }
 
+fn detach_tree(
+    opts: &FastPathOptions,
+    plan: &Plan,
+    materializer: &dyn PackageMaterializer,
+) -> Option<bool> {
+    let store = Store::new(resolve_store_root_for_opts(opts).ok()?);
+    let npm_umask = Umask::new(plan.npm_umask);
+    isolate_hardlinked_tree_in_cwd(&opts.cwd, &store, materializer, npm_umask).ok()
+}
+
 pub(super) fn noop_or_in_place(
     ctx: &mut RunCtx<'_>,
     required_nm_roots: &BTreeSet<String>,
@@ -310,17 +332,41 @@ pub(super) fn noop_or_in_place(
                     ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
                 ));
             }
-            let need_isolate = !materializer.hardlinks_enabled()
-                || (!ctx.plan.ignore_scripts
-                    && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
-                        || !res.script_plan.is_empty()));
+            let runs_scripts = !ctx.plan.ignore_scripts
+                && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
+                    || !res.script_plan.is_empty());
+            let need_isolate = !materializer.hardlinks_enabled() || runs_scripts;
             if res.status == FastPathStatus::Noop {
-                if opts.post_resolve() && need_isolate {
-                    return Ok(ControlFlow::Break(
-                        ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
-                    ));
-                }
-                if need_isolate {
+                let mut detached = false;
+                if opts.post_resolve() {
+                    if runs_scripts {
+                        return Ok(ControlFlow::Break(
+                            ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
+                        ));
+                    }
+                    if need_isolate {
+                        if keeps_package_without_its_bin(&opts.cwd, &ctx.plan, &BTreeSet::new()) {
+                            return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
+                        }
+                        if !npm_would_save_the_same(
+                            opts,
+                            &ctx.lockfile_raw,
+                            &ctx.plan,
+                            &ctx.manifests,
+                            &tree,
+                        ) {
+                            return Ok(ControlFlow::Break(
+                                ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON),
+                            ));
+                        }
+                        let Some(any) = detach_tree(opts, &ctx.plan, materializer) else {
+                            return Ok(ControlFlow::Break(
+                                ctx.emit_fallback(POST_RESOLVE_HARDLINKS_REASON),
+                            ));
+                        };
+                        detached = any;
+                    }
+                } else if need_isolate {
                     let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
                     isolate_hardlinked_packages(
                         &opts.cwd,
@@ -349,6 +395,9 @@ pub(super) fn noop_or_in_place(
                         ctx.emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON),
                     ));
                 }
+                if detached {
+                    touch_file_now(&opts.cwd.join(HIDDEN_LOCKFILE_REL))?;
+                }
             }
             return Ok(ControlFlow::Break(res));
         }
@@ -370,6 +419,18 @@ pub(super) fn noop_or_in_place(
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
                     ctx.plan.skipped_parent_dirs.clear();
+                    if opts.post_resolve()
+                        && ctx.plan.has_git_nodes()
+                        && keeps_package_without_its_bin(&opts.cwd, &full, &keep)
+                    {
+                        if opts.debug {
+                            debug_log(format_args!(
+                                "[npm-reflink] in-place update: npm reinstalls a kept package \
+                                 whose bin file is missing"
+                            ));
+                        }
+                        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
+                    }
                     in_place = Some(InPlace {
                         full,
                         delta,

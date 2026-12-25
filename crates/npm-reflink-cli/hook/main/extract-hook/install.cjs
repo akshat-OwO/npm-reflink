@@ -7,8 +7,11 @@ function installExtractHook(
   probedSources = new Map(),
   startedAt = Date.now(),
   postResolve = null,
+  rulesOutLinked = false,
 ) {
-  useNpmCompileCache(npmDir);
+  fillNpmCompileCache(npmDir);
+  findNpmModulesFaster(npmDir);
+  loadRareModulesWhenUsed(npmDir);
   const packumentIndex = installPackumentIndexHook(fs, path, npmDir);
   installResolutionWrappers(path, npmDir);
   let pacote;
@@ -112,6 +115,9 @@ function installExtractHook(
     isolatedPrefixes.set(resolved, promise);
     return promise;
   }
+  function treeNeedsNoIsolation(prefix) {
+    isolatedPrefixes.set(path.resolve(prefix), Promise.resolve());
+  }
 
   const isolatedPackages = new Map();
   function isolatePackageOnce(prefix, dir, opts) {
@@ -170,6 +176,7 @@ function installExtractHook(
     path,
     npmConfig,
     isolateTreeOnce,
+    treeNeedsNoIsolation,
     isolatePackageOnce,
     rebuildUnloaded,
     storeExtractedDirs,
@@ -202,7 +209,9 @@ function installExtractHook(
   const { needsMutableForProjectScripts, ensureClient } = x;
   x.runScriptHooked = patchRunScript(x);
   patchBinLinksFixBin(x);
-  preloadIsolatedReifier(fs, path, npmDir);
+  if (!rulesOutLinked) {
+    preloadIsolatedReifier(fs, path, npmDir);
+  }
   patchCreateIsolatedTree(npmDir, linkedIntegrity);
   patchArboristReify(x);
   patchArboristBuildIdealTree(x);

@@ -375,6 +375,21 @@ impl NpmConfig {
         self
     }
 
+    pub(in crate::eligibility) fn sets_linked_strategy(&self) -> bool {
+        [
+            &self.builtin,
+            &self.global,
+            &self.user,
+            &self.project,
+            &self.env,
+        ]
+        .iter()
+        .any(|layer| {
+            layer.install_strategy == Some(ConfigValue::Valid(InstallStrategy::Linked))
+                || layer.read_error.is_some()
+        })
+    }
+
     pub(crate) fn defines_script_policy_keys(&self) -> bool {
         defines_script_policy_keys(
             self.npm_major,
