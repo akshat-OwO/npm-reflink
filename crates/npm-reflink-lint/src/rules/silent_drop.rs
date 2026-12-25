@@ -37,6 +37,17 @@ const CRITICAL_CALLS: &[&str] = &[
     "acquire_write_lock",
     "format_hidden_lockfile",
     "rewrite_hidden_lockfile_format",
+    "write_hidden_lockfile",
+    "replace_hidden_lockfile",
+    "write_lockfile_saves",
+];
+
+const ERROR_HANDLING_METHODS: &[&str] = &[
+    "unwrap_or_else",
+    "or_else",
+    "inspect_err",
+    "expect",
+    "unwrap",
 ];
 
 pub(super) fn check(ctx: &FileCtx<'_>, code: &[Token], out: &mut Vec<Violation>) {
@@ -50,7 +61,7 @@ pub(super) fn check(ctx: &FileCtx<'_>, code: &[Token], out: &mut Vec<Violation>)
             i += 1;
             continue;
         };
-        let expr = &code[expr_start..semi];
+        let expr = strip_enclosing_parens(src, &code[expr_start..semi]);
         if !ends_with_try(src, expr)
             && let Some(label) = find_dropped_critical_call(src, expr)
         {
@@ -120,6 +131,28 @@ fn ends_with_try(src: &str, expr: &[Token]) -> bool {
         .is_some_and(|t| t.kind == Kind::Punct && t.text(src) == "?")
 }
 
+fn strip_enclosing_parens<'a>(src: &str, mut expr: &'a [Token]) -> &'a [Token] {
+    while expr.len() >= 2
+        && expr[0].kind == Kind::Punct
+        && expr[0].text(src) == "("
+        && matching_paren(src, expr, 0) == Some(expr.len() - 1)
+    {
+        expr = &expr[1..expr.len() - 1];
+    }
+    expr
+}
+
+fn is_handled_after_call(src: &str, expr: &[Token], close: usize) -> bool {
+    if text(src, expr, close + 1) == "?" {
+        return true;
+    }
+    text(src, expr, close + 1) == "."
+        && expr
+            .get(close + 2)
+            .is_some_and(|t| t.kind == Kind::Ident && ERROR_HANDLING_METHODS.contains(&t.text(src)))
+        && call_open_paren(src, expr, close + 3).is_some()
+}
+
 fn find_dropped_critical_call(src: &str, expr: &[Token]) -> Option<String> {
     let mut k = 0usize;
     let mut depth = 0usize;
@@ -148,7 +181,7 @@ fn find_dropped_critical_call(src: &str, expr: &[Token]) -> Option<String> {
                 && let Some(open) = call_open_paren(src, expr, k + 4)
                 && let Some(close) = matching_paren(src, expr, open)
             {
-                if text(src, expr, close + 1) != "?" {
+                if !is_handled_after_call(src, expr, close) {
                     return Some(format!("fs::{op}"));
                 }
                 k = close + 1;
@@ -160,7 +193,7 @@ fn find_dropped_critical_call(src: &str, expr: &[Token]) -> Option<String> {
             && let Some(open) = call_open_paren(src, expr, k + 1)
             && let Some(close) = matching_paren(src, expr, open)
         {
-            if text(src, expr, close + 1) != "?" {
+            if !is_handled_after_call(src, expr, close) {
                 return Some(word.to_owned());
             }
             k = close + 1;

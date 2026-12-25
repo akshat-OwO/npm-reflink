@@ -53,9 +53,18 @@ enum Phase {
     },
     RollbackSwappedBack {
         displaced_is_aside: bool,
+        from_rollback: bool,
     },
     Crashed,
     Recovering,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum SwapOutcome {
+    Committed,
+    RolledBack,
+    AbortedOnFailure,
+    Recovered,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +76,7 @@ struct SwapState {
     unfinished: bool,
     initially_had_dot: bool,
     saw_swap: bool,
+    outcome: Option<SwapOutcome>,
     crashed_in_three_step_aside: bool,
     crashed_in_rollback_aside: bool,
     phase: Phase,
@@ -127,9 +137,10 @@ enum SwapAction {
     RecoverStep,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct SwapModel {
     drop_dot_on_recover_bug: bool,
+    disable_rollback: bool,
 }
 
 impl SwapModel {
@@ -169,6 +180,7 @@ impl Model for SwapModel {
                 unfinished: false,
                 initially_had_dot: true,
                 saw_swap: false,
+                outcome: None,
                 crashed_in_three_step_aside: false,
                 crashed_in_rollback_aside: false,
                 phase: Phase::Idle,
@@ -181,6 +193,7 @@ impl Model for SwapModel {
                 unfinished: false,
                 initially_had_dot: false,
                 saw_swap: false,
+                outcome: None,
                 crashed_in_three_step_aside: false,
                 crashed_in_rollback_aside: false,
                 phase: Phase::Idle,
@@ -219,12 +232,16 @@ impl Model for SwapModel {
             }
             Phase::StagedCreated => {
                 actions.push(SwapAction::Commit);
-                actions.push(SwapAction::RollbackCreated);
+                if !self.disable_rollback {
+                    actions.push(SwapAction::RollbackCreated);
+                }
                 actions.push(SwapAction::Crash);
             }
             Phase::StagedReplaced { .. } => {
                 actions.push(SwapAction::Commit);
-                actions.push(SwapAction::RollbackRestoreDots);
+                if !self.disable_rollback {
+                    actions.push(SwapAction::RollbackRestoreDots);
+                }
                 actions.push(SwapAction::Crash);
             }
             Phase::PreserveFailedRestore { .. } => {
@@ -301,6 +318,7 @@ impl Model for SwapModel {
             SwapAction::ThreeStepPlaceFail => {
                 next.target = next.aside.take();
                 next.staging = None;
+                next.outcome = Some(SwapOutcome::AbortedOnFailure);
                 next.phase = Phase::Idle;
             }
             SwapAction::PreserveDotsOk => {
@@ -355,7 +373,10 @@ impl Model for SwapModel {
                         let new = next.target.take();
                         next.target = old;
                         *next.displaced_mut(displaced_is_aside) = new;
-                        next.phase = Phase::RollbackSwappedBack { displaced_is_aside };
+                        next.phase = Phase::RollbackSwappedBack {
+                            displaced_is_aside,
+                            from_rollback: false,
+                        };
                     }
                     SwapMode::ThreeStep => {
                         next.staging = next.target.take();
@@ -367,6 +388,7 @@ impl Model for SwapModel {
                 next.target = next.aside.take();
                 next.phase = Phase::RollbackSwappedBack {
                     displaced_is_aside: false,
+                    from_rollback: false,
                 };
             }
             SwapAction::Commit => {
@@ -379,11 +401,13 @@ impl Model for SwapModel {
                     }
                     _ => return None,
                 }
+                next.outcome = Some(SwapOutcome::Committed);
                 next.phase = Phase::Idle;
             }
             SwapAction::RollbackCreated => {
                 next.staging = next.target.take();
                 next.staging = None;
+                next.outcome = Some(SwapOutcome::RolledBack);
                 next.phase = Phase::Idle;
             }
             SwapAction::RollbackRestoreDots => {
@@ -420,7 +444,10 @@ impl Model for SwapModel {
                 let new = next.target.take();
                 next.target = old;
                 *next.displaced_mut(displaced_is_aside) = new;
-                next.phase = Phase::RollbackSwappedBack { displaced_is_aside };
+                next.phase = Phase::RollbackSwappedBack {
+                    displaced_is_aside,
+                    from_rollback: true,
+                };
             }
             SwapAction::RollbackThreeStepMoveNewAside => {
                 let Phase::RollbackDotsRestored {
@@ -449,10 +476,17 @@ impl Model for SwapModel {
                     return None;
                 };
                 *next.displaced_mut(displaced_is_aside) = next.tmp_new.take();
-                next.phase = Phase::RollbackSwappedBack { displaced_is_aside };
+                next.phase = Phase::RollbackSwappedBack {
+                    displaced_is_aside,
+                    from_rollback: true,
+                };
             }
             SwapAction::AbortDisplaced => {
-                let Phase::RollbackSwappedBack { displaced_is_aside } = state.phase else {
+                let Phase::RollbackSwappedBack {
+                    displaced_is_aside,
+                    from_rollback,
+                } = state.phase
+                else {
                     return None;
                 };
                 if next
@@ -461,6 +495,11 @@ impl Model for SwapModel {
                 {
                     *next.displaced_mut(displaced_is_aside) = None;
                 }
+                next.outcome = Some(if from_rollback {
+                    SwapOutcome::RolledBack
+                } else {
+                    SwapOutcome::AbortedOnFailure
+                });
                 next.phase = Phase::Idle;
             }
             SwapAction::Crash => {
@@ -482,6 +521,7 @@ impl Model for SwapModel {
                     || self.recover_slot(&mut next.staging, &mut next.target);
                 if !moved {
                     next.unfinished = false;
+                    next.outcome = Some(SwapOutcome::Recovered);
                     next.phase = Phase::Idle;
                 }
             }
@@ -509,6 +549,7 @@ impl Model for SwapModel {
             }),
             Property::<Self>::sometimes("reaches_committed_new", |_, s| {
                 s.phase == Phase::Idle
+                    && s.outcome == Some(SwapOutcome::Committed)
                     && s.target
                         == Some(DirSlot {
                             kind: TreeKind::New,
@@ -517,7 +558,7 @@ impl Model for SwapModel {
             }),
             Property::<Self>::sometimes("reaches_rolled_back_old", |_, s| {
                 s.phase == Phase::Idle
-                    && s.saw_swap
+                    && s.outcome == Some(SwapOutcome::RolledBack)
                     && s.target
                         == Some(DirSlot {
                             kind: TreeKind::Old,
@@ -526,11 +567,13 @@ impl Model for SwapModel {
             }),
             Property::<Self>::sometimes("recovers_after_three_step_crash", |_, s| {
                 s.phase == Phase::Idle
+                    && s.outcome == Some(SwapOutcome::Recovered)
                     && s.crashed_in_three_step_aside
                     && s.target.is_some_and(|slot| slot.has_dot)
             }),
             Property::<Self>::sometimes("recovers_after_rollback_crash", |_, s| {
                 s.phase == Phase::Idle
+                    && s.outcome == Some(SwapOutcome::Recovered)
                     && s.crashed_in_rollback_aside
                     && s.target.is_some_and(|slot| slot.has_dot)
             }),
@@ -569,9 +612,7 @@ fn collect_reachable_crashed_states(model: &SwapModel) -> Vec<SwapState> {
 
 #[test]
 fn swap_state_machine_preserves_dot_entries_and_recovers_cleanly() {
-    let model = SwapModel {
-        drop_dot_on_recover_bug: false,
-    };
+    let model = SwapModel::default();
     let checker = model.checker().spawn_bfs().join();
     checker.assert_properties();
     assert!(checker.is_done());
@@ -601,10 +642,24 @@ fn swap_state_machine_preserves_dot_entries_and_recovers_cleanly() {
 fn swap_model_detects_dot_entry_loss_during_recovery() {
     let broken = SwapModel {
         drop_dot_on_recover_bug: true,
+        ..SwapModel::default()
     };
     let checker = broken.checker().spawn_bfs().join();
     assert!(
         checker.discovery("dot_entry_never_lost").is_some(),
         "expected model checker to find dot-entry loss counterexample"
+    );
+}
+
+#[test]
+fn swap_model_rollback_witness_fails_when_rollback_is_disabled() {
+    let no_rollback = SwapModel {
+        disable_rollback: true,
+        ..SwapModel::default()
+    };
+    let checker = no_rollback.checker().spawn_bfs().join();
+    assert!(
+        checker.discovery("reaches_rolled_back_old").is_none(),
+        "crash recovery must not satisfy the explicit rollback witness"
     );
 }

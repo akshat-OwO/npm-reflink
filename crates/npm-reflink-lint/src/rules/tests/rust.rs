@@ -198,6 +198,36 @@ fn silent_error_drop_flags_critical_operations_in_production_code() {
             &[(SilentErrorDrop, 2)],
         ),
         (
+            "fn f() {\n    let _ = (fs::write(p, b));\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = write_hidden_lockfile(p, c, m);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = replace_hidden_lockfile(p, c, m);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = plan.write_lockfile_saves(p);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() -> Result<(), E> {\n    let _ = write_hidden_lockfile(p, c, m)?;\n    let _ = replace_hidden_lockfile(p, c, m)?;\n    let _ = plan.write_lockfile_saves(p)?;\n    Ok(())\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = fs::copy(p, q).unwrap_or_else(|e| { report(e); 0 });\n}\n",
+            SRC,
+            &[],
+        ),
+        (
             "fn f() -> io::Result<()> {\n    let _ = fs::write(p, b)?;\n    Ok(())\n}\n",
             SRC,
             &[],

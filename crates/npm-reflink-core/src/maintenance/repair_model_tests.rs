@@ -51,6 +51,7 @@ struct RepairState {
     repair_phase: RepairPhase,
     install_phase: InstallPhase,
     repair_fault: bool,
+    partial_build_move_failed: bool,
     repair_succeeded: bool,
     served_tainted_after_repair: bool,
     rescan_triggered: bool,
@@ -112,6 +113,7 @@ impl Model for RepairProtocolModel {
             repair_phase: RepairPhase::Idle,
             install_phase: InstallPhase::Idle,
             repair_fault: false,
+            partial_build_move_failed: false,
             repair_succeeded: false,
             served_tainted_after_repair: false,
             rescan_triggered: false,
@@ -189,6 +191,7 @@ impl Model for RepairProtocolModel {
         match action {
             RepairAction::RepairStartScan => {
                 next.repair_fault = false;
+                next.partial_build_move_failed = false;
                 next.repair_phase = RepairPhase::ScanningBuilds;
             }
             RepairAction::RepairFinishScan => {
@@ -236,11 +239,14 @@ impl Model for RepairProtocolModel {
                 let RepairPhase::LockedMovingBuilds { saw_a, saw_b } = state.repair_phase else {
                     return None;
                 };
-                if saw_a && next.build_a == BuildState::PresentTainted {
+                let retired_a = saw_a && next.build_a == BuildState::PresentTainted;
+                if retired_a {
                     next.build_a = BuildState::MovedAside;
                     next.aside_count = next.aside_count.saturating_add(1);
                 }
-                let _ = saw_b;
+                if retired_a && saw_b && next.build_b == BuildState::PresentTainted {
+                    next.partial_build_move_failed = true;
+                }
                 next.repair_fault = true;
                 if self.ignore_move_failure {
                     next.repair_phase = RepairPhase::LockedWritingRecord;
@@ -321,6 +327,7 @@ impl Model for RepairProtocolModel {
                 next.install_phase = InstallPhase::Idle;
                 next.crashed_once = true;
                 next.repair_fault = false;
+                next.partial_build_move_failed = false;
                 next.repair_phase = if next.damaged_entry == DamagedState::PresentDamaged {
                     RepairPhase::Idle
                 } else {
@@ -373,7 +380,9 @@ impl Model for RepairProtocolModel {
                 s.rescan_triggered && s.repair_succeeded
             }),
             Property::<Self>::sometimes("partial_build_move_failure_aborts_repair", |_, s| {
-                s.repair_fault && s.repair_phase == RepairPhase::Done(RepairOutcome::Failed)
+                s.partial_build_move_failed
+                    && s.build_b == BuildState::PresentTainted
+                    && s.repair_phase == RepairPhase::Done(RepairOutcome::Failed)
             }),
             Property::<Self>::sometimes("power_loss_recovers_on_next_repair", |_, s| {
                 s.crashed_once && s.repair_succeeded
