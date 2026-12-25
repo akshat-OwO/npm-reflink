@@ -1,4 +1,5 @@
 const unsupportedByTree = new WeakMap();
+const refusedByTree = new WeakMap();
 
 function omittedByOptions(node, options) {
   const omit = Array.isArray(options.omit) ? options.omit : [];
@@ -15,7 +16,8 @@ function npmMarksSkipped(tree) {
 }
 
 function packagesMarkedSkipped(tree) {
-  return new Set([...tree.inventory.values()].filter((node) => node.inert));
+  const inert = [...tree.inventory.values()].filter((node) => node.inert);
+  return new Set([...inert, ...(refusedByTree.get(tree) || [])]);
 }
 
 function locationsOf(nodes) {
