@@ -185,8 +185,11 @@ function hookContext() {
   const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_TIMEOUT_MS || '', 10);
   const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 120_000;
 
+  const nativeFetchMs = prefetchArgs.length > 0 && canFetchNatively() ? Math.ceil(timeout / 2) : 0;
+
   const { spawn, spawnSync } = require('node:child_process');
   return {
+    nativeFetchMs,
     fpArgs,
     ui,
     spawnSync,

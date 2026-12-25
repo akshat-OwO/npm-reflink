@@ -1,0 +1,243 @@
+use std::{collections::BTreeMap, fmt, io::Read, path::Path, time::SystemTime};
+
+use crate::{
+    cacache::{CachedAnswer, REQUEST_CACHE_KEY_PREFIX, read_index_entry},
+    registry_client::{RegistryClient, RegistryRequest, RegistryResponse},
+};
+
+const MOST_REDIRECTS: usize = 20;
+
+const KEPT_RESPONSE_HEADERS: [&str; 12] = [
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-type",
+    "date",
+    "etag",
+    "expires",
+    "last-modified",
+    "link",
+    "location",
+    "pragma",
+    "vary",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Failure {
+    Refused { code: String },
+    Unsupported(String),
+}
+
+impl Failure {
+    pub(super) fn wrong_content() -> Self {
+        Self::Refused {
+            code: "EINTEGRITY".to_owned(),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Self::Unsupported(reason)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { code } => f.write_str(code),
+            Self::Unsupported(reason) => f.write_str(reason),
+        }
+    }
+}
+
+pub(super) struct Tarball {
+    pub(super) redirects: Vec<CachedAnswer>,
+    pub(super) answer: CachedAnswer,
+    pub(super) body: Box<dyn Read + Send>,
+}
+
+pub(super) fn request_tarball(
+    client: &dyn RegistryClient,
+    cacache_dir: &Path,
+    mut request: RegistryRequest,
+) -> Result<Tarball, Failure> {
+    let mut redirects = Vec::new();
+    for _ in 0..=MOST_REDIRECTS {
+        let key = format!("{REQUEST_CACHE_KEY_PREFIX}{}", request.url);
+        match read_index_entry(cacache_dir, &key) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err("npm's cache has an answer for the URL".to_owned().into()),
+            Err(err) => return Err(format!("npm's cache can't be read: {err}").into()),
+        }
+        let RegistryResponse {
+            status,
+            headers,
+            body,
+        } = client.get(&request).map_err(|err| err.to_string())?;
+        let headers = joined(headers)?;
+        match status {
+            200 => {
+                let answer = cached_answer(&request, status, &headers)?;
+                return Ok(Tarball {
+                    redirects,
+                    answer,
+                    body,
+                });
+            }
+            301 | 302 | 303 | 307 | 308 => {
+                let target = headers
+                    .get("location")
+                    .and_then(|location| redirect_target(&request.url, location))
+                    .ok_or_else(|| "the redirect is not to a plain URL".to_owned())?;
+                if matches!(status, 301 | 308) {
+                    let mut headers = headers;
+                    headers.insert("location".to_owned(), target.clone());
+                    redirects.push(cached_answer(&request, status, &headers)?);
+                }
+                if host_name(&request.url) != host_name(&target) {
+                    if request.stays_on_host {
+                        return Err("npm may follow the redirect through a proxy"
+                            .to_owned()
+                            .into());
+                    }
+                    request.headers.retain(|(name, _)| *name != "authorization");
+                }
+                request.url = target;
+            }
+            status if (400..500).contains(&status) && !matches!(status, 408 | 429) => {
+                return Err(Failure::Refused {
+                    code: format!("E{status}"),
+                });
+            }
+            status => return Err(format!("the registry answered {status}").into()),
+        }
+    }
+    Err("too many redirects".to_owned().into())
+}
+
+fn joined(headers: Vec<(String, String)>) -> Result<BTreeMap<String, String>, String> {
+    let mut joined: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        if !value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+        {
+            return Err(format!("the `{name}` header is not plain text"));
+        }
+        joined
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|all| {
+                all.push_str(", ");
+                all.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    Ok(joined)
+}
+
+fn tokens(value: Option<&String>) -> impl Iterator<Item = String> + '_ {
+    value
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+}
+
+fn cached_answer(
+    request: &RegistryRequest,
+    status: u16,
+    headers: &BTreeMap<String, String>,
+) -> Result<CachedAnswer, String> {
+    if tokens(headers.get("cache-control")).any(|token| token.starts_with("no-store")) {
+        return Err("the registry forbids storing the answer".to_owned());
+    }
+    if tokens(headers.get("content-encoding")).any(|token| token != "identity") {
+        return Err("the answer is encoded".to_owned());
+    }
+    let mut request_headers = BTreeMap::new();
+    for name in tokens(headers.get("vary")) {
+        if matches!(name.as_str(), "*" | "authorization" | "cookie") {
+            return Err(format!("the answer varies by `{name}`"));
+        }
+        if let Some((_, value)) = request.headers.iter().find(|(sent, _)| *sent == name) {
+            request_headers.insert(name, value.clone());
+        }
+    }
+    let response_headers = KEPT_RESPONSE_HEADERS
+        .iter()
+        .filter_map(|name| Some(((*name).to_owned(), headers.get(*name)?.clone())))
+        .collect();
+    Ok(CachedAnswer {
+        url: request.url.clone(),
+        status,
+        request_headers,
+        response_headers,
+        received: SystemTime::now(),
+    })
+}
+
+fn split_url(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let slash = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(slash);
+    Some((scheme, authority, path))
+}
+
+fn host_name(url: &str) -> Option<&str> {
+    let (_, authority, _) = split_url(url)?;
+    Some(
+        authority
+            .split_once(':')
+            .map_or(authority, |(host, _)| host),
+    )
+}
+
+pub(super) fn redirect_target(from: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    let absolute = if location.starts_with('/') && !location.starts_with("//") {
+        let (scheme, authority, _) = split_url(from)?;
+        format!("{scheme}://{authority}{location}")
+    } else {
+        location.to_owned()
+    };
+    let (scheme, authority, path) = split_url(&absolute)?;
+    let default_port = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => return None,
+    };
+    let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+    let named = authority
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        || authority.starts_with("127.0.0.1");
+    let host_ok = named
+        && authority.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b':')
+        });
+    let (path, query) = path.split_once('?').map_or((path, None), |(path, query)| {
+        (path, Some(query).filter(|query| !query.is_empty()))
+    });
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@%/".contains(&b))
+        && !path.split('/').any(|part| {
+            matches!(
+                part.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                "." | ".."
+            )
+        });
+    let query_ok = query.is_none_or(|query| {
+        query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&()*+,;=:@%/?".contains(&b))
+    });
+    if !host_ok || !path_ok || !query_ok {
+        return None;
+    }
+    let path = if path.is_empty() { "/" } else { path };
+    let query = query.map_or_else(String::new, |query| format!("?{query}"));
+    Some(format!("{scheme}://{authority}{path}{query}"))
+}

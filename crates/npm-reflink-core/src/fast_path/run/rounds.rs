@@ -15,6 +15,7 @@ use crate::{
             GitPrepareRequest, GitResolution, GitSession, resolve_found_git_nodes,
             resolve_git_nodes,
         },
+        native_fetch::{Downloads, NativeRun},
         noop::root_has_project_scripts,
         prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
         prefetch_session::{self, EarlyStaging},
@@ -44,6 +45,7 @@ pub(super) fn ensure_store_entries(
     no_in_place: bool,
     mut session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
+    mut native: Option<&mut NativeRun<'_>>,
 ) -> Result<ControlFlow<FastPathResult, Ensured>, FastPathError> {
     let opts = ctx.opts;
     let git_locations: BTreeSet<String> = ctx
@@ -242,8 +244,15 @@ pub(super) fn ensure_store_entries(
                 answer.early_staging =
                     prefetch_session::can_stage_early(&opts.cwd, &ctx.plan, &ctx.manifests);
             }
+            let native_round = match native.as_deref_mut() {
+                Some(native) if fetches_only_packages(&answer) => {
+                    Some((native.plan_round(ctx, &answer.prefetch), native))
+                }
+                _ => None,
+            };
+            let stages = !matches!(native_round, Some((None, _)));
             if answer.status == FastPathStatus::Prefetch
-                && let Some(early) = early.as_deref_mut()
+                && let Some(early) = early.as_deref_mut().filter(|_| stages)
             {
                 if answer.early_staging {
                     early.plan_round(&prefetch_session::RoundPlan {
@@ -257,6 +266,39 @@ pub(super) fn ensure_store_entries(
                     });
                 } else {
                     early.discard();
+                }
+            }
+            if let Some((Some(round), native)) = native_round
+                && let (Some(early), Some(bridge)) = (early.as_deref_mut(), &bridge)
+            {
+                let has = |request: &PrefetchRequest, wanted: &dyn Fn(&Integrity) -> bool| {
+                    let integrity = request.integrity.as_deref();
+                    integrity
+                        .and_then(|raw| Integrity::parse(raw).ok())
+                        .is_some_and(|integrity| wanted(&integrity))
+                };
+                match native.download(opts.debug, round, bridge, early) {
+                    Downloads::Complete(done) => {
+                        fetched.extend(done);
+                        continue;
+                    }
+                    Downloads::Partial(done) => {
+                        answer
+                            .prefetch
+                            .retain(|request| !has(request, &|found| done.contains(found)));
+                    }
+                    Downloads::Refused { integrity, code } => {
+                        let mut refused = ctx.emit_fallback(&format!("prefetch failed ({code})"));
+                        answer
+                            .prefetch
+                            .retain(|request| has(request, &|found| *found == integrity));
+                        refused.prefetch = answer.prefetch;
+                        return Ok(ControlFlow::Break(refused));
+                    }
+                    Downloads::Interrupted => {
+                        answer.status = FastPathStatus::Interrupted;
+                        return Ok(ControlFlow::Break(answer));
+                    }
                 }
             }
             answer.reads_bundles = ctx.reads_bundles;
@@ -303,4 +345,11 @@ pub(super) fn ensure_store_entries(
         store_guard,
         bridge,
     }))
+}
+
+fn fetches_only_packages(answer: &FastPathResult) -> bool {
+    answer.status == FastPathStatus::Prefetch
+        && !answer.prefetch.is_empty()
+        && answer.git_prepare.is_empty()
+        && answer.git_probe.is_empty()
 }

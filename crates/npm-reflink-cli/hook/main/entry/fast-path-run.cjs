@@ -34,7 +34,7 @@ function attachFastPathRun(h) {
     return { result: parsedResult };
   };
 
-  const runFastPath = (extraArgs, input) => {
+  const runFastPath = (extraArgs, input, extraMs = 0) => {
     const args = fpArgs.slice();
     const sep = args.indexOf('--');
     const display = ui ? ui.handOff() : [];
@@ -50,7 +50,7 @@ function attachFastPathRun(h) {
         debug || counters ? 'inherit' : 'pipe',
         ...(display.length > 0 ? [2] : []),
       ],
-      timeout,
+      timeout: timeout + extraMs,
       maxBuffer: 64 * 1024 * 1024,
       windowsHide: true,
     });
@@ -73,7 +73,7 @@ function attachFastPathRun(h) {
       return { spawnError: `spawn error (${res.error.code || res.error.message})` };
     }
     if (res.signal) {
-      return { error: `terminated by signal ${res.signal}` };
+      return { error: `terminated by signal ${res.signal}`, signal: res.signal };
     }
     if (res.status !== 0) {
       return { error: `fast-path exited with status ${res.status}` };

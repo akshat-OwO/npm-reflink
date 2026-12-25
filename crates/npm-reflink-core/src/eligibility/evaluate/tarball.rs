@@ -248,6 +248,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 PrefetchSpec {
                     allow_remote_all: fetch.allow_remote_all,
                     is_root: fetch.is_root,
+                    is_remote_tarball: fetch.is_remote_tarball,
                 },
             );
         }

@@ -1,0 +1,14 @@
+[package]
+name = "npm-reflink-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+npm-reflink-core.workspace = true
+rustls.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

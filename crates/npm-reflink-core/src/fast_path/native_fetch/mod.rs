@@ -1,0 +1,242 @@
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+use self::{
+    answers::Failure,
+    pool::{Finished, Job, Pool},
+};
+use crate::{
+    cacache::CacacheBridge,
+    counters::{self, Counter},
+    eligibility::registry_access,
+    fast_path::{
+        materializer::PackageMaterializer,
+        options::{FastPathOptions, debug_log, ms},
+        prefetch::PrefetchRequest,
+        prefetch_session::EarlyStaging,
+        result::{FastPathError, FastPathResult},
+        run::{RunCtx, run_fast_path_inner},
+    },
+    progress,
+    registry_client::{ClientSettings, RegistryError, SharedClient},
+    store::Integrity,
+};
+
+mod answers;
+mod pool;
+mod tarball;
+#[cfg(test)]
+mod tests;
+
+const LISTEN_EVERY: Duration = Duration::from_millis(25);
+
+pub trait NativeFetch {
+    fn connect(&mut self, settings: ClientSettings) -> Result<SharedClient, RegistryError>;
+
+    fn interrupted(&self) -> bool;
+
+    fn budget(&self) -> Duration;
+
+    fn finished(&mut self) {}
+}
+
+pub fn run_fast_path_with_native_fetch(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    fetch: &mut dyn NativeFetch,
+) -> Result<FastPathResult, FastPathError> {
+    let mut early = EarlyStaging::new(materializer, opts.defer_delete, opts.debug);
+    early.end_opening();
+    let mut run = NativeRun {
+        fetch,
+        downloaded: 0,
+        gave_up: false,
+    };
+    let installed = run_fast_path_inner(opts, materializer, None, Some(&mut early), Some(&mut run));
+    let downloaded = run.downloaded;
+    let mut result = installed?;
+    result.downloaded = downloaded;
+    early.finish().add_to(&mut result);
+    Ok(result)
+}
+
+pub(crate) struct NativeRun<'f> {
+    fetch: &'f mut dyn NativeFetch,
+    downloaded: usize,
+    gave_up: bool,
+}
+
+pub(crate) enum Downloads {
+    Complete(BTreeSet<Integrity>),
+    Partial(BTreeSet<Integrity>),
+    Refused { integrity: Integrity, code: String },
+    Interrupted,
+}
+
+pub(crate) struct Round {
+    client: SharedClient,
+    settings: ClientSettings,
+    jobs: Vec<Job>,
+}
+
+impl NativeRun<'_> {
+    pub(crate) fn plan_round(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        requests: &[PrefetchRequest],
+    ) -> Option<Round> {
+        if self.gave_up {
+            return None;
+        }
+        match self.try_plan_round(ctx, requests) {
+            Ok(round) => Some(round),
+            Err(reason) => {
+                self.leave_to_npm(ctx.opts.debug, requests.len(), &reason);
+                None
+            }
+        }
+    }
+
+    fn leave_to_npm(&mut self, debug: bool, left: usize, reason: &str) {
+        self.gave_up = true;
+        counters::add(Counter::NativeFetchFallback, left as u64);
+        if debug {
+            debug_log(format_args!(
+                "[npm-reflink] native fetch: npm downloads {left} packages ({reason})"
+            ));
+        }
+    }
+
+    fn try_plan_round(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        requests: &[PrefetchRequest],
+    ) -> Result<Round, String> {
+        let opts = ctx.opts;
+        let access = registry_access(
+            opts.command.as_deref(),
+            &opts.npm_argv,
+            &opts.env,
+            opts.runtime.as_ref(),
+            &ctx.config,
+        )?;
+        let mut jobs = Vec::with_capacity(requests.len());
+        for request in requests {
+            let from_registry = !request.cache_only
+                && ctx
+                    .plan
+                    .prefetch
+                    .get(&request.location)
+                    .is_some_and(|spec| !spec.is_remote_tarball);
+            let integrity = request
+                .integrity
+                .as_deref()
+                .filter(|_| from_registry)
+                .and_then(|raw| Integrity::parse(raw).ok())
+                .ok_or_else(|| format!("{} is not a registry package", request.location))?;
+            let sri = request.integrity.as_deref().unwrap_or_default();
+            let tarball = access
+                .tarball_request(&request.name, &request.resolved, sri)
+                .map_err(|why| format!("{}: {why}", request.location))?;
+            jobs.push(Job {
+                integrity,
+                request: tarball,
+            });
+        }
+        let settings = access.settings();
+        let client = self
+            .fetch
+            .connect(settings)
+            .map_err(|err| err.to_string())?;
+        Ok(Round {
+            client,
+            settings,
+            jobs,
+        })
+    }
+
+    pub(crate) fn download(
+        &mut self,
+        debug: bool,
+        round: Round,
+        bridge: &CacacheBridge,
+        early: &mut EarlyStaging<'_>,
+    ) -> Downloads {
+        let started = Instant::now();
+        let total = round.jobs.len();
+        let deadline = started + self.fetch.budget();
+        progress::start("Downloading", total);
+        let pool = Pool::start(round, bridge, started + self.fetch.budget() / 2);
+        early.stage(&[]);
+        let mut fetched = BTreeSet::new();
+        let mut failure: Option<String> = None;
+        let mut refused = None;
+        let mut finished = 0;
+        while finished < total {
+            if self.fetch.interrupted() {
+                return Downloads::Interrupted;
+            }
+            if Instant::now() >= deadline {
+                failure.get_or_insert_with(|| "out of time".to_owned());
+                break;
+            }
+            let mut stored = Vec::new();
+            let mut event = pool.wait(LISTEN_EVERY);
+            while let Some(next) = event {
+                match next {
+                    Finished::Stored(integrity) => stored.push(integrity),
+                    Finished::Cached(integrity) => {
+                        finished += 1;
+                        fetched.insert(integrity);
+                        progress::advance(1);
+                    }
+                    Finished::Skipped => finished += 1,
+                    Finished::Failed(integrity, why) => {
+                        finished += 1;
+                        failure.get_or_insert_with(|| why.to_string());
+                        if let Failure::Refused { code } = why {
+                            refused.get_or_insert((integrity, code));
+                        }
+                    }
+                    Finished::Ended => {
+                        failure.get_or_insert_with(|| "the download threads ended".to_owned());
+                        finished = total;
+                    }
+                }
+                event = pool.poll();
+            }
+            if !stored.is_empty() {
+                early.stage(&stored);
+            }
+        }
+        pool.stop();
+        if self.fetch.interrupted() {
+            return Downloads::Interrupted;
+        }
+        self.fetch.finished();
+        self.downloaded += fetched.len();
+        counters::add(Counter::NativeFetchTarballs, fetched.len() as u64);
+        if debug {
+            debug_log(format_args!(
+                "[npm-reflink] native fetch: {} packages in {:.2}ms, {} staged meanwhile",
+                fetched.len(),
+                ms(started.elapsed()),
+                early.staged(),
+            ));
+        }
+        if fetched.len() < total {
+            let reason = failure.unwrap_or_else(|| "out of time".to_owned());
+            self.leave_to_npm(debug, total - fetched.len(), &reason);
+            return match refused {
+                Some((integrity, code)) => Downloads::Refused { integrity, code },
+                None => Downloads::Partial(fetched),
+            };
+        }
+        progress::done(progress::StepKind::Download, || {
+            format!("Downloaded {}", progress::plural(total, "package"))
+        });
+        Downloads::Complete(fetched)
+    }
+}

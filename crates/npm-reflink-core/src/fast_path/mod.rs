@@ -6,6 +6,7 @@ mod manifest_bins;
 mod materialize;
 mod materializer;
 pub(crate) mod metadata_ops;
+mod native_fetch;
 mod noop;
 mod noop_save;
 mod options;
@@ -32,6 +33,7 @@ pub use git::{
 };
 pub use isolation::isolate_hardlinked_package_in_cwd;
 pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle, SwapHandleKind};
+pub use native_fetch::{NativeFetch, run_fast_path_with_native_fetch};
 pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
 pub use own_files::{Checked, Given, OwnFiles, note_entries_in_use};
 pub use prefetch::PrefetchRequest;

@@ -92,6 +92,7 @@ pub enum FastPathStatus {
     Git,
     GitProbe,
     Prefetch,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +197,8 @@ pub struct FastPathResult {
     pub prefetch: Vec<PrefetchRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub early_staging: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub downloaded: usize,
     #[serde(skip)]
     pub deferred_trash: Option<DeferredTrash>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +298,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
+            downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
             used_entries: None,
@@ -356,6 +360,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
+            downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
             used_entries: None,
@@ -411,6 +416,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
+            downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
             used_entries: None,

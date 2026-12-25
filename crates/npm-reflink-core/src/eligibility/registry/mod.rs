@@ -259,6 +259,9 @@ pub(super) fn validate_registry_fetch_without_resolved(
     check_incoming_registry_specs(loc, None, incoming_specs)
 }
 
+mod access;
+pub(crate) use access::*;
+
 mod fetch_url;
 pub(crate) use fetch_url::*;
 

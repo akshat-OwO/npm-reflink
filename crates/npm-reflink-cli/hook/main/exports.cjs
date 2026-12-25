@@ -62,4 +62,7 @@ module.exports = {
   packagesToAdd,
   linkBinPhase,
   patchBinLinksFixBin,
+  nodeOptionWords,
+  changesFetches,
+  readsOpensslCertificates,
 };

@@ -128,6 +128,9 @@ pub use index::{
     read_index_entry, read_request_cache_entries,
 };
 
+mod write;
+pub(crate) use write::{CachedAnswer, ContentWriter, append_answer};
+
 mod content;
 pub(crate) use content::open_content_blob;
 pub use content::{

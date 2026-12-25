@@ -92,6 +92,7 @@ pub(super) struct ConfigLayer {
     pub(super) prefix: Option<String>,
     pub(super) read_error: Option<(String, String)>,
     pub(super) strict_npmrc: Option<ConfigValue<bool>>,
+    pub(super) network: BTreeMap<String, NetworkValue>,
     pub(super) raw_keys: Vec<String>,
 }
 
@@ -196,6 +197,9 @@ pub use runtime::*;
 
 mod npm_config;
 pub use npm_config::*;
+
+mod network;
+pub(super) use network::*;
 
 mod known_keys;
 pub(super) use known_keys::*;

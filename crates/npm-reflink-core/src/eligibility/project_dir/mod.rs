@@ -283,6 +283,14 @@ fn flags_and_config_supported(
     args: &CommandArgs,
     config: &NpmConfig,
 ) -> bool {
+    cli_layer_and_effective(command, args, config).is_ok()
+}
+
+fn cli_layer_and_effective(
+    command: InstallCommand,
+    args: &CommandArgs,
+    config: &NpmConfig,
+) -> Result<(ConfigLayer, EffectiveConfig), IneligibleReason> {
     let argv_refs: Vec<&str> = args.args.iter().map(String::as_str).collect();
     let mut cli = CliArgv {
         args: &argv_refs,
@@ -290,14 +298,32 @@ fn flags_and_config_supported(
         nopt: args.nopt,
         normalized: None,
     };
-    parse_cli_flags_in(
+    let layer = parse_cli_flags_in(
         &mut FirstReason,
         &mut cli,
         config.defines_script_policy_keys(),
         config.npm_major,
-    )
-    .and_then(|layer| flatten_config_in(&mut FirstReason, config, &layer, command))
-    .is_ok()
+    )?;
+    let effective = flatten_config_in(&mut FirstReason, config, &layer, command)?;
+    Ok((layer, effective))
+}
+
+pub(crate) fn registry_access(
+    explicit_command: Option<&str>,
+    raw_npm_argv: &[String],
+    env: &BTreeMap<String, String>,
+    runtime: Option<&NpmRuntime>,
+    config: &NpmConfig,
+) -> Result<RegistryAccess, String> {
+    let read = || {
+        let (command, args) =
+            command_and_args(&mut FirstReason, explicit_command, raw_npm_argv, runtime)?;
+        let install = InstallCommand::parse(&command).unwrap_or(InstallCommand::Ci);
+        let (cli, effective) = cli_layer_and_effective(install, &args, config)?;
+        Ok::<_, IneligibleReason>((command, cli, effective))
+    };
+    let (command, cli, effective) = read().map_err(|reason| reason.to_string())?;
+    RegistryAccess::new(&command, config, &cli, effective, env)
 }
 
 #[allow(
