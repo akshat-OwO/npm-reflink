@@ -380,3 +380,41 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
     assert_eq!(bins(Some(&empty_cache)).unwrap(), Some(cli.clone()));
     assert_eq!(bins(None).unwrap(), Some(cli));
 }
+
+#[cfg(unix)]
+#[test]
+fn entries_of_every_lockfile_are_noted_as_in_use() {
+    use crate::fast_path::note_entries_in_use;
+
+    let hidden = "node_modules/.package-lock.json";
+    let cases: [&[&str]; 4] = [
+        &[hidden],
+        &["package-lock.json"],
+        &["npm-shrinkwrap.json"],
+        &["package-lock.json", "npm-shrinkwrap.json"],
+    ];
+    for lockfiles in cases {
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
+        let cwd = tmp.path().join("app");
+        fs::create_dir_all(cwd.join("node_modules")).unwrap();
+        let ingesting = Store::new(tmp.path().join("store"));
+        for (byte, lockfile) in (1..).zip(lockfiles) {
+            let integrity = Integrity::from_sha512_bytes([byte; 64]);
+            ingesting
+                .ingest_with(&integrity, |staging| {
+                    fs::create_dir_all(staging)?;
+                    fs::write(staging.join("package.json"), "{}")
+                })
+                .unwrap();
+            let lock = serde_json::json!({
+                "packages": { "node_modules/dep": { "integrity": integrity.to_string() } }
+            });
+            fs::write(cwd.join(lockfile), lock.to_string()).unwrap();
+        }
+
+        let store = Store::new(tmp.path().join("store"));
+        note_entries_in_use(&cwd, &store);
+
+        assert_eq!(store.take_used().len(), lockfiles.len(), "{lockfiles:?}");
+    }
+}

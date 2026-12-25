@@ -5,10 +5,13 @@ use std::{
 };
 
 use super::*;
-use crate::store::{
-    entry_check::UnpackTarball,
-    ingest::StagingGuard,
-    record::{Compared, ContentCheck, scan_tree},
+use crate::{
+    store::{
+        entry_check::UnpackTarball,
+        ingest::StagingGuard,
+        record::{Compared, ContentCheck, scan_tree},
+    },
+    store_lock::LockedFile,
 };
 
 const VOUCHED_PREFIX: &str = "vouched-";
@@ -49,7 +52,7 @@ impl Doubt {
             .open(&self.vouched)
     }
 
-    fn lock_vouched(&mut self) -> io::Result<Option<fs::File>> {
+    fn lock_vouched(&mut self) -> io::Result<Option<LockedFile>> {
         if self.has_given_up {
             return Ok(None);
         }
@@ -57,7 +60,7 @@ impl Doubt {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) | Err(TryLockError::Error(_)) => return Ok(Some(file)),
+                Ok(()) | Err(TryLockError::Error(_)) => return Ok(Some(LockedFile::new(file))),
                 Err(TryLockError::WouldBlock) if started.elapsed() >= LONGEST_WAIT => {
                     self.has_given_up = true;
                     return Ok(None);
@@ -159,11 +162,13 @@ impl Store {
                 return Ok(());
             };
             let mut doubt = locked(doubt);
-            let mut vouched = match doubt.lock_vouched()? {
-                Some(vouched) => vouched,
-                None => doubt.open_vouched()?,
-            };
-            doubt.vouch(&mut vouched, key, identity)
+            match doubt.lock_vouched()? {
+                Some(mut vouched) => doubt.vouch(&mut vouched, key, identity),
+                None => {
+                    let mut vouched = doubt.open_vouched()?;
+                    doubt.vouch(&mut vouched, key, identity)
+                }
+            }
         });
         announced.map_err(|source| self.sync_error(source))
     }

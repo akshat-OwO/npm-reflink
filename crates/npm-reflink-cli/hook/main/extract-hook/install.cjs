@@ -97,21 +97,12 @@ function installExtractHook(
       return isolatedPrefixes.get(resolved);
     }
     const promise = (async () => {
-      if (!fs.existsSync(path.join(resolved, 'node_modules'))) {
-        return;
-      }
-      const hardlinksDisabled = process.env.NPM_REFLINK_HARDLINKS === '0';
-      const needsPrivate = hardlinksDisabled || (await needsMutableForProjectScripts(opts));
-      if (!needsPrivate) {
-        return;
-      }
-      ensureClient(opts);
-      if (x.client && !x.client.dead) {
-        await x.client.request({
-          op: 'isolate-tree',
-          cwd: resolved,
-          umask: typeof opts.umask === 'number' ? opts.umask : undefined,
-        });
+      if (
+        process.env.NPM_REFLINK_HARDLINKS === '0' ||
+        (fs.existsSync(path.join(resolved, 'node_modules')) &&
+          (await needsMutableForProjectScripts(opts)))
+      ) {
+        await x.giveOwnFilesOnce(resolved, opts);
       }
     })();
     isolatedPrefixes.set(resolved, promise);
@@ -209,6 +200,7 @@ function installExtractHook(
     originalExtract,
   });
   attachExtractClient(x);
+  attachOwnFiles(x);
   const { needsMutableForProjectScripts, ensureClient } = x;
   x.runScriptHooked = patchRunScript(x);
   patchBinLinksFixBin(x);

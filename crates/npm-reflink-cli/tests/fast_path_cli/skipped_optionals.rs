@@ -115,6 +115,7 @@ fn npm_10_keeps_the_parent_folders_of_skipped_packages_on_every_path() {
             &["--command", "install", "--resolved-lockfile-stdin"],
             false,
         )
+        .env("NPM_REFLINK_HARDLINKS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

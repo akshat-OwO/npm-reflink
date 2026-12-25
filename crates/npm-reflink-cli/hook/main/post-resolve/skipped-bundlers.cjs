@@ -40,7 +40,16 @@ function postResolveResetContents(node) {
   }
 }
 
-async function postResolveLoadSkippedBundles({ arb, tree, skipped, calcDepFlags }) {
+function realStoreEntry(fs, { storeEntry }) {
+  try {
+    return storeEntry ? fs.realpathSync(storeEntry) : null;
+  } catch (err) {
+    debugLog(`skipped bundle not read: ${err && err.message}`);
+    return null;
+  }
+}
+
+async function postResolveLoadSkippedBundles({ fs, arb, tree, skipped, calcDepFlags }) {
   const reached = Object.entries(skipped)
     .map(([location, bundle]) => ({ node: tree.inventory.get(location), bundle }))
     .filter(({ node }) => node)
@@ -55,7 +64,8 @@ async function postResolveLoadSkippedBundles({ arb, tree, skipped, calcDepFlags 
     [...tree.inventory.values()].map((node) => [node, postResolveRecorded(node)]),
   );
   for (const { node, bundle } of reached) {
-    if (!bundle.storeEntry) {
+    const storeEntry = realStoreEntry(fs, bundle);
+    if (!storeEntry) {
       if (bundle.unpacks) {
         postResolveResetContents(node);
       }
@@ -63,10 +73,10 @@ async function postResolveLoadSkippedBundles({ arb, tree, skipped, calcDepFlags 
       continue;
     }
     if (node.hasShrinkwrap) {
-      await postResolveLoadShrinkwrap(arb, node, bundle.storeEntry);
+      await postResolveLoadShrinkwrap(arb, node, storeEntry);
     }
     if (node.package.bundleDependencies && node.package.bundleDependencies.length > 0) {
-      await postResolveLoadBundle(arb, node, bundle.storeEntry);
+      await postResolveLoadBundle(arb, node, storeEntry);
     }
   }
   const after = [...tree.inventory.values()];

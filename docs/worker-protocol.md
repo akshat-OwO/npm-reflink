@@ -115,17 +115,33 @@ With `dependencies` and optional `keptDependencies`, a file of `src` that is the
 
 ### `isolate-tree`
 
-`{"id":13,"op":"isolate-tree","cwd":"/abs","umask":0}` → `{"id":13,"ok":true}`.
+`{"id":13,"op":"isolate-tree","cwd":"/abs","umask":0}` → `{"id":13,"ok":true,"given":2,"recorded":false,"trees":["node_modules"]}`.
 
-It runs `npm_reflink_core::fast_path::isolate_hardlinked_tree_in_cwd` on `cwd`: every Store-backed read-only hardlinked file in the existing `node_modules` trees under `cwd` gets a private copy, so a script or npm can't write through a hardlink into the Package Store. That covers the root `node_modules`, workspace and nested `node_modules`, and `install-strategy=linked` `.store` entries. It never follows symlinks and never changes files a vanilla install created.
+It makes sure that the project's own scripts can't write to a file something else uses. It runs `npm_reflink_core::fast_path::OwnFiles::give_before_scripts` on every `node_modules` of the project, the same folders as `own-files`. Under the project lock, each file with a hardlink outside these folders gets its own copy.
 
-The hook sends it before `Arborist#reify` and before `@npmcli/run-script` on installs that fall back to npm, when project lifecycle scripts are enabled or `NPM_REFLINK_HARDLINKS=0` is set. A failure is only logged by the hook.
+- `given` counts the copied files. `recorded` is true when the attribute on `node_modules` answered, so it looked at no file. `trees` lists the folders for a later `own-files` `renew`.
+- It skips a file or folder it isn't allowed to read, copies the rest and then answers with an error. After any other failure, such as a full disk, it stops and answers with an error. Each file it had copied by then keeps its copy, and the next request copies only the rest.
+- With an error the scripts may run on shared files, so it queues the project's Store Entries for the next [check](#check-entries).
+
+The hook sends it with hardlinks on, before `Arborist#reify` and before `@npmcli/run-script`, when an install npm finishes or `npm rebuild` runs the project's or a workspace's scripts. It has 30 minutes, as `give` has. The hook only logs a failure with `NPM_REFLINK_DEBUG=1`, and npm goes on. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead.
+
+### `own-files`
+
+`{"id":15,"op":"own-files","step":"check","cwd":"/abs","umask":0}` → `{"id":15,"ok":true,"done":false,"shared":8033,"recorded":false,"trees":["node_modules"]}`.
+
+The hook sends `check` and `give` with `NPM_REFLINK_HARDLINKS=0`, where it would send `isolate-tree` otherwise, and `renew` after either. It uses `npm_reflink_core::fast_path::OwnFiles` on every `node_modules` of the project: the root's, the workspaces' and the ones the lockfiles list packages in.
+
+- `check` changes no file. `shared` counts the files that have a hardlink outside these folders. `done` is true when there are none and nothing an earlier hardlinked install left has to be cleaned up. `recorded` is true when the attribute on `node_modules` answered. `trees` lists the folders it knows, whether they exist or not.
+- `give` takes the project lock and copies those files. It answers `"given":8033`, or an error that names the file that couldn't be read or copied. It has 30 minutes, because the copies can be several GB.
+- `renew`, with the `trees` of the `check`, records the tree again after npm wrote the Hidden Lockfile. It records nothing when the project has a `node_modules` that isn't in `trees`.
+
+The hook prints a warning between `check` and `give`, and another one when either fails.
 
 ### `isolate-package`
 
 `{"id":14,"op":"isolate-package","cwd":"/abs","dir":"/abs/node_modules/pkg","umask":0}` → `{"id":14,"ok":true,"isolated":true}`.
 
-It runs `npm_reflink_core::fast_path::isolate_hardlinked_package_in_cwd` on one package folder under a `node_modules` of `cwd`, as `isolate-tree` does for a whole tree. A folder without the hardlink marker and without a file of more than one link answers `"isolated":false` after one walk, without reading the lockfile.
+It runs `npm_reflink_core::fast_path::isolate_hardlinked_package_in_cwd` on one package folder under a `node_modules` of `cwd`: every file that is the same file as one in the Package Store gets a private copy. It doesn't look into `node_modules` folders inside the package. A folder without the hardlink marker and without a file of more than one link answers `"isolated":false` after one walk, without reading the lockfile.
 
 The hook sends it before `@npmcli/run-script` runs a script in a folder under `node_modules`, on installs that fall back to npm and in `npm rebuild`. A failure is only logged by the hook.
 

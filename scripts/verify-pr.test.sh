@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 readonly SCRIPT_DIR REPO_ROOT
 readonly VERIFY_PR="${SCRIPT_DIR}/verify-pr.sh"
 readonly CLEAN_SCRATCH="${SCRIPT_DIR}/clean-scratch.sh"
+readonly VERIFY_SKILL="${REPO_ROOT}/.agents/skills/verify-npm-reflink/scripts/verify.sh"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/npm-reflink-verify-script-test.XXXXXX")"
 trap 'find "$TMP_ROOT" -type d ! -perm -200 -exec chmod u+w {} + 2>/dev/null || true; rm -rf "$TMP_ROOT"' EXIT
@@ -31,14 +32,20 @@ not_ok() {
 
 # --- Syntax & shellcheck -----------------------------------------------------------------------
 
-if bash -n "$VERIFY_PR" "$CLEAN_SCRATCH" "${SCRIPT_DIR}/verify-pr.test.sh"; then
-  ok "bash -n passes for verify-pr.sh, clean-scratch.sh, and verify-pr.test.sh"
+syntax_ok=1
+for script in "$VERIFY_PR" "$CLEAN_SCRATCH" "${SCRIPT_DIR}/verify-pr.test.sh" "$VERIFY_SKILL"; do
+  if ! bash -n "$script"; then
+    syntax_ok=0
+  fi
+done
+if [ "$syntax_ok" -eq 1 ]; then
+  ok "bash -n passes for verify-pr.sh, clean-scratch.sh, verify-pr.test.sh, and verify.sh"
 else
   not_ok "bash -n failed"
 fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-  if (cd "$REPO_ROOT" && shellcheck -x scripts/verify-pr.sh scripts/clean-scratch.sh scripts/verify-pr.test.sh); then
+  if (cd "$REPO_ROOT" && shellcheck -x scripts/verify-pr.sh scripts/clean-scratch.sh scripts/verify-pr.test.sh .agents/skills/verify-npm-reflink/scripts/verify.sh); then
     ok "shellcheck passes"
   else
     not_ok "shellcheck reported warnings"
@@ -63,22 +70,33 @@ fi
 plan_tmp="${TMP_ROOT}/plan-base"
 mkdir -p "$plan_tmp"
 plan_out="$(TMPDIR="$plan_tmp" NPM_REFLINK_NPM_CACHE="${TMP_ROOT}/npm-cache" \
-  "$VERIFY_PR" --full --test foo_bar --print-plan)"
+  RUSTC_WRAPPER="" "$VERIFY_PR" --full --test foo_bar --print-plan)"
 
 tmpdir_val="$(awk -F= '$1 == "tmpdir" { print $2 }' <<<"$plan_out")"
 real_tmp_val="$(awk -F= '$1 == "real_tmp" { print $2 }' <<<"$plan_out")"
 sandbox_val="$(awk -F= '$1 == "test_sandbox" { print $2 }' <<<"$plan_out")"
 npm_specs_val="$(awk -F= '$1 == "npm_specs" { print $2 }' <<<"$plan_out")"
+wrapper_none="$(awk -F= '$1 == "rustc_wrapper" { print $2 }' <<<"$plan_out")"
 
 if [ -n "$tmpdir_val" ] && [ -n "$real_tmp_val" ] \
   && [ "$tmpdir_val" != "$real_tmp_val" ] \
   && [[ "$tmpdir_val" == *"/link-tmp/tests" ]] \
   && [[ "$real_tmp_val" == *"/real-tmp/tests" ]] \
   && [ "$sandbox_val" = "1" ] \
-  && [ "$npm_specs_val" = "10,11,latest" ]; then
+  && [ "$npm_specs_val" = "10,11,latest" ] \
+  && [ "$wrapper_none" = "none" ]; then
   ok "verify-pr.sh --print-plan configures symlinked TMPDIR, sandbox=1, and full npm defaults"
 else
   not_ok "verify-pr.sh --print-plan unexpected output" "$plan_out"
+fi
+
+plan_sccache="$(TMPDIR="$plan_tmp" NPM_REFLINK_NPM_CACHE="${TMP_ROOT}/npm-cache" \
+  RUSTC_WRAPPER=sccache "$VERIFY_PR" --quick --print-plan)"
+wrapper_sccache="$(awk -F= '$1 == "rustc_wrapper" { print $2 }' <<<"$plan_sccache")"
+if [ "$wrapper_sccache" = "sccache" ]; then
+  ok "verify-pr.sh --print-plan respects optional RUSTC_WRAPPER=sccache"
+else
+  not_ok "verify-pr.sh --print-plan did not report RUSTC_WRAPPER=sccache" "$plan_sccache"
 fi
 
 leftover="$(find "$plan_tmp" -mindepth 1)"
@@ -244,6 +262,88 @@ if [ "$rel_store_rc" -ne 0 ] && [[ "$rel_store_err" == *"refusing"* ]]; then
 else
   not_ok "clean-scratch.sh did not refuse ./.npm-reflink" "rc=${rel_store_rc}" "err=${rel_store_err}"
 fi
+
+# --- verify-npm-reflink skill helper (--profile & safe cleanup) --------------------------------
+
+if "$VERIFY_SKILL" --help | grep -q -- "--profile"; then
+  ok "verify.sh --help lists --profile"
+else
+  not_ok "verify.sh --help missing --profile"
+fi
+
+set +e
+bad_prof_err="$("$VERIFY_SKILL" launch --profile bogus --no-build 2>&1)"
+bad_prof_rc=$?
+set -e
+if [ "$bad_prof_rc" -ne 0 ] && [[ "$bad_prof_err" == *"unknown --profile"* ]]; then
+  ok "verify.sh launch rejects invalid --profile values"
+else
+  not_ok "verify.sh launch did not reject invalid --profile" "rc=${bad_prof_rc}" "err=${bad_prof_err}"
+fi
+
+skill_target="${TMP_ROOT}/skill-target"
+skill_npm="${TMP_ROOT}/skill-npm-bin"
+mkdir -p "${skill_target}/release" "${skill_target}/e2e" "$skill_npm"
+for prof in release e2e; do
+  cat > "${skill_target}/${prof}/npm-reflink" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf 'npm-reflink 0.0.0\n'
+elif [ "${1:-}" = "hook" ] && [ "${2:-}" = "path" ]; then
+  mkdir -p "${HOME}/.npm-reflink"
+  printf '%s/.npm-reflink/hook.cjs\n' "$HOME"
+fi
+EOF
+  chmod +x "${skill_target}/${prof}/npm-reflink"
+done
+cat > "${skill_npm}/npm" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf '11.0.0\n'
+fi
+EOF
+chmod +x "${skill_npm}/npm"
+
+skill_e2e_run="${TMP_ROOT}/skill-e2e-run"
+skill_e2e_ev="${TMP_ROOT}/skill-e2e-ev"
+e2e_ready="$(CARGO_TARGET_DIR="$skill_target" "$VERIFY_SKILL" launch \
+  --profile e2e --no-build --run-dir "$skill_e2e_run" --evidence "$skill_e2e_ev" --npm-bin "$skill_npm")"
+if [[ "$e2e_ready" == READY* ]] \
+  && grep -Fxq "profile=e2e" "${skill_e2e_ev}/launch.txt" \
+  && grep -q "/e2e/npm-reflink$" "${skill_e2e_ev}/launch.txt"; then
+  ok "verify.sh launch --profile e2e --no-build uses e2e binary and records profile"
+else
+  not_ok "verify.sh launch --profile e2e unexpected output" "$e2e_ready" "$(cat "${skill_e2e_ev}/launch.txt" 2>/dev/null || true)"
+fi
+
+skill_ext="${TMP_ROOT}/skill-ext-store"
+mkdir -p "$skill_ext" "${skill_e2e_run}/store/v2/entries/aa"
+printf 'keep-ro\n' > "${skill_ext}/linked.js"
+chmod 0444 "${skill_ext}/linked.js"
+ln "${skill_ext}/linked.js" "${skill_e2e_run}/projects/linked.js"
+printf 'entry\n' > "${skill_e2e_run}/store/v2/entries/aa/index.js"
+chmod 0444 "${skill_e2e_run}/store/v2/entries/aa/index.js"
+chmod 0555 "${skill_e2e_run}/store/v2/entries/aa"
+"$VERIFY_SKILL" cleanup "$skill_e2e_run" >/dev/null 2>&1
+skill_ext_perm="$(perl -e 'printf "%04o\n", (stat($ARGV[0]))[2] & 0777' "${skill_ext}/linked.js")"
+if [ ! -e "$skill_e2e_run" ] && [ -f "${skill_e2e_ev}/launch.txt" ] && [ "$skill_ext_perm" = "0444" ]; then
+  ok "verify.sh cleanup removes read-only store via clean-scratch.sh and preserves external hardlink mode"
+else
+  not_ok "verify.sh cleanup failed or mutated external hardlink" "perm=${skill_ext_perm}"
+fi
+
+skill_rel_run="${TMP_ROOT}/skill-rel-run"
+skill_rel_ev="${TMP_ROOT}/skill-rel-ev"
+rel_ready="$(CARGO_TARGET_DIR="$skill_target" "$VERIFY_SKILL" launch \
+  --no-build --run-dir "$skill_rel_run" --evidence "$skill_rel_ev" --npm-bin "$skill_npm")"
+if [[ "$rel_ready" == READY* ]] \
+  && grep -Fxq "profile=release" "${skill_rel_ev}/launch.txt" \
+  && grep -q "/release/npm-reflink$" "${skill_rel_ev}/launch.txt"; then
+  ok "verify.sh launch defaults to release profile for backwards compatibility"
+else
+  not_ok "verify.sh launch default profile failed" "$rel_ready"
+fi
+"$VERIFY_SKILL" cleanup "$skill_rel_run" >/dev/null 2>&1
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

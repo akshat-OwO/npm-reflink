@@ -77,6 +77,14 @@ Copy this checklist into the description of a PR that adds tests:
 - Don't split a target into several top-level files. Each one is another test binary that links the whole crate, and CI pays for it in `cargo test --no-run`.
 - When you move tests, keep their function names, so PR history and issue links still find them. Compare `cargo test -p <crate> -- --list` before and after.
 
+### Protocol models, property suites, and scale tests
+
+These run inside `cargo test --workspace` (rung 1/2 — zero npm launches) and catch concurrency, parser, and scale regressions cheaply:
+
+- **`stateright` protocol models:** `crates/npm-reflink-fs/src/swap/tests/model.rs` checks `node_modules` directory swap, dot-entry preservation, rollback, and crash recovery; `crates/npm-reflink-core/src/maintenance/repair_model_tests.rs` checks store repair locking, concurrent build-cache taint eviction, and fault handling. Update them whenever you change locking, swap, or repair state transitions.
+- **`proptest` suites:** cover tar/symlink containment (`crates/npm-reflink-core/src/cacache/path_props_tests.rs`), `nopt` argv scanning (`crates/npm-reflink-core/src/nopt/tests.rs`), CLI/config `.npmrc` parsing and interpolation (`crates/npm-reflink-core/src/eligibility/tests/cli_props.rs`, `config_props.rs`), and `umask` algebra (`crates/npm-reflink-core/src/umask/tests.rs`).
+- **5k-package scale test:** `crates/npm-reflink-core/tests/eligibility/scale.rs` exercises lockfile parsing, planning, omit filtering, and Hidden Lockfile formatting at 5,000 packages.
+
 ## Test hook code
 
 The hook's source is a set of fragments under `crates/npm-reflink-cli/hook/main/`, and `build.rs` bundles them into `$OUT_DIR/hook.bundle.cjs` ([Where the code lives](../how-it-works.md#where-the-code-lives)). A Node-level test `require`s that bundle and calls a name from its test-only `module.exports`. Requiring the bundle outside npm installs nothing.
@@ -124,6 +132,7 @@ scripts/verify-pr.sh --clean-prefixes            # delete shared npm prefix cach
 - **Symlinked `TMPDIR`:** sets `TMPDIR` through a symlink (`link-tmp -> real-tmp`) on both Linux and macOS to catch `/var/folders -> /private/var` canonicalization bugs locally, and fails if any test leaks files into it.
 - **Non-CoW and private-file checks:** on Linux with a writable non-CoW `/dev/shm`, runs `npm-reflink-fs` (`NPM_REFLINK_TEST_EXPECT=hardlink`) and `fast_path_cli` on `tmpfs` to emulate ext4; also exercises `NPM_REFLINK_HARDLINKS=0` with `NPM_REFLINK_TEST_SANDBOX=1`.
 - **Fast e2e builds (`[profile.e2e]`):** `cargo build --profile e2e -p npm-reflink-cli` builds `target/e2e/npm-reflink` with release optimizations (`lto = false`, `codegen-units = 16`, `debug = 0`, `strip = false`) so local parity runs stay fast without changing `[profile.release]`.
+- **Optional `sccache` and disk-budget hygiene:** `scripts/verify-pr.sh` inherits `RUSTC_WRAPPER` (such as `RUSTC_WRAPPER=sccache`) without requiring `sccache` to be installed, and reports `target/` disk usage at the end of a run. On multi-agent hosts where stale worktree builds can accumulate to 16–56 GB, check `du -sh target`, remove scratch trees with `scripts/clean-scratch.sh`, and run `cargo clean` before handback (see [rust.md](rust.md#shared-build-cache-sccache--worktree-disk-budget)).
 
 ## Testing against real npm
 
@@ -133,7 +142,7 @@ The e2e tests in `crates/npm-reflink-cli/tests/` drive whichever `npm` is first 
 
 A local run proves only the npm on your `PATH`. Check which one that is (`command -v npm`, `npm --version`). npm majors differ in the environment variables they set and in which builds they run, so a change can pass on one major and fail on another.
 
-Before pushing a change under `crates/npm-reflink-cli/hook/`, to Script Policy, eligibility, cache keys, config handling, or a test that drives npm, run the affected test binaries with npm 10 and npm@latest too:
+Before pushing a change under `crates/npm-reflink-cli/hook/`, to Script Policy, eligibility, cache keys, config handling, or a test that drives npm, run the affected test binaries with npm 10 and npm@latest too. For full workspace coverage across those majors using the shared locked prefix cache, run `scripts/verify-pr.sh --npm 10,latest` (avoid passing a binary name to `--test`, which is a positional test-name filter rather than `cargo test --test <binary>`). To run a single test binary directly:
 
 ```bash
 NPM10="$(scripts/e2e/install-npm.sh 10 "$TMPDIR/npm-10")"          # prints the bin directory

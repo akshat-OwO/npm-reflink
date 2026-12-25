@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const SHRINKWRAP: &str = "npm-shrinkwrap.json";
+pub(super) const INDEX_JS: &str = "index.js";
 
 pub(super) struct Published {
     pub(super) name: &'static str,
@@ -39,6 +40,10 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
             let shrinkwrap = serde_json::to_vec_pretty(shrinkwrap).unwrap();
             files.push(("npm-shrinkwrap.json".to_owned(), shrinkwrap));
         }
+        if let Some(index) = package.fields.get(INDEX_JS) {
+            let index = index.as_str().unwrap().as_bytes().to_vec();
+            files.push((INDEX_JS.to_owned(), index));
+        }
         let files: Vec<(&str, &[u8], u32)> = files
             .iter()
             .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), 0o644))
@@ -71,7 +76,10 @@ fn manifest(package: &Published) -> Value {
         "license": "MIT",
     });
     let fields = package.fields.as_object().unwrap();
-    for (key, value) in fields.iter().filter(|(key, _)| *key != SHRINKWRAP) {
+    for (key, value) in fields
+        .iter()
+        .filter(|(key, _)| ![SHRINKWRAP, INDEX_JS].contains(&key.as_str()))
+    {
         manifest[key] = value.clone();
     }
     manifest

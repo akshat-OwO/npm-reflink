@@ -107,7 +107,8 @@ pub struct Store {
     sync: Arc<SyncState>,
     pub(crate) secret_creation: Arc<SecretCreation>,
     pub(crate) marked_in_use: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    pub(crate) held_read_lock: Arc<std::sync::Mutex<std::sync::Weak<std::fs::File>>>,
+    pub(crate) held_read_lock:
+        Arc<std::sync::Mutex<std::sync::Weak<crate::store_lock::LockedFile>>>,
 }
 
 impl fmt::Debug for Store {

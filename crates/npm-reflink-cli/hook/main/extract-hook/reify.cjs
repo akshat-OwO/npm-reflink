@@ -147,7 +147,9 @@ function patchArboristReify(x) {
     }
     x.activeArborist = this;
     try {
-      return await originalReify.call(this, options);
+      const reified = await originalReify.call(this, options);
+      await x.renewOwnFiles(this.path, { ...this.options, ...options });
+      return reified;
     } finally {
       if (x.activeArborist === this) {
         x.activeArborist = null;

@@ -271,9 +271,11 @@ fn fit(line: &str, columns: usize) -> String {
     let max = columns.saturating_sub(1);
     let mut out = String::with_capacity(line.len());
     let mut visible = 0;
+    let mut styled = false;
     let mut chars = line.chars();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
+            styled = true;
             out.push(ch);
             for next in chars.by_ref() {
                 out.push(next);
@@ -284,7 +286,9 @@ fn fit(line: &str, columns: usize) -> String {
             continue;
         }
         if visible == max {
-            out.push_str("\x1b[0m");
+            if styled {
+                out.push_str("\x1b[0m");
+            }
             break;
         }
         out.push(ch);

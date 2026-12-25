@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use super::RunCtx;
+use super::{RunCtx, private_files::own_files};
 use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
@@ -15,7 +15,9 @@ use crate::{
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::{InPlace, hoisted::publish_in_place},
         manifest_bins::registry_manifest_bins,
-        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
+        materialize::{
+            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
+        },
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -188,7 +190,9 @@ pub(super) fn publish_in_place_or_fallback(
         }
         return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
     }
-    publish_in_place(
+    let checked_trees = in_place.checked_trees.clone();
+    let planned = collect_top_nm_roots(&in_place.full);
+    let result = publish_in_place(
         ctx.opts,
         ctx.materializer,
         in_place,
@@ -199,7 +203,13 @@ pub(super) fn publish_in_place_or_fallback(
         &ctx.manifests,
         ctx.timings,
         ctx.total_start,
-    )
+    )?;
+    if result.status == FastPathStatus::Done
+        && let Some(checked) = checked_trees
+    {
+        own_files(ctx, planned).renew(&checked);
+    }
+    Ok(result)
 }
 
 pub(super) fn publish_empty_plan(
@@ -231,6 +241,7 @@ pub(super) fn publish_empty_plan(
         ctx.npm_major,
         required_nm_roots,
         materializer,
+        store,
         &ctx.timings,
         ctx.total_start,
     )? {

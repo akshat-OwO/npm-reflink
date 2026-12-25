@@ -161,6 +161,47 @@ pub(crate) fn clear_hardlink_marker(dir: &Path) {
     };
 }
 
+const OWN_FILES_XATTR: &std::ffi::CStr = c"user.npm_reflink.own_files";
+
+const OWN_FILES_RECORD_MAX: usize = 512;
+
+pub(crate) fn own_files_record(node_modules: &Path) -> Option<Vec<u8>> {
+    let path_c = path_to_cstring(node_modules).ok()?;
+    let mut record = vec![0u8; OWN_FILES_RECORD_MAX];
+    // SAFETY: `path_c` and `OWN_FILES_XATTR` are valid NUL-terminated C strings, `record` is
+    // writable for the length passed, and `XATTR_NOFOLLOW` avoids dereferencing symlinks.
+    let len = unsafe {
+        libc::getxattr(
+            path_c.as_ptr(),
+            OWN_FILES_XATTR.as_ptr(),
+            record.as_mut_ptr().cast(),
+            record.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    record.truncate(usize::try_from(len).ok()?);
+    Some(record)
+}
+
+pub(crate) fn write_own_files_record(node_modules: &Path, record: &[u8]) {
+    let Ok(path_c) = path_to_cstring(node_modules) else {
+        return;
+    };
+    // SAFETY: `path_c` and `OWN_FILES_XATTR` are valid NUL-terminated C strings, `record` is
+    // readable for the length passed, and `XATTR_NOFOLLOW` avoids dereferencing symlinks.
+    let _ = unsafe {
+        libc::setxattr(
+            path_c.as_ptr(),
+            OWN_FILES_XATTR.as_ptr(),
+            record.as_ptr().cast(),
+            record.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+}
+
 fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(

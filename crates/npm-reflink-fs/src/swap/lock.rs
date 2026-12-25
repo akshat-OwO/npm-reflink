@@ -48,6 +48,7 @@ impl Drop for ProjectLock {
                 let _ = fs::remove_file(&self.path);
             }
         }
+        let _ = self._file.unlock();
     }
 }
 
@@ -108,10 +109,16 @@ fn lock_project(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let fd_meta = file.metadata().map_err(|source| FsError::Metadata {
-            path: lock_path.clone(),
-            source,
-        })?;
+        let fd_meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(source) => {
+                let _ = file.unlock();
+                return Err(FsError::Metadata {
+                    path: lock_path.clone(),
+                    source,
+                });
+            }
+        };
         let fd_id = (fd_meta.dev(), fd_meta.ino());
         match fs::symlink_metadata(&lock_path) {
             Ok(path_meta) if (path_meta.dev(), path_meta.ino()) == fd_id => Ok(Some(ProjectLock {
@@ -119,12 +126,21 @@ fn lock_project(
                 inode: fd_id,
                 _file: file,
             })),
-            Ok(_) => Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(FsError::Metadata {
-                path: lock_path,
-                source,
-            }),
+            Ok(_) => {
+                let _ = file.unlock();
+                Ok(None)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _ = file.unlock();
+                Ok(None)
+            }
+            Err(source) => {
+                let _ = file.unlock();
+                Err(FsError::Metadata {
+                    path: lock_path,
+                    source,
+                })
+            }
         }
     }
 

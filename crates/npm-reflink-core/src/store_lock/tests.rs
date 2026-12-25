@@ -2,23 +2,10 @@ use std::time::{Duration, Instant};
 
 use npm_reflink_testing::TempDir;
 
-use super::{EvictLock, StoreEvictGuard};
+use super::EvictLock;
 use crate::store::Store;
 
 pub(crate) const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
-
-pub(crate) fn evict_guard_once_idle(store: &Store) -> StoreEvictGuard {
-    let start = Instant::now();
-    loop {
-        match store.try_evict_guard().unwrap() {
-            EvictLock::Acquired(guard) => return guard,
-            EvictLock::Busy if start.elapsed() < RELEASE_DEADLINE => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            other => panic!("expected the exclusive lock once every holder dropped: {other:?}"),
-        }
-    }
-}
 
 #[test]
 fn overlapping_readers_share_one_lock_and_release_it_when_idle() {
@@ -43,7 +30,10 @@ fn overlapping_readers_share_one_lock_and_release_it_when_idle() {
         store.held_read_lock.lock().unwrap().upgrade().is_none(),
         "the last reader kept the lock open"
     );
-    drop(evict_guard_once_idle(&store));
+    assert!(matches!(
+        store.try_evict_guard().unwrap(),
+        EvictLock::Acquired(_)
+    ));
 
     let third = store.read_guard().unwrap();
     assert!(third.is_locked());
@@ -116,4 +106,34 @@ fn an_install_marks_the_store_as_used_once_a_second() {
     set_last_use(long_ago);
     drop(install.read_guard().unwrap());
     assert_eq!(store.last_use(), Some(long_ago), "marked twice in a second");
+}
+
+#[test]
+fn releasing_a_guard_unlocks_even_while_a_duplicated_fd_is_still_open() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::new(tmp.path().join("store"));
+
+    let read = store.read_guard().unwrap();
+    let dup_read = read.file.as_ref().unwrap().try_clone().unwrap();
+    drop(read);
+    assert!(
+        matches!(store.try_evict_guard().unwrap(), EvictLock::Acquired(_)),
+        "a duplicated descriptor from a concurrent fork must not keep StoreReadGuard locked"
+    );
+    drop(dup_read);
+
+    let EvictLock::Acquired(evict) = store.try_evict_guard().unwrap() else {
+        panic!("expected exclusive lock on idle store");
+    };
+    let dup_evict: Vec<_> = evict
+        ._files
+        .iter()
+        .map(|file| file.try_clone().unwrap())
+        .collect();
+    drop(evict);
+    assert!(
+        matches!(store.try_evict_guard().unwrap(), EvictLock::Acquired(_)),
+        "a duplicated descriptor from a concurrent fork must not keep StoreEvictGuard locked"
+    );
+    drop(dup_evict);
 }

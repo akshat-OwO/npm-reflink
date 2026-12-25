@@ -1,3 +1,5 @@
+use std::os::unix::fs::MetadataExt as _;
+
 use super::*;
 
 pub(super) struct Harness {
@@ -115,6 +117,15 @@ impl Harness {
     }
 
     pub(super) fn workspace_files(&self, name: &str, ws_deps: &[(&str, &str)]) -> Files {
+        self.workspace_files_with(name, &[("keep", "^1.0.0")], ws_deps)
+    }
+
+    pub(super) fn workspace_files_with(
+        &self,
+        name: &str,
+        root_deps: &[(&str, &str)],
+        ws_deps: &[(&str, &str)],
+    ) -> Files {
         let dir = self.dir(name);
         write_workspace(&dir);
         let ws_manifest = json!({
@@ -132,7 +143,7 @@ impl Harness {
             "name": "in-place",
             "version": "1.0.0",
             "workspaces": ["packages/*"],
-            "dependencies": { "keep": "^1.0.0" },
+            "dependencies": deps_json(root_deps),
         });
         fs::write(
             dir.join("package.json"),
@@ -194,6 +205,33 @@ parent@^1.0.0:
   version "1.0.0"
   resolved "https://registry.npmjs.org/parent/-/parent-1.0.0.tgz"
 "#;
+
+pub(super) fn with_own_script(files: &Files) -> Files {
+    with_own_script_in("package.json", files)
+}
+
+pub(super) fn with_own_script_in(manifest: &str, files: &Files) -> Files {
+    let mut files = files.clone();
+    let (_, text) = files.iter_mut().find(|(path, _)| path == manifest).unwrap();
+    let mut with_script: Value = serde_json::from_str(text).unwrap();
+    with_script["scripts"] = json!({ "prepare": "node -v" });
+    *text = serde_json::to_string_pretty(&with_script).unwrap() + "\n";
+    files
+}
+
+pub(super) fn with_prepared_workspace(files: &Files) -> Files {
+    let mut files = files.clone();
+    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
+    manifest["workspaces"] = json!(["packages/*"]);
+    files[0].1 = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    let workspace = json!({
+        "name": "ws",
+        "version": "1.0.0",
+        "scripts": { "prepare": "node -e \"require('fs').appendFileSync('prepared', '1 ')\"" },
+    });
+    files.push(("packages/ws/package.json".to_owned(), workspace.to_string()));
+    files
+}
 
 pub(super) fn yarn_lock(dir: &Path) -> String {
     fs::read_to_string(dir.join("yarn.lock")).unwrap()
@@ -275,4 +313,20 @@ pub(super) fn assert_projects_match(vanilla: &Path, hooked: &Path) {
             "{file} differs from vanilla npm"
         );
     }
+}
+
+pub(super) fn shared_or_read_only(dir: &Path) -> Vec<PathBuf> {
+    fn add(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            if meta.is_dir() {
+                add(&entry.path(), found);
+            } else if meta.is_file() && (meta.nlink() > 1 || meta.mode() & 0o200 == 0) {
+                found.push(entry.path());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    add(&dir.join("node_modules"), &mut found);
+    found
 }

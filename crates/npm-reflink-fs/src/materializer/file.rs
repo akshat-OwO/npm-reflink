@@ -248,7 +248,7 @@ fn copy_regular_file(
     state.finish_private_file(&dst_file, dst_path, &src_meta)
 }
 
-fn copy_contents(src: &mut fs::File, dst: &mut fs::File, len: u64) -> io::Result<()> {
+pub(super) fn copy_contents(src: &mut fs::File, dst: &mut fs::File, len: u64) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     return copy_with_one_call(src, dst, len, sys::linux::copy_file_range);
     #[cfg(not(target_os = "linux"))]

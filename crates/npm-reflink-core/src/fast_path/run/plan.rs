@@ -1,17 +1,22 @@
 use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
-use super::{LoadedProject, Pass, RunCtx, unchanged::answer_if_unchanged};
+use super::{
+    LoadedProject, Pass, RunCtx,
+    private_files::{
+        entries_scripts_may_change, give_own_files_before_scripts, own_files, trees_with_own_files,
+    },
+    unchanged::answer_if_unchanged,
+};
 use crate::{
     eligibility::{
-        Eligibility, FirstReason, IneligibleReason, InstallCommand, Plan, PlannedNodeKind,
+        Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
         evaluate_dir_skipping, written_workspaces,
     },
     fast_path::{
-        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_HARDLINKS_REASON,
-        POST_RESOLVE_LOCKFILE_SAVE_REASON, POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON,
+        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
+        POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, SHARED_FILES_REASON,
         UNSAFE_COMMIT_REASON,
-        in_place::{InPlace, plan_in_place},
-        isolation::{isolate_hardlinked_packages, isolate_hardlinked_tree_in_cwd},
+        in_place::{InPlace, check_kept_commands, plan_in_place},
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -26,14 +31,11 @@ use crate::{
             post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
-        store_access::{resolve_store_root_for_opts, touch_file_now},
     },
-    hidden_lockfile::{HIDDEN_LOCKFILE_REL, noop_tree_state},
+    hidden_lockfile::{NoopTree, noop_tree_state},
     npm_support::blocked_npm_major,
     progress,
     reconcile::keeps_package_without_its_bin,
-    store::Store,
-    umask::Umask,
 };
 
 fn recover_interrupted(
@@ -256,15 +258,9 @@ pub(super) fn preflight(
         if !opts.post_resolve()
             && ctx.plan.command == InstallCommand::Install
             && code == ROOT_PREINSTALL_REASON
+            && ctx.materializer.hardlinks_enabled()
         {
-            let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-            let _ = isolate_hardlinked_packages(
-                &opts.cwd,
-                &ctx.plan,
-                store.as_ref(),
-                ctx.materializer,
-                true,
-            );
+            let _ = give_own_files_before_scripts(ctx);
         }
         return ControlFlow::Break(ctx.emit_fallback(&code).with_all_reasons(opts, &ctx.owned));
     }
@@ -284,14 +280,33 @@ pub(super) fn preflight(
     ControlFlow::Continue(required_nm_roots)
 }
 
-fn detach_tree(
-    opts: &FastPathOptions,
-    plan: &Plan,
-    materializer: &dyn PackageMaterializer,
-) -> Option<bool> {
-    let store = Store::new(resolve_store_root_for_opts(opts).ok()?);
-    let npm_umask = Umask::new(plan.npm_umask);
-    isolate_hardlinked_tree_in_cwd(&opts.cwd, &store, materializer, npm_umask).ok()
+fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
+    let opts = ctx.opts;
+    if opts.debug {
+        debug_log(format_args!("[npm-reflink] in-place update: {why}"));
+    }
+    if !opts.post_resolve()
+        && ctx.materializer.hardlinks_enabled()
+        && !ctx.plan.ignore_scripts
+        && project_has_any_scripts(&opts.cwd, &ctx.manifests)
+    {
+        let _ = give_own_files_before_scripts(ctx);
+    }
+    ctx.emit_fallback(EXISTING_TREE_REASON)
+}
+
+fn npm_changes_unchanged_tree(ctx: &RunCtx<'_>, tree: &NoopTree) -> Option<&'static str> {
+    let opts = ctx.opts;
+    if !opts.post_resolve() {
+        return None;
+    }
+    if keeps_package_without_its_bin(&opts.cwd, &ctx.plan, &BTreeSet::new()) {
+        return Some(EXISTING_TREE_REASON);
+    }
+    if !npm_would_save_the_same(opts, &ctx.lockfile_raw, &ctx.plan, &ctx.manifests, tree) {
+        return Some(POST_RESOLVE_LOCKFILE_SAVE_REASON);
+    }
+    None
 }
 
 pub(super) fn noop_or_in_place(
@@ -342,46 +357,26 @@ pub(super) fn noop_or_in_place(
             let runs_scripts = !ctx.plan.ignore_scripts
                 && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
                     || !res.script_plan.is_empty());
-            let need_isolate = !materializer.hardlinks_enabled() || runs_scripts;
             if res.status == FastPathStatus::Noop {
-                let mut detached = false;
-                if opts.post_resolve() {
-                    if runs_scripts {
-                        return Ok(ControlFlow::Break(
-                            ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
-                        ));
+                if opts.post_resolve() && runs_scripts {
+                    return Ok(ControlFlow::Break(
+                        ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
+                    ));
+                }
+                let mut checked_trees = None;
+                if !materializer.hardlinks_enabled() {
+                    if let Some(reason) = npm_changes_unchanged_tree(ctx, &tree) {
+                        return Ok(ControlFlow::Break(ctx.emit_fallback(reason)));
                     }
-                    if need_isolate {
-                        if keeps_package_without_its_bin(&opts.cwd, &ctx.plan, &BTreeSet::new()) {
-                            return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
-                        }
-                        if !npm_would_save_the_same(
-                            opts,
-                            &ctx.lockfile_raw,
-                            &ctx.plan,
-                            &ctx.manifests,
-                            &tree,
-                        ) {
-                            return Ok(ControlFlow::Break(
-                                ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON),
-                            ));
-                        }
-                        let Some(any) = detach_tree(opts, &ctx.plan, materializer) else {
-                            return Ok(ControlFlow::Break(
-                                ctx.emit_fallback(POST_RESOLVE_HARDLINKS_REASON),
-                            ));
-                        };
-                        detached = any;
+                    checked_trees = trees_with_own_files(ctx, &ctx.plan);
+                    if checked_trees.is_none() {
+                        return Ok(ControlFlow::Break(ctx.emit_fallback(SHARED_FILES_REASON)));
                     }
-                } else if need_isolate {
-                    let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-                    isolate_hardlinked_packages(
-                        &opts.cwd,
-                        &ctx.plan,
-                        store.as_ref(),
-                        materializer,
-                        true,
-                    )?;
+                } else if runs_scripts {
+                    checked_trees = give_own_files_before_scripts(ctx);
+                    if checked_trees.is_none() {
+                        res.used_entries = entries_scripts_may_change(ctx);
+                    }
                 }
                 let lock = if opts.post_resolve() {
                     NoopLock::Acquire
@@ -402,8 +397,8 @@ pub(super) fn noop_or_in_place(
                         ctx.emit_fallback(HIDDEN_LOCKFILE_FORMAT_REASON),
                     ));
                 }
-                if detached {
-                    touch_file_now(&opts.cwd.join(HIDDEN_LOCKFILE_REL))?;
+                if let Some(checked) = checked_trees {
+                    own_files(ctx, collect_top_nm_roots(&ctx.plan)).renew(&checked);
                 }
             }
             return Ok(ControlFlow::Break(res));
@@ -422,48 +417,29 @@ pub(super) fn noop_or_in_place(
                         )
                         .map_err(FastPathError::InstalledBundles)?;
                     }
+                    if let Err(why) = check_kept_commands(opts, &full, &delta, materializer) {
+                        drop(lock);
+                        return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why)));
+                    }
+                    let mut checked_trees = None;
+                    if !materializer.hardlinks_enabled() {
+                        checked_trees = trees_with_own_files(ctx, &full);
+                        if checked_trees.is_none() {
+                            return Ok(ControlFlow::Break(ctx.emit_fallback(SHARED_FILES_REASON)));
+                        }
+                    }
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
                     ctx.plan.skipped_parent_dirs.clear();
-                    if opts.post_resolve()
-                        && ctx.plan.has_git_nodes()
-                        && keeps_package_without_its_bin(&opts.cwd, &full, &keep)
-                    {
-                        if opts.debug {
-                            debug_log(format_args!(
-                                "[npm-reflink] in-place update: npm reinstalls a kept package \
-                                 whose bin file is missing"
-                            ));
-                        }
-                        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
-                    }
                     in_place = Some(InPlace {
                         full,
                         delta,
+                        checked_trees,
                         _lock: lock,
                     });
                 }
-                Err(why) => {
-                    if opts.debug {
-                        debug_log(format_args!("[npm-reflink] in-place update: {why}"));
-                    }
-                    if !opts.post_resolve()
-                        && (!materializer.hardlinks_enabled()
-                            || (!ctx.plan.ignore_scripts
-                                && project_has_any_scripts(&opts.cwd, &ctx.manifests)))
-                    {
-                        let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-                        let _ = isolate_hardlinked_packages(
-                            &opts.cwd,
-                            &ctx.plan,
-                            store.as_ref(),
-                            materializer,
-                            true,
-                        );
-                    }
-                    return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
-                }
+                Err(why) => return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why))),
             }
         }
     }

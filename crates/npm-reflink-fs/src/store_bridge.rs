@@ -90,12 +90,24 @@ impl PackageMaterializer for Materializer {
             .map_err(FsError::into_io_error)
     }
 
+    fn copy_private(&self, src: &Path, dst: &Path, contents_umask: Umask) -> io::Result<()> {
+        Materializer::copy_private(self, src, dst, contents_umask).map_err(FsError::into_io_error)
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         sys::has_hardlink_marker(dir)
     }
 
     fn clear_hardlink_marker(&self, dir: &Path) {
         sys::clear_hardlink_marker(dir);
+    }
+
+    fn own_files_record(&self, node_modules: &Path) -> Option<Vec<u8>> {
+        sys::own_files_record(node_modules)
+    }
+
+    fn write_own_files_record(&self, node_modules: &Path, record: &[u8]) {
+        sys::write_own_files_record(node_modules, record);
     }
 
     fn hardlinks_enabled(&self) -> bool {

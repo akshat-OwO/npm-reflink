@@ -129,6 +129,7 @@ function renderInstallUi(
 
 const FALLBACK_REASONS = {
   'existing-tree': 'node_modules exists and needs changes',
+  'shared-files': 'node_modules shares files with the store',
   'cache-miss': "packages are missing from the store and npm's cache",
   'root-preinstall': 'the project has a preinstall script',
   'root-lifecycle-script': "the project's install scripts need npm",

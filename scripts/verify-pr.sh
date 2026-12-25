@@ -290,11 +290,16 @@ if [ "$PRINT_PLAN" -eq 1 ]; then
   printf 'skip_hardlinks_off=%s\n' "$SKIP_HARDLINKS_OFF"
   printf 'run_parity=%s\n' "$RUN_PARITY"
   printf 'use_nextest=%s\n' "$USE_NEXTEST"
+  printf 'rustc_wrapper=%s\n' "${RUSTC_WRAPPER:-none}"
   check_tmpdir_leaks "$REAL_TMP" "TMPDIR"
   exit 0
 fi
 
 cd "$REPO_ROOT"
+
+if [ -n "${RUSTC_WRAPPER:-}" ]; then
+  log "Using RUSTC_WRAPPER=${RUSTC_WRAPPER}"
+fi
 
 if [ "$SKIP_GATE" -eq 0 ]; then
   log "Running Rust gate (fmt, clippy, repo-lint)"
@@ -439,4 +444,11 @@ if [ "$RUN_PARITY" -eq 1 ]; then
 fi
 
 check_tmpdir_leaks "$REAL_TMP" "TMPDIR at end of run"
+target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [ -d "$target_dir" ]; then
+  target_size="$(du -sh "$target_dir" 2>/dev/null | awk '{ print $1 }' || true)"
+  if [ -n "$target_size" ]; then
+    log "Worktree target/ disk usage: ${target_size} (${target_dir}; run 'cargo clean' before handback if no longer needed)"
+  fi
+fi
 log "All verification checks passed"

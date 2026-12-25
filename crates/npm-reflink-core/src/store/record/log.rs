@@ -1,7 +1,7 @@
 use std::io::Read as _;
 
 use super::{format::Decoded, *};
-use crate::{pause, store::install_scripts::no_follow};
+use crate::{pause, store::install_scripts::no_follow, store_lock::LockedFile};
 
 pub const NEW_RECORDS_FILE: &str = "new-records";
 
@@ -84,12 +84,13 @@ impl Store {
     ) -> io::Result<()> {
         let frame = frame(record, kind)?;
         loop {
-            let mut log = no_follow(fs::OpenOptions::new().append(true).create(true))
+            let log = no_follow(fs::OpenOptions::new().append(true).create(true))
                 .open(self.new_records_path())?;
             if matches!(log.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
                 std::thread::yield_now();
                 continue;
             }
+            let mut log = LockedFile::new(log);
             let meta = log.metadata()?;
             if is_deleted(&meta) {
                 continue;
@@ -108,7 +109,7 @@ impl Store {
         self.make_record_folders()?;
         let filing = self.filing_path();
         loop {
-            let mut log = match fs::File::open(&filing) {
+            let log = match fs::File::open(&filing) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     match fs::rename(self.new_records_path(), &filing) {
                         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -122,6 +123,7 @@ impl Store {
                 opened => opened?,
             };
             let _ = log.lock();
+            let mut log = LockedFile::new(log);
             let mut bytes = Vec::new();
             log.read_to_end(&mut bytes)?;
             for (kind, record) in (Frames { rest: &bytes }) {

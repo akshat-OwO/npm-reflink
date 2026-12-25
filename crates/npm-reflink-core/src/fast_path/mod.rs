@@ -9,6 +9,7 @@ pub(crate) mod metadata_ops;
 mod noop;
 mod noop_save;
 mod options;
+mod own_files;
 mod prefetch;
 mod prefetch_session;
 mod preflight;
@@ -29,9 +30,10 @@ pub use git::{
     GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,
     GitSessionError,
 };
-pub use isolation::{isolate_hardlinked_package_in_cwd, isolate_hardlinked_tree_in_cwd};
+pub use isolation::isolate_hardlinked_package_in_cwd;
 pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle, SwapHandleKind};
 pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
+pub use own_files::{Checked, Given, OwnFiles, note_entries_in_use};
 pub use prefetch::PrefetchRequest;
 pub use prefetch_session::{
     PREFETCH_SESSION_REASON, PrefetchEvent, PrefetchSession, run_fast_path_with_prefetch_session,
@@ -68,7 +70,7 @@ pub const LIFECYCLE_API_UNAVAILABLE_REASON: &str = "lifecycle-api-unavailable";
 
 pub const POST_RESOLVE_SCRIPTS_REASON: &str = "post-resolve-scripts";
 
-pub const POST_RESOLVE_HARDLINKS_REASON: &str = "post-resolve-hardlinks";
+pub const SHARED_FILES_REASON: &str = "shared-files";
 
 pub const POST_RESOLVE_LOCKFILE_SAVE_REASON: &str = "post-resolve-lockfile-save";
 

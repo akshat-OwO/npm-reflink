@@ -47,6 +47,14 @@ async function tryPostResolve(x, r, arb, options) {
     return decline("Hidden Lockfile needs npm's loader");
   }
   const tree = await arb.buildIdealTree({ ...options, complete: false });
+  if (
+    !fresh &&
+    hiddenText &&
+    !opts.ignoreScripts &&
+    hasRootLifecycleScripts(fs, path, arb.path, ROOT_LIFECYCLE_EVENTS)
+  ) {
+    return decline("the project's own scripts");
+  }
   const why_ = (why) => ({ why });
   const prepare = async () => {
     const why = postResolveTreeDecline(arb, tree, { ignoreScripts: Boolean(opts.ignoreScripts) });
@@ -204,10 +212,17 @@ async function tryPostResolve(x, r, arb, options) {
   };
   x.npmLockfile = lockJson;
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
-  const git = installsGit && !foretold ? postResolveGitSession(x, arb) : null;
-  const answer = foretold
-    ? { result: foretold }
-    : await runPostResolve(x, r, `${lockJson}\0${JSON.stringify(facts)}`, pending, git);
+  const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb) : null);
+  const run = () =>
+    runPostResolve(x, r, `${lockJson}\0${JSON.stringify(facts)}`, pending, git);
+  let git = startGit();
+  let answer = foretold ? { result: foretold } : await run();
+  if (answer.result && answer.result.reason === 'shared-files') {
+    if (await x.giveOwnFilesOnce(arb.path, opts)) {
+      git = startGit();
+      answer = await run();
+    }
+  }
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +
@@ -274,6 +289,7 @@ async function tryPostResolve(x, r, arb, options) {
   const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
   const skippedLoaded = await postResolveLoadSkippedBundles({
+    fs,
     arb,
     tree,
     skipped: skippedBundlers,

@@ -375,12 +375,6 @@ impl Plan {
         }))
     }
 
-    pub(crate) fn has_git_nodes(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
-    }
-
     pub fn is_linked(&self) -> bool {
         self.install_strategy == InstallStrategy::Linked && self.linked.is_some()
     }

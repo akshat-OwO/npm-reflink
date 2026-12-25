@@ -1,6 +1,7 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, PoisonError},
     time::{Duration, Instant, SystemTime},
@@ -13,9 +14,38 @@ pub const STORE_LOCK_FILE: &str = "store.lock";
 const MARK_IN_USE_AT_MOST_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
+pub(crate) struct LockedFile(File);
+
+impl LockedFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Debug)]
 #[must_use = "the store lock is released as soon as the guard is dropped"]
 pub struct StoreReadGuard {
-    file: Option<Arc<File>>,
+    file: Option<Arc<LockedFile>>,
 }
 
 impl StoreReadGuard {
@@ -27,7 +57,7 @@ impl StoreReadGuard {
 #[derive(Debug)]
 #[must_use = "the store lock is released as soon as the guard is dropped"]
 pub struct StoreEvictGuard {
-    _files: Vec<File>,
+    _files: Vec<LockedFile>,
 }
 
 #[derive(Debug)]
@@ -103,7 +133,7 @@ impl Store {
         };
         match file.lock_shared() {
             Ok(()) => Ok(StoreReadGuard {
-                file: Some(Arc::new(file)),
+                file: Some(Arc::new(LockedFile::new(file))),
             }),
             Err(err) if is_lock_unsupported(&err) => Ok(StoreReadGuard { file: None }),
             Err(source) => Err(lock_err(source)),
@@ -119,7 +149,14 @@ impl Store {
         [lock.ok(), open_root_for_lock(self.root())]
             .into_iter()
             .flatten()
-            .any(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+            .any(|file| match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    false
+                }
+                Err(TryLockError::WouldBlock) => true,
+                Err(TryLockError::Error(_)) => false,
+            })
     }
 
     pub fn try_evict_guard(&self) -> Result<EvictLock, StoreError> {
@@ -150,9 +187,10 @@ impl Store {
         #[cfg(unix)]
         files.push(File::open(self.root()).map_err(|e| lock_err(self.root(), e))?);
 
-        for file in &files {
+        let mut locked = Vec::with_capacity(files.len());
+        for file in files {
             match file.try_lock() {
-                Ok(()) => {}
+                Ok(()) => locked.push(LockedFile::new(file)),
                 Err(TryLockError::WouldBlock) => return Ok(EvictLock::Busy),
                 Err(TryLockError::Error(err)) if is_lock_unsupported(&err) => {
                     return Ok(EvictLock::Unsupported);
@@ -160,7 +198,7 @@ impl Store {
                 Err(TryLockError::Error(source)) => return Err(lock_err(&path, source)),
             }
         }
-        Ok(EvictLock::Acquired(StoreEvictGuard { _files: files }))
+        Ok(EvictLock::Acquired(StoreEvictGuard { _files: locked }))
     }
 }
 
