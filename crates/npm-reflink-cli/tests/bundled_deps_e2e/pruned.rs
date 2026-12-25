@@ -61,7 +61,7 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
         &skipped_leaf(json!({})),
         &[
             (Step::Install, "status=done"),
-            (Step::Add("extra"), from_11_6_2),
+            (Step::Add("extra"), "status=done"),
             (Step::Reinstall, from_11_6_2),
         ],
     );

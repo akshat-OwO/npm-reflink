@@ -65,9 +65,9 @@ function attachConfirmation(h) {
         return leaveToNpm('this machine has no copy of a Git commit');
       }
       debugLog(
-        `npm answer: confirmed in ${Date.now() - startedAt}ms (config ${configuredAt - startedAt},` +
-          ` pacote ${loadedAt - configuredAt}, ${answer.questions.length} questions` +
-          ` ${Date.now() - loadedAt})`,
+        `npm answer: confirmed in ${Date.now() - startedAt}ms` +
+          ` (config ${configuredAt - startedAt}, pacote ${loadedAt - configuredAt},` +
+          ` ${answer.questions.length} questions ${Date.now() - loadedAt})`,
       );
       touchNpmAnswer(fs, path, cwd, first.installsIfConfirmed);
       if (first.installsIfConfirmed) {
