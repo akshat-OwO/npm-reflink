@@ -1,4 +1,6 @@
+mod lockfile_layout;
 mod missing_bundles;
+mod same_text;
 mod without_skipped;
 
 use npm_reflink_testing::TempDir;
@@ -722,6 +724,7 @@ fn saved_by_install(
         plan.use_installed_bundles(dir, &raw, &manifests, replaced.as_ref())
             .unwrap();
     }
+    plan.write_lockfile_saves(&raw, &manifests.root_format);
     let hidden =
         format_hidden_lockfile_with_mode(&raw, &plan, &manifests, HiddenBinMode::PreserveRaw)
             .unwrap();

@@ -33,6 +33,41 @@ function postResolveBelowBundled(bundlers, { installed, options }) {
   return [...above].map(([node, found]) => ({ node, above: found }));
 }
 
+function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
+  const locations = Object.keys(installed).filter((location) => installed[location].inBundle);
+  let kept = false;
+  for (const bundler of [...bundlers.unloaded, ...bundlers.loaded]) {
+    const below = `${postResolveLocation(bundler)}/node_modules/`;
+    const missing = locations.filter(
+      (location) => location.startsWith(below) && !tree.inventory.has(location),
+    );
+    if (
+      bundler.hasShrinkwrap ||
+      !postResolveIsUnchanged(bundler, installed) ||
+      missing.some((location) => installed[location].link || !installed[location].extraneous)
+    ) {
+      continue;
+    }
+    for (const location of missing) {
+      const entry = installed[location];
+      const path = `${tree.path}/${location}`;
+      const node = new bundler.constructor({
+        path,
+        realpath: path,
+        root: tree,
+        pkg: { name: location.slice(location.lastIndexOf('node_modules/') + 13), ...entry },
+        resolved: entry.resolved,
+        integrity: entry.integrity,
+        legacyPeerDeps: bundler.legacyPeerDeps,
+        installLinks: bundler.installLinks,
+      });
+      postResolveSetFlags(node, entry);
+      kept = true;
+    }
+  }
+  return kept;
+}
+
 function postResolveFitsRange(version, name, spec, { npa, semver }) {
   const fits = (range) => range === '*' || semver.satisfies(version, range, true);
   const range = spec || '*';

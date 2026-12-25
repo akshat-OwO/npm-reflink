@@ -355,12 +355,13 @@ pub(super) fn noop_or_in_place(
     let materializer = ctx.materializer;
     let mut in_place: Option<InPlace> = None;
 
-    if ctx.plan.command == InstallCommand::Install
+    let checks_tree = ctx.plan.command == InstallCommand::Install
         && ctx.plan.integrity_fetches.is_empty()
-        && !ctx.plan_only
-    {
+        && !ctx.plan_only;
+    let mut tree_state = None;
+    if checks_tree {
         let t_noop = Instant::now();
-        let tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
+        tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
         if tree_state
             .as_ref()
@@ -370,6 +371,10 @@ pub(super) fn noop_or_in_place(
                 .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests, None)
                 .map_err(FastPathError::InstalledBundles)?;
         }
+    }
+    ctx.plan
+        .write_lockfile_saves(&ctx.lockfile_raw, &ctx.manifests.root_format);
+    if checks_tree {
         if let Some(tree) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
                 opts,

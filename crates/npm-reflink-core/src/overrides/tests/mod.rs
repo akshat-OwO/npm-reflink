@@ -733,6 +733,13 @@ fn registry_spec_valid_keeps_literal_star_apart_from_wildcard_ranges() {
         ("npm:t@ * ", "TTT"),
         ("npm:t@>=3.0.0 || insiders", "FFT"),
         ("npm:t@>=2.0.0-rc.0 || insiders", "FTT"),
+        ("^01.0.0 <2", "TFF"),
+        ("01.0.0", "TFF"),
+        ("^01.00.0", "TFF"),
+        ("^10.0.0 || >=01 <05", "TFT"),
+        ("01 - 04", "TFT"),
+        ("^04.03.0 || insiders", "FFT"),
+        ("npm:t@^01.0.0", "TFF"),
     ] {
         for (version, expected) in ["1.0.0", "2.0.0-rc.1", "4.3.3"]
             .into_iter()
@@ -744,5 +751,18 @@ fn registry_spec_valid_keeps_literal_star_apart_from_wildcard_ranges() {
                 "{version} for `{spec}`"
             );
         }
+    }
+    let too_long = format!("^{}1.0.0", "0".repeat(260));
+    for spec in [
+        "^00.1.0",
+        "^\t00.1.0",
+        "^\n00.1.0",
+        "^0.00.1",
+        "^01.0.0-0",
+        "01beta",
+        "01.2.3.4",
+        &too_long,
+    ] {
+        assert_eq!(check("1.0.0", spec), None, "left to npm: `{spec}`");
     }
 }

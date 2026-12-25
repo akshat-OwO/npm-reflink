@@ -19,7 +19,7 @@ impl Plan {
     fn bundle_flags_differ(&self, installed: &Packages<'_>) -> bool {
         !self.recomputed.changed_by_loading.is_empty()
             || self.keeps_bundles(&NONE_REPLACED)
-                && (self.recomputed.skipped_change_flags
+                && (self.recomputed.installed_tree_changes_flags
                     || self.nodes.iter().any(|node| {
                         let Some(entry) = installed.get(node.path.as_str()) else {
                             return true;
@@ -60,6 +60,13 @@ impl Plan {
         let replaced = updated_in_place.unwrap_or(&NONE_REPLACED);
         let hidden_raw =
             fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).map_err(|err| err.to_string())?;
+        if updated_in_place.is_none() && self.keeps_both_lockfiles(&hidden_raw, lockfile_raw) {
+            self.recomputed.flags.clear();
+            self.recomputed.is_in_hidden_lockfile = true;
+            self.lockfile_save = None;
+            self.noop_lockfile_save = None;
+            return Ok(());
+        }
         let hidden = Lockfile::parse(&hidden_raw).map_err(|err| err.to_string())?;
         let lockfile = Lockfile::parse(lockfile_raw).map_err(|err| err.to_string())?;
         let Some(installed) = &hidden.packages else {
@@ -77,11 +84,15 @@ impl Plan {
         } else {
             Default::default()
         };
+        self.recomputed.changes_installed_bundles = bundled
+            .iter()
+            .any(|(loc, flags)| recorded.get(loc).is_none_or(|old| !flags.saves_like(*old)));
         let mut flags = std::mem::take(&mut self.recomputed.changed_by_loading);
         flags.extend(bundled);
         self.recomputed.installed_bundles = flags.clone();
         flags.extend(walked);
-        if self.saves_lockfile {
+        let writes_later = self.writes_lockfile_later();
+        if self.saves_lockfile && !writes_later {
             let installed = RecomputedFields {
                 flags: flags.clone(),
                 installed_tarballs: tarballs.clone(),
@@ -109,9 +120,71 @@ impl Plan {
                 .and_then(|all| all.get(loc.as_str()));
             locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
         });
+        if writes_later && self.recomputed.repeats_lockfile(&lockfile, lockfile_raw) {
+            self.lockfile_save = None;
+            self.noop_lockfile_save = None;
+        }
         self.recomputed.is_in_hidden_lockfile =
             updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);
         Ok(())
+    }
+
+    fn writes_lockfile_later(&self) -> bool {
+        matches!(&self.noop_lockfile_save, Some(save) if save.contents.is_empty())
+    }
+
+    pub(super) fn keeps_both_lockfiles(&self, hidden_raw: &str, lockfile_raw: &str) -> bool {
+        self.recomputed.repeats_installed
+            && self.writes_lockfile_later()
+            && self.recomputed.only_repeats(&[], &BTreeMap::new())
+            && self.lists_installed_packages(hidden_raw, lockfile_raw)
+            && has_lines_as_by_npm(lockfile_raw)
+    }
+
+    fn lists_installed_packages(&self, hidden_raw: &str, lockfile_raw: &str) -> bool {
+        let packages = "\n  \"packages\": {\n";
+        let (Some((hidden_header, hidden)), Some((header, listed))) = (
+            hidden_raw.split_once(packages),
+            lockfile_raw.split_once(packages),
+        ) else {
+            return false;
+        };
+        let last_end = "\n    }\n  }\n}\n";
+        let (Some(hidden), Some(listed)) =
+            (hidden.strip_suffix(last_end), listed.strip_suffix(last_end))
+        else {
+            return false;
+        };
+        let entry_end = "\n    },\n";
+        let mut hidden = hidden.split(entry_end).peekable();
+        let mut listed = listed.split(entry_end);
+        if hidden_header != header
+            || !listed
+                .next()
+                .is_some_and(|root| root.starts_with("    \"\": {\n"))
+        {
+            return false;
+        }
+        let mut found = 0;
+        let mut only_listed = Vec::new();
+        for entry in listed {
+            if hidden.next_if_eq(&entry).is_some() {
+                found += 1;
+            } else if let Some(loc) = location_of(entry) {
+                only_listed.push(loc);
+            } else {
+                return false;
+            }
+        }
+        if hidden.next().is_some() || found != self.nodes.len() {
+            return false;
+        }
+        let only_listed: BTreeSet<&str> = only_listed.into_iter().collect();
+        only_listed.is_empty()
+            || !self
+                .nodes
+                .iter()
+                .any(|node| only_listed.contains(node.path.as_str()))
     }
 
     fn installed_tarballs(
@@ -218,4 +291,9 @@ impl Plan {
             .map(|(loc, at)| (loc.to_string(), flags[at]))
             .collect()
     }
+}
+
+fn location_of(entry: &str) -> Option<&str> {
+    let (loc, _) = entry.strip_prefix("    \"")?.split_once("\": {\n")?;
+    Some(loc)
 }

@@ -25,7 +25,6 @@ pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HiddenEntries {
     Current,
-    FlagsBuiltGyp,
     Stale,
 }
 
@@ -42,10 +41,8 @@ pub(crate) struct NoopTree {
 
 impl HiddenEntries {
     fn new(hidden: &Lockfile<'_>, plan: &Plan, flags_built_gyp: bool) -> Self {
-        if !workspace_entries_current(hidden, plan) {
+        if flags_built_gyp || !workspace_entries_current(hidden, plan) {
             Self::Stale
-        } else if flags_built_gyp {
-            Self::FlagsBuiltGyp
         } else {
             Self::Current
         }
