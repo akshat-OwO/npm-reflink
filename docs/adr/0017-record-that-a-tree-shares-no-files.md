@@ -12,7 +12,7 @@ After a look at the whole tree finds no shared file, npm-reflink sets the extend
 - **Our own installs renew it.** With hardlinks off, npm-reflink and npm write only private files. So when the tree was done before an install, it is done after it. The Fast-Path renews the attribute after its last write. After an install npm finishes, the hook does it through the worker. A `node_modules` folder that was there before and wasn't looked at blocks the renewal.
 - **When in doubt, look again.** No attribute, a filesystem without attributes, or a folder of another user costs time, never correctness. Setting the attribute can't fail an install and doesn't change the folder's modification time, which npm compares with the Hidden Lockfile's.
 
-A file that something else hardlinks into the tree later, such as a tool of the user's, isn't found until the next look.
+A file that something else hardlinks into the tree later isn't found until the next look. That can be a tool of the user's, or a package's install script that links a file from its own cache. Plain npm leaves such a link too. Dropping the record after every install with scripts would make the next install look at every file, only to undo what the script did.
 
 ## Considered options
 
