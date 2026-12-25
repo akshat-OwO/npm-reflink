@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
@@ -14,14 +15,14 @@ use npm_reflink_testing::TempDir;
 
 use crate::{Materializer, sys};
 
-struct Project {
+pub(super) struct Project {
     dir: TempDir,
-    cwd: PathBuf,
-    materializer: Materializer,
+    pub(super) cwd: PathBuf,
+    pub(super) materializer: Materializer,
 }
 
 impl Project {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let project = Self {
             cwd: dir.path().join("app"),
@@ -44,7 +45,7 @@ impl Project {
         project
     }
 
-    fn path(&self, rel: &str) -> PathBuf {
+    pub(super) fn path(&self, rel: &str) -> PathBuf {
         self.cwd.join(rel)
     }
 
@@ -54,7 +55,7 @@ impl Project {
         fs::write(path, contents).unwrap();
     }
 
-    fn store_file(&self, name: &str, mode: u32) -> PathBuf {
+    pub(super) fn store_file(&self, name: &str, mode: u32) -> PathBuf {
         let path = self.dir.path().join("store").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         if !path.exists() {
@@ -68,7 +69,7 @@ impl Project {
         path
     }
 
-    fn link(&self, name: &str, mode: u32, rel: &str) {
+    pub(super) fn link(&self, name: &str, mode: u32, rel: &str) {
         let path = self.path(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::hard_link(self.store_file(name, mode), path).unwrap();
@@ -87,12 +88,21 @@ impl Project {
         self.own_files().check().unwrap()
     }
 
-    fn record(&self) -> Option<Vec<u8>> {
+    pub(super) fn root_entries(&self) -> Vec<OsString> {
+        let mut entries: Vec<_> = fs::read_dir(&self.cwd)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    pub(super) fn record(&self) -> Option<Vec<u8>> {
         sys::own_files_record(&self.path("node_modules"))
     }
 }
 
-fn meta(path: &Path) -> fs::Metadata {
+pub(super) fn meta(path: &Path) -> fs::Metadata {
     fs::symlink_metadata(path).unwrap()
 }
 
@@ -190,12 +200,10 @@ fn every_shared_file_gets_its_own_copy_wherever_it_is() {
             "{folder}"
         );
     }
-    let mut left: Vec<_> = fs::read_dir(&project.cwd)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    left.sort();
-    assert_eq!(left, ["linked", "node_modules", "package.json", "packages"]);
+    assert_eq!(
+        project.root_entries(),
+        ["linked", "node_modules", "package.json", "packages"]
+    );
 
     assert!(project.record().is_some());
     assert!(project.check().is_done());

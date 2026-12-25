@@ -351,7 +351,7 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
         write_project(&dir, &with_script_that_edits(&old, "postinstall", script));
         let out = h
             .npm_cmd(&dir, true)
-            .env("NPM_REFLINK_TEST_FAULT", "shared-file-copied@1=ENOSPC")
+            .env("NPM_REFLINK_TEST_FAULT", "shared-file-copied=ENOSPC")
             .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
             .env(ENTRY_CHECK_IDLE_ENV, "1")
             .arg(command)
