@@ -70,6 +70,13 @@ function attachOwnFiles(x) {
     }
     return given.get(root);
   };
+  x.giveOwnFilesToLink = async (prefix, folder, opts) => {
+    const trees = (await x.giveOwnFilesOnce(prefix, opts)) || [];
+    const modules = path.join(folder, 'node_modules');
+    if (!trees.includes(path.relative(prefix, modules)) && x.fs.existsSync(modules)) {
+      await x.giveOwnFilesOnce(folder, opts);
+    }
+  };
   const linksByTree = new WeakMap();
   const linksOf = (tree) => {
     if (!tree || !tree.inventory) {
@@ -124,23 +131,16 @@ function attachOwnFiles(x) {
     }
     return answers.get(arb.diff);
   };
-  x.isScriptOfLink = ({ event, path: folder }, prefix, ignoreScripts) => {
+  x.isScriptOfLink = ({ event, path: folder }, ignoreScripts) => {
     if (!LINK_LIFECYCLE_EVENTS.includes(event) || typeof folder !== 'string') {
       return false;
     }
-    const arb = x.activeArborist;
-    if (arb) {
-      return linksOf(arb.idealTree).some(
-        (link) =>
-          (ignoreScripts || !link.isWorkspace) &&
-          path.resolve(link.target.path) === path.resolve(folder),
-      );
-    }
-    const inProject = path.relative(x.fs.realpathSync(prefix), folder);
-    return (
-      process.env.npm_command === 'rebuild' &&
-      inProject !== '' &&
-      !inProject.split(path.sep).includes('node_modules')
+    const { idealTree } = x.activeArborist || {};
+    const { actualTree } = x.loadedArborist || {};
+    return linksOf(idealTree || actualTree).some(
+      (link) =>
+        (ignoreScripts || !link.isWorkspace) &&
+        path.resolve(link.target.path) === path.resolve(folder),
     );
   };
   x.renewOwnFiles = async (prefix, opts) => {

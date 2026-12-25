@@ -588,3 +588,60 @@ fn a_file_folders_scripts_edit_no_file_another_project_uses() {
     });
     assert_folder_scripts_edit_only_their_project(&h, &old, &cases);
 }
+
+#[test]
+fn a_rebuilt_folders_scripts_edit_only_their_project_and_the_folders_own_packages() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let folder = "tools/node_modules/lib";
+    let folder_keep = format!("{folder}/{KEEP}");
+    let link = format!("file:{folder}");
+    let script = format!("echo edited >> {KEEP} && echo edited >> ../../../{KEEP}");
+    let files = |scripts: Value| -> Files {
+        let deps = json!({ "keep": "^1.0.0" });
+        let lib =
+            json!({ "name": "lib", "version": "1.0.0", "dependencies": deps, "scripts": scripts });
+        let project = json!({
+            "name": "in-place",
+            "version": "1.0.0",
+            "dependencies": { "keep": "^1.0.0", "lib": link },
+            "allowScripts": { &link: true },
+        });
+        vec![
+            ("package.json".to_owned(), project.to_string()),
+            (format!("{folder}/package.json"), lib.to_string()),
+        ]
+    };
+    let [vanilla, hooked] = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+        let dir = h.dir(side);
+        write_project(&dir, &files(json!({})));
+        for installed in [dir.clone(), dir.join(folder)] {
+            h.npm(&installed, hook, &["install"]);
+        }
+        write_project(&dir, &files(json!({ "postinstall": script })));
+        dir
+    });
+    let elsewhere = [KEEP, &folder_keep].map(|keep| {
+        let shared = hooked.join(keep);
+        let elsewhere = h.tmp.path().join(keep.replace('/', "-"));
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(shared, &elsewhere).unwrap();
+        elsewhere
+    });
+    h.npm(&vanilla, false, &["rebuild"]);
+    let stderr = stderr_str(&h.npm(&hooked, true, &["rebuild"]));
+    for (keep, elsewhere) in [KEEP, &folder_keep].into_iter().zip(&elsewhere) {
+        let text = fs::read_to_string(hooked.join(keep)).unwrap();
+        assert!(text.ends_with("edited\n"), "{keep}: {stderr}");
+        assert_eq!(text, fs::read_to_string(vanilla.join(keep)).unwrap());
+        let other = fs::read_to_string(elsewhere).unwrap();
+        assert!(!other.contains("edited"), "{keep}: {stderr}");
+    }
+    assert_projects_match(&vanilla, &hooked);
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join(folder).join("node_modules")),
+        &snapshot_tree(&hooked.join(folder).join("node_modules")),
+    );
+}

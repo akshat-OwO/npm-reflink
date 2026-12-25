@@ -69,8 +69,8 @@ function patchRunScript(x) {
             }
             await isolateTreeOnce(prefix, isolationOpts);
           }
-          if (x.isScriptOfLink(options, prefix, isolationOpts.ignoreScripts)) {
-            await x.giveOwnFilesOnce(prefix, isolationOpts);
+          if (x.isScriptOfLink(options, isolationOpts.ignoreScripts)) {
+            await x.giveOwnFilesToLink(prefix, path.resolve(options.path), isolationOpts);
           }
         }
       } catch (err) {
