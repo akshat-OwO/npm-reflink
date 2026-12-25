@@ -24,7 +24,10 @@ pub(super) fn is_surely_unchanged(
         }
         Some(entries)
     };
-    let (Some(published), Some(installed)) = (list(published_root), list(&dependency.dir)) else {
+    let Some(published) = list(published_root) else {
+        return false;
+    };
+    let Some(installed) = list(&dependency.dir) else {
         return false;
     };
     let is_same = |(from, to): (&Entry, &Entry)| {
