@@ -4,8 +4,63 @@ import { applyToFiles, SECTIONS } from './generate.mjs';
 
 const DEPENDENCY_FIELDS = [...SECTIONS, 'peerDependenciesMeta', 'overrides', '$bundled'];
 
+const TREE_KINDS = new Set(['node_modules', 'project-files', 'bin-links']);
+const MODE_KINDS = new Set(['node_modules', 'project-files', 'bin-links', 'package-lock', 'hidden-lockfile']);
+const LOCKFILE_KINDS = new Set(['package-lock', 'hidden-lockfile']);
+const OUTPUT_KINDS = new Set(['stdout', 'stderr']);
+
+export const SHRINK_KINDS = Object.freeze([
+  'tree',
+  'mode',
+  'lockfile',
+  'package-lock',
+  'hidden-lockfile',
+  'bin',
+  'bin-links',
+  'node_modules',
+  'project-files',
+  'exit',
+  'output',
+  'stdout',
+  'stderr',
+  'hook',
+  'hardlinks',
+]);
+
+const VALID_SHRINK_KINDS = new Set(SHRINK_KINDS);
+
+/** Validates and normalizes `--shrink-kind` values (repeatable or comma-separated). */
+export function parseShrinkKinds(values = []) {
+  const kinds = [];
+  for (const raw of values) {
+    for (const part of String(raw).split(',')) {
+      const kind = part.trim();
+      if (!kind) continue;
+      if (!VALID_SHRINK_KINDS.has(kind)) {
+        throw new Error(`unknown --shrink-kind '${kind}'; expected one of: ${SHRINK_KINDS.join(', ')}`);
+      }
+      if (!kinds.includes(kind)) kinds.push(kind);
+    }
+  }
+  return kinds;
+}
+
+/** Whether a single difference `{ kind, text }` matches any requested `--shrink-kind`. */
+export function matchesShrinkKinds({ kind, text }, shrinkKinds = []) {
+  if (!shrinkKinds || shrinkKinds.length === 0) return true;
+  return shrinkKinds.some((target) => {
+    if (target === kind) return true;
+    if (target === 'tree') return TREE_KINDS.has(kind);
+    if (target === 'mode') return MODE_KINDS.has(kind) && text.includes(': mode ');
+    if (target === 'lockfile') return LOCKFILE_KINDS.has(kind);
+    if (target === 'bin') return kind === 'bin-links';
+    if (target === 'output') return OUTPUT_KINDS.has(kind);
+    return false;
+  });
+}
+
 /** What kind of difference this is, without the names and numbers of one project. */
-function classOf({ kind, text }) {
+export function classOf({ kind, text }) {
   if (['hidden-lockfile', 'package-lock'].includes(kind) && text.includes(' -> ') && !/^[-+] /.test(text)) {
     const field = /\["([^"]+)"\]: /.exec(text)?.[1] ?? 'formatting';
     if (field.includes('node_modules') || field.includes('packages/')) {
@@ -26,15 +81,34 @@ function classOf({ kind, text }) {
 }
 
 /** The classes of a failing step's differences. Cases that share them likely share their cause. */
-export function signatureOf({ steps }) {
+export function signatureOf({ steps }, { shrinkKinds = [] } = {}) {
   const { run, path, differences } = steps.at(-1);
-  return [...new Set(differences.map((difference) => `${run[0]} ${path.status}: ${classOf(difference)}`))].sort();
+  const matching = shrinkKinds.length > 0
+    ? differences.filter((difference) => matchesShrinkKinds(difference, shrinkKinds))
+    : differences;
+  return [...new Set(matching.map((difference) => `${run[0]} ${path.status}: ${classOf(difference)}`))].sort();
 }
 
-/** Whether `outcome` fails, and only in ways that `result` does. */
-export function failsLike(result, outcome) {
-  const signature = new Set(signatureOf(result));
-  return outcome.status === 'different' && signatureOf(outcome).every((name) => signature.has(name));
+/**
+ * Whether `outcome` fails, and only in ways that `result` does. With `shrinkKinds`, requires at
+ * least one matching difference of those kinds so shrinking never collapses onto unrelated noise.
+ * With `requiredSignatures`, also requires at least one signature from that set to survive.
+ */
+export function failsLike(result, outcome, { shrinkKinds = [], requiredSignatures = [] } = {}) {
+  if (outcome.status !== 'different') return false;
+  const signature = new Set(signatureOf(result, { shrinkKinds }));
+  if (shrinkKinds.length > 0) {
+    if (signature.size === 0) return false;
+    const found = signatureOf(outcome, { shrinkKinds });
+    return found.length > 0 && found.every((name) => signature.has(name));
+  }
+  const found = signatureOf(outcome);
+  if (!found.every((name) => signature.has(name))) return false;
+  if (requiredSignatures.length > 0) {
+    const required = new Set(requiredSignatures);
+    return found.some((name) => required.has(name));
+  }
+  return true;
 }
 
 function withoutPackage(testCase, name) {
@@ -162,13 +236,17 @@ function* candidates(testCase) {
 
 /**
  * The smallest case found by `deadline` (a `Date.now()` time) whose differences are all of kinds the
- * original also had. `run(testCase)` returns a CaseRunner result.
+ * original also had. `run(testCase)` returns a CaseRunner result. When `shrinkKinds` is non-empty,
+ * only candidates that preserve the targeted difference kind(s) are accepted.
  */
-export async function shrink(testCase, result, { run, deadline }) {
+export async function shrink(testCase, result, { run, deadline, shrinkKinds = [], requiredSignatures = [] }) {
+  if (shrinkKinds.length > 0 && signatureOf(result, { shrinkKinds }).length === 0) {
+    return { testCase, tries: 0 };
+  }
   let tries = 0;
   const fails = async (candidate) => {
     tries += 1;
-    return failsLike(result, await run(candidate, { repeat: false }));
+    return failsLike(result, await run(candidate, { repeat: false }), { shrinkKinds, requiredSignatures });
   };
 
   let best = { ...testCase, steps: testCase.steps.slice(0, result.steps.length) };

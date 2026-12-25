@@ -23,10 +23,30 @@ export function hasNestedBundle({ packages = {} }) {
   );
 }
 
+/** Regular files under any `node_modules/` folder whose link count exceeds 1. */
+export function sharedNodeModulesFiles(tree) {
+  const shared = new Map();
+  for (const line of tree.split('\n')) {
+    if (!line.startsWith('f ')) continue;
+    const parts = line.slice(2).split(' ');
+    const linksField = parts.pop();
+    if (!linksField?.startsWith('links=')) continue;
+    const links = Number.parseInt(linksField.slice('links='.length), 10);
+    parts.pop();
+    parts.pop();
+    parts.pop();
+    const filePath = parts.join(' ');
+    if (links > 1 && /(?:^|\/)node_modules\//.test(filePath)) {
+      shared.set(filePath, links);
+    }
+  }
+  return shared;
+}
+
 export class CaseRunner {
   /** `control` runs plain npm on both sides, to show what the harness itself makes different. */
-  constructor({ sandbox, registry, npmVersion, npmMajor, timeoutMs = 120_000, control = false }) {
-    Object.assign(this, { sandbox, registry, npmVersion, npmMajor, timeoutMs });
+  constructor({ sandbox, registry, npmVersion, npmMajor, timeoutMs = 120_000, control = false, assertNoHardlinks = false }) {
+    Object.assign(this, { sandbox, registry, npmVersion, npmMajor, timeoutMs, assertNoHardlinks });
     this.other = control ? { ...REFLINK, hook: false } : REFLINK;
     this.control = control;
   }
@@ -77,11 +97,17 @@ export class CaseRunner {
    * What differs from plain npm's `first` run of a step in repeated `runs`. Nothing when one of them
    * was cut short up to there: what it hadn't installed yet is not a difference npm has with itself.
    */
-  #plainDifferences(first, runs, index) {
+  plainDifferences(first, runs, index) {
     const played = runs.slice(0, index + 1);
     const wasCutShort = (run) => run.exit === 'timeout' || inconclusive(run, { plain: true });
     if (played.length <= index || played.some(wasCutShort)) return new Map();
     return compareRuns(first, played[index], this.sandbox.workDir).found;
+  }
+
+  /** Replays plain npm up to `count` steps against `testCase`, for stability verification. */
+  async replayPlain(testCase, { lockfile, count = Infinity } = {}) {
+    this.registry.serve(testCase);
+    return this.#play(testCase, lockfile, PLAIN, { again: true, count });
   }
 
   /**
@@ -99,6 +125,18 @@ export class CaseRunner {
 
     const compare = (index, run) => {
       const { found } = compareRuns(plain[index], run, sandbox.workDir);
+      // Skip post-install tree-sharing assertions on steps plain npm rejected (exit !== 0),
+      // because npm never modified node_modules on those steps.
+      if (this.assertNoHardlinks && !this.control && plain[index].exit === 0) {
+        const plainShared = sharedNodeModulesFiles(plain[index].tree);
+        for (const [filePath, links] of sharedNodeModulesFiles(run.tree)) {
+          if (plainShared.has(filePath)) continue;
+          found.set(`hardlinks\0${filePath}`, {
+            kind: 'hardlinks',
+            text: `~ ${filePath}: unexpected hardlink (links=${links}) with NPM_REFLINK_HARDLINKS=0`,
+          });
+        }
+      }
       return splitKnown({
         found,
         plain: plain[index],
@@ -114,18 +152,22 @@ export class CaseRunner {
       });
     };
     let repeated;
+    let plainFlakes = 0;
     const steps = [];
     for (const [index, step] of testCase.steps.slice(0, Math.min(plain.length, reflink.length)).entries()) {
       const reason = inconclusive(plain[index], { plain: true });
       if (reason || plain[index].exit === 'timeout') {
-        return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile };
+        return { status: 'skipped', reason: `plain npm: ${reason ?? 'timeout'}`, steps, lockfile, plainFlakes };
       }
       const taken = installPath(reflink[index].stderr);
       const { unknown, known, diverged } = compare(index, reflink[index]);
       const result = { run: step.run, exit: plain[index].exit, path: taken, known, differences: [], discarded: 0 };
+      const diffKeys = new Map();
       steps.push(result);
       if (taken.status === 'not-loaded' && !this.control) {
-        result.differences.push({ kind: 'hook', text: 'the hook did not load', intermittent: false });
+        const hookDiff = { kind: 'hook', text: 'the hook did not load', intermittent: false };
+        result.differences.push(hookDiff);
+        diffKeys.set('hook\0', hookDiff);
       }
       if (unknown.size > 0 && repeat) {
         repeated ??= {
@@ -135,27 +177,49 @@ export class CaseRunner {
       }
       // When npm deletes the project earlier in a repeated run, that run has no such step to compare.
       if (unknown.size > 0 && repeated?.plain[index] && repeated.reflink[index]) {
-        const plainRepeat = this.#plainDifferences(plain[index], repeated.plain, index);
+        const plainRepeat = this.plainDifferences(plain[index], repeated.plain, index);
         const reflinkRepeat = compare(index, repeated.reflink[index]).unknown;
         let settled = settle(unknown, plainRepeat, reflinkRepeat);
         const more = this.npmMajor === 10 && hasNestedBundle(testCase) ? NESTED_BUNDLE_REPEATS : 0;
         for (let i = 0; settled.differences.length > 0 && i < more; i += 1) {
           const runs = await this.#play(testCase, lockfile, PLAIN, { again: true, count: index + 1 });
-          for (const [key, difference] of this.#plainDifferences(plain[index], runs, index)) {
+          for (const [key, difference] of this.plainDifferences(plain[index], runs, index)) {
             plainRepeat.set(key, difference);
           }
           settled = settle(unknown, plainRepeat, reflinkRepeat);
+        }
+        for (const [key, difference] of unknown) {
+          const debugOnly = !reflinkRepeat.has(key) && difference.text.startsWith('+ npm-reflink');
+          if (plainRepeat.has(key)) {
+            plainFlakes += 1;
+          } else if (!debugOnly) {
+            diffKeys.set(key, { ...difference, intermittent: !reflinkRepeat.has(key) });
+          }
         }
         result.differences.push(...settled.differences);
         result.discarded = settled.discarded;
       } else {
         const intermittent = Boolean(repeated);
-        result.differences.push(...[...unknown.values()].map((d) => ({ ...d, intermittent })));
+        for (const [key, difference] of unknown) {
+          const entry = { ...difference, intermittent };
+          result.differences.push(entry);
+          diffKeys.set(key, entry);
+        }
       }
-      if (result.differences.length > 0) return { status: 'different', steps, lockfile };
+      if (result.differences.length > 0) {
+        return {
+          status: 'different',
+          steps,
+          lockfile,
+          plainFlakes,
+          diffKeys,
+          plainRuns: plain,
+          workDir: sandbox.workDir,
+        };
+      }
       if (diverged || [...unknown.values()].some(changesFiles)) break;
     }
-    return { status: 'identical', steps, lockfile };
+    return { status: 'identical', steps, lockfile, plainFlakes, plainRuns: plain, workDir: sandbox.workDir };
   }
 
   /** Deletes what the last case left behind. */
