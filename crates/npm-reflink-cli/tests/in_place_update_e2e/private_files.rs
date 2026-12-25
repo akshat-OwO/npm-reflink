@@ -187,6 +187,9 @@ fn updates_with_private_files_stay_private_and_match_npm() {
     let one = h.project_files("gen-one", ONE_TOOL);
     let two = h.project_files("gen-two", TWO_TOOLS);
     let own_scripts = with_own_script(&one);
+    let workspace = with_prepared_workspace(&one);
+    let workspace_add = with_prepared_workspace(&two);
+    let ignores_every_script = npm_major_version().is_some_and(|major| major >= 11);
     let trees = Trees {
         vanilla: h.dir("private-vanilla"),
         hooked: h.dir("private-hooked"),
@@ -200,6 +203,8 @@ fn updates_with_private_files_stay_private_and_match_npm() {
         ("command-missing", &two, true, "install"),
         ("own-scripts", &own_scripts, false, "install"),
         ("own-scripts-add", &two, false, "install"),
+        ("workspace", &workspace, false, "install"),
+        ("workspace-add", &workspace_add, false, "install"),
     ] {
         for dir in [&trees.vanilla, &trees.hooked] {
             write_project(dir, files);
@@ -207,11 +212,17 @@ fn updates_with_private_files_stay_private_and_match_npm() {
                 fs::remove_file(dir.join("node_modules/tool-a/cli.js")).unwrap();
             }
         }
-        let stderr = trees.install(&h, label, &[command], &[]);
+        let args: &[&str] = if label.starts_with("workspace") {
+            &[command, "--ignore-scripts"]
+        } else {
+            &[command]
+        };
+        let stderr = trees.install(&h, label, args, &[]);
         assert!(!stderr.contains(SWITCHING), "{label}: {stderr}");
         assert_eq!(
             stderr.contains("in-place update: added="),
-            matches!(label, "add" | "remove" | "own-scripts-add"),
+            matches!(label, "add" | "remove" | "own-scripts-add")
+                || (label == "workspace-add" && ignores_every_script),
             "{label}: {stderr}"
         );
         if label != "first" && !command_missing {
@@ -221,5 +232,10 @@ fn updates_with_private_files_stay_private_and_match_npm() {
             );
         }
         trees.assert_own_files(label);
+    }
+    for dir in [&trees.vanilla, &trees.hooked] {
+        let prepared = fs::read_to_string(dir.join("packages/ws/prepared")).unwrap_or_default();
+        let runs = if ignores_every_script { "" } else { "1 1 " };
+        assert_eq!(prepared, runs, "{}", dir.display());
     }
 }

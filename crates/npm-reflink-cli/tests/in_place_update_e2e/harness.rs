@@ -205,6 +205,20 @@ pub(super) fn with_own_script(files: &Files) -> Files {
     files
 }
 
+pub(super) fn with_prepared_workspace(files: &Files) -> Files {
+    let mut files = files.clone();
+    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
+    manifest["workspaces"] = json!(["packages/*"]);
+    files[0].1 = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    let workspace = json!({
+        "name": "ws",
+        "version": "1.0.0",
+        "scripts": { "prepare": "node -e \"require('fs').appendFileSync('prepared', '1 ')\"" },
+    });
+    files.push(("packages/ws/package.json".to_owned(), workspace.to_string()));
+    files
+}
+
 pub(super) fn yarn_lock(dir: &Path) -> String {
     fs::read_to_string(dir.join("yarn.lock")).unwrap()
 }
