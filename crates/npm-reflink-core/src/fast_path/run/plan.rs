@@ -10,7 +10,7 @@ use crate::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_HARDLINKS_REASON,
         POST_RESOLVE_LOCKFILE_SAVE_REASON, POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON,
         UNSAFE_COMMIT_REASON,
-        in_place::{InPlace, plan_in_place},
+        in_place::{InPlace, check_kept_packages, plan_in_place},
         isolation::{isolate_hardlinked_packages, isolate_hardlinked_tree_in_cwd},
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
@@ -292,6 +292,27 @@ fn detach_tree(
     isolate_hardlinked_tree_in_cwd(&opts.cwd, &store, materializer, npm_umask).ok()
 }
 
+fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
+    let opts = ctx.opts;
+    if opts.debug {
+        debug_log(format_args!("[npm-reflink] in-place update: {why}"));
+    }
+    if !opts.post_resolve()
+        && (!ctx.materializer.hardlinks_enabled()
+            || (!ctx.plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &ctx.manifests)))
+    {
+        let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
+        let _ = isolate_hardlinked_packages(
+            &opts.cwd,
+            &ctx.plan,
+            store.as_ref(),
+            ctx.materializer,
+            true,
+        );
+    }
+    ctx.emit_fallback(EXISTING_TREE_REASON)
+}
+
 pub(super) fn noop_or_in_place(
     ctx: &mut RunCtx<'_>,
     required_nm_roots: &BTreeSet<String>,
@@ -415,48 +436,21 @@ pub(super) fn noop_or_in_place(
                         )
                         .map_err(FastPathError::InstalledBundles)?;
                     }
+                    if let Err(why) = check_kept_packages(opts, &full, &delta, materializer) {
+                        drop(lock);
+                        return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why)));
+                    }
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
                     ctx.plan.skipped_parent_dirs.clear();
-                    if opts.post_resolve()
-                        && ctx.plan.has_git_nodes()
-                        && keeps_package_without_its_bin(&opts.cwd, &full, &keep)
-                    {
-                        if opts.debug {
-                            debug_log(format_args!(
-                                "[npm-reflink] in-place update: npm reinstalls a kept package \
-                                 whose bin file is missing"
-                            ));
-                        }
-                        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
-                    }
                     in_place = Some(InPlace {
                         full,
                         delta,
                         _lock: lock,
                     });
                 }
-                Err(why) => {
-                    if opts.debug {
-                        debug_log(format_args!("[npm-reflink] in-place update: {why}"));
-                    }
-                    if !opts.post_resolve()
-                        && (!materializer.hardlinks_enabled()
-                            || (!ctx.plan.ignore_scripts
-                                && project_has_any_scripts(&opts.cwd, &ctx.manifests)))
-                    {
-                        let store = resolve_store_root_for_opts(opts).ok().map(Store::new);
-                        let _ = isolate_hardlinked_packages(
-                            &opts.cwd,
-                            &ctx.plan,
-                            store.as_ref(),
-                            materializer,
-                            true,
-                        );
-                    }
-                    return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
-                }
+                Err(why) => return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why))),
             }
         }
     }

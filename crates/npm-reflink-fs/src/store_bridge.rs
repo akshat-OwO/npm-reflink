@@ -90,6 +90,10 @@ impl PackageMaterializer for Materializer {
             .map_err(FsError::into_io_error)
     }
 
+    fn copy_private(&self, src: &Path, dst: &Path, contents_umask: Umask) -> io::Result<()> {
+        Materializer::copy_private(self, src, dst, contents_umask).map_err(FsError::into_io_error)
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         sys::has_hardlink_marker(dir)
     }

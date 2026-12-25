@@ -71,6 +71,11 @@ pub trait PackageMaterializer: Send + Sync {
         Ok(())
     }
 
+    fn copy_private(&self, src: &Path, dst: &Path, contents_umask: Umask) -> io::Result<()> {
+        let _ = (src, dst, contents_umask);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         let _ = dir;
         false

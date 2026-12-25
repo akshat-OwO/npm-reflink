@@ -22,6 +22,8 @@ use crate::{
 
 #[cfg(unix)]
 pub(super) mod aliasing;
+#[cfg(unix)]
+pub(crate) mod kept;
 
 pub(crate) fn isolate_hardlinked_packages(
     cwd: &Path,

@@ -3,7 +3,18 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::time::Instant;
 
+#[cfg(unix)]
+use crate::{
+    fast_path::{
+        isolation::kept::KeptPackages,
+        options::{debug_log, ms},
+        store_access::resolve_store_root_for_opts,
+    },
+    store::Store,
+};
 use crate::{
     eligibility::{NpmRuntime, Plan, PlannedNodeKind},
     fast_path::{
@@ -13,6 +24,7 @@ use crate::{
     },
     fault,
     lockfile::ProjectManifests,
+    reconcile::keeps_package_without_its_bin,
     umask::Umask,
 };
 
@@ -34,6 +46,14 @@ pub(crate) enum InPlaceDelta {
 impl InPlaceDelta {
     pub(crate) fn keeps_bundles(&self, plan: &Plan, staged: &BTreeSet<&str>) -> bool {
         matches!(self, Self::Hoisted(delta) if delta.installed_bundles_differ || plan.keeps_bundles(staged))
+    }
+
+    fn replaced(&self) -> BTreeSet<&str> {
+        let (changed, gone) = match self {
+            Self::Hoisted(delta) => (&delta.changed, &delta.removed),
+            Self::Linked(delta) => (&delta.changed, &delta.orphans),
+        };
+        changed.iter().chain(gone).map(String::as_str).collect()
     }
 
     pub(crate) fn staged(&self) -> BTreeSet<&str> {
@@ -87,9 +107,6 @@ pub(crate) fn plan_in_place(
     manifests: &ProjectManifests<'_>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(InPlaceDelta, Box<dyn Send>), String> {
-    if !materializer.hardlinks_enabled() {
-        return Err("hardlinks are off, so kept packages need private files".to_owned());
-    }
     if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
         return Err("the project runs lifecycle scripts".to_owned());
     }
@@ -121,6 +138,41 @@ pub(crate) fn plan_in_place(
         InPlaceDelta::Hoisted(crate::reconcile::plan_reconcile(&opts.cwd, plan)?)
     };
     Ok((delta, lock))
+}
+
+pub(crate) fn check_kept_packages(
+    opts: &FastPathOptions,
+    full: &Plan,
+    delta: &InPlaceDelta,
+    materializer: &dyn PackageMaterializer,
+) -> Result<(), String> {
+    let needs_private_files = !materializer.hardlinks_enabled();
+    if (needs_private_files || (opts.post_resolve() && full.has_git_nodes()))
+        && keeps_package_without_its_bin(&opts.cwd, full, &delta.staged())
+    {
+        return Err("npm reinstalls a kept package whose bin file is missing".to_owned());
+    }
+    #[cfg(unix)]
+    if needs_private_files {
+        let start = Instant::now();
+        let store = resolve_store_root_for_opts(opts)
+            .map(Store::new)
+            .map_err(|err| err.to_string())?;
+        let files = KeptPackages {
+            cwd: &opts.cwd,
+            plan: full,
+            replaced: &delta.replaced(),
+            store: &store,
+        }
+        .make_private(materializer)?;
+        if opts.debug {
+            debug_log(format_args!(
+                "[npm-reflink] in-place update: gave {files} kept files private copies in {:.2}ms",
+                ms(start.elapsed())
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct CreatedDirs {
