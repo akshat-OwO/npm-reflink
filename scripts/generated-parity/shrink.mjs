@@ -92,8 +92,9 @@ export function signatureOf({ steps }, { shrinkKinds = [] } = {}) {
 /**
  * Whether `outcome` fails, and only in ways that `result` does. With `shrinkKinds`, requires at
  * least one matching difference of those kinds so shrinking never collapses onto unrelated noise.
+ * With `requiredSignatures`, also requires at least one signature from that set to survive.
  */
-export function failsLike(result, outcome, { shrinkKinds = [] } = {}) {
+export function failsLike(result, outcome, { shrinkKinds = [], requiredSignatures = [] } = {}) {
   if (outcome.status !== 'different') return false;
   const signature = new Set(signatureOf(result, { shrinkKinds }));
   if (shrinkKinds.length > 0) {
@@ -101,7 +102,13 @@ export function failsLike(result, outcome, { shrinkKinds = [] } = {}) {
     const found = signatureOf(outcome, { shrinkKinds });
     return found.length > 0 && found.every((name) => signature.has(name));
   }
-  return signatureOf(outcome).every((name) => signature.has(name));
+  const found = signatureOf(outcome);
+  if (!found.every((name) => signature.has(name))) return false;
+  if (requiredSignatures.length > 0) {
+    const required = new Set(requiredSignatures);
+    return found.some((name) => required.has(name));
+  }
+  return true;
 }
 
 function withoutPackage(testCase, name) {
@@ -232,14 +239,14 @@ function* candidates(testCase) {
  * original also had. `run(testCase)` returns a CaseRunner result. When `shrinkKinds` is non-empty,
  * only candidates that preserve the targeted difference kind(s) are accepted.
  */
-export async function shrink(testCase, result, { run, deadline, shrinkKinds = [] }) {
+export async function shrink(testCase, result, { run, deadline, shrinkKinds = [], requiredSignatures = [] }) {
   if (shrinkKinds.length > 0 && signatureOf(result, { shrinkKinds }).length === 0) {
     return { testCase, tries: 0 };
   }
   let tries = 0;
   const fails = async (candidate) => {
     tries += 1;
-    return failsLike(result, await run(candidate, { repeat: false }), { shrinkKinds });
+    return failsLike(result, await run(candidate, { repeat: false }), { shrinkKinds, requiredSignatures });
   };
 
   let best = { ...testCase, steps: testCase.steps.slice(0, result.steps.length) };

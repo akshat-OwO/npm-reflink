@@ -8,7 +8,7 @@
 
 import { compareRuns, inconclusive } from '../nightly-parity/compare.mjs';
 import { hasStopped } from './known-cases.mjs';
-import { signatureOf } from './shrink.mjs';
+import { classOf, failsLike, signatureOf } from './shrink.mjs';
 import { nameOf } from './summary.mjs';
 
 export const PLAIN_STABILITY_REPEATS = 2;
@@ -30,12 +30,40 @@ function diffEntriesOf(result) {
   return (last?.differences ?? []).map((diff) => [diffIdentity(diff), diff]);
 }
 
+/**
+ * Classifies the shape of a difference on a key so plain-npm noise of one shape (such as
+ * fluctuating file contents) never hides a head difference of another shape (such as a missing file).
+ */
+function diffChangeShape({ kind, text }) {
+  if (kind === 'exit') return text;
+  if (kind === 'stdout' || kind === 'stderr') return 'line';
+  if (['package-lock', 'hidden-lockfile'].includes(kind) && text.includes(' -> ') && !/^[-+] /.test(text)) {
+    if (text.endsWith(' -> (absent)')) return 'json-removed';
+    if (text.includes(': (absent) -> ')) return 'json-added';
+    return 'json-changed';
+  }
+  if (text.includes(': mode ')) return 'mode';
+  if (text.includes(': symlink target ')) return 'symlink';
+  if (text.includes(': contents differ ')) return 'contents';
+  if (text.startsWith('- ') && text.includes('\n+ ')) return 'type-change';
+  if (text.startsWith('- ')) return 'removed';
+  if (text.startsWith('+ ')) return 'added';
+  return text;
+}
+
+/** Whether an observed plain-npm fluctuation `noiseDiff` at the same key actually explains `headDiff`. */
+export function noiseExplainsDiff(headDiff, noiseDiff) {
+  if (!headDiff || !noiseDiff) return false;
+  if (headDiff.kind !== noiseDiff.kind) return false;
+  return diffChangeShape(headDiff) === diffChangeShape(noiseDiff);
+}
+
 /** Whether `baselineResult` reproduces every non-ignored difference in `headResult` on the same step. */
-export function sameFailure(headResult, baselineResult, { ignoreKeys = new Set() } = {}) {
+export function sameFailure(headResult, baselineResult, { plainNoise = new Map() } = {}) {
   if (headResult?.status !== 'different' || baselineResult?.status !== 'different') return false;
   if (headResult.steps.length !== baselineResult.steps.length) return false;
   const headDiffs = diffEntriesOf(headResult)
-    .filter(([key]) => !ignoreKeys.has(key))
+    .filter(([key, diff]) => !noiseExplainsDiff(diff, plainNoise.get(key)))
     .map(([, diff]) => diff);
   const baselineDiffs = baselineResult.steps.at(-1)?.differences ?? [];
   if (headDiffs.length === 0 || baselineDiffs.length === 0) return false;
@@ -66,7 +94,20 @@ export function crossPlainDifferences(headRuns, headWorkDir, otherRuns, otherWor
   return compareRuns(headRun, otherRun, headWorkDir ?? '').found;
 }
 
-const explainedByPlainNoise = (keys, noise) => keys.length > 0 && keys.every((key) => noise.has(key));
+const explainedByPlainNoise = (entries, noise) =>
+  entries.length > 0 && entries.every(([key, diff]) => noiseExplainsDiff(diff, noise.get(key)));
+
+function headOnlySignatures(headResult, baselineResult, plainNoise) {
+  if (baselineResult?.status !== 'different' || baselineResult.steps.length !== headResult.steps.length) {
+    return [];
+  }
+  const baselineSet = new Set((baselineResult.steps.at(-1)?.differences ?? []).map(diffIdentity));
+  const { run, path } = headResult.steps.at(-1);
+  const novel = diffEntriesOf(headResult)
+    .filter(([key, diff]) => !noiseExplainsDiff(diff, plainNoise.get(key)) && !baselineSet.has(diffIdentity(diff)))
+    .map(([, diff]) => `${run[0]} ${path.status}: ${classOf(diff)}`);
+  return [...new Set(novel)].sort();
+}
 
 /**
  * Replays `testCase` against `baselineRunner` (and verifies plain-npm stability when needed)
@@ -117,7 +158,7 @@ export async function triageCase({
   }
 
   const stepIndex = headResult.steps.length - 1;
-  const headKeys = diffEntriesOf(headResult).map(([key]) => key);
+  const headEntries = diffEntriesOf(headResult);
   const headSignature = signatureOf(headResult);
   const plainNoise = crossPlainDifferences(
     headResult.plainRuns,
@@ -127,7 +168,7 @@ export async function triageCase({
     stepIndex,
   );
 
-  if (explainedByPlainNoise(headKeys, plainNoise)) {
+  if (explainedByPlainNoise(headEntries, plainNoise)) {
     return {
       verdict: 'npm-flake',
       baselineStatus: baselineResult.status,
@@ -138,7 +179,7 @@ export async function triageCase({
     };
   }
 
-  if (sameFailure(headResult, baselineResult, { ignoreKeys: plainNoise })) {
+  if (sameFailure(headResult, baselineResult, { plainNoise })) {
     return {
       verdict: 'pre-existing',
       baselineStatus: 'different',
@@ -162,7 +203,7 @@ export async function triageCase({
       });
       const extra = headRunner.plainDifferences(headPlainAtStep, runs, stepIndex);
       for (const [key, diff] of extra) plainNoise.set(key, diff);
-      if (explainedByPlainNoise(headKeys, plainNoise)) {
+      if (explainedByPlainNoise(headEntries, plainNoise)) {
         return {
           verdict: 'npm-flake',
           baselineStatus: baselineResult.status,
@@ -172,7 +213,7 @@ export async function triageCase({
           detail: `plain npm disagreed on stability repeat ${plainRepeats}`,
         };
       }
-      if (sameFailure(headResult, baselineResult, { ignoreKeys: plainNoise })) {
+      if (sameFailure(headResult, baselineResult, { plainNoise })) {
         return {
           verdict: 'pre-existing',
           baselineStatus: 'different',
@@ -187,10 +228,12 @@ export async function triageCase({
     }
   }
 
+  const newSignatures = headOnlySignatures(headResult, baselineResult, plainNoise);
   const extra = baselineResult.status === 'different'
     ? {
         baselineStep: baselineResult.steps.length,
         baselineSignature: signatureOf(baselineResult),
+        ...(newSignatures.length > 0 ? { newSignatures } : {}),
       }
     : {};
   const baselineSummary = baselineResult.status === 'identical'
@@ -209,6 +252,32 @@ export async function triageCase({
     plainRepeats,
     detail: `${baselineSummary}${stability}`,
   };
+}
+
+/**
+ * Verifies that a shrunk candidate still reproduces the failure and, in differential mode, still
+ * triages as `new-regression` against the baseline binary.
+ */
+export async function verifyShrunkRegression({
+  originalResult,
+  candidateCase,
+  candidateResult,
+  headRunner,
+  baselineRunner,
+  shrinkKinds = [],
+  requiredSignatures = [],
+  control = false,
+}) {
+  if (!failsLike(originalResult, candidateResult, { shrinkKinds, requiredSignatures })) return false;
+  if (!baselineRunner) return true;
+  const shrunkTriage = await triageCase({
+    testCase: candidateCase,
+    headResult: candidateResult,
+    headRunner,
+    baselineRunner,
+    control,
+  });
+  return shrunkTriage.verdict === 'new-regression';
 }
 
 /** Grouped JSON summary of differential triage results. */

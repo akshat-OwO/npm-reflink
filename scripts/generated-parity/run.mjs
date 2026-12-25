@@ -12,9 +12,9 @@ import { generateCase } from './generate.mjs';
 import { describeCase } from './project.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
-import { failsLike, parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
+import { parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
 import { failures, nameOf, renderSummary } from './summary.mjs';
-import { exitCodeFor, summarizeTriage, triageCase } from './triage.mjs';
+import { exitCodeFor, summarizeTriage, triageCase, verifyShrunkRegression } from './triage.mjs';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -212,21 +212,31 @@ async function main() {
         }
       }
     };
-    const recordFailure = async (runner, entry, testCase, result, npm) => {
+    const recordFailure = async (runner, baselineRunner, entry, testCase, result, npm) => {
       let small = testCase;
       let finalResult = result;
       if (!values['no-shrink']) {
+        const requiredSignatures = values.shrinkKinds.length === 0 ? (entry.triage?.newSignatures ?? []) : [];
         const until = Math.min(deadline, Date.now() + SHRINK_MINUTES * 60_000);
         const shrunk = await shrink(testCase, result, {
           run: (c, o) => runner.run(c, o),
           deadline: until,
           shrinkKinds: values.shrinkKinds,
+          requiredSignatures,
         });
         if (shrunk.tries > 0) {
           const again = await runner.run(shrunk.testCase);
-          if (failsLike(result, again, { shrinkKinds: values.shrinkKinds })) {
-            [small, finalResult] = [shrunk.testCase, again];
-          }
+          const valid = await verifyShrunkRegression({
+            originalResult: result,
+            candidateCase: shrunk.testCase,
+            candidateResult: again,
+            headRunner: runner,
+            baselineRunner,
+            shrinkKinds: values.shrinkKinds,
+            requiredSignatures,
+            control: values.control,
+          });
+          if (valid) [small, finalResult] = [shrunk.testCase, again];
         }
       }
       const last = finalResult.steps.at(-1);
@@ -247,7 +257,16 @@ async function main() {
       let result = await runner.run(testCase);
       const { status, reason } = result;
       const { seed, known, publicTarballs } = testCase;
-      const entry = { seed, npm, known, publicTarballs, status, reason, steps: result.steps };
+      const entry = {
+        seed,
+        npm,
+        known,
+        publicTarballs,
+        ...(values['assert-no-hardlinks'] ? { assertNoHardlinks: true } : {}),
+        status,
+        reason,
+        steps: result.steps,
+      };
       const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
       if (baselineRunner) {
         const triage = await triageCase({
@@ -259,7 +278,7 @@ async function main() {
         });
         entry.triage = triage;
         if (triage.verdict === 'new-regression') {
-          await recordFailure(runner, entry, testCase, result, npm);
+          await recordFailure(runner, baselineRunner, entry, testCase, result, npm);
         } else if (triage.verdict === 'stopped') {
           entry.status = 'stopped';
           entry.failure = {
@@ -281,7 +300,7 @@ async function main() {
           console.log(`${seed}, npm ${npm}: ${entry.status}${why} [${paths}]`);
         }
       } else if (status === 'different') {
-        await recordFailure(runner, entry, testCase, result, npm);
+        await recordFailure(runner, null, entry, testCase, result, npm);
       } else {
         const names = [...new Set(entry.steps.flatMap((step) => step.known))];
         if (hasStopped(testCase, result) && !values.control) {

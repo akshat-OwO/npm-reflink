@@ -12,8 +12,16 @@ import { fileURLToPath } from 'node:url';
 import { CaseRunner, sharedNodeModulesFiles } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
 import { failsLike, matchesShrinkKinds, parseShrinkKinds, shrink, signatureOf } from './shrink.mjs';
-import { renderSummary } from './summary.mjs';
-import { crossPlainDifferences, exitCodeFor, sameFailure, summarizeTriage, triageCase } from './triage.mjs';
+import { failures, renderSummary, replay } from './summary.mjs';
+import {
+  crossPlainDifferences,
+  exitCodeFor,
+  noiseExplainsDiff,
+  sameFailure,
+  summarizeTriage,
+  triageCase,
+  verifyShrunkRegression,
+} from './triage.mjs';
 
 const RUN_MJS = fileURLToPath(new URL('./run.mjs', import.meta.url));
 const HASH = 'a'.repeat(64);
@@ -529,4 +537,153 @@ test('run.mjs CLI validates --baseline-bin, --shrink-kind, and --assert-no-hardl
   );
   assert.notEqual(conflict.status, 0);
   assert.match(conflict.stderr, /--baseline-bin cannot be combined with --control/);
+});
+
+test('replay and failure reports preserve --assert-no-hardlinks when enabled', () => {
+  assert.equal(
+    replay({ seed: 's-1', npm: '11.21.3' }),
+    'node scripts/generated-parity/run.mjs --npm 11.21.3 --seed s-1',
+  );
+  assert.equal(
+    replay({ seed: 's-1', npm: '11.21.3', assertNoHardlinks: true }),
+    'node scripts/generated-parity/run.mjs --npm 11.21.3 --seed s-1 --assert-no-hardlinks',
+  );
+
+  const step = { run: ['ci'], exit: 0, path: { status: 'done' }, known: [], differences: [] };
+  const hardlinkFailure = {
+    signature: ['ci done: hardlinks ~'],
+    size: 10,
+    step: 1,
+    path: { status: 'done' },
+    description: 'registry:',
+    differences: [{ kind: 'hardlinks', text: '~ node_modules/a/x.js: unexpected hardlink (links=2) with NPM_REFLINK_HARDLINKS=0', intermittent: false }],
+    differenceCount: 1,
+  };
+  const withFlag = { seed: 's-hl', npm: '11.21.3', assertNoHardlinks: true, status: 'different', steps: [step], failure: hardlinkFailure };
+  const withoutFlag = { seed: 's-plain', npm: '11.21.3', status: 'different', steps: [step], failure: hardlinkFailure };
+
+  assert.match(failures([withFlag])[0], /reproduce: node scripts\/generated-parity\/run\.mjs --npm 11\.21\.3 --seed s-hl --assert-no-hardlinks/);
+  assert.match(renderSummary([withFlag]), /--seed s-hl --assert-no-hardlinks/);
+  assert.doesNotMatch(failures([withoutFlag])[0], /--assert-no-hardlinks/);
+  assert.doesNotMatch(renderSummary([withoutFlag]), /--assert-no-hardlinks/);
+});
+
+test('plain-npm content fluctuation never hides a missing file on head', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-parity-noise-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const headDir = path.join(root, 'head');
+  const baseDir = path.join(root, 'base');
+  fs.mkdirSync(headDir);
+  fs.mkdirSync(baseDir);
+
+  const hashB = 'b'.repeat(64);
+  const fileA = `${BASE_TREE}f node_modules/a/index.js 0644 1 ${HASH} links=1\n`;
+  const fileB = `${BASE_TREE}f node_modules/a/index.js 0644 1 ${hashB} links=1\n`;
+  const okHook = '[npm-reflink] fast-path status=done\n';
+
+  assert.equal(
+    noiseExplainsDiff(
+      { kind: 'node_modules', text: `- f node_modules/a/index.js 0644 1 ${HASH} links=1` },
+      { kind: 'node_modules', text: `~ node_modules/a/index.js: contents differ (1 ${HASH} -> 1 ${hashB})` },
+    ),
+    false,
+    'content fluctuation must not explain a missing file',
+  );
+  assert.equal(
+    noiseExplainsDiff(
+      { kind: 'node_modules', text: `- f node_modules/a/index.js 0644 1 ${HASH} links=1` },
+      { kind: 'node_modules', text: `- f node_modules/a/index.js 0644 1 ${HASH} links=1` },
+    ),
+    true,
+  );
+
+  // Plain npm fluctuates file contents between head (fileA) and baseline (fileB), while head omits the file completely.
+  const testCase = minimalCase();
+  const headRunner = runnerFor(headDir, async ({ hook, dir }) => {
+    if (dir === 'lock') return makeRun();
+    return makeRun({ stderr: hook ? okHook : '', tree: hook ? BASE_TREE : fileA });
+  });
+  const baselineRunner = runnerFor(baseDir, async ({ hook, dir }) => {
+    if (dir === 'lock') return makeRun();
+    return makeRun({ stderr: hook ? okHook : '', tree: fileB });
+  });
+  const headResult = await headRunner.run(testCase);
+  const verdict = await triageCase({ testCase, headResult, headRunner, baselineRunner });
+  assert.equal(verdict.verdict, 'new-regression');
+});
+
+test('differential shrinking preserves new regressions and rejects candidates that collapse to pre-existing', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-parity-shrink-triage-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const headDir = path.join(root, 'head');
+  const baseDir = path.join(root, 'base');
+  fs.mkdirSync(headDir);
+  fs.mkdirSync(baseDir);
+
+  const okHook = '[npm-reflink] fast-path status=done\n';
+  const missingFile = `${BASE_TREE}f node_modules/a/index.js 0644 1 ${HASH} links=1\n`;
+  const baselineWarn = 'npm warn pre-existing warning\n';
+
+  // Both baseline and head omit baselineWarn, while head ALSO drops node_modules/a/index.js
+  // whenever the project has package `a` in dependencies.
+  const hasPkgA = (tc) => Boolean(tc.files['package.json']?.dependencies?.a);
+  const makeRunners = (tcRef) => {
+    const headRunner = runnerFor(headDir, async ({ hook, dir }) => {
+      if (dir === 'lock') return makeRun();
+      if (!hook) return makeRun({ stderr: baselineWarn, tree: missingFile });
+      return makeRun({ stderr: okHook, tree: hasPkgA(tcRef.current) ? BASE_TREE : missingFile });
+    });
+    const baselineRunner = runnerFor(baseDir, async ({ hook, dir }) => {
+      if (dir === 'lock') return makeRun();
+      if (!hook) return makeRun({ stderr: baselineWarn, tree: missingFile });
+      return makeRun({ stderr: okHook, tree: missingFile });
+    });
+    return { headRunner, baselineRunner };
+  };
+
+  const fullCase = minimalCase([{ edits: [], run: ['ci'] }], {
+    files: { 'package.json': { name: 'project', dependencies: { a: '1.0.0' } } },
+  });
+  const reducedWithoutA = minimalCase([{ edits: [], run: ['ci'] }]);
+  const tcRef = { current: fullCase };
+  const { headRunner, baselineRunner } = makeRunners(tcRef);
+
+  const headResult = await headRunner.run(fullCase);
+  const triage = await triageCase({ testCase: fullCase, headResult, headRunner, baselineRunner });
+  assert.equal(triage.verdict, 'new-regression');
+  assert.deepEqual(triage.newSignatures, ['ci done: node_modules - f']);
+
+  // Candidate that dropped package `a` keeps only the pre-existing warning -> must be rejected!
+  tcRef.current = reducedWithoutA;
+  const collapsedResult = await headRunner.run(reducedWithoutA);
+  assert.equal(
+    failsLike(headResult, collapsedResult, { requiredSignatures: triage.newSignatures }),
+    false,
+    'requiredSignatures stops shrink from collapsing onto the baseline warning',
+  );
+  assert.equal(
+    await verifyShrunkRegression({
+      originalResult: headResult,
+      candidateCase: reducedWithoutA,
+      candidateResult: collapsedResult,
+      headRunner,
+      baselineRunner,
+    }),
+    false,
+    'verifyShrunkRegression rejects a candidate that re-triages as pre-existing even without requiredSignatures',
+  );
+
+  // Candidate that keeps package `a` still triages as new-regression -> accepted!
+  tcRef.current = fullCase;
+  assert.equal(
+    await verifyShrunkRegression({
+      originalResult: headResult,
+      candidateCase: fullCase,
+      candidateResult: headResult,
+      headRunner,
+      baselineRunner,
+      requiredSignatures: triage.newSignatures,
+    }),
+    true,
+  );
 });
