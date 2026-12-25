@@ -21,6 +21,12 @@ function attachExtractClient(x) {
     return Boolean(cfg && typeof cfg.get === 'function' && cfg.get('ignore-scripts'));
   }
   let scriptGate;
+  x.scriptGate = () => {
+    if (scriptGate === undefined) {
+      scriptGate = x.arboristLib ? arboristScriptGate(fs, path, x.arboristLib) : null;
+    }
+    return scriptGate;
+  };
   const nodesByPath = new WeakMap();
   function scriptsSkipped(dest, opts) {
     if (scriptsIgnored(opts)) {
@@ -30,10 +36,8 @@ function attachExtractClient(x) {
     if (!arb || !arb.idealTree || !arb.idealTree.inventory || typeof dest !== 'string') {
       return false;
     }
-    if (scriptGate === undefined) {
-      scriptGate = x.arboristLib ? arboristScriptGate(fs, path, x.arboristLib) : null;
-    }
-    if (!scriptGate) {
+    const gate = x.scriptGate();
+    if (!gate) {
       return false;
     }
     let byPath = nodesByPath.get(arb.idealTree);
@@ -51,15 +55,18 @@ function attachExtractClient(x) {
       return false;
     }
     try {
-      return scriptGate(node, arb.options || {}) === false;
+      return gate(node, arb.options || {}) === false;
     } catch {
       return false;
     }
   }
-  function needsMutableForProjectScripts(opts) {
+  async function needsMutableForProjectScripts(opts) {
     if (scriptsIgnored(opts)) {
-      return Promise.resolve(x.preparesLinksAnyway());
+      return x.runsLinkScripts(true);
     }
+    return (await projectRunsScripts()) || x.runsLinkScripts(false);
+  }
+  function projectRunsScripts() {
     if (x.projectMutablePromise) {
       return x.projectMutablePromise;
     }
@@ -104,9 +111,7 @@ function attachExtractClient(x) {
           for (const wsDir of workspaces.values()) {
             try {
               const wsPkg = JSON.parse(fs.readFileSync(path.join(wsDir, 'package.json'), 'utf8'));
-              if (
-                hasInstallScript(wsDir, wsPkg, ['preinstall', 'install', 'postinstall', 'prepare'])
-              ) {
+              if (hasInstallScript(wsDir, wsPkg, LINK_LIFECYCLE_EVENTS)) {
                 return true;
               }
             } catch {

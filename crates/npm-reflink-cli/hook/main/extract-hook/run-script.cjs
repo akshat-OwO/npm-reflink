@@ -69,7 +69,7 @@ function patchRunScript(x) {
             }
             await isolateTreeOnce(prefix, isolationOpts);
           }
-          if (isolationOpts.ignoreScripts && x.isPrepareOfLink(options)) {
+          if (x.isScriptOfLink(options, prefix, isolationOpts.ignoreScripts)) {
             await x.giveOwnFilesOnce(prefix, isolationOpts);
           }
         }
