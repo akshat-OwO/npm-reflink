@@ -63,6 +63,7 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         parts[part].push('\n');
         parts[part].push_str(&text);
     }
+    check_functions(&parts.concat())?;
     let out = join_parts(&parts)?;
     let mut present = BTreeSet::new();
     collect_scripts(&root, &root, &mut present)?;
@@ -75,8 +76,45 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
             return Err(format!("{placeholder} appears {count} times in the hook bundle").into());
         }
     }
-    check_functions(&parts.concat())?;
     one_byte_per_character(&out)
+}
+
+fn join_parts([first, later]: &[String; 2]) -> BuildResult<String> {
+    let shared = constant_names(first)?.join(", ");
+    let defined = constant_names(later)?.join(", ");
+    let mut out = format!("{HEADER}{first}");
+    let line = out.matches('\n').count() + 6;
+    write!(
+        out,
+        "\nfunction laterPartInputs() {{\n  return {{ line: {line}, shared: {{ {shared} }} }};\n}}\n\n\
+         function npmReflinkLaterPart(require, module, shared) {{\n'use strict';\n\
+         const {{ {shared} }} = shared;\n{later}\nreturn {{ {defined} }};\n}}\n"
+    )?;
+    Ok(out)
+}
+
+fn constant_names(part: &str) -> BuildResult<Vec<&str>> {
+    let mut names = Vec::new();
+    for line in part.lines() {
+        let rest = line.strip_prefix("async ").unwrap_or(line);
+        let Some(rest) = ["function", "const", "class"]
+            .iter()
+            .find_map(|kind| rest.strip_prefix(kind))
+            .filter(|rest| rest.starts_with([' ', '*']))
+        else {
+            continue;
+        };
+        let name = rest
+            .trim_start_matches(['*', ' '])
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .next()
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err(format!("a top-level declaration has no plain name: {line}").into());
+        }
+        names.push(name);
+    }
+    Ok(names)
 }
 
 fn one_byte_per_character(script: &str) -> BuildResult<String> {
@@ -173,73 +211,4 @@ fn check_functions(bundle: &str) -> BuildResult<()> {
         }
     }
     Ok(())
-}
-
-fn join_parts([first, later]: &[String; 2]) -> BuildResult<String> {
-    let used_words: [BTreeSet<&str>; 2] = [words(first), words(later)];
-    let shared: Vec<_> = top_level_names(first)
-        .into_iter()
-        .filter(|(_, name)| used_words[1].contains(name))
-        .collect();
-    let deferred: Vec<_> = top_level_names(later)
-        .into_iter()
-        .filter(|(_, name)| used_words[0].contains(name))
-        .collect();
-    if let Some((_, name)) = shared.iter().find(|(kind, _)| *kind == "let") {
-        return Err(format!("{name} can change, so the later part can't share it").into());
-    }
-    if let Some((kind, name)) = deferred.iter().find(|(kind, _)| *kind != "function") {
-        return Err(format!("the first part uses the {kind} {name} of the later part").into());
-    }
-    let mut out = format!("{HEADER}{first}");
-    for (_, name) in &deferred {
-        write!(
-            out,
-            "\nfunction {name}() {{\n  return loadLaterPart().{name}.apply(this, arguments);\n}}\n"
-        )?;
-    }
-    let list = |names: &[(&str, &str)]| {
-        let names: Vec<_> = names.iter().map(|(_, name)| *name).collect();
-        names.join(", ")
-    };
-    write!(
-        out,
-        "\nfunction sharedWithLaterPart() {{\n  return {{ {} }};\n}}\n",
-        list(&shared)
-    )?;
-    let line = out.matches('\n').count() + 5;
-    write!(
-        out,
-        "\nfunction laterPartLine() {{\n  return {line};\n}}\n"
-    )?;
-    write!(
-        out,
-        "\nfunction npmReflinkLaterPart(require, module, {{ {} }}) {{\n{later}\nreturn {{ {} }};\n}}\n",
-        list(&shared),
-        list(&deferred)
-    )?;
-    Ok(out)
-}
-
-fn words(text: &str) -> BTreeSet<&str> {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-        .collect()
-}
-
-fn top_level_names(text: &str) -> Vec<(&'static str, &str)> {
-    let mut names = Vec::new();
-    for line in text.lines() {
-        let rest = line.strip_prefix("async ").unwrap_or(line);
-        for kind in ["function", "const", "let", "class"] {
-            let Some(rest) = rest.strip_prefix(kind) else {
-                continue;
-            };
-            let rest = rest.trim_start_matches(['*', ' ']);
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-                .unwrap_or(rest.len());
-            names.push((kind, &rest[..end]));
-        }
-    }
-    names
 }

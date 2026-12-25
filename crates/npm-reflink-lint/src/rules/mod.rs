@@ -1,6 +1,7 @@
 mod attrs;
 mod comments;
 mod hook;
+mod hook_parts;
 mod modtree;
 mod safety;
 mod silent_drop;

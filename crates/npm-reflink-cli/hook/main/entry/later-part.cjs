@@ -1,33 +1,21 @@
-let laterPart = null;
+let loadedLaterPart;
 
-function loadLaterPart() {
-  if (laterPart === null) {
-    const define = module.npmReflinkLater
-      ? compileLaterPart(module.npmReflinkLater)
-      : npmReflinkLaterPart;
-    laterPart = define(require, module, sharedWithLaterPart());
+function laterPart() {
+  if (loadedLaterPart === undefined) {
+    loadedLaterPart = null;
+    const { line, shared } = laterPartInputs();
+    const compile = module.npmReflinkCompileLater;
+    const define = compile ? compile(line) : npmReflinkLaterPart;
+    loadedLaterPart = define(require, module, shared);
   }
-  return laterPart;
+  return loadedLaterPart;
 }
 
-function compileLaterPart({ file, source, at, cacheFile }) {
-  const fs = require('node:fs');
-  const vm = require('node:vm');
-  let cachedData;
-  if (cacheFile !== null) {
-    try {
-      cachedData = fs.readFileSync(cacheFile);
-    } catch {
-    }
+function canLoadLaterPart() {
+  try {
+    return laterPart() !== null;
+  } catch (err) {
+    debugLog(`npm runs unchanged: the rest of the hook can't be loaded (${err && err.message})`);
+    return false;
   }
-  const script = new vm.Script(`(${source.slice(at)})`, {
-    filename: file,
-    lineOffset: laterPartLine(),
-    columnOffset: -1,
-    cachedData,
-  });
-  if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {
-    process.once('exit', () => module.npmReflinkSaveCode(script, cacheFile));
-  }
-  return script.runInThisContext();
 }

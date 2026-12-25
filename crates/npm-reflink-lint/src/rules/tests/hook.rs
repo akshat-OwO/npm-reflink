@@ -1,5 +1,5 @@
 use crate::{
-    Rule::{self, HookHeader, HookManifest},
+    Rule::{self, HookHeader, HookManifest, HookParts},
     classify::LOADER_HEADER,
     rules::{HookTree, check_hook},
 };
@@ -71,7 +71,7 @@ fn pre_bundle_layout_reports_instead_of_failing() {
 
 #[test]
 fn manifest_entries_are_validated() {
-    let order = "prelude.cjs\n\n# note\n../x.cjs\nb.js\nCamel.cjs\nprelude.cjs\nmissing.cjs\n";
+    let order = "prelude.cjs\n \n# note\n../x.cjs\nb.js\nCamel.cjs\nprelude.cjs\nmissing.cjs\n";
     let t = tree(Some(order), &[("prelude.cjs", PRELUDE), ("extra.cjs", "")]);
     assert_eq!(
         found(&t),
@@ -130,4 +130,90 @@ fn loader_header_must_be_exact_and_present() {
     assert_eq!(found(&t), []);
     t.loader = None;
     assert_eq!(found(&t), [row(HookHeader, "loader.cjs", 1)]);
+}
+
+fn parts(first: &str, later: &str) -> Vec<(usize, String)> {
+    let order = Some("prelude.cjs\nfirst.cjs\n\nlater.cjs\n");
+    let fragments = [
+        ("prelude.cjs", PRELUDE),
+        ("first.cjs", first),
+        ("later.cjs", later),
+    ];
+    check_hook(&tree(order, &fragments))
+        .into_iter()
+        .map(|v| {
+            assert_eq!(v.rule, HookParts, "{v}");
+            (v.line, v.message)
+        })
+        .collect()
+}
+
+#[test]
+fn only_one_blank_line_separates_the_parts() {
+    let fragments = [("prelude.cjs", PRELUDE), ("b.cjs", "")];
+    for (order, lines) in [
+        ("prelude.cjs\n\nb.cjs\n", vec![]),
+        ("prelude.cjs\n\n\nb.cjs\n", vec![3]),
+        ("\nprelude.cjs\nb.cjs\n", vec![1]),
+        ("prelude.cjs\nb.cjs\n\n", vec![3]),
+    ] {
+        let expected: Vec<_> = lines
+            .into_iter()
+            .map(|line| row(HookManifest, "main.order", line))
+            .collect();
+        assert_eq!(found(&tree(Some(order), &fragments)), expected, "{order:?}");
+    }
+}
+
+#[test]
+fn the_first_part_reaches_the_later_part_only_through_its_loader() {
+    let later = "async function rare() {}\nfunction* each() {}\nconst LIMIT = 1;\nclass Rare {}\n";
+    let allowed = "function a(x) {\n  laterPart().rare(x.rare, laterPart().LIMIT);\n}\n\
+                   const s = 'rare';\nconst t = `rare`;\n";
+    assert_eq!(parts(allowed, later), []);
+    for name in ["rare", "each", "LIMIT", "Rare"] {
+        for code in [
+            format!("{name}()"),
+            format!("[...{name}]"),
+            format!("`${{{name}}}`"),
+            format!("module.exports = {{ {name} }}"),
+            format!("(({name}) => 1)"),
+        ] {
+            let message = format!("`{name}` is in the later part: use `laterPart().{name}`");
+            let first = format!("function a() {{}}\n{code};\n");
+            assert_eq!(parts(&first, later), [(2, message)], "{code}");
+        }
+    }
+    assert_eq!(
+        parts("laterPart().gone();\n", later),
+        [(1, "the later part has no `gone`".to_owned())]
+    );
+}
+
+#[test]
+fn the_later_part_uses_nothing_it_does_not_get() {
+    let first = "const FIXED = 1;\nlet changing = 0;\nfunction f() {\n  let inner = 1;\n}\n";
+    let allowed = "function rare(x) {\n  const inner = x.changing;\n  \
+                   module.exports.rare = f(FIXED, inner);\n}\n";
+    assert_eq!(parts(first, allowed), []);
+    for name in ["changing", "exports", "__dirname", "__filename"] {
+        assert_eq!(
+            parts(first, &format!("function rare() {{\n  f({name});\n}}\n")),
+            [(2, format!("`{name}` can't be used in the later part"))]
+        );
+    }
+}
+
+#[test]
+fn top_level_declarations_of_the_parts_introduce_one_plain_name() {
+    assert_eq!(
+        parts("const { a } = f();\n", "const b = 1,\n  c = 2;\n"),
+        [
+            (
+                1,
+                "a top-level declaration must introduce one plain name".to_owned()
+            ),
+            (1, "declare one top-level name per statement".to_owned()),
+        ]
+    );
 }

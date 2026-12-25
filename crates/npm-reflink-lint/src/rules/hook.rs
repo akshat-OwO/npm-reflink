@@ -63,10 +63,11 @@ pub(super) fn check(tree: &HookTree) -> Vec<Violation> {
     let mut out = Vec::new();
     manifest(tree, &mut out);
     header(tree, &mut out);
+    super::hook_parts::check(tree, &mut out);
     out
 }
 
-fn fragment_path(name: &str) -> String {
+pub(super) fn fragment_path(name: &str) -> String {
     format!("{HOOK_DIR}/main/{name}")
 }
 
@@ -136,7 +137,11 @@ fn manifest(tree: &HookTree, out: &mut Vec<Violation>) {
                     "hook/main.order lists no fragments".to_owned(),
                 );
             }
+            let later_part = body.find("\n\n").map(|at| body[..at].split('\n').count());
             for (i, entry) in body.split('\n').enumerate().filter(|_| !body.is_empty()) {
+                if Some(i) == later_part {
+                    continue;
+                }
                 if let Some(problem) = entry_problem(entry) {
                     push(out, ORDER, i + 1, problem);
                 } else if !listed.insert(entry) {
