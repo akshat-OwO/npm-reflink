@@ -46,6 +46,7 @@ async function tryPostResolve(x, r, arb, options) {
   if (installed === null) {
     return decline("Hidden Lockfile needs npm's loader");
   }
+  const tree = await arb.buildIdealTree({ ...options, complete: false });
   if (
     !fresh &&
     hiddenText &&
@@ -54,7 +55,6 @@ async function tryPostResolve(x, r, arb, options) {
   ) {
     return decline("the project's own scripts");
   }
-  const tree = await arb.buildIdealTree({ ...options, complete: false });
   const why_ = (why) => ({ why });
   const prepare = async () => {
     const why = postResolveTreeDecline(arb, tree, { ignoreScripts: Boolean(opts.ignoreScripts) });
