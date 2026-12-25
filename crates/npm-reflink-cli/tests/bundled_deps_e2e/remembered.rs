@@ -75,6 +75,38 @@ fn a_tag_that_only_a_bundled_package_satisfies_is_checked_as_npm_does() {
 }
 
 #[test]
+fn a_saved_answer_never_keeps_shared_files_once_hardlinks_are_off() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let pkg = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "host": "1.0.0", "other": "1.0.0" },
+    });
+    let mut both = SideBySide::new(&bundling_host("latest", &["1.0.0", "1.1.0"]), &pkg);
+    both.install(&["install"], "post-resolve fast-path: status=done");
+    both.install(&["install"], SAVED);
+    both.install(&["install"], CONFIRMED);
+    both.install(&["ci"], SAVED);
+    both.install(&["ci"], CONFIRMED);
+    assert_eq!(both.shares_files(), cfg!(target_os = "linux"));
+
+    both.hardlinks = "0";
+    for (args, path, confirms) in [
+        (["install"], "post-resolve fast-path: status=noop", false),
+        (["install"], "post-resolve fast-path: status=noop", false),
+        (["ci"], CONFIRMED, true),
+        (["install"], "post-resolve fast-path: status=noop", false),
+    ] {
+        let out = both.install(&args, path);
+        let stderr = stderr_str(&out);
+        assert_eq!(stderr.contains(CONFIRMED), confirms, "{args:?}: {stderr}");
+        assert!(!both.shares_files(), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn a_package_only_the_replaced_bundled_version_needs_is_installed_as_npm_does() {
     if !assert_npm_available() || !active_npm_has_lifecycle_api() {
         return;
@@ -306,6 +338,7 @@ struct SideBySide {
     hook: PathBuf,
     vanilla: PathBuf,
     hooked: PathBuf,
+    hardlinks: &'static str,
 }
 
 impl SideBySide {
@@ -324,7 +357,22 @@ impl SideBySide {
             hook,
             vanilla,
             hooked,
+            hardlinks: "1",
         }
+    }
+
+    fn shares_files(&self) -> bool {
+        snapshot_tree(&self.hooked.join("node_modules"))
+            .values()
+            .any(|entry| {
+                matches!(
+                    entry,
+                    TreeEntry::File {
+                        linked_outside: true,
+                        ..
+                    }
+                )
+            })
     }
 
     fn write(&self, file: &str, contents: &str) {
@@ -353,6 +401,7 @@ impl SideBySide {
             &self.hook,
             true,
         )
+        .env("NPM_REFLINK_HARDLINKS", self.hardlinks)
         .args(args)
         .output()
         .unwrap()

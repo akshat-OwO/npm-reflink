@@ -24,7 +24,11 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
     let mut packuments: BTreeMap<&str, Value> = BTreeMap::new();
     for package in published {
         let (name, version) = (package.name, package.version);
-        let mut files = vec![("package.json".to_owned(), manifest_bytes(package))];
+        let main = format!("module.exports = '{name}@{version}';\n");
+        let mut files = vec![
+            ("package.json".to_owned(), manifest_bytes(package)),
+            ("index.js".to_owned(), main.into_bytes()),
+        ];
         for (inner, inner_version) in package.bundled {
             let inner = published
                 .iter()
