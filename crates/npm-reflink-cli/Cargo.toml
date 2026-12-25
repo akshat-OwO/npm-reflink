@@ -23,6 +23,9 @@ thiserror.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
+[build-dependencies]
+blake3.workspace = true
+
 [dev-dependencies]
 flate2.workspace = true
 npm-reflink-testing.workspace = true

@@ -148,6 +148,72 @@ fn sample_modes(dir: &Path) -> [u32; 5] {
     ]
 }
 
+#[cfg(unix)]
+#[test]
+fn private_files_keep_the_mtimes_of_the_store_entry() {
+    use std::{
+        os::unix::fs::MetadataExt as _,
+        time::{Duration, SystemTime},
+    };
+
+    let temp = TempDir::new().unwrap();
+    let store_root = temp.path().join("store");
+    fs::create_dir_all(&store_root).unwrap();
+    let entry = ingest_read_only_sample_entry(&store_root, "timed", 0x67);
+    let files = ["package.json", "lib/nested/data.bin", "lib/empty.txt"];
+    let time = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    for file in files {
+        let file = fs::File::open(entry.path().join(file)).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    let umask = Umask::new(0o022);
+    let mat = Materializer::with_umask(umask);
+    let private = temp.path().join("private");
+    mat.materialize_entry(&entry, &private, Mode::Mutable, Umask::default())
+        .unwrap();
+
+    let dev = sys::device_id(&fs::metadata(&store_root).unwrap());
+    let walk = |name: &str, mode, strategy| {
+        let dst = temp.path().join(name);
+        let pair = DevicePair {
+            src_dev: dev,
+            dst_dev: dev,
+        };
+        let masks = Masks {
+            root: umask,
+            contents: umask,
+        };
+        mat.materialize_by_walk(
+            entry.path(),
+            &dst,
+            mode,
+            pair,
+            strategy,
+            masks,
+            Source::ReadOnlyEntry,
+        )
+        .unwrap();
+        dst
+    };
+    let copied = walk("copied", Mode::Mutable, WalkStrategy::Copy);
+    let isolated = walk("isolated", Mode::Shared, WalkStrategy::TryHardlink);
+    for file in files {
+        mat.isolate_hardlinked_file(&isolated.join(file), umask)
+            .unwrap();
+    }
+
+    for dir in [private, copied, isolated] {
+        for file in files {
+            let path = dir.join(file);
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.modified().unwrap(), time, "{}", path.display());
+            assert_eq!(meta.nlink(), 1, "{}", path.display());
+            assert_eq!(mode_bits(&path), 0o644, "{}", path.display());
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn clone_skips_the_walk_only_for_writable_entries_under_umask_022() {
@@ -400,4 +466,56 @@ fn walk_leaves_emptied_files_uncopied_and_keeps_symlinks_to_them() {
         fs::read_link(dst.join("alias")).unwrap(),
         Path::new("bin/tool")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_that_stops_early_is_finished_or_fails() {
+    use rustix::io::Errno;
+
+    use crate::materializer::copy_with_one_call;
+
+    type Call = Box<dyn FnOnce(&fs::File, &fs::File, u64) -> io::Result<u64>>;
+    let real = |limit: u64| -> Call {
+        Box::new(move |src, dst, len| sys::linux::copy_file_range(src, dst, len.min(limit)))
+    };
+    let failing = |errno: Errno| -> Call { Box::new(move |_, _, _| Err(errno.into())) };
+
+    let temp = TempDir::new().unwrap();
+    let contents: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+    let src = temp.path().join("src");
+    fs::write(&src, &contents).unwrap();
+    let dst = temp.path().join("dst");
+    let len = contents.len() as u64;
+    let copy = |len: u64, call: Call| {
+        let mut from = fs::File::open(&src).unwrap();
+        let mut to = fs::File::create(&dst).unwrap();
+        copy_with_one_call(&mut from, &mut to, len, call)
+    };
+
+    for (case, call) in [
+        ("whole", real(u64::MAX)),
+        ("stops after a part", real(40_000)),
+        ("copies nothing", real(0)),
+        ("EINTR", failing(Errno::INTR)),
+        ("EXDEV", failing(Errno::XDEV)),
+        ("EINVAL", failing(Errno::INVAL)),
+        ("ENOSYS", failing(Errno::NOSYS)),
+        ("EOPNOTSUPP", failing(Errno::OPNOTSUPP)),
+        ("EPERM", failing(Errno::PERM)),
+        ("EOVERFLOW", failing(Errno::OVERFLOW)),
+    ] {
+        copy(len, call).unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert!(fs::read(&dst).unwrap() == contents, "{case}");
+    }
+
+    let full_disk = copy(len, failing(Errno::NOSPC)).unwrap_err();
+    assert_eq!(full_disk.raw_os_error(), Some(Errno::NOSPC.raw_os_error()));
+
+    for limit in [u64::MAX, 40_000] {
+        let shorter = copy(len + 1, real(limit)).unwrap_err();
+        assert_eq!(shorter.kind(), io::ErrorKind::UnexpectedEof, "{limit}");
+    }
+
+    copy(0, Box::new(|_, _, _| panic!("an empty file needs no call"))).unwrap();
 }

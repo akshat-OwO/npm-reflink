@@ -10,12 +10,13 @@ use npm_reflink_core::umask::Umask;
 use super::{
     Masks, Materializer, Source,
     device_cache::{CachedClone, CachedHardlink},
-    file::create_private_file,
+    file::{OWNER_ONLY, create_file},
 };
 use crate::{
     Backend, DevicePair, FsError, Mode, sys,
     validate::{
-        CleanupGuard, apply_dir_permissions, create_symlink, lexical_target_within_root,
+        CleanupGuard, apply_dir_permissions, apply_file_permissions, copy_mtime, create_symlink,
+        has_npm_dir_mode, has_npm_file_mode, lexical_target_within_root, npm_file_mode,
         validate_symlink_list,
     },
 };
@@ -42,6 +43,50 @@ pub(super) struct WalkState<'a> {
     pub(super) used_copy: bool,
     pub(super) symlinks: Vec<(PathBuf, PathBuf)>,
     emptied: Option<&'a BTreeSet<PathBuf>>,
+    keeps_mtimes: bool,
+    file_modes_kept_at_creation: Vec<u32>,
+    dir_mode_kept_at_creation: bool,
+}
+
+impl WalkState<'_> {
+    pub(super) fn create_private_file(
+        &self,
+        path: &Path,
+        source_meta: &fs::Metadata,
+    ) -> io::Result<fs::File> {
+        create_file(path, npm_file_mode(source_meta, self.umask))
+    }
+
+    pub(super) fn finish_private_file(
+        &mut self,
+        file: &fs::File,
+        path: &Path,
+        source_meta: &fs::Metadata,
+    ) -> Result<(), FsError> {
+        let mode = npm_file_mode(source_meta, self.umask);
+        if !self.file_modes_kept_at_creation.contains(&mode) {
+            if has_npm_file_mode(file, source_meta, self.umask) {
+                self.file_modes_kept_at_creation.push(mode);
+            } else {
+                apply_file_permissions(file, path, source_meta, self.umask)?;
+            }
+        }
+        if self.keeps_mtimes {
+            copy_mtime(source_meta, file);
+        }
+        Ok(())
+    }
+
+    fn finish_dir(&mut self, path: &Path) -> Result<(), FsError> {
+        if self.dir_mode_kept_at_creation {
+            return Ok(());
+        }
+        self.dir_mode_kept_at_creation = has_npm_dir_mode(path, self.umask);
+        if self.dir_mode_kept_at_creation {
+            return Ok(());
+        }
+        apply_dir_permissions(path, self.umask)
+    }
 }
 
 impl Materializer {
@@ -92,6 +137,9 @@ impl Materializer {
                 Source::TreeEmptying(emptied) if !emptied.is_empty() => Some(emptied),
                 _ => None,
             },
+            keeps_mtimes: matches!(source, Source::ReadOnlyEntry | Source::WritableEntry),
+            file_modes_kept_at_creation: Vec::new(),
+            dir_mode_kept_at_creation: false,
         };
 
         self.walk_dir(src, dst, Path::new(""), &mut state)?;
@@ -141,7 +189,7 @@ impl Materializer {
                     path: dst_path.clone(),
                     source,
                 })?;
-                apply_dir_permissions(&dst_path, state.umask)?;
+                state.finish_dir(&dst_path)?;
                 let child_rel = rel_dir.join(&name);
                 self.walk_dir(&src_path, &dst_path, &child_rel, state)?;
             } else if file_type.is_file()
@@ -149,7 +197,7 @@ impl Materializer {
                     .emptied
                     .is_some_and(|emptied| emptied.contains(&rel_dir.join(&name)))
             {
-                create_private_file(&dst_path).map_err(|source| FsError::Copy {
+                create_file(&dst_path, OWNER_ONLY).map_err(|source| FsError::Copy {
                     src: src_path,
                     dst: dst_path,
                     source,

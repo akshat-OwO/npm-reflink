@@ -59,6 +59,11 @@ const digest = (spec, loc = 'node_modules/p', opts) => {
   const found = plan(tree(spec), opts).find((c) => c.location === loc);
   return found ? found.key.subtree : null;
 };
+const checked = (spec, kept) => {
+  const [found] = plan(tree(spec), { kept });
+  const names = (list) => list.map((d) => ({ name: d.name, kept: Boolean(d.kept) }));
+  return { direct: names(found.dependencies), others: names(found.keptDependencies) };
+};
 const base = {
   'node_modules/p': { integrity: sri(1), deps: ['d'], peers: ['missing-peer'], scripts: run },
   'node_modules/d': { integrity: sri(2), deps: ['e'] },
@@ -131,6 +136,9 @@ const out = {
     'node_modules/b': { integrity: sri(7), deps: ['c'], bundleDependencies: ['c'], scripts: run },
     'node_modules/b/node_modules/c': { inBundle: true, scripts: run },
   })).map((c) => c.location),
+  keptDependencies: checked(base, ['node_modules/d', 'node_modules/e']),
+  keptTransitive: checked(base, ['node_modules/e']),
+  freshDependencies: checked(base, []),
 };
 process.stdout.write(JSON.stringify(out));
 "#;
@@ -207,4 +215,16 @@ process.stdout.write(JSON.stringify(out));
         json!(["node_modules/p"]),
         "a bundler and its bundled children are never candidates"
     );
+    let e = json!([{ "name": "node_modules/e", "kept": true }]);
+    for (case, direct_is_kept, others) in [
+        ("keptDependencies", true, &e),
+        ("keptTransitive", false, &e),
+        ("freshDependencies", false, &json!([])),
+    ] {
+        assert_eq!(
+            r[case],
+            json!({ "direct": [{ "name": "d", "kept": direct_is_kept }], "others": others }),
+            "{case}"
+        );
+    }
 }

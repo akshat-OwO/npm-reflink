@@ -5,13 +5,13 @@ mod key;
 mod links;
 mod restore;
 pub(crate) mod secret;
+mod unchanged;
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs,
-    io::{self, BufRead as _},
+    fs, io,
     path::{Path, PathBuf},
 };
 

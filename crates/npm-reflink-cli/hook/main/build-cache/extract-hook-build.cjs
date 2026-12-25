@@ -127,6 +127,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
     const bd = bundler && bundler.package && bundler.package.bundleDependencies;
     return Boolean(bundler && building.has(bundler) && bd && bd.length);
   };
+  const isKept = (node) => !building.has(node) && !building.has(node.inBundle && bundlerOf(node));
   const unknownBuild = (node) =>
     !isBuilt(node) &&
     !node.isLink &&
@@ -322,6 +323,22 @@ function planExtractHookBuild(arb, nodes, ctx) {
     ) {
       nodeModules = [...nodeModules, '.bin'].sort(utf8Compare);
     }
+    const toDependency = (name, dep) => {
+      const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
+      return {
+        name,
+        dir: path.resolve(dep.path),
+        integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
+        bundlePath,
+        bins: linkedBins(dep),
+        ...(isKept(dep) ? { kept: true } : {}),
+      };
+    };
+    const direct = sub.direct.filter(([, dep]) => !runs(dep));
+    const keptDependencies = sub.nodes
+      .slice(1)
+      .filter((dep) => isKept(dep) && !direct.some(([, listed]) => listed === dep))
+      .map((dep) => toDependency(dep.location, dep));
     candidates.push({
       location: node.location,
       dir: path.resolve(node.path),
@@ -342,18 +359,8 @@ function planExtractHookBuild(arb, nodes, ctx) {
         config,
       },
       nodeModules,
-      dependencies: sub.direct
-        .filter(([, dep]) => !runs(dep))
-        .map(([name, dep]) => {
-          const [, bundlerIntegrity, bundlePath] = dep.inBundle ? graph.contentId(dep) : [];
-          return {
-            name,
-            dir: path.resolve(dep.path),
-            integrity: dep.inBundle ? bundlerIntegrity : packageIntegrity(dep),
-            bundlePath,
-            bins: linkedBins(dep),
-          };
-        }),
+      dependencies: direct.map(([name, dep]) => toDependency(name, dep)),
+      keptDependencies,
       events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: linkedBins(node).map((target) => path.resolve(node.path, target)),
