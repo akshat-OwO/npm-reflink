@@ -63,6 +63,7 @@ When a 3–4 ms delta is hard to separate from machine noise, set `NPM_REFLINK_C
 
 - When `NPM_REFLINK_COUNTERS` is unset, recording is gated by a single relaxed `AtomicBool` load (and one env check in `hook/loader.cjs`) and emits nothing on stderr.
 - Never set `NPM_REFLINK_COUNTERS=1` during timed latency rounds. `scripts/bench-pr.mjs --counters` runs all timed rounds with `NPM_REFLINK_COUNTERS` unset and then performs a separate dedicated counter pass to diff `base` vs `head`.
+- Current coverage gaps on `main`: private-file isolation walks/copies (`fast_path::own_files`, `Materializer::copy_private`), APFS bulk build-cache listing (`build_cache::bulk` via `getattrlistbulk`), and JS-side saved-npm-answer file checks (`confirm.cjs`/`npm-answer.cjs`) are not yet included in `fs_*`, `kept_pkg_check`, or `file_copy` (their `spawn_fast_path`/`spawn_worker` spawns remain counted).
 
 ## Keep the machine quiet
 
