@@ -146,6 +146,54 @@ fn a_package_only_the_replaced_bundled_version_needs_is_installed_as_npm_does() 
 }
 
 #[test]
+fn bundled_packages_a_workspace_needs_lose_the_extraneous_mark_as_in_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let mut published = bundling_host("latest", &["1.1.0", "1.0.0"]);
+    published.extend([
+        Published {
+            name: "keeper",
+            version: "1.0.0",
+            fields: json!({
+                "dependencies": { "other": "1.0.0" },
+                "bundleDependencies": ["other"],
+            }),
+            bundled: &[("other", "1.0.0")],
+        },
+        package("keeper", "2.0.0", json!({})),
+    ]);
+    let pkg = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "host": "1.0.0", "keeper": "2.0.0" },
+    });
+    let both = SideBySide::new(&published, &pkg);
+    let workspace = json!({
+        "name": "ws",
+        "version": "1.0.0",
+        "dependencies": { "keeper": "1.0.0" },
+        "scripts": { "prepare": "node -e 0" },
+    });
+    both.write("packages/ws/package.json", &workspace.to_string());
+    both.install(&["install"], "post-resolve fast-path: ");
+
+    let unmarked =
+        "packages/ws/node_modules/keeper/node_modules/other\": {\n      \"version\": \"1.0.0\",\n";
+    let marked = format!("{unmarked}      \"extraneous\": true,\n");
+    for file in ["package-lock.json", "node_modules/.package-lock.json"] {
+        let saved = fs::read_to_string(both.vanilla.join(file)).unwrap();
+        assert!(saved.contains(unmarked) && !saved.contains(&marked));
+        both.write(file, &saved.replace(unmarked, &marked));
+    }
+    let out = both.install(&["install"], "npm put bundled packages back");
+    assert!(stderr_str(&out).contains("reason=post-resolve-scripts"));
+    let saved = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
+    assert!(saved.contains(unmarked) && !saved.contains(&marked));
+}
+
+#[test]
 fn a_git_commit_that_only_a_bundled_package_satisfies_needs_no_server_once_it_is_copied() {
     if !assert_npm_available() || !active_npm_has_lifecycle_api() || !git_available() {
         return;

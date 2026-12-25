@@ -39,7 +39,7 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
   for (const bundler of [...bundlers.unloaded, ...bundlers.loaded]) {
     const below = `${postResolveLocation(bundler)}/node_modules/`;
     const missing = locations.filter(
-      (location) => location.startsWith(below) && !tree.inventory.has(location),
+      (location) => location.startsWith(below) && !tree.inventory.get(location),
     );
     if (
       bundler.hasShrinkwrap ||

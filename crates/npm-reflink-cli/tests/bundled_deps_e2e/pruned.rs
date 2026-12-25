@@ -435,6 +435,26 @@ fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
             (Step::WithoutLockfile, "status=noop"),
         ],
     );
+    assert_installs_match_npm(
+        "a bundle npm needs only a part of",
+        &[
+            Published {
+                name: "outer",
+                version: "1.0.0",
+                fields: json!({
+                    "dependencies": { "inner": "1.0.0" },
+                    "bundleDependencies": ["inner", "unneeded"],
+                }),
+                bundled: &[("inner", "1.0.0"), ("unneeded", "1.0.0")],
+            },
+            package("inner", json!({})),
+            package("unneeded", json!({})),
+        ],
+        &[
+            (Step::Install, "fallback"),
+            (Step::WithoutLockfile, "status=noop"),
+        ],
+    );
     let mut steps = vec![
         (Step::Install, "status=done"),
         (Step::RequireAfterBuild("outer", "1.x"), "status=noop"),
