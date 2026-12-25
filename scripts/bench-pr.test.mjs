@@ -469,6 +469,8 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
     assert.equal(warmProfile.arms['base-aa'].timesMs.length, 2);
     assert.equal(warmProfile.arms.base.pathStatus, 'done');
     assert.equal(warmProfile.arms.head.pathStatus, 'done');
+    assert.equal(warmProfile.arms.head.storeEntriesBefore, 12);
+    assert.equal(warmProfile.arms.head.storeEntriesAfter, 12);
     assert.ok(Number.isFinite(warmProfile.arms.head.summary.median));
     assert.ok(Number.isFinite(warmProfile.comparisons.headVsBase.ciLowMs));
     assert.ok(Number.isFinite(warmProfile.comparisons.aaControl.ciHighMs));
@@ -476,7 +478,10 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
     const hookTotals = warmProfile.counters.head.bySource.hook;
     const fpTotals = warmProfile.counters.head.bySource['fast-path'];
     assert.ok(hookTotals && hookTotals.hook_bundle_bytes > 0, `missing hook counters: ${JSON.stringify(warmProfile.counters.head)}`);
+    assert.equal(hookTotals.hook_v8_cache_hit, 0);
+    assert.equal(hookTotals.hook_v8_cache_miss, 1);
     assert.ok(fpTotals, `missing fast-path counters: ${JSON.stringify(warmProfile.counters.head)}`);
+    assert.equal(fpTotals.store_lookup, fpTotals.store_hit, `warm store should have 0 misses: ${JSON.stringify(fpTotals)}`);
     const materialized =
       (fpTotals.pkg_clonefile || 0) +
       (fpTotals.pkg_reflink || 0) +
@@ -490,10 +495,15 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
     const emptyWarm = byName['small-empty-store-warm-cache'];
     assert.equal(emptyWarm.arms.base.pathStatus, 'done');
     assert.equal(emptyWarm.arms.head.pathStatus, 'done');
+    assert.equal(emptyWarm.arms.head.storeEntriesBefore, 0);
+    assert.equal(emptyWarm.arms.head.storeEntriesAfter, 4);
+    assert.equal(emptyWarm.counters.head.bySource.hook.hook_v8_cache_hit, 0);
+    assert.equal(emptyWarm.counters.head.bySource.hook.hook_v8_cache_miss, 1);
     const emptyWarmFp = emptyWarm.counters.head.bySource['fast-path'];
+    const emptyWarmMisses = (emptyWarmFp.store_lookup || 0) - (emptyWarmFp.store_hit || 0);
     assert.ok(
-      emptyWarmFp.store_lookup > (emptyWarmFp.store_hit || 0),
-      `expected empty-store misses before cacache hydration, got ${JSON.stringify(emptyWarmFp)}`,
+      emptyWarmMisses >= 4,
+      `expected >= 4 empty-store misses before cacache hydration, got ${JSON.stringify(emptyWarmFp)}`,
     );
     const emptyWarmMat =
       (emptyWarmFp.pkg_clonefile || 0) +
@@ -505,6 +515,20 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
     const emptyCold = byName['small-empty-store-cold-cache'];
     assert.equal(emptyCold.arms.base.pathStatus, 'done-after-prefetch');
     assert.equal(emptyCold.arms.head.pathStatus, 'done-after-prefetch');
+    assert.equal(emptyCold.arms.head.storeEntriesBefore, 0);
+    assert.equal(emptyCold.arms.head.storeEntriesAfter, 4);
+    assert.equal(emptyCold.counters.head.bySource.hook.hook_v8_cache_hit, 0);
+    assert.equal(emptyCold.counters.head.bySource.hook.hook_v8_cache_miss, 1);
+    const emptyColdWorker = emptyCold.counters.head.bySource.worker;
+    if (emptyColdWorker) {
+      assert.equal(emptyColdWorker.store_hit || 0, 0, `expected 0 worker store hits on empty store: ${JSON.stringify(emptyColdWorker)}`);
+      assert.ok((emptyColdWorker.store_lookup || 0) >= 4, `expected >= 4 worker store lookups: ${JSON.stringify(emptyColdWorker)}`);
+    }
+    const emptyColdTotals = emptyCold.counters.head.totals;
+    assert.ok(
+      (emptyColdTotals.store_lookup || 0) - (emptyColdTotals.store_hit || 0) >= 4,
+      `expected >= 4 empty-store misses on cold cache, got ${JSON.stringify(emptyColdTotals)}`,
+    );
     assert.ok(
       (emptyCold.counters.head.bySource.hook?.spawn_ingest_stream || 0) > 0 ||
         (emptyCold.counters.head.bySource.hook?.spawn_worker || 0) > 0,

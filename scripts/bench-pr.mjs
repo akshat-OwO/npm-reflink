@@ -978,6 +978,30 @@ export function formatMarkdownReport(report) {
   return `${lines.join('\n').trimEnd()}\n`;
 }
 
+export function countStoreEntries(storeDir) {
+  if (!storeDir || !fs.existsSync(storeDir)) return 0;
+  const entryKinds = new Set(['packages', 'writable-packages', 'entries', 'writable-entries']);
+  let count = 0;
+  for (const ver of fs.readdirSync(storeDir, { withFileTypes: true })) {
+    if (!ver.isDirectory() || !/^v\d+$/.test(ver.name)) continue;
+    const verDir = path.join(storeDir, ver.name);
+    for (const kind of fs.readdirSync(verDir, { withFileTypes: true })) {
+      if (!kind.isDirectory() || !entryKinds.has(kind.name)) continue;
+      const kindDir = path.join(verDir, kind.name);
+      for (const shard of fs.readdirSync(kindDir, { withFileTypes: true })) {
+        if (!shard.isDirectory() || !/^[0-9a-f]{2}$/i.test(shard.name)) continue;
+        const shardDir = path.join(kindDir, shard.name);
+        for (const entry of fs.readdirSync(shardDir, { withFileTypes: true })) {
+          if (entry.isDirectory() && !entry.name.startsWith('.tmp-')) {
+            count += 1;
+          }
+        }
+      }
+    }
+  }
+  return count;
+}
+
 function prepareTrialContext({ arm, fixture, suffix, cacheTemplate, pathVar }) {
   const toClean = [];
   let home = arm.home;
@@ -1286,6 +1310,9 @@ export async function runBench(opts) {
           pathVar,
         });
         try {
+          if (!fixture.noProject) {
+            arm.storeEntriesBefore = countStoreEntries(trial.store);
+          }
           const diagExtraEnv = fixture.isHookNoop
             ? { ...fixture.env, NPM_REFLINK_PROBE_HOOK: trial.hookPath }
             : fixture.env;
@@ -1309,6 +1336,9 @@ export async function runBench(opts) {
             }),
             label: `${profileName}:${spec.id}:diag`,
           });
+          if (!fixture.noProject) {
+            arm.storeEntriesAfter = countStoreEntries(trial.store);
+          }
           const status = parsePathStatus(stderr);
           arm.pathStatus =
             fixture.isHookNoop && status === 'hook-noop' && stdout.trim() !== npmVersion
@@ -1378,6 +1408,12 @@ export async function runBench(opts) {
           timesMs: arm.timesMs,
           summary: summarize(arm.timesMs),
           ...(arm.pathStatus ? { pathStatus: arm.pathStatus } : {}),
+          ...(typeof arm.storeEntriesBefore === 'number'
+            ? { storeEntriesBefore: arm.storeEntriesBefore }
+            : {}),
+          ...(typeof arm.storeEntriesAfter === 'number'
+            ? { storeEntriesAfter: arm.storeEntriesAfter }
+            : {}),
         };
       }
 
