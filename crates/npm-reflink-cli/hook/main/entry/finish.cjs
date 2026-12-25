@@ -145,8 +145,13 @@ function startFinish(
   const disarmInterrupt =
     scriptPlan.length > 0 && publishedTrees.length > 0
       ? armInterruptRollback(
-          () =>
-            rollbackPublishedTrees(spawnSync, bin, f.rollbackWhere, publishedTrees, parsed.command),
+          () => {
+            if (f.stopScripts) {
+              f.stopScripts();
+            }
+            const where = f.rollbackWhere;
+            return rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+          },
           (rolledBack) =>
             writeInterrupted(
               startedAt,
@@ -204,6 +209,7 @@ function startFinish(
         return null;
       }
     }
+    f.loadedConfig = loaded;
     const { config } = loaded.captured;
     f.npmWritesTiming = Boolean(config.get('timing'));
     const buildCache = createBuildCache({
@@ -238,6 +244,19 @@ function startFinish(
     }
   };
 
+  const output = {
+    silent,
+    color: result.color !== false,
+    loglevel: result.loglevel || 'notice',
+  };
+  const warnUnreviewed = (trashed = new Set()) => {
+    if (showsWarnings(output.loglevel)) {
+      const remaining = reportableUnreviewed.filter((entry) => !trashed.has(entry.location));
+      const warn = (...args) => writeNpmWarnings(npmDir, [args], output.color);
+      emitUnreviewedScriptsWarning({ warn }, npmMajor, remaining);
+    }
+  };
+
   const finishServed = (buildCache) => {
     try {
       for (const phase of binPhases) {
@@ -258,9 +277,13 @@ function startFinish(
     } catch {
     }
     writeSummary(buildCache.where, added);
+    warnUnreviewed();
     process.exitCode = 0;
   };
   Object.assign(f, {
+    output,
+    warnUnreviewed,
+    configWarnings,
     engineWarnings,
     gitWarnings,
     packWarnings,

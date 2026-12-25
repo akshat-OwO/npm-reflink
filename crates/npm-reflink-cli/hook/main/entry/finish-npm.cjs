@@ -7,6 +7,8 @@ function finishWithNpmIfNeeded(h, f) {
     scriptPlan,
     finishServed,
     needsNpmApi,
+    needsRootLifecycle,
+    runsDependenciesScripts,
   } = f;
   const { ui, fs, path, npmDir } = h;
   const onFinishError = (err) => {
@@ -31,6 +33,19 @@ function finishWithNpmIfNeeded(h, f) {
     }
     finishFastPath(h, f, api, served).catch(onFinishError);
   };
+  const runsScripts = scriptPlan.length > 0 || needsRootLifecycle || runsDependenciesScripts;
+  const npmReason = needsNpmApi ? whyNpmRunsScripts(h, f) : null;
+  if (needsNpmApi && npmReason === null) {
+    if (runsScripts) {
+      finishNatively(h, f, finishWithNpm).catch(onFinishError);
+    } else {
+      finishFastPath(h, f, null).catch(onFinishError);
+    }
+    return;
+  }
+  if (npmReason !== null) {
+    debugLog(`scripts: npm runs them (${npmReason})`);
+  }
   if (serveBeforeNpm) {
     serveWithoutNpm()
       .catch((err) => {

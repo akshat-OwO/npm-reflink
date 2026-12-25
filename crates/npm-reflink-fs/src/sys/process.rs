@@ -37,3 +37,26 @@ pub(crate) fn close_open_files_on_exec() {
 
 #[cfg(not(unix))]
 pub(crate) fn close_open_files_on_exec() {}
+
+#[cfg(unix)]
+pub(crate) fn adopt_socket(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::{
+        io,
+        os::fd::FromRawFd as _,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    static ADOPTED: AtomicBool = AtomicBool::new(false);
+
+    // SAFETY: `fcntl(F_GETFD)` takes integers and no pointers. It only reads a flag, and fails with
+    // `EBADF` when the descriptor is not open.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if ADOPTED.swap(true, Ordering::Relaxed) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    // SAFETY: `fd` is open, checked above. The process inherited it, so no Rust value owns it, and
+    // `ADOPTED` lets a process take a descriptor this way only once.
+    Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
+}

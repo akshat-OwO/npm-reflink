@@ -1,3 +1,51 @@
+function openNpmSession({ ExitHandler, Npm }) {
+  const exitHandler = new ExitHandler({ process });
+  const npm = new Npm();
+  exitHandler.setNpm(npm);
+  exitHandler.registerUncaughtHandlers();
+  return { exitHandler, npm };
+}
+
+async function exitThroughNpm({ getError, outputError }, session, err, buildsPublished) {
+  const { npm, exitHandler } = session;
+  if (npm.loaded) {
+    if (err) {
+      const errorInfo = getError(err, { npm });
+      Object.assign(err, errorInfo);
+      outputError(errorInfo);
+    }
+    npm.finish(err);
+  }
+  await buildsPublished;
+  exitHandler.exit(err);
+}
+
+async function settleInstalledTree(h, f, { where, flat, trashed, buildsRead }) {
+  const { fs, path, npmDir } = h;
+  const { result, added, plannedFunding, scriptPlan } = f;
+  if (trashed.locations.size === 0) {
+    if (scriptPlan.length > 0) {
+      const now = new Date();
+      try {
+        fs.utimesSync(path.join(where, 'node_modules', '.package-lock.json'), now, now);
+      } catch {
+      }
+    }
+    return { added, funding: plannedFunding };
+  }
+  await buildsRead;
+  const { locations, uncounted, bins } = trashed;
+  pruneTrashedOptionalDeps(fs, path, where, locations, bins, result.hiddenLockfileFormat);
+  const counted = [...locations].filter((location) => !uncounted.has(location)).length;
+  return {
+    added: Math.max(0, added - counted),
+    funding:
+      plannedFunding > 0
+        ? await countInstalledFunding(path, npmDir, where, flat, plannedFunding)
+        : plannedFunding,
+  };
+}
+
 async function finishFastPath(h, f, api, served = null) {
   const {
     parsed,
@@ -24,21 +72,18 @@ async function finishFastPath(h, f, api, served = null) {
     publishedTrees,
     scriptPlan,
     added,
-    plannedFunding,
     saveLockfile,
     lockfileWarnings,
     needsRootLifecycle,
     runsDependenciesScripts,
     writeSummary,
     reportableUnreviewed,
+    warnUnreviewed,
   } = f;
   if (api) {
-    const { ExitHandler, Npm, log, output, runScript, getError, outputError } = api;
-
-    const exitHandler = new ExitHandler({ process });
-    const npm = new Npm();
-    exitHandler.setNpm(npm);
-    exitHandler.registerUncaughtHandlers();
+    const { log, output, runScript } = api;
+    const session = openNpmSession(api);
+    const { npm } = session;
 
     let err;
     let handledByNpmLoad = false;
@@ -217,42 +262,16 @@ async function finishFastPath(h, f, api, served = null) {
 
       disarmInterrupt();
 
-      let effectiveAdded = added;
-      let funding = plannedFunding;
-      if (trashedLocations.size > 0) {
-        await buildsRead;
-        pruneTrashedOptionalDeps(
-          fs,
-          path,
-          where,
-          trashedLocations,
-          trashedBins,
-          result.hiddenLockfileFormat,
-        );
-        let trashedCounted = 0;
-        for (const loc of trashedLocations) {
-          if (!trashedUncountedLocations.has(loc)) {
-            trashedCounted += 1;
-          }
-        }
-        effectiveAdded = Math.max(0, effectiveAdded - trashedCounted);
-        if (funding > 0) {
-          funding = await countInstalledFunding(
-            path,
-            h.npmDir,
-            where,
-            npm.flatOptions,
-            funding,
-          );
-        }
-      } else if (scriptPlan.length > 0) {
-        const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
-        try {
-          const now = new Date();
-          fs.utimesSync(hiddenLockPath, now, now);
-        } catch {
-        }
-      }
+      const { added: effectiveAdded, funding } = await settleInstalledTree(h, f, {
+        where,
+        flat: npm.flatOptions,
+        trashed: {
+          locations: trashedLocations,
+          uncounted: trashedUncountedLocations,
+          bins: trashedBins,
+        },
+        buildsRead,
+      });
       saveLockfile(where);
       for (const args of lockfileWarnings(where)) {
         log.warn(...args);
@@ -300,23 +319,19 @@ async function finishFastPath(h, f, api, served = null) {
       disarmInterrupt();
       err = e;
       debugLog(`lifecycle script failed: ${err && err.message}`);
-      if (!handledByNpmLoad && npm.loaded) {
-        const errorInfo = getError(err, { npm });
-        Object.assign(err, errorInfo);
-        outputError(errorInfo);
+      if (handledByNpmLoad) {
+        session.exitHandler.exit(err);
+        return;
       }
     }
 
-    if (!handledByNpmLoad && npm.loaded) {
-      npm.finish(err);
-    }
-    await buildsPublished;
-    exitHandler.exit(err);
+    await exitThroughNpm(api, session, err, buildsPublished);
     return;
   }
 
   saveLockfile(cwd);
   writeSummary(cwd, added);
+  warnUnreviewed();
 
   process.exitCode = 0;
 }

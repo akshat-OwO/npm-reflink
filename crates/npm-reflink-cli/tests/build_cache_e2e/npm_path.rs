@@ -207,7 +207,7 @@ fn npm_path_saves_before_workspace_and_root_scripts() {
         err.contains("build hit node_modules/fixture-simple"),
         "{err}"
     );
-    assert!(!err.contains("hook npm load"), "{err}");
+    assert!(!err.contains("hook npm load:"), "{err}");
     assert_eq!(env.log_lines()[8..], ["workspace", "root"]);
     assert_eq!(built(), "built\nworkspace\n");
     env.parity(&vanilla, dir);

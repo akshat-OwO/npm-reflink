@@ -39,6 +39,15 @@ impl LifecycleEvent {
             _ => None,
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Preinstall => "preinstall",
+            Self::Prepare => "prepare",
+            Self::Install => "install",
+            Self::Postinstall => "postinstall",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

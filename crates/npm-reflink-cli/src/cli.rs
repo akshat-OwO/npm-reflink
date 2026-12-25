@@ -73,6 +73,14 @@ pub(crate) enum Command {
     )]
     Worker(WorkerArgs),
 
+    #[cfg(unix)]
+    #[command(
+        hide = true,
+        about = "Run an install's lifecycle scripts for the npm hook, which sends the job as JSON \
+                 on file descriptor 3 and answers there"
+    )]
+    RunScripts,
+
     #[command(
         hide = true,
         about = "Unpack the tarball arriving on stdin into the Package Store as it downloads, \

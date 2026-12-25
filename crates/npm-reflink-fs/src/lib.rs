@@ -42,6 +42,11 @@ pub fn run_in_background() {
     sys::process::lower_priority();
 }
 
+#[cfg(unix)]
+pub fn adopt_inherited_socket(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
+    sys::process::adopt_socket(fd)
+}
+
 pub fn keep_open_files_from_children() {
     sys::process::close_open_files_on_exec();
 }

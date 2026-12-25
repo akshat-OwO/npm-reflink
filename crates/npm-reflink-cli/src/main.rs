@@ -9,6 +9,8 @@ mod hook;
 mod plan;
 mod progress;
 mod publication;
+#[cfg(unix)]
+mod run_scripts;
 mod runtime_env;
 mod stdio;
 mod trash;
@@ -41,6 +43,8 @@ fn main() -> ExitCode {
         Some(Command::Hook(args)) => run_hook_cmd(args),
         Some(Command::RollbackPublication(args)) => publication::run_rollback_publication_cmd(args),
         Some(Command::RelinkBins(args)) => publication::run_relink_bins_cmd(&args),
+        #[cfg(unix)]
+        Some(Command::RunScripts) => run_scripts::run_scripts_cmd(),
         Some(Command::Worker(args)) => worker::run(worker::WorkerOptions {
             store_dir: args.store_dir,
             cacache_dir: args.cacache_dir,
@@ -73,6 +77,8 @@ fn command_counter_source(command: &Option<Command>) -> Option<&'static str> {
         Some(Command::Doctor(_)) => Some("doctor"),
         Some(Command::RollbackPublication(_)) => Some("rollback-publication"),
         Some(Command::RelinkBins(_)) => Some("relink-bins"),
+        #[cfg(unix)]
+        Some(Command::RunScripts) => Some("run-scripts"),
         Some(Command::Worker(_)) => Some("worker"),
         Some(Command::IngestStream(_)) => Some("ingest-stream"),
         Some(Command::ReapTrash(_)) => Some("reap-trash"),

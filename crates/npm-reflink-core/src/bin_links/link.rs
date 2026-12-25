@@ -157,6 +157,25 @@ pub fn relink_bins(
     Ok(relinked)
 }
 
+pub fn relink_replaced_bins(
+    cwd: &Path,
+    mut bins: Vec<PlannedBinLink>,
+    fixes_modes_of: Option<u32>,
+    umask: Umask,
+) -> Result<usize, BinLinksError> {
+    bins.retain(|bin| {
+        let target = bin.target_path(cwd);
+        fs::symlink_metadata(&target).is_ok()
+            && (!bin.is_in_place(cwd)
+                || fixes_modes_of.is_some_and(|major| needs_bin_fix(&target, major, umask)))
+    });
+    if bins.is_empty() {
+        return Ok(0);
+    }
+    fix_replaced_bins(cwd, &bins, umask)?;
+    relink_bins(cwd, &bins, umask)
+}
+
 pub fn fix_replaced_bins(
     cwd: &Path,
     bins: &[PlannedBinLink],
