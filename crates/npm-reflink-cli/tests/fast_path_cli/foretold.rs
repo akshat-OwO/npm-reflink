@@ -159,7 +159,7 @@ fn first_answer(tree: LeftOut, outdated_mark: Option<(&str, &str)>) -> Option<se
             &["install", "--no-audit"],
         )
     };
-    let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+    let result = run_fast_path(&opts, &Materializer::new().with_hardlinks(true)).unwrap();
     assert_eq!(result.status, FastPathStatus::Fallback);
     assert!(result.post_resolve, "{:?}", result.reason);
     let result = serde_json::to_value(&result).unwrap();
