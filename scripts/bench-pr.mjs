@@ -259,7 +259,16 @@ export function bootstrapMedianDiffCI(candidate, baseline, { samples = BOOTSTRAP
   };
 }
 
-export function classifyVerdict(comparison, aaComparison = null) {
+export function classifyVerdict(comparison, aaComparison = null, paths = null) {
+  if (paths) {
+    const { base, head } = paths;
+    if (base && head && base !== head) {
+      return `path mismatch (base=${base}, head=${head})`;
+    }
+    if (head && (head.startsWith('fallback') || head === 'unknown')) {
+      return `fallback (${head})`;
+    }
+  }
   if (!Number.isFinite(comparison.ciLowMs) || !Number.isFinite(comparison.ciHighMs)) {
     return 'inconclusive';
   }
@@ -276,11 +285,48 @@ export function classifyVerdict(comparison, aaComparison = null) {
   return 'no change';
 }
 
+export function parsePathStatus(stderr) {
+  let finalStatus = null;
+  let sawFallback = false;
+  let lastFallbackReason = null;
+  for (const line of String(stderr || '').split('\n')) {
+    const fpMatch =
+      /\[npm-reflink\] fast-path status=(\S+)(?:\s+reason=("(?:\\.|[^"])*"|\S+))?/.exec(line);
+    if (fpMatch) {
+      const status = fpMatch[1];
+      if (status === 'done' || status === 'noop') {
+        finalStatus = sawFallback ? `${status}-after-resolve` : status;
+      } else if (status === 'fallback') {
+        sawFallback = true;
+        let reason = fpMatch[2] || 'unknown';
+        if (reason.startsWith('"') && reason.endsWith('"')) {
+          try {
+            reason = JSON.parse(reason);
+          } catch {
+            reason = reason.slice(1, -1);
+          }
+        }
+        lastFallbackReason = reason.trim();
+      }
+      continue;
+    }
+    const hookFallback = /\[npm-reflink\] hook fallback:\s*(.+)/.exec(line);
+    if (hookFallback) {
+      sawFallback = true;
+      lastFallbackReason = hookFallback[1].trim();
+    }
+  }
+  if (finalStatus) return finalStatus;
+  if (sawFallback) return `fallback: ${lastFallbackReason || 'unknown'}`;
+  return 'unknown';
+}
+
 // --- Deterministic Counter Parsing & Diffing ----------------------------------------------------
 
 export function parseCounterLines(stderr) {
   const bySource = {};
   const totals = {};
+  let hasCounters = false;
   for (const line of String(stderr || '').split('\n')) {
     if (!line.startsWith(COUNTER_PREFIX)) continue;
     const raw = line.slice(COUNTER_PREFIX.length).trim();
@@ -291,6 +337,7 @@ export function parseCounterLines(stderr) {
       continue;
     }
     if (!parsed || typeof parsed !== 'object') continue;
+    hasCounters = true;
     const source = typeof parsed.source === 'string' ? parsed.source : 'unknown';
     const bucket = (bySource[source] ??= {});
     for (const [key, value] of Object.entries(parsed)) {
@@ -299,16 +346,33 @@ export function parseCounterLines(stderr) {
       totals[key] = (totals[key] ?? 0) + value;
     }
   }
-  return { bySource, totals };
+  return { hasCounters, bySource, totals };
 }
 
-export function diffCounters(baseTotals, headTotals) {
-  const keys = new Set([...Object.keys(baseTotals || {}), ...Object.keys(headTotals || {})]);
+function normalizeCounterInput(input) {
+  if (!input || typeof input !== 'object') {
+    return { hasCounters: false, totals: {} };
+  }
+  if (typeof input.hasCounters === 'boolean' && input.totals && typeof input.totals === 'object') {
+    return { hasCounters: input.hasCounters, totals: input.totals };
+  }
+  const keys = Object.keys(input);
+  return { hasCounters: keys.length > 0, totals: input };
+}
+
+export function diffCounters(baseInput, headInput) {
+  const baseSide = normalizeCounterInput(baseInput);
+  const headSide = normalizeCounterInput(headInput);
+  if (!baseSide.hasCounters && !headSide.hasCounters) {
+    return [];
+  }
+  const keys = new Set([...Object.keys(baseSide.totals), ...Object.keys(headSide.totals)]);
   const rows = [];
   for (const key of [...keys].sort()) {
-    const base = baseTotals?.[key] ?? 0;
-    const head = headTotals?.[key] ?? 0;
-    rows.push({ key, base, head, delta: head - base });
+    const base = baseSide.hasCounters ? (baseSide.totals[key] ?? 0) : null;
+    const head = headSide.hasCounters ? (headSide.totals[key] ?? 0) : null;
+    const delta = base !== null && head !== null ? head - base : null;
+    rows.push({ key, base, head, delta });
   }
   return rows;
 }
@@ -551,7 +615,19 @@ function resolveBinInfo(label, binPath, sha) {
   };
 }
 
-function makeIsolatedEnv({ pathVar, home, tmp, cache, store, npmrc, registryUrl, hookPath, extraEnv = {}, counters = false }) {
+function makeIsolatedEnv({
+  pathVar,
+  home,
+  tmp,
+  cache,
+  store,
+  npmrc,
+  registryUrl,
+  hookPath,
+  extraEnv = {},
+  counters = false,
+  debug = false,
+}) {
   const env = {
     PATH: pathVar,
     HOME: home,
@@ -573,6 +649,9 @@ function makeIsolatedEnv({ pathVar, home, tmp, cache, store, npmrc, registryUrl,
   }
   if (counters) {
     env.NPM_REFLINK_COUNTERS = '1';
+  }
+  if (debug) {
+    env.NPM_REFLINK_DEBUG = '1';
   }
   return env;
 }
@@ -686,20 +765,32 @@ export function formatMarkdownReport(report) {
   lines.push('');
   const hasRelease = Boolean(report.builds.release);
   const hasAA = Boolean(report.config.aaControl);
-  const headers = ['Profile', 'Base (ms)', 'Head (ms)', 'Head vs Base (95% CI)'];
+  const hasPaths = report.profiles.some((p) => p.arms?.base?.pathStatus || p.arms?.head?.pathStatus);
+  const headers = ['Profile'];
+  if (hasPaths) headers.push('Path');
+  headers.push('Base (ms)', 'Head (ms)', 'Head vs Base (95% CI)');
   if (hasAA) headers.push('A/A control (95% CI)');
   if (hasRelease) headers.push('Head vs Release (95% CI)');
   headers.push('Verdict');
   lines.push(`| ${headers.join(' | ')} |`);
-  lines.push(`| ${headers.map((_, idx) => (idx === 0 || idx === headers.length - 1 ? '---' : '---:')).join(' | ')} |`);
+  lines.push(
+    `| ${headers
+      .map((h) => (h === 'Profile' || h === 'Path' || h === 'Verdict' ? '---' : '---:'))
+      .join(' | ')} |`,
+  );
 
   for (const profile of report.profiles) {
-    const row = [
-      `\`${profile.name}\``,
+    const row = [`\`${profile.name}\``];
+    if (hasPaths) {
+      const basePath = profile.arms?.base?.pathStatus || 'unknown';
+      const headPath = profile.arms?.head?.pathStatus || 'unknown';
+      row.push(basePath === headPath ? `\`${headPath}\`` : `\`base=${basePath}, head=${headPath}\``);
+    }
+    row.push(
       fmtMs(profile.arms.base.summary.median),
       fmtMs(profile.arms.head.summary.median),
       fmtDelta(profile.comparisons.headVsBase),
-    ];
+    );
     if (hasAA) row.push(fmtDelta(profile.comparisons.aaControl));
     if (hasRelease) row.push(fmtDelta(profile.comparisons.headVsRelease));
     row.push(profile.verdict);
@@ -713,17 +804,35 @@ export function formatMarkdownReport(report) {
     for (const profile of report.profiles) {
       lines.push(`#### \`${profile.name}\``);
       lines.push('');
-      const rows = (profile.counterDiff || []).filter((r) => r.base !== 0 || r.head !== 0);
+      const rows = (profile.counterDiff || []).filter(
+        (r) => (r.base ?? 0) !== 0 || (r.head ?? 0) !== 0,
+      );
       if (rows.length === 0) {
-        lines.push('_No counters emitted (binary may not support `NPM_REFLINK_COUNTERS=1`)._');
+        lines.push('_No counters emitted (neither binary supports `NPM_REFLINK_COUNTERS=1`)._');
         lines.push('');
         continue;
+      }
+      const baseMissing = profile.counters?.base?.hasCounters === false || rows.every((r) => r.base === null);
+      const headMissing = profile.counters?.head?.hasCounters === false || rows.every((r) => r.head === null);
+      if (baseMissing) {
+        lines.push('_Base binary did not emit counters; base counts and deltas are `n/a`._');
+        lines.push('');
+      } else if (headMissing) {
+        lines.push('_Head binary did not emit counters; head counts and deltas are `n/a`._');
+        lines.push('');
       }
       lines.push('| Counter | Base | Head | Delta |');
       lines.push('| --- | ---: | ---: | ---: |');
       for (const r of rows) {
-        const deltaStr = r.delta === 0 ? '0' : `${r.delta > 0 ? '+' : ''}${r.delta}`;
-        lines.push(`| \`${r.key}\` | ${r.base} | ${r.head} | ${deltaStr} |`);
+        const baseStr = r.base === null ? 'n/a' : String(r.base);
+        const headStr = r.head === null ? 'n/a' : String(r.head);
+        const deltaStr =
+          r.delta === null
+            ? 'n/a'
+            : r.delta === 0
+              ? '0'
+              : `${r.delta > 0 ? '+' : ''}${r.delta}`;
+        lines.push(`| \`${r.key}\` | ${baseStr} | ${headStr} | ${deltaStr} |`);
       }
       lines.push('');
     }
@@ -782,6 +891,9 @@ export async function runBench(opts) {
       registry.serve({ packages: fixture.packages, publicTarballs: false });
 
       const profileDir = path.join(workDir, `profile-${profileName}`);
+      // Clear any previous run's template/lockfile/stores when reusing --work-dir so stale
+      // loopback registry URLs from an earlier port never survive across runs.
+      makeWritableAndRemove(profileDir);
       fs.mkdirSync(profileDir, { recursive: true });
 
       // Generate canonical package-lock.json once with plain npm (unless profile is lockfile-free).
@@ -914,6 +1026,44 @@ export async function runBench(opts) {
         }
       }
 
+      // Separate untimed diagnostic pass (verifies each arm took the expected Fast-Path).
+      for (const spec of armSpecs) {
+        if (spec.id === 'base-aa') continue;
+        const arm = arms[spec.id];
+        arm.resetProject();
+        let trialHome = arm.home;
+        let trialHook = arm.hookPath;
+        if (fixture.freshHomeEachTrial) {
+          trialHome = path.join(arm.armDir, 'home-diag');
+          makeWritableAndRemove(trialHome);
+          fs.mkdirSync(trialHome, { recursive: true });
+          trialHook = prepareHookForArm(arm.spec.build.bin, trialHome, pathVar);
+        }
+        const { stderr } = await runNpm({
+          npmExe,
+          args: fixture.command,
+          cwd: arm.proj,
+          env: makeIsolatedEnv({
+            pathVar,
+            home: trialHome,
+            tmp: tmpDir,
+            cache: arm.cache,
+            store: arm.store,
+            npmrc,
+            registryUrl: registry.url,
+            hookPath: trialHook,
+            extraEnv: fixture.env,
+            counters: false,
+            debug: true,
+          }),
+          label: `${profileName}:${spec.id}:diag`,
+        });
+        arm.pathStatus = parsePathStatus(stderr);
+        if (fixture.freshHomeEachTrial) {
+          makeWritableAndRemove(trialHome);
+        }
+      }
+
       // Separate deterministic counter pass (never mixed into timed rounds).
       const counters = {};
       if (opts.counters) {
@@ -972,6 +1122,7 @@ export async function runBench(opts) {
         armsReport[id] = {
           timesMs: arm.timesMs,
           summary: summarize(arm.timesMs),
+          ...(arm.pathStatus ? { pathStatus: arm.pathStatus } : {}),
         };
       }
 
@@ -984,11 +1135,14 @@ export async function runBench(opts) {
           ...(aaControl ? { aaControl } : {}),
           ...(headVsRelease ? { headVsRelease } : {}),
         },
-        verdict: classifyVerdict(headVsBase, aaControl),
+        verdict: classifyVerdict(headVsBase, aaControl, {
+          base: arms.base.pathStatus,
+          head: arms.head.pathStatus,
+        }),
         ...(opts.counters
           ? {
               counters,
-              counterDiff: diffCounters(counters.base?.totals, counters.head?.totals),
+              counterDiff: diffCounters(counters.base, counters.head),
             }
           : {}),
       });

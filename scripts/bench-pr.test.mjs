@@ -14,6 +14,7 @@ import {
   median,
   parseArgs,
   parseCounterLines,
+  parsePathStatus,
   quantile,
   runBench,
   summarize,
@@ -186,9 +187,44 @@ test('stats and paired bootstrap CI detect clear shifts and no-change baselines'
 
   const noisyAA = { deltaMs: 2, ciLowMs: -20, ciHighMs: 20 };
   assert.equal(classifyVerdict(slowCi, noisyAA), 'within A/A noise');
+  assert.equal(
+    classifyVerdict(flatCi, null, { base: 'done', head: 'fallback: cache-miss' }),
+    'path mismatch (base=done, head=fallback: cache-miss)',
+  );
+  assert.equal(
+    classifyVerdict(flatCi, null, { base: 'fallback: cache-miss', head: 'fallback: cache-miss' }),
+    'fallback (fallback: cache-miss)',
+  );
 });
 
-test('parseCounterLines aggregates multiple sources and diffCounters computes signed deltas', () => {
+test('parsePathStatus distinguishes fast-path, post-resolve, and fallback', () => {
+  assert.equal(
+    parsePathStatus('[npm-reflink] fast-path status=done plan=0.40ms total=12.00ms\n'),
+    'done',
+  );
+  assert.equal(
+    parsePathStatus('[npm-reflink] fast-path status=noop plan=0.20ms total=5.00ms\n'),
+    'noop',
+  );
+  assert.equal(
+    parsePathStatus(
+      '[npm-reflink] fast-path status=fallback reason="missing lockfile" plan=0.10ms total=1.00ms\n' +
+        '[npm-reflink] fast-path status=done plan=0.30ms total=25.00ms\n',
+    ),
+    'done-after-resolve',
+  );
+  assert.equal(
+    parsePathStatus('[npm-reflink] fast-path status=fallback reason="cache-miss" plan=0.10ms\n'),
+    'fallback: cache-miss',
+  );
+  assert.equal(
+    parsePathStatus('[npm-reflink] hook fallback: cache-miss\n'),
+    'fallback: cache-miss',
+  );
+  assert.equal(parsePathStatus('unrelated stderr\n'), 'unknown');
+});
+
+test('parseCounterLines and diffCounters preserve missing measurements vs measured zeros', () => {
   const stderr = [
     'npm warn something unrelated',
     '[npm-reflink] counters {"source":"fast-path","fs_lstat":10,"fs_stat":5,"pkg_hardlink":3,"spawn_reap_trash":1}',
@@ -198,6 +234,7 @@ test('parseCounterLines aggregates multiple sources and diffCounters computes si
   ].join('\n');
 
   const parsed = parseCounterLines(stderr);
+  assert.equal(parsed.hasCounters, true);
   assert.equal(parsed.bySource['fast-path'].fs_lstat, 10);
   assert.equal(parsed.bySource.worker.fs_lstat, 2);
   assert.equal(parsed.bySource.hook.hook_bundle_bytes, 120000);
@@ -208,16 +245,24 @@ test('parseCounterLines aggregates multiple sources and diffCounters computes si
   assert.equal(parsed.totals.spawn_reap_trash, 2);
   assert.equal(parsed.totals.spawn_fast_path, 1);
 
-  const diff = diffCounters(
-    { fs_lstat: 12, fs_stat: 5, pkg_hardlink: 3 },
-    { fs_lstat: 8, fs_stat: 5, pkg_clonefile: 3 },
+  const emptyBase = parseCounterLines('plain stderr without counters\n');
+  assert.equal(emptyBase.hasCounters, false);
+  const oneSided = diffCounters(emptyBase, parsed);
+  const hardlinkRow = oneSided.find((r) => r.key === 'pkg_hardlink');
+  assert.deepEqual(hardlinkRow, { key: 'pkg_hardlink', base: null, head: 3, delta: null });
+
+  const bothMeasured = diffCounters(
+    { hasCounters: true, totals: { fs_lstat: 12, fs_stat: 5, pkg_hardlink: 3, pkg_clonefile: 0 } },
+    { hasCounters: true, totals: { fs_lstat: 8, fs_stat: 5, pkg_hardlink: 0, pkg_clonefile: 3 } },
   );
-  assert.deepEqual(diff, [
+  assert.deepEqual(bothMeasured, [
     { key: 'fs_lstat', base: 12, head: 8, delta: -4 },
     { key: 'fs_stat', base: 5, head: 5, delta: 0 },
     { key: 'pkg_clonefile', base: 0, head: 3, delta: 3 },
     { key: 'pkg_hardlink', base: 3, head: 0, delta: -3 },
   ]);
+
+  assert.deepEqual(diffCounters(emptyBase, emptyBase), []);
 });
 
 test('formatMarkdownReport stamps SHAs, binary digests, metadata, and counter diff tables', () => {
@@ -243,8 +288,8 @@ test('formatMarkdownReport stamps SHAs, binary digests, metadata, and counter di
       {
         name: 'small-first',
         arms: {
-          base: { summary: { median: 50.0 } },
-          head: { summary: { median: 48.0 } },
+          base: { summary: { median: 50.0 }, pathStatus: 'done' },
+          head: { summary: { median: 48.0 }, pathStatus: 'done' },
         },
         comparisons: {
           headVsBase: { deltaMs: -2.0, deltaPct: -4.0, ciLowMs: -3.5, ciHighMs: -0.5 },
@@ -252,10 +297,32 @@ test('formatMarkdownReport stamps SHAs, binary digests, metadata, and counter di
           headVsRelease: { deltaMs: -5.0, deltaPct: -9.4, ciLowMs: -7.0, ciHighMs: -3.0 },
         },
         verdict: 'faster',
+        counters: {
+          base: { hasCounters: true },
+          head: { hasCounters: true },
+        },
         counterDiff: [
           { key: 'fs_lstat', base: 40, head: 30, delta: -10 },
           { key: 'zero_metric', base: 0, head: 0, delta: 0 },
         ],
+      },
+      {
+        name: 'private-files',
+        arms: {
+          base: { summary: { median: 40.0 }, pathStatus: 'done' },
+          head: { summary: { median: 40.1 }, pathStatus: 'done' },
+        },
+        comparisons: {
+          headVsBase: { deltaMs: 0.1, deltaPct: 0.2, ciLowMs: -1.0, ciHighMs: 1.0 },
+          aaControl: { deltaMs: 0.0, deltaPct: 0.0, ciLowMs: -0.8, ciHighMs: 0.8 },
+          headVsRelease: { deltaMs: 0.1, deltaPct: 0.2, ciLowMs: -1.0, ciHighMs: 1.0 },
+        },
+        verdict: 'no change',
+        counters: {
+          base: { hasCounters: false },
+          head: { hasCounters: true },
+        },
+        counterDiff: [{ key: 'pkg_hardlink', base: null, head: 12, delta: null }],
       },
     ],
   });
@@ -267,9 +334,11 @@ test('formatMarkdownReport stamps SHAs, binary digests, metadata, and counter di
   assert.match(md, /darwin\/arm64, fs=`apfs`/);
   assert.match(md, /Node v24\.0\.0, npm 11\.0\.0/);
   assert.match(md, /1\.10 1\.20 1\.30/);
-  assert.match(md, /\| `small-first` \| 50\.0 \| 48\.0 \|/);
+  assert.match(md, /\| `small-first` \| `done` \| 50\.0 \| 48\.0 \|/);
   assert.match(md, /\| `fs_lstat` \| 40 \| 30 \| -10 \|/);
   assert.doesNotMatch(md, /zero_metric/);
+  assert.match(md, /Base binary did not emit counters/);
+  assert.match(md, /\| `pkg_hardlink` \| n\/a \| 12 \| n\/a \|/);
 });
 
 function findLocalBinary() {
@@ -307,7 +376,7 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
       aaControl: true,
       counters: true,
       jsonOut,
-      workDir: path.join(tmp, 'work'),
+      workDir: null,
       keepWorkDir: false,
       seed: 123,
     });
@@ -318,6 +387,8 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
     assert.equal(profile.arms.base.timesMs.length, 2);
     assert.equal(profile.arms.head.timesMs.length, 2);
     assert.equal(profile.arms['base-aa'].timesMs.length, 2);
+    assert.equal(profile.arms.base.pathStatus, 'done');
+    assert.equal(profile.arms.head.pathStatus, 'done');
     assert.ok(Number.isFinite(profile.arms.head.summary.median));
     assert.ok(Number.isFinite(profile.comparisons.headVsBase.ciLowMs));
     assert.ok(Number.isFinite(profile.comparisons.aaControl.ciHighMs));
