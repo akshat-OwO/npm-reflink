@@ -17,11 +17,12 @@ The user's real `~/.npm-reflink`, `~/.npmrc`, npm cache, and shell profiles stay
 
 ```bash
 V=.agents/skills/verify-npm-reflink/scripts/verify.sh
-$V launch                                  # macOS host, npm on PATH
+$V launch                                  # macOS host, release binary (default), npm on PATH
+$V launch --profile e2e                    # fast functional build (target/e2e/npm-reflink, skips LTO)
 $V launch --npm-bin "$(scripts/e2e/install-npm.sh 10 /tmp/npm-reflink-npm-10)"   # a specific npm
 ```
 
-Ready is the last stdout line, `READY run=<dir> evidence=<dir> hook=<path> bin=<path> npm=<version> fs=<type>`. Keep `run=` as `$RUN`. Every driven command runs under umask `022` (`--umask` overrides it; npm and Materialization both apply it, so trees match under any umask). `launch` builds `cargo build --release -p npm-reflink-cli`, writes the hook into the isolated HOME (`npm-reflink hook path`), and records `launch.txt` in the evidence directory (default `.verify/<os>-<fs>/`). `--run-dir` must sit on the filesystem under test, since Materialization picks clonefile, reflink, or hardlink from the filesystem shared by the store and the project.
+Ready is the last stdout line, `READY run=<dir> evidence=<dir> hook=<path> bin=<path> npm=<version> fs=<type>`. Keep `run=` as `$RUN`. Every driven command runs under umask `022` (`--umask` overrides it; npm and Materialization both apply it, so trees match under any umask). `launch` defaults to `--profile release` (`cargo build --release -p npm-reflink-cli`) for timing and release-parity evidence; pass `--profile e2e` (`cargo build --profile e2e -p npm-reflink-cli`, `lto = false`, `debug = 0`) for fast local functional runs without LTO rebuilds. It writes the hook into the isolated HOME (`npm-reflink hook path`), and records `launch.txt` in the evidence directory (default `.verify/<os>-<fs>/`). `--run-dir` must sit on the filesystem under test, since Materialization picks clonefile, reflink, or hardlink from the filesystem shared by the store and the project. If `scripts/verify-pr.sh --npm ...` already provisioned npm prefixes, you can point `--npm-bin` at `${NPM_REFLINK_NPM_CACHE:-$HOME/.cache/npm-reflink-dev/npm}/npm-<spec>/bin` instead of downloading a fresh prefix.
 
 ## 2. Doctor
 
@@ -88,7 +89,7 @@ $V lima-down                                        # deletes the VM and disks o
                                                     # (also after a failed lima-up, which then refuses to retry until you run it)
 ```
 
-`cleanup` makes the read-only Store Entries writable and deletes only a directory that `launch` marked. Afterwards confirm `.verify/` still holds the evidence, `limactl list` shows no instance this run started, and no `npm`/`node` processes from the run remain. Run cleanup after a failed attempt too.
+`cleanup` delegates to `scripts/clean-scratch.sh` to delete only a directory that `launch` marked, restoring write bits on read-only Store Entry directories without mutating hardlinked file modes or following symlinks. Use `scripts/clean-scratch.sh <path>...` directly for any other scratch directories (such as custom `install-npm.sh` prefixes or parity work dirs). Afterwards confirm `.verify/` still holds the evidence, `limactl list` shows no instance this run started, and no `npm`/`node` processes from the run remain. Run cleanup after a failed attempt too.
 
 ## Known parity differences
 

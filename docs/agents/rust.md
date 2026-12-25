@@ -8,6 +8,7 @@ Adapted from production Rust CLI architecture patterns (including `vercel/turbor
 - **Keep core logic in library crates:** Separate lockfile parsing, store management, and filesystem materialization into pure library crates that unit-test without spawning the CLI or `node`. Keep binary / N-API entrypoints thin.
 - **Pure-Rust TLS:** Default to `rustls` (never `native-tls` / OpenSSL) for any HTTP client so cross-compilation and static builds stay portable.
 - **Release profile:** Use `lto = "thin"`, `codegen-units = 1`, and `strip = true` for fast execution with small binary size.
+- **E2E build profile (`[profile.e2e]`):** Inherits `release` with `lto = false`, `codegen-units = 16`, `debug = 0`, and `strip = false` (`target/e2e/npm-reflink`). Use `--profile e2e` for fast local functional and parity checks without paying thin-LTO link time or bloating per-worktree `target/`; keep `--release` for benchmarks and release-parity timing evidence.
 
 ## Lint & Formatting Baseline
 
@@ -87,4 +88,16 @@ The linter prints `path:line: [L3 no-comments] message`, sorted by path and line
 
 - **Pre-allocate on hot paths:** Use `with_capacity` for lockfile package maps, path collections, and buffers; avoid redundant clones inside `rayon` parallel iterators.
 - **Measure before optimizing:** Verify optimizations against real lockfiles (`microsoft/TypeScript`, `WordPress/gutenberg`) and track parse, plan, materialize, bin-link, and hidden-lockfile timings separately.
-- **Focused verification:** Run targeted tests (`cargo test -p <crate>`) while iterating; lint only the files you touched with `cargo repo-lint <path>`. Run the full gate (`cargo +nightly-2026-11-20 fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo repo-lint`, `cargo test --workspace`) before completion.
+- **Focused verification:** Run targeted tests (`cargo test -p <crate>`) while iterating; lint only the files you touched with `cargo repo-lint <path>`. Run `scripts/verify-pr.sh` before pushing (which runs the full gate: `cargo +nightly-2026-11-20 fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo repo-lint`, and workspace tests under a symlinked `TMPDIR`).
+
+## Shared Build Cache (`sccache`) & Worktree Disk Budget
+
+- **Optional `sccache` across concurrent worktrees:** Every git worktree has its own `target/` directory. On hosts with `sccache` installed, opt in via environment variables so concurrent agent worktrees share compiled crates without changing committed Cargo config (machines without `sccache` stay unaffected):
+
+  ```bash
+  export RUSTC_WRAPPER=sccache
+  export SCCACHE_CACHE_SIZE="20G"   # adjust to available disk
+  ```
+
+  Do not hardcode `rustc-wrapper = "sccache"` in `.cargo/config.toml`. `scripts/verify-pr.sh` and `cargo` inherit `RUSTC_WRAPPER` automatically. Inspect hit rates with `sccache --show-stats`. Prefer `[profile.e2e]` (`lto = false`, `debug = 0`) over `--release` for functional verification: it skips LTO rebuilds, maximizes `sccache` reuse, and keeps per-worktree `target/` much smaller.
+- **Worktree disk-budget hygiene:** Uncleaned `target/` directories (debug tests + release/e2e binaries + `target/node-compile-cache`) plus scratch stores easily grow to several GB per worktree and can pile up to 16–56 GB across concurrent agent worktrees. Before handback, check `du -sh target`, remove stale scratch trees with `scripts/clean-scratch.sh <path>...` (safe for read-only `0555`/`0444` hardlink trees), run `cargo clean` unless another task in the same worktree still needs `target/`, and report the space freed.
