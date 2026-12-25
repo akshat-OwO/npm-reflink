@@ -9,55 +9,59 @@ pub(super) struct Published {
     pub(super) bundled: &'static [(&'static str, &'static str)],
 }
 
+pub(super) type Routes = BTreeMap<String, Vec<u8>>;
+
 pub(super) fn start_registry(published: &[Published]) -> LocalTarballRegistry {
-    LocalTarballRegistry::start_with(|base| {
-        let mut routes = BTreeMap::new();
-        routes.insert(
-            "/-/npm/v1/security/advisories/bulk".to_owned(),
-            b"{}".to_vec(),
-        );
-        let mut packuments: BTreeMap<&str, Value> = BTreeMap::new();
-        for package in published {
-            let (name, version) = (package.name, package.version);
-            let mut files = vec![("package.json".to_owned(), manifest_bytes(package))];
-            for (inner, inner_version) in package.bundled {
-                let inner = published
-                    .iter()
-                    .find(|p| p.name == *inner && p.version == *inner_version)
-                    .unwrap();
-                files.push((
-                    format!("node_modules/{}/package.json", inner.name),
-                    manifest_bytes(inner),
-                ));
-            }
-            if let Some(shrinkwrap) = package.fields.get(SHRINKWRAP) {
-                let shrinkwrap = serde_json::to_vec_pretty(shrinkwrap).unwrap();
-                files.push(("npm-shrinkwrap.json".to_owned(), shrinkwrap));
-            }
-            let files: Vec<(&str, &[u8], u32)> = files
+    LocalTarballRegistry::start_with(|base| routes_of(base, published))
+}
+
+pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/-/npm/v1/security/advisories/bulk".to_owned(),
+        b"{}".to_vec(),
+    );
+    let mut packuments: BTreeMap<&str, Value> = BTreeMap::new();
+    for package in published {
+        let (name, version) = (package.name, package.version);
+        let mut files = vec![("package.json".to_owned(), manifest_bytes(package))];
+        for (inner, inner_version) in package.bundled {
+            let inner = published
                 .iter()
-                .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), 0o644))
-                .collect();
-            let (tgz, integrity) = build_tgz(&files);
-            let tarball = format!("/{name}/-/{name}-{version}.tgz");
-            let mut meta = manifest(package);
-            meta["_hasShrinkwrap"] = json!(package.fields.get(SHRINKWRAP).is_some());
-            meta["dist"] = json!({
-                "tarball": format!("{base}{tarball}"),
-                "integrity": integrity.to_sri(),
-            });
-            routes.insert(tarball, tgz);
-            let packument = packuments
-                .entry(name)
-                .or_insert_with(|| json!({ "name": name, "versions": {} }));
-            packument["dist-tags"] = json!({ "latest": version });
-            packument["versions"][version] = meta;
+                .find(|p| p.name == *inner && p.version == *inner_version)
+                .unwrap();
+            files.push((
+                format!("node_modules/{}/package.json", inner.name),
+                manifest_bytes(inner),
+            ));
         }
-        for (name, packument) in packuments {
-            routes.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());
+        if let Some(shrinkwrap) = package.fields.get(SHRINKWRAP) {
+            let shrinkwrap = serde_json::to_vec_pretty(shrinkwrap).unwrap();
+            files.push(("npm-shrinkwrap.json".to_owned(), shrinkwrap));
         }
-        routes
-    })
+        let files: Vec<(&str, &[u8], u32)> = files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice(), 0o644))
+            .collect();
+        let (tgz, integrity) = build_tgz(&files);
+        let tarball = format!("/{name}/-/{name}-{version}.tgz");
+        let mut meta = manifest(package);
+        meta["_hasShrinkwrap"] = json!(package.fields.get(SHRINKWRAP).is_some());
+        meta["dist"] = json!({
+            "tarball": format!("{base}{tarball}"),
+            "integrity": integrity.to_sri(),
+        });
+        routes.insert(tarball, tgz);
+        let packument = packuments
+            .entry(name)
+            .or_insert_with(|| json!({ "name": name, "versions": {} }));
+        packument["dist-tags"] = json!({ "latest": version });
+        packument["versions"][version] = meta;
+    }
+    for (name, packument) in packuments {
+        routes.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());
+    }
+    routes
 }
 
 fn manifest(package: &Published) -> Value {

@@ -547,7 +547,7 @@ fn lockfile_without_contents_of(package: &str, lockfile: &[u8], case: &str) -> V
     serde_json::to_vec_pretty(&lockfile).unwrap()
 }
 
-fn assert_saves_match(case: &str, vanilla: &Path, hooked: &Path) {
+pub(super) fn assert_saves_match(case: &str, vanilla: &Path, hooked: &Path) {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&hooked.join("node_modules")),
