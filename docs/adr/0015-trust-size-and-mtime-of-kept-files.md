@@ -9,11 +9,14 @@ A kept file with the size and the exact mtime of the Store Entry's file counts a
 - **Known and accepted.** An edit that keeps the size and puts the old mtime back, as `touch -r` or `cp -p` can, goes unnoticed. The Build Cache then restores a build made with the unedited file. The user decided this on 2026-12-24. "A miss beats a wrong hit" stays the rule for everything else in the key.
 - **An mtime on a whole second proves nothing.** Archives and container images cut mtimes to seconds or set all of them to one date, and an edited file then has the same mtime as the store's. Such a file is read.
 - **Paths, symlink targets and execute bits** are compared either way.
+- **The Entry Record stands in for the Store Entry.** A filed record ([ADR 0012](0012-check-store-entries-against-a-record.md)) already lists each path of the entry with its type, size, mode and mtime. So the kept folder is compared with the record first, and the entry isn't listed. Only a full match counts. On any difference, for a package that came inside another one's tarball, and without a readable record, the kept package is compared with the Store Entry itself as described here. The record says what was unpacked: a kept package that matches it counts as unedited even if its Store Entry was damaged since.
 - **A differing mtime isn't an edit.** It only means that the file is read. That covers files npm unpacked itself, files the hook copied and Store Entries that were repaired.
 
 ## Why
 
 One package with a saved build was added to 80 kept packages with 4,000 private files. On a machine with 16 cores and Btrfs, the check took 58 ms. The threads together spent 687 ms on reading files and 84 ms on listing folders and `stat`. With hardlinks, where nothing is read, the check took 15 ms.
+
+Once the mtimes matched, listing folders and `stat` was all that was left, half of it for the Store Entries. With the records in their place, the check went from 12 to 4 ms with private files and from 17 to 5 ms with hardlinks on that machine. Reading and decoding the 80 records took 4 ms, summed over the threads.
 
 macOS clones a package with one `clonefile`, which keeps the mtimes, so nearly all of its files are covered.
 
