@@ -14,6 +14,8 @@ pub(super) use linux::{boot_id, created_at, filesystem_kind, snapshot_id, sync_f
 pub(super) use macos::{
     boot_id, created_at, filesystem_kind, snapshot_id, sync_filesystem_of, verify_no_directory_acl,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{is_apfs, read_attributes_in_bulk};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) use other::{boot_id, created_at, filesystem_kind, snapshot_id, sync_filesystem_of};
 #[cfg(unix)]

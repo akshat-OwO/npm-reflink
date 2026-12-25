@@ -48,6 +48,10 @@ fn check_dependency_unchanged(
         };
     };
     let published = entry.path().join(&dependency.bundle_path);
+    #[cfg(target_os = "macos")]
+    if bulk::is_surely_unchanged(&published, Path::new(""), dependency) {
+        return Ok(());
+    }
     check_folder(&published, Path::new(""), dependency)
 }
 
