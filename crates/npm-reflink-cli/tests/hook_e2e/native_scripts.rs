@@ -390,6 +390,8 @@ fn a_root_script_that_breaks_package_json_fails_as_under_npm() {
     assert_ne!(hooked.code, Some(0));
 }
 
+type FallbackCase<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+
 #[test]
 fn npm_runs_the_scripts_when_the_native_runner_does_not_cover_the_install() {
     let test = "npm_runs_the_scripts_when_the_native_runner_does_not_cover_the_install";
@@ -403,7 +405,7 @@ fn npm_runs_the_scripts_when_the_native_runner_does_not_cover_the_install() {
         )],
         json!({ "scripts": { "postinstall": "node see.js" } }),
     );
-    let mut cases: Vec<(&[&str], &[(&str, &str)], &str)> = vec![
+    let mut cases: Vec<FallbackCase> = vec![
         (&["--timing"], &[], "timing"),
         (&["--loglevel=verbose"], &[], "loglevel verbose"),
         (&["--loglevel=info"], &[], "loglevel info"),

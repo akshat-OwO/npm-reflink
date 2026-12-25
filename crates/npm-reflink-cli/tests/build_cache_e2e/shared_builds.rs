@@ -314,7 +314,7 @@ fn fast_path_runs_the_scripts_of_missed_builds_without_npm() {
         assert_ok(&out, "hooked npm ci without allowScripts");
         assert_fast_path(&out, "hooked npm ci without allowScripts");
         let err = stderr_str(&out);
-        assert!(err.contains("hook npm load skipped"), "{err}");
+        assert!(!err.contains("hook npm load:"), "{err}");
         let warnings = |out: &Output| -> Vec<String> {
             stderr_str(out)
                 .lines()

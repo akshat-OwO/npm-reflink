@@ -177,6 +177,26 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 
 What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notices` with the project. The next install that opens the store takes the notices and prints them. Both files hold one JSON object per line.
 
+## `run-scripts`
+
+`npm-reflink run-scripts` is a one-shot command that runs an install's lifecycle scripts ([ADR 0018](adr/0018-run-lifecycle-scripts-without-npm.md)). stdin, stdout and stderr are npm's own, because scripts may inherit them. The hook and the command talk over file descriptor 3, a two-way socket that no script inherits, in JSON lines.
+
+- The hook's first line is the job: `LifecycleJob` in `crates/npm-reflink-core/src/lifecycle/mod.rs`. The command inherits the environment npm's config left behind, and derives each script's from it.
+- The command sends one line per event. After those marked "waits", it goes on when the hook answers with an empty line.
+- `done` or `failed` is the last line. The hook goes back to npm's lifecycle code only if the command ended without sending anything, because then no script has run.
+
+| `event` | Meaning |
+| --- | --- |
+| `started`, `finished`, `skipped` | A dependency script, by its index in the job's `scripts`. |
+| `optional-failed` | A script of an optional package failed. The hook removes the package. |
+| `banner` (waits) | Print npm's banner of a script that inherits npm's stdio. |
+| `running`, `exited` | Such a script runs as `pid`. The hook passes `SIGINT` and `SIGTERM` on to it, as npm does. |
+| `ended-by-signal` (waits) | A signal ended such a script. The hook sends the same one to itself, as npm does. |
+| `save-builds` (waits) | The dependency scripts are done and nothing has touched their packages yet. The Build Cache copies them now. |
+| `plan-finished` (waits if project scripts follow) | Save the lockfiles, before the project's own scripts. |
+| `dependencies-events`, `dependencies-event` | The root project's `dependencies` scripts that will run, and the one that starts. |
+| `failed` | With `script` (what npm reports about a failed script), `unreadableManifest` or `message`. The hook rolls back unless the plan had finished, then lets npm report the error. |
+
 ## Fast-Path session lines
 
 `npm-reflink fast-path` exchanges JSON lines with the hook too. Its `--help` describes each flag. These rules are not in the help:
