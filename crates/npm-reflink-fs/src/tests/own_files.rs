@@ -264,3 +264,26 @@ fn an_install_renews_the_record_only_for_trees_it_checked() {
     assert_ne!(project.record(), stale);
     assert!(project.check().is_done());
 }
+
+#[test]
+fn a_folder_that_takes_no_attribute_is_searched_each_time() {
+    let project = Project::new();
+    project.write("node_modules/plain/index.js", "plain\n");
+    let modules = project.path("node_modules");
+    fs::set_permissions(&modules, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(modules.join("probe"), "").is_ok() {
+        return;
+    }
+
+    let checks = [project.check(), project.check()];
+    project.own_files().renew(&checks[1].trees);
+    let recorded = project.record();
+    fs::set_permissions(&modules, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        checks
+            .iter()
+            .all(|check| check.is_done() && !check.recorded)
+    );
+    assert_eq!(recorded, None);
+}
