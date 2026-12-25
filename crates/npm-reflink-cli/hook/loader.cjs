@@ -101,7 +101,7 @@ const HANDLED_COMMANDS = [
   main.paths = Module._nodeModulePaths(__dirname);
   if (process.env.NPM_REFLINK_COUNTERS === '1') {
     main.npmReflinkLoad = [
-      source.length,
+      Buffer.byteLength(source, 'utf8'),
       cachedData ? cachedData.length : 0,
       cachedData !== undefined && !script.cachedDataRejected ? 1 : 0,
     ];

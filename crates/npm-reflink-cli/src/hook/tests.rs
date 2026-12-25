@@ -270,7 +270,21 @@ for (const name of names) {
 #[test]
 fn loader_emits_hook_counters_only_when_enabled() {
     let scratch = TempDir::new().unwrap();
-    let hook = ensure_hook_file(scratch.path(), None).unwrap();
+    let recorded_bin = scratch.path().join("caf\u{00e9}/npm-reflink");
+    let hook = ensure_hook_file(scratch.path(), Some(&recorded_bin)).unwrap();
+    let main_len = fs::read_dir(hook.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hook-main-")
+        })
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .len();
     let npm = scratch.path().join("npm");
     fs::create_dir_all(npm.join("bin")).unwrap();
     fs::write(npm.join("bin/npm-cli.js"), "").unwrap();
@@ -318,7 +332,7 @@ fn loader_emits_hook_counters_only_when_enabled() {
     let parsed: serde_json::Value =
         serde_json::from_str(&line["[npm-reflink] counters ".len()..]).unwrap();
     assert_eq!(parsed["source"], "hook");
-    assert!(parsed["hook_bundle_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(parsed["hook_bundle_bytes"].as_u64().unwrap(), main_len);
     assert_eq!(parsed["hook_compiled"], 1);
     assert_eq!(parsed["hook_v8_cache_hit"], 1);
     assert_eq!(parsed["hook_v8_cache_miss"], 0);
