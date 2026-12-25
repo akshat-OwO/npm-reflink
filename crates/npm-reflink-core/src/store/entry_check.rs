@@ -5,7 +5,11 @@ use super::{
     record::{Compared, ContentCheck, Damage, DamageKind, EntryRecord, scan_tree},
     *,
 };
-use crate::{fast_path::fs_identity, pause};
+use crate::{
+    counters::{self, Counter},
+    fast_path::fs_identity,
+    pause,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Use<'a> {
@@ -21,6 +25,7 @@ impl Store {
     }
 
     pub(crate) fn last_checked(&self, (kind, integrity): &EntryKey) -> Option<SystemTime> {
+        counters::inc(Counter::FsStat);
         fs::metadata(self.entry_record_path(integrity, *kind))
             .and_then(|meta| meta.modified())
             .ok()

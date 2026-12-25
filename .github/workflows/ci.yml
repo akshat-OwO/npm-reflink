@@ -69,6 +69,7 @@ jobs:
                 "") ;;
                 README.md | LICENSE) package=true ;;
                 docs/* | benchmarks/* | assets/* | .agents/* | .claude/* | .out-of-scope/*) ;;
+                scripts/bench-pr*) package=true ;;
                 scripts/bench*) ;;
                 site/*) site=true ;;
                 # Markdown below the root can be a test fixture.
@@ -442,6 +443,11 @@ jobs:
         run: >-
           node scripts/generated-parity/run.mjs --npm 11.21.3 --out "$RUNNER_TEMP/generated-parity"
           --seed g-58 --seed h-154 --seed h-2 --seed g-10
+
+      - name: Test the PR micro-benchmark harness
+        env:
+          NPM_REFLINK_BENCH_PR_REQUIRE_SMOKE: "1"
+        run: node --test scripts/bench-pr.test.mjs
 
   # Builds the website and checks its Cloudflare deploy without credentials or uploads.
   site:

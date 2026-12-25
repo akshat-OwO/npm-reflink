@@ -11,6 +11,7 @@ function attachFastPathRun(h) {
     spawnSync,
     bin,
     debug,
+    counters,
     timeout,
     installWithNpm,
     cwd,
@@ -37,13 +38,14 @@ function attachFastPathRun(h) {
     const display = ui ? ui.handOff() : [];
     args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs, ...display);
     const spawnedAt = Date.now();
+    incHookCounter('spawn_fast_path');
     const res = spawnSync(bin, args, {
       encoding: 'utf8',
       input: input === undefined ? undefined : input,
       stdio: [
         input === undefined ? 'ignore' : 'pipe',
         'pipe',
-        debug ? 'inherit' : 'pipe',
+        debug || counters ? 'inherit' : 'pipe',
         ...(display.length > 0 ? [2] : []),
       ],
       timeout,

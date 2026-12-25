@@ -355,3 +355,78 @@ fn a_converted_lockfile_is_saved_and_reported_as_npm_does() {
         assert_eq!(lock, plain_lock);
     }
 }
+
+#[test]
+fn counters_env_emits_structured_counts_without_debug_and_stays_silent_when_unset() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let proj = TempDir::new().unwrap();
+    let hook_path = write_isolated_hook(scratch.path());
+    let _reg = create_warm_fixture(proj.path(), cache.path(), serde_json::Value::Null);
+
+    let unset = hooked_npm_cmd(
+        proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        false,
+    )
+    .env_remove("NPM_REFLINK_COUNTERS")
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(unset.status.success(), "{}", stderr_str(&unset));
+    assert!(
+        !stderr_str(&unset).contains("[npm-reflink] counters "),
+        "counters must not emit when unset: {}",
+        stderr_str(&unset)
+    );
+
+    let enabled = hooked_npm_cmd(
+        proj.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        false,
+    )
+    .env("NPM_REFLINK_COUNTERS", "1")
+    .args(["ci", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    assert!(enabled.status.success(), "{}", stderr_str(&enabled));
+    let stderr = stderr_str(&enabled);
+    let mut by_source: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for line in stderr.lines() {
+        if let Some(payload) = line.strip_prefix("[npm-reflink] counters ") {
+            let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let source = parsed["source"].as_str().unwrap().to_owned();
+            by_source.insert(source, parsed);
+        }
+    }
+    let hook = by_source
+        .get("hook")
+        .unwrap_or_else(|| panic!("missing hook counters in stderr: {stderr}"));
+    assert!(hook["hook_bundle_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(hook["hook_compiled"], 1);
+    assert_eq!(hook["spawn_fast_path"], 1);
+
+    let fp = by_source
+        .get("fast-path")
+        .unwrap_or_else(|| panic!("missing fast-path counters in stderr: {stderr}"));
+    let materialized = fp["pkg_clonefile"].as_u64().unwrap()
+        + fp["pkg_reflink"].as_u64().unwrap()
+        + fp["pkg_hardlink"].as_u64().unwrap()
+        + fp["pkg_copy"].as_u64().unwrap();
+    assert_eq!(materialized, 3, "expected 3 packages materialized: {fp}");
+    assert!(fp["store_lookup"].as_u64().unwrap() >= 3, "{fp}");
+    assert!(fp["store_hit"].as_u64().unwrap() >= 3, "{fp}");
+    assert!(fp["fs_lstat"].as_u64().unwrap() > 0, "{fp}");
+    assert!(fp["fs_stat"].as_u64().unwrap() > 0, "{fp}");
+}

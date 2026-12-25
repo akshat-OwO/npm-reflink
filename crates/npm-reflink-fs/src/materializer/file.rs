@@ -1,5 +1,7 @@
 use std::{fs, io, path::Path};
 
+use npm_reflink_core::counters::{self, Counter};
+
 #[cfg(target_os = "linux")]
 use super::device_cache::CachedClone;
 use super::{
@@ -47,6 +49,7 @@ impl Materializer {
 
                 match sys::linux::ficlone(&src_file, &dst_file) {
                     Ok(()) => {
+                        counters::inc(Counter::FileReflink);
                         state.finish_private_file(&dst_file, dst_path, &src_meta)?;
                         state.used_reflink = true;
                         if state.strategy == WalkStrategy::TryReflink && src_meta.len() > 0 {
@@ -67,6 +70,7 @@ impl Materializer {
                             },
                         )?;
                         state.finish_private_file(&dst_file, dst_path, &src_meta)?;
+                        counters::inc(Counter::FileCopy);
                         state.used_copy = true;
                         Ok(())
                     }
@@ -99,6 +103,7 @@ impl Materializer {
                                 },
                             )?;
                             state.finish_private_file(&dst_file, dst_path, &src_meta)?;
+                            counters::inc(Counter::FileCopy);
                             state.used_copy = true;
                             Ok(())
                         }
@@ -115,6 +120,7 @@ impl Materializer {
             }
             WalkStrategy::Copy => {
                 copy_regular_file(src_path, dst_path, state)?;
+                counters::inc(Counter::FileCopy);
                 state.used_copy = true;
                 Ok(())
             }
@@ -129,11 +135,13 @@ impl Materializer {
     ) -> Result<(), FsError> {
         if state.umask.hides_from_group_or_other() || !state.hardlink_allowed {
             copy_regular_file(src_path, dst_path, state)?;
+            counters::inc(Counter::FileCopy);
             state.used_copy = true;
             return Ok(());
         }
         match fs::hard_link(src_path, dst_path) {
             Ok(()) => {
+                counters::inc(Counter::FileHardlink);
                 if state.strategy == WalkStrategy::TryHardlink {
                     self.record_hardlink(state.pair, CachedHardlink::Supported);
                     state.strategy = WalkStrategy::Hardlink;
@@ -143,6 +151,7 @@ impl Materializer {
             }
             Err(err) if sys::is_too_many_links_error(&err) => {
                 copy_regular_file(src_path, dst_path, state)?;
+                counters::inc(Counter::FileCopy);
                 state.used_copy = true;
                 Ok(())
             }
@@ -165,6 +174,7 @@ impl Materializer {
                 }
                 state.strategy = WalkStrategy::Copy;
                 copy_regular_file(src_path, dst_path, state)?;
+                counters::inc(Counter::FileCopy);
                 state.used_copy = true;
                 Ok(())
             }

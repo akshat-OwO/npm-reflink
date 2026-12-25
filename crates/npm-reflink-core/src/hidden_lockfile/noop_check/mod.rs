@@ -12,6 +12,7 @@ use std::{
 pub(crate) use self::listed_skips::SkipEntries;
 use self::{hoisted::is_hoisted_tree_up_to_date, linked::is_linked_tree_up_to_date};
 use crate::{
+    counters::{self, Counter},
     eligibility::Plan,
     hidden_lockfile::join_posix,
     lockfile::{Lockfile, ProjectManifests},
@@ -120,6 +121,7 @@ pub(super) fn integrity_matches(actual: Option<&str>, expected_canonical: &str) 
 }
 
 pub(super) fn has_any_non_dot_entry(dir: &Path) -> io::Result<bool> {
+    counters::inc(Counter::FsReaddir);
     for entry_res in fs::read_dir(dir)? {
         let entry = entry_res?;
         let name = entry.file_name();
@@ -145,6 +147,7 @@ pub(super) fn verify_nm_dir_entries(
     expected: &BTreeMap<String, ExpectedEntry>,
     lock_deadline: SystemTime,
 ) -> bool {
+    counters::inc(Counter::FsLstat);
     let Ok(meta) = fs::symlink_metadata(nm_abs) else {
         return false;
     };
@@ -160,6 +163,7 @@ pub(super) fn verify_nm_dir_entries(
     }
 
     let mut seen_count = 0usize;
+    counters::inc(Counter::FsReaddir);
     let Ok(read_dir) = fs::read_dir(nm_abs) else {
         return false;
     };
@@ -182,6 +186,7 @@ pub(super) fn verify_nm_dir_entries(
                 return false;
             }
             let scope_path = entry.path();
+            counters::inc(Counter::FsLstat);
             let Ok(scope_meta) = fs::symlink_metadata(&scope_path) else {
                 return false;
             };
@@ -194,6 +199,7 @@ pub(super) fn verify_nm_dir_entries(
                 }
                 continue;
             }
+            counters::inc(Counter::FsReaddir);
             let Ok(scope_rd) = fs::read_dir(&scope_path) else {
                 return false;
             };
@@ -245,6 +251,7 @@ fn verify_single_entry(
             if !ft.is_dir() {
                 return false;
             }
+            counters::inc(Counter::FsStat);
             entry
                 .metadata()
                 .is_ok_and(|m| mtime_not_newer(&m, lock_deadline))

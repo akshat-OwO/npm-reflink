@@ -3,6 +3,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+#[cfg(target_os = "macos")]
+use npm_reflink_core::counters::{self, Counter};
 use npm_reflink_core::umask::Umask;
 
 use crate::FsError;
@@ -74,6 +76,7 @@ fn finalize_cloned_dir(
     canonical_root: &mut Option<PathBuf>,
     umask: Umask,
 ) -> Result<(), FsError> {
+    counters::inc(Counter::FsReaddir);
     let entries = fs::read_dir(dir).map_err(|source| FsError::Io {
         operation: "read_dir",
         path: dir.to_path_buf(),
@@ -172,6 +175,7 @@ fn validate_resolved_symlink(
 fn set_npm_mode(path: &Path, is_dir: bool, umask: Umask) -> Result<(), FsError> {
     use std::os::unix::fs::PermissionsExt as _;
 
+    counters::inc(Counter::FsLstat);
     let meta = fs::symlink_metadata(path).map_err(|source| FsError::Metadata {
         path: path.to_path_buf(),
         source,

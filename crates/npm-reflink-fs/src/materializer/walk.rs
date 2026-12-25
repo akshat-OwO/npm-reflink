@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use npm_reflink_core::umask::Umask;
+use npm_reflink_core::{
+    counters::{self, Counter},
+    umask::Umask,
+};
 
 use super::{
     Masks, Materializer, Source,
@@ -161,6 +164,7 @@ impl Materializer {
         state: &mut WalkState<'_>,
     ) -> Result<(), FsError> {
         let mut entries: Vec<(OsString, fs::DirEntry)> = Vec::new();
+        counters::inc(Counter::FsReaddir);
         for entry_res in fs::read_dir(src_dir).map_err(|source| FsError::Io {
             operation: "read_dir",
             path: src_dir.to_path_buf(),

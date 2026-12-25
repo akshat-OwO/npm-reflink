@@ -7,6 +7,7 @@ function attachFastPathSession(h) {
     spawn,
     bin,
     debug,
+    counters,
     parseAnswer,
     showAnswerProgress,
     timeout,
@@ -75,8 +76,9 @@ function attachFastPathSession(h) {
       }
     };
     try {
+      incHookCounter('spawn_fast_path');
       child = spawn(bin, args, {
-        stdio: ['pipe', 'pipe', debug ? 'inherit' : 'ignore'],
+        stdio: ['pipe', 'pipe', debug || counters ? 'inherit' : 'ignore'],
         windowsHide: true,
         detached,
       });

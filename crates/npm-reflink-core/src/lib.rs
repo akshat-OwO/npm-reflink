@@ -5,6 +5,7 @@ pub mod bin_links;
 pub mod build_cache;
 mod bundle_synthesis;
 pub mod cacache;
+pub mod counters;
 pub mod eligibility;
 pub mod engine_warnings;
 pub mod extract;

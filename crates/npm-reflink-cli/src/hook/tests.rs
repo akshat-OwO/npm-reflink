@@ -268,6 +268,63 @@ for (const name of names) {
 }
 
 #[test]
+fn loader_emits_hook_counters_only_when_enabled() {
+    let scratch = TempDir::new().unwrap();
+    let hook = ensure_hook_file(scratch.path(), None).unwrap();
+    let npm = scratch.path().join("npm");
+    fs::create_dir_all(npm.join("bin")).unwrap();
+    fs::write(npm.join("bin/npm-cli.js"), "").unwrap();
+    fs::write(
+        npm.join("package.json"),
+        r#"{"name":"npm","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let entry = npm.join("bin/npm-cli.js");
+    let require = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
+
+    let run = |counters_on: bool| -> Option<String> {
+        let mut cmd = Command::new("node");
+        cmd.args([entry.to_str().unwrap(), "ci"])
+            .env_remove("NPM_REFLINK")
+            .env_remove("NPM_REFLINK_DEBUG")
+            .env_remove("NPM_REFLINK_COUNTERS")
+            .env("NODE_OPTIONS", &require);
+        if counters_on {
+            cmd.env("NPM_REFLINK_COUNTERS", "1");
+        }
+        let out = cmd.output().ok()?;
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    let Some(unset_stderr) = run(false) else {
+        assert!(std::env::var_os("CI").is_none(), "Node is required in CI");
+        return;
+    };
+    assert!(
+        !unset_stderr.contains("[npm-reflink] counters "),
+        "unset must stay silent: {unset_stderr}"
+    );
+
+    let on_stderr = run(true).unwrap();
+    let line = on_stderr
+        .lines()
+        .find(|l| l.starts_with("[npm-reflink] counters "))
+        .unwrap_or_else(|| panic!("expected counter line, got: {on_stderr}"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&line["[npm-reflink] counters ".len()..]).unwrap();
+    assert_eq!(parsed["source"], "hook");
+    assert!(parsed["hook_bundle_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(parsed["hook_compiled"], 1);
+    assert_eq!(parsed["hook_v8_cache_hit"], 1);
+    assert_eq!(parsed["hook_v8_cache_miss"], 0);
+}
+
+#[test]
 fn main_module_is_ascii_so_v8_keeps_it_in_one_byte_strings() {
     assert!(MAIN_TEMPLATE.is_ascii());
 }

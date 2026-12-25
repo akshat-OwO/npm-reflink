@@ -7,6 +7,7 @@ use std::{
 use super::{check_plan_supported, lexical_normalize};
 use crate::{
     bin_links::plan_bin_links,
+    counters::{self, Counter},
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     hidden_lockfile::split_nm_dir_and_entry,
 };
@@ -45,6 +46,7 @@ pub fn plan_linked_reconcile(cwd: &Path, plan: &Plan) -> Result<LinkedReconcile,
     {
         return Err(format!("`{}` is a bundled dependency", node.path));
     }
+    counters::inc(Counter::FsLstat);
     if !fs::symlink_metadata(cwd.join("node_modules")).is_ok_and(|meta| meta.is_dir()) {
         return Err("node_modules is not a folder".to_owned());
     }
@@ -185,6 +187,8 @@ fn store_package_action(
     linked: &crate::linked::LinkedPlanMeta,
     node: &PlannedNode,
 ) -> Result<Option<bool>, String> {
+    counters::inc(Counter::KeptPkgCheck);
+    counters::inc(Counter::FsLstat);
     match fs::symlink_metadata(cwd.join(&node.path)) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
         Err(err) => return Err(format!("`{}` can't be read ({err})", node.path)),
@@ -202,9 +206,10 @@ fn store_package_action(
         .iter()
         .filter_map(|link| split_nm_dir_and_entry(link))
         .all(|(nm_dir, _)| {
-            node.bins
-                .keys()
-                .all(|name| fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok())
+            node.bins.keys().all(|name| {
+                counters::inc(Counter::FsStat);
+                fs::metadata(cwd.join(format!("{nm_dir}/.bin/{name}"))).is_ok()
+            })
         });
     Ok((!bins_exist).then_some(true))
 }
@@ -296,6 +301,7 @@ pub fn stale_bins(
 }
 
 fn read_names(dir: &Path) -> Result<Vec<(String, fs::FileType)>, String> {
+    counters::inc(Counter::FsReaddir);
     let entries = fs::read_dir(dir).map_err(|err| format!("`{}` ({err})", dir.display()))?;
     let mut names = Vec::new();
     for entry in entries {
@@ -326,6 +332,7 @@ impl RealDirs<'_> {
             let exists = match self.seen.get(prefix) {
                 Some(&exists) => exists,
                 None => {
+                    counters::inc(Counter::FsLstat);
                     let exists = match fs::symlink_metadata(self.cwd.join(prefix)) {
                         Ok(meta) if meta.is_dir() => true,
                         Ok(_) => return Err(format!("`{prefix}` is not a folder")),

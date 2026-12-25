@@ -75,6 +75,31 @@ function isDebugEnabled() {
   return Boolean(val && val !== '0');
 }
 
+function isCountersEnabled() {
+  return process.env.NPM_REFLINK_COUNTERS === '1';
+}
+
+function incHookCounter(name, delta = 1) {
+  const bag = module.npmReflinkCounters;
+  if (bag && Object.hasOwn(bag, name)) {
+    bag[name] += delta;
+  }
+}
+
+function forwardCounterLines(stderr) {
+  if (!isCountersEnabled() || typeof stderr !== 'string' || !stderr) {
+    return;
+  }
+  for (const line of stderr.split('\n')) {
+    if (line.startsWith('[npm-reflink] counters ')) {
+      try {
+        process.stderr.write(`${line}\n`);
+      } catch {
+      }
+    }
+  }
+}
+
 const prefetchTimeline = { lastByte: 0, lastStored: 0 };
 
 function noteTimeline(field) {

@@ -1,0 +1,264 @@
+name: PR Micro-Benchmarks
+
+# Offline micro-benchmark comparison of a PR commit against a base branch (default: main) and
+# optionally the latest release on Linux (ext4) and/or macOS (APFS). Uses scripts/bench-pr.mjs
+# with a local loopback registry, randomized interleaved rounds, A/A control, 95% paired
+# bootstrap CIs, and deterministic NPM_REFLINK_COUNTERS=1 diffs.
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: "PR commit SHA, branch, or tag to benchmark (defaults to the dispatched ref)"
+        type: string
+        default: ""
+      base:
+        description: "Base commit SHA, branch, or tag"
+        type: string
+        default: "main"
+      include_release:
+        description: "Also compare against the latest GitHub release"
+        type: boolean
+        default: false
+      profile:
+        description: "Micro-benchmark profile"
+        type: choice
+        options: [all, small-first, private-files, post-resolve, bundled, scripts]
+        default: all
+      rounds:
+        description: "Interleaved rounds per profile"
+        type: string
+        default: "7"
+      platforms:
+        description: "Comma-separated platforms: linux-ext4, macos-apfs"
+        type: string
+        default: "linux-ext4,macos-apfs"
+      node:
+        description: "Node version"
+        type: string
+        default: "24"
+      npm:
+        description: "npm version or major"
+        type: string
+        default: "11"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: resolve inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      head: ${{ steps.refs.outputs.head }}
+      base: ${{ steps.refs.outputs.base }}
+      release_tag: ${{ steps.refs.outputs.release_tag }}
+      release_sha: ${{ steps.refs.outputs.release_sha }}
+      node: ${{ steps.versions.outputs.node }}
+      npm: ${{ steps.versions.outputs.npm }}
+      platforms: ${{ steps.matrix.outputs.platforms }}
+    steps:
+      - name: Resolve Node version
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node }}
+          check-latest: true
+
+      - name: Resolve tool versions
+        id: versions
+        env:
+          NPM_SPEC: ${{ inputs.npm }}
+        run: |
+          set -euo pipefail
+          node_version="$(node --version)"
+          node_version="${node_version#v}"
+          npm_version="$(npm view "npm@${NPM_SPEC}" version --json | jq -r 'if type == "array" then last else . end')"
+          {
+            echo "node=${node_version}"
+            echo "npm=${npm_version}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Resolve head, base, and optional release commits
+        id: refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_INPUT: ${{ inputs.head }}
+          BASE_INPUT: ${{ inputs.base }}
+          INCLUDE_RELEASE: ${{ inputs.include_release }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          head_ref="${HEAD_INPUT:-$DISPATCH_SHA}"
+          head_sha="$(gh api "repos/${REPO}/commits/${head_ref}" --jq .sha)"
+          base_sha="$(gh api "repos/${REPO}/commits/${BASE_INPUT}" --jq .sha)"
+          release_tag=""
+          release_sha=""
+          if [ "$INCLUDE_RELEASE" = "true" ]; then
+            release_tag="$(gh release view --repo "$REPO" --json tagName --jq .tagName)"
+            release_sha="$(gh api "repos/${REPO}/commits/${release_tag}" --jq .sha)"
+          fi
+          {
+            echo "head=${head_sha}"
+            echo "base=${base_sha}"
+            echo "release_tag=${release_tag}"
+            echo "release_sha=${release_sha}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Build platform matrix
+        id: matrix
+        env:
+          PLATFORMS_INPUT: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          defs='{
+            "linux-ext4": {"id": "linux-ext4", "os": "ubuntu-latest", "target": "x86_64-unknown-linux-gnu", "label": "Linux (ext4)"},
+            "macos-apfs": {"id": "macos-apfs", "os": "macos-latest",  "target": "aarch64-apple-darwin",     "label": "macOS (APFS)"}
+          }'
+          selected="$(jq -cn --arg list "$PLATFORMS_INPUT" '$list | split(",") | map(gsub("\\s"; "")) | map(select(. != "")) | unique')"
+          bad="$(jq -r --argjson defs "$defs" --argjson sel "$selected" -n '$sel - ($defs | keys) | join(", ")')"
+          if [ -n "$bad" ] || [ "$selected" = "[]" ]; then
+            echo "::error::Unknown or empty platforms: '${bad}'. Use linux-ext4 and/or macos-apfs."
+            exit 1
+          fi
+          matrix="$(jq -cn --argjson defs "$defs" --argjson sel "$selected" '[$sel[] | $defs[.]]')"
+          echo "platforms=${matrix}" >> "$GITHUB_OUTPUT"
+
+  bench:
+    name: pr-bench (${{ matrix.label }})
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.platforms) }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Checkout harness scripts
+        uses: actions/checkout@v7
+        with:
+          path: harness
+
+      - name: Checkout base
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.base }}
+          path: src/base
+
+      - name: Checkout head
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.head }}
+          path: src/head
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.resolve.outputs.node }}
+          package-manager-cache: false
+
+      - name: Install Rust toolchain
+        working-directory: src/base
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-bench-${{ matrix.id }}
+          workspaces: src/base -> ../../target
+
+      - name: Build base and head release binaries
+        run: |
+          set -euo pipefail
+          mkdir -p bins/base bins/head
+          (
+            cd src/base
+            rustup toolchain install --profile minimal
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" cargo build --release -p npm-reflink-cli
+          )
+          cp "${CARGO_TARGET_DIR}/release/npm-reflink" bins/base/npm-reflink
+          (
+            cd src/head
+            rustup toolchain install --profile minimal
+            CARGO_TARGET_DIR="${CARGO_TARGET_DIR}-head" cargo build --release -p npm-reflink-cli
+          )
+          cp "${CARGO_TARGET_DIR}-head/release/npm-reflink" bins/head/npm-reflink
+          bins/base/npm-reflink --version
+          bins/head/npm-reflink --version
+
+      - name: Download latest release binary
+        if: needs.resolve.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dl bins/release
+          gh release download "$TAG" --repo "$REPO" --dir dl \
+            --pattern "npm-reflink-${TARGET}.tar.gz" --pattern "npm-reflink-${TARGET}.tar.gz.sha256"
+          (
+            cd dl
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "npm-reflink-${TARGET}.tar.gz.sha256"
+            else
+              shasum -a 256 -c "npm-reflink-${TARGET}.tar.gz.sha256"
+            fi
+          )
+          tar -xzf "dl/npm-reflink-${TARGET}.tar.gz" -C bins/release npm-reflink
+          bins/release/npm-reflink --version
+
+      - name: Install pinned npm
+        id: npm
+        env:
+          NPM_VERSION: ${{ needs.resolve.outputs.npm }}
+        run: |
+          set -euo pipefail
+          npm_bin="$(harness/scripts/e2e/install-npm.sh "$NPM_VERSION" "$RUNNER_TEMP/npm-${NPM_VERSION}")"
+          echo "bin=${npm_bin}" >> "$GITHUB_OUTPUT"
+
+      - name: Run PR micro-benchmarks
+        env:
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          NPM_BIN: ${{ steps.npm.outputs.bin }}
+          PROFILE: ${{ inputs.profile }}
+          ROUNDS: ${{ inputs.rounds }}
+          PLATFORM_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          args=(
+            --head-bin bins/head/npm-reflink
+            --head-sha "${HEAD_SHA:0:12}"
+            --base-bin bins/base/npm-reflink
+            --base-sha "${BASE_SHA:0:12}"
+            --npm-bin "$NPM_BIN"
+            --profile "$PROFILE"
+            --rounds "$ROUNDS"
+            --aa-control
+            --counters
+            --json-out out/report.json
+          )
+          if [ -n "$RELEASE_TAG" ]; then
+            args+=(--release-bin bins/release/npm-reflink --release-sha "$RELEASE_TAG")
+          fi
+          node harness/scripts/bench-pr.mjs "${args[@]}" | tee out/report.md
+          {
+            echo "# ${PLATFORM_LABEL}"
+            echo
+            cat out/report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload micro-benchmark results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-bench-${{ matrix.id }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 30

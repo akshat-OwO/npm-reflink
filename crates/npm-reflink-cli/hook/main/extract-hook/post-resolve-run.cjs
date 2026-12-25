@@ -3,6 +3,7 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
   const following = pending.size > 0;
   return new Promise((resolve) => {
     const debug = isDebugEnabled();
+    const counters = isCountersEnabled();
     const spawnedAt = Date.now();
     let settled = false;
     const finish = (answer) => {
@@ -44,8 +45,9 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
     const announced = new Set();
     let child;
     try {
+      incHookCounter('spawn_fast_path');
       child = spawn(bin, args, {
-        stdio: ['pipe', 'pipe', debug ? 'inherit' : 'ignore'],
+        stdio: ['pipe', 'pipe', debug || counters ? 'inherit' : 'ignore'],
         windowsHide: true,
       });
     } catch (err) {

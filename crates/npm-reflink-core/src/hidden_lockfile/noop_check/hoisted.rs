@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
+    counters::{self, Counter},
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
@@ -24,6 +25,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     }
 
     let root_nm = cwd.join("node_modules");
+    counters::inc(Counter::FsLstat);
     let Ok(nm_meta) = fs::symlink_metadata(&root_nm) else {
         return false;
     };
@@ -32,6 +34,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     }
 
     let hidden_path = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    counters::inc(Counter::FsLstat);
     let Ok(hidden_meta) = fs::symlink_metadata(&hidden_path) else {
         return false;
     };

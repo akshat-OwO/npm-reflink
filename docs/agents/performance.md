@@ -21,6 +21,46 @@ Every performance change reports the cold rows (`cold`, `cold-nolock`) next to t
 - Report the spread (standard deviation or a confidence interval). A difference inside the spread is no change, not a win.
 - Before trusting an npm-reflink row, read its path log: it must show `fast-path status=done` (or `noop` for `repeat`). A row that fell back measures npm's normal path.
 
+## PR micro-benchmarks (`scripts/bench-pr.mjs` & `pr-bench.yml`)
+
+Use `scripts/bench-pr.mjs` instead of writing throwaway timing scripts for small-install or hot-path PRs. It runs completely offline against a local loopback registry in isolated canonical directories (`HOME`, `npm_config_cache`, `NPM_REFLINK_DIR`, hook), executes randomized interleaved rounds with an **A/A control** (`base` vs `base` in an independent store/cache), computes medians and 95% paired bootstrap confidence intervals, and stamps exact commit SHAs, binary SHA-256 prefixes, OS/FS, Node/npm versions, and load averages into a ready-to-paste Markdown table.
+
+```bash
+node scripts/bench-pr.mjs \
+  --head-bin ./target/release/npm-reflink --head-sha "$(git rev-parse --short HEAD)" \
+  --base-bin /path/to/base/npm-reflink --base-sha "$(git rev-parse --short origin/main)" \
+  --profile all --rounds 7 --aa-control --counters --json-out /tmp/pr-bench.json
+```
+
+Available `--profile` values:
+
+- `small-first`: small 12-package `npm ci` with a fresh empty `$HOME` and cold hook startup on every trial.
+- `private-files`: 28-package `npm ci` with `NPM_REFLINK_HARDLINKS=0`.
+- `post-resolve`: 18-package `npm install` without a lockfile (post-resolve Fast-Path).
+- `bundled`: bundled dependencies plus regular dependencies (`npm ci`).
+- `scripts`: `npm ci` with a dependency `postinstall` script.
+- `all`: runs every profile above.
+
+To run the same comparison on GitHub Actions Linux (ext4) and/or macOS (APFS) runners:
+
+```bash
+gh workflow run pr-bench.yml -f head=<sha-or-branch> -f base=main -f profile=all -f rounds=7
+```
+
+Pass `-f include_release=true` to add the latest published release as a third arm. Results are printed to `$GITHUB_STEP_SUMMARY` and uploaded as `pr-bench-<platform>` artifacts.
+
+## Deterministic work counters (`NPM_REFLINK_COUNTERS=1`)
+
+When a 3–4 ms delta is hard to separate from machine noise, set `NPM_REFLINK_COUNTERS=1` to emit deterministic syscall, materialization, hook, and helper-process spawn counts as single-line JSON on stderr at process exit:
+
+```text
+[npm-reflink] counters {"source":"fast-path","fs_lstat":...,"fs_stat":...,"fs_readdir":...,"store_lookup":...,"store_hit":...,"kept_pkg_check":...,"pkg_clonefile":...,"pkg_reflink":...,"pkg_hardlink":...,"pkg_copy":...,"file_reflink":...,"file_hardlink":...,"file_copy":...,"spawn_check_entries":...,"spawn_reap_trash":...,"spawn_node_version":...}
+[npm-reflink] counters {"source":"hook","hook_bundle_bytes":...,"hook_v8_cache_bytes":...,"hook_v8_cache_hit":...,"hook_v8_cache_miss":...,"hook_compiled":...,"spawn_fast_path":...,"spawn_worker":...,"spawn_ingest_stream":...,"spawn_reap_trash":...,"spawn_relink_bins":...,"spawn_rollback_publication":...}
+```
+
+- When `NPM_REFLINK_COUNTERS` is unset, recording is gated by a single relaxed `AtomicBool` load (and one env check in `hook/loader.cjs`) and emits nothing on stderr.
+- Never set `NPM_REFLINK_COUNTERS=1` during timed latency rounds. `scripts/bench-pr.mjs --counters` runs all timed rounds with `NPM_REFLINK_COUNTERS` unset and then performs a separate dedicated counter pass to diff `base` vs `head`.
+
 ## Keep the machine quiet
 
 Nothing else heavy runs while timing: no `cargo build` or `cargo test`, no second benchmark, no subagent fetching web pages. Background load skews the timings, and the benchmark's own load can make a concurrent test run fail. `bench.sh` records the load average at the start and end; check it.
