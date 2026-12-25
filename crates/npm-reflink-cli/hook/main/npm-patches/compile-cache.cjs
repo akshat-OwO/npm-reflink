@@ -71,5 +71,6 @@ function readNpmCompileCache(npmDir) {
 }
 
 function fillNpmCompileCache(npmDir) {
-  turnOnNpmCompileCache(npmDir, () => true);
+  const createsFilesSlowly = process.platform === 'darwin';
+  turnOnNpmCompileCache(npmDir, () => !createsFilesSlowly || installerIsInCompileCache(npmDir));
 }
