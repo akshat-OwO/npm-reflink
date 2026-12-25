@@ -26,6 +26,7 @@ cli/added-packages.cjs
 npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
 post-resolve/bundled-entries.cjs
+post-resolve/kept-bundles.cjs
 post-resolve/skipped-packages.cjs
 post-resolve/skipped-bundlers.cjs
 post-resolve/foretold.cjs

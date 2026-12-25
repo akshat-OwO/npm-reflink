@@ -54,9 +54,14 @@ async function tryPostResolve(x, r, arb, options) {
       return why_(why);
     }
     const platform = { arboristLib, options: opts, path, ci };
-    const bundlers = linked
+    let bundlers = linked
       ? { unloaded: [], loaded: [], fromBundles: [] }
       : postResolveBundlers(tree);
+    if (!fresh && postResolveReplacesBundled(bundlers.loaded, { installed, options: opts })) {
+      await postResolvePutBackBundled(arb, tree, arboristLib);
+      bundlers = postResolveBundlers(tree);
+      debugLog('post-resolve fast-path: npm put bundled packages back');
+    }
     if (!fresh && bundlers.loaded.length > 0) {
       const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
       const rejected = postResolveRejectedInBundle(bundlers, {
