@@ -136,7 +136,8 @@ fn an_unchanged_tree_with_private_files_is_left_to_the_binary() {
         write_project(dir, &files);
         h.npm(dir, hook, &["install"]);
     }
-    if cfg!(target_os = "linux") {
+    let starts_with_hardlinks = cfg!(target_os = "linux");
+    if starts_with_hardlinks {
         assert!(shared_or_read_only(&hooked).contains(&hooked.join("node_modules/keep/index.js")));
     }
     let becomes_a_dev_dependency = |dir: &Path| {
@@ -176,7 +177,7 @@ fn an_unchanged_tree_with_private_files_is_left_to_the_binary() {
         );
         assert_eq!(
             stderr.contains("worker pid="),
-            install != "second",
+            install == "new-flags" || (install == "first" && starts_with_hardlinks),
             "{install}: {stderr}"
         );
         assert_eq!(
