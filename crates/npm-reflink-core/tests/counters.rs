@@ -1,6 +1,6 @@
 use std::sync::{Mutex, PoisonError};
 
-use super::*;
+use npm_reflink_core::counters::*;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
