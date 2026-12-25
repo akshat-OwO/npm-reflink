@@ -14,6 +14,7 @@ use super::{
     AdminEnv, AdminError,
     format::{format_bytes, format_utc},
 };
+use crate::entry_check::start_unattended_checks;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Age {
@@ -65,15 +66,19 @@ pub fn run(
     now: SystemTime,
 ) -> Result<(String, bool), AdminError> {
     let root = env.store_root();
-    let report = collect_garbage(
-        &Store::new(&root),
+    let store = Store::new(&root);
+    let collected = collect_garbage(
+        &store,
         &GcOptions {
             older_than: older_than.duration(),
             now,
             dry_run,
         },
-    )
-    .map_err(|source| match source {
+    );
+    if !dry_run {
+        start_unattended_checks(&store);
+    }
+    let report = collected.map_err(|source| match source {
         MaintenanceError::Busy { root } => AdminError::StoreBusy { root },
         source => AdminError::Store {
             root: root.clone(),

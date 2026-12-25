@@ -9,7 +9,10 @@ use npm_reflink_core::{
 };
 
 use super::{AdminEnv, AdminError, doctor};
-use crate::{detached::detached_command, stdio::errln};
+use crate::{
+    entry_check::{start_checks, start_unattended_checks},
+    stdio::errln,
+};
 
 const MOST_LISTED_WITHOUT_DAMAGE: usize = 10;
 
@@ -17,22 +20,24 @@ pub fn run(env: &AdminEnv, repair: bool, json: bool) -> Result<(String, bool), A
     let root = env.store_root();
     let npm = doctor::find_npm(env);
     let cacache = doctor::npm_cache_dir(env, npm.as_ref()).join(CACACHE_DIR_NAME);
-    let report = verify_store(
-        &Store::new(&root),
+    let store = Store::new(&root);
+    let verified = verify_store(
+        &store,
         &VerifyOptions {
             repair,
             cacache_dirs: vec![cacache],
             on_wait: || errln!("npm-reflink verify: waiting for an install to finish"),
         },
-    )
-    .map_err(|source| AdminError::Store {
+    );
+    if verified.as_ref().is_ok_and(|report| report.rebuilt > 0) {
+        start_checks(&store);
+    } else {
+        start_unattended_checks(&store);
+    }
+    let report = verified.map_err(|source| AdminError::Store {
         root: root.clone(),
         source,
     })?;
-    if report.rebuilt > 0 {
-        npm_reflink_fs::keep_open_files_from_children();
-        let _ = detached_command("check-entries", &root).and_then(|mut sync| sync.spawn());
-    }
     let failed = report.has_failed();
     let out = if json {
         render_json(&root, &report)

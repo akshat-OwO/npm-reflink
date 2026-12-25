@@ -53,7 +53,17 @@ const HANDLED_COMMANDS = [
 
   let cacheFile = null;
   try {
-    const tag = require('node:v8').cachedDataVersionTag();
+    const hasOnlyThisHook =
+      process.execArgv.length === 0 &&
+      /^\s*--require[\s=]("[^"]*"|[^\s"]+)\s*$/.test(process.env.NODE_OPTIONS || '');
+    let tag = 0;
+    if (hasOnlyThisHook) {
+      for (let i = 0; i < process.execPath.length; i++) {
+        tag = (Math.imul(tag, 31) + process.execPath.charCodeAt(i)) | 0;
+      }
+    } else {
+      tag = require('node:v8').cachedDataVersionTag();
+    }
     if (Number.isInteger(tag)) {
       const hex = (tag >>> 0).toString(16).padStart(8, '0');
       cacheFile = `${file}.${process.version}-${process.platform}-${process.arch}-${hex}.v8cache`;

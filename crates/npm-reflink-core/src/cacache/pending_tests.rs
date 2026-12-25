@@ -290,9 +290,12 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
     let installed = Installed::new();
     let store = &installed.env.store;
     installed.owe("/first", None);
+    assert!(!installed.used.is_awaited_by_a_check(), "none ran yet");
+    fs::write(store.check_lock_path(), "").unwrap();
+    assert!(!installed.used.is_awaited_by_a_check(), "it was killed");
     let first = check_in_background(store, once_idle_for(Duration::from_secs(2)));
     wait_until("the first check to wait", || {
-        store.check_lock_path().is_file()
+        installed.used.is_awaited_by_a_check()
     });
     installed.damage();
     installed.owe("/second", None);
@@ -302,6 +305,29 @@ fn one_process_waits_for_the_store_and_takes_over_later_checks() {
     assert!(first.try_recv().is_err(), "the first check still waits");
     assert!(first.recv_timeout(DEADLINE).unwrap());
     assert!(installed.is_sound());
+    assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_check_an_install_leaves_to_a_process_that_is_about_to_end_is_done() {
+    let installed = Rc::new(Installed::new());
+    let store = &installed.env.store;
+    drop(store.read_guard().unwrap());
+    check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    installed.owe_after_only_adding_entries();
+    let late = Rc::clone(&installed);
+    let has_left = Rc::new(Cell::new(false));
+    let left = Rc::clone(&has_left);
+    let _about_to_end = pause::at_points(move || {
+        if !left.get() && late.pending_files().is_empty() {
+            late.owe_after_only_adding_entries();
+            left.set(late.used.is_awaited_by_a_check());
+        }
+        Ok(())
+    });
+
+    check_pending(store, once_idle_for(Duration::ZERO)).unwrap();
+    assert!(has_left.get(), "the install found the lock held");
     assert_eq!(installed.pending_files(), Vec::<PathBuf>::new());
 }
 

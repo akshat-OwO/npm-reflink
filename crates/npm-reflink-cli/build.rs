@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     env,
     error::Error,
+    fmt::Write as _,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -30,6 +31,10 @@ fn main() -> BuildResult<()> {
     let bundle = bundle(&manifest_dir)?;
     let out = out_dir.join(OUT_NAME);
     let tmp = out_dir.join(format!("{OUT_NAME}.tmp"));
+    println!(
+        "cargo::rustc-env=HOOK_BUNDLE_DIGEST={}",
+        blake3::hash(bundle.as_bytes())
+    );
     fs::write(&tmp, bundle)?;
     fs::rename(&tmp, &out)?;
     Ok(())
@@ -65,22 +70,27 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         }
     }
     check_functions(&out)?;
-    Ok(escape_non_ascii(&out))
+    one_byte_per_character(&out)
 }
 
-fn escape_non_ascii(bundle: &str) -> String {
-    let mut out = String::with_capacity(bundle.len());
-    let mut units = [0; 2];
-    for c in bundle.chars() {
-        if c.is_ascii() {
-            out.push(c);
+fn one_byte_per_character(script: &str) -> BuildResult<String> {
+    if let Some(line) = script
+        .lines()
+        .find(|line| !line.is_ascii() && (line.contains("String.raw") || line.contains("//")))
+    {
+        return Err(format!("a non-ASCII character can't be escaped here: {line}").into());
+    }
+    let mut out = String::with_capacity(script.len());
+    for character in script.chars() {
+        if character.is_ascii() {
+            out.push(character);
             continue;
         }
-        for unit in c.encode_utf16(&mut units) {
-            out.push_str(&format!("\\u{unit:04x}"));
+        for unit in character.encode_utf16(&mut [0; 2]) {
+            write!(out, "\\u{unit:04x}")?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn check_entry(entry: &str) -> BuildResult<()> {
