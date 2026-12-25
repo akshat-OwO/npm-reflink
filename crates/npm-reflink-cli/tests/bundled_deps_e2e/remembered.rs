@@ -84,7 +84,10 @@ fn a_saved_answer_never_keeps_shared_files_once_hardlinks_are_off() {
         "version": "1.0.0",
         "dependencies": { "host": "1.0.0", "other": "1.0.0" },
     });
-    let mut both = SideBySide::new(&bundling_host("latest", &["1.0.0", "1.1.0"]), &pkg);
+    let mut published = bundling_host("latest", &["1.0.0", "1.1.0"]);
+    published.retain(|package| package.name != "other");
+    published.push(package("other", "1.0.0", json!({ INDEX_JS: "" })));
+    let mut both = SideBySide::new(&published, &pkg);
     both.install(&["install"], "post-resolve fast-path: status=done");
     both.install(&["install"], SAVED);
     both.install(&["install"], CONFIRMED);
