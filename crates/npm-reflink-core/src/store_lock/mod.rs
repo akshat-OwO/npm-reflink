@@ -75,6 +75,7 @@ impl Store {
     }
 
     fn read_guard_uncached(&self) -> Result<StoreReadGuard, StoreError> {
+        self.ensure_sandbox_write_allowed()?;
         let path = self.lock_path();
         let lock_err = |source| StoreError::Lock {
             path: path.clone(),
@@ -122,6 +123,7 @@ impl Store {
     }
 
     pub fn try_evict_guard(&self) -> Result<EvictLock, StoreError> {
+        self.ensure_sandbox_write_allowed()?;
         let path = self.lock_path();
         match fs::metadata(self.root()) {
             Ok(_) => {}

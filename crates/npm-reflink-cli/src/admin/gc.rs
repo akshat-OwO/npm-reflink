@@ -7,7 +7,7 @@ use std::{
 
 use npm_reflink_core::{
     maintenance::{GcOptions, MaintenanceError, collect_garbage},
-    store::Store,
+    store::{Store, ensure_sandbox_store_allowed},
 };
 
 use super::{
@@ -66,6 +66,7 @@ pub fn run(
     now: SystemTime,
 ) -> Result<(String, bool), AdminError> {
     let root = env.store_root();
+    ensure_sandbox_store_allowed(&root).map_err(AdminError::from_sandbox)?;
     let store = Store::new(&root);
     let collected = collect_garbage(
         &store,

@@ -4,7 +4,10 @@ use std::{
 };
 
 use miette::Diagnostic;
-use npm_reflink_core::{maintenance::MaintenanceError, store::STORE_DIR_ENV};
+use npm_reflink_core::{
+    maintenance::MaintenanceError,
+    store::{STORE_DIR_ENV, StoreError, TEST_SANDBOX_ENV},
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, Diagnostic)]
@@ -60,4 +63,26 @@ pub enum AdminError {
         #[source]
         source: MaintenanceError,
     },
+
+    #[error(
+        "refusing to write `{path}` under real user home `{real_home}` while `{TEST_SANDBOX_ENV}=1`"
+    )]
+    #[diagnostic(help(
+        "set HOME and {STORE_DIR_ENV} to a temporary directory in tests, or unset {TEST_SANDBOX_ENV}"
+    ))]
+    SandboxRefused { path: PathBuf, real_home: PathBuf },
+}
+
+impl AdminError {
+    pub(crate) fn from_sandbox(err: StoreError) -> Self {
+        match err {
+            StoreError::SandboxRefused { path, real_home } => {
+                Self::SandboxRefused { path, real_home }
+            }
+            other => Self::SandboxRefused {
+                path: PathBuf::from(other.to_string()),
+                real_home: PathBuf::new(),
+            },
+        }
+    }
 }

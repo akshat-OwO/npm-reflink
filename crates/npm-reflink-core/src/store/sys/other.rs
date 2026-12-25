@@ -1,6 +1,15 @@
-use std::{fs, io, path::Path, time::SystemTime};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use super::FilesystemKind;
+
+#[cfg(not(unix))]
+pub(in crate::store) fn passwd_home_dir() -> Option<PathBuf> {
+    None
+}
 
 pub(in crate::store) fn boot_id() -> Option<String> {
     None

@@ -101,10 +101,29 @@ A full test run leaves the temp directory as it found it, also when tests fail.
 - **Wait for a worker that outlives npm.** The worker writes Packument Indexes after npm exits, and would create a deleted store again. With `NPM_REFLINK_DEBUG=1` it inherits npm's stderr, so `Command::output()` returns only when it has exited. Without debug, wait for the index files before the test ends.
 - **Give a Node script its own `TMPDIR`.** If the script calls `mkdtemp` in `os.tmpdir()`, start it with `TMPDIR` set to a `TempDir`, so its folders go even when it throws.
 - **npm's compile cache is in `target/`.** npm writes compiled JavaScript to the temp directory unless `NODE_COMPILE_CACHE` is set. `.cargo/config.toml` sets it for `cargo test`, unless you set it yourself.
+- **Real-`$HOME` test sandbox guard.** `.cargo/config.toml` sets `NPM_REFLINK_TEST_SANDBOX=1` for `cargo test`. When set, `hook`, `admin` (`enable`, `disable`, `gc`, `verify`) and `store` write paths refuse targets that resolve directly under the OS user's real home (including `~/.npm-reflink` and shell profiles) before touching disk, while allowing temporary `HOME` and store directories (including nested runner temp dirs). Unset when running production binaries; it has zero overhead when unset.
+- **Safe scratch cleanup.** Use `scripts/clean-scratch.sh <path>...` (supports `--dry-run`) to delete scratch folders containing read-only `0555`/`0444` Store Entries. It restores directory write bits without changing modes on hardlinked files or following symlinks, and refuses dangerous paths (`/`, `$HOME`, `$HOME/.npm-reflink`, top-level system dirs, repo root).
 
 - **Keep the `TempDir` alive.** In `Store::new(TempDir::new().unwrap().path())` the folder is deleted at the end of the statement, and the code under test creates it again. Bind the `TempDir` to a variable first.
 
 CI runs the suite with `TMPDIR` set to an empty folder and fails if anything is left in it. To check a change yourself, do the same and list the folder afterwards.
+
+## Local PR verification
+
+Use `scripts/verify-pr.sh` as one command before pushing a pull request:
+
+```bash
+scripts/verify-pr.sh --quick                     # Rust gate + tests under symlinked TMPDIR
+scripts/verify-pr.sh                             # + Linux /dev/shm non-CoW check + HARDLINKS=0
+scripts/verify-pr.sh --full                      # + npm 10,11,latest + parity.sh (--profile e2e)
+scripts/verify-pr.sh --npm 10,latest --test foo  # targeted filter across specific npm majors
+scripts/verify-pr.sh --clean-prefixes            # delete shared npm prefix cache
+```
+
+- **Shared locked npm prefix cache:** `--npm` provisions and reuses prefixes under `${NPM_REFLINK_NPM_CACHE:-$HOME/.cache/npm-reflink-dev/npm}` with atomic lock directories so concurrent threads never clobber each other.
+- **Symlinked `TMPDIR`:** sets `TMPDIR` through a symlink (`link-tmp -> real-tmp`) on both Linux and macOS to catch `/var/folders -> /private/var` canonicalization bugs locally, and fails if any test leaks files into it.
+- **Non-CoW and private-file checks:** on Linux with a writable non-CoW `/dev/shm`, runs `npm-reflink-fs` (`NPM_REFLINK_TEST_EXPECT=hardlink`) and `fast_path_cli` on `tmpfs` to emulate ext4; also exercises `NPM_REFLINK_HARDLINKS=0` with `NPM_REFLINK_TEST_SANDBOX=1`.
+- **Fast e2e builds (`[profile.e2e]`):** `cargo build --profile e2e -p npm-reflink-cli` builds `target/e2e/npm-reflink` with release optimizations (`lto = false`, `codegen-units = 16`, `debug = 0`, `strip = false`) so local parity runs stay fast without changing `[profile.release]`.
 
 ## Testing against real npm
 

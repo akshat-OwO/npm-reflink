@@ -152,6 +152,7 @@ impl Store {
     }
 
     fn ensure_shard_dir(&self, integrity: &Integrity, kind: EntryKind) -> Result<(), StoreError> {
+        self.ensure_sandbox_write_allowed()?;
         let version_dir = self.root.join(STORE_VERSION_DIR);
         let entries_dir = self.entries_dir_of(kind);
         let shard_dir = self.shard_dir(integrity, kind);
@@ -193,6 +194,7 @@ impl Store {
         integrity: &Integrity,
         kind: EntryKind,
     ) -> Result<(), StoreError> {
+        self.ensure_sandbox_write_allowed()?;
         let shard_dir = self.shard_dir(integrity, kind);
         self.ensure_not_being_deleted()
             .and_then(|()| {

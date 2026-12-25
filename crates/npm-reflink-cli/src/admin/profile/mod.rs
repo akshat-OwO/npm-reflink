@@ -10,6 +10,7 @@ use std::{
 };
 
 use clap::ValueEnum;
+use npm_reflink_core::store::{ensure_sandbox_home_allowed, ensure_sandbox_profile_allowed};
 
 use self::block::{created_by_enable, remove_blocks, upsert_block};
 use super::{
@@ -123,7 +124,14 @@ pub fn enable(
         return Ok(snippet(shell, &hook));
     }
 
+    ensure_sandbox_home_allowed(&env.home).map_err(AdminError::from_sandbox)?;
     let targets = enable_targets(env, shells)?;
+    let mut resolved_targets = Vec::with_capacity(targets.len());
+    for (shell, path) in targets {
+        let resolved = resolve_symlinks(&path).map_err(profile_err("resolve", &path))?;
+        ensure_sandbox_profile_allowed(&resolved).map_err(AdminError::from_sandbox)?;
+        resolved_targets.push((shell, path, resolved));
+    }
     crate::hook::ensure_hook_file(&env.home, current_exe).map_err(|source| {
         AdminError::WriteHook {
             path: hook.clone(),
@@ -133,8 +141,7 @@ pub fn enable(
 
     let mut out = format!("Hook: {}\n", env.display(&hook));
     let mut seen = BTreeSet::new();
-    for (shell, path) in targets {
-        let resolved = resolve_symlinks(&path).map_err(profile_err("resolve", &path))?;
+    for (shell, path, resolved) in resolved_targets {
         if !seen.insert(resolved.clone()) {
             continue;
         }
@@ -151,6 +158,7 @@ pub fn enable(
 }
 
 pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
+    ensure_sandbox_home_allowed(&env.home).map_err(AdminError::from_sandbox)?;
     let mut out = String::new();
     let mut seen = BTreeSet::new();
     let candidates = [
@@ -165,6 +173,7 @@ pub fn disable(env: &AdminEnv) -> Result<String, AdminError> {
         if !seen.insert(resolved.clone()) {
             continue;
         }
+        ensure_sandbox_profile_allowed(&resolved).map_err(AdminError::from_sandbox)?;
         let Some(bytes) = read_optional(&resolved).map_err(profile_err("read", &resolved))? else {
             continue;
         };
