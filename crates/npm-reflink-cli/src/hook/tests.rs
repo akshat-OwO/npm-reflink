@@ -272,6 +272,29 @@ fn main_module_is_ascii_so_v8_keeps_it_in_one_byte_strings() {
     assert!(MAIN_TEMPLATE.is_ascii());
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn ensure_hook_file_refuses_real_home_under_test_sandbox_and_allows_temp_home() {
+    use npm_reflink_core::store::{TEST_SANDBOX_ENV, real_user_home, test_sandbox_active};
+
+    assert!(
+        test_sandbox_active(),
+        "{TEST_SANDBOX_ENV}=1 must be active in cargo test"
+    );
+    if let Some(real_home) = real_user_home() {
+        let err = ensure_hook_file(&real_home, None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string().contains(TEST_SANDBOX_ENV),
+            "expected sandbox error message, got: {err}"
+        );
+    }
+
+    let temp = TempDir::new().unwrap();
+    let hook = ensure_hook_file(temp.path(), None).unwrap();
+    assert!(hook.is_file());
+}
+
 fn run_node(args: &[&str], env: &[(&str, &str)]) -> Option<String> {
     let mut cmd = Command::new("node");
     cmd.args(args)

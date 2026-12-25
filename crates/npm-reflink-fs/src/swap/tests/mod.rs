@@ -390,5 +390,6 @@ fn project_lock_serializes_threads_recovers_after_stale_file_and_cleans_up_on_dr
     assert!(!lock_file.exists());
 }
 
+mod model;
 #[cfg(unix)]
 mod recovery;

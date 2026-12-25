@@ -1,6 +1,7 @@
 use super::{hits, lint_source};
 use crate::Rule::{
-    NoComments, NoDocAttr, NoInlineTestModule, NoPathAttr, SafetyComment, UnsafeLocation,
+    NoComments, NoDocAttr, NoInlineTestModule, NoPathAttr, SafetyComment, SilentErrorDrop,
+    UnsafeLocation,
 };
 
 type Hits<'a> = &'a [(crate::Rule, usize)];
@@ -160,5 +161,111 @@ fn doc_attributes_are_banned_but_list_forms_are_allowed() {
     ];
     for (src, want) in cases {
         assert_eq!(hits(SRC, src), want.to_vec(), "{src}");
+    }
+}
+
+#[test]
+fn silent_error_drop_flags_critical_operations_in_production_code() {
+    let cases: &[(&str, &str, Hits<'_>)] = &[
+        (
+            "fn f() {\n    let _ = fs::write(p, b);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = std::fs::create_dir_all(p);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = store.move_aside(e, c, d, None);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = store.retire_build(i, k).is_some();\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = stage_swap(s, t, true, None).ok();\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _: io::Result<()> = fs::write(p, b);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = (fs::write(p, b));\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = write_hidden_lockfile(p, c, m);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = replace_hidden_lockfile(p, c, m);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() {\n    let _ = plan.write_lockfile_saves(p);\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() -> Result<(), E> {\n    let _ = write_hidden_lockfile(p, c, m)?;\n    let _ = replace_hidden_lockfile(p, c, m)?;\n    let _ = plan.write_lockfile_saves(p)?;\n    Ok(())\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = fs::write(p, b).or_else(|_| fs::write(q, b));\n}\n",
+            SRC,
+            &[(SilentErrorDrop, 2)],
+        ),
+        (
+            "fn f() -> io::Result<()> {\n    let _ = fs::write(p, b).or_else(|_| fs::write(q, b))?;\n    Ok(())\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = fs::write(p, b).or_else(|_| fs::write(q, b)).unwrap_or_else(|e| report(e));\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = fs::copy(p, q).unwrap_or_else(|e| { report(e); 0 });\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() -> io::Result<()> {\n    let _ = fs::write(p, b)?;\n    Ok(())\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() -> io::Result<()> {\n    let _ = fs::write(p, b).map_err(wrap)?;\n    Ok(())\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = fs::remove_file(p);\n    let _ = p;\n}\n",
+            SRC,
+            &[],
+        ),
+        (
+            "fn f() {\n    let _ = memo.record(|d| { fs::create_dir(d)?; fs::write(d, \"\") });\n}\n",
+            SRC,
+            &[],
+        ),
+        ("fn f() {\n    let _ = \"fs::write(p, b)\";\n}\n", SRC, &[]),
+        ("fn f() {\n    let _ = fs::write(p, b);\n}\n", TEST, &[]),
+    ];
+    for (src, rel, want) in cases {
+        assert_eq!(hits(rel, src), want.to_vec(), "{src}");
     }
 }
