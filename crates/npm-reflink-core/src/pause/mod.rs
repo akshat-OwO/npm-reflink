@@ -19,17 +19,16 @@ fn replace(pause: Option<Pause>) -> Option<Pause> {
 }
 
 #[must_use = "the work stops pausing as soon as this is dropped"]
-pub(crate) struct Pausing;
+pub(crate) struct Pausing(Option<Pause>);
 
 impl Drop for Pausing {
     fn drop(&mut self) {
-        drop(replace(None));
+        drop(replace(self.0.take()));
     }
 }
 
 pub(crate) fn at_points(pause: impl FnMut() -> io::Result<()> + 'static) -> Pausing {
-    drop(replace(Some(Box::new(pause))));
-    Pausing
+    Pausing(replace(Some(Box::new(pause))))
 }
 
 pub(crate) fn point() -> io::Result<()> {

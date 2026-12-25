@@ -617,29 +617,37 @@ fn a_sync_waits_for_a_longer_quiet_time_than_the_check_and_starts_over_after_an_
     let sync_dir = store.root().join(STORE_VERSION_DIR).join(SYNC_DIR);
     installed.damage();
     installed.owe("/app", None);
-    let started = Instant::now();
-    let check = check_in_background(
-        store,
-        CheckWait {
+    let (repaired_tx, repaired_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    let bg_store = store.clone();
+    let check = in_background(move |done| {
+        let mut gated = false;
+        let _gate = pause::at_points(move || {
+            if !gated {
+                gated = true;
+                let _ = repaired_tx.send(());
+                let _ = proceed_rx.recv();
+            }
+            Ok(())
+        });
+        let wait = CheckWait {
             idle_before_sync: IDLE_BEFORE_SYNC,
             ..once_idle_for(IDLE)
-        },
-    );
+        };
+        done.send(check_pending(&bg_store, wait).is_ok()).unwrap();
+    });
     let has_synced = || sync_dir.join("confirmed").exists();
-    wait_until("the check", || installed.is_sound());
-    std::thread::sleep(IDLE * 2);
-    assert!(!has_synced() || started.elapsed() >= IDLE_BEFORE_SYNC);
+    repaired_rx.recv_timeout(DEADLINE).unwrap();
+    assert!(installed.is_sound());
+    assert!(!has_synced());
 
+    std::thread::sleep(IDLE * 2);
     drop(Store::new(store.root()).read_guard().unwrap());
     let used = store.last_use().unwrap();
-    let reset_before_sync = started.elapsed() < IDLE_BEFORE_SYNC;
+    proceed_tx.send(()).unwrap();
     assert!(check.recv_timeout(DEADLINE).unwrap());
     assert!(has_synced());
-    if reset_before_sync {
-        assert!(used.elapsed().unwrap() >= IDLE_BEFORE_SYNC);
-    } else {
-        assert!(started.elapsed() >= IDLE_BEFORE_SYNC);
-    }
+    assert!(used.elapsed().unwrap() >= IDLE_BEFORE_SYNC);
 }
 
 #[test]

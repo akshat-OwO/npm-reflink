@@ -102,6 +102,7 @@ fn work_off(
         store.ensure_not_being_deleted()?;
         filed?;
         pending.settle()?;
+        pause::point()?;
     }
     Ok(())
 }
