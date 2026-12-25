@@ -101,10 +101,12 @@ pub struct GcOptions {
 pub struct GcReport {
     pub removed: Vec<EntryInfo>,
     pub removed_packument_indexes: Vec<PathBuf>,
+    pub removed_npm_answers: Vec<PathBuf>,
     pub removed_bytes: u64,
     pub stale_staging: Vec<PathBuf>,
     pub kept: u64,
     pub kept_packument_indexes: u64,
+    pub kept_npm_answers: u64,
     pub failures: Vec<MaintenanceError>,
 }
 
@@ -126,7 +128,7 @@ pub use verify_report::{EntryProvenance, EntryStatus, RepairAction, VerifiedEntr
 mod layout;
 #[cfg(test)]
 use layout::sorted_real_dirs;
-use layout::{PackumentIndexFile, scan};
+use layout::{CachedFile, scan};
 
 #[cfg(test)]
 mod tests;

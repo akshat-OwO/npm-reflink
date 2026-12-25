@@ -88,6 +88,10 @@ pub enum IneligibleReason {
         path: String,
         detail: String,
     },
+    UncheckedSpec {
+        path: String,
+        detail: String,
+    },
     WorkspaceOutOfSync {
         detail: String,
     },

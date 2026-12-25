@@ -64,6 +64,8 @@ function installExtractHook(
   const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
   const tarballFallsBack = gitCacheEnabled ? gitTarballFallbackRule(fs, path, pacotePath) : null;
   const npmConfig = captureNpmConfig(path, npmDir);
+  const npmQuestions =
+    postResolve && mayUseNpmAnswer(postResolve) ? recordNpmQuestions(pacote) : null;
   const linkedIntegrity = new Map();
   const extractedIntegrity = new Map();
   const pendingResolutions = new Set();
@@ -175,6 +177,7 @@ function installExtractHook(
     arboristLib,
     path,
     npmConfig,
+    npmQuestions,
     isolateTreeOnce,
     treeNeedsNoIsolation,
     isolatePackageOnce,

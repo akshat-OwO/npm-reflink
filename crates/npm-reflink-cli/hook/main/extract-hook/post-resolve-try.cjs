@@ -57,6 +57,15 @@ async function tryPostResolve(x, r, arb, options) {
     let bundlers = linked
       ? { unloaded: [], loaded: [], fromBundles: [] }
       : postResolveBundlers(tree);
+    if (!fresh && postResolveReplacesBundled(bundlers.loaded, { installed, options: opts })) {
+      const context = { arboristLib, path, installed, options: opts };
+      const refused = await postResolvePutBackBundled(arb, tree, context);
+      if (refused) {
+        return why_(refused);
+      }
+      bundlers = postResolveBundlers(tree);
+      debugLog('post-resolve fast-path: npm put bundled packages back');
+    }
     if (!fresh && bundlers.loaded.length > 0) {
       const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
       const rejected = postResolveRejectedInBundle(bundlers, {
@@ -193,6 +202,7 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
+  x.npmLockfile = lockJson;
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
   const git = installsGit && !foretold ? postResolveGitSession(x, arb) : null;
   const answer = foretold

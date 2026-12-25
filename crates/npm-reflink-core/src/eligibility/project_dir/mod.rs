@@ -10,9 +10,16 @@ pub struct EvaluatedDir {
     pub argv: Vec<String>,
     pub integrity_lookup: LookupStats,
     pub resolvable: bool,
-    pub if_resolved_unchanged: Option<Box<Plan>>,
+    pub if_resolved_unchanged: Option<PlanIfUnchanged>,
+    pub installs_if_confirmed: bool,
     pub unresolvable_because: Option<&'static str>,
     pub rules_out_linked: bool,
+}
+
+#[derive(Debug)]
+pub enum PlanIfUnchanged {
+    Resolved(Box<Plan>),
+    Confirmed(Box<Plan>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +33,7 @@ pub struct IntegrityDirs {
     pub resolved_unsupported: Option<Arc<BTreeSet<String>>>,
     pub resolved_link_bins: Option<Arc<BTreeMap<String, BTreeMap<String, String>>>>,
     pub resolved_extraneous: Option<Arc<ExtraneousFlags>>,
+    pub confirmed_by_npm: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -57,6 +65,7 @@ impl IntegrityDirs {
             skips: skipped.or_else(|| unsupported.map(KnownSkips::Unsupported)),
             unpacked: None,
             is_final_tree: self.resolved_by_npm(),
+            unchecked_specs: self.confirmed_by_npm,
         }
     }
 
@@ -384,6 +393,7 @@ pub(crate) fn evaluate_lockfile_raw(
                 .or(dirs.known_by_npm().skips),
             unpacked: Some(unpacked),
             is_final_tree: dirs.resolved_by_npm(),
+            unchecked_specs: true,
         },
     )
 }

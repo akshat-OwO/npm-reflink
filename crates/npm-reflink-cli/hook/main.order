@@ -34,6 +34,7 @@ entry/interrupts.cjs
 entry/prefetch.cjs
 entry/git.cjs
 entry/prefetch-fast-path.cjs
+post-resolve/saved-answer.cjs
 entry/dispatch.cjs
 entry/finish.cjs
 entry/finish-fast-path.cjs
@@ -48,9 +49,13 @@ npm-patches/load-when-used.cjs
 npm-patches/reify-audit.cjs
 post-resolve/post-resolve.cjs
 post-resolve/bundled-entries.cjs
+post-resolve/kept-bundles.cjs
 post-resolve/skipped-packages.cjs
 post-resolve/skipped-bundlers.cjs
 post-resolve/foretold.cjs
+post-resolve/npm-questions.cjs
+post-resolve/npm-answer.cjs
+entry/confirm.cjs
 hidden-lockfile/load-check.cjs
 extract-hook/interrupt-undo.cjs
 resolution-prefetch/locked-set.cjs

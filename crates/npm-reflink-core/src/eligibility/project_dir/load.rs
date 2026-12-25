@@ -25,6 +25,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         integrity_lookup: LookupStats::default(),
         resolvable: false,
         if_resolved_unchanged: None,
+        installs_if_confirmed: false,
         unresolvable_because: None,
         rules_out_linked: false,
     };
@@ -215,7 +216,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         }
         Err(reason) => Eligibility::Ineligible(reason),
     };
-    let evaluate_as_resolved = |lookup: &mut LocalLookup, is_final_tree: bool| {
+    let evaluate_knowing = |lookup: &mut LocalLookup, resolved: bool, known: KnownPackages<'_>| {
         let mut again = CliArgv {
             args: &argv_refs,
             command_at: args.command_at,
@@ -234,36 +235,56 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             Some(cwd),
             &mut FirstReason,
             lookup,
-            true,
-            KnownPackages {
-                is_final_tree,
-                ..KnownPackages::default()
-            },
+            resolved,
+            known,
         )
         .ok()
         .map(Box::new)
     };
+    let evaluate_as_resolved = |lookup: &mut LocalLookup, is_final_tree: bool| {
+        let known = KnownPackages {
+            is_final_tree,
+            ..KnownPackages::default()
+        };
+        evaluate_knowing(lookup, true, known)
+    };
+    let evaluate_as_confirmed = |lookup: &mut LocalLookup| {
+        let known = KnownPackages {
+            unchecked_specs: true,
+            ..KnownPackages::default()
+        };
+        evaluate_knowing(lookup, false, known)
+    };
+    let only_unchecked = matches!(
+        decision,
+        Eligibility::Ineligible(IneligibleReason::UncheckedSpec { .. })
+    );
     let mut resolvable = resolved.is_none()
         && InstallCommand::parse(&command) == Some(InstallCommand::Install)
         && matches!(
             decision,
             Eligibility::Ineligible(
                 IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::UncheckedSpec { .. }
                     | IneligibleReason::WorkspaceOutOfSync { .. }
                     | IneligibleReason::DependencyFlags { .. }
             )
         );
+    let mut installs_if_confirmed = false;
     if resolved.is_none()
         && InstallCommand::parse(&command) == Some(InstallCommand::Ci)
         && matches!(
             decision,
             Eligibility::Ineligible(
                 IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::UncheckedSpec { .. }
                     | IneligibleReason::DependencyFlags { .. }
             )
         )
     {
         resolvable = evaluate_as_resolved(&mut lookup, false).is_some();
+        installs_if_confirmed =
+            resolvable && only_unchecked && evaluate_as_confirmed(&mut lookup).is_some();
     }
     let mut unresolvable_because = None;
     if resolvable
@@ -279,7 +300,13 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         && cwd
             .join(crate::hidden_lockfile::HIDDEN_LOCKFILE_REL)
             .is_file())
-    .then(|| evaluate_as_resolved(&mut lookup, true))
+    .then(|| {
+        only_unchecked
+            .then(|| evaluate_as_confirmed(&mut lookup))
+            .flatten()
+            .map(PlanIfUnchanged::Confirmed)
+            .or_else(|| evaluate_as_resolved(&mut lookup, true).map(PlanIfUnchanged::Resolved))
+    })
     .flatten();
     let argv = cli.normalized.take().unwrap_or(args.args);
     EvaluatedDir {
@@ -291,6 +318,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         integrity_lookup: lookup.stats,
         resolvable,
         if_resolved_unchanged,
+        installs_if_confirmed,
         unresolvable_because,
         rules_out_linked,
     }

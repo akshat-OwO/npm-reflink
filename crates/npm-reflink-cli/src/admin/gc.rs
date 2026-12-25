@@ -99,6 +99,9 @@ pub fn run(
         for path in &report.removed_packument_indexes {
             let _ = writeln!(out, "  packument-index {}", env.display(path));
         }
+        for path in &report.removed_npm_answers {
+            let _ = writeln!(out, "  npm-answer {}", env.display(path));
+        }
         for path in &report.stale_staging {
             let _ = writeln!(out, "  staging {}", env.display(path));
         }
@@ -118,6 +121,13 @@ pub fn run(
         1 => out.push_str(" and 1 packument index"),
         n => {
             let _ = write!(out, " and {n} packument indexes");
+        }
+    }
+    match report.removed_npm_answers.len() {
+        0 => {}
+        1 => out.push_str(" and 1 saved npm answer"),
+        n => {
+            let _ = write!(out, " and {n} saved npm answers");
         }
     }
     match report.stale_staging.len() {
