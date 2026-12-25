@@ -60,11 +60,11 @@ fn first_answer(tree: LeftOut) -> Option<serde_json::Value> {
     let workspace = serde_json::json!({
         "name": "ws",
         "version": "1.0.0",
-        "peerDependencies": { "left-out": "^01.0.0" },
+        "peerDependencies": { "left-out": "^1.0.0beta" },
     });
     let locked_workspace = serde_json::json!({
         "version": "1.0.0",
-        "peerDependencies": { "left-out": "^01.0.0" },
+        "peerDependencies": { "left-out": "^1.0.0beta" },
     });
     let link = serde_json::json!({ "resolved": "ws", "link": true });
     let mut lockfile = serde_json::json!({
