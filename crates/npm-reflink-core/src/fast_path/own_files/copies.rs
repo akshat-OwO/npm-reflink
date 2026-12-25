@@ -58,17 +58,17 @@ pub(super) fn replace_with_copies(
     materializer: &dyn PackageMaterializer,
     umask: Umask,
     skipped: &Skipped,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let replacing = Replacing {
         materializer,
         umask,
         skipped,
     };
-    let mut every_file = true;
-    for tree in found.trees.iter().filter(|tree| !tree.files.is_empty()) {
-        every_file &= replacing.in_tree(tree)? == tree.files.len();
-    }
-    Ok(every_file)
+    found
+        .trees
+        .iter()
+        .filter(|tree| !tree.files.is_empty())
+        .try_for_each(|tree| replacing.in_tree(tree))
 }
 
 struct Replacing<'a> {
@@ -78,7 +78,7 @@ struct Replacing<'a> {
 }
 
 impl Replacing<'_> {
-    fn in_tree(&self, tree: &Tree) -> Result<usize, String> {
+    fn in_tree(&self, tree: &Tree) -> Result<(), String> {
         let _modified: Vec<KeepsModified<'_>> = tree
             .node_modules
             .ancestors()
@@ -97,33 +97,29 @@ impl Replacing<'_> {
         folders
             .par_chunks(FOLDERS_PER_COPIES_FOLDER)
             .enumerate()
-            .map(|(index, folders)| {
+            .try_for_each(|(index, folders)| {
                 let copies = staging.path.join(index.to_string());
                 Skipped::nothing().copied(&copies, fs::create_dir(&copies))?;
-                folders
-                    .iter()
-                    .enumerate()
-                    .map(|(index, files)| self.in_folder(files, &copies.join(index.to_string())))
-                    .sum()
+                folders.iter().enumerate().try_for_each(|(index, files)| {
+                    self.in_folder(files, &copies.join(index.to_string()))
+                })
             })
-            .try_reduce(|| 0, |all, more| Ok(all + more))
     }
 
-    fn in_folder(&self, files: &[SharedFile], copy: &Path) -> Result<usize, String> {
+    fn in_folder(&self, files: &[SharedFile], copy: &Path) -> Result<(), String> {
         let _modified = files
             .first()
             .and_then(|file| file.path.parent())
             .map(KeepsModified::of);
-        let mut replaced = 0;
         for (index, file) in files.iter().enumerate() {
             let copy = copy.with_extension(index.to_string());
             let copied = fault::step("shared-file-copied", || {
                 copy_file(file, &copy, self.materializer, self.umask)
             })
             .and_then(|()| fault::step("shared-file-replaced", || fs::rename(&copy, &file.path)));
-            replaced += usize::from(self.skipped.copied(&file.path, copied)?.is_some());
+            self.skipped.copied(&file.path, copied)?;
         }
-        Ok(replaced)
+        Ok(())
     }
 }
 

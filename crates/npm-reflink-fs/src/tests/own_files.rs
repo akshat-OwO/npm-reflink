@@ -330,3 +330,42 @@ fn before_scripts_whatever_can_be_read_gets_its_own_copy() {
     let given = project.own_files().give_before_scripts().unwrap();
     assert_eq!((given.files, given.recorded), (0, true));
 }
+
+#[test]
+fn only_a_package_with_an_unread_folder_stays_marked_for_the_next_install() {
+    let project = Project::new();
+    let read_only = |rel: &str| {
+        project.write(rel, "contents\n");
+        fs::set_permissions(project.path(rel), fs::Permissions::from_mode(0o444)).unwrap();
+    };
+    let [whole, partly] =
+        ["node_modules/whole", "node_modules/partly"].map(|rel| project.path(rel));
+    project.link("whole", 0o444, "node_modules/whole/index.js");
+    project.link("partly", 0o444, "node_modules/partly/index.js");
+    read_only("node_modules/partly/lib/only_link.js");
+    for package in [&whole, &partly] {
+        sys::set_hardlink_marker(package);
+    }
+    let hidden = partly.join("lib");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        return;
+    }
+
+    let given = project.own_files().give_before_scripts();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    read_only("node_modules/whole/made_by_a_script.js");
+
+    assert!(given.unwrap_err().contains("partly/lib"));
+    assert!(!sys::has_hardlink_marker(&whole));
+    assert!(sys::has_hardlink_marker(&partly));
+
+    project.own_files().give_before_scripts().unwrap();
+
+    let mode = |file: PathBuf| meta(&file).mode() & 0o7777;
+    assert_eq!(mode(hidden.join("only_link.js")), 0o644);
+    assert_eq!(mode(partly.join("index.js")), 0o644);
+    assert_eq!(mode(whole.join("made_by_a_script.js")), 0o444);
+    assert!(!sys::has_hardlink_marker(&partly));
+    assert!(project.record().is_some());
+}

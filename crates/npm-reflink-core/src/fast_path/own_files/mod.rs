@@ -112,10 +112,11 @@ impl<'a> OwnFiles<'a> {
         };
         let before = record::state(self.cwd, &self.trees);
         let found = walk::walk(self, skipped)?;
-        if found.has_leftovers()
-            && copies::replace_with_copies(&found, self.materializer, self.umask, skipped)?
-        {
-            for package in &found.marked {
+        if found.has_leftovers() {
+            copies::replace_with_copies(&found, self.materializer, self.umask, skipped)?;
+        }
+        for package in &found.marked {
+            if !skipped.is_inside(package) {
                 self.materializer.clear_hardlink_marker(package);
             }
         }
