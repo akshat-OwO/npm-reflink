@@ -47,6 +47,10 @@ mod damage;
 #[cfg(test)]
 mod dependencies_scripts;
 
+#[cfg(unix)]
+#[cfg(test)]
+mod foretold;
+
 #[cfg(test)]
 mod skipped_optionals;
 

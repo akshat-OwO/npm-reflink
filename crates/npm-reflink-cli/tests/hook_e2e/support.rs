@@ -206,3 +206,23 @@ pub(super) fn npm_json_text(value: &serde_json::Value, indent: &str, newline: &s
     out.push('\n');
     out.replace('\n', newline)
 }
+
+pub(super) fn run_with_npm_dir(script: &str) {
+    if !assert_npm_available() {
+        return;
+    }
+    let Some((_, npm_dir)) = detect_active_npm_runtime() else {
+        assert!(
+            !require_npm_parity(),
+            "could not resolve the active npm directory"
+        );
+        return;
+    };
+    let out = Command::new("node")
+        .args(["-e", script])
+        .arg(hook_bundle_path())
+        .arg(&npm_dir)
+        .output()
+        .expect("run node");
+    assert!(out.status.success(), "node failed: {}", stderr_str(&out),);
+}

@@ -16,7 +16,7 @@ function finishWithNpmIfNeeded(h, f) {
     process.exitCode = code;
   };
   const finishWithNpm = (served) => {
-    useNpmCompileCache(npmDir);
+    readNpmCompileCache(npmDir);
     if (ui && !preloadNpmDisplay(fs, path, npmDir)) {
       ui.close();
     }

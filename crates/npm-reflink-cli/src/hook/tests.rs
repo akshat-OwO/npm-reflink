@@ -9,7 +9,7 @@ use std::{
 
 use npm_reflink_testing::TempDir;
 
-use super::ensure_hook_file;
+use super::{MAIN_TEMPLATE, ensure_hook_file};
 
 fn hook_main_module(loader: &str) -> Option<&str> {
     loader.lines().find_map(|line| {
@@ -115,6 +115,53 @@ for (const file of process.argv.slice(1)) {
         result.is_some() || std::env::var_os("CI").is_none(),
         "Node is required in CI"
     );
+}
+
+#[test]
+fn loader_opens_the_main_module_for_every_command_it_handles() {
+    let script = r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const [, loader, main] = process.argv;
+const { parseNpmCommand } = require(main);
+const names = ['access', 'add', 'audit', 'ci', 'clean-install', 'dedupe', 'exec', 'i', 'install',
+  'install-ci-test', 'install-test', 'link', 'ls', 'rb', 'rebuild', 'run', 'test', 'udpate',
+  'uninstall', 'up', 'update', 'upgrade', 'version'];
+const script = new vm.Script(fs.readFileSync(loader, 'utf8'));
+for (const name of names) {
+  for (const args of [[name], ['--silent', name], [name, '--omit', 'dev']]) {
+    let opened = false;
+    script.runInNewContext({
+      __dirname: '/hook', module: {},
+      process: {argv: ['node', '/npm/bin/npm-cli.js', ...args], env: {}, platform: 'linux'},
+      require: id => id !== 'node:fs' ? require(id) : {
+        realpathSync: path => path,
+        readFileSync() { opened = true; throw new Error('fixture ends here'); },
+      },
+    });
+    assert.equal(opened, parseNpmCommand(args) !== null, args.join(' '));
+  }
+}
+";
+    let result = run_node(
+        &[
+            "-e",
+            script,
+            concat!(env!("CARGO_MANIFEST_DIR"), "/hook/loader.cjs"),
+            concat!(env!("OUT_DIR"), "/hook.bundle.cjs"),
+        ],
+        &[],
+    );
+    assert!(
+        result.is_some() || std::env::var_os("CI").is_none(),
+        "Node is required in CI"
+    );
+}
+
+#[test]
+fn main_module_is_ascii_so_v8_keeps_it_in_one_byte_strings() {
+    assert!(MAIN_TEMPLATE.is_ascii());
 }
 
 fn run_node(args: &[&str], env: &[(&str, &str)]) -> Option<String> {

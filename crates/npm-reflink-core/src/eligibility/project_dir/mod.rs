@@ -10,7 +10,9 @@ pub struct EvaluatedDir {
     pub argv: Vec<String>,
     pub integrity_lookup: LookupStats,
     pub resolvable: bool,
+    pub if_resolved_unchanged: Option<Box<Plan>>,
     pub unresolvable_because: Option<&'static str>,
+    pub rules_out_linked: bool,
 }
 
 #[derive(Debug, Clone, Default)]

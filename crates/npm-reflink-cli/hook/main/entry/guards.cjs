@@ -121,7 +121,7 @@ function hookContext() {
   const ui = progressWanted(npmDir, process.argv.slice(2))
     ? createInstallProgress(startedAt)
     : null;
-  const installWithNpm = (note, probedSources, postResolve = null) => {
+  const installWithNpm = (note, probedSources, postResolve = null, rulesOutLinked = false) => {
     const stats = installExtractHook(
       fs,
       path,
@@ -131,6 +131,7 @@ function hookContext() {
       probedSources,
       startedAt,
       postResolve,
+      rulesOutLinked,
     );
     installNpmPathUi({ fs, path, npmDir, npmVersion, note, stats, startedAt });
     followNpmProgress(fs, path, npmDir, note);

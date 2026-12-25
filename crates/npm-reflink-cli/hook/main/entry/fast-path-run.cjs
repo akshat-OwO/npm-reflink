@@ -1,3 +1,9 @@
+function printStatusWithoutRun(status) {
+  if (isDebugEnabled()) {
+    process.stderr.write(`[npm-reflink] fast-path status=${status} without a run\n`);
+  }
+}
+
 function attachFastPathRun(h) {
   const {
     fpArgs,
@@ -85,12 +91,12 @@ function attachFastPathRun(h) {
   };
 
   const probedSources = new Map();
-  const fallBackToNpm = (reason, postResolve = null) => {
+  const fallBackToNpm = (reason, postResolve = null, rulesOutLinked = false) => {
     debugLog(`fallback: ${reason}`);
     if (debug) {
       debugLog(`timeline fallback=${Date.now()}`);
     }
-    installWithNpm(fallbackNote(reason), probedSources, postResolve);
+    installWithNpm(fallbackNote(reason), probedSources, postResolve, rulesOutLinked);
   };
 
   const postResolveRun = (answer) => {
@@ -103,7 +109,7 @@ function attachFastPathRun(h) {
     const args = fpArgs.filter((arg) => arg !== '--fallback-on-root-scripts');
     const sep = args.indexOf('--');
     args.splice(sep === -1 ? args.length : sep, 0, '--resolved-lockfile-stdin');
-    return { args, timeout, cwd };
+    return { args, timeout, cwd, ifUnchanged: answer.ifUnchanged };
   };
 
   const reportReasons = (res) => {

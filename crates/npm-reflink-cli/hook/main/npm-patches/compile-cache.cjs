@@ -1,4 +1,4 @@
-let npmCompileCacheTried = false;
+let npmCompileCacheOn = false;
 
 function turnsOnCompileCache(cliSource) {
   const code = stripJsComments(cliSource);
@@ -47,21 +47,29 @@ function installerIsInCompileCache(npmDir) {
   });
 }
 
-function useNpmCompileCache(npmDir) {
-  if (npmCompileCacheTried) {
+function turnOnNpmCompileCache(npmDir, isWorthIt) {
+  if (npmCompileCacheOn) {
     return;
   }
-  npmCompileCacheTried = true;
   try {
     const { enableCompileCache } = require('node:module');
-    if (typeof enableCompileCache !== 'function' || !installerIsInCompileCache(npmDir)) {
+    if (typeof enableCompileCache !== 'function' || !isWorthIt()) {
       return;
     }
     const cli = require('node:path').join(npmDir, 'lib', 'cli.js');
     if (turnsOnCompileCache(require('node:fs').readFileSync(cli, 'utf8'))) {
       enableCompileCache();
     }
+    npmCompileCacheOn = true;
   } catch (err) {
     debugLog(`npm's compile cache not turned on: ${err && err.message}`);
   }
+}
+
+function readNpmCompileCache(npmDir) {
+  turnOnNpmCompileCache(npmDir, () => installerIsInCompileCache(npmDir));
+}
+
+function fillNpmCompileCache(npmDir) {
+  turnOnNpmCompileCache(npmDir, () => true);
 }

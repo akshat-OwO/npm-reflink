@@ -165,11 +165,11 @@ pub fn isolate_hardlinked_tree_in_cwd(
     store: &Store,
     materializer: &dyn PackageMaterializer,
     npm_umask: Umask,
-) -> Result<(), FastPathError> {
+) -> Result<bool, FastPathError> {
     #[cfg(not(unix))]
     {
         let _ = (cwd, store, materializer, npm_umask);
-        Ok(())
+        Ok(false)
     }
 
     #[cfg(unix)]
@@ -191,7 +191,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
             }
         }
         if nm_roots.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut raw_pkg_dirs: Vec<PathBuf> = Vec::new();
@@ -223,7 +223,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
             dir_needs_isolation(dir, store_dirs, *has_marker, owner_writable_under_umask)
         });
         if !needs_work {
-            return Ok(());
+            return Ok(false);
         }
 
         let _lock = lock_project(materializer, root_nm)?;
@@ -250,6 +250,7 @@ pub fn isolate_hardlinked_tree_in_cwd(
                 }
                 Ok(())
             })
+            .map(|()| true)
     }
 }
 

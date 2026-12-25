@@ -12,9 +12,10 @@ use crate::{
 
 const ORDER: &str = "crates/npm-reflink-cli/hook/main.order";
 const PRELUDE: &str = "prelude.cjs";
-const PLACEHOLDERS: [&str; 4] = [
+const PLACEHOLDERS: [&str; 5] = [
     "'__NPM_REFLINK_VERSION__'",
     "'__NPM_REFLINK_BIN__'",
+    "'__NPM_REFLINK_BIN_SIZE__'",
     "'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'",
     "'__NPM_REFLINK_MINIMUM_NPM_VERSION__'",
 ];

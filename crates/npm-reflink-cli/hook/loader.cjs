@@ -2,6 +2,19 @@
 'use strict';
 
 const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
+const HANDLED_COMMANDS = [
+  'install',
+  'i',
+  'add',
+  'ci',
+  'clean-install',
+  'update',
+  'up',
+  'upgrade',
+  'udpate',
+  'rebuild',
+  'rb',
+];
 
 (function npmReflinkLoader() {
   if (process.env.NPM_REFLINK === '0') {
@@ -21,6 +34,10 @@ const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
   const normEntry =
     process.platform === 'win32' ? realEntry.replace(/\\/g, '/').toLowerCase() : realEntry;
   if (!normEntry.endsWith('/npm/bin/npm-cli.js') && !normEntry.endsWith('/npm/lib/cli.js')) {
+    return;
+  }
+
+  if (!process.argv.slice(2).some((arg) => HANDLED_COMMANDS.includes(arg))) {
     return;
   }
 
