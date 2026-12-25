@@ -313,6 +313,11 @@ fn a_projects_own_scripts_edit_no_file_another_project_uses() {
         let stderr = stderr_str(&out);
         assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
         assert!(!stderr.contains("npm warn"), "{label}: {stderr}");
+        let npm_runs_it = label != "rebuild" || npm_major_version() < Some(12);
+        assert_eq!(script_ran(&vanilla), npm_runs_it, "{label}: {stderr}");
+        if !npm_runs_it {
+            continue;
+        }
         assert_eq!(
             snapshot_tree(&other.join("node_modules")),
             others,
@@ -320,8 +325,8 @@ fn a_projects_own_scripts_edit_no_file_another_project_uses() {
         );
         assert_projects_match(&vanilla, &hooked);
         assert_eq!(
-            shared_or_read_only(&hooked).is_empty(),
-            script_ran(&vanilla),
+            shared_or_read_only(&hooked),
+            Vec::<PathBuf>::new(),
             "{label}: {stderr}"
         );
         if label == "added" {
