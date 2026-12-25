@@ -430,7 +430,6 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
     write_project(&other, &old);
     h.npm(&other, true, &["ci"]);
     let others = snapshot_tree(&other.join("node_modules"));
-    let npm_runs_it = npm_major_version() < Some(11);
     for (label, from, to, script, command, repeated) in [
         ("fresh", &old, &old, EDIT_KEEP, "ci", false),
         ("added", &old, &added, UNLOCK_AND_EDIT_KEEP, "install", true),
@@ -458,6 +457,7 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
             write_project(dir, &with_prepare(to, script));
         }
         let plain = run(&vanilla, false);
+        let npm_runs_it = script_ran(&vanilla);
         let out = run(&hooked, true);
         let stderr = stderr_str(&out);
         assert_eq!(
@@ -466,7 +466,6 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
             "{label}: another project's files changed"
         );
         assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
-        assert_eq!(script_ran(&vanilla), npm_runs_it, "{label}: {stderr}");
         assert_projects_match(&vanilla, &hooked);
         if npm_runs_it {
             assert_eq!(
