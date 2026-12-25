@@ -1,3 +1,5 @@
+use std::os::unix::fs::MetadataExt as _;
+
 use super::*;
 
 pub(super) struct Harness {
@@ -275,4 +277,20 @@ pub(super) fn assert_projects_match(vanilla: &Path, hooked: &Path) {
             "{file} differs from vanilla npm"
         );
     }
+}
+
+pub(super) fn shared_or_read_only(dir: &Path) -> Vec<PathBuf> {
+    fn add(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            if meta.is_dir() {
+                add(&entry.path(), found);
+            } else if meta.is_file() && (meta.nlink() > 1 || meta.mode() & 0o200 == 0) {
+                found.push(entry.path());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    add(&dir.join("node_modules"), &mut found);
+    found
 }

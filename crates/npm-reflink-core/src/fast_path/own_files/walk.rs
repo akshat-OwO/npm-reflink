@@ -29,7 +29,7 @@ struct Linked {
 
 pub(super) struct Tree {
     pub(super) node_modules: PathBuf,
-    pub(super) inodes: Vec<Vec<SharedFile>>,
+    pub(super) files: Vec<SharedFile>,
 }
 
 pub(super) struct Found {
@@ -40,7 +40,7 @@ pub(super) struct Found {
 
 impl Found {
     pub(super) fn has_leftovers(&self) -> bool {
-        !self.marked.is_empty() || self.trees.iter().any(|tree| !tree.inodes.is_empty())
+        !self.marked.is_empty() || self.trees.iter().any(|tree| !tree.files.is_empty())
     }
 }
 
@@ -51,37 +51,27 @@ pub(super) fn walk(own: &OwnFiles<'_>) -> Result<Found, String> {
     };
     let mut trees = Vec::new();
     let mut marked = Vec::new();
-    let mut by_inode: BTreeMap<FileId, (usize, Vec<SharedFile>)> = BTreeMap::new();
+    let mut links_inside: BTreeMap<FileId, u64> = BTreeMap::new();
     for tree in &own.trees {
         let node_modules = own.cwd.join(tree);
         let mut linked = walk.tree(&node_modules)?;
         marked.append(&mut linked.marked);
-        for file in linked.files {
-            by_inode
-                .entry(file.id)
-                .or_insert_with(|| (trees.len(), Vec::new()))
-                .1
-                .push(file);
+        for file in &linked.files {
+            *links_inside.entry(file.id).or_default() += 1;
         }
         trees.push(Tree {
             node_modules,
-            inodes: Vec::new(),
+            files: linked.files,
         });
     }
 
     let mut shared = 0;
-    for (tree, files) in by_inode.into_values() {
-        let is_shared = files
-            .first()
-            .is_some_and(|file| file.links != files.len() as u64);
-        let keeps_store_mode = files.iter().any(|file| file.marked && file.has_store_mode);
-        if !is_shared && !keeps_store_mode {
-            continue;
-        }
-        if is_shared {
-            shared += files.len();
-        }
-        trees[tree].inodes.push(files);
+    for tree in &mut trees {
+        tree.files.retain(|file| {
+            let is_shared = links_inside.get(&file.id) != Some(&file.links);
+            shared += usize::from(is_shared);
+            is_shared || file.marked && file.has_store_mode
+        });
     }
     Ok(Found {
         trees,

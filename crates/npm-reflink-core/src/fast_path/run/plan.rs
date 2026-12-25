@@ -282,6 +282,7 @@ fn trees_with_own_files(ctx: &RunCtx<'_>, plan: &Plan) -> Option<BTreeSet<String
     let checked = own_files(ctx, collect_top_nm_roots(plan)).check();
     if ctx.opts.debug {
         let found = match &checked {
+            Ok(checked) if checked.recorded => "recorded".to_owned(),
             Ok(checked) if checked.is_done() => "every file is its own".to_owned(),
             Ok(checked) => format!("{} shared files", checked.shared),
             Err(why) => why.clone(),

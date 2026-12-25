@@ -134,8 +134,8 @@ fn every_shared_file_gets_its_own_copy_wherever_it_is() {
     for (case, mode, rel, _) in cases {
         project.link(case, mode, rel);
     }
-    project.link("two names", 0o444, "node_modules/plain/tool");
-    project.link("two names", 0o444, "node_modules/other/tool");
+    project.link("one version, two places", 0o444, "node_modules/plain/tool");
+    project.link("one version, two places", 0o444, "node_modules/other/tool");
     project.write("node_modules/plain/edited.js", "edited\n");
     fs::hard_link(
         project.path("node_modules/plain/edited.js"),
@@ -175,12 +175,9 @@ fn every_shared_file_gets_its_own_copy_wherever_it_is() {
         assert_eq!(meta(&store).nlink(), 1, "{case}");
         assert_eq!(meta(&store).mode() & 0o7777, store_mode, "{case}");
     }
-    let tool = meta(&project.path("node_modules/plain/tool"));
-    assert_eq!(tool.nlink(), 2);
-    assert_eq!(
-        tool.ino(),
-        meta(&project.path("node_modules/other/tool")).ino()
-    );
+    for tool in ["node_modules/plain/tool", "node_modules/other/tool"] {
+        assert_eq!(meta(&project.path(tool)).nlink(), 1, "{tool}");
+    }
     assert_eq!(
         meta(&project.path("node_modules/plain/edited.js")).ino(),
         edited

@@ -23,6 +23,7 @@ pub(super) fn own_files(
                 "ok": true,
                 "done": checked.is_done(),
                 "shared": checked.shared,
+                "recorded": checked.recorded,
                 "trees": checked.trees,
             })
         }),

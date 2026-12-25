@@ -61,7 +61,7 @@ pub(super) fn replace_with_copies(
     let changed: Vec<&Tree> = found
         .trees
         .iter()
-        .filter(|tree| !tree.inodes.is_empty())
+        .filter(|tree| !tree.files.is_empty())
         .collect();
     let _modified: Vec<KeepsModified<'_>> = changed
         .iter()
@@ -75,7 +75,7 @@ pub(super) fn replace_with_copies(
                 .map_err(|err| err.to_string())?,
             materializer,
         };
-        for (copy, installed) in copy_all(&staging.path, &tree.inodes, materializer, umask)? {
+        for (copy, installed) in copy_all(&staging.path, &tree.files, materializer, umask)? {
             let folder = installed.parent().unwrap_or(&tree.node_modules);
             by_folder.entry(folder).or_default().push((copy, installed));
         }
@@ -88,49 +88,33 @@ pub(super) fn replace_with_copies(
 
 fn copy_all<'f>(
     staging: &Path,
-    inodes: &'f [Vec<SharedFile>],
+    files: &'f [SharedFile],
     materializer: &dyn PackageMaterializer,
     umask: Umask,
 ) -> Result<Copies<'f>, String> {
-    inodes
+    files
         .par_chunks(COPIES_PER_FOLDER)
         .enumerate()
-        .map(|(index, inodes)| {
+        .map(|(index, files)| {
             let folder = staging.join(index.to_string());
             fs::create_dir(&folder).map_err(uncopied(&folder))?;
-            let mut copies = Copies::new();
-            for files in inodes {
-                copy_inode(&folder, files, &mut copies, materializer, umask)?;
-            }
-            Ok(copies)
+            files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    let copy = folder.join(index.to_string());
+                    fault::step("shared-file-copied", || {
+                        copy_file(file, &copy, materializer, umask)
+                    })
+                    .map_err(uncopied(&file.path))?;
+                    Ok((copy, file.path.as_path()))
+                })
+                .collect::<Result<Copies<'f>, String>>()
         })
         .try_reduce(Vec::new, |mut all, mut more| {
             all.append(&mut more);
             Ok(all)
         })
-}
-
-fn copy_inode<'f>(
-    folder: &Path,
-    files: &'f [SharedFile],
-    copies: &mut Copies<'f>,
-    materializer: &dyn PackageMaterializer,
-    umask: Umask,
-) -> Result<(), String> {
-    let first = folder.join(copies.len().to_string());
-    for file in files {
-        let copy = folder.join(copies.len().to_string());
-        fault::step("shared-file-copied", || {
-            if copy == first {
-                copy_file(file, &copy, materializer, umask)
-            } else {
-                fs::hard_link(&first, &copy)
-            }
-        })
-        .map_err(uncopied(&file.path))?;
-        copies.push((copy, file.path.as_path()));
-    }
-    Ok(())
 }
 
 fn copy_file(

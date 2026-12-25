@@ -29,6 +29,8 @@ mod harness;
 #[cfg(test)]
 mod post_resolve;
 #[cfg(test)]
+mod private_files;
+#[cfg(test)]
 mod publication_gate;
 #[cfg(test)]
 mod registry;

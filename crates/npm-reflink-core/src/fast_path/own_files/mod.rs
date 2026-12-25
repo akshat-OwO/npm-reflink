@@ -23,6 +23,7 @@ pub struct OwnFiles<'a> {
 pub struct Checked {
     pub shared: usize,
     pub leftovers: bool,
+    pub recorded: bool,
     pub trees: BTreeSet<String>,
 }
 
@@ -52,7 +53,10 @@ impl<'a> OwnFiles<'a> {
 
     pub fn check(&self) -> Result<Checked, String> {
         if self.is_recorded() {
-            return Ok(self.checked(0, false));
+            return Ok(Checked {
+                recorded: true,
+                ..self.checked(0, false)
+            });
         }
         self.check_every_file()
     }
@@ -117,6 +121,7 @@ impl<'a> OwnFiles<'a> {
         Checked {
             shared,
             leftovers,
+            recorded: false,
             trees: self.known.clone(),
         }
     }
