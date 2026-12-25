@@ -4,6 +4,30 @@ pub(crate) fn ficlone(src: &fs::File, dst: &fs::File) -> io::Result<()> {
     rustix::fs::ioctl_ficlone(dst, src).map_err(io::Error::from)
 }
 
+pub(crate) fn copy_file_range(src: &fs::File, dst: &fs::File, len: u64) -> io::Result<u64> {
+    let len = usize::try_from(len).unwrap_or(usize::MAX);
+    rustix::fs::copy_file_range(src, None, dst, None, len)
+        .map(|copied| copied as u64)
+        .map_err(io::Error::from)
+}
+
+pub(crate) fn needs_another_copy_call(err: &io::Error) -> bool {
+    use rustix::io::Errno;
+
+    matches!(
+        Errno::from_io_error(err),
+        Some(
+            Errno::INTR
+                | Errno::XDEV
+                | Errno::INVAL
+                | Errno::NOSYS
+                | Errno::OPNOTSUPP
+                | Errno::PERM
+                | Errno::OVERFLOW
+        )
+    )
+}
+
 pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     rustix::fs::renameat_with(
         rustix::fs::CWD,

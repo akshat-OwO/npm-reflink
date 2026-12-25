@@ -10,7 +10,7 @@ pub(crate) use version::Version;
 use version::{Partial, parse_partial};
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const MAX_LENGTH: usize = 256;
+pub(crate) const MAX_LENGTH: usize = 256;
 const MAX_IDENTIFIER_LENGTH: usize = MAX_LENGTH - 6;
 
 pub(crate) fn plainly_satisfies(version: &str, spec: &str) -> bool {
@@ -188,7 +188,7 @@ fn is_satisfiable(comparators: &[Comparator]) -> bool {
     result
 }
 
-fn is_js_whitespace(c: char) -> bool {
+pub(crate) fn is_js_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r')
 }
 

@@ -177,6 +177,7 @@ function buildCacheRequests(fs, path, worker, umask) {
         dest: entry.dir,
         linkedBins: (entry.bins || []).map((file) => path.relative(entry.dir, file)),
         dependencies: entry.dependencies,
+        keptDependencies: entry.keptDependencies,
         umask,
       });
       if (res && res.ok && res.hit) {
@@ -216,6 +217,7 @@ function buildCacheRequests(fs, path, worker, umask) {
             src: entry.dir,
             nodeModules: entry.nodeModules,
             dependencies: entry.dependencies,
+            keptDependencies: entry.keptDependencies,
             umask,
           },
           { onProjectRead },

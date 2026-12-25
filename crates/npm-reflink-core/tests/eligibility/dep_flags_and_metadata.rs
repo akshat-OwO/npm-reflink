@@ -199,7 +199,12 @@ fn an_invalid_workspace_edge_sends_the_install_to_npm() {
 
 #[test]
 fn an_invalid_transitive_peer_goes_to_npm_resolver() {
-    for (peer_spec, lib_ver) in [("^2.0.0", "1.0.0"), ("^02.0.0", "2.0.0")] {
+    for (peer_spec, lib_ver, accepted) in [
+        ("^2.0.0", "1.0.0", false),
+        ("^02.0.0", "1.0.0", false),
+        ("^2.0.0beta", "2.0.0", false),
+        ("^02.0.0", "2.0.0", true),
+    ] {
         let dir = TempDir::new().unwrap();
         let deps = json!({"lib": lib_ver, "mid": "1.0.0"});
         write_json(
@@ -234,6 +239,10 @@ fn an_invalid_transitive_peer_goes_to_npm_resolver() {
                 )
             };
             let ev = eval(&[cmd], None);
+            if accepted {
+                assert!(ev.decision.is_eligible(), "{cmd} {peer_spec}: {ev:?}");
+                continue;
+            }
             assert_out_of_sync(&ev.decision, "node_modules/host");
             assert!(ev.resolvable);
             assert!(eval(&[cmd], Some(&lock)).decision.is_eligible());

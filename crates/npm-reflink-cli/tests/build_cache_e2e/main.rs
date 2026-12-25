@@ -29,6 +29,8 @@ mod background_saves;
 #[cfg(test)]
 mod config_keys;
 #[cfg(test)]
+mod edited_dependencies;
+#[cfg(test)]
 mod env;
 #[cfg(test)]
 mod fast_path_builds;

@@ -24,11 +24,16 @@ use self::device_cache::CachedClone;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use self::device_cache::CachedHardlink;
 use self::device_cache::MaterializerInner;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use self::file::copy_with_one_call;
+#[cfg(all(test, unix))]
+pub(crate) use self::file::create_file;
 #[cfg(all(test, unix))]
 pub(crate) use self::walk::WalkStrategy;
 use crate::{
     Backend, DevicePair, FsError, INGESTION_UMASK, Mode, hardlinks_disabled_by_env, process_umask,
-    sys, validate::apply_file_permissions,
+    sys,
+    validate::{apply_file_permissions, copy_mtime},
 };
 #[cfg(target_os = "linux")]
 use crate::{backend::classify_fallback, probe::is_definitive_clone_unsupported_error};
@@ -197,6 +202,7 @@ impl Materializer {
             })?;
         }
         apply_file_permissions(tmp.as_file(), tmp.path(), &src_meta, contents_umask)?;
+        copy_mtime(&src_meta, tmp.as_file());
         drop(src_file);
         tmp.persist(path).map_err(|err| FsError::Io {
             operation: "rename",

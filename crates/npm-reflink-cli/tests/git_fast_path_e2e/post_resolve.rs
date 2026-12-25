@@ -206,7 +206,7 @@ fn an_unchanged_tree_with_git_dependencies_needs_no_git_keys() {
     dependencies.remove("git-tool").unwrap();
     let complete = format!("{manifest:#}\n");
     let npm_resolves_every_time =
-        r#"{"name":"ws","version":"1.0.0","peerDependencies":{"reg-dep":"^01.0.0"}}"#;
+        r#"{"name":"ws","version":"1.0.0","peerDependencies":{"reg-dep":"^1.0.0beta"}}"#;
     let private = &[("NPM_REFLINK_HARDLINKS", "0")];
 
     for (label, package_json, env, noop) in [

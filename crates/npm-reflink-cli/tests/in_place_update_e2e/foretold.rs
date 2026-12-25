@@ -35,7 +35,7 @@ fn project_that_resolves([workspace, needed, other]: [&str; 3]) -> Files {
     let workspace = json!({
         "name": workspace,
         "version": "1.0.0",
-        "peerDependencies": { needed: "^01.0.0" },
+        "peerDependencies": { needed: "^1.0.0beta" },
         "bin": { "ws-tool": "cli.js" },
     });
     vec![
