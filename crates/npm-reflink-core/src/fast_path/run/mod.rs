@@ -28,6 +28,7 @@ use crate::{
 
 mod commit;
 mod plan;
+mod private_files;
 mod rounds;
 mod stage;
 mod unchanged;

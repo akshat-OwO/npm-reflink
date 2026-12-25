@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use super::{RunCtx, plan::own_files};
+use super::{RunCtx, private_files::own_files};
 use crate::{
     eligibility::PlannedNodeKind,
     fast_path::{
