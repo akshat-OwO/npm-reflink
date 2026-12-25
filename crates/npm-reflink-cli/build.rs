@@ -207,6 +207,11 @@ fn join_parts([first, later]: &[String; 2]) -> BuildResult<String> {
         "\nfunction sharedWithLaterPart() {{\n  return {{ {} }};\n}}\n",
         list(&shared)
     )?;
+    let line = out.matches('\n').count() + 5;
+    write!(
+        out,
+        "\nfunction laterPartLine() {{\n  return {line};\n}}\n"
+    )?;
     write!(
         out,
         "\nfunction npmReflinkLaterPart(require, module, {{ {} }}) {{\n{later}\nreturn {{ {} }};\n}}\n",

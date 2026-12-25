@@ -22,7 +22,7 @@ function compileLaterPart({ file, source, at, cacheFile }) {
   }
   const script = new vm.Script(`(${source.slice(at)})`, {
     filename: file,
-    lineOffset: source.slice(0, at).split('\n').length - 1,
+    lineOffset: laterPartLine(),
     columnOffset: -1,
     cachedData,
   });
