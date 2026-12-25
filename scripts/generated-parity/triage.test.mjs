@@ -610,6 +610,31 @@ test('plain-npm content fluctuation never hides a missing file on head', async (
   const headResult = await headRunner.run(testCase);
   const verdict = await triageCase({ testCase, headResult, headRunner, baselineRunner });
   assert.equal(verdict.verdict, 'new-regression');
+
+  // Later plain-npm repeats must not overwrite an earlier matching shape on the same key:
+  // both orders of [exit 1 silent, exit 2 + line A] must classify as npm-flake.
+  for (const [label, repeats] of [
+    ['exit-1 then exit-2+A', [{ exit: 1, stderr: '' }, { exit: 2, stderr: 'npm warn line A\n' }]],
+    ['exit-2+A then exit-1', [{ exit: 2, stderr: 'npm warn line A\n' }, { exit: 1, stderr: '' }]],
+  ]) {
+    let plainCalls = 0;
+    const orderHead = runnerFor(headDir, async ({ hook, dir }) => {
+      if (dir === 'lock') return makeRun();
+      if (!hook) {
+        plainCalls += 1;
+        if (plainCalls <= 2) return makeRun({ exit: 0, stderr: '' });
+        return makeRun(repeats[plainCalls - 3]);
+      }
+      return makeRun({ exit: 1, stderr: `${okHook}npm warn line A\n` });
+    });
+    const orderBase = runnerFor(baseDir, async ({ hook, dir }) => {
+      if (dir === 'lock') return makeRun();
+      return makeRun({ exit: 0, stderr: hook ? okHook : '' });
+    });
+    const res = await orderHead.run(testCase);
+    const triaged = await triageCase({ testCase, headResult: res, headRunner: orderHead, baselineRunner: orderBase });
+    assert.equal(triaged.verdict, 'npm-flake', label);
+  }
 });
 
 test('differential shrinking preserves new regressions and rejects candidates that collapse to pre-existing', async (t) => {

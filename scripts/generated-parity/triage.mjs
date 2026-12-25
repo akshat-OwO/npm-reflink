@@ -58,12 +58,28 @@ export function noiseExplainsDiff(headDiff, noiseDiff) {
   return diffChangeShape(headDiff) === diffChangeShape(noiseDiff);
 }
 
+function recordNoise(noise, found) {
+  for (const [key, diff] of found) {
+    const observed = noise.get(key);
+    if (observed) observed.push(diff);
+    else noise.set(key, [diff]);
+  }
+}
+
+function noiseMatches(noise, key, headDiff) {
+  const observed = noise.get(key);
+  if (!observed) return false;
+  return Array.isArray(observed)
+    ? observed.some((diff) => noiseExplainsDiff(headDiff, diff))
+    : noiseExplainsDiff(headDiff, observed);
+}
+
 /** Whether `baselineResult` reproduces every non-ignored difference in `headResult` on the same step. */
 export function sameFailure(headResult, baselineResult, { plainNoise = new Map() } = {}) {
   if (headResult?.status !== 'different' || baselineResult?.status !== 'different') return false;
   if (headResult.steps.length !== baselineResult.steps.length) return false;
   const headDiffs = diffEntriesOf(headResult)
-    .filter(([key, diff]) => !noiseExplainsDiff(diff, plainNoise.get(key)))
+    .filter(([key, diff]) => !noiseMatches(plainNoise, key, diff))
     .map(([, diff]) => diff);
   const baselineDiffs = baselineResult.steps.at(-1)?.differences ?? [];
   if (headDiffs.length === 0 || baselineDiffs.length === 0) return false;
@@ -95,7 +111,7 @@ export function crossPlainDifferences(headRuns, headWorkDir, otherRuns, otherWor
 }
 
 const explainedByPlainNoise = (entries, noise) =>
-  entries.length > 0 && entries.every(([key, diff]) => noiseExplainsDiff(diff, noise.get(key)));
+  entries.length > 0 && entries.every(([key, diff]) => noiseMatches(noise, key, diff));
 
 function headOnlySignatures(headResult, baselineResult, plainNoise) {
   if (baselineResult?.status !== 'different' || baselineResult.steps.length !== headResult.steps.length) {
@@ -104,7 +120,7 @@ function headOnlySignatures(headResult, baselineResult, plainNoise) {
   const baselineSet = new Set((baselineResult.steps.at(-1)?.differences ?? []).map(diffIdentity));
   const { run, path } = headResult.steps.at(-1);
   const novel = diffEntriesOf(headResult)
-    .filter(([key, diff]) => !noiseExplainsDiff(diff, plainNoise.get(key)) && !baselineSet.has(diffIdentity(diff)))
+    .filter(([key, diff]) => !noiseMatches(plainNoise, key, diff) && !baselineSet.has(diffIdentity(diff)))
     .map(([, diff]) => `${run[0]} ${path.status}: ${classOf(diff)}`);
   return [...new Set(novel)].sort();
 }
@@ -160,12 +176,16 @@ export async function triageCase({
   const stepIndex = headResult.steps.length - 1;
   const headEntries = diffEntriesOf(headResult);
   const headSignature = signatureOf(headResult);
-  const plainNoise = crossPlainDifferences(
-    headResult.plainRuns,
-    headResult.workDir,
-    baselineResult.plainRuns,
-    baselineResult.workDir,
-    stepIndex,
+  const plainNoise = new Map();
+  recordNoise(
+    plainNoise,
+    crossPlainDifferences(
+      headResult.plainRuns,
+      headResult.workDir,
+      baselineResult.plainRuns,
+      baselineResult.workDir,
+      stepIndex,
+    ),
   );
 
   if (explainedByPlainNoise(headEntries, plainNoise)) {
@@ -202,7 +222,7 @@ export async function triageCase({
         count: stepIndex + 1,
       });
       const extra = headRunner.plainDifferences(headPlainAtStep, runs, stepIndex);
-      for (const [key, diff] of extra) plainNoise.set(key, diff);
+      recordNoise(plainNoise, extra);
       if (explainedByPlainNoise(headEntries, plainNoise)) {
         return {
           verdict: 'npm-flake',
