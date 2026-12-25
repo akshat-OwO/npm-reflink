@@ -9,17 +9,20 @@ use npm_reflink_core::{
 };
 
 use super::{is_publication_grant, test_delay};
+use crate::entry_check::LeftToWorker;
 
 pub(super) struct StdioPrefetchSession<W> {
     events: mpsc::Receiver<Result<PrefetchEvent, GitSessionError>>,
     output: W,
+    left_to_worker: LeftToWorker,
 }
 
 impl<W: io::Write> StdioPrefetchSession<W> {
-    pub(super) fn start(output: W) -> (Self, mpsc::Receiver<()>) {
+    pub(super) fn start(output: W, left_to_worker: LeftToWorker) -> (Self, mpsc::Receiver<()>) {
         let (send, events) = mpsc::channel();
         let (grant, grants) = mpsc::channel();
         let failed = send.clone();
+        let left = left_to_worker.clone();
         let reader = std::thread::Builder::new()
             .name("prefetch-session".to_owned())
             .spawn(move || {
@@ -32,7 +35,7 @@ impl<W: io::Write> StdioPrefetchSession<W> {
                     }
                     let event = line
                         .map_err(GitSessionError::Io)
-                        .and_then(|line| parse_prefetch_event(&line));
+                        .and_then(|line| parse_prefetch_event(&line, &left));
                     let invalid = event.is_err();
                     if send.send(event).is_err() || invalid {
                         return;
@@ -43,11 +46,16 @@ impl<W: io::Write> StdioPrefetchSession<W> {
         if let Err(err) = reader {
             let _ = failed.send(Err(GitSessionError::Io(err)));
         }
-        (Self { events, output }, grants)
+        let session = Self {
+            events,
+            output,
+            left_to_worker,
+        };
+        (session, grants)
     }
 }
 
-fn parse_prefetch_event(line: &str) -> Result<PrefetchEvent, GitSessionError> {
+fn parse_prefetch_event(line: &str, left: &LeftToWorker) -> Result<PrefetchEvent, GitSessionError> {
     let invalid = || GitSessionError::Invalid(format!("unknown event: {line}"));
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|err| GitSessionError::Invalid(err.to_string()))?;
@@ -57,20 +65,22 @@ fn parse_prefetch_event(line: &str) -> Result<PrefetchEvent, GitSessionError> {
             .map(PrefetchEvent::Stored)
             .map_err(|err| GitSessionError::Invalid(err.to_string()));
     }
-    match value.get("fetched") {
-        Some(serde_json::Value::Bool(true)) => Ok(PrefetchEvent::Fetched {
-            cache_only: match value.get("cacheOnly") {
-                None => false,
-                Some(serde_json::Value::Bool(cache_only)) => *cache_only,
-                Some(_) => return Err(invalid()),
-            },
-        }),
-        _ => Err(invalid()),
+    let flag = |name| match value.get(name) {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(is_set)) => Ok(*is_set),
+        Some(_) => Err(invalid()),
+    };
+    if !flag("fetched")? {
+        return Err(invalid());
     }
+    let cache_only = flag("cacheOnly")?;
+    left.set(flag("workerStartsCheck")?);
+    Ok(PrefetchEvent::Fetched { cache_only })
 }
 
 impl<W: io::Write> PrefetchSession for StdioPrefetchSession<W> {
     fn answer(&mut self, answer: &FastPathResult) -> Result<(), GitSessionError> {
+        self.left_to_worker.set(false);
         let json = serde_json::to_string(answer).map_err(io::Error::other)?;
         writeln!(self.output, "{json}")?;
         self.output.flush()?;

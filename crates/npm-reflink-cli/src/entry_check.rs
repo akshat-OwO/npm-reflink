@@ -1,8 +1,11 @@
 use std::{
     io,
-    path::Path,
+    path::PathBuf,
     process::ExitCode,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, SystemTime},
 };
@@ -49,29 +52,44 @@ fn idle_before(work: Duration) -> Duration {
     work
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LeftToWorker(Arc<AtomicBool>);
+
+impl LeftToWorker {
+    pub(crate) fn set(&self, is_left: bool) {
+        self.0.store(is_left, Ordering::Release);
+    }
+
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OwingRun {
+    pub(crate) project: PathBuf,
+    pub(crate) started: SystemTime,
+    pub(crate) npm: Option<NpmProcess>,
+    pub(crate) left_to_worker: LeftToWorker,
+}
+
 #[derive(Default)]
 pub(crate) struct ChecksStarting(Arc<Mutex<Vec<JoinHandle<()>>>>);
 
 impl ChecksStarting {
-    pub(crate) fn while_installing(
-        project: &Path,
-        started: SystemTime,
-        npm: Option<&NpmProcess>,
-    ) -> Self {
+    pub(crate) fn while_installing(run: &OwingRun) -> Self {
         let starting = Self::default();
         if waits_for_check() {
             return starting;
         }
         let threads = Arc::clone(&starting.0);
-        let project = project.to_path_buf();
-        let npm = npm.cloned();
+        let run = run.clone();
         set_used_entries_listener(Box::new(move |used| {
-            let project = project.clone();
-            let npm = npm.clone();
+            let run = run.clone();
             let thread = std::thread::Builder::new()
                 .name("entry-check".to_owned())
                 .spawn(move || {
-                    let _ = spawn_entry_check(&used, &project, started, npm.as_ref());
+                    let _ = spawn_entry_check(&used, &run);
                 });
             if let Ok(thread) = thread {
                 threads
@@ -99,19 +117,14 @@ fn waits_for_check() -> bool {
     cfg!(debug_assertions) && std::env::var_os(TEST_WAIT_ENV).is_some()
 }
 
-pub(crate) fn spawn_entry_check(
-    used: &UsedEntries,
-    project: &Path,
-    started: SystemTime,
-    npm: Option<&NpmProcess>,
-) -> io::Result<()> {
+pub(crate) fn spawn_entry_check(used: &UsedEntries, run: &OwingRun) -> io::Result<()> {
     let waits_for_check = waits_for_check();
     used.owe_check(&InstallUse {
-        project,
-        started,
-        npm: npm.filter(|_| !waits_for_check),
+        project: &run.project,
+        started: run.started,
+        npm: run.npm.as_ref().filter(|_| !waits_for_check),
     })?;
-    if !waits_for_check && used.is_awaited_by_a_check() {
+    if !waits_for_check && (run.left_to_worker.get() || used.is_awaited_by_a_check()) {
         return Ok(());
     }
     let mut cmd = detached_command("check-entries", &used.store_root)?;

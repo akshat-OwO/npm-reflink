@@ -106,7 +106,11 @@ function attachPrefetchFastPath(h) {
           }
           const runStart = Date.now();
           running = true;
-          session.send(mayNeedMore ? { fetched: true, cacheOnly: true } : { fetched: true });
+          session.send({
+            fetched: true,
+            ...(mayNeedMore ? { cacheOnly: true } : {}),
+            ...(worker.startsEntryCheck() ? { workerStartsCheck: true } : {}),
+          });
           const stopForwarding = forwardInterrupts(session);
           res = await session.next();
           stopForwarding();

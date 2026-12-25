@@ -305,8 +305,9 @@ pub(crate) struct FastPathArgs {
                 plans again without answering it. It reads from `stdin` one JSON line per Store \
                 Entry the hook stored (`{\"stored\":\"<integrity>\"}`), which the run \
                 materializes into its staging trees at once, then `{\"fetched\":true}` (with \
-                `\"cacheOnly\":true` when the round fetched packages without a SHA-512) once the \
-                round is fetched. It prints the answer of each later round as one JSON line. \
+                `\"cacheOnly\":true` when the round fetched packages without a SHA-512, and with \
+                `\"workerStartsCheck\":true` when the hook's worker starts `check-entries` after \
+                npm) once the round is fetched. It prints the answer of each later round as one JSON line. \
                 Closing `stdin` before a round is fetched ends the run as a fallback. With \
                 `--resolved-lockfile-stdin`, the run answers its first round too, so the hook \
                 learns which packages it still waits for"

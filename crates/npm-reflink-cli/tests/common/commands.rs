@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use super::*;
 
 pub fn bin_path() -> PathBuf {
@@ -172,4 +174,31 @@ pub fn write_json_file(path: &Path, value: &serde_json::Value) {
         format!("{}\n", serde_json::to_string_pretty(value).unwrap()),
     )
     .unwrap();
+}
+
+pub fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn running(command: &str, dir: &Path) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()
+        .unwrap();
+    let command = format!(" {command} ");
+    let spellings = [dir.to_path_buf(), dir.canonicalize().unwrap()];
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(&command))
+        .filter(|line| {
+            spellings
+                .iter()
+                .any(|dir| line.contains(dir.to_str().unwrap()))
+        })
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
 }

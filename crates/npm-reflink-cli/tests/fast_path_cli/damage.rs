@@ -406,6 +406,57 @@ fn a_command_that_held_the_check_lock_starts_the_checks_installs_left_to_it() {
 
 #[cfg(unix)]
 #[test]
+fn a_session_starts_its_check_unless_the_hook_says_the_worker_does() {
+    use std::{
+        io::{BufRead as _, BufReader, Write as _},
+        process::Stdio,
+    };
+
+    let cases = [
+        (r#"{"fetched":true}"#, 1),
+        (r#"{"fetched":true,"workerStartsCheck":false}"#, 1),
+        (r#"{"fetched":true,"workerStartsCheck":true}"#, 0),
+    ];
+    for (fetched, started) in cases {
+        let sandbox = Sandbox::new();
+        let project = sandbox.project();
+        let args = [
+            "--prefetch",
+            "--prefetch-session",
+            "--staging-tag",
+            "0123456789abcdef",
+        ];
+        let mut session = sandbox
+            .fast_path(&project, &args)
+            .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+            .env(ENTRY_CHECK_IDLE_ENV, "600000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = session.stdin.take().unwrap();
+        writeln!(stdin, "{fetched}").unwrap();
+        let mut answer = String::new();
+        for line in BufReader::new(session.stdout.take().unwrap()).lines() {
+            answer = line.unwrap();
+            if answer.contains("publishing") {
+                writeln!(stdin, r#"{{"publish":true}}"#).unwrap();
+            }
+        }
+        assert!(session.wait().unwrap().success(), "{fetched}: {answer}");
+        assert!(answer.contains(r#""status":"done""#), "{fetched}: {answer}");
+        let store = sandbox.store.path();
+        assert_eq!(
+            files_in(&store.join("v2/pending-checks")).len(),
+            1,
+            "{fetched}"
+        );
+        assert_eq!(running("check-entries", store).len(), started, "{fetched}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn an_entry_check_does_not_inherit_the_terminal_progress_is_drawn_on() {
     use std::{process::Stdio, sync::mpsc};
 

@@ -32,7 +32,10 @@ use serde_json::{Value, json};
 
 pub(crate) use self::ingest_stream::run_ingest_stream;
 use self::{packument_index::run_deferred_packument_indexes, request::error_response};
-use crate::{entry_check::spawn_entry_check, stdio::errln};
+use crate::{
+    entry_check::{LeftToWorker, OwingRun, spawn_entry_check},
+    stdio::errln,
+};
 
 const MAX_THREADS: usize = 8;
 
@@ -114,8 +117,13 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
         run_deferred_packument_indexes(&service, deferred, threads, debug);
     }
     if let Some(used) = service.bridge().take_used() {
-        let project = std::env::current_dir().unwrap_or_default();
-        if let Err(err) = spawn_entry_check(&used, &project, started, None)
+        let run = OwingRun {
+            project: std::env::current_dir().unwrap_or_default(),
+            started,
+            npm: None,
+            left_to_worker: LeftToWorker::default(),
+        };
+        if let Err(err) = spawn_entry_check(&used, &run)
             && debug
         {
             errln!("[npm-reflink] worker could not start the entry check: {err}");

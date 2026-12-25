@@ -150,7 +150,7 @@ It decompresses `src` when `encoding` is `"gzip"` or `"x-gzip"`, hashes it with 
 
 ## `check-entries`
 
-`npm-reflink check-entries --store-dir <dir>` is a one-shot command, not a worker op. A Fast-Path Install and the worker each write a file to `<store>/v2/pending-checks/` and then start the command in its own process group. Neither starts it while another process holds `<store>/v2/check.lock`.
+`npm-reflink check-entries --store-dir <dir>` is a one-shot command, not a worker op. A Fast-Path Install and the worker each write a file to `<store>/v2/pending-checks/` and then start the command in its own process group. Neither starts it while another process holds `<store>/v2/check.lock`, and a prefetch session leaves the start to the worker if the hook says so ([below](#fast-path-session-lines)).
 
 - The file's first line is a JSON array of installs: the project, npm's `_cacache` directory, npm's process id and PID namespace, when the install started and finished, and since when its check is owed. The other lines list the Store Entries they used, one `<index of the install> <directory under v2> <sha512 sri> [<sha1 sri>]` each. The SHA-1 is the lockfile's, under which npm's cache may hold the tarball.
 - The command takes `<store>/v2/check.lock`, or exits if another process holds it. After it lets go of the lock, the holder looks for new files once more, so a file that an install left to it is never forgotten. `gc` and `verify` hold the lock for a moment too, and start the command at their end if files are left. The holder waits until each listed npm has exited, for up to an hour, and the store is quiet. It merges all files into `merged`, renames that to `checking` while it works, and deletes it afterwards.
@@ -171,6 +171,7 @@ What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notic
 - With `--progress-fd`, the run draws its progress in the hook's style, and the hook keeps the run's step report on screen until its install summary. Keep `crates/npm-reflink-cli/src/progress.rs` in step with `createInstallProgress` and its colours with `UI_SGR` in the hook.
 - `--git-session` works with `--resolved-lockfile-stdin` too. After the lockfile, the hook answers each `git` and `git_probe` line with one line of keys, and the grant comes last. The hook doesn't combine it with a prefetch session: with Git dependencies and downloads still running, npm installs.
 - In a prefetch session, a thread reads the hook's lines (`{"stored":…}`, `{"fetched":true}`, `{"publish":true}`) while the run materializes, so the hook never waits on the run.
+- The hook adds `"workerStartsCheck":true` to the `fetched` line if a response of its worker carried `checksEntries` and that worker still runs. The session then writes its list of used Store Entries but starts no `check-entries`, because the worker starts it once npm has exited. Without the field, as from an older hook, the session starts it. An older binary ignores the field and starts it too. If the worker is killed before npm exits, the list stays, and the next install that uses the store, `gc` or `verify` starts the check.
 
 ## Test hooks
 

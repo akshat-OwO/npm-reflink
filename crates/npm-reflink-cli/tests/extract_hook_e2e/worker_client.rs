@@ -36,7 +36,8 @@ process.stdin.on('data', (chunk) => {
     }
     setTimeout(() => {
       if (req.op === 'die') process.exit(1);
-      process.stdout.write(JSON.stringify({ id: req.id, ok: true, op: req.op }) + '\\n');
+      const { id, op, checksEntries } = req;
+      process.stdout.write(JSON.stringify({ id, ok: true, op, checksEntries }) + '\\n');
     }, req.delay);
   }
 });
@@ -128,6 +129,15 @@ const bg = { background: true };
       log(`settled ${all.map(ok).join(',')}`);
       break;
     }
+    case 'starts-entry-check': {
+      const starts = [client.startsEntryCheck()];
+      await client.request({ op: 'extract', delay: 0, checksEntries: true });
+      starts.push(client.startsEntryCheck());
+      await client.request({ op: 'die', delay: 0 });
+      starts.push(client.startsEntryCheck());
+      log(`starts ${starts.join(',')}`);
+      break;
+    }
     default:
       throw new Error(`unknown scenario ${scenario}`);
   }
@@ -157,6 +167,10 @@ fn worker_client_keeps_npm_alive_only_while_a_request_is_awaited() {
         (
             "foreground-worker-dies",
             &["warm extract", "settled null,null"],
+        ),
+        (
+            "starts-entry-check",
+            &["warm extract", "starts false,true,false"],
         ),
     ];
     for (scenario, want) in cases {

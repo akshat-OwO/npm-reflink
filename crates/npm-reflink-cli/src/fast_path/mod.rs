@@ -27,7 +27,7 @@ use self::{
 };
 use crate::{
     cli::FastPathArgs,
-    entry_check::{ChecksStarting, npm_process, spawn_entry_check},
+    entry_check::{ChecksStarting, LeftToWorker, OwingRun, npm_process, spawn_entry_check},
     hook, progress,
     runtime_env::resolve_runtime_env,
     stdio::{errln, print_out},
@@ -74,8 +74,9 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
     let post_resolve = resolved_lockfile.is_some();
     let (cwd, resolved) = resolve_runtime_env(args.runtime);
     let debug = is_debug_enabled_in(&resolved.env);
+    let left_to_worker = LeftToWorker::default();
     let mut prefetch_session = args.prefetch_session.then(|| {
-        let (session, grants) = StdioPrefetchSession::start(io::stdout());
+        let (session, grants) = StdioPrefetchSession::start(io::stdout(), left_to_worker.clone());
         let gate = Arc::new(Mutex::new(PublicationGate {
             grants,
             granted: None,
@@ -148,7 +149,13 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         resolved_lockfile,
     };
 
-    let checks_starting = ChecksStarting::while_installing(&opts.cwd, started, npm.as_ref());
+    let owing_run = OwingRun {
+        project: opts.cwd.clone(),
+        started,
+        npm,
+        left_to_worker,
+    };
+    let checks_starting = ChecksStarting::while_installing(&owing_run);
     let mut materializer = Materializer::new();
     if post_resolve
         && prefetch_session.is_none()
@@ -193,7 +200,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
                 spawn_or_reap_trash(trash);
             }
             if let Some(used) = &result.used_entries {
-                let _ = spawn_entry_check(used, &opts.cwd, started, npm.as_ref());
+                let _ = spawn_entry_check(used, &owing_run);
             }
             match serde_json::to_string(&result) {
                 Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
@@ -206,7 +213,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         Err(err) => {
             errln!("npm-reflink fast-path internal error: {err}");
             if let Some(used) = take_entries_a_failed_run_used() {
-                let _ = spawn_entry_check(&used, &opts.cwd, started, npm.as_ref());
+                let _ = spawn_entry_check(&used, &owing_run);
             }
             if post_resolve {
                 match publication_outcome() {

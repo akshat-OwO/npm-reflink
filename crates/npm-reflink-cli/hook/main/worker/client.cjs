@@ -93,6 +93,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   let nextId = 1;
   let buffered = '';
   let hasDeferredWork = false;
+  let owesEntryCheck = false;
   let foregroundPending = 0;
   let holds = 0;
 
@@ -195,6 +196,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       noteStoreRepairs(res);
       if (res && res.checksEntries) {
         hasDeferredWork = true;
+        owesEntryCheck = true;
       }
       const entry = res && pending.get(res.id);
       if (entry && res.staged && res.ok === undefined) {
@@ -222,6 +224,8 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
   function hasForegroundPending() {
     return foregroundPending > 0 || (holds > 0 && pending.size > 0);
   }
+
+  client.startsEntryCheck = () => owesEntryCheck && !client.dead && !exited;
 
   client.hold = async (work) => {
     holds += 1;

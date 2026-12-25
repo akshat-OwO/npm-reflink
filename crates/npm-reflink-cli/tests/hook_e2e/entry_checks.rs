@@ -1,9 +1,9 @@
 use std::{
-    os::unix::process::CommandExt as _,
+    os::unix::{fs::PermissionsExt as _, process::CommandExt as _},
     path::PathBuf,
     process::Stdio,
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use super::*;
@@ -31,6 +31,21 @@ impl Setup {
             project,
             hook,
             _registry: registry,
+        }
+    }
+
+    fn downloading(postinstall: &str) -> Self {
+        let warmed = TempDir::new().unwrap();
+        let setup = Self::new();
+        let registry = create_warm_fixture(
+            setup.project.path(),
+            warmed.path(),
+            serde_json::json!({ "postinstall": postinstall }),
+        );
+        Self {
+            cache: TempDir::new().unwrap(),
+            _registry: registry,
+            ..setup
         }
     }
 
@@ -63,32 +78,6 @@ fn holding_a_file_open(cmd: &Command, file: &Path) -> Command {
         };
     }
     holding
-}
-
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn waiting_checks(store: &Path) -> Vec<String> {
-    let out = Command::new("ps")
-        .args(["-axww", "-o", "pid=,command="])
-        .output()
-        .unwrap();
-    let spellings = [store.to_path_buf(), store.canonicalize().unwrap()];
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|line| line.contains(" check-entries "))
-        .filter(|line| {
-            spellings
-                .iter()
-                .any(|store| line.contains(store.to_str().unwrap()))
-        })
-        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
-        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -144,20 +133,116 @@ fn one_check_waits_after_many_installs_and_holds_nothing_of_npms() {
             });
         }
         wait_until("one check to be left waiting", || {
-            waiting_checks(&store).len() == 1
+            running("check-entries", &store).len() == 1
         });
         #[cfg(target_os = "linux")]
         wait_until("the check to let go of what npm had open", || {
-            waiting_checks(&store)
+            running("check-entries", &store)
                 .iter()
                 .all(|pid| files_held_outside(&store, pid).is_empty())
         });
         npm_reflink_testing::remove_tree(&store).unwrap();
         fs::create_dir(&store).unwrap();
         wait_until("the check to end with its store", || {
-            waiting_checks(&store).is_empty()
+            running("check-entries", &store).is_empty()
         });
         assert_eq!(fs::read_dir(&store).unwrap().count(), 0, "store made again");
+    }
+}
+
+const WAITING_SCRIPT: &str = "node -e \"const fs = require('node:fs'); fs.writeFileSync('ready', ''); \
+    setInterval(() => fs.existsSync('release') && process.exit(+fs.readFileSync('release')), 20)\"";
+
+#[test]
+fn a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install() {
+    const UNDER_TEST: &str =
+        "a_downloading_install_is_checked_once_npm_ends_or_by_the_next_install";
+    if !assert_npm_available() || skip_without_npm_lifecycle_api(UNDER_TEST) {
+        return;
+    }
+    let signal = |signal: &str, pid: &str| {
+        let sent = Command::new("kill").args([signal, pid]).status().unwrap();
+        assert!(sent.success(), "kill {signal} {pid}");
+    };
+    for end in ["success", "failing script", "interrupt", "killed worker"] {
+        let setup = Setup::downloading(WAITING_SCRIPT);
+        let store = setup.store.path();
+        let install = |boot: &str| {
+            let mut cmd = setup.ci(&[]);
+            cmd.env_remove("NPM_REFLINK_PREFETCH")
+                .env_remove(WAIT_FOR_ENTRY_CHECK_ENV)
+                .env(ENTRY_CHECK_IDLE_ENV, "600000")
+                .env("NPM_REFLINK_TEST_BOOT_ID", boot)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        };
+        let npm = install("first").spawn().unwrap();
+        let project = setup.project.path();
+        wait_until("npm to run the script", || project.join("ready").exists());
+        let lists = || {
+            fs::read_dir(store.join("v2/pending-checks"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(
+            lists(),
+            1,
+            "{end}: the run lists what it used before npm goes on"
+        );
+        assert_eq!(
+            running("check-entries", store),
+            [""; 0],
+            "{end}: before npm ends"
+        );
+
+        match end {
+            "interrupt" => signal("-INT", &npm.id().to_string()),
+            "killed worker" => {
+                let workers = running("worker", setup.cache.path());
+                assert_eq!(workers.len(), 1, "{workers:?}");
+                signal("-KILL", &workers[0]);
+            }
+            _ => {}
+        }
+        if end != "interrupt" {
+            let status = if end == "failing script" { "1" } else { "0" };
+            fs::write(project.join("release.part"), status).unwrap();
+            fs::rename(project.join("release.part"), project.join("release")).unwrap();
+        }
+        let out = npm.wait_with_output().unwrap();
+        let succeeds = ["success", "killed worker"].contains(&end);
+        assert_eq!(
+            out.status.success(),
+            succeeds,
+            "{end}: {}",
+            stderr_str(&out)
+        );
+        if end != "killed worker" {
+            wait_until("the worker to start the check", || {
+                running("check-entries", store).len() == 1
+            });
+            continue;
+        }
+
+        assert_eq!(running("check-entries", store), [""; 0]);
+        assert_eq!(lists(), 1);
+        let installed = project.join("node_modules/alpha-pkg/index.js");
+        let pristine = fs::read(&installed).unwrap();
+        for entry in store_entry_dirs(store) {
+            let index = entry.join("index.js");
+            if index.exists() {
+                fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::remove_file(&index).unwrap();
+                fs::write(&index, "").unwrap();
+            }
+        }
+        let out = install("second").output().unwrap();
+        assert_ok(&out, "npm ci after a reboot");
+        assert_eq!(fs::read(&installed).unwrap(), pristine);
+        wait_until("the next install to start the check", || {
+            running("check-entries", store).len() == 1
+        });
     }
 }
 
@@ -289,7 +374,7 @@ fn many_repairs_make_one_warning_that_names_every_project() {
 #[cfg(unix)]
 #[test]
 fn a_script_that_changes_modes_of_a_dependencys_files_damages_nothing() {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
 
     const POSTINSTALL: &str = r"const fs = require('node:fs');
 const path = require('node:path');
