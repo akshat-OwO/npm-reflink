@@ -1,3 +1,13 @@
+const INTERRUPTED_BESIDE_TREE = 'node_modules.npm-reflink-';
+
+function hasInterruptedInstall(fs, cwd) {
+  try {
+    return fs.readdirSync(cwd).some((name) => name.startsWith(INTERRUPTED_BESIDE_TREE));
+  } catch {
+    return true;
+  }
+}
+
 function dispatchFastPath(h) {
   const {
     fallBackToNpm,
@@ -9,6 +19,9 @@ function dispatchFastPath(h) {
     ui,
     gitFastPath,
     prefetchFastPath,
+    confirmedByNpm,
+    savedAnswer,
+    cwd,
     postResolveRun,
     reportReasons,
     parsed,
@@ -43,7 +56,7 @@ function dispatchFastPath(h) {
             );
             return;
           }
-          fallBackToNpm(outcome.fallback, outcome.postResolve);
+          fallBackToNpm(outcome.fallback, outcome.postResolve, outcome.rulesOutLinked);
           runNpm();
         });
       return {};
@@ -59,11 +72,19 @@ function dispatchFastPath(h) {
   if (retired > 0) {
     debugLog(`retired ${retired} node_modules an interrupted install left aside`);
   }
-  const packages = isBinaryOfThisHook(fs, bin) ? packagesToAdd(parsed, npmDir) : [];
+  const isOwnBinary = isBinaryOfThisHook(fs, bin);
+  const packages = isOwnBinary ? packagesToAdd(parsed, npmDir) : [];
   if (packages.length > 0) {
     const reason = `positional package arguments are not eligible: ${JSON.stringify(packages)}`;
     printStatusWithoutRun(`fallback reason=${JSON.stringify(reason)}`);
     fallBackToNpm(`status=fallback reason=${reason}`);
+    return;
+  }
+  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedAnswer(true) : null;
+  if (answerForCi && !hasInterruptedInstall(fs, cwd)) {
+    const { rulesOutLinked } = answerForCi;
+    const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
+    deferToMain(() => confirmedByNpm(first, answerForCi));
     return;
   }
   const first = runFastPath(prefetchArgs);
@@ -85,6 +106,11 @@ function dispatchFastPath(h) {
   }
   if (result.status === 'prefetch') {
     deferToMain(() => prefetchFastPath(result));
+    return;
+  }
+  const answer = mayUseNpmAnswer(result) ? savedAnswer(result.installsIfConfirmed) : null;
+  if (answer) {
+    deferToMain(() => confirmedByNpm(result, answer));
     return;
   }
   if (result.status !== 'done' && result.status !== 'noop') {

@@ -277,6 +277,15 @@ pub(crate) struct FastPathArgs {
 
     #[arg(
         long,
+        conflicts_with = "resolved_lockfile_stdin",
+        help = "Accept the lockfile's bundled packages for tag, Git and URL dependencies, which \
+                npm can't check (passed by `hook.cjs` after npm gave the same answers as when it \
+                last accepted this lockfile)"
+    )]
+    pub(crate) confirmed_by_npm: bool,
+
+    #[arg(
+        long,
         conflicts_with = "git_session",
         help = "Read the Git Memo keys of the lockfile's Git dependencies from `stdin` as JSON \
                 (passed by `hook.cjs` after a run answered `git`; see `GitKeys`)"

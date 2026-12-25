@@ -9,15 +9,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{LoadedProject, RunCtx, finished, plan::preflight};
+use super::{LoadedProject, RunCtx, add_skips, finished, plan::preflight};
 use crate::{
-    eligibility::Plan,
+    eligibility::{Plan, PlanIfUnchanged},
     fast_path::{
         materializer::PackageMaterializer,
         noop::{build_noop_or_fallback, root_has_project_scripts},
         noop_save::noop_changes_nothing,
         options::{FastPathOptions, ResolvedLockfile},
-        preflight::post_resolve_noop_declines,
+        preflight::noop_runs_scripts,
         result::{FastPathResult, FastPathStatus},
     },
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, noop_tree_state, split_nm_dir_and_entry},
@@ -31,6 +31,8 @@ pub struct IfUnchanged {
     pub folders: BTreeMap<String, FileStamp>,
     #[serde(flatten)]
     pub(crate) skips: NpmSkips,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmable: bool,
     pub result: FastPathResult,
 }
 
@@ -93,17 +95,27 @@ fn package_folders(cwd: &Path, plan: &Plan) -> Option<BTreeMap<String, FileStamp
     Some(stamps)
 }
 
+fn npm_says_or_saves_more(plan: &Plan) -> bool {
+    !plan.engine_warnings.is_empty()
+        || !plan.config_warnings.is_empty()
+        || plan.noop_lockfile_save.is_some()
+}
+
 pub(super) fn answer_if_unchanged(
     first_run: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
     project: LoadedProject,
-    plan: Box<Plan>,
+    plan: PlanIfUnchanged,
 ) -> Option<IfUnchanged> {
+    let (plan, confirmable) = match plan {
+        PlanIfUnchanged::Resolved(plan) => (plan, false),
+        PlanIfUnchanged::Confirmed(plan) => (plan, true),
+    };
     let opts = FastPathOptions {
         debug: false,
         prefetch: false,
         fallback_on_root_scripts: false,
-        resolved_lockfile: Some(Arc::new(ResolvedLockfile::default())),
+        resolved_lockfile: (!confirmable).then(|| Arc::new(ResolvedLockfile::default())),
         ..first_run.clone()
     };
     let cwd = opts.cwd.as_path();
@@ -118,6 +130,7 @@ pub(super) fn answer_if_unchanged(
     if ctx.plan.is_linked()
         || !ctx.plan.integrity_fetches.is_empty()
         || !ctx.plan.unpack_skips.unread_bundlers.is_empty()
+        || (confirmable && npm_says_or_saves_more(&ctx.plan))
     {
         return None;
     }
@@ -145,19 +158,21 @@ pub(super) fn answer_if_unchanged(
     let runs_scripts =
         !ctx.plan.ignore_scripts && root_has_project_scripts(&ctx.manifests.root, cwd);
     if result.status != FastPathStatus::Noop
-        || post_resolve_noop_declines(&opts, &result)
+        || noop_runs_scripts(&result)
         || !materializer.hardlinks_enabled()
         || runs_scripts
         || !noop_changes_nothing(&opts, &ctx.lockfile_raw, &ctx.plan, &ctx.manifests, tree)
     {
         return None;
     }
-    let result = finished(&ctx, result);
+    let mut result = finished(&ctx, result);
+    add_skips(&ctx, &mut result);
     Some(IfUnchanged {
         lockfile,
         hidden_lockfile,
         folders,
         skips,
+        confirmable,
         result,
     })
 }

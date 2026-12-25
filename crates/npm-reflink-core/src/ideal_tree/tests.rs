@@ -19,6 +19,17 @@ fn problem_for(
     trusts: bool,
     adds_missing_optional: bool,
 ) -> Option<ProblemEdge> {
+    let specs = UncheckedSpecs::ResolvedAgain;
+    problem_with(raw, overridden, trusts, adds_missing_optional, specs)
+}
+
+fn problem_with(
+    raw: &str,
+    overridden: &[(&str, &str)],
+    trusts: bool,
+    adds_missing_optional: bool,
+    unchecked_specs: UncheckedSpecs,
+) -> Option<ProblemEdge> {
     let lock = parse(raw);
     let packages = lock.packages.as_ref().expect("packages");
     let overridden = overridden
@@ -33,6 +44,7 @@ fn problem_for(
         false,
         Some(&overridden),
         &mut || trusts,
+        unchecked_specs,
         &|| adds_missing_optional,
     )
 }
@@ -45,7 +57,10 @@ fn workspace_lock(spec: &str, nested_version: &str) -> String {
             "node_modules/a": { "resolved": "packages/a", "link": true },
             "node_modules/x": { "version": "1.2.0" },
             "packages/a": { "version": "1.0.0", "devDependencies": { "x": spec } },
-            "packages/a/node_modules/x": { "version": nested_version },
+            "packages/a/node_modules/x": {
+                "version": nested_version,
+                "resolved": format!("https://registry.npmjs.org/x/-/x-{nested_version}.tgz")
+            },
             "node_modules/deep": { "version": "1.0.0", "dependencies": { "x": "^9.0.0" } }
         }
     })
@@ -68,7 +83,10 @@ fn peer_lock(host_extra: serde_json::Value, lib_loc: Option<&str>, lib: &str) ->
         "node_modules/host": host
     });
     if let Some(loc) = lib_loc {
-        packages[loc] = serde_json::json!({ "version": lib });
+        packages[loc] = serde_json::json!({
+            "version": lib,
+            "resolved": format!("https://registry.npmjs.org/lib/-/lib-{lib}.tgz")
+        });
     }
     serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
 }
@@ -180,6 +198,10 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
             "packages/a": { "version": "1.0.0" },
             "node_modules/mid": { "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
             "node_modules/other": { "version": "1.0.0" },
+            "node_modules/tagged": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/tagged/-/tagged-1.0.0.tgz"
+            },
             "node_modules/host": host
         });
         packages[reaches]["dependencies"]["mid"] = serde_json::json!("1.0.0");
@@ -237,9 +259,7 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
             lock(
                 none.clone(),
                 root,
-                host(serde_json::json!({
-                    "dependencies": { "mid": "latest", "other": "github:owner/other" }
-                })),
+                host(serde_json::json!({ "dependencies": { "tagged": "github:owner/tagged" } })),
             ),
             None,
         ),
@@ -310,6 +330,119 @@ fn missing_and_invalid_dependencies_count_only_where_npm_resolves_them() {
     );
     let overridden = [("node_modules/host", "other")];
     assert_eq!(problem(&wrong, &overridden, false), None, "overridden");
+}
+
+#[test]
+fn a_tag_git_or_url_dependency_on_a_package_without_an_origin_waits_for_npm() {
+    let lock = |reaches: &str, kind: &str, spec: &str, host_fields: serde_json::Value| {
+        let mut host = serde_json::json!({ "version": "1.0.0" });
+        for (key, value) in host_fields.as_object().expect("object") {
+            host[key] = value.clone();
+        }
+        host[kind]["part"] = spec.into();
+        let mut packages = serde_json::json!({
+            "": { "workspaces": ["packages/a"] },
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "packages/a": { "version": "1.0.0" },
+            "node_modules/host": host,
+            "node_modules/part": { "version": "1.0.0", "inBundle": true }
+        });
+        packages[reaches]["dependencies"]["host"] = "1.0.0".into();
+        serde_json::json!({ "lockfileVersion": 3, "packages": packages }).to_string()
+    };
+    let unchecked = |lock: &str, overridden: &[(&str, &str)], specs: UncheckedSpecs| {
+        let found = problem_with(lock, overridden, false, true, specs);
+        found.map(|edge| (edge.from, edge.name, edge.unchecked))
+    };
+    let none = serde_json::json!({});
+    let commit = format!("git+ssh://git@example.com/part.git#{}", "a".repeat(40));
+    for (case, lock, waits) in [
+        (
+            "a tag",
+            lock("", "dependencies", "latest", none.clone()),
+            true,
+        ),
+        (
+            "an aliased tag",
+            lock("", "optionalDependencies", "npm:part@next", none.clone()),
+            true,
+        ),
+        (
+            "a peer on a tag",
+            lock("", "peerDependencies", "latest", none.clone()),
+            true,
+        ),
+        (
+            "a Git commit",
+            lock("", "dependencies", &commit, none.clone()),
+            true,
+        ),
+        (
+            "a URL",
+            lock(
+                "",
+                "dependencies",
+                "https://example.com/part.tgz",
+                none.clone(),
+            ),
+            true,
+        ),
+        (
+            "a package npm skips on this platform",
+            lock(
+                "",
+                "dependencies",
+                "latest",
+                serde_json::json!({ "optional": true, "os": ["none"] }),
+            ),
+            true,
+        ),
+        (
+            "the package bundles it itself",
+            lock(
+                "",
+                "dependencies",
+                "latest",
+                serde_json::json!({ "bundleDependencies": ["part"] }),
+            ),
+            false,
+        ),
+        (
+            "only a workspace reaches it",
+            lock("packages/a", "dependencies", "latest", none.clone()),
+            false,
+        ),
+        (
+            "a version in range",
+            lock("", "dependencies", "^1.0.0", none),
+            false,
+        ),
+    ] {
+        let expected = waits.then(|| ("node_modules/host".to_owned(), "part".to_owned(), true));
+        assert_eq!(
+            unchecked(&lock, &[], UncheckedSpecs::ResolvedAgain),
+            expected,
+            "{case}"
+        );
+        assert_eq!(
+            unchecked(&lock, &[], UncheckedSpecs::ConfirmedByNpm),
+            None,
+            "confirmed: {case}"
+        );
+        let overridden = [("node_modules/host", "part")];
+        assert_eq!(
+            unchecked(&lock, &overridden, UncheckedSpecs::ResolvedAgain),
+            None,
+            "overridden: {case}"
+        );
+    }
+    let outside = lock("", "dependencies", "^2.0.0", serde_json::json!({}));
+    let expected = Some(("node_modules/host".to_owned(), "part".to_owned(), false));
+    assert_eq!(
+        unchecked(&outside, &[], UncheckedSpecs::ConfirmedByNpm),
+        expected,
+        "npm's answers don't cover a version outside its range"
+    );
 }
 
 #[test]

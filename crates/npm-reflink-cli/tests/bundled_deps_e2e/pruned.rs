@@ -61,7 +61,7 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
         &skipped_leaf(json!({})),
         &[
             (Step::Install, "status=done"),
-            (Step::Add("extra"), from_11_6_2),
+            (Step::Add("extra"), "status=done"),
             (Step::Reinstall, from_11_6_2),
         ],
     );
@@ -662,7 +662,7 @@ fn lockfile_without_contents_of(package: &str, lockfile: &[u8], case: &str) -> V
     serde_json::to_vec_pretty(&lockfile).unwrap()
 }
 
-fn assert_saves_match(case: &str, vanilla: &Path, hooked: &Path) {
+pub(super) fn assert_saves_match(case: &str, vanilla: &Path, hooked: &Path) {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&hooked.join("node_modules")),

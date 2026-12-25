@@ -1,3 +1,5 @@
+const CONFIRMED_BY_NPM = '--confirmed-by-npm';
+
 function printStatusWithoutRun(status) {
   if (isDebugEnabled()) {
     process.stderr.write(`[npm-reflink] fast-path status=${status} without a run\n`);
@@ -106,10 +108,12 @@ function attachFastPathRun(h) {
       }
       return null;
     }
-    const args = fpArgs.filter((arg) => arg !== '--fallback-on-root-scripts');
+    const notAfterResolving = ['--fallback-on-root-scripts', CONFIRMED_BY_NPM];
+    const args = fpArgs.filter((arg) => !notAfterResolving.includes(arg));
     const sep = args.indexOf('--');
     args.splice(sep === -1 ? args.length : sep, 0, '--resolved-lockfile-stdin');
-    return { args, timeout, cwd, ifUnchanged: answer.ifUnchanged };
+    const { ifUnchanged, installsIfConfirmed = false, rulesOutLinked = false } = answer;
+    return { args, timeout, cwd, ifUnchanged, installsIfConfirmed, rulesOutLinked };
   };
 
   const reportReasons = (res) => {

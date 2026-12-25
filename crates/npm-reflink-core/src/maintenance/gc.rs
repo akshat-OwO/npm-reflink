@@ -74,30 +74,17 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
             }
         }
     }
-    let mut expired_indexes: Vec<PackumentIndexFile> = Vec::new();
-    for record in layout.packument_indexes {
-        if record.last_used < entry_cutoff {
-            expired_indexes.push(record);
-        } else {
-            report.kept_packument_indexes += 1;
-        }
-    }
-    expired_indexes.sort_by(|a, b| a.last_used.cmp(&b.last_used).then(a.path.cmp(&b.path)));
-    for record in expired_indexes {
-        if !opts.dry_run
-            && let Err(source) = fs::remove_file(&record.path)
-            && source.kind() != io::ErrorKind::NotFound
-        {
-            report.kept_packument_indexes += 1;
-            report.failures.push(MaintenanceError::Remove {
-                path: record.path,
-                source,
-            });
-            continue;
-        }
-        report.removed_bytes += record.size;
-        report.removed_packument_indexes.push(record.path);
-    }
+    (
+        report.removed_packument_indexes,
+        report.kept_packument_indexes,
+    ) = remove_expired(
+        layout.packument_indexes,
+        entry_cutoff,
+        opts.dry_run,
+        &mut report,
+    );
+    (report.removed_npm_answers, report.kept_npm_answers) =
+        remove_expired(layout.npm_answers, entry_cutoff, opts.dry_run, &mut report);
 
     if !opts.dry_run {
         let _ = store.retain_install_scripts(&present);
@@ -146,6 +133,35 @@ pub fn collect_garbage(store: &Store, opts: &GcOptions) -> Result<GcReport, Main
     }
 
     Ok(report)
+}
+
+fn remove_expired(
+    files: Vec<CachedFile>,
+    cutoff: SystemTime,
+    dry_run: bool,
+    report: &mut GcReport,
+) -> (Vec<PathBuf>, u64) {
+    let (mut expired, fresh): (Vec<_>, Vec<_>) =
+        files.into_iter().partition(|file| file.last_used < cutoff);
+    let mut kept = fresh.len() as u64;
+    let mut removed = Vec::new();
+    expired.sort_by(|a, b| a.last_used.cmp(&b.last_used).then(a.path.cmp(&b.path)));
+    for file in expired {
+        if !dry_run
+            && let Err(source) = fs::remove_file(&file.path)
+            && source.kind() != io::ErrorKind::NotFound
+        {
+            kept += 1;
+            report.failures.push(MaintenanceError::Remove {
+                path: file.path,
+                source,
+            });
+            continue;
+        }
+        report.removed_bytes += file.size;
+        removed.push(file.path);
+    }
+    (removed, kept)
 }
 
 pub(super) fn retire_entry(

@@ -290,12 +290,16 @@ fn run_passes(
     }
 }
 
+fn add_skips(ctx: &RunCtx<'_>, result: &mut FastPathResult) {
+    result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
+    result.skipped_bundlers = ctx.plan.unpack_skips.skipped_after_unpacking.clone();
+}
+
 fn finished(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
     if ctx.opts.post_resolve()
         && matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop)
     {
-        result.skipped = ctx.plan.skipped_while_unpacking(&ctx.config);
-        result.skipped_bundlers = ctx.plan.unpack_skips.skipped_after_unpacking.clone();
+        add_skips(ctx, &mut result);
     }
     result.runs_dependencies_scripts = !ctx.plan.ignore_scripts
         && ctx.manifests.root.has_dependencies_scripts()

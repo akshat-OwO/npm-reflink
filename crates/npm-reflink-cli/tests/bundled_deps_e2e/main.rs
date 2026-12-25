@@ -13,6 +13,7 @@ use std::{
 
 use common::*;
 use npm_reflink_testing::TempDir;
+use pruned::assert_saves_match;
 use published::*;
 use serde_json::{Value, json};
 use support::*;
@@ -27,5 +28,7 @@ mod linked;
 mod pruned;
 #[cfg(test)]
 mod published;
+#[cfg(test)]
+mod remembered;
 #[cfg(test)]
 mod support;

@@ -109,7 +109,7 @@ impl fmt::Display for IneligibleReason {
             Self::InvalidLocation { path, detail } => {
                 write!(f, "invalid lockfile path `{path}`: {detail}")
             }
-            Self::ManifestOutOfSync { path, detail } => {
+            Self::ManifestOutOfSync { path, detail } | Self::UncheckedSpec { path, detail } => {
                 write!(
                     f,
                     "manifest `{path}` is out of sync with lockfile: {detail}"

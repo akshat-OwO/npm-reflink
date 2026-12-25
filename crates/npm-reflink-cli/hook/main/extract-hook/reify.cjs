@@ -102,7 +102,7 @@ function patchArboristReify(x) {
   r.postResolveTried = !postResolve;
   r.readReifySource = readReifySource;
 
-  const wrappedReify = async function npmReflinkReify(options = {}) {
+  const reifyWithStore = async function npmReflinkReifyWithStore(options = {}) {
     extractedIntegrity.clear();
     const installed = await tryPostResolve(x, r, this, options);
     if (installed) {
@@ -159,6 +159,14 @@ function patchArboristReify(x) {
       }
     }
   };
+  const wrappedReify = x.npmQuestions
+    ? async function npmReflinkReify(options) {
+        const saveAnswer = expectNpmAnswer(x, this.path);
+        const reified = await reifyWithStore.call(this, options);
+        await saveAnswer();
+        return reified;
+      }
+    : reifyWithStore;
   wrappedReify.npmReflinkReifyHook = true;
   proto.reify = wrappedReify;
 }

@@ -177,6 +177,7 @@ What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notic
 
 `npm-reflink fast-path` exchanges JSON lines with the hook too. Its `--help` describes each flag. These rules are not in the help:
 
+- `--confirmed-by-npm` plans from `package-lock.json` as if npm had accepted the bundled packages in it that satisfy a tag, a Git repository or a URL. The hook passes it after npm's answers for them stayed the same. A fallback whose lockfile lacks only that check says so for `npm ci` with `"installsIfConfirmed":true`, and for `npm install` with `"confirmable":true` in `ifUnchanged`.
 - `--resolved-lockfile-stdin` reads one frame: the length in bytes, in decimal, on a line of its own, then that many bytes of UTF-8. stdin stays open after the frame for the hook's grant.
 - Only the exact line `{"publish":true}` (an object with that single key) grants publication. Any other line, or stdin closing, refuses.
 - A post-resolve run that fails after it started to publish prints `{"notice":"rolledBack"}` when it put everything back. Otherwise it reports on stderr that `node_modules` may hold part of the update.

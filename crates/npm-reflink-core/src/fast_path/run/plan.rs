@@ -129,6 +129,7 @@ pub(super) fn evaluate<'r>(
     let lookup = evaluated.integrity_lookup;
     let resolvable = evaluated.resolvable;
     let rules_out_linked = evaluated.rules_out_linked;
+    let installs_if_confirmed = evaluated.installs_if_confirmed;
     if opts.debug
         && let Some(why) = evaluated.unresolvable_because
     {
@@ -161,6 +162,7 @@ pub(super) fn evaluate<'r>(
                 FastPathResult::fallback(reason_str, elapsed).with_all_reasons(opts, &owned);
             result.post_resolve = resolvable;
             result.rules_out_linked = rules_out_linked;
+            result.installs_if_confirmed = installs_if_confirmed;
             if let Some(plan) = evaluated.if_resolved_unchanged
                 && let (Some(config), Some(lockfile_raw), Some(manifests)) = (
                     evaluated.config,
