@@ -146,6 +146,7 @@ fn every_shared_file_gets_its_own_copy_wherever_it_is() {
     let folders = [
         "node_modules",
         "node_modules/plain",
+        "packages/one",
         "packages/one/node_modules",
     ];
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);

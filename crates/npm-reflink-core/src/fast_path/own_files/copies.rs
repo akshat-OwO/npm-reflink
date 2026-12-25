@@ -65,7 +65,8 @@ pub(super) fn replace_with_copies(
         .collect();
     let _modified: Vec<KeepsModified<'_>> = changed
         .iter()
-        .map(|tree| KeepsModified::of(&tree.node_modules))
+        .flat_map(|tree| tree.node_modules.ancestors().take(2))
+        .map(KeepsModified::of)
         .collect();
     let mut stagings = Vec::new();
     let mut by_folder: BTreeMap<&Path, Copies<'_>> = BTreeMap::new();
