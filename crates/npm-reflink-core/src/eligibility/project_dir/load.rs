@@ -25,6 +25,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         integrity_lookup: LookupStats::default(),
         resolvable: false,
         if_resolved_unchanged: None,
+        installs_if_confirmed: false,
         unresolvable_because: None,
         rules_out_linked: false,
     };
@@ -269,17 +270,21 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                     | IneligibleReason::DependencyFlags { .. }
             )
         );
+    let mut installs_if_confirmed = false;
     if resolved.is_none()
         && InstallCommand::parse(&command) == Some(InstallCommand::Ci)
         && matches!(
             decision,
             Eligibility::Ineligible(
                 IneligibleReason::ManifestOutOfSync { .. }
+                    | IneligibleReason::UncheckedSpec { .. }
                     | IneligibleReason::DependencyFlags { .. }
             )
         )
     {
         resolvable = evaluate_as_resolved(&mut lookup, false).is_some();
+        installs_if_confirmed =
+            resolvable && only_unchecked && evaluate_as_confirmed(&mut lookup).is_some();
     }
     let mut unresolvable_because = None;
     if resolvable
@@ -313,6 +318,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         integrity_lookup: lookup.stats,
         resolvable,
         if_resolved_unchanged,
+        installs_if_confirmed,
         unresolvable_because,
         rules_out_linked,
     }

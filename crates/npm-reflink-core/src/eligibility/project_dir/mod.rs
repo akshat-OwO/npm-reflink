@@ -11,6 +11,7 @@ pub struct EvaluatedDir {
     pub integrity_lookup: LookupStats,
     pub resolvable: bool,
     pub if_resolved_unchanged: Option<PlanIfUnchanged>,
+    pub installs_if_confirmed: bool,
     pub unresolvable_because: Option<&'static str>,
     pub rules_out_linked: bool,
 }
@@ -32,6 +33,7 @@ pub struct IntegrityDirs {
     pub resolved_unsupported: Option<Arc<BTreeSet<String>>>,
     pub resolved_link_bins: Option<Arc<BTreeMap<String, BTreeMap<String, String>>>>,
     pub resolved_extraneous: Option<Arc<ExtraneousFlags>>,
+    pub confirmed_by_npm: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
@@ -63,7 +65,7 @@ impl IntegrityDirs {
             skips: skipped.or_else(|| unsupported.map(KnownSkips::Unsupported)),
             unpacked: None,
             is_final_tree: self.resolved_by_npm(),
-            unchecked_specs: false,
+            unchecked_specs: self.confirmed_by_npm,
         }
     }
 

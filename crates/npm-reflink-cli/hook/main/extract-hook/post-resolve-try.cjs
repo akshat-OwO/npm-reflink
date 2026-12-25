@@ -195,6 +195,7 @@ async function tryPostResolve(x, r, arb, options) {
     }
     return decline(why);
   };
+  x.npmLockfile = lockJson;
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
   const git = installsGit && !foretold ? postResolveGitSession(x, arb) : null;
   const answer = foretold

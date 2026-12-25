@@ -65,9 +65,7 @@ function installExtractHook(
   const tarballFallsBack = gitCacheEnabled ? gitTarballFallbackRule(fs, path, pacotePath) : null;
   const npmConfig = captureNpmConfig(path, npmDir);
   const npmQuestions =
-    postResolve && postResolve.ifUnchanged && postResolve.ifUnchanged.confirmable
-      ? recordNpmQuestions(pacote)
-      : null;
+    postResolve && mayUseNpmAnswer(postResolve) ? recordNpmQuestions(pacote) : null;
   const linkedIntegrity = new Map();
   const extractedIntegrity = new Map();
   const pendingResolutions = new Set();

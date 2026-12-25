@@ -112,10 +112,10 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             effective.legacy_peer_deps,
             verified.then_some(&overridden),
             &mut trusts_peer_optional,
-            match cmd {
-                InstallCommand::Ci => UncheckedSpecs::TrustedUnlessPeer,
-                _ if confirmed_by_npm => UncheckedSpecs::ConfirmedByNpm,
-                _ => UncheckedSpecs::ResolvedAgain,
+            if confirmed_by_npm {
+                UncheckedSpecs::ConfirmedByNpm
+            } else {
+                UncheckedSpecs::ResolvedAgain
             },
             &adds_missing_optional,
         ) {

@@ -146,6 +146,7 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         defer_delete,
         prefetch: args.prefetch,
         resolved_lockfile,
+        confirmed_by_npm: args.confirmed_by_npm,
     };
 
     let checks_starting = ChecksStarting::while_installing(&opts.cwd, started, npm.as_ref());

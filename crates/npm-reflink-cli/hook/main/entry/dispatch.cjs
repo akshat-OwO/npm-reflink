@@ -90,8 +90,8 @@ function dispatchFastPath(h) {
     return;
   }
   const answer =
-    result.ifUnchanged && result.ifUnchanged.confirmable && process.env.NPM_REFLINK_POST_RESOLVE !== '0'
-      ? readNpmAnswer(fs, path, cwd)
+    mayUseNpmAnswer(result) && process.env.NPM_REFLINK_POST_RESOLVE !== '0'
+      ? readNpmAnswer(fs, path, cwd, result.installsIfConfirmed)
       : null;
   if (answer) {
     deferToMain(() => confirmedByNpm(result, answer));

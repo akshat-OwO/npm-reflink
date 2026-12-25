@@ -161,7 +161,7 @@ function patchArboristReify(x) {
     ? async function npmReflinkReify(options) {
         const saveAnswer = expectNpmAnswer(x, this.path);
         const reified = await reifyWithStore.call(this, options);
-        saveAnswer();
+        await saveAnswer();
         return reified;
       }
     : reifyWithStore;

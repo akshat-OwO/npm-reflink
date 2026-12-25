@@ -57,7 +57,6 @@ pub(crate) struct ProblemEdge {
 pub(crate) enum UncheckedSpecs {
     ResolvedAgain,
     ConfirmedByNpm,
-    TrustedUnlessPeer,
 }
 
 struct Problem {
@@ -117,9 +116,7 @@ fn edge_problem<'a>(
     } else {
         registry_spec_valid(target, target_entry, spec)
     };
-    let unchecked = !peer_local
-        && unchecked_specs != UncheckedSpecs::TrustedUnlessPeer
-        && npm_cannot_check(verdict, raw_entry);
+    let unchecked = !peer_local && npm_cannot_check(verdict, raw_entry);
     let presumed = if unchecked {
         unchecked_specs == UncheckedSpecs::ConfirmedByNpm
     } else {
@@ -385,7 +382,7 @@ fn first_invalid_dependency(
             let verdict = registry_spec_valid(locations[edge.to], target, edge.spec);
             let in_range = !target.link
                 && verdict.unwrap_or(
-                    unchecked_specs != UncheckedSpecs::ResolvedAgain || target.resolved.is_some(),
+                    unchecked_specs == UncheckedSpecs::ConfirmedByNpm || target.resolved.is_some(),
                 );
             if in_range {
                 continue;
