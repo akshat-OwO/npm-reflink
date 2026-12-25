@@ -2,6 +2,7 @@
 'use strict';
 
 const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
+const LATER_PART = '\n\nfunction npmReflinkLaterPart(';
 const HANDLED_COMMANDS = [
   'install',
   'i',
@@ -51,6 +52,9 @@ const HANDLED_COMMANDS = [
     return;
   }
 
+  const laterAt = source.indexOf(LATER_PART);
+  const first = laterAt === -1 ? source : source.slice(0, laterAt);
+
   let cacheFile = null;
   try {
     const hasOnlyThisHook =
@@ -83,7 +87,7 @@ const HANDLED_COMMANDS = [
   try {
     const vm = require('node:vm');
     script = new vm.Script(
-      `(function (exports, require, module, __filename, __dirname) { ${source}\n})`,
+      `(function (exports, require, module, __filename, __dirname) { ${first}\n})`,
       { filename: file, cachedData },
     );
     compiled = script.runInThisContext();
@@ -100,22 +104,32 @@ const HANDLED_COMMANDS = [
   main.filename = file;
   main.paths = Module._nodeModulePaths(__dirname);
   require.cache[file] = main;
-  if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {
-    process.once('exit', () => {
-      if (main.npmReflinkServed !== true) {
-        return;
-      }
-      const tmp = `${cacheFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  const saveCode = (code, to) => {
+    if (main.npmReflinkServed !== true) {
+      return;
+    }
+    const tmp = `${to}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+    try {
+      fs.writeFileSync(tmp, code.createCachedData());
+      fs.renameSync(tmp, to);
+    } catch {
       try {
-        fs.writeFileSync(tmp, script.createCachedData());
-        fs.renameSync(tmp, cacheFile);
+        fs.unlinkSync(tmp);
       } catch {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-        }
       }
-    });
+    }
+  };
+  if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {
+    process.once('exit', () => saveCode(script, cacheFile));
+  }
+  if (laterAt !== -1) {
+    main.npmReflinkSaveCode = saveCode;
+    main.npmReflinkLater = {
+      file,
+      source,
+      at: laterAt + 2,
+      cacheFile: cacheFile && cacheFile.replace(`${file}.`, `${file}.later-`),
+    };
   }
   compiled.call(main.exports, main.exports, Module.createRequire(file), main, file, __dirname);
   main.loaded = true;

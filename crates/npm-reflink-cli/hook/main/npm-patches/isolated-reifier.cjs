@@ -110,7 +110,11 @@ const GETKEY_TEXT_NPM_12 = [
   "  return `${startNode.packageName}@${startNode.version}-${hash}${patchSuffix}`",
   "}",
 ].join('\n');
-const GETKEY_TEXTS = [GETKEY_TEXT_NPM_11, GETKEY_TEXT_NPM_12];
+const GETKEY_METHOD_TEXTS = [GETKEY_TEXT_NPM_11, GETKEY_TEXT_NPM_12];
+function getKeyTexts() {
+  return GETKEY_METHOD_TEXTS;
+}
+
 const GETKEY_HEADER = 'const getKey = (startNode) => {';
 
 const countOf = (source, text) => {
@@ -223,7 +227,7 @@ function patchIsolatedReifierSource(source) {
   if (typeof source !== 'string' || source.includes('npmReflink')) {
     return null;
   }
-  const text = GETKEY_TEXTS.find((candidate) => countOf(source, candidate) === 1);
+  const text = GETKEY_METHOD_TEXTS.find((candidate) => countOf(source, candidate) === 1);
   if (!text) {
     return null;
   }

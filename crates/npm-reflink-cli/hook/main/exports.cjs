@@ -18,7 +18,9 @@ module.exports = {
   resultDeprecations,
   writeDeprecations,
   patchIsolatedReifierSource,
-  GETKEY_TEXTS,
+  get GETKEY_TEXTS() {
+    return getKeyTexts();
+  },
   reifyIgnoresLinkedActualChildren,
   reifyDetachesInert,
   reifyTrashesSkippedOptional,

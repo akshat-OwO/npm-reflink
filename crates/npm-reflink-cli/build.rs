@@ -45,8 +45,13 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
     check_text(ORDER, &order)?;
     let root = manifest_dir.join(FRAGMENTS);
     let mut listed = BTreeSet::new();
-    let mut out = String::from(HEADER);
+    let mut parts = [String::new(), String::new()];
+    let mut part = 0;
     for entry in order.lines() {
+        if entry.is_empty() && part == 0 {
+            part = 1;
+            continue;
+        }
         check_entry(entry)?;
         if !listed.insert(entry.to_owned()) {
             return Err(format!("{ORDER}: duplicate entry {entry}").into());
@@ -55,9 +60,10 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         let text = fs::read_to_string(&path)
             .map_err(|err| format!("{ORDER}: cannot read {}: {err}", path.display()))?;
         check_text(entry, &text)?;
-        out.push('\n');
-        out.push_str(&text);
+        parts[part].push('\n');
+        parts[part].push_str(&text);
     }
+    let out = join_parts(&parts)?;
     let mut present = BTreeSet::new();
     collect_scripts(&root, &root, &mut present)?;
     if let Some(extra) = present.difference(&listed).next() {
@@ -69,7 +75,7 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
             return Err(format!("{placeholder} appears {count} times in the hook bundle").into());
         }
     }
-    check_functions(&out)?;
+    check_functions(&parts.concat())?;
     one_byte_per_character(&out)
 }
 
@@ -167,4 +173,68 @@ fn check_functions(bundle: &str) -> BuildResult<()> {
         }
     }
     Ok(())
+}
+
+fn join_parts([first, later]: &[String; 2]) -> BuildResult<String> {
+    let used_words: [BTreeSet<&str>; 2] = [words(first), words(later)];
+    let shared: Vec<_> = top_level_names(first)
+        .into_iter()
+        .filter(|(_, name)| used_words[1].contains(name))
+        .collect();
+    let deferred: Vec<_> = top_level_names(later)
+        .into_iter()
+        .filter(|(_, name)| used_words[0].contains(name))
+        .collect();
+    if let Some((_, name)) = shared.iter().find(|(kind, _)| *kind == "let") {
+        return Err(format!("{name} can change, so the later part can't share it").into());
+    }
+    if let Some((kind, name)) = deferred.iter().find(|(kind, _)| *kind != "function") {
+        return Err(format!("the first part uses the {kind} {name} of the later part").into());
+    }
+    let mut out = format!("{HEADER}{first}");
+    for (_, name) in &deferred {
+        write!(
+            out,
+            "\nfunction {name}() {{\n  return loadLaterPart().{name}.apply(this, arguments);\n}}\n"
+        )?;
+    }
+    let list = |names: &[(&str, &str)]| {
+        let names: Vec<_> = names.iter().map(|(_, name)| *name).collect();
+        names.join(", ")
+    };
+    write!(
+        out,
+        "\nfunction sharedWithLaterPart() {{\n  return {{ {} }};\n}}\n",
+        list(&shared)
+    )?;
+    write!(
+        out,
+        "\nfunction npmReflinkLaterPart(require, module, {{ {} }}) {{\n{later}\nreturn {{ {} }};\n}}\n",
+        list(&shared),
+        list(&deferred)
+    )?;
+    Ok(out)
+}
+
+fn words(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .collect()
+}
+
+fn top_level_names(text: &str) -> Vec<(&'static str, &str)> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let rest = line.strip_prefix("async ").unwrap_or(line);
+        for kind in ["function", "const", "let", "class"] {
+            let Some(rest) = rest.strip_prefix(kind) else {
+                continue;
+            };
+            let rest = rest.trim_start_matches(['*', ' ']);
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(rest.len());
+            names.push((kind, &rest[..end]));
+        }
+    }
+    names
 }
