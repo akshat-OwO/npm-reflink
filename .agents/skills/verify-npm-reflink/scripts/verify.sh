@@ -19,9 +19,10 @@ usage() {
 Usage: .agents/skills/verify-npm-reflink/scripts/verify.sh <command> [args...]
 
 Run setup:
-  launch [--run-dir DIR] [--evidence DIR] [--npm-bin DIR] [--umask MASK] [--no-build]
-      Build target/release/npm-reflink (or $CARGO_TARGET_DIR/release), create an isolated
-      run directory, write <run>/env.sh, write the hook under the isolated HOME, and print
+  launch [--run-dir DIR] [--evidence DIR] [--npm-bin DIR] [--umask MASK] [--profile release|e2e] [--no-build]
+      Build target/<profile>/npm-reflink (or $CARGO_TARGET_DIR/<profile>; default: release;
+      use e2e for fast functional builds without LTO), create an isolated run directory,
+      write <run>/env.sh, write the hook under the isolated HOME, and print
       `READY run=<dir> ...`. --run-dir must be new or empty and sit on the filesystem under
       test. --evidence defaults to <repo>/.verify/<os>-<fs>. --umask (default 022) is applied
       to every driven command; npm and Materialization both apply it.
@@ -84,23 +85,34 @@ require_run() {
 }
 
 cmd_launch() {
-  local run="" evidence="" npm_bin="" mask="022" build=1
+  local run="" evidence="" npm_bin="" mask="022" profile="release" build=1
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --run-dir) run="${2:?}"; shift 2 ;;
       --evidence) evidence="${2:?}"; shift 2 ;;
       --npm-bin) npm_bin="${2:?}"; shift 2 ;;
       --umask) mask="${2:?}"; shift 2 ;;
+      --profile) profile="${2:?}"; shift 2 ;;
       --no-build) build=0; shift ;;
       *) die "unknown launch option '$1'" ;;
     esac
   done
 
+  case "$profile" in
+    release|e2e) ;;
+    *) die "unknown --profile '${profile}' (expected 'release' or 'e2e')" ;;
+  esac
+
   if [ "$build" = "1" ]; then
-    log "Building release binary"
-    (cd "$REPO_ROOT" && cargo build --release -p npm-reflink-cli) >&2
+    if [ "$profile" = "release" ]; then
+      log "Building release binary"
+      (cd "$REPO_ROOT" && cargo build --release -p npm-reflink-cli) >&2
+    else
+      log "Building ${profile} binary"
+      (cd "$REPO_ROOT" && cargo build --profile "$profile" -p npm-reflink-cli) >&2
+    fi
   fi
-  local bin="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release/npm-reflink"
+  local bin="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/${profile}/npm-reflink"
   [ -x "$bin" ] || die "no binary at ${bin}"
   # The hook records the canonical binary path; resolve symlinks (macOS /tmp) to match it.
   bin="$(cd "$(dirname "$bin")" && pwd -P)/$(basename "$bin")"
@@ -168,8 +180,8 @@ cmd_launch() {
   local npm_version
   # shellcheck disable=SC1091
   npm_version="$(. "${run}/env.sh" && npm --version)"
-  printf 'run=%s\nbin=%s\nversion=%s\nhook=%s\nnpm=%s\nnode=%s\nfs=%s\nplatform=%s\numask=%s\ngit=%s\n' \
-    "$run" "$bin" "$("$bin" --version)" "$hook" "$npm_version" "$(node --version)" \
+  printf 'run=%s\nbin=%s\nprofile=%s\nversion=%s\nhook=%s\nnpm=%s\nnode=%s\nfs=%s\nplatform=%s\numask=%s\ngit=%s\n' \
+    "$run" "$bin" "$profile" "$("$bin" --version)" "$hook" "$npm_version" "$(node --version)" \
     "${fstype:-unknown}" "$(uname -sm)" "$mask" \
     "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
     > "${evidence}/launch.txt"
@@ -360,8 +372,7 @@ cmd_compare() {
 cmd_cleanup() {
   local run="${1:-}"
   require_run "$run"
-  chmod -R u+w "$run" 2>/dev/null || true
-  rm -rf "$run"
+  "${REPO_ROOT}/scripts/clean-scratch.sh" "$run"
   log "Removed ${run}"
 }
 
