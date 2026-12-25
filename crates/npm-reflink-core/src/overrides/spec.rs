@@ -20,7 +20,11 @@ pub(crate) fn registry_spec_valid(
 }
 
 fn parse_loose_dep_spec(raw: &str) -> Option<DepSpec> {
-    let loose_range = |spec: &str| Range::parse(&without_loosely_dropped_alternatives(spec)?);
+    let loose_range = |spec: &str| {
+        let kept = without_loosely_dropped_alternatives(spec);
+        let plain = without_leading_zeros(kept.as_deref().unwrap_or(spec));
+        Range::parse(&plain.or(kept)?)
+    };
     if let Some(prefix) = raw.get(..4).filter(|p| p.eq_ignore_ascii_case("npm:")) {
         let (name, spec) = split_name_spec(&raw[prefix.len()..])?;
         return Some(DepSpec::Alias {
@@ -45,6 +49,40 @@ fn without_loosely_dropped_alternatives(raw: &str) -> Option<String> {
         .filter(|alt| !dropped(alt))
         .collect();
     (kept.len() < alternatives.len() && !kept.is_empty()).then(|| kept.join("||"))
+}
+
+fn without_leading_zeros(raw: &str) -> Option<String> {
+    if raw.len() > MAX_LENGTH
+        || raw.replace(" - ", " ").contains(['-', '+'])
+        || has_caret_on_padded_zero(raw)
+    {
+        return None;
+    }
+    let mut plain = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        let starts_number = !plain.ends_with(|last: char| last.is_ascii_digit());
+        let digit_follows = chars.peek().is_some_and(char::is_ascii_digit);
+        if !(c == '0' && starts_number && digit_follows) {
+            plain.push(c);
+        }
+    }
+    (plain.len() < raw.len()).then_some(plain)
+}
+
+fn has_caret_on_padded_zero(raw: &str) -> bool {
+    raw.split('^').skip(1).any(|range| {
+        range
+            .trim_start_matches([' ', 'v'])
+            .split('.')
+            .find(|number| *number != "0")
+            .is_some_and(|number| {
+                number.starts_with("00")
+                    && !number
+                        .trim_start_matches('0')
+                        .starts_with(|next: char| next.is_ascii_digit())
+            })
+    })
 }
 
 pub(super) fn dep_valid(

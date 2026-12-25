@@ -127,7 +127,7 @@ fn peers_of_packages_the_root_reaches_are_checked() {
 #[test]
 fn peer_specs_npm_reflink_cannot_check_go_to_npm() {
     let loose = |lib: &str, meta: bool| {
-        let mut extra = serde_json::json!({ "peerDependencies": { "lib": "^02.0.0" } });
+        let mut extra = serde_json::json!({ "peerDependencies": { "lib": "^2.0.0beta" } });
         if meta {
             extra["peerDependenciesMeta"] = serde_json::json!({ "lib": { "optional": true } });
         }
@@ -166,7 +166,7 @@ fn peer_specs_npm_reflink_cannot_check_go_to_npm() {
         found.detail
     );
     assert_eq!(
-        problem(&workspace_lock("^01.0.0", "2.0.0"), &[], false),
+        problem(&workspace_lock("^1.0.0beta", "2.0.0"), &[], false),
         None
     );
 }
