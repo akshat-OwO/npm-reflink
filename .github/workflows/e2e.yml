@@ -24,7 +24,43 @@ permissions:
   contents: read
 
 jobs:
+  build:
+    name: Build parity binary (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: e2e-${{ matrix.os }}
+
+      - name: Build release binary
+        run: cargo build --release -p npm-reflink-cli
+
+      - name: Upload parity binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-cli-${{ runner.os }}-${{ runner.arch }}
+          path: target/release/npm-reflink
+          if-no-files-found: error
+          # Keep the name stable for retries of individual cells.
+          overwrite: true
+          retention-days: 14
+
   parity:
+    needs: build
+    # A failed build on one OS must not suppress parity on the other.
+    if: ${{ !cancelled() }}
     name: parity (${{ matrix.platform }}, npm ${{ matrix.npm }}, umask ${{ matrix.umask }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -62,17 +98,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Download parity binary
+        uses: actions/download-artifact@v8
         with:
-          shared-key: e2e-${{ matrix.os }}
-          save-if: ${{ matrix.npm == '10' && matrix.umask == '022' }}
+          name: e2e-cli-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/e2e-cli
 
-      - name: Build release binary
-        run: cargo build --release -p npm-reflink-cli
+      - name: Restore executable permission
+        run: chmod +x "$RUNNER_TEMP/e2e-cli/npm-reflink"
 
       - name: Install npm ${{ matrix.npm }}
         run: |
@@ -113,6 +146,7 @@ jobs:
           set -euo pipefail
           umask "${{ matrix.umask }}"
           scripts/e2e/parity.sh \
+            --bin "$RUNNER_TEMP/e2e-cli/npm-reflink" \
             --npm-bin "$PARITY_NPM_BIN" \
             --work-dir "$PARITY_ROOT/work" \
             --evidence "$RUNNER_TEMP/parity-evidence"
