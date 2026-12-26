@@ -1,0 +1,158 @@
+name: Workspace checks
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      pr-npm:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Each OS releases its own test jobs as soon as its archive is ready.
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    env:
+      # Keep debug assertions, but leave debug symbols out of the archive.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Installs the toolchain and components pinned in rust-toolchain.toml,
+      # so Cargo never depends on rustup's deprecated auto-install.
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build and archive workspace tests
+        run: cargo nextest archive --workspace --archive-file "$RUNNER_TEMP/tests.tar.zst"
+
+      # nextest does not run doctests.
+      - name: Run doctests
+        run: cargo test --workspace --doc
+
+      # Filter the workspace build so switching Node versions doesn't rebuild a
+      # different Cargo feature set for the CLI package.
+      # The hook works out the name of a file in Node's module compile cache, which Node doesn't
+      # document. The first test compares it with a cache that Node wrote. The others check
+      # how the hook finds and loads npm's modules, because it replaces internal functions of Node.
+      - name: Install Node 22
+        if: inputs.os == 'ubuntu-latest'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Check the compile cache and module loading of Node 22
+        if: inputs.os == 'ubuntu-latest'
+        run: cargo nextest run --workspace -E 'binary(=hook_e2e)' npm_modules_the_hook_loads_go_through_npms_compile_cache modules_of_npm_are_found_where_node_finds_them npm_loads_signature_checks_and_query_code_when_it_uses_them
+
+      - name: Install Node 24
+        if: inputs.os == 'ubuntu-latest'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check the compile cache and module loading of Node 24
+        if: inputs.os == 'ubuntu-latest'
+        run: cargo nextest run --workspace -E 'binary(=hook_e2e)' npm_modules_the_hook_loads_go_through_npms_compile_cache modules_of_npm_are_found_where_node_finds_them npm_loads_signature_checks_and_query_code_when_it_uses_them
+
+      - name: Share tests with this platform's runners
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-${{ inputs.os }}
+          path: ${{ runner.temp }}/tests.tar.zst
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+
+  test:
+    needs: build
+    runs-on: ${{ inputs.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Three independent suites per OS on main and release. On PRs, split
+        # only the long macOS suite, keeping one npm version per platform.
+        npm: ${{ fromJSON(github.event_name == 'pull_request' && format('["{0}"]', inputs.pr-npm) || '["10","11","latest"]') }}
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && inputs.os == 'macos-latest' && '["fast-path","dependencies","rest"]' || '["all"]') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Download workspace tests
+        uses: actions/download-artifact@v8
+        with:
+          name: tests-${{ inputs.os }}
+          path: ${{ runner.temp }}
+
+      - id: temp
+        name: Create an empty temp folder for the tests
+        run: mkdir "$RUNNER_TEMP/tests"
+
+      - name: Run workspace tests
+        env:
+          NPM_SPEC: ${{ matrix.npm }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          # Summed test seconds on macOS in run 51930762785: 489, 507, 463.
+          # Group whole binaries so splitting interruption cases needs no edits.
+          fast='binary(=fast_path_cli)'
+          deps='binary(=bundled_deps_e2e) | binary(=in_place_update_e2e) | binary(=git_fast_path_e2e)'
+          case "$SHARD" in
+            fast-path) filter="$fast" ;;
+            dependencies) filter="$deps" ;;
+            rest) filter="!($fast | $deps)" ;;
+            all) filter='all()' ;;
+            *) exit 1 ;;
+          esac
+
+          PATH="$(scripts/e2e/install-npm.sh "$NPM_SPEC" "$RUNNER_TEMP/npm-$NPM_SPEC"):$PATH"
+          npm_version="$(npm --version)"
+          export NPM_REFLINK_TEST_NPM_VERSION="$npm_version"
+          export NODE_COMPILE_CACHE="$RUNNER_TEMP/node-compile-$npm_version"
+          # npm 10's dry-run JSON lacks per-package paths.
+          if [ "$NPM_SPEC" != 10 ]; then
+            export NPM_REFLINK_REQUIRE_NPM_PATH_PARITY=1
+          fi
+          # Tests embed absolute CARGO_BIN_EXE, OUT_DIR and fixture paths.
+          # Restore target/ alongside the checkout at its original location.
+          export TMPDIR="$RUNNER_TEMP/tests"
+          cargo nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" --no-fail-fast -E "$filter"
+
+      # Apple's developer tools keep their own cache, xcrun_db, in the temp folder.
+      - name: Check that the tests left nothing behind
+        if: ${{ !cancelled() && steps.temp.outcome == 'success' }}
+        run: |
+          left="$(find "$RUNNER_TEMP/tests" -mindepth 1 ! -name 'xcrun_db*')"
+          if [ -n "$left" ]; then
+            printf 'The tests left these in the temp folder:\n%s\n' "$left"
+            exit 1
+          fi
