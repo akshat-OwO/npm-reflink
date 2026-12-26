@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Mutex};
+use std::collections::BTreeSet;
 
 use serde_json::json;
 
@@ -6,7 +6,7 @@ use super::{interrupted_project::*, *};
 
 const KILLED: i32 = 86;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Start {
     OldTree,
     LargeOldTree,
@@ -22,9 +22,22 @@ struct Scenario {
 
 fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
     fs::create_dir_all(dir).unwrap();
-    f.write_generation(dir, &OLD);
     if scenario.start != Start::DotEntriesOnly {
-        assert_eq!(f.install(dir, "ci")["status"], "done");
+        f.write_generation(dir, &OLD);
+        let home = f.tmp.path();
+        let opts = FastPathOptions {
+            npm_major: Some(10),
+            ..test_fast_path_opts(
+                dir,
+                home,
+                home,
+                &dir.with_extension("store"),
+                &home.join("cache"),
+                &["ci"],
+            )
+        };
+        let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+        assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
     }
     f.write_generation(dir, &NEW);
     for file in DOT_FILES {
@@ -37,15 +50,25 @@ fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
         }
     }
     if scenario.start != Start::DotEntriesOnly {
+        let lock_time = SystemTime::now() - Duration::from_secs(1);
+        backdate_directories(dir, lock_time - Duration::from_secs(1));
         fs::File::open(dir.join("node_modules/.package-lock.json"))
             .unwrap()
-            .set_modified(SystemTime::now())
+            .set_modified(lock_time)
             .unwrap();
-        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
-#[derive(Clone)]
+fn backdate_directories(dir: &Path, time: SystemTime) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            backdate_directories(&entry.path(), time);
+        }
+    }
+    fs::File::open(dir).unwrap().set_modified(time).unwrap();
+}
+
 struct Hit {
     outcome: String,
     at: String,
@@ -140,110 +163,110 @@ fn check_next_ci(f: &Fixture, dir: &Path, expected: &[Trees]) -> String {
     problems.join("; ")
 }
 
-const SCENARIOS: &[Scenario] = &[
-    Scenario {
-        label: "ci over a large tree",
-        start: Start::LargeOldTree,
-        command: "ci",
-        given: "",
-    },
-    Scenario {
-        label: "ci",
-        start: Start::OldTree,
-        command: "ci",
-        given: "",
-    },
-    Scenario {
-        label: "ci without exchange",
-        start: Start::OldTree,
-        command: "ci",
-        given: "no-exchange",
-    },
-    Scenario {
-        label: "install",
-        start: Start::DotEntriesOnly,
-        command: "install",
-        given: "",
-    },
-    Scenario {
-        label: "install without exchange",
-        start: Start::DotEntriesOnly,
-        command: "install",
-        given: "no-exchange",
-    },
-    Scenario {
-        label: "in place",
-        start: Start::OldTree,
-        command: "install",
-        given: "",
-    },
-    Scenario {
-        label: "in place without exchange",
-        start: Start::OldTree,
-        command: "install",
-        given: "no-exchange",
-    },
-    Scenario {
-        label: "rollback of ci",
-        start: Start::OldTree,
-        command: "ci",
-        given: "tree-exchanged@2=ENOSPC",
-    },
-    Scenario {
-        label: "rollback of install",
-        start: Start::DotEntriesOnly,
-        command: "install",
-        given: "dot-entry-moved@3=ENOSPC",
-    },
-    Scenario {
-        label: "rollback of install without exchange",
-        start: Start::DotEntriesOnly,
-        command: "install",
-        given: "no-exchange,dot-entry-moved@3=ENOSPC",
-    },
-    Scenario {
-        label: "rollback in place",
-        start: Start::OldTree,
-        command: "install",
-        given: "in-place-hidden-lockfile=ENOSPC",
-    },
-    Scenario {
-        label: "rollback in place without exchange",
-        start: Start::OldTree,
-        command: "install",
-        given: "no-exchange,in-place-hidden-lockfile=ENOSPC",
-    },
-];
-
-fn for_each_case<T: Sync>(cases: &[T], run: impl Fn(usize, &T) -> Option<String> + Sync) {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failures = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(case) = cases.get(at) else {
-                        break;
-                    };
-                    if let Some(failure) = run(at, case) {
-                        failures.lock().unwrap().push((at, failure));
-                    }
-                }
-            });
+impl Scenario {
+    const fn new(
+        label: &'static str,
+        start: Start,
+        command: &'static str,
+        given: &'static str,
+    ) -> Self {
+        Self {
+            label,
+            start,
+            command,
+            given,
         }
-    });
-    let mut failures = failures.into_inner().unwrap();
-    failures.sort();
-    let report: Vec<String> = failures.into_iter().map(|(_, text)| text).collect();
-    assert!(
-        report.is_empty(),
-        "{} of {} cases failed:\n{}",
-        report.len(),
-        cases.len(),
-        report.join("\n")
-    );
+    }
+}
+
+const LARGE_CI: Scenario = Scenario::new("ci over a large tree", Start::LargeOldTree, "ci", "");
+const CI: Scenario = Scenario::new("ci", Start::OldTree, "ci", "");
+const CI_NO_EXCHANGE: Scenario =
+    Scenario::new("ci without exchange", Start::OldTree, "ci", "no-exchange");
+const INSTALL: Scenario = Scenario::new("install", Start::DotEntriesOnly, "install", "");
+const INSTALL_NO_EXCHANGE: Scenario = Scenario::new(
+    "install without exchange",
+    Start::DotEntriesOnly,
+    "install",
+    "no-exchange",
+);
+const IN_PLACE: Scenario = Scenario::new("in place", Start::OldTree, "install", "");
+const IN_PLACE_NO_EXCHANGE: Scenario = Scenario::new(
+    "in place without exchange",
+    Start::OldTree,
+    "install",
+    "no-exchange",
+);
+const ROLLBACK_CI: Scenario = Scenario::new(
+    "rollback of ci",
+    Start::OldTree,
+    "ci",
+    "tree-exchanged@2=ENOSPC",
+);
+const ROLLBACK_INSTALL: Scenario = Scenario::new(
+    "rollback of install",
+    Start::DotEntriesOnly,
+    "install",
+    "dot-entry-moved@3=ENOSPC",
+);
+const ROLLBACK_INSTALL_NO_EXCHANGE: Scenario = Scenario::new(
+    "rollback of install without exchange",
+    Start::DotEntriesOnly,
+    "install",
+    "no-exchange,dot-entry-moved@3=ENOSPC",
+);
+const ROLLBACK_IN_PLACE: Scenario = Scenario::new(
+    "rollback in place",
+    Start::OldTree,
+    "install",
+    "in-place-hidden-lockfile=ENOSPC",
+);
+const ROLLBACK_IN_PLACE_NO_EXCHANGE: Scenario = Scenario::new(
+    "rollback in place without exchange",
+    Start::OldTree,
+    "install",
+    "no-exchange,in-place-hidden-lockfile=ENOSPC",
+);
+
+macro_rules! interruption_tests {
+    ($($group:ident => [$($scenario:ident),+]),+ $(,)?) => {
+        const SCENARIOS: &[Scenario] = &[$($($scenario,)+)+];
+
+        $(
+            mod $group {
+                use super::*;
+
+                const GROUP: &[Scenario] = &[$($scenario),+];
+
+                #[test]
+                fn killed_then_install() {
+                    exercise(GROUP, Fault::KillThenInstall);
+                }
+
+                #[test]
+                fn killed_then_ci() {
+                    exercise(GROUP, Fault::KillThenCi);
+                }
+
+                #[test]
+                fn disk_full() {
+                    exercise(GROUP, Fault::DiskFull);
+                }
+            }
+        )+
+    };
+}
+
+interruption_tests! {
+    large_ci => [LARGE_CI],
+    ci => [CI],
+    ci_without_exchange => [CI_NO_EXCHANGE],
+    install => [INSTALL],
+    install_without_exchange => [INSTALL_NO_EXCHANGE],
+    in_place => [IN_PLACE],
+    in_place_without_exchange => [IN_PLACE_NO_EXCHANGE],
+    rollback => [ROLLBACK_CI, ROLLBACK_INSTALL, ROLLBACK_INSTALL_NO_EXCHANGE,
+                 ROLLBACK_IN_PLACE, ROLLBACK_IN_PLACE_NO_EXCHANGE],
 }
 
 const STEPS: [&str; 32] = [
@@ -301,108 +324,143 @@ fn expected_trees(f: &Fixture) -> [Trees; 2] {
 }
 
 #[test]
-fn an_install_killed_at_any_step_is_repaired_by_the_next_one() {
+fn interruptions_cover_all_publication_steps() {
     if !cfg!(debug_assertions) {
         return;
     }
     let f = Fixture::new();
-    let expected = expected_trees(&f);
-
-    let mut cases = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut scenarios = BTreeSet::new();
+    assert_eq!(SCENARIOS.len(), 12);
     for (index, scenario) in SCENARIOS.iter().enumerate() {
+        assert!(
+            scenarios.insert((scenario.start, scenario.command, scenario.given)),
+            "duplicate {}",
+            scenario.label
+        );
         let hits = trace(&f, &f.tmp.path().join(format!("trace-{index}")), scenario);
         assert!(!hits.is_empty(), "{}: no step was traced", scenario.label);
         for hit in hits.into_iter().filter(|hit| hit.outcome != "failed") {
             seen.insert(hit.at.split('@').next().unwrap().to_owned());
-            for next in ["install", "ci"] {
-                cases.push((scenario, hit.at.clone(), next));
-            }
         }
     }
     assert_eq!(seen, STEPS.iter().map(|step| (*step).to_owned()).collect());
-    for_each_case(&cases, |index, (scenario, at, next)| {
-        let dir = f.tmp.path().join(format!("killed-{index}"));
-        prepare(&f, &dir, scenario);
-        let out = f.run(&dir, scenario.command, &format!("{},{at}", scenario.given));
-        let label = format!("{} killed at {at}, then {next}", scenario.label);
-        if out.status.code() != Some(KILLED) {
-            return Some(format!("{label}: not killed: {}", stderr_str(&out)));
-        }
-        let problems = if *next == "install" {
-            check_next_install(&f, &dir, scenario, &expected)
-        } else {
-            check_next_ci(&f, &dir, &expected)
-        };
-        discard_project(&dir);
-        (!problems.is_empty()).then(|| format!("{label}: {problems}"))
-    });
 }
 
-#[test]
-fn a_disk_that_fills_at_any_step_keeps_the_old_tree_and_the_store_whole() {
+#[derive(Clone, Copy)]
+enum Fault {
+    KillThenInstall,
+    KillThenCi,
+    DiskFull,
+}
+
+fn exercise(scenarios: &[Scenario], fault: Fault) {
     if !cfg!(debug_assertions) {
         return;
     }
     let f = Fixture::new();
     let expected = expected_trees(&f);
-    let mut cases = Vec::new();
-    for (index, scenario) in SCENARIOS.iter().enumerate() {
+    let mut failures = Vec::new();
+    for (index, scenario) in scenarios.iter().enumerate() {
         let hits = trace(&f, &f.tmp.path().join(format!("trace-{index}")), scenario);
-        for hit in hits.into_iter().filter(|hit| hit.outcome == "done") {
-            cases.push((scenario, hit.at));
+        assert!(!hits.is_empty(), "{}: no step was traced", scenario.label);
+        let mut seen = BTreeSet::new();
+        for hit in &hits {
+            let at = hit.at.as_str();
+            if hit.outcome == "failed"
+                || (matches!(fault, Fault::DiskFull) && hit.outcome != "done")
+            {
+                continue;
+            }
+            assert!(seen.insert(at), "{}: duplicate {at}", scenario.label);
+            let dir = f.tmp.path().join(format!("case-{index}-{}", seen.len()));
+            prepare(&f, &dir, scenario);
+            let problems = match fault {
+                Fault::DiskFull => disk_full(&f, &dir, scenario, &expected, at),
+                Fault::KillThenInstall | Fault::KillThenCi => {
+                    let out = f.run(&dir, scenario.command, &format!("{},{at}", scenario.given));
+                    if out.status.code() != Some(KILLED) {
+                        format!("not killed: {}", stderr_str(&out))
+                    } else if matches!(fault, Fault::KillThenInstall) {
+                        check_next_install(&f, &dir, scenario, &expected)
+                    } else {
+                        check_next_ci(&f, &dir, &expected)
+                    }
+                }
+            };
+            discard_project(&dir);
+            if !problems.is_empty() {
+                failures.push(format!("{} at {at}: {problems}", scenario.label));
+            }
         }
+        assert!(!seen.is_empty(), "{}: no fault exercised", scenario.label);
     }
-    for_each_case(&cases, |index, (scenario, at)| {
-        let dir = f.tmp.path().join(format!("full-{index}"));
-        prepare(&f, &dir, scenario);
-        let before = installed(&dir);
-        let out = f.run(
-            &dir,
-            scenario.command,
-            &format!("trace,{},{at}=ENOSPC", scenario.given),
-        );
-        let label = format!("{} with a full disk at {at}", scenario.label);
-        let mut problems = Vec::new();
-        let stderr = stderr_str(&out);
-        if !stderr.contains(&format!("test fault: injected {at}\n")) {
-            problems.push("the injected fault never fired".to_owned());
-        }
-        if stderr.contains("os error 28") {
-            problems.push(format!("the real disk is full:\n{stderr}"));
-        }
-        let failed_twice = scenario.given.contains("=ENOSPC");
-        if !failed_twice {
-            let after = installed(&dir);
-            if out.status.success() && !expected.contains(&after) {
-                problems.push("reported success over a wrong tree".to_owned());
-            }
-            if !out.status.success() && after != before {
-                problems.push("failed without putting the old tree back".to_owned());
-            }
-            if !out.status.success() && !out.stdout.is_empty() {
-                problems.push("failed with an answer".to_owned());
-            }
-            let left = leftovers(&dir);
-            if !left.is_empty() {
-                problems.push(format!("left {left:?}"));
-            }
-        }
-        let partial = partial_store_entries(&dir.with_extension("store"));
-        if !partial.is_empty() {
-            problems.push(format!("left {partial:?} in the store"));
-        }
-        let next = check_next_install(&f, &dir, scenario, &expected);
-        if !next.is_empty() {
-            problems.push(format!("then install: {next}"));
-        }
-        discard_project(&dir);
-        (!problems.is_empty()).then(|| format!("{label}: {}", problems.join("; ")))
-    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[test]
-fn a_script_rollback_killed_at_any_step_is_repaired_by_the_next_install() {
+fn disk_full(f: &Fixture, dir: &Path, scenario: &Scenario, expected: &[Trees], at: &str) -> String {
+    let before = installed(dir);
+    let out = f.run(
+        dir,
+        scenario.command,
+        &format!("trace,{},{at}=ENOSPC", scenario.given),
+    );
+
+    let mut problems = Vec::new();
+    let stderr = stderr_str(&out);
+    if !stderr.contains(&format!("test fault: injected {at}\n")) {
+        problems.push("the injected fault never fired".to_owned());
+    }
+    if stderr.contains("os error 28") {
+        problems.push(format!("the real disk is full:\n{stderr}"));
+    }
+    let failed_twice = scenario.given.contains("=ENOSPC");
+    if !failed_twice {
+        let after = installed(dir);
+        if out.status.success() && !expected.contains(&after) {
+            problems.push("reported success over a wrong tree".to_owned());
+        }
+        if !out.status.success() && after != before {
+            problems.push("failed without putting the old tree back".to_owned());
+        }
+        if !out.status.success() && !out.stdout.is_empty() {
+            problems.push("failed with an answer".to_owned());
+        }
+        let left = leftovers(dir);
+        if !left.is_empty() {
+            problems.push(format!("left {left:?}"));
+        }
+    }
+    let partial = partial_store_entries(&dir.with_extension("store"));
+    if !partial.is_empty() {
+        problems.push(format!("left {partial:?} in the store"));
+    }
+    let next = check_next_install(f, dir, scenario, expected);
+    if !next.is_empty() {
+        problems.push(format!("then install: {next}"));
+    }
+    problems.join("; ")
+}
+
+macro_rules! script_rollback_tests {
+    ($($name:ident => $scenario:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                script_rollback(&$scenario);
+            }
+        )+
+    };
+}
+
+script_rollback_tests! {
+    script_rollback_ci => CI,
+    script_rollback_ci_without_exchange => CI_NO_EXCHANGE,
+    script_rollback_install => INSTALL,
+    script_rollback_install_without_exchange => INSTALL_NO_EXCHANGE,
+}
+
+fn script_rollback(scenario: &Scenario) {
     use std::{io::Write as _, process::Stdio};
 
     if !cfg!(debug_assertions) {
@@ -410,7 +468,7 @@ fn a_script_rollback_killed_at_any_step_is_repaired_by_the_next_install() {
     }
     let f = Fixture::new();
     let expected = expected_trees(&f);
-    let roll_back = |dir: &Path, scenario: &Scenario, fault: &str| {
+    let roll_back = |dir: &Path, fault: &str| {
         prepare(&f, dir, scenario);
         let published = f.install(dir, scenario.command)["publishedTrees"].to_string();
         let mut child = Command::new(bin_path())
@@ -432,35 +490,42 @@ fn a_script_rollback_killed_at_any_step_is_repaired_by_the_next_install() {
         drop(stdin);
         child.wait_with_output().unwrap()
     };
-    let mut cases = Vec::new();
-    for (index, scenario) in SCENARIOS[1..5].iter().enumerate() {
-        let dir = f.tmp.path().join(format!("trace-{index}"));
-        let out = roll_back(&dir, scenario, &format!("trace,{}", scenario.given));
-        assert_ok(&out, scenario.label);
-        assert_eq!(parse_single_json_stdout(&out)["rolledBack"], true);
-        let stderr = stderr_str(&out);
-        let steps: Vec<&str> = stderr
-            .lines()
-            .filter_map(|line| line.strip_prefix("[npm-reflink] test fault: "))
-            .filter_map(|line| line.strip_prefix("done ").or(line.strip_prefix("passed ")))
-            .collect();
-        for step in ["rollback-lockfile-removed@1", "old-tree-removed@1"] {
-            assert!(steps.contains(&step), "{steps:?}");
-        }
-        for at in steps {
-            for action in ["", "=ENOSPC"] {
-                cases.push((scenario, format!("{at}{action}")));
+    let dir = f.tmp.path().join("trace");
+    let out = roll_back(&dir, &format!("trace,{}", scenario.given));
+    assert_ok(&out, scenario.label);
+    assert_eq!(parse_single_json_stdout(&out)["rolledBack"], true);
+    let stderr = stderr_str(&out);
+    let steps: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("[npm-reflink] test fault: "))
+        .filter_map(|line| line.strip_prefix("done ").or(line.strip_prefix("passed ")))
+        .collect();
+    for step in ["rollback-lockfile-removed@1", "old-tree-removed@1"] {
+        assert!(steps.contains(&step), "{steps:?}");
+    }
+    assert_eq!(
+        steps.iter().collect::<BTreeSet<_>>().len(),
+        steps.len(),
+        "{}: duplicate rollback steps",
+        scenario.label
+    );
+    let mut failures = Vec::new();
+    for (index, at) in steps.iter().enumerate() {
+        for action in ["", "=ENOSPC"] {
+            let fault = format!("{at}{action}");
+            let dir = f.tmp.path().join(format!("rolled-back-{index}{action}"));
+            roll_back(&dir, &format!("{},{fault}", scenario.given));
+            let problems = check_next_install(&f, &dir, scenario, &expected);
+            discard_project(&dir);
+            if !problems.is_empty() {
+                failures.push(format!(
+                    "rollback of {} at {fault}: {problems}",
+                    scenario.label
+                ));
             }
         }
     }
-    for_each_case(&cases, |index, (scenario, fault)| {
-        let dir = f.tmp.path().join(format!("rolled-back-{index}"));
-        roll_back(&dir, scenario, &format!("{},{fault}", scenario.given));
-        let problems = check_next_install(&f, &dir, scenario, &expected);
-        discard_project(&dir);
-        (!problems.is_empty())
-            .then(|| format!("rollback of {} at {fault}: {problems}", scenario.label))
-    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -529,7 +594,7 @@ fn recovery_waits_for_an_install_that_writes_the_tree() {
     let f = Fixture::new();
     let killed = |name: &str| {
         let dir = f.tmp.path().join(name);
-        prepare(&f, &dir, &SCENARIOS[1]);
+        prepare(&f, &dir, &CI);
         let out = f.run(&dir, "ci", "tree-published");
         assert_eq!(out.status.code(), Some(KILLED), "{name}");
         dir
@@ -566,10 +631,7 @@ fn a_recovery_killed_at_any_step_is_finished_by_the_next_install() {
     }
     let f = Fixture::new();
     let expected = expected_trees(&f);
-    let scenario = SCENARIOS
-        .iter()
-        .find(|scenario| scenario.label == "install without exchange")
-        .unwrap();
+    let scenario = &INSTALL_NO_EXCHANGE;
     let interrupted = |name: &str| {
         let dir = f.tmp.path().join(name);
         prepare(&f, &dir, scenario);
