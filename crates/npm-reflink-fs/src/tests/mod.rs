@@ -385,3 +385,21 @@ fn verify_materialization_suite(work_root: &Path, expected_fs: Option<Backend>) 
         r#"{"name":"ingested-pkg","version":"1.0.0"}"#
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn adopt_inherited_socket_duplicates_without_aliasing_the_source_fd() {
+    use std::{
+        io::{Read as _, Write as _},
+        os::{fd::AsRawFd as _, unix::net::UnixStream},
+    };
+
+    let (mut peer, source) = UnixStream::pair().unwrap();
+    let adopted = adopt_inherited_socket(source.as_raw_fd()).unwrap();
+    assert_ne!(adopted.as_raw_fd(), source.as_raw_fd());
+    drop(adopted);
+    peer.write_all(b"still-open").unwrap();
+    let mut buf = [0u8; 10];
+    (&source).read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"still-open");
+}

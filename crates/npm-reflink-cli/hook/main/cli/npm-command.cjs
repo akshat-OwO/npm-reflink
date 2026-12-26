@@ -105,6 +105,7 @@ function initHookCounters() {
     spawn_reap_trash: 0,
     spawn_relink_bins: 0,
     spawn_rollback_publication: 0,
+    spawn_run_scripts: 0,
   };
   module.npmReflinkCounters = bag;
   process.once('exit', () => {

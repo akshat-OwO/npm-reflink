@@ -286,7 +286,7 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
   if (scope && !/^@/.test(scope)) {
     config.set('scope', `@${scope}`, config.find('scope'));
   }
-  const written = ['npm_config_user_agent', 'NODE_ENV'];
+  const written = ['NODE_ENV', 'npm_config_user_agent'];
   const before = written.map((name) => [name, Object.hasOwn(process.env, name), process.env[name]]);
   let flatConfig;
   try {

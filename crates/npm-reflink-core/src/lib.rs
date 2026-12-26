@@ -19,6 +19,8 @@ mod ideal_tree;
 pub mod integrity_lookup;
 mod js_text;
 pub mod json_format;
+#[cfg(unix)]
+pub mod lifecycle;
 pub mod linked;
 pub mod lockfile;
 pub mod maintenance;

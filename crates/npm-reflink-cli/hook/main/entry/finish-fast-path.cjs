@@ -1,3 +1,67 @@
+function openNpmSession({ ExitHandler, Npm }) {
+  const exitHandler = new ExitHandler({ process });
+  const npm = new Npm();
+  exitHandler.setNpm(npm);
+  exitHandler.registerUncaughtHandlers();
+  return { exitHandler, npm };
+}
+
+function listOtherFailures(log, failures) {
+  const lines = failures.map(({ pkgid, path, event, code, signal, message, stdout, stderr }) => {
+    const exited = typeof code === 'number' ? `exit code ${code}` : message;
+    const output = [stdout, stderr].map((text) => (text || '').trim()).filter(Boolean).join('\n');
+    const separator = output.includes('\n') ? '\n' : ' ';
+    const shown = output && `:${separator}${output}`.replaceAll('\n', '\n    ');
+    return `  ${pkgid || path} (${event}, ${signal ? `signal ${signal}` : exited})${shown}`;
+  });
+  const count = pluralCount(failures.length, 'more install script');
+  log.error('npm-reflink', [`${count} failed:`, ...lines].join('\n'));
+}
+
+async function exitThroughNpm(api, session, err, buildsPublished, alsoFailed) {
+  const { getError, outputError, log } = api;
+  const { npm, exitHandler } = session;
+  if (npm.loaded) {
+    if (err) {
+      const errorInfo = getError(err, { npm });
+      outputError(errorInfo);
+      if (alsoFailed.length > 0) {
+        listOtherFailures(log, alsoFailed);
+      }
+      Object.assign(err, errorInfo);
+    }
+    npm.finish(err);
+  }
+  await buildsPublished;
+  exitHandler.exit(err);
+}
+
+async function settleInstalledTree(h, f, { where, flat, trashed, buildsRead }) {
+  const { fs, path, npmDir } = h;
+  const { result, added, plannedFunding, scriptPlan } = f;
+  if (trashed.locations.size === 0) {
+    if (scriptPlan.length > 0) {
+      const now = new Date();
+      try {
+        fs.utimesSync(path.join(where, 'node_modules', '.package-lock.json'), now, now);
+      } catch {
+      }
+    }
+    return { added, funding: plannedFunding };
+  }
+  await buildsRead;
+  const { locations, uncounted, bins } = trashed;
+  pruneTrashedOptionalDeps(fs, path, where, locations, bins, result.hiddenLockfileFormat);
+  const counted = [...locations].filter((location) => !uncounted.has(location)).length;
+  return {
+    added: Math.max(0, added - counted),
+    funding:
+      plannedFunding > 0
+        ? await countInstalledFunding(path, npmDir, where, flat, plannedFunding)
+        : plannedFunding,
+  };
+}
+
 async function finishFastPath(h, f, api, served = null) {
   const {
     parsed,
@@ -24,26 +88,24 @@ async function finishFastPath(h, f, api, served = null) {
     publishedTrees,
     scriptPlan,
     added,
-    plannedFunding,
     saveLockfile,
     lockfileWarnings,
     needsRootLifecycle,
     runsDependenciesScripts,
     writeSummary,
     reportableUnreviewed,
+    warnUnreviewed,
   } = f;
   if (api) {
-    const { ExitHandler, Npm, log, output, runScript, getError, outputError } = api;
-
-    const exitHandler = new ExitHandler({ process });
-    const npm = new Npm();
-    exitHandler.setNpm(npm);
-    exitHandler.registerUncaughtHandlers();
+    const { log, output, runScript } = api;
+    const session = openNpmSession(api);
+    const { npm } = session;
 
     let err;
     let handledByNpmLoad = false;
     let buildsRead = null;
     let buildsPublished = null;
+    let alsoFailed = [];
     try {
       try {
         await npm.load();
@@ -188,6 +250,9 @@ async function finishFastPath(h, f, api, served = null) {
             linkBinPhase(h, where, phase.links, trashedLocations, result.status === 'done'),
           saveBuilds: buildCache ? saveBuilds : null,
           run: runDependencyScript,
+          onOtherFailures: (failures) => {
+            alsoFailed = failures;
+          },
           onSkipped: () => {
             scriptsToRun -= 1;
             if (ui) {
@@ -217,42 +282,16 @@ async function finishFastPath(h, f, api, served = null) {
 
       disarmInterrupt();
 
-      let effectiveAdded = added;
-      let funding = plannedFunding;
-      if (trashedLocations.size > 0) {
-        await buildsRead;
-        pruneTrashedOptionalDeps(
-          fs,
-          path,
-          where,
-          trashedLocations,
-          trashedBins,
-          result.hiddenLockfileFormat,
-        );
-        let trashedCounted = 0;
-        for (const loc of trashedLocations) {
-          if (!trashedUncountedLocations.has(loc)) {
-            trashedCounted += 1;
-          }
-        }
-        effectiveAdded = Math.max(0, effectiveAdded - trashedCounted);
-        if (funding > 0) {
-          funding = await countInstalledFunding(
-            path,
-            h.npmDir,
-            where,
-            npm.flatOptions,
-            funding,
-          );
-        }
-      } else if (scriptPlan.length > 0) {
-        const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');
-        try {
-          const now = new Date();
-          fs.utimesSync(hiddenLockPath, now, now);
-        } catch {
-        }
-      }
+      const { added: effectiveAdded, funding } = await settleInstalledTree(h, f, {
+        where,
+        flat: npm.flatOptions,
+        trashed: {
+          locations: trashedLocations,
+          uncounted: trashedUncountedLocations,
+          bins: trashedBins,
+        },
+        buildsRead,
+      });
       saveLockfile(where);
       for (const args of lockfileWarnings(where)) {
         log.warn(...args);
@@ -300,23 +339,19 @@ async function finishFastPath(h, f, api, served = null) {
       disarmInterrupt();
       err = e;
       debugLog(`lifecycle script failed: ${err && err.message}`);
-      if (!handledByNpmLoad && npm.loaded) {
-        const errorInfo = getError(err, { npm });
-        Object.assign(err, errorInfo);
-        outputError(errorInfo);
+      if (handledByNpmLoad) {
+        session.exitHandler.exit(err);
+        return;
       }
     }
 
-    if (!handledByNpmLoad && npm.loaded) {
-      npm.finish(err);
-    }
-    await buildsPublished;
-    exitHandler.exit(err);
+    await exitThroughNpm(api, session, err, buildsPublished, alsoFailed);
     return;
   }
 
   saveLockfile(cwd);
   writeSummary(cwd, added);
+  warnUnreviewed();
 
   process.exitCode = 0;
 }

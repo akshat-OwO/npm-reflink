@@ -12,7 +12,7 @@ import { generateCase } from './generate.mjs';
 import { GeneratedSandbox, isLifecycleCase, lifecycleCase } from './lifecycle.mjs';
 import { CI_NPM, CI_PATHS, pathDifferences } from './paths.mjs';
 import { describeCase } from './project.mjs';
-import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
+import { appliesTo, hasCpusFor, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
 import { parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
 import { failures, nameOf, renderSummary } from './summary.mjs';
@@ -202,6 +202,10 @@ async function main() {
       if (baselineSandbox) await baselineSandbox.prepare();
       for (let next = queue.next(); !next.done && !broken && Date.now() < deadline; next = queue.next()) {
         const testCase = next.value;
+        if (!hasCpusFor(testCase)) {
+          console.log(`${testCase.seed}: not run, it needs ${testCase.cpus} CPUs`);
+          continue;
+        }
         // A chosen project runs on every npm, a known one on those that have it. The others take turns.
         let chosen = npms;
         if (testCase.npm) chosen = npms.filter(({ version }) => appliesTo(testCase, version));
@@ -224,6 +228,7 @@ async function main() {
               registry,
               npmVersion: npm.version,
               npmMajor: npm.major,
+              isBaseline: true,
               assertNoHardlinks: Boolean(values['assert-no-hardlinks']),
             });
           }

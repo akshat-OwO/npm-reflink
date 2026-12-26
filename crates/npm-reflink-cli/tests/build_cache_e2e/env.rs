@@ -48,7 +48,11 @@ impl Env {
             log,
             server,
             downloads,
-            nodedir: native_nodedir(),
+            nodedir: packages
+                .iter()
+                .any(|package| package.name == NATIVE_PACKAGE)
+                .then(native_nodedir)
+                .flatten(),
             tarballs,
         }
     }

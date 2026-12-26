@@ -1,19 +1,21 @@
-const INTERRUPT_CLEANER = `setTimeout(() => {
-  const fs = require('fs');
-  const path = require('path');
-  const [trash, pid, ...dirs] = process.argv.slice(1);
-  fs.rmSync(trash, { recursive: true, force: true });
-  try { fs.rmdirSync(path.dirname(trash)); } catch {}
-  for (const dir of dirs) {
-    let names = [];
-    try { names = fs.readdirSync(dir); } catch {}
-    for (const name of names) {
-      if (name.startsWith('.npm-reflink-x-' + pid + '-')) {
-        fs.rmSync(path.join(dir, name), { recursive: true, force: true });
-      }
-    }
-  }
-}, 500);`;
+const INTERRUPT_CLEANER = [
+  'setTimeout(() => {',
+  "const fs = require('fs');",
+  "const path = require('path');",
+  'const [trash, pid, ...dirs] = process.argv.slice(1);',
+  'fs.rmSync(trash, { recursive: true, force: true });',
+  'try { fs.rmdirSync(path.dirname(trash)); } catch {}',
+  'for (const dir of dirs) {',
+  'let names = [];',
+  'try { names = fs.readdirSync(dir); } catch {}',
+  'for (const name of names) {',
+  "if (name.startsWith('.npm-reflink-x-' + pid + '-')) {",
+  'fs.rmSync(path.join(dir, name), { recursive: true, force: true });',
+  '}',
+  '}',
+  '}',
+  '}, 500);',
+].join('\n');
 
 function undoInterruptedReify(fs, path, arb, moves, worker) {
   const root = typeof arb.path === 'string' ? path.resolve(arb.path) : null;

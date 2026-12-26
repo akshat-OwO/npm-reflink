@@ -5,9 +5,11 @@ ui/store-repairs.cjs
 ui/progress.cjs
 ui/npm-display.cjs
 ui/install-summary.cjs
+ui/run-banner.cjs
 fast-path-install/lifecycle.cjs
 fast-path-install/dependencies-scripts.cjs
 fast-path-install/script-phases.cjs
+fast-path-install/script-runner.cjs
 fast-path-install/integrity.cjs
 config/npm-config.cjs
 git-memo/session-keys.cjs
@@ -74,6 +76,7 @@ entry/confirm.cjs
 entry/dispatch.cjs
 entry/finish.cjs
 entry/finish-fast-path.cjs
+entry/finish-native.cjs
 entry/finish-npm.cjs
 entry/main.cjs
 exports.cjs

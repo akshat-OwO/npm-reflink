@@ -156,8 +156,8 @@ fn fast_path_and_npm_path_share_builds() {
 }
 
 #[test]
-fn fast_path_loads_npm_only_when_a_build_misses() {
-    let test = "fast_path_loads_npm_only_when_a_build_misses";
+fn fast_path_runs_the_scripts_of_missed_builds_without_npm() {
+    let test = "fast_path_runs_the_scripts_of_missed_builds_without_npm";
     if skip(test) {
         return;
     }
@@ -182,7 +182,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
     assert_fast_path(&out, "hooked npm ci of the first package");
     let err = stderr_str(&out);
     assert!(
-        err.contains("hook npm load: 1 of 1 scripts still run"),
+        err.contains("hook npm load skipped: 1 of 1 scripts run natively"),
         "{err}"
     );
     assert!(
@@ -204,7 +204,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         "{err}"
     );
     assert!(
-        err.contains("hook npm load: 1 of 2 scripts still run"),
+        err.contains("hook npm load skipped: 1 of 2 scripts run natively"),
         "{err}"
     );
     assert!(
@@ -314,7 +314,7 @@ fn fast_path_loads_npm_only_when_a_build_misses() {
         assert_ok(&out, "hooked npm ci without allowScripts");
         assert_fast_path(&out, "hooked npm ci without allowScripts");
         let err = stderr_str(&out);
-        assert!(!err.contains("hook npm load"), "{err}");
+        assert!(!err.contains("hook npm load:"), "{err}");
         let warnings = |out: &Output| -> Vec<String> {
             stderr_str(out)
                 .lines()

@@ -7,6 +7,7 @@ use std::{
 use crate::{
     LintError, Rule, Violation,
     classify::{HOOK_DIR, LOADER, LOADER_HEADER},
+    lex::{Kind, js},
     walk,
 };
 
@@ -63,7 +64,30 @@ pub(super) fn check(tree: &HookTree) -> Vec<Violation> {
     let mut out = Vec::new();
     manifest(tree, &mut out);
     header(tree, &mut out);
+    literals(tree, &mut out);
     out
+}
+
+fn literals(tree: &HookTree, out: &mut Vec<Violation>) {
+    for (name, text) in &tree.fragments {
+        for token in js::lex(text).unwrap_or_default() {
+            let spans_lines = text
+                .get(token.start..token.end)
+                .is_some_and(|literal| literal.contains(js::is_line_terminator));
+            if token.kind == Kind::Literal && spans_lines {
+                let message =
+                    "a string or template must not span lines; build.rs drops indentation"
+                        .to_owned();
+                let path = fragment_path(name);
+                out.push(Violation::new(
+                    Rule::HookLiteral,
+                    &path,
+                    token.line,
+                    message,
+                ));
+            }
+        }
+    }
 }
 
 fn fragment_path(name: &str) -> String {

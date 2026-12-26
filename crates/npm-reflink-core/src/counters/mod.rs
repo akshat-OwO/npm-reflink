@@ -24,9 +24,10 @@ pub enum Counter {
     SpawnCheckEntries = 13,
     SpawnReapTrash = 14,
     SpawnNodeVersion = 15,
+    LifecycleScriptsRan = 16,
 }
 
-const COUNTER_COUNT: usize = 16;
+const COUNTER_COUNT: usize = 17;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static VALUES: [AtomicU64; COUNTER_COUNT] = [const { AtomicU64::new(0) }; COUNTER_COUNT];
@@ -94,6 +95,7 @@ pub struct CountersSnapshot {
     pub spawn_check_entries: u64,
     pub spawn_reap_trash: u64,
     pub spawn_node_version: u64,
+    pub lifecycle_scripts_ran: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -121,6 +123,7 @@ pub fn snapshot() -> CountersSnapshot {
         spawn_check_entries: get(Counter::SpawnCheckEntries),
         spawn_reap_trash: get(Counter::SpawnReapTrash),
         spawn_node_version: get(Counter::SpawnNodeVersion),
+        lifecycle_scripts_ran: get(Counter::LifecycleScriptsRan),
     }
 }
 

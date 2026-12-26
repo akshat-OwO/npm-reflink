@@ -12,6 +12,37 @@ pub(super) fn fix_replaced_bin_target(path: &Path, umask: Umask) -> Result<(), B
 }
 
 #[cfg(unix)]
+pub(super) fn needs_bin_fix(path: &Path, npm_major: u32, umask: Umask) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mode = meta.permissions().mode();
+    let is_store_file = meta.nlink() > 1 && mode & 0o222 == 0;
+    let npm_keeps_extra_bits = npm_major >= 12;
+    let checked = if npm_keeps_extra_bits {
+        umask.exec_mode()
+    } else {
+        0o777
+    };
+    let is_executable = if is_store_file {
+        mode & 0o111 == 0o111
+    } else {
+        mode & checked == umask.exec_mode()
+    };
+    !is_executable || is_windows_hashbang_file(path).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+pub(super) fn needs_bin_fix(_path: &Path, _npm_major: u32, _umask: Umask) -> bool {
+    false
+}
+
+#[cfg(unix)]
 fn is_shared_inside_project(path: &Path) -> Result<bool, BinLinksError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 

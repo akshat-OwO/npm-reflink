@@ -46,6 +46,10 @@ mod script_phases;
 
 #[cfg(test)]
 #[cfg(unix)]
+mod native_scripts;
+
+#[cfg(test)]
+#[cfg(unix)]
 mod interrupts;
 
 #[cfg(test)]

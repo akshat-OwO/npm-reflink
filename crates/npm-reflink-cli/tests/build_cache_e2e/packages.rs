@@ -3,6 +3,8 @@ use super::*;
 pub(super) const BINARY_PATH: &str = "/binary/tool";
 pub(super) const BINARY_BODY: &[u8] = b"#!/bin/sh\necho fixture tool\n";
 
+pub(super) const NATIVE_PACKAGE: &str = "fixture-native";
+
 pub(super) struct Pkg {
     pub(super) name: &'static str,
     pub(super) version: &'static str,
@@ -58,7 +60,7 @@ pub(super) fn header_pkg(version: &'static str, answer: u32) -> Pkg {
 
 pub(super) fn native_pkg() -> Pkg {
     pkg(
-        "fixture-native",
+        NATIVE_PACKAGE,
         "1.0.0",
         json!({
             "main": "index.js",

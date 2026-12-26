@@ -3,15 +3,25 @@
 //
 // `known` is the name of its rule. `npm` lists the majors whose newest version has the difference, and
 // `versions` the first and last version, where we know them. `except` is a range that doesn't have it.
-// With `timing`, a case may also not differ. Delete the case together with the rule.
+// With `timing`, a case may also not differ. `cpus` is how many it needs. Delete the case together with the rule.
 
+import os from 'node:os';
 import { order } from './known-issues.mjs';
+import { lifecycleCase, SEVERAL_FAILURES } from './lifecycle.mjs';
 
 const manifest = (fields) => ({ name: 'project', version: '1.0.0', ...fields });
 const step = (command, ...edits) => ({ edits, run: command.split(' ') });
 const set = (section, name, value, file = 'package.json') => ({ file, key: [section, name], value });
 
 const CASES = [
+  {
+    // npm prints one of the two failures. npm-reflink lists the other one below it. Both scripts have to
+    // run at once, and npm runs one fewer than there are CPUs.
+    known: 'several failed install scripts',
+    npm: [10, 11, 12],
+    cpus: 3,
+    ...lifecycleCase(SEVERAL_FAILURES),
+  },
   {
     // npm prints "and audited 2 packages" and "found 0 vulnerabilities". The Fast-Path doesn't.
     known: 'no audit on the Fast-Path',
@@ -403,6 +413,9 @@ export const KNOWN_CASES = CASES.map(({ known, ...testCase }) => ({
 /** Whether a finished run of a known case no longer had its difference. */
 export const hasStopped = ({ known, timing }, { status, steps }) =>
   known !== undefined && !timing && status === 'identical' && !steps.some((step) => step.known.includes(known));
+
+/** Whether this machine has the CPUs a case needs. */
+export const hasCpusFor = ({ cpus = 1 }, available = os.availableParallelism()) => available >= cpus;
 
 /** Whether `version` of npm has the difference of a known case. */
 export function appliesTo({ npm, versions, except }, version) {
