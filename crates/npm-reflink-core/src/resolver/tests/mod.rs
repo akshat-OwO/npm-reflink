@@ -13,6 +13,7 @@ use crate::{
     store::Integrity,
 };
 
+mod bundles;
 mod names;
 mod peers;
 
@@ -317,7 +318,6 @@ fn an_outdated_lockfile_changes_only_where_the_manifest_did() {
 #[test]
 fn what_the_resolver_does_not_model_is_left_to_arborist() {
     let cache = NpmCache::holding(&json!({
-        "bundler": { "1.0.0": { "bundleDependencies": ["lib"] } },
         "needs-git": { "1.0.0": { "dependencies": { "lib": "github:some/lib" } } },
         "elsewhere": { "1.0.0": { "dist": {
             "tarball": "https://cdn.test/elsewhere-1.0.0.tgz",
@@ -399,7 +399,6 @@ fn what_the_resolver_does_not_model_is_left_to_arborist() {
         ("lib", "some/lib", "isn't a plain registry spec"),
         ("Lib", "*", "no fresh packument for `Lib`"),
         ("li b", "*", "a dependency name outside the plain ones"),
-        ("bundler", "*", "bundled or accepted"),
         ("needs-git", "*", "isn't a plain registry spec"),
         ("elsewhere", "*", "a tarball outside its registry"),
         ("sha1-only", "*", "no tarball URL or integrity"),

@@ -18,13 +18,19 @@ pub(crate) enum LeftOpen<'e> {
     #[default]
     Nothing,
     Listed(&'e OpenEdges),
+    Anything,
 }
 
 impl LeftOpen<'_> {
+    pub(crate) fn is_anything(self) -> bool {
+        matches!(self, Self::Anything)
+    }
+
     pub(super) fn contains(self, from: &str, name: &str) -> bool {
         match self {
             Self::Nothing => false,
             Self::Listed(edges) => edges.contains(from, name),
+            Self::Anything => true,
         }
     }
 }

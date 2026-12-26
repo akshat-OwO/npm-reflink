@@ -165,6 +165,12 @@ impl<'p> Placer<'p> {
         let Some(old) = self.tree.child(target, &name) else {
             return Ok(Some(self.tree.attach(target, &name, package)));
         };
+        if self.tree.has_bundled_children(old) {
+            return Err(LeftToArborist::Package {
+                name: name.to_string(),
+                what: "bundled packages npm would load again",
+            });
+        }
         let tree = &mut *self.tree;
         let mut dropped: Vec<NodeId> = Vec::new();
         for edge in tree.edges_out(old) {
@@ -308,6 +314,9 @@ fn prune_duplicate(tree: &mut Tree, node: NodeId) -> bool {
 }
 
 fn is_duplicate(tree: &Tree, id: NodeId) -> bool {
+    if tree.is_in_bundle(id) {
+        return false;
+    }
     let Some(above) = tree
         .node(id)
         .parent

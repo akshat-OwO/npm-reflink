@@ -404,12 +404,17 @@ pub(crate) fn evaluate_lockfile_raw(
     dirs: &IntegrityDirs,
     skipped_while_unpacking: Option<&BTreeSet<String>>,
     unpacked: &BTreeSet<String>,
+    resolved_here: Option<&ExtraneousFlags>,
 ) -> Result<Plan, IneligibleReason> {
     let mut lockfile =
         Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
             detail: err.to_string(),
         })?;
     dirs.restore_extraneous_flags(&mut lockfile);
+    if let Some(extraneous) = resolved_here {
+        extraneous.restore(&mut lockfile);
+    }
+    let is_final_tree = dirs.resolved_by_npm() || resolved_here.is_some();
     let mut lookup = dirs.lookup(cwd, env, home, config);
     evaluate_inner(
         command,
@@ -429,9 +434,13 @@ pub(crate) fn evaluate_lockfile_raw(
                 .map(KnownSkips::WhileUnpacking)
                 .or(dirs.known_by_npm().skips),
             unpacked: Some(unpacked),
-            is_final_tree: dirs.resolved_by_npm(),
+            is_final_tree,
             unchecked_specs: true,
-            left_open: LeftOpen::Nothing,
+            left_open: if resolved_here.is_some() {
+                LeftOpen::Anything
+            } else {
+                LeftOpen::Nothing
+            },
         },
     )
 }

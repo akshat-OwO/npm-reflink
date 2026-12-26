@@ -23,7 +23,7 @@ const LOCKFILE_VERSION: u32 = 3;
 
 const HEADER_KEYS: [&str; 5] = ["name", "version", "lockfileVersion", "requires", "packages"];
 
-const UNMODELED_MARKS: [&str; 3] = ["\"bundleDependencies\"", "\"inBundle\"", "\"link\""];
+const LINK_MARK: &str = "\"link\"";
 
 pub(super) fn load(
     tree: &mut Tree,
@@ -31,10 +31,8 @@ pub(super) fn load(
     project: &Project<'_>,
     rules: &dyn RegistryRules,
 ) -> Result<(), LeftToArborist> {
-    if UNMODELED_MARKS.iter().any(|mark| text.contains(mark)) {
-        return Err(LeftToArborist::Project(
-            "the lockfile has bundled dependencies or links",
-        ));
+    if text.contains(LINK_MARK) {
+        return Err(LeftToArborist::Project("the lockfile has links"));
     }
     let unusual = LeftToArborist::Project("the lockfile has an unusual header");
     let Ok(lockfile) = serde_json::from_str::<BTreeMap<String, &RawValue>>(text) else {
@@ -84,10 +82,11 @@ fn load_entry(
         return Err(left("an entry that isn't an object"));
     };
     let package = Package::from_lockfile(name, &entry, &names, peers).map_err(|why| left(why.0))?;
-    if !package
-        .resolved()
-        .is_some_and(|url| rules.owns_tarball(&package.name, url))
-    {
+    let has_known_origin = package.is_in_bundle
+        || package
+            .resolved()
+            .is_some_and(|url| rules.owns_tarball(&package.name, url));
+    if !has_known_origin {
         return Err(left("a tarball outside its registry"));
     }
     tree.attach(parent, &Rc::from(name), Rc::new(package));
@@ -125,6 +124,12 @@ pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<Resolved, LeftT
             continue;
         };
         if flags.extraneous && prunes_extraneous {
+            let mut bundlers = tree.ancestry(id).skip(1).filter(|&above| above != ROOT);
+            if package.is_in_bundle && !bundlers.any(|above| flags_of(above).extraneous) {
+                return Err(LeftToArborist::ExtraneousInBundle {
+                    name: node.location.clone(),
+                });
+            }
             continue;
         }
         if flags.extraneous {

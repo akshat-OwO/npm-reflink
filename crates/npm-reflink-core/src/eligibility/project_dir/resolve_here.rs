@@ -208,19 +208,24 @@ pub(crate) fn evaluate_resolving_here(
         },
     )
     .map_err(|why| LeftToArborist::NotInstallable(why.to_string()))?;
-    if plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some() {
+    let saves = [&plan.lockfile_save, &plan.noop_lockfile_save];
+    let loads_bundles = plan.recomputed.bundle_walk.is_some()
+        && saves
+            .iter()
+            .all(|save| save.as_ref().is_some_and(|save| save.contents.is_empty()));
+    if !loads_bundles && saves.iter().any(|save| save.is_some()) {
         return Err(left("npm would save the resolved lockfile differently"));
     }
     if !plan.engine_warnings.is_empty() {
         return Err(left("npm warns about engines while it resolves"));
     }
     if existing_lockfile != Some(resolved.as_str()) {
-        let save = Box::new(LockfileSave {
-            file: LOCKFILE.to_owned(),
-            contents: resolved.clone(),
-            converted: None,
-            reason: LockfileSaveReason::ResolvedHere,
-        });
+        let contents = if loads_bundles {
+            String::new()
+        } else {
+            resolved.clone()
+        };
+        let save = Box::new(LockfileSave::of_resolved(contents));
         plan.lockfile_save = Some(save.clone());
         plan.noop_lockfile_save = Some(save);
     }

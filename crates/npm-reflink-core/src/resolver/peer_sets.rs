@@ -92,7 +92,7 @@ impl PeerSetLoader<'_, '_> {
         let mut queue = self.tree.children_as_listed(start);
         let mut next = 0;
         while let Some(&node) = queue.get(next) {
-            if self.tree.satisfies(node, edge) {
+            if self.tree.satisfies(node, edge) && !self.tree.is_in_bundle(node) {
                 return Some(node);
             }
             queue.extend(self.tree.children_as_listed(node));

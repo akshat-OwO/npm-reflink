@@ -7,10 +7,10 @@ use serde::{
 use serde_json::{Map, Value};
 
 use super::{
-    package::{Unmodeled, is_plain_name},
+    package::{Package, Unmodeled, is_plain_name},
     wanted::{Asked, Wanted},
 };
-use crate::{extraneous::js_truthy, hidden_lockfile::js_array_index, npm_semver::Version};
+use crate::{extraneous::js_truthy, hidden_lockfile::js_array_index};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EdgeKind {
@@ -41,8 +41,9 @@ pub(super) struct Dependency {
 }
 
 impl Dependency {
-    pub(super) fn accepts(&self, version: &Version) -> bool {
-        self.wanted.accepts(version)
+    pub(super) fn accepts(&self, package: &Package) -> bool {
+        self.wanted.accepts(&package.version)
+            && (package.resolved().is_some() || !matches!(self.wanted, Wanted::Tag(_)))
     }
 }
 
@@ -182,6 +183,12 @@ pub(crate) struct DeclaredNames {
     optional_dependencies: Names,
     dev_dependencies: Names,
     peer_dependencies: Names,
+}
+
+impl DeclaredNames {
+    pub(super) fn of_dependencies(&self) -> impl Iterator<Item = &str> {
+        self.dependencies.0.iter().map(String::as_str)
+    }
 }
 
 #[derive(Debug, Default)]

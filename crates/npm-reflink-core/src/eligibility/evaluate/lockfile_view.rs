@@ -105,21 +105,26 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
         let adds_missing_optional = || config.adds_missing_optional() != Some(false);
-        if let Some(edge) = crate::ideal_tree::first_problem_edge(
-            packages,
-            graph,
-            workspace_paths,
-            effective.legacy_peer_deps,
-            verified.then_some(&overridden),
-            &mut trusts_peer_optional,
-            if known.unchecked_specs {
-                UncheckedSpecs::ConfirmedByNpm
-            } else {
-                UncheckedSpecs::ResolvedAgain
-            },
-            &adds_missing_optional,
-            known.left_open,
-        ) {
+        let problem = if known.left_open.is_anything() {
+            None
+        } else {
+            crate::ideal_tree::first_problem_edge(
+                packages,
+                graph,
+                workspace_paths,
+                effective.legacy_peer_deps,
+                verified.then_some(&overridden),
+                &mut trusts_peer_optional,
+                if known.unchecked_specs {
+                    UncheckedSpecs::ConfirmedByNpm
+                } else {
+                    UncheckedSpecs::ResolvedAgain
+                },
+                &adds_missing_optional,
+                known.left_open,
+            )
+        };
+        if let Some(edge) = problem {
             let detail = format!(
                 "dependency `{}` (`{}`): {}",
                 edge.name, edge.spec, edge.detail

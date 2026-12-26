@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 use serde_json::{Map, Value};
 
@@ -22,20 +22,17 @@ const COPIED_KEYS: [&str; 10] = [
     "workspaces",
 ];
 
-const UNMODELED_KEYS: [&str; 6] = [
-    "bundleDependencies",
-    "bundledDependencies",
-    "acceptDependencies",
-    "hasShrinkwrap",
-    "_hasShrinkwrap",
-    "inBundle",
-];
+const UNMODELED_KEYS: [&str; 3] = ["acceptDependencies", "hasShrinkwrap", "_hasShrinkwrap"];
+
+const BUNDLE_KEYS: [&str; 2] = ["bundleDependencies", "bundledDependencies"];
 
 #[derive(Debug)]
 pub(super) struct Package {
     pub(super) name: Rc<str>,
     pub(super) version: Version,
-    pub(super) integrity: String,
+    pub(super) integrity: Option<String>,
+    pub(super) bundles: BTreeSet<String>,
+    pub(super) is_in_bundle: bool,
     pub(super) dependencies: Rc<Dependencies>,
     pub(super) entry: Map<String, Value>,
 }
@@ -60,7 +57,14 @@ impl Package {
         }
         let dist = manifest.get("dist");
         let fact = |key: &str| dist.and_then(|dist| dist.get(key)).and_then(Value::as_str);
-        let entry = Self::entry(name, manifest, fact("tarball"), fact("integrity"))?;
+        if manifest.contains_key("inBundle") {
+            return Err(Unmodeled("a manifest that says it is bundled"));
+        }
+        let mut entry = Self::entry(name, manifest)?;
+        add_tarball(&mut entry, fact("tarball"), fact("integrity"))?;
+        if let Some(bundled) = bundled(manifest, names)? {
+            entry.insert("bundleDependencies".to_owned(), bundled);
+        }
         Self::with_entry(name, entry, names, peers)
     }
 
@@ -81,8 +85,31 @@ impl Package {
             None => name,
         };
         let fact = |key: &str| entry.get(key).and_then(Value::as_str);
-        let entry = Self::entry(name, entry, fact("resolved"), fact("integrity"))?;
+        let mut read = Self::entry(name, entry)?;
+        if entry.get("inBundle") == Some(&Value::Bool(true)) {
+            for key in ["inBundle", "resolved", "integrity"] {
+                if let Some(value) = entry.get(key) {
+                    read.insert(key.to_owned(), value.clone());
+                }
+            }
+        } else {
+            add_tarball(&mut read, fact("resolved"), fact("integrity"))?;
+        }
+        if let Some(bundled) = bundled(entry, names)? {
+            read.insert("bundleDependencies".to_owned(), bundled);
+        }
+        let entry = read;
         Self::with_entry(name, entry, names, peers)
+    }
+
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        if let (Some(own), Some(other)) = (&self.integrity, &other.integrity) {
+            return own == other;
+        }
+        if let (Some(own), Some(other)) = (self.resolved(), other.resolved()) {
+            return own == other;
+        }
+        self.name == other.name && self.version == other.version
     }
 
     pub(super) fn resolved(&self) -> Option<&str> {
@@ -104,29 +131,20 @@ impl Package {
         Ok(Self {
             name: Rc::from(name),
             version,
-            integrity: integrity.unwrap_or_default().to_owned(),
+            integrity: integrity.map(str::to_owned),
+            bundles: names_in(entry.get("bundleDependencies")),
+            is_in_bundle: entry.contains_key("inBundle"),
             dependencies: Rc::new(Dependencies::declared(&entry, names, peers, false)?),
             entry,
         })
     }
 
-    fn entry(
-        name: &str,
-        manifest: &Map<String, Value>,
-        resolved: Option<&str>,
-        integrity: Option<&str>,
-    ) -> Result<Map<String, Value>, Unmodeled> {
+    fn entry(name: &str, manifest: &Map<String, Value>) -> Result<Map<String, Value>, Unmodeled> {
         if UNMODELED_KEYS
             .iter()
             .any(|key| manifest.get(*key).is_some_and(says_something))
         {
-            return Err(Unmodeled("bundled or accepted dependencies"));
-        }
-        let (Some(resolved), Some(integrity)) = (resolved, integrity) else {
-            return Err(Unmodeled("no tarball URL or integrity"));
-        };
-        if !integrity.starts_with("sha512-") || integrity.contains([' ', '?']) {
-            return Err(Unmodeled("an integrity other than one SHA-512"));
+            return Err(Unmodeled("accepted dependencies or a shrinkwrap"));
         }
         let mut entry = Map::new();
         for key in COPIED_KEYS {
@@ -150,10 +168,45 @@ impl Package {
         if has_install_script(manifest) {
             entry.insert("hasInstallScript".to_owned(), Value::Bool(true));
         }
-        entry.insert("resolved".to_owned(), resolved.into());
-        entry.insert("integrity".to_owned(), integrity.into());
         Ok(entry)
     }
+}
+
+fn add_tarball(
+    entry: &mut Map<String, Value>,
+    resolved: Option<&str>,
+    integrity: Option<&str>,
+) -> Result<(), Unmodeled> {
+    let (Some(resolved), Some(integrity)) = (resolved, integrity) else {
+        return Err(Unmodeled("no tarball URL or integrity"));
+    };
+    if !integrity.starts_with("sha512-") || integrity.contains([' ', '?']) {
+        return Err(Unmodeled("an integrity other than one SHA-512"));
+    }
+    entry.insert("resolved".to_owned(), resolved.into());
+    entry.insert("integrity".to_owned(), integrity.into());
+    Ok(())
+}
+
+fn bundled(
+    manifest: &Map<String, Value>,
+    names: &DeclaredNames,
+) -> Result<Option<Value>, Unmodeled> {
+    let Some(bundled) = BUNDLE_KEYS.iter().find_map(|key| manifest.get(*key)) else {
+        return Ok(None);
+    };
+    let bundled = match bundled {
+        Value::Bool(true) => names.of_dependencies().map(Value::from).collect(),
+        Value::Array(names) if names.iter().all(Value::is_string) => bundled.clone(),
+        Value::Bool(false) | Value::Null => return Ok(None),
+        _ => return Err(Unmodeled("an unusual list of bundled dependencies")),
+    };
+    Ok(Some(bundled).filter(says_something))
+}
+
+fn names_in(list: Option<&Value>) -> BTreeSet<String> {
+    let names = list.and_then(Value::as_array).into_iter().flatten();
+    names.filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 pub(super) fn root_dependencies(
@@ -163,6 +216,7 @@ pub(super) fn root_dependencies(
 ) -> Result<Dependencies, Unmodeled> {
     if UNMODELED_KEYS
         .iter()
+        .chain(&BUNDLE_KEYS)
         .chain(&["workspaces"])
         .any(|key| entry.get(*key).is_some_and(says_something))
     {

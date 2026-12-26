@@ -1,3 +1,4 @@
+mod bundles;
 mod names;
 mod replacing;
 mod virtual_roots;
@@ -92,6 +93,7 @@ pub(super) struct Tree {
     listings: u64,
     installed: usize,
     moves: u64,
+    has_bundles: bool,
 }
 
 impl Tree {
@@ -103,6 +105,7 @@ impl Tree {
             listings: 0,
             installed: 0,
             moves: 0,
+            has_bundles: false,
         };
         tree.push_top(Rc::new(dependencies), None);
         tree.want(ROOT);
@@ -187,16 +190,17 @@ impl Tree {
 
     pub(super) fn satisfies(&self, id: NodeId, edge: Edge<'_>) -> bool {
         self.nodes[id].name == edge.dependency.name
-            && self
-                .version(id)
-                .is_some_and(|version| edge.dependency.accepts(version))
+            && self.nodes[id]
+                .package
+                .as_ref()
+                .is_some_and(|package| edge.dependency.accepts(package))
     }
 
     pub(super) fn is_same_package(&self, a: NodeId, b: NodeId) -> bool {
         let package = |id: NodeId| self.nodes[id].package.as_ref();
         package(a)
             .zip(package(b))
-            .is_some_and(|(a, b)| a.integrity == b.integrity)
+            .is_some_and(|(a, b)| a.matches(b))
     }
 
     pub(super) fn listed_as(&self, name: &str) -> Vec<NodeId> {
@@ -291,6 +295,7 @@ impl Tree {
     }
 
     fn push(&mut self, parent: NodeId, name: &Rc<str>, package: Rc<Package>) -> NodeId {
+        self.has_bundles |= !package.bundles.is_empty();
         let above = &self.nodes[parent];
         let location = if above.location.is_empty() {
             format!("node_modules/{name}")

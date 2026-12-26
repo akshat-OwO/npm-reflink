@@ -61,7 +61,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         lockfile_raw,
         &bundler_dirs,
         manifests.root.overrides.is_some(),
-        opts.post_resolve(),
+        opts.post_resolve() || plan.is_resolved_here(),
     ) {
         Synthesis::Unchanged => return Ok(None),
         Synthesis::Fallback(reason) => return Ok(Some(reason)),
@@ -84,6 +84,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         &opts.integrity_dirs(),
         skipped.as_ref(),
         &unpacked,
+        plan.resolved_here.as_ref(),
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {
@@ -101,6 +102,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         .collect();
     let mut bundled: Vec<PlannedNode> = Vec::new();
     plan.recomputed.add_bundled(replanned.recomputed);
+    plan.funding = replanned.funding;
     for node in replanned.nodes {
         if let Some(existing) = index
             .get(&node.path)
@@ -136,6 +138,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             .cmp(&node_modules_depth(&b.path))
             .then_with(|| a.path.cmp(&b.path))
     });
+    if let Err(why) = plan.save_with_bundles(&synthesized, &manifests.root_format) {
+        return Ok(Some(format!("{BUNDLED_MISMATCH_REASON}: {why}")));
+    }
     *lockfile_raw = synthesized;
     Ok(None)
 }

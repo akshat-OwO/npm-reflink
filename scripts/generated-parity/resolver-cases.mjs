@@ -1,7 +1,7 @@
-// Projects the In-Process Resolver is made for: no bundles, overrides or workspaces of the project. Most projects of
+// Projects the In-Process Resolver is made for: no overrides or workspaces of the project. Most projects of
 // generate.mjs have one of these, so few of their installs reach the resolver. Many have dense peer graphs, with
 // peers that conflict, optional peers and several versions of the same package. Some have aliases, upper-case
-// names, packages that were published with a `workspaces` field and peer ranges that also name a tag.
+// names, packages that were published with a `workspaces` field, packages that bundle others and peer ranges that also name a tag.
 //
 // The first `npm install` fills the npm cache. The later ones find `package-lock.json` missing or out of
 // date while every packument is still fresh.
@@ -10,12 +10,13 @@ import { generateCase, Random, rangeFor, SECTIONS } from './generate.mjs';
 
 export const RESOLVER_SEED = 'resolver:';
 
-const UNMODELED = ['bundleDependencies', '$bundled', 'overrides', 'workspaces'];
+const UNMODELED = ['overrides', 'workspaces'];
+const BUNDLES = ['bundleDependencies', '$bundled'];
 
 const targetOf = (name, range) => (typeof range === 'string' && /^npm:(.[^@]*)/.exec(range)?.[1]) || name;
 
-function simplify(manifest, packages) {
-  for (const key of UNMODELED) delete manifest[key];
+function simplify(manifest, packages, unmodeled = UNMODELED) {
+  for (const key of unmodeled) delete manifest[key];
   for (const section of SECTIONS) {
     for (const [name, range] of Object.entries(manifest[section] ?? {})) {
       if (!packages[targetOf(name, range)]) delete manifest[section][name];
@@ -50,7 +51,7 @@ function addAliases(random, packages) {
   for (const manifest of names.flatMap((name) => Object.values(packages[name]))) {
     for (const section of SECTIONS) {
       for (const [name, range] of Object.entries(manifest[section] ?? {})) {
-        if (range.includes(':') || !random.chance(share)) continue;
+        if (range.includes(':') || !random.chance(share) || manifest.$bundled?.[name]) continue;
         const alias = random.weighted([[50, `${name}-cjs`], [40, random.pick(names)], [6, 'Upper.Alias'], [4, name.toUpperCase()]]);
         if (SECTIONS.some((other) => manifest[other]?.[alias] !== undefined)) continue;
         delete manifest[section][name];
@@ -151,8 +152,9 @@ export function resolverCase(seed) {
   const testCase = generateCase(seed);
   const random = new Random(`${seed}:steps`);
   const { packages } = testCase;
+  const hasBundles = new Random(`${seed}:bundles`).chance(35);
   for (const versions of Object.values(packages)) {
-    for (const manifest of Object.values(versions)) simplify(manifest, packages);
+    for (const manifest of Object.values(versions)) simplify(manifest, packages, hasBundles ? UNMODELED : [...UNMODELED, ...BUNDLES]);
   }
   // Random numbers of its own, so that the rest of the project stays the same.
   const peers = new Random(`${seed}:peers`);
@@ -175,7 +177,7 @@ export function resolverCase(seed) {
     ...testCase,
     npmrc: hasPeers ? peerConfig(peers) : {},
     publicTarballs: false,
-    files: { 'package.json': simplify(testCase.files['package.json'], packages) },
+    files: { 'package.json': simplify(testCase.files['package.json'], packages, [...UNMODELED, ...BUNDLES]) },
     steps: [
       { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
       install(withoutLockfile),

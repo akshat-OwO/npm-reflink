@@ -78,8 +78,7 @@ impl Plan {
         if updated_in_place.is_none() && self.keeps_both_lockfiles(&hidden_raw, lockfile_raw) {
             self.recomputed.flags.clear();
             self.recomputed.is_in_hidden_lockfile = true;
-            self.lockfile_save = None;
-            self.noop_lockfile_save = None;
+            self.save_planned(lockfile_raw);
             return Ok(());
         }
         let hidden = Lockfile::parse(&hidden_raw).map_err(|err| err.to_string())?;
@@ -118,12 +117,10 @@ impl Plan {
                 .as_ref()
                 .map_or(lockfile_raw, |save| save.contents.as_str());
             let contents = installed.rewrite_lockfile(base, &manifests.root_format)?;
-            self.noop_lockfile_save = (contents != lockfile_raw).then(|| {
-                Box::new(LockfileSave {
-                    contents,
-                    ..save.map_or_else(LockfileSave::of_recomputed, |save| *save)
-                })
-            });
+            self.noop_lockfile_save = save
+                .map_or_else(LockfileSave::of_recomputed, |save| *save)
+                .saving(contents, lockfile_raw)
+                .map(Box::new);
         }
         self.recomputed.flags.extend(flags);
         self.recomputed.installed_tarballs = tarballs;
@@ -136,8 +133,7 @@ impl Plan {
             locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
         });
         if writes_later && self.recomputed.repeats_lockfile(&lockfile, lockfile_raw) {
-            self.lockfile_save = None;
-            self.noop_lockfile_save = None;
+            self.save_planned(lockfile_raw);
         }
         self.recomputed.is_in_hidden_lockfile =
             updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);

@@ -232,6 +232,19 @@ impl LockfileSave {
             reason: LockfileSaveReason::Recomputed,
         }
     }
+
+    pub(in crate::eligibility) fn of_resolved(contents: String) -> Self {
+        Self {
+            contents,
+            reason: LockfileSaveReason::ResolvedHere,
+            ..Self::of_recomputed()
+        }
+    }
+
+    pub(in crate::eligibility) fn saving(self, contents: String, planned: &str) -> Option<Self> {
+        let is_on_disk = self.reason != LockfileSaveReason::ResolvedHere && contents == planned;
+        (!is_on_disk).then_some(Self { contents, ..self })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,8 +328,8 @@ impl Plan {
                 .recomputed
                 .rewrite_lockfile(lockfile_raw, format)
                 .ok()
-                .filter(|contents| contents != lockfile_raw)
-                .map(|contents| Box::new(LockfileSave { contents, ..*save }));
+                .and_then(|contents| save.saving(contents, lockfile_raw))
+                .map(Box::new);
             self.lockfile_save.clone_from(&self.noop_lockfile_save);
         }
     }
@@ -376,6 +389,28 @@ impl Plan {
             converted: fresh.converted,
             reason: fresh.reason,
         }))
+    }
+
+    pub(crate) fn save_with_bundles(
+        &mut self,
+        lockfile_raw: &str,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<(), String> {
+        if self.is_resolved_here() {
+            let contents = self.recomputed.rewrite_lockfile(lockfile_raw, format)?;
+            self.lockfile_save = Some(Box::new(LockfileSave::of_resolved(contents)));
+            self.noop_lockfile_save.clone_from(&self.lockfile_save);
+        }
+        Ok(())
+    }
+
+    pub(in crate::eligibility) fn save_planned(&mut self, lockfile_raw: &str) {
+        self.noop_lockfile_save = self
+            .noop_lockfile_save
+            .take()
+            .and_then(|save| save.saving(lockfile_raw.to_owned(), lockfile_raw))
+            .map(Box::new);
+        self.lockfile_save.clone_from(&self.noop_lockfile_save);
     }
 
     pub(crate) fn is_resolved_here(&self) -> bool {

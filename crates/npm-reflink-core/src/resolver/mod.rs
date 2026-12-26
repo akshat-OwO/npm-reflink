@@ -27,7 +27,7 @@ use registry::CachedRegistry;
 use repeats::Visits;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tree::{Edge, EdgeId, NodeId, ROOT, Tree};
+use tree::{EdgeId, NodeId, ROOT, Tree};
 
 use crate::{
     eligibility::ExtraneousFlags, hidden_lockfile::en_locale_cmp, ideal_tree::OpenEdges,
@@ -50,6 +50,8 @@ pub(crate) enum LeftToArborist {
     LinkedCycle { name: String },
     #[error("npm reports a peer conflict over `{name}`, or may")]
     PeerConflict { name: String },
+    #[error("nothing depends on `{name}`, a bundled package")]
+    ExtraneousInBundle { name: String },
     #[error("the Fast-Path doesn't install the resolved tree: {0}")]
     NotInstallable(String),
     #[error("the npm cache can't be read: {0}")]
@@ -115,6 +117,12 @@ pub(crate) fn resolve_lockfile(
             "two packages have names that differ only in case",
         ));
     }
+    if let Some(id) = tree.unmarked_in_bundle() {
+        return Err(LeftToArborist::Package {
+            name: tree.node(id).location.clone(),
+            what: "a parent whose new version bundles it",
+        });
+    }
     saved::write(&tree, project)
 }
 
@@ -125,7 +133,7 @@ fn build(
 ) -> Result<(), LeftToArborist> {
     let mut queue = BuildQueue::default();
     for id in reachable(tree) {
-        if tree.edges_out(id).any(|edge| edge.is_problem()) {
+        if tree.edges_out(id).any(|edge| tree.is_to_be_resolved(&edge)) {
             queue.push(tree, id);
         }
     }
@@ -141,7 +149,7 @@ fn build(
         visits.check(tree, from, &queue, &seen, &sets)?;
         let problems: Vec<EdgeId> = tree
             .edges_out(from)
-            .filter(Edge::is_problem)
+            .filter(|edge| tree.is_to_be_resolved(edge))
             .map(|edge| edge.id)
             .collect();
         let mut found = Vec::new();
