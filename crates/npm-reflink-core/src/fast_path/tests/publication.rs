@@ -50,7 +50,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         foreground_scripts: false,
         strict_allow_scripts: false,
         dangerously_allow_all_scripts: false,
-        color: true,
+        color: crate::eligibility::Colors::default(),
         loglevel: "notice".to_owned(),
         progress: true,
         timing: false,

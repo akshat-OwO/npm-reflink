@@ -41,13 +41,14 @@ pub(super) fn parse_replace_registry_host_value(
     }
 }
 
-pub(super) fn parse_color_value(val: &IniValue) -> Option<bool> {
+pub(super) fn parse_color_value(val: &IniValue) -> Option<Colors> {
     match val {
-        IniValue::Bool(b) => Some(*b),
-        IniValue::Object => Some(true),
+        IniValue::Bool(b) => Some(Colors::OnTerminal(*b)),
+        IniValue::Object => Some(Colors::OnTerminal(true)),
         IniValue::String(s) => match s.trim() {
-            "" | "true" | "always" => Some(true),
-            "false" => Some(false),
+            "always" => Some(Colors::Always),
+            "" | "true" => Some(Colors::OnTerminal(true)),
+            "false" => Some(Colors::OnTerminal(false)),
             _ => None,
         },
         _ => None,

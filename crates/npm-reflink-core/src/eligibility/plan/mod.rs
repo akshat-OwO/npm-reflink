@@ -84,8 +84,8 @@ pub struct Plan {
     pub strict_allow_scripts: bool,
     #[serde(default)]
     pub dangerously_allow_all_scripts: bool,
-    #[serde(default = "default_true")]
-    pub color: bool,
+    #[serde(default)]
+    pub color: Colors,
     #[serde(default = "default_loglevel")]
     pub loglevel: String,
     #[serde(default = "default_true")]

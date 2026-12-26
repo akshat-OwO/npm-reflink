@@ -15,7 +15,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         foreground_scripts: false,
         strict_allow_scripts: false,
         dangerously_allow_all_scripts: false,
-        color: true,
+        color: crate::eligibility::Colors::default(),
         loglevel: "notice".to_owned(),
         progress: true,
         timing: false,

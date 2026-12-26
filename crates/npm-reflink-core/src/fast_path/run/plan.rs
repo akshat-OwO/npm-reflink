@@ -194,7 +194,10 @@ pub(super) fn evaluate<'r>(
         plan.engine_warnings.clear();
         plan.config_warnings.clear();
     }
-    progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
+    progress::configure(
+        plan.progress && plan.loglevel != "silent",
+        plan.color.paints_terminals(),
+    );
     if pass == Pass::First {
         progress::done(progress::StepKind::Plan, || {
             let packages = plan

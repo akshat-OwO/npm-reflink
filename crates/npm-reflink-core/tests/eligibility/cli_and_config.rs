@@ -281,7 +281,7 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
             .nodes
             .iter()
             .any(|n| n.path == "node_modules/win-only-opt")
-            && !p_win.color
+            && !p_win.color.paints_terminals()
     );
     let cfg_col = NpmConfig::from_sources(
         None,
@@ -295,7 +295,7 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
     else {
         panic!("expected eligible")
     };
-    assert!(p_col.color);
+    assert_eq!(p_col.color, npm_reflink_core::eligibility::Colors::Always);
 }
 
 #[test]

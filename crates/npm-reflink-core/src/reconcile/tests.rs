@@ -127,7 +127,7 @@ mod linked {
             foreground_scripts: false,
             strict_allow_scripts: false,
             dangerously_allow_all_scripts: false,
-            color: false,
+            color: crate::eligibility::Colors::default(),
             loglevel: "notice".to_owned(),
             progress: false,
             timing: false,

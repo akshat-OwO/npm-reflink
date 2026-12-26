@@ -129,10 +129,6 @@ pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
         .collect()
 }
 
-fn default_color() -> bool {
-    true
-}
-
 fn default_progress() -> bool {
     true
 }
@@ -184,8 +180,8 @@ pub struct FastPathResult {
     pub quiet: bool,
     #[serde(default = "default_result_loglevel")]
     pub loglevel: String,
-    #[serde(default = "default_color")]
-    pub color: bool,
+    #[serde(default)]
+    pub color: crate::eligibility::Colors,
     #[serde(default = "default_progress")]
     pub progress: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -426,7 +422,7 @@ impl FastPathResult {
             silent: false,
             quiet: false,
             loglevel: default_result_loglevel(),
-            color: true,
+            color: crate::eligibility::Colors::default(),
             progress: true,
             timing: false,
             progress_report: None,

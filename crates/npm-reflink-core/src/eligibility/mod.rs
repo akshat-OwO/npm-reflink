@@ -49,7 +49,7 @@ use funding::*;
 use git::*;
 pub(crate) use install_options::should_omit;
 use install_options::*;
-pub use install_options::{IncludeType, InstallCommand, InstallStrategy, OmitType};
+pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};
 use links::*;
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{

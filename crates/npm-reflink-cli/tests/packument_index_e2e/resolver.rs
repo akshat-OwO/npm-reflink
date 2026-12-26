@@ -15,7 +15,7 @@ fn write_manifest(project: &Path, sections: &Value) {
 fn npm_lines(output: &Output) -> Vec<String> {
     stderr_str(output)
         .lines()
-        .filter(|line| line.starts_with("npm "))
+        .filter(|line| line.replace("\u{1b}[1m", "").starts_with("npm"))
         .map(str::to_owned)
         .collect()
 }
@@ -134,6 +134,7 @@ fn overridden_peers_are_explained_as_vanilla_does() {
     let resolves_here = !npm_is_before([11, 11, 0]);
     for (label, key, value, warnings) in [
         ("plain", "npm_config_loglevel", "notice", 2),
+        ("colors", "npm_config_color", "always", 2),
         ("errors", "npm_config_loglevel", "error", 0),
     ] {
         let vanilla = f.project(&format!("v-{label}"), everything.clone());

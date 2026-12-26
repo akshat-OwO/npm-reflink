@@ -114,7 +114,7 @@ function prefixLines(prefix, text) {
 }
 
 function paintsStderr(color) {
-  return Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
+  return color === 'always' || Boolean(color && process.stderr.isTTY && !process.env.NO_COLOR);
 }
 
 function writeDeprecations(npmDir, deprecations, color) {

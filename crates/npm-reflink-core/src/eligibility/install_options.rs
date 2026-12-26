@@ -66,6 +66,26 @@ impl IncludeType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Colors {
+    #[serde(rename = "always")]
+    Always,
+    #[serde(untagged)]
+    OnTerminal(bool),
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self::OnTerminal(true)
+    }
+}
+
+impl Colors {
+    pub fn paints_terminals(self) -> bool {
+        self != Self::OnTerminal(false)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallStrategy {
