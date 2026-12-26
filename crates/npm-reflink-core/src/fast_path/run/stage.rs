@@ -10,7 +10,8 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        EXISTING_TREE_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON, NO_ROLLBACK_IDENTITY_REASON,
+        POST_RESOLVE_SCRIPTS_REASON,
         bundled::synthesize_omitted_bundles_into_plan,
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::{InPlace, hoisted::publish_in_place},
@@ -31,8 +32,9 @@ use crate::{
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{
-            ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
-            plan::resolve_plan_scripts, read_pkg_install_scripts,
+            ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, ScriptPlanOutcome,
+            linked_install_scripts, plan::resolve_plan_scripts, read_pkg_install_scripts,
+            unreviewed_in_tree,
         },
         store_access::collect_unique_integrities,
     },
@@ -190,9 +192,25 @@ pub(super) fn publish_in_place_or_fallback(
         }
         return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
     }
+    let changed: BTreeSet<&str> = ctx.plan.nodes.iter().map(|node| &*node.path).collect();
+    let full = &in_place.full;
+    let kept = full
+        .nodes
+        .iter()
+        .filter(|node| !changed.contains(&*node.path));
+    let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, kept, &ctx.policy);
+    unreviewed.sort_by(|a, b| full.compare_as_npm_lists(&a.location, &b.location));
+    if !unreviewed.is_empty() {
+        if ctx.policy.strict_allow_scripts() {
+            return Ok(ctx.emit_fallback(STRICT_ALLOW_SCRIPTS_REASON));
+        }
+        if ctx.opts.fallback_on_root_scripts && ctx.npm_major >= 12 {
+            return Ok(ctx.emit_fallback(LIFECYCLE_API_UNAVAILABLE_REASON));
+        }
+    }
     let checked_trees = in_place.checked_trees.clone();
-    let planned = collect_top_nm_roots(&in_place.full);
-    let result = publish_in_place(
+    let planned = collect_top_nm_roots(full);
+    let mut result = publish_in_place(
         ctx.opts,
         ctx.materializer,
         in_place,
@@ -204,10 +222,11 @@ pub(super) fn publish_in_place_or_fallback(
         ctx.timings,
         ctx.total_start,
     )?;
-    if result.status == FastPathStatus::Done
-        && let Some(checked) = checked_trees
-    {
-        own_files(ctx, planned).renew(&checked);
+    if result.status == FastPathStatus::Done {
+        result.unreviewed_scripts = unreviewed;
+        if let Some(checked) = checked_trees {
+            own_files(ctx, planned).renew(&checked);
+        }
     }
     Ok(result)
 }

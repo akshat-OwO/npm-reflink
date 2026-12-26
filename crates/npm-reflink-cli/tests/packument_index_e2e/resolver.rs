@@ -23,38 +23,46 @@ fn npm_lines(output: &Output) -> Vec<String> {
 #[test]
 fn installs_and_updates_without_arborist_match_vanilla() {
     let f = Fixture::new();
+    f.publish(&[(
+        "a-script",
+        &[(
+            "1.0.0",
+            json!({ "scripts": { "install": "node index.js" } }),
+        )],
+    )]);
     let caches = [f.cache("vanilla"), f.cache("hook")];
     let store = f.store("main");
     for (label, beta) in [("old", "1.0.0"), ("new", "1.1.0")] {
-        let everything = json!({ "alpha": "^1.0.0", "beta": beta, "extra": "^1.0.0" });
+        let everything =
+            json!({ "alpha": "^1.0.0", "a-script": "1.0.0", "beta": beta, "extra": "^1.0.0" });
         let plain = f.project(&format!("v-{label}"), everything.clone());
         let ours = f.project(&format!("h-{label}"), everything);
         assert_ok(&f.vanilla(&plain, &caches[0], INSTALL), label);
         assert_ok(&f.hooked(&ours, &caches[1], &store, INSTALL), label);
     }
-    wait_for_packument_indexes(&store, 4);
+    wait_for_packument_indexes(&store, 5);
 
     let vanilla = f.project("v-project", json!({}));
     let hooked = f.project("h-project", json!({}));
-    let base = json!({ "dependencies": { "alpha": "^1.0.0" } });
+    let base = json!({ "dependencies": { "alpha": "^1.0.0", "a-script": "1.0.0" } });
     let steps: &[(&str, Value, &[&str])] = &[
         ("no lockfile", base.clone(), INSTALL),
         (
             "add",
             json!({
-                "dependencies": { "alpha": "^1.0.0" },
+                "dependencies": { "alpha": "^1.0.0", "a-script": "1.0.0" },
                 "devDependencies": { "extra": "^1.0.0" },
             }),
             INSTALL,
         ),
         (
             "downgrade",
-            json!({ "dependencies": { "alpha": "^1.0.0", "beta": "1.0.0" } }),
+            json!({ "dependencies": { "alpha": "^1.0.0", "a-script": "1.0.0", "beta": "1.0.0" } }),
             INSTALL,
         ),
         (
             "upgrade",
-            json!({ "dependencies": { "alpha": "^1.0.0", "beta": "^1.1.0" } }),
+            json!({ "dependencies": { "alpha": "^1.0.0", "a-script": "1.0.0", "beta": "^1.1.0" } }),
             INSTALL,
         ),
         (

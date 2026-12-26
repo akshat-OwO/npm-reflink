@@ -304,17 +304,10 @@ fn post_resolve_takes_store_install_scripts_from_the_tarball() {
 }
 
 fn assert_same_run(plain: &Output, fast: &Output, vanilla: &Path, hooked: &Path, label: &str) {
-    let scripts_report = |out: &Output| -> Vec<String> {
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter(|line| line.starts_with("npm warn install-scripts"))
-            .map(str::to_owned)
-            .collect()
-    };
     assert_eq!(npm_summary(fast), npm_summary(plain), "{label}: summary");
     assert_eq!(
-        scripts_report(fast),
-        scripts_report(plain),
+        scripts_to_review(fast),
+        scripts_to_review(plain),
         "{label}: install scripts"
     );
     assert_projects_match(vanilla, hooked);

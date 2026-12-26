@@ -291,6 +291,44 @@ pub(crate) fn read_pkg_install_scripts(
         .collect()
 }
 
+pub(crate) const STRICT_ALLOW_SCRIPTS_REASON: &str = "strict-allow-scripts";
+
+pub(crate) fn unreviewed_in_tree<'n>(
+    cwd: &Path,
+    nodes: impl IntoIterator<Item = &'n PlannedNode>,
+    policy: &Policy,
+) -> Vec<UnreviewedScript> {
+    if policy.ignore_scripts() || !policy.has_script_policy() {
+        return Vec::new();
+    }
+    let mut unreviewed = Vec::new();
+    for node in nodes {
+        let is_git = matches!(node.kind, PlannedNodeKind::Git { .. });
+        if !is_git && !matches!(node.kind, PlannedNodeKind::Package { .. }) {
+            continue;
+        }
+        let dir = cwd.join(&node.path);
+        if !node.mutable && !dir.join("binding.gyp").is_file() {
+            continue;
+        }
+        let mut events = read_pkg_install_scripts(&dir, node.mutable && is_git);
+        if events.is_empty() {
+            if !node.mutable {
+                continue;
+            }
+            events.push((
+                LifecycleEvent::Install,
+                "(install scripts present)".to_owned(),
+            ));
+        }
+        let package = script_package_for_node(node, true);
+        if policy.is_unreviewed(&package) {
+            unreviewed.push(make_unreviewed_entry(&package, &events));
+        }
+    }
+    unreviewed
+}
+
 pub(crate) fn make_unreviewed_entry(
     pkg: &ScriptPackage<'_>,
     events: &[(LifecycleEvent, String)],
