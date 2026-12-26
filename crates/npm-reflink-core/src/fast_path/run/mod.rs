@@ -19,6 +19,7 @@ use crate::{
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
         preflight::effective_npm_major,
+        publish::{PublicationOutcome, publication_outcome},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::dependencies::npm_counts_as_changed,
         store_access::{open_cacache_bridge, open_store},
@@ -185,13 +186,29 @@ pub(crate) fn run_fast_path_inner(
         &mut opened,
         &mut resolution,
     );
-    if resolution == Resolution::Here
-        && let Ok(result) = &mut installed
-    {
-        if matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop) {
-            counters::inc(Counter::Stage4Hit);
-        } else if !result.fetches_natively && result.status != FastPathStatus::Interrupted {
-            let untrusted = result.untrusted.take();
+    if resolution == Resolution::Here {
+        let (is_kept, untrusted) = match &mut installed {
+            Ok(result) => {
+                let is_installed =
+                    matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop);
+                if is_installed {
+                    counters::inc(Counter::Stage4Hit);
+                }
+                let is_kept = is_installed
+                    || result.fetches_natively
+                    || result.status == FastPathStatus::Interrupted;
+                (is_kept, result.untrusted.take())
+            }
+            Err(err) => {
+                if opts.debug {
+                    debug_log(format_args!(
+                        "[npm-reflink] the tree resolved here can't be installed: {err}"
+                    ));
+                }
+                (publication_outcome() != PublicationOutcome::Untouched, None)
+            }
+        };
+        if !is_kept {
             resolution = Resolution::ByNpm;
             installed = run_passes(
                 opts,
@@ -202,9 +219,9 @@ pub(crate) fn run_fast_path_inner(
                 &mut opened,
                 &mut resolution,
             );
-            if let Ok(left_to_npm) = &mut installed {
-                left_to_npm.untrusted = left_to_npm.untrusted.take().or(untrusted);
-            }
+        }
+        if let Ok(result) = &mut installed {
+            result.untrusted = result.untrusted.take().or(untrusted);
         }
     }
     let Some(OpenedStore { store, bridge }) = opened else {

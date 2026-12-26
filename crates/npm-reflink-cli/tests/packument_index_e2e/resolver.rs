@@ -106,6 +106,41 @@ fn installs_and_updates_without_arborist_match_vanilla() {
 }
 
 #[test]
+fn a_project_that_cannot_be_written_fails_as_vanilla_does() {
+    let f = Fixture::new();
+    let caches = [f.cache("vanilla"), f.cache("hook")];
+    let store = f.store("main");
+    let dependencies = json!({ "alpha": "^1.0.0" });
+    let warm = f.project("h-warm", dependencies.clone());
+    assert_ok(&f.hooked(&warm, &caches[1], &store, INSTALL), "warm");
+    wait_for_packument_indexes(&store, 3);
+
+    let vanilla = f.project("v-project", dependencies.clone());
+    let hooked = f.project("h-project", dependencies);
+    for project in [&vanilla, &hooked] {
+        fs::set_permissions(project, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let plain = f.vanilla(&vanilla, &caches[0], INSTALL);
+    let mut install = f.hooked_cmd(&hooked, &caches[1], &store, INSTALL);
+    let ours = install.env_remove("NPM_REFLINK_RESOLVER").output().unwrap();
+    for project in [&vanilla, &hooked] {
+        fs::set_permissions(project, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!project.join("node_modules").exists());
+    }
+
+    let stderr = stderr_str(&ours);
+    assert!(stderr.contains("npm error code EACCES"), "{stderr}");
+    assert_eq!(ours.status.code(), plain.status.code(), "{stderr}");
+    let (before_npm, _) = stderr.split_once("hook fallback:").unwrap();
+    assert_eq!(
+        before_npm.contains("the tree resolved here can't be installed"),
+        !npm_is_before([11, 11, 0]),
+        "{stderr}"
+    );
+    assert!(!before_npm.contains("internal error"), "{stderr}");
+}
+
+#[test]
 fn overridden_peers_are_explained_as_vanilla_does() {
     let f = Fixture::new();
     let needs = |dependencies: Value| json!({ "dependencies": dependencies });
