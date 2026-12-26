@@ -90,12 +90,6 @@ pub enum LifecycleNotice {
         pid: u32,
     },
     Exited,
-    PipedRunning {
-        pid: u32,
-    },
-    PipedExited {
-        pid: u32,
-    },
     EndedBySignal {
         signal: i32,
     },
@@ -212,6 +206,18 @@ struct ScriptRun<'a> {
     capture_output: bool,
 }
 
+struct RunningScript {
+    spawned: process::SpawnedShell,
+    failure: ScriptFailure,
+    inherits: bool,
+}
+
+impl RunningScript {
+    fn wait(self) -> (io::Result<process::Ended>, ScriptFailure, bool) {
+        (self.spawned.wait(), self.failure, self.inherits)
+    }
+}
+
 impl<H: LifecycleHost> Runner<'_, H> {
     fn dependency_stdio(&self) -> ScriptStdio {
         if self.job.foreground {
@@ -229,9 +235,9 @@ impl<H: LifecycleHost> Runner<'_, H> {
         self.host.ask(notice).map_err(LifecycleError::HostGone)
     }
 
-    fn run(&self, run: ScriptRun<'_>) -> Result<(), LifecycleError> {
+    fn start(&self, run: ScriptRun<'_>) -> Result<Option<RunningScript>, LifecycleError> {
         let Some(command) = run.package.command(run.event, run.dir) else {
-            return Ok(());
+            return Ok(None);
         };
         let inherits = run.stdio == ScriptStdio::Inherited;
         if inherits {
@@ -244,34 +250,24 @@ impl<H: LifecycleHost> Runner<'_, H> {
         let env = self.base.for_script(self.job, &run, &command);
         let shell = self.job.script_shell.as_deref().unwrap_or("sh");
         counters::inc(Counter::LifecycleScriptsRan);
-        let ended = process::run_shell(
-            &process::ShellCommand {
-                shell,
-                script: &command,
-                dir: run.dir,
-                env: &env,
-                stdio: run.stdio,
-                capture_output: run.capture_output,
-            },
-            |pid| {
-                if inherits {
-                    self.host.tell(&LifecycleNotice::Running { pid })
-                } else {
-                    self.host.tell(&LifecycleNotice::PipedRunning { pid })
-                }
-            },
-        );
         let failure = ScriptFailure {
             shell: shell.to_owned(),
             script_event: run.event.to_owned(),
-            command,
+            command: command.clone(),
             package_id: run.package.id().map(str::to_owned),
             path: run.dir.to_path_buf(),
             ..ScriptFailure::default()
         };
-        let ended = match ended {
-            Ok(ended) => ended,
-            Err(process::ShellError::Spawn(source)) => {
+        let spawned = match process::spawn_shell(&process::ShellCommand {
+            shell,
+            script: &command,
+            dir: run.dir,
+            env: &env,
+            stdio: run.stdio,
+            capture_output: run.capture_output,
+        }) {
+            Ok(spawned) => spawned,
+            Err(source) => {
                 return Err(LifecycleError::Script(Box::new(ScriptFailure {
                     spawn_errno: Some(source.raw_os_error().unwrap_or(libc::EINVAL)),
                     stdout: (!inherits).then(String::new),
@@ -279,14 +275,41 @@ impl<H: LifecycleHost> Runner<'_, H> {
                     ..failure
                 })));
             }
-            Err(process::ShellError::Host(source)) => {
+        };
+        crate::fault::point("run-scripts-after-spawn");
+        if inherits {
+            let pid = spawned.pid();
+            if let Err(source) = self.host.tell(&LifecycleNotice::Running { pid }) {
+                let _ = spawned.wait();
                 return Err(LifecycleError::HostGone(source));
+            }
+        }
+        Ok(Some(RunningScript {
+            spawned,
+            failure,
+            inherits,
+        }))
+    }
+
+    fn finish(
+        &self,
+        ended: io::Result<process::Ended>,
+        failure: ScriptFailure,
+        inherits: bool,
+    ) -> Result<(), LifecycleError> {
+        let ended = match ended {
+            Ok(ended) => ended,
+            Err(source) => {
+                return Err(LifecycleError::Script(Box::new(ScriptFailure {
+                    spawn_errno: Some(source.raw_os_error().unwrap_or(libc::EINVAL)),
+                    stdout: (!inherits).then(String::new),
+                    stderr: (!inherits).then(String::new),
+                    ..failure
+                })));
             }
         };
         if inherits {
             self.tell(&LifecycleNotice::Exited)?;
-        } else {
-            self.tell(&LifecycleNotice::PipedExited { pid: ended.pid })?;
         }
         if ended.code == Some(0) {
             return Ok(());
@@ -301,6 +324,14 @@ impl<H: LifecycleHost> Runner<'_, H> {
             stderr: ended.stderr,
             ..failure
         })))
+    }
+
+    fn run(&self, run: ScriptRun<'_>) -> Result<(), LifecycleError> {
+        let Some(running) = self.start(run)? else {
+            return Ok(());
+        };
+        let (ended, failure, inherits) = running.wait();
+        self.finish(ended, failure, inherits)
     }
 }
 

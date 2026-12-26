@@ -1,29 +1,4 @@
-use std::{
-    process::Stdio,
-    time::{Duration, Instant},
-};
-
 use super::*;
-
-fn process_alive(pid: &str) -> bool {
-    Command::new("kill")
-        .args(["-0", pid])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-pub(super) fn wait_until_dead(pid: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while process_alive(pid) {
-        assert!(
-            Instant::now() < deadline,
-            "orphan process {pid} still alive"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
 
 #[cfg(debug_assertions)]
 #[test]
@@ -93,92 +68,14 @@ fn runner_crash_points_never_run_a_script_twice() {
 }
 
 #[test]
-fn killing_runner_or_npm_cleans_up_piped_scripts_and_foreground_dep_signals() {
-    let test = "killing_runner_or_npm_cleans_up_piped_scripts_and_foreground_dep_signals";
+fn foreground_dependency_script_finishes_sigterm_trap_before_rollback() {
+    let test = "foreground_dependency_script_finishes_sigterm_trap_before_rollback";
     if skip(test) {
         return;
     }
-
-    let bg_script = "sleep 30 & echo $! > \"$GATE/bg.pid\"; \
-                     echo $$ > \"$GATE/sh.pid\"; touch \"$GATE/started\"; wait";
-    let lab = Lab::new(
-        &[(package("bg", json!({ "install": bg_script })), false)],
-        json!({}),
-    );
-
-    let gate = TempDir::new().unwrap();
-    let mut npm = lab.hooked();
-    npm.args(["ci", "--no-audit", "--no-fund"])
-        .env("GATE", gate.path());
-    let out = terminate_once(&gate.path().join("started"), &mut npm);
-    let debug = stderr_str(&out);
-    assert_eq!(out.status.signal(), Some(15), "{debug}");
-    assert!(
-        !lab.project.path().join("node_modules/bg").exists(),
-        "{debug}"
-    );
-    let sh_pid = fs::read_to_string(gate.path().join("sh.pid"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    let bg_pid = fs::read_to_string(gate.path().join("bg.pid"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    wait_until_dead(&sh_pid);
-    wait_until_dead(&bg_pid);
-
-    let gate = TempDir::new().unwrap();
-    let modules = lab.project.path().join("node_modules");
-    if modules.exists() {
-        fs::remove_dir_all(&modules).unwrap();
-    }
-    let find_runner = "ps -o ppid=,pid=,args= -p $$ >/dev/null 2>&1; \
-                       ppid=$(ps -o ppid= -p $$ | tr -d ' '); \
-                       echo $ppid > \"$GATE/runner.pid\"; \
-                       sleep 30 & echo $! > \"$GATE/bg.pid\"; \
-                       touch \"$GATE/started\"; wait";
-    let lab_kill = Lab::new(
-        &[(package("bgkill", json!({ "install": find_runner })), false)],
-        json!({}),
-    );
-    let npm = lab_kill
-        .hooked()
-        .args(["ci", "--no-audit", "--no-fund"])
-        .env("GATE", gate.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_for(&gate.path().join("started"));
-    let runner_pid = fs::read_to_string(gate.path().join("runner.pid"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    let bg_pid = fs::read_to_string(gate.path().join("bg.pid"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    assert!(
-        Command::new("kill")
-            .args(["-KILL", &runner_pid])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let out = npm.wait_with_output().unwrap();
-    let debug = stderr_str(&out);
-    assert!(!out.status.success(), "{debug}");
-    assert!(!debug.contains("npm load:"), "{debug}");
-    assert!(
-        !lab_kill.project.path().join("node_modules/bgkill").exists(),
-        "{debug}"
-    );
-    wait_until_dead(&bg_pid);
-
     let fg_trap = "trap 'test -f package.json && echo cwd-ok >> \"$GATE/log\"; exit 0' TERM; \
                    touch \"$GATE/started\"; while :; do sleep 0.05; done";
-    let lab_fg = Lab::new(
+    let lab = Lab::new(
         &[(
             package(
                 "fgtrap",
@@ -189,7 +86,7 @@ fn killing_runner_or_npm_cleans_up_piped_scripts_and_foreground_dep_signals() {
         json!({}),
     );
     let gate = TempDir::new().unwrap();
-    let mut npm = lab_fg.hooked();
+    let mut npm = lab.hooked();
     npm.args(["ci", "--foreground-scripts", "--no-audit", "--no-fund"])
         .env("GATE", gate.path());
     let out = terminate_once(&gate.path().join("started"), &mut npm);
@@ -198,7 +95,91 @@ fn killing_runner_or_npm_cleans_up_piped_scripts_and_foreground_dep_signals() {
     let log = fs::read_to_string(gate.path().join("log")).unwrap_or_default();
     assert_eq!(log.trim(), "cwd-ok", "{debug}");
     assert!(
-        !lab_fg.project.path().join("node_modules/fgtrap").exists(),
+        !lab.project.path().join("node_modules/fgtrap").exists(),
         "{debug}"
     );
+}
+
+#[test]
+fn piped_script_in_terminal_can_read_dev_tty() {
+    let test = "piped_script_in_terminal_can_read_dev_tty";
+    if skip(test) {
+        return;
+    }
+    let read_tty = "touch \"$GATE/ready\"; read -r line < /dev/tty; echo \"$line\" > \"$GATE/got\"";
+    let lab = Lab::new(
+        &[(package("ttyreader", json!({ "install": read_tty })), false)],
+        json!({}),
+    );
+    let gate = TempDir::new().unwrap();
+    let mut npm = lab.hooked();
+    npm.args(["ci", "--no-audit", "--no-fund", "--no-progress"])
+        .env("GATE", gate.path());
+    let Some(out) = type_in_pty(&npm, Some((&gate.path().join("ready"), "from-tty\n"))) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("scripts run natively"), "{text}");
+    assert!(!text.contains("npm load:"), "{text}");
+    let got = fs::read_to_string(gate.path().join("got")).unwrap_or_default();
+    assert_eq!(got.trim(), "from-tty", "{text}");
+}
+
+#[test]
+fn piped_script_in_terminal_receives_ctrl_c() {
+    let test = "piped_script_in_terminal_receives_ctrl_c";
+    if skip(test) {
+        return;
+    }
+    let trap_int = "trap 'echo int-caught > \"$GATE/got\"; exit 0' INT; \
+                    touch \"$GATE/ready\"; while :; do sleep 0.05; done";
+    let lab = Lab::new(
+        &[(package("inttrap", json!({ "install": trap_int })), false)],
+        json!({}),
+    );
+    let gate = TempDir::new().unwrap();
+    let mut npm = lab.hooked();
+    npm.args(["ci", "--no-audit", "--no-fund", "--no-progress"])
+        .env("GATE", gate.path());
+    let Some(out) = type_in_pty(&npm, Some((&gate.path().join("ready"), "\x03"))) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("scripts run natively"), "{text}");
+    wait_for(&gate.path().join("got"));
+    let got = fs::read_to_string(gate.path().join("got")).unwrap_or_default();
+    assert_eq!(got.trim(), "int-caught", "{text}");
+    assert!(
+        !lab.project.path().join("node_modules/inttrap").exists(),
+        "{text}"
+    );
+}
+
+#[test]
+fn killed_npm_leaves_no_runner_holding_its_output_open() {
+    let test = "killed_npm_leaves_no_runner_holding_its_output_open";
+    if skip(test) {
+        return;
+    }
+    let waits = "touch \"$GATE/started\"; \
+                 for _ in $(seq 200); do [ -e \"$GATE/release\" ] && break; sleep 0.05; done; \
+                 touch \"$GATE/ended\"";
+    let lab = Lab::new(
+        &[(package("fine", json!({ "postinstall": "true" })), false)],
+        json!({ "scripts": { "dependencies": waits, "postinstall": "touch \"$GATE/late\"" } }),
+    );
+    let gate = TempDir::new().unwrap();
+    let mut npm = lab.hooked();
+    npm.args(["ci", "--no-audit", "--no-fund"])
+        .env("GATE", gate.path());
+    let out = terminate_once(&gate.path().join("started"), &mut npm);
+    let debug = stderr_str(&out);
+    assert_eq!(out.status.signal(), Some(15), "{debug}");
+    assert!(debug.contains("scripts run natively"), "{debug}");
+    assert!(!gate.path().join("ended").exists(), "{debug}");
+    fs::write(gate.path().join("release"), "").unwrap();
+    wait_for(&gate.path().join("ended"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!gate.path().join("late").exists(), "{debug}");
 }

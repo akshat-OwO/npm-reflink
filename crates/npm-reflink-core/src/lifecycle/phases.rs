@@ -4,13 +4,14 @@ use std::{
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
 };
 
 use super::{
-    LifecycleError, LifecycleHost, LifecycleNotice, Runner, ScriptRun, package::ScriptPackage,
-    resolve_path,
+    LifecycleError, LifecycleHost, LifecycleNotice, Runner, RunningScript, ScriptRun,
+    package::ScriptPackage, resolve_path,
 };
 use crate::{
     bin_links::relink_replaced_bins,
@@ -130,45 +131,78 @@ fn run_batch<H: LifecycleHost>(
             script.is_workspace || !job.built.contains(&script.location)
         })
         .collect();
-    let next = Mutex::new((queue.iter(), None));
-    let work = || {
-        loop {
-            let index = {
-                let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
-                match &mut *next {
-                    (queue, None) => queue.next().copied(),
-                    (_, Some(_)) => None,
+    let limit = job.concurrency.get();
+    if limit <= 1 || queue.len() <= 1 {
+        for index in queue {
+            match start_planned_script(runner, index, progress)? {
+                StartedScript::Done => {}
+                StartedScript::Running(running) => {
+                    let (ended, failure, inherits) = running.wait();
+                    complete_planned_script(runner, index, progress, ended, failure, inherits)?;
                 }
-            };
-            let Some(index) = index else {
-                return;
-            };
-            if let Err(err) = run_planned_script(runner, index, progress) {
-                let mut next = next.lock().unwrap_or_else(PoisonError::into_inner);
-                next.1.get_or_insert(err);
             }
         }
-    };
+        return Ok(());
+    }
+    let mut first_failure: Option<LifecycleError> = None;
     thread::scope(|scope| {
-        for _ in 1..job.concurrency.get().min(queue.len()) {
-            scope.spawn(work);
+        let (tx, rx) = mpsc::channel();
+        let mut pending = queue.into_iter();
+        let mut in_flight = 0usize;
+        loop {
+            while first_failure.is_none() && in_flight < limit {
+                let Some(index) = pending.next() else {
+                    break;
+                };
+                match start_planned_script(runner, index, progress) {
+                    Ok(StartedScript::Done) => {}
+                    Ok(StartedScript::Running(running)) => {
+                        in_flight += 1;
+                        let tx = tx.clone();
+                        scope.spawn(move || {
+                            let (ended, failure, inherits) = running.wait();
+                            let _ = tx.send((index, ended, failure, inherits));
+                        });
+                    }
+                    Err(err) => {
+                        first_failure.get_or_insert(err);
+                    }
+                }
+            }
+            if in_flight == 0 {
+                break;
+            }
+            let Ok((index, ended, failure, inherits)) = rx.recv() else {
+                break;
+            };
+            in_flight -= 1;
+            if let Err(err) =
+                complete_planned_script(runner, index, progress, ended, failure, inherits)
+            {
+                first_failure.get_or_insert(err);
+            }
         }
-        work();
     });
-    match next.into_inner().unwrap_or_else(PoisonError::into_inner).1 {
+    match first_failure {
         Some(err) => Err(err),
         None => Ok(()),
     }
 }
 
-fn run_planned_script<H: LifecycleHost>(
+enum StartedScript {
+    Done,
+    Running(Box<RunningScript>),
+}
+
+fn start_planned_script<H: LifecycleHost>(
     runner: &Runner<'_, H>,
     index: usize,
     progress: &PlanProgress,
-) -> Result<(), LifecycleError> {
+) -> Result<StartedScript, LifecycleError> {
     let script = &runner.job.scripts[index];
     if progress.is_trashed(&script.location) {
-        return runner.tell(&LifecycleNotice::Skipped { script: index });
+        runner.tell(&LifecycleNotice::Skipped { script: index })?;
+        return Ok(StartedScript::Done);
     }
     let project = &runner.job.project;
     let dir = resolve_path(project, &script.cwd_rel);
@@ -179,16 +213,48 @@ fn run_planned_script<H: LifecycleHost>(
         package: package.name(),
     })?;
     progress.ran.fetch_add(1, Ordering::Relaxed);
-    let ended = runner.run(ScriptRun {
+    match runner.start(ScriptRun {
         package: &package,
         dir: &dir,
         event: script.event.name(),
         marks: runner.base.dependency_marks(script, project),
         stdio: runner.dependency_stdio(),
         capture_output: !script.optional,
-    });
+    }) {
+        Ok(Some(running)) => Ok(StartedScript::Running(Box::new(running))),
+        Ok(None) => {
+            runner.tell(&LifecycleNotice::Finished { script: index })?;
+            Ok(StartedScript::Done)
+        }
+        Err(err) => {
+            runner.tell(&LifecycleNotice::Finished { script: index })?;
+            handle_script_outcome(runner, index, progress, Err(err))?;
+            Ok(StartedScript::Done)
+        }
+    }
+}
+
+fn complete_planned_script<H: LifecycleHost>(
+    runner: &Runner<'_, H>,
+    index: usize,
+    progress: &PlanProgress,
+    ended: std::io::Result<super::process::Ended>,
+    failure: super::ScriptFailure,
+    inherits: bool,
+) -> Result<(), LifecycleError> {
+    let outcome = runner.finish(ended, failure, inherits);
     runner.tell(&LifecycleNotice::Finished { script: index })?;
-    match ended {
+    handle_script_outcome(runner, index, progress, outcome)
+}
+
+fn handle_script_outcome<H: LifecycleHost>(
+    runner: &Runner<'_, H>,
+    index: usize,
+    progress: &PlanProgress,
+    outcome: Result<(), LifecycleError>,
+) -> Result<(), LifecycleError> {
+    let script = &runner.job.scripts[index];
+    match outcome {
         Err(LifecycleError::Script(failure)) if script.optional => {
             progress.trash(script);
             runner.tell(&LifecycleNotice::OptionalFailed {
@@ -196,6 +262,6 @@ fn run_planned_script<H: LifecycleHost>(
                 message: failure.message(),
             })
         }
-        ended => ended,
+        outcome => outcome,
     }
 }

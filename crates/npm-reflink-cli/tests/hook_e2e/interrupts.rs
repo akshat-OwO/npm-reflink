@@ -314,7 +314,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let trigger = scratch.path().join("press-ctrl-c");
     let mut first = npm();
     first.arg("install");
-    let Some(first) = spawn_in_pty(&first, Some(&trigger), None) else {
+    let Some(first) = spawn_in_pty(&first, Some((&trigger, "\x03")), None) else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -386,7 +386,7 @@ fn hook_ctrl_c_during_npm_reify_downloads_restores_the_tree() {
     let mut ci = npm();
     ci.env("NPM_REFLINK_FAST_PATH", "0")
         .args(["ci", "--no-color"]);
-    let Some(ci) = spawn_in_pty(&ci, Some(&ci_trigger), None) else {
+    let Some(ci) = spawn_in_pty(&ci, Some((&ci_trigger, "\x03")), None) else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(60);

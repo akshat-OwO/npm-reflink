@@ -87,17 +87,18 @@ function startScriptRunner({ spawn, bin, env, job, handlers, shouldDieOnSignal =
   let foregroundPid = null;
   let stopForwarding = null;
   let interruptedSignal = null;
-  const pipedPids = new Set();
   let working = Promise.resolve();
   const answer = () => socket.write('\n');
-  const killPipedGroups = () => {
-    for (const pid of pipedPids) {
-      try {
-        process.kill(-pid, 'SIGKILL');
-      } catch {
+  const stop = () => {
+    if (!last) {
+      if (foregroundPid !== null) {
+        try {
+          process.kill(foregroundPid, 'SIGKILL');
+        } catch {
+        }
       }
+      child.kill('SIGKILL');
     }
-    pipedPids.clear();
   };
   const own = {
     running: ({ pid }) => {
@@ -114,12 +115,6 @@ function startScriptRunner({ spawn, bin, env, job, handlers, shouldDieOnSignal =
         child.kill('SIGKILL');
       }
     },
-    'piped-running': ({ pid }) => {
-      pipedPids.add(pid);
-    },
-    'piped-exited': ({ pid }) => {
-      pipedPids.delete(pid);
-    },
     'ended-by-signal': ({ signal }) => {
       if (interruptedSignal !== null || !shouldDieOnSignal()) {
         answer();
@@ -134,18 +129,6 @@ function startScriptRunner({ spawn, bin, env, job, handlers, shouldDieOnSignal =
       return true;
     }
     return false;
-  };
-  const stop = () => {
-    if (!last) {
-      if (foregroundPid !== null) {
-        try {
-          process.kill(foregroundPid, 'SIGKILL');
-        } catch {
-        }
-      }
-      killPipedGroups();
-      child.kill('SIGKILL');
-    }
   };
   const finished = new Promise((resolve, reject) => {
     const receive = (message) => {
@@ -177,13 +160,11 @@ function startScriptRunner({ spawn, bin, env, job, handlers, shouldDieOnSignal =
           if (handling) {
             working = Promise.all([working, handling]);
             working.catch((err) => {
-              killPipedGroups();
               child.kill('SIGKILL');
               reject(err);
             });
           }
         } catch (err) {
-          killPipedGroups();
           child.kill('SIGKILL');
           reject(err);
         }
@@ -191,14 +172,10 @@ function startScriptRunner({ spawn, bin, env, job, handlers, shouldDieOnSignal =
     });
     socket.on('error', (err) => debugLog(`scripts: runner socket ${err && err.message}`));
     child.on('error', (err) => {
-      killPipedGroups();
       resolve({ heard, last: null, reason: err.message, interruptedSignal });
     });
     child.on('close', (code, signal) => {
       own.exited();
-      if (!last) {
-        killPipedGroups();
-      }
       process.removeListener('exit', stop);
       const reason = `exited with ${signal || code}`;
       const ended = () =>

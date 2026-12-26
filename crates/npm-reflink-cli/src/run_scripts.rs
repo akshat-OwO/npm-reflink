@@ -2,7 +2,8 @@ use std::{
     io::{self, BufRead as _, BufReader, Write as _},
     os::unix::net::UnixStream,
     process::ExitCode,
-    sync::{Arc, Mutex, Once, PoisonError, atomic::AtomicBool},
+    sync::{Arc, Mutex, Once, PoisonError, atomic::AtomicBool, mpsc},
+    thread,
 };
 
 use npm_reflink_core::lifecycle::{
@@ -42,12 +43,17 @@ enum ServeError {
 fn serve() -> Result<(), ServeError> {
     let socket = npm_reflink_fs::adopt_inherited_socket(HOOK_SOCKET)?;
     npm_reflink_fs::keep_open_files_from_children();
+    let mut from_hook = BufReader::new(socket.try_clone()?);
+    let mut job = String::new();
+    if from_hook.read_line(&mut job)? == 0 {
+        return Err(ServeError::HookGone);
+    }
+    let job: LifecycleJob = serde_json::from_str(&job)?;
     let hook = Hook {
-        answers: Mutex::new(BufReader::new(socket.try_clone()?)),
+        answers: Mutex::new(answers_until_npm_ends(from_hook)?),
         notices: Mutex::new(socket),
         outlives_interrupts: Once::new(),
     };
-    let job: LifecycleJob = serde_json::from_str(&hook.read_line()?)?;
     let outcome = run_lifecycle_scripts(&job, npm_reflink_fs::process_umask(), &hook);
     let last = match outcome {
         Ok(()) => json!({ "event": "done" }),
@@ -63,20 +69,36 @@ fn serve() -> Result<(), ServeError> {
     Ok(hook.write_line(&last)?)
 }
 
+fn answers_until_npm_ends(from_hook: BufReader<UnixStream>) -> io::Result<mpsc::Receiver<()>> {
+    let (answered, answers) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        for _ in from_hook.lines().map_while(Result::ok) {
+            if answered.send(()).is_err() {
+                return;
+            }
+        }
+        release_output_of_dead_npm();
+    })?;
+    Ok(answers)
+}
+
+fn release_output_of_dead_npm() -> ! {
+    std::process::exit(1)
+}
+
 struct Hook {
-    answers: Mutex<BufReader<UnixStream>>,
+    answers: Mutex<mpsc::Receiver<()>>,
     notices: Mutex<UnixStream>,
     outlives_interrupts: Once,
 }
 
 impl Hook {
-    fn read_line(&self) -> io::Result<String> {
-        let mut line = String::new();
-        let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        if answers.read_line(&mut line)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(line)
+    fn wait_for_answer(&self) -> io::Result<()> {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv()
+            .map_err(|_| io::ErrorKind::UnexpectedEof.into())
     }
 
     fn write_line(&self, message: &Value) -> io::Result<()> {
@@ -109,6 +131,6 @@ impl LifecycleHost for Hook {
             self.outlive_interrupts();
         }
         self.tell(notice)?;
-        self.read_line().map(drop)
+        self.wait_for_answer()
     }
 }

@@ -65,28 +65,23 @@ pub(crate) fn close_open_files_on_exec() {}
 
 #[cfg(unix)]
 pub(crate) fn adopt_socket(fd: i32) -> std::io::Result<std::os::unix::net::UnixStream> {
-    use std::{
-        io,
-        os::fd::FromRawFd as _,
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use std::{io, os::fd::FromRawFd as _};
 
-    static ADOPTED: AtomicBool = AtomicBool::new(false);
+    const FIRST_AFTER_STDERR: i32 = 3;
 
-    // SAFETY: `fcntl(F_GETFD)` takes integers and no pointers. It only reads a flag, and fails with
-    // `EBADF` when the descriptor is not open.
-    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
     // SAFETY: `fcntl(F_SETFD)` takes integers and no pointers. Setting `FD_CLOEXEC` directly
-    // ensures the inherited hook socket never reaches child processes even if `/dev/fd` is absent.
+    // ensures the inherited descriptor never reaches child processes even if `/dev/fd` is absent,
+    // and fails with `EBADF` if `fd` is not open.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    if ADOPTED.swap(true, Ordering::Relaxed) {
-        return Err(io::ErrorKind::AlreadyExists.into());
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` takes integers and no pointers, and allocates a fresh,
+    // unaliased file descriptor with `FD_CLOEXEC` set.
+    let owned = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, FIRST_AFTER_STDERR) };
+    if owned == -1 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: `fd` is open, checked above. The process inherited it, so no Rust value owns it, and
-    // `ADOPTED` lets a process take a descriptor this way only once.
-    Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
+    // SAFETY: `owned` was just created by `F_DUPFD_CLOEXEC`, so no other Rust value owns it, and
+    // dropping the returned `UnixStream` closes only `owned`, never aliasing `fd`.
+    Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(owned) })
 }

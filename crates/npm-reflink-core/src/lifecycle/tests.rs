@@ -203,14 +203,7 @@ fn builds_are_saved_once_before_the_first_workspace_script() {
     let steps: Vec<_> = host
         .notices()
         .into_iter()
-        .filter(|notice| {
-            !matches!(
-                notice,
-                LifecycleNotice::Finished { .. }
-                    | LifecycleNotice::PipedRunning { .. }
-                    | LifecycleNotice::PipedExited { .. }
-            )
-        })
+        .filter(|notice| !matches!(notice, LifecycleNotice::Finished { .. }))
         .collect();
     let started = |script: usize, package: &str| LifecycleNotice::Started {
         script,

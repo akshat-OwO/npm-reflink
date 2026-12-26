@@ -2,7 +2,12 @@ use super::*;
 
 #[cfg(all(test, unix))]
 pub(super) fn run_in_pty(cmd: &Command) -> Option<Output> {
-    match spawn_in_pty(cmd, None, None)?.wait_with_output() {
+    type_in_pty(cmd, None)
+}
+
+#[cfg(unix)]
+pub(super) fn type_in_pty(cmd: &Command, typed: Option<(&Path, &str)>) -> Option<Output> {
+    match spawn_in_pty(cmd, typed, None)?.wait_with_output() {
         Ok(output) => Some(output),
         Err(err) => panic!("could not collect Python PTY helper output: {err}"),
     }
@@ -11,7 +16,7 @@ pub(super) fn run_in_pty(cmd: &Command) -> Option<Output> {
 #[cfg(unix)]
 pub(super) fn spawn_in_pty(
     cmd: &Command,
-    ctrl_c: Option<&Path>,
+    typed: Option<(&Path, &str)>,
     progress_seen: Option<&Path>,
 ) -> Option<std::process::Child> {
     let program = cmd.get_program().to_string_lossy().into_owned();
@@ -24,10 +29,10 @@ pub(super) fn spawn_in_pty(
     argv.extend(args);
 
     let py_script = r#"
-import fcntl, os, select, sys, termios
+import fcntl, os, select, signal, sys, termios, time
 
-trigger, progress_seen = sys.argv[1:3]
-argv = sys.argv[3:]
+trigger, text, progress_seen = sys.argv[1:4]
+argv = sys.argv[4:]
 fd, slave = os.openpty()
 pid = os.fork()
 if pid == 0:
@@ -42,6 +47,7 @@ if pid == 0:
 
 chunks = []
 sent = False
+deadline = time.monotonic() + 120
 
 def read_ready(timeout):
     global progress_seen
@@ -66,8 +72,10 @@ def read_ready(timeout):
 
 while True:
     if trigger != "-" and not sent and os.path.exists(trigger):
-        os.write(fd, b"\x03")
+        os.write(fd, text.encode())
         sent = True
+    if time.monotonic() > deadline:
+        os.killpg(pid, signal.SIGKILL)
     if read_ready(0.02):
         continue
     done_pid, status = os.waitpid(pid, os.WNOHANG)
@@ -86,7 +94,8 @@ sys.exit(os.waitstatus_to_exitcode(status))
     let mut py = Command::new("python3");
     py.arg("-c")
         .arg(py_script)
-        .arg(ctrl_c.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
+        .arg(typed.map_or_else(|| "-".into(), |(when, _)| when.as_os_str().to_owned()))
+        .arg(typed.map_or("", |(_, text)| text))
         .arg(progress_seen.map_or_else(|| "-".into(), |p| p.as_os_str().to_owned()))
         .args(&argv)
         .stdout(std::process::Stdio::piped())

@@ -451,10 +451,13 @@ fn npm_runs_the_scripts_when_the_native_runner_does_not_cover_the_install() {
         return;
     }
     let lab = Lab::new(
-        &[(
-            package("fine", json!({ "postinstall": "node see.js" })),
-            false,
-        )],
+        &[
+            (
+                package("fine", json!({ "postinstall": "node see.js" })),
+                false,
+            ),
+            (package("bom", json!({ "install": "node see.js" })), true),
+        ],
         json!({ "scripts": { "postinstall": "node see.js" } }),
     );
     let mut cases: Vec<FallbackCase> = vec![
@@ -483,7 +486,7 @@ fn npm_runs_the_scripts_when_the_native_runner_does_not_cover_the_install() {
             "{debug}"
         );
         assert!(!debug.contains("natively"), "{debug}");
-        assert_eq!(ended.seen.len(), 2, "{debug}");
+        assert_eq!(ended.seen.len(), 3, "{debug}");
     }
 }
 
@@ -603,8 +606,8 @@ fn no_script_starts_after_a_signal_ended_npm() {
     if skip("no_script_starts_after_a_signal_ended_npm") {
         return;
     }
-    let waits = "echo $$ > \"$GATE/pid\"; touch \"$GATE/started\"; \
-                 while [ ! -e \"$GATE/release\" ]; do sleep 0.05; done; touch \"$GATE/ended\"";
+    let waits = "touch \"$GATE/started\"; while [ ! -e \"$GATE/release\" ]; do sleep 0.05; done; \
+                 touch \"$GATE/ended\"";
     let scripts = json!({ "install": waits, "postinstall": "touch \"$GATE/late\"" });
     let lab = Lab::new(&[(package("slow", scripts), false)], json!({}));
     let gate = TempDir::new().unwrap();
@@ -619,13 +622,8 @@ fn no_script_starts_after_a_signal_ended_npm() {
         !lab.project.path().join("node_modules/slow").exists(),
         "{debug}"
     );
-    let pid = fs::read_to_string(gate.path().join("pid"))
-        .unwrap()
-        .trim()
-        .to_owned();
-    signals::wait_until_dead(&pid);
     fs::write(gate.path().join("release"), "").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert!(!gate.path().join("ended").exists(), "{debug}");
+    wait_for(&gate.path().join("ended"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!gate.path().join("late").exists(), "{debug}");
 }

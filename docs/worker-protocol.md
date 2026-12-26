@@ -185,12 +185,13 @@ What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notic
 - The command sends `ready` and waits for the hook's reply before it links bins or starts any script. The hook goes back to npm's lifecycle code only if the command ended without sending anything, so no script can ever run twice.
 - The command sends one line per event. After those marked "waits", it goes on when the hook answers with an empty line.
 - `done` or `failed` is the last line.
+- When the hook's end closes, npm is gone, so the command exits at once. No further script starts, and npm's stdout and stderr don't stay open. A script that is still running keeps running, as it does when npm itself dies.
+- Scripts run in npm's own process group, so they can read `/dev/tty`, and Ctrl-C reaches them and their children.
 
 | `event` | Meaning |
 | --- | --- |
 | `ready` (waits) | The runner accepted the job and has not mutated the tree or started a script yet. |
 | `started`, `finished`, `skipped` | A dependency script, by its index in the job's `scripts`. |
-| `piped-running`, `piped-exited` | A background (piped) script runs in its own process group `pid`, so the hook can kill its process group on interrupt or runner crash. |
 | `optional-failed` | A script of an optional package failed. The hook removes the package. |
 | `banner` (waits) | Print npm's banner of a script that inherits npm's stdio. |
 | `running`, `exited` | A foreground script runs as `pid`. The hook passes `SIGINT` and `SIGTERM` on to it, as npm does. |

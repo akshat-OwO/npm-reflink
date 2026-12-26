@@ -144,7 +144,8 @@ function dependencyScriptEnv(item, pkgDir, where, path) {
 function readScriptPackage(fs, path, pkgDir) {
   let pkg;
   try {
-    pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    const text = fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8');
+    pkg = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch {
     pkg = {};
   }

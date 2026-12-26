@@ -10,7 +10,9 @@ After a Fast-Path Install, npm was loaded only to run lifecycle scripts: `npm.lo
 - **npm reports failures.** After a failed script the hook rolls back, loads npm and hands it an error with the fields `@npmcli/promise-spawn` sets. npm prints it, writes its debug log and picks the exit code.
 - **Every script starts from one process that isn't Node.** Starting a shell from it is cheap, and it adds `.bin` links between phases itself.
 
-When several required scripts fail in the same instant, the error can name another one of them than npm's would. Which one npm names depends on the order in which Node sees the processes end.
+- **Scripts stay in npm's process group.** As with npm, they can read a password from `/dev/tty`, and Ctrl-C in a terminal reaches them and their children. When npm dies, the runner exits too, so nothing but the scripts themselves outlives npm.
+
+When several required scripts fail within a few milliseconds, the error can name another one of them than npm's would. The runner starts scripts in npm's order and reports the failure it sees first, as npm does, but it starts them about four times as fast, so they end in another order. For scripts that end at once, npm names the last one that ended before its event loop first looked, because libuv closes handles last in, first out. That depends on how long Node takes to start a process, so the runner doesn't imitate it.
 
 npm's lifecycle code still runs the scripts:
 
@@ -28,4 +30,5 @@ npm's lifecycle code still runs the scripts:
 
 - **Run them in the hook with `node:child_process`.** Rejected: the hook would need npm's modules or a second port of them, in the process whose start-up time we want to cut.
 - **A separate helper binary.** Rejected: another file to ship, verify and keep in step, and `npm-reflink` is already there.
+- **Give each script a process group of its own**, to kill it with its children. Rejected: the terminal stops a background group that reads `/dev/tty`, so a script asking for a password would hang, and Ctrl-C wouldn't reach it.
 - **Remember npm's loaded config between installs.** Not done. It would save the rest of npm's start-up, but its result depends on the whole environment, the command line, every `.npmrc` and the terminal, and it can hold credentials, which must not reach the disk.
