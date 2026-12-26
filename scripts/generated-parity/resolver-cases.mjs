@@ -142,6 +142,51 @@ const FIXED = [
       { edits: [setDependency('c', '1.0.0')], run: ['install'] },
     ],
   },
+  {
+    // The bundled package asks for funding too, but its lockfile entry comes from the tarball, not from the packument.
+    seed: `${RESOLVER_SEED}bundled-funding`,
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': { funding: 'https://example.com/b' } },
+      c: { '1.0.0': { funding: 'https://example.com/c' } },
+    },
+    files: { 'package.json': manifest({ a: '1.0.0', c: '1.0.0' }) },
+    steps: [
+      { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: withoutLockfile, run: ['install'] },
+    ],
+  },
+  {
+    // `b` is only a peer until npm finds it in the bundle of `a`, and stays without the `peer` mark.
+    seed: `${RESOLVER_SEED}bundled-peer`,
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': {} },
+      c: { '1.0.0': { peerDependencies: { b: '*' } } },
+    },
+    files: { 'package.json': manifest({ a: '1.0.0', c: '1.0.0' }) },
+    steps: [
+      { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: withoutLockfile, run: ['install'] },
+    ],
+  },
+  {
+    // npm doesn't mark every package it finds in a bundle as bundled: `b` needs `e`, but isn't in the bundle's way to it.
+    seed: `${RESOLVER_SEED}bundled-without-mark`,
+    packages: {
+      a: { '2.1.0': { dependencies: { b: '^2.1.0' }, peerDependencies: { d: '^2.1.0' }, peerDependenciesMeta: { d: { optional: true } }, bundleDependencies: ['b'], $bundled: { b: '2.1.0', e: '0.3.1' } } },
+      b: { '2.1.0': { dependencies: { z: '^1.1.0', e: '~0.3.1' } }, '3.0.0-beta.1': { peerDependencies: { l: '*', a: '^2.1.0' } } },
+      d: { '2.0.0': {}, '2.1.0': { deprecated: 'd 2.1.0 is old' } },
+      e: { '0.3.1': {} },
+      l: { '1.0.0': { peerDependencies: { d: '^2.0.0' } } },
+      z: { '1.2.3': { peerDependencies: { b: '1.1.0 || 3.0.0-beta.1' } } },
+    },
+    files: { 'package.json': manifest({ z: '>=1.2.3' }) },
+    steps: [
+      { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: withoutLockfile, run: ['install'] },
+    ],
+  },
 ];
 
 export const FIXED_SEEDS = FIXED.map(({ seed }) => seed);

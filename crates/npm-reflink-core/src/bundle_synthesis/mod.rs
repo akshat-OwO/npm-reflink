@@ -8,7 +8,7 @@ use std::{
 };
 
 use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadow};
-use missing::{downloaded_again, missing_from_bundles};
+use missing::{downloaded_again, missing_from_bundles, uncounted_copies};
 use serde_json::Value;
 
 use crate::{
@@ -24,6 +24,7 @@ pub(crate) enum Synthesis {
     Unchanged,
     Lockfile {
         raw: String,
+        uncounted: BTreeSet<String>,
         unpacked: BTreeSet<String>,
         missing_from_bundles: BTreeSet<String>,
     },
@@ -142,7 +143,7 @@ pub(crate) fn synthesize_omitted_bundles(
     let Ok(unflagged) = serde_json::to_string(&lock_json) else {
         return Synthesis::Unchanged;
     };
-    let (flags, missing) = {
+    let (flags, missing, uncounted) = {
         let Ok(augmented) = Lockfile::parse(&unflagged) else {
             return Synthesis::Unchanged;
         };
@@ -182,6 +183,7 @@ pub(crate) fn synthesize_omitted_bundles(
                 .map(|(loc, flags)| (loc.to_owned(), flags))
                 .collect::<BTreeMap<String, DepFlags>>(),
             missing.into_iter().map(str::to_owned).collect(),
+            uncounted_copies(aug_packages, &synth, plan.legacy_peer_deps),
         )
     };
 
@@ -195,6 +197,7 @@ pub(crate) fn synthesize_omitted_bundles(
     match serde_json::to_string(&lock_json) {
         Ok(raw) => Synthesis::Lockfile {
             raw,
+            uncounted,
             missing_from_bundles: missing,
             unpacked: found.into_keys().collect(),
         },
@@ -202,6 +205,15 @@ pub(crate) fn synthesize_omitted_bundles(
             "cannot serialize the lockfile for `{first_loc}`: {err}"
         )),
     }
+}
+
+pub(crate) fn without_bundle_marks(lockfile_raw: &str, locs: &BTreeSet<String>) -> Option<String> {
+    let mut lock_json: Value = serde_json::from_str(lockfile_raw).ok()?;
+    let packages = lock_json.get_mut("packages")?.as_object_mut()?;
+    for loc in locs {
+        packages.get_mut(loc)?.as_object_mut()?.remove("inBundle");
+    }
+    serde_json::to_string(&lock_json).ok()
 }
 
 pub(crate) fn bundled_lockfile(
