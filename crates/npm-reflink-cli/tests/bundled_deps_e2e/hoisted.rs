@@ -465,6 +465,7 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         assert_ok(&v_out, case);
         let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
             .args(args)
+            .env("NPM_REFLINK_RESOLVER", "0")
             .output()
             .unwrap();
         assert_ok(&h_out, case);

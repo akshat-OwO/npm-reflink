@@ -626,6 +626,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         }
         let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
             .args(&args)
+            .env("NPM_REFLINK_RESOLVER", "0")
             .output()
             .unwrap();
         assert_ok(&h_out, &case);

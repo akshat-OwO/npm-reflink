@@ -128,6 +128,7 @@ Everything else goes to Arborist, before anything in the project changes:
 - A project npm itself would never finish resolving, because its peers make npm repeat the same steps forever. The resolver stops when its whole state is one it was in before.
 - A dependency that isn't a registry range, version or tag, or an `npm:` alias of one: `file:`, `git:`, a URL.
 - A project where two packages have names that differ only in case.
+- A tree in which npm would link a package to one of its own dependents, because the two need each other in several versions.
 - A lockfile that isn't version 3, or has links or tarballs outside the configured registry.
 - A packument with a publish time npm can't read, because npm then treats that version as unavailable.
 - A range no cached version matches, or a package without a SHA-512 `integrity`.
