@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use npm_reflink_testing::TempDir;
 use serde_json::json;
@@ -15,6 +19,7 @@ use crate::{
 
 mod bundles;
 mod names;
+mod overridden_peers;
 mod peers;
 
 type Installed<'a> = &'a [(&'a str, &'a str)];
@@ -121,9 +126,19 @@ impl NpmCache {
     }
 
     fn resolve(&self, root: &Value, lockfile: Option<&str>) -> Result<String, LeftToArborist> {
+        self.resolve_fully(root, lockfile)
+            .map(|resolved| resolved.lockfile)
+    }
+
+    fn resolve_fully(
+        &self,
+        root: &Value,
+        lockfile: Option<&str>,
+    ) -> Result<Resolved, LeftToArborist> {
         resolve_lockfile(
             Project {
                 name: "project",
+                path: Path::new("/project"),
                 root_entry: root.as_object().unwrap().clone(),
                 root_names: serde_json::from_str(&root.to_string()).unwrap(),
                 peers: self.peers,
@@ -138,7 +153,6 @@ impl NpmCache {
             },
             &mut TestRegistry,
         )
-        .map(|resolved| resolved.lockfile)
     }
 }
 

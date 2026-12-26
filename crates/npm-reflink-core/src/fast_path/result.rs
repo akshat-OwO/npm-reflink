@@ -170,6 +170,8 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overridden_peers: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_warnings: Vec<crate::eligibility::ConfigWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
@@ -291,6 +293,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
+            overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
@@ -355,6 +358,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
+            overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
@@ -413,6 +417,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: FundingCount::default(),
             engine_warnings: Vec::new(),
+            overridden_peers: Vec::new(),
             config_warnings: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),

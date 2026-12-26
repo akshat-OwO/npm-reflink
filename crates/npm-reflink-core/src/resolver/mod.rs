@@ -1,5 +1,6 @@
 mod can_place;
 mod dependencies;
+mod explain;
 mod flags;
 mod fresh;
 mod package;
@@ -18,6 +19,7 @@ mod wanted;
 use std::{collections::BTreeSet, io, path::Path, thread};
 
 pub(crate) use dependencies::{DeclaredNames, PeerRules};
+use explain::Explanations;
 use package::root_dependencies;
 use peer_sets::{PeerSetLoader, PeerSets};
 use place::{Placed, Placer};
@@ -67,6 +69,7 @@ pub(crate) trait RegistryRules {
 
 pub(crate) struct Project<'a> {
     pub(crate) name: &'a str,
+    pub(crate) path: &'a Path,
     pub(crate) root_entry: Map<String, Value>,
     pub(crate) root_names: DeclaredNames,
     pub(crate) peers: PeerRules,
@@ -78,6 +81,8 @@ pub(crate) struct Resolved {
     pub(crate) lockfile: String,
     pub(crate) extraneous: ExtraneousFlags,
     pub(crate) open_edges: OpenEdges,
+    pub(crate) overridden_peers: Vec<Value>,
+    pub(crate) locations_in_npms_order: Vec<String>,
 }
 
 pub(crate) struct Caches<'a> {
@@ -105,10 +110,16 @@ pub(crate) fn resolve_lockfile(
         .installed()
         .filter_map(|id| Some(tree.node(id).package.as_ref()?.name.to_string()));
     let ahead = ReadAhead::new(caches, project.peers, installed.collect());
+    let mut explanations = Explanations::new(project.path, &project.root_entry);
     thread::scope(|scope| {
         let mut start = || ahead.start(scope);
         let mut registry = CachedRegistry::new(&ahead, &mut start, rules, project.peers);
-        let built = build(&mut tree, &mut registry, project.peers.are_strict);
+        let built = build(
+            &mut tree,
+            &mut registry,
+            &mut explanations,
+            project.peers.are_strict,
+        );
         ahead.stop();
         built
     })?;
@@ -123,17 +134,18 @@ pub(crate) fn resolve_lockfile(
             what: "a parent whose new version bundles it",
         });
     }
-    saved::write(&tree, project)
+    saved::write(&tree, project, explanations.of_overridden_peers)
 }
 
 fn build(
     tree: &mut Tree,
     registry: &mut CachedRegistry<'_>,
+    explanations: &mut Explanations,
     is_strict: bool,
 ) -> Result<(), LeftToArborist> {
     let mut queue = BuildQueue::default();
     for id in reachable(tree) {
-        if tree.edges_out(id).any(|edge| tree.is_to_be_resolved(&edge)) {
+        if tree.edges_out(id).any(|edge| !edge.is_met()) {
             queue.push(tree, id);
         }
     }
@@ -166,7 +178,7 @@ fn build(
         let name_of = |edge: EdgeId| &*tree.edge_at(edge).dependency.name;
         found.sort_by(|&(a, _), &(b, _)| en_locale_cmp(name_of(a), name_of(b)));
         for (edge, dep) in found {
-            let placed = Placer::new(tree, is_strict).place(edge, dep)?;
+            let placed = Placer::new(tree, explanations, is_strict).place(edge, dep)?;
             for id in to_visit_again(tree, &placed) {
                 seen.remove(&id);
                 queue.push(tree, id);
@@ -175,6 +187,7 @@ fn build(
                 queue.push(tree, node);
             }
         }
+        tree.forget_detached();
     }
     Ok(())
 }
@@ -184,7 +197,7 @@ fn to_visit_again(tree: &Tree, placed: &Placed) -> BTreeSet<NodeId> {
     for &(node, brought_by) in &placed.nodes {
         let broken = tree
             .edges_into(node)
-            .filter(|edge| edge.id != brought_by && !edge.is_valid());
+            .filter(|edge| edge.id != brought_by && !edge.is_valid() && !edge.is_overridden);
         again.extend(broken.map(|edge| edge.from()));
     }
     again

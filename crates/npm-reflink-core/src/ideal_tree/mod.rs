@@ -234,6 +234,7 @@ pub(crate) fn first_problem_edge(
             &visited,
             overridden,
             unchecked_specs,
+            left_open,
             &mut reached,
         )
     {
@@ -368,6 +369,7 @@ fn first_invalid_dependency(
     checked: &BTreeSet<&str>,
     overridden: &crate::overrides::OverriddenEdges,
     unchecked_specs: UncheckedSpecs,
+    left_open: LeftOpen<'_>,
     reached: &mut Option<Vec<bool>>,
 ) -> Option<ProblemEdge> {
     let entries: Vec<&LockfilePackage<'_>> = packages.values().collect();
@@ -387,7 +389,7 @@ fn first_invalid_dependency(
                 && verdict.unwrap_or(
                     unchecked_specs == UncheckedSpecs::ConfirmedByNpm || target.resolved.is_some(),
                 );
-            if in_range {
+            if in_range || left_open.contains(location, edge.name) {
                 continue;
             }
             let (Some(Problem { detail, unchecked }), _) = edge_problem(

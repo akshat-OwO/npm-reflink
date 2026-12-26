@@ -86,7 +86,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         &opts.integrity_dirs(),
         skipped.as_ref(),
         &unpacked,
-        plan.resolved_here.as_ref(),
+        plan.resolved_here
+            .as_ref()
+            .map(|resolved| &resolved.extraneous),
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {

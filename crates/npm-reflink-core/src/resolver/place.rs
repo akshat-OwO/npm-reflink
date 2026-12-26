@@ -3,8 +3,9 @@ use std::cmp::Ordering;
 use super::{
     LeftToArborist,
     can_place::{Placement, Wish, peer_entry_sets},
-    peers_fit::{SettledPeers, can_place},
-    tree::{EdgeId, NodeId, NodeSet, ROOT, Tree},
+    explain::{Cause, Explanations, Overridden},
+    peers_fit::{SettledPeers, can_place, first_peer_in_the_way},
+    tree::{EdgeId, NodeId, NodeSet, Tree},
 };
 use crate::hidden_lockfile::en_locale_cmp;
 
@@ -16,9 +17,17 @@ pub(super) struct Placed {
 
 pub(super) struct Placer<'p> {
     tree: &'p mut Tree,
+    explanations: &'p mut Explanations,
     is_strict: bool,
     placed: Placed,
     settled: SettledPeers,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Chosen {
+    target: NodeId,
+    placement: Placement,
+    last_alone: NodeId,
 }
 
 struct WithPeers {
@@ -29,9 +38,14 @@ struct WithPeers {
 }
 
 impl<'p> Placer<'p> {
-    pub(super) fn new(tree: &'p mut Tree, is_strict: bool) -> Self {
+    pub(super) fn new(
+        tree: &'p mut Tree,
+        explanations: &'p mut Explanations,
+        is_strict: bool,
+    ) -> Self {
         Self {
             tree,
+            explanations,
             is_strict,
             placed: Placed::default(),
             settled: SettledPeers::default(),
@@ -43,7 +57,7 @@ impl<'p> Placer<'p> {
         let first = Wish::new(self.tree, edge, dep);
         let mut path: Vec<WithPeers> = self.place_one(first)?.into_iter().collect();
         while let Some(last) = path.last_mut() {
-            let Some((edge, dep)) = self.next_peer(last)? else {
+            let Some((edge, dep)) = self.next_peer(last) else {
                 path.pop();
                 continue;
             };
@@ -69,33 +83,48 @@ impl<'p> Placer<'p> {
         let Some(new_set) = self.tree.node(wish.dep).parent else {
             return Err(self.conflict(wish));
         };
-        let (target, placement) = self.target_for(wish)?;
+        let current = edge.to;
+        let Some(chosen) = self.target_for(wish)? else {
+            let cause = match self.is_brought(wish) {
+                true => cause_of_a_brought_peer(wish, current),
+                false => Cause::Itself {
+                    edge: wish.edge,
+                    dep: wish.dep,
+                    current,
+                },
+            };
+            self.override_peer(wish, wish.edge, cause);
+            return Ok(None);
+        };
+        let Chosen {
+            target, placement, ..
+        } = chosen;
         if placement == Placement::Keep {
             if is_peer && !self.tree.edge_at(wish.edge).is_valid() {
-                return Err(self.conflict(wish));
+                let cause = self.cause(wish, current, &chosen);
+                self.override_peer(wish, wish.edge, cause);
             }
             prune_duplicates(self.tree, target);
-            return Ok(None);
-        }
-        if !self.tree.is_attached(target) {
             return Ok(None);
         }
         if self
             .tree
             .ancestry(target)
-            .any(|above| self.tree.is_same_package(above, wish.dep))
+            .any(|above| !self.tree.is_top(above) && self.tree.is_same_package(above, wish.dep))
         {
             return Err(LeftToArborist::LinkedCycle {
                 name: self.name_of(wish),
             });
         }
-        let Some(placed) = self.put(wish, target)? else {
+        let is_overridden = is_peer && !self.tree.satisfies(wish.dep, self.tree.edge_at(wish.edge));
+        let cause = is_overridden.then(|| self.cause(wish, current, &chosen));
+        let Some(placed) = self.put(wish, current, &chosen)? else {
             return Err(self.conflict(wish));
         };
-        let edge = self.tree.edge_at(wish.edge);
-        if is_peer && !self.tree.satisfies(placed, edge) {
-            return Err(self.conflict(wish));
+        if let Some(cause) = cause {
+            self.override_peer(wish, wish.edge, cause);
         }
+        let edge = self.tree.edge_at(wish.edge);
         if edge.is_valid()
             && let Some(to) = edge.to
             && to != placed
@@ -112,7 +141,7 @@ impl<'p> Placer<'p> {
         }))
     }
 
-    fn target_for(&mut self, wish: &Wish) -> Result<(NodeId, Placement), LeftToArborist> {
+    fn target_for(&mut self, wish: &Wish) -> Result<Option<Chosen>, LeftToArborist> {
         let tree = &*self.tree;
         let name = &*tree.edge_at(wish.edge).dependency.name;
         let mut with_peers = None;
@@ -130,19 +159,48 @@ impl<'p> Placer<'p> {
             }
             with_peers = Some((target, checked));
         }
-        let may_conflict = || !self.is_strict && !self.is_from_the_project(wish.entry);
-        let (target, checked) = with_peers
-            .or_else(|| alone.filter(|_| may_conflict()))
-            .ok_or_else(|| self.conflict(wish))?;
+        if with_peers.is_none() && (self.is_strict || self.is_from_the_project(wish.entry)) {
+            return Err(self.conflict(wish));
+        }
+        let Some((target, checked)) = with_peers.or(alone) else {
+            return Ok(None);
+        };
         let placement = match checked.with_peers {
             Placement::Conflict => checked.alone,
             placement => placement,
         };
-        Ok((target, placement))
+        Ok(Some(Chosen {
+            target,
+            placement,
+            last_alone: alone.map_or(target, |(target, _)| target),
+        }))
+    }
+
+    fn is_brought(&self, wish: &Wish) -> bool {
+        wish.edge != wish.entry
+    }
+
+    fn cause(&self, wish: &Wish, current: Option<NodeId>, chosen: &Chosen) -> Cause {
+        if self.is_brought(wish) {
+            return cause_of_a_brought_peer(wish, current);
+        }
+        Cause::ItsPeer(first_peer_in_the_way(self.tree, wish, chosen.last_alone))
+    }
+
+    fn override_peer(&mut self, wish: &Wish, edge: EdgeId, by: Cause) {
+        self.tree.override_peer(edge);
+        let overridden = Overridden {
+            edge,
+            dep: wish.dep,
+            is_mine: self.is_from_the_project(wish.entry),
+            is_strict: self.is_strict,
+            by,
+        };
+        self.explanations.add(self.tree, &overridden);
     }
 
     fn is_from_the_project(&self, entry: EdgeId) -> bool {
-        if entry.from == ROOT {
+        if self.tree.is_top(entry.from) {
             return true;
         }
         let tree = &*self.tree;
@@ -150,14 +208,20 @@ impl<'p> Placer<'p> {
             return false;
         }
         tree.edges_into(entry.from)
-            .any(|edge| !edge.is_peer() && edge.from() == ROOT)
+            .any(|edge| !edge.is_peer() && tree.is_top(edge.from()))
             || tree.edges_into(entry.from).any(|edge| edge.is_peer())
                 && peer_entry_sets(tree, entry.from)
                     .iter()
-                    .any(|set| set.entry.from == ROOT)
+                    .any(|set| tree.is_top(set.entry.from))
     }
 
-    fn put(&mut self, wish: &Wish, target: NodeId) -> Result<Option<NodeId>, LeftToArborist> {
+    fn put(
+        &mut self,
+        wish: &Wish,
+        current: Option<NodeId>,
+        chosen: &Chosen,
+    ) -> Result<Option<NodeId>, LeftToArborist> {
+        let target = chosen.target;
         let name = self.tree.node(wish.dep).name.clone();
         let Some(package) = self.tree.node(wish.dep).package.clone() else {
             return Ok(None);
@@ -171,7 +235,7 @@ impl<'p> Placer<'p> {
                 what: "bundled packages npm would load again",
             });
         }
-        let tree = &mut *self.tree;
+        let tree = &*self.tree;
         let mut dropped: Vec<NodeId> = Vec::new();
         for edge in tree.edges_out(old) {
             if let Some(to) = edge.to
@@ -181,23 +245,30 @@ impl<'p> Placer<'p> {
             }
         }
         let mut lost_sets = NodeSet::new();
-        for edge in tree.edges_into(old) {
+        let edges_in = tree.edges_into_as_linked(old);
+        let edges_in: Vec<EdgeId> = edges_in.into_iter().map(|edge| edge.id).collect();
+        for id in edges_in {
+            let tree = &*self.tree;
+            let edge = tree.edge_at(id);
             if !edge.is_peer()
+                || edge.is_overridden
                 || tree.node(edge.from()).parent != Some(target)
                 || tree.satisfies(wish.dep, edge)
             {
                 continue;
             }
-            for set in peer_entry_sets(tree, edge.from()) {
-                if set.entry.from == ROOT {
-                    return Err(LeftToArborist::PeerConflict {
-                        name: name.to_string(),
-                    });
+            for set in peer_entry_sets(tree, id.from) {
+                if self.tree.is_top(set.entry.from) {
+                    let cause = self.cause(wish, current, chosen);
+                    self.override_peer(wish, id, cause);
+                    continue;
                 }
-                lost_sets
-                    .extend(tree.dep_set([set.entry_node], |edge| edge.to != Some(set.entry_node)));
+                lost_sets.extend(self.tree.dep_set([set.entry_node], |edge| {
+                    edge.to != Some(set.entry_node) && !edge.is_overridden
+                }));
             }
         }
+        let tree = &mut *self.tree;
         let Some(placed) = tree.replace(old, package) else {
             return Ok(None);
         };
@@ -213,7 +284,7 @@ impl<'p> Placer<'p> {
     fn prune_what_it_replaces(&mut self, target: NodeId, placed: NodeId) {
         let name = self.tree.node(placed).name.clone();
         for node in self.tree.listed_as(&name) {
-            if !self.tree.is_attached(node) || !self.tree.is_within(node, target) {
+            if !self.tree.is_within(node, target) {
                 continue;
             }
             if !prune_duplicate(self.tree, node) {
@@ -224,30 +295,24 @@ impl<'p> Placer<'p> {
         }
     }
 
-    fn next_peer(
-        &self,
-        with_peers: &mut WithPeers,
-    ) -> Result<Option<(EdgeId, NodeId)>, LeftToArborist> {
+    fn next_peer(&self, with_peers: &mut WithPeers) -> Option<(EdgeId, NodeId)> {
         let WithPeers {
-            wish,
             placed,
             new_set,
             next_edge,
+            ..
         } = with_peers;
         for edge in self.tree.edges_out(*placed).skip(*next_edge) {
             *next_edge += 1;
-            if edge.is_valid() || !edge.is_peer() {
+            if edge.is_valid() || !edge.is_peer() || edge.is_overridden {
                 continue;
-            }
-            if !self.tree.is_attached(*placed) {
-                return Err(self.conflict(wish));
             }
             let peer = self.tree.child(*new_set, &edge.dependency.name);
             if let Some(dep) = peer.filter(|&peer| self.tree.satisfies(peer, edge)) {
-                return Ok(Some((edge.id, dep)));
+                return Some((edge.id, dep));
             }
         }
-        Ok(None)
+        None
     }
 
     fn name_of(&self, wish: &Wish) -> String {
@@ -258,6 +323,13 @@ impl<'p> Placer<'p> {
         LeftToArborist::PeerConflict {
             name: self.name_of(wish),
         }
+    }
+}
+
+fn cause_of_a_brought_peer(wish: &Wish, current: Option<NodeId>) -> Cause {
+    Cause::PeerOfPlaced {
+        edge: wish.edge,
+        current,
     }
 }
 
@@ -279,9 +351,7 @@ fn drop_unneeded(tree: &mut Tree, placed: NodeId, dropped: Vec<NodeId>) {
         .filter_map(|edge| edge.to)
         .collect();
     for dep in dropped {
-        if tree.is_attached(dep) {
-            unwanted.extend(tree.dep_set([dep], |edge| edge.to != Some(dep) && edge.is_valid()));
-        }
+        unwanted.extend(tree.dep_set([dep], |edge| edge.to != Some(dep) && edge.is_valid()));
     }
     let unneeded = tree.dep_set(unwanted, |edge| {
         edge.from() != placed && edge.to != Some(placed) && edge.is_valid()
@@ -294,7 +364,7 @@ fn drop_unneeded(tree: &mut Tree, placed: NodeId, dropped: Vec<NodeId>) {
 fn prune_duplicates(tree: &mut Tree, top: NodeId) {
     let mut to_check = vec![top];
     while let Some(node) = to_check.pop() {
-        if !tree.is_attached(node) || prune_duplicate(tree, node) {
+        if prune_duplicate(tree, node) {
             continue;
         }
         let mut children = tree.children_as_listed(node);
@@ -304,7 +374,7 @@ fn prune_duplicates(tree: &mut Tree, top: NodeId) {
 }
 
 fn prune_duplicate(tree: &mut Tree, node: NodeId) -> bool {
-    if !tree.is_attached(node) || !is_duplicate(tree, node) {
+    if !is_duplicate(tree, node) {
         return false;
     }
     for dep in tree.dep_set([node], |edge| edge.to != Some(node) && edge.is_valid()) {

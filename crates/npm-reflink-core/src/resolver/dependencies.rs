@@ -45,6 +45,10 @@ impl Dependency {
         self.wanted.accepts(&package.version)
             && (package.resolved().is_some() || !matches!(self.wanted, Wanted::Tag(_)))
     }
+
+    pub(super) fn is_by_tag_or_alias(&self) -> bool {
+        matches!(self.wanted, Wanted::Tag(_)) || self.spec.starts_with("npm:")
+    }
 }
 
 #[derive(Debug, Default)]

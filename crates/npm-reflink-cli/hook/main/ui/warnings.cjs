@@ -102,9 +102,11 @@ function writeInterrupted(startedAt, state, { color = true, silent = false } = {
 }
 
 function warnPrefix(title, paint) {
-  return paint
-    ? ['\x1b[1mnpm\x1b[22m', '\x1b[33mwarn\x1b[39m', `\x1b[94m${title}\x1b[39m`]
-    : ['npm', 'warn', title];
+  const level = paint ? ['\x1b[1mnpm\x1b[22m', '\x1b[33mwarn\x1b[39m'] : ['npm', 'warn'];
+  if (title === null) {
+    return level;
+  }
+  return [...level, paint ? `\x1b[94m${title}\x1b[39m` : title];
 }
 
 function prefixLines(prefix, text) {

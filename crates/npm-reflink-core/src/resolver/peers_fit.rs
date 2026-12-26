@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use super::{
     can_place::{Checked, Placement, Wish, check},
+    explain::PeerInTheWay,
     tree::{EdgeId, NodeId, NodeSet, Tree},
 };
 
@@ -33,8 +34,49 @@ pub(super) fn can_place(
         tree,
         wish,
         target,
-        peers_fit_on_each_path(tree, start, settled),
+        peers_fit_on_each_path(tree, start, settled, NodeSet::new()),
     )
+}
+
+pub(super) fn first_peer_in_the_way(
+    tree: &Tree,
+    wish: &Wish,
+    target: NodeId,
+) -> Option<PeerInTheWay> {
+    let start = Step {
+        wish: *wish,
+        target,
+    };
+    if !start.check(tree, true).depends_on_peers {
+        return None;
+    }
+    let mut checked = vec![(start, None)];
+    let mut at = 0;
+    while let Some(&(step, _)) = checked.get(at) {
+        let mut path = NodeSet::new();
+        let mut above = Some(at);
+        while let Some((step, by)) = above.map(|above| checked[above]) {
+            path.insert(step.wish.dep);
+            above = by;
+        }
+        for (edge, dep) in peers_of(tree, step.wish.dep) {
+            if path.contains(&dep) {
+                continue;
+            }
+            let next = step.to_peer(tree, (edge, dep));
+            if next.check(tree, true).depends_on_peers {
+                checked.push((next, Some(at)));
+            }
+            let current = tree.child(next.target, &tree.edge_at(edge).dependency.name);
+            if let Some(current) = current
+                && next.is_in_conflict(tree, &path)
+            {
+                return Some(PeerInTheWay { current, edge, dep });
+            }
+        }
+        at += 1;
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +96,16 @@ impl Step {
 
     fn check(&self, tree: &Tree, do_peers_fit: bool) -> Checked {
         check(tree, &self.wish, self.target, do_peers_fit)
+    }
+
+    fn is_in_conflict(&self, tree: &Tree, path: &NodeSet) -> bool {
+        let checked = self.check(tree, true);
+        if checked.with_peers == Placement::Conflict {
+            return true;
+        }
+        checked.depends_on_peers
+            && !peers_fit_on_each_path(tree, *self, &SettledPeers::default(), path.clone())
+            && self.check(tree, false).with_peers == Placement::Conflict
     }
 
     fn stays_true_while_packages_are_added(&self, tree: &Tree) -> bool {
@@ -131,8 +183,13 @@ struct OnPath {
     next_peer: usize,
 }
 
-fn peers_fit_on_each_path(tree: &Tree, start: Step, settled: &SettledPeers) -> bool {
-    let mut deps_on_path = NodeSet::from([start.wish.dep]);
+fn peers_fit_on_each_path(
+    tree: &Tree,
+    start: Step,
+    settled: &SettledPeers,
+    mut deps_on_path: NodeSet,
+) -> bool {
+    deps_on_path.insert(start.wish.dep);
     let mut above: Vec<OnPath> = Vec::new();
     let mut at = OnPath {
         step: start,

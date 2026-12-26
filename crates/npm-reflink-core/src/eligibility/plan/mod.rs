@@ -1,4 +1,7 @@
+use std::cmp::Ordering;
+
 use super::*;
+use crate::hidden_lockfile::en_locale_cmp;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
@@ -57,6 +60,13 @@ pub struct LeftOutPackage {
     pub integrity: Option<String>,
     pub resolved: Option<String>,
     pub bins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedHere {
+    pub(crate) extraneous: ExtraneousFlags,
+    pub(crate) overridden_peers: Vec<serde_json::Value>,
+    pub(crate) locations_in_npms_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,7 +144,7 @@ pub struct Plan {
     #[serde(skip)]
     pub noop_lockfile_save: Option<Box<LockfileSave>>,
     #[serde(skip)]
-    pub(crate) resolved_here: Option<ExtraneousFlags>,
+    pub(crate) resolved_here: Option<Box<ResolvedHere>>,
     #[serde(skip)]
     pub has_unnormalized_bins: bool,
     #[serde(skip)]
@@ -415,6 +425,22 @@ impl Plan {
 
     pub(crate) fn is_resolved_here(&self) -> bool {
         self.resolved_here.is_some()
+    }
+
+    pub(crate) fn overridden_peers(&self) -> Vec<serde_json::Value> {
+        let resolved = self.resolved_here.as_ref();
+        resolved.map_or_else(Vec::new, |resolved| resolved.overridden_peers.clone())
+    }
+
+    pub(crate) fn compare_as_npm_lists(&self, a: &str, b: &str) -> Ordering {
+        let place = |loc: &str| {
+            let listed = &self.resolved_here.as_ref()?.locations_in_npms_order;
+            listed.iter().position(|listed| listed == loc)
+        };
+        place(a)
+            .cmp(&place(b))
+            .then_with(|| node_modules_depth(a).cmp(&node_modules_depth(b)))
+            .then_with(|| en_locale_cmp(a, b))
     }
 
     pub fn is_linked(&self) -> bool {

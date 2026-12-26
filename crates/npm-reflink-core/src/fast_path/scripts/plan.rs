@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     bin_links::plan_bin_links,
-    eligibility::{Plan, PlannedNodeKind, node_modules_depth},
+    eligibility::{Plan, PlannedNodeKind},
     fast_path::{
         BUNDLED_MISMATCH_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         bundled::verify::verify_bundled_store_entries,
@@ -19,7 +19,7 @@ use crate::{
             script_package_for_node,
         },
     },
-    hidden_lockfile::{en_locale_cmp, join_posix},
+    hidden_lockfile::join_posix,
     policy::{Decision, Policy, ScriptPackage, SkipReason},
     store::{Integrity, Store, StoreEntry},
 };
@@ -255,11 +255,7 @@ pub(crate) fn resolve_plan_scripts(
     let (scripts, script_plan, slots) =
         assemble_rebuild_ordered_scripts(plan, &mut dep_runs, &mut link_runs, &planned_bins);
     let bin_phases = fresh_bin_phases(plan, &dep_runs, &link_runs, slots, &planned_bins);
-    unreviewed_scripts.sort_by(|a, b| {
-        node_modules_depth(&a.location)
-            .cmp(&node_modules_depth(&b.location))
-            .then_with(|| en_locale_cmp(&a.location, &b.location))
-    });
+    unreviewed_scripts.sort_by(|a, b| plan.compare_as_npm_lists(&a.location, &b.location));
 
     Ok(ScriptPlanOutcome::Ready(ResolvedPlanScripts {
         scripts,

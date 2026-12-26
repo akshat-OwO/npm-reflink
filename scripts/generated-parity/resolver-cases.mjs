@@ -187,6 +187,24 @@ const FIXED = [
       { edits: withoutLockfile, run: ['install'] },
     ],
   },
+  {
+    // npm lists the packages with unreviewed scripts in the order it placed them, and explains two peers it overrides.
+    seed: `${RESOLVER_SEED}overridden-peers`,
+    packages: {
+      a: { '1.0.0': { scripts: { install: 'node index.js' } } },
+      host: { '1.0.0': {}, '2.0.0': {} },
+      mixed: { '1.0.0': { dependencies: { a: '1.0.0', host: '^2.0.0', p: '1.0.0', q: '1.0.0' } } },
+      p: { '1.0.0': { peerDependencies: { host: '^1.0.0' } } },
+      q: { '1.0.0': { peerDependencies: { host: '1.0.0' } } },
+      z: { '1.0.0': { scripts: { install: 'node index.js' } } },
+    },
+    files: { 'package.json': manifest({ host: '^2.0.0', mixed: '1.0.0', z: '1.0.0' }) },
+    steps: [
+      { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: withoutLockfile, run: ['install'] },
+      { edits: [removeDependency('z')], run: ['install'] },
+    ],
+  },
 ];
 
 export const FIXED_SEEDS = FIXED.map(({ seed }) => seed);

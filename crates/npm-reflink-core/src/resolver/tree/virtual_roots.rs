@@ -28,6 +28,9 @@ impl Tree {
         if !self.nodes[id].attached {
             self.nodes[id].attached = true;
             self.nodes[id].parent = Some(virtual_root);
+            for wanting in self.nodes[virtual_root].wanting_children.values_mut() {
+                wanting.retain(|&child| child != id);
+            }
             self.put_in_virtual_root(virtual_root, id);
         }
     }
@@ -46,20 +49,20 @@ impl Tree {
             let wanting = wanting.entry(Rc::clone(&dependency.name)).or_default();
             wanting.push(id);
         }
-        self.resolve_edges(id);
-        self.resolve_edge(virtual_root, &name);
+        self.reload_edge(virtual_root, &name);
         let mut wanting = self.nodes[virtual_root]
             .wanting_children
             .remove(&name)
             .unwrap_or_default();
         wanting.retain(|&child| self.nodes[child].parent == Some(virtual_root));
         for &child in &wanting {
-            self.resolve_edge(child, &name);
+            self.reload_edge(child, &name);
         }
         if !wanting.is_empty() {
             self.nodes[virtual_root]
                 .wanting_children
                 .insert(name, wanting);
         }
+        self.reload_missing(id);
     }
 }

@@ -112,6 +112,13 @@ impl Package {
         self.name == other.name && self.version == other.version
     }
 
+    pub(super) fn version_text(&self) -> &str {
+        self.entry
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
     pub(super) fn resolved(&self) -> Option<&str> {
         self.entry.get("resolved").and_then(Value::as_str)
     }

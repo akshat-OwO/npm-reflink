@@ -1,4 +1,7 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde_json::{Map, Value};
 
@@ -157,9 +160,12 @@ pub(crate) fn evaluate_resolving_here(
         lockfile: resolved,
         extraneous,
         open_edges,
+        overridden_peers,
+        locations_in_npms_order,
     } = resolve_lockfile(
         Project {
             name: &folder,
+            path: cwd,
             root_entry,
             root_names,
             peers,
@@ -178,9 +184,16 @@ pub(crate) fn evaluate_resolving_here(
         },
     )?;
 
+    if !overridden_peers.is_empty() && !runtime.explains_overridden_peers_as_known() {
+        return Err(left("npm explains overridden peers in another way"));
+    }
     let mut lockfile =
         Lockfile::parse(&resolved).map_err(|_| left("the result can't be parsed"))?;
     extraneous.restore(&mut lockfile);
+    lockfile.package_order = locations_in_npms_order
+        .iter()
+        .map(|loc| Cow::Borrowed(loc.as_str()))
+        .collect();
     crate::manifest_extensions::check_manifest_extensions(
         cwd, runtime, &config, &lockfile, &manifests,
     )
@@ -216,9 +229,6 @@ pub(crate) fn evaluate_resolving_here(
     if !loads_bundles && saves.iter().any(|save| save.is_some()) {
         return Err(left("npm would save the resolved lockfile differently"));
     }
-    if !plan.engine_warnings.is_empty() {
-        return Err(left("npm warns about engines while it resolves"));
-    }
     if existing_lockfile != Some(resolved.as_str()) {
         let contents = if loads_bundles {
             String::new()
@@ -229,7 +239,11 @@ pub(crate) fn evaluate_resolving_here(
         plan.lockfile_save = Some(save.clone());
         plan.noop_lockfile_save = Some(save);
     }
-    plan.resolved_here = Some(extraneous);
+    plan.resolved_here = Some(Box::new(ResolvedHere {
+        extraneous,
+        overridden_peers,
+        locations_in_npms_order,
+    }));
     let argv = cli.normalized.take().unwrap_or_else(|| args.args.clone());
     Ok(EvaluatedDir {
         decision: Eligibility::Eligible(Box::new(plan)),

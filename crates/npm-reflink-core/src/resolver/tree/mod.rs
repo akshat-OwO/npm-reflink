@@ -1,4 +1,6 @@
 mod bundles;
+mod edges;
+mod moving;
 mod names;
 mod replacing;
 mod virtual_roots;
@@ -8,10 +10,10 @@ use std::{
     rc::Rc,
 };
 
-use super::{
-    dependencies::{Dependencies, Dependency, EdgeKind},
-    package::Package,
-};
+use edges::Link;
+pub(super) use edges::{Edge, EdgeId};
+
+use super::{dependencies::Dependencies, package::Package};
 use crate::npm_semver::Version;
 
 pub(super) type NodeId = usize;
@@ -19,54 +21,6 @@ pub(super) type NodeId = usize;
 pub(super) type NodeSet = BTreeSet<NodeId>;
 
 pub(super) const ROOT: NodeId = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct EdgeId {
-    pub(super) from: NodeId,
-    pub(super) position: usize,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Link {
-    to: Option<NodeId>,
-    fits: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Edge<'t> {
-    pub(super) id: EdgeId,
-    pub(super) dependency: &'t Dependency,
-    pub(super) to: Option<NodeId>,
-    fits: bool,
-}
-
-impl Edge<'_> {
-    pub(super) fn from(&self) -> NodeId {
-        self.id.from
-    }
-
-    pub(super) fn is_peer(&self) -> bool {
-        self.dependency.kind.is_peer()
-    }
-
-    pub(super) fn is_valid(&self) -> bool {
-        match self.to {
-            Some(_) => self.fits,
-            None => self.dependency.kind.is_optional(),
-        }
-    }
-
-    pub(super) fn is_met(&self) -> bool {
-        self.to.is_some() && self.fits
-    }
-
-    pub(super) fn is_problem(&self) -> bool {
-        match self.to {
-            Some(_) => !self.fits,
-            None => self.dependency.kind != EdgeKind::PeerOptional,
-        }
-    }
-}
 
 #[derive(Debug)]
 pub(super) struct Node {
@@ -92,7 +46,9 @@ pub(super) struct Tree {
     wanting: BTreeMap<Rc<str>, NodeSet>,
     listings: u64,
     installed: usize,
+    apart: Vec<NodeId>,
     moves: u64,
+    reloads: u64,
     has_bundles: bool,
 }
 
@@ -104,7 +60,9 @@ impl Tree {
             wanting: BTreeMap::new(),
             listings: 0,
             installed: 0,
+            apart: Vec::new(),
             moves: 0,
+            reloads: 0,
             has_bundles: false,
         };
         tree.push_top(Rc::new(dependencies), None);
@@ -159,31 +117,6 @@ impl Tree {
         self.ancestry(from).find_map(|id| self.child(id, name))
     }
 
-    pub(super) fn edge_at(&self, id: EdgeId) -> Edge<'_> {
-        let node = &self.nodes[id.from];
-        let Link { to, fits } = node.links[id.position];
-        Edge {
-            id,
-            dependency: node.dependencies.at(id.position),
-            to,
-            fits,
-        }
-    }
-
-    pub(super) fn edge(&self, from: NodeId, name: &str) -> Option<Edge<'_>> {
-        let position = self.nodes[from].dependencies.position(name)?;
-        Some(self.edge_at(EdgeId { from, position }))
-    }
-
-    pub(super) fn edges_out(&self, from: NodeId) -> impl Iterator<Item = Edge<'_>> {
-        (0..self.nodes[from].links.len())
-            .map(move |position| self.edge_at(EdgeId { from, position }))
-    }
-
-    pub(super) fn edges_into(&self, to: NodeId) -> impl Iterator<Item = Edge<'_>> {
-        self.nodes[to].edges_in.iter().map(|&id| self.edge_at(id))
-    }
-
     pub(super) fn is_unneeded(&self, id: NodeId) -> bool {
         self.nodes[id].edges_in.is_empty()
     }
@@ -229,44 +162,9 @@ impl Tree {
         self.list(id);
         self.want(id);
         self.nodes[parent].children.insert(Rc::clone(name), id);
-        self.resolve_edges(id);
-        self.resolve_again(parent, name);
+        self.reload_named(parent, id);
+        self.reload_missing(id);
         id
-    }
-
-    pub(super) fn replace(&mut self, old: NodeId, package: Rc<Package>) -> Option<NodeId> {
-        let parent = self.nodes[old].parent?;
-        self.moves += 1;
-        let name = Rc::clone(&self.nodes[old].name);
-        let kids = self.children_as_listed(old);
-        let id = self.push(parent, &name, package);
-        self.nodes[id].children = std::mem::take(&mut self.nodes[old].children);
-        for &kid in &kids {
-            self.nodes[kid].parent = Some(id);
-        }
-        self.release(old);
-        self.list(id);
-        self.want(id);
-        for kid in kids {
-            self.list_again(kid);
-        }
-        self.nodes[parent].children.insert(Rc::clone(&name), id);
-        self.resolve_edges(id);
-        self.resolve_again(parent, &name);
-        Some(id)
-    }
-
-    pub(super) fn detach(&mut self, id: NodeId) {
-        let Some(parent) = self.nodes[id].parent.filter(|_| self.nodes[id].attached) else {
-            return;
-        };
-        self.moves += 1;
-        let name = Rc::clone(&self.nodes[id].name);
-        self.nodes[parent].children.remove(&name);
-        for gone in self.subtree(id) {
-            self.release(gone);
-        }
-        self.resolve_again(parent, &name);
     }
 
     pub(super) fn deepest_target(&self, start: NodeId, name: &str) -> NodeId {
@@ -315,7 +213,7 @@ impl Tree {
             edges_in: BTreeSet::new(),
             stands_for: None,
             listed: 0,
-            attached: true,
+            attached: above.attached,
         };
         self.nodes.push(node);
         self.nodes.len() - 1
@@ -332,11 +230,7 @@ impl Tree {
     }
 
     fn release(&mut self, id: NodeId) {
-        let dependencies = Rc::clone(&self.nodes[id].dependencies);
-        for (position, dependency) in dependencies.iter().enumerate() {
-            if let Some(wanting) = self.wanting.get_mut(&dependency.name) {
-                wanting.remove(&id);
-            }
+        for position in 0..self.nodes[id].links.len() {
             let link = std::mem::take(&mut self.nodes[id].links[position]);
             if let Some(to) = link.to {
                 self.nodes[to]
@@ -344,58 +238,26 @@ impl Tree {
                     .remove(&EdgeId { from: id, position });
             }
         }
+        let is_listed = self.delist(id);
         let node = &mut self.nodes[id];
-        node.attached = false;
         node.parent = None;
-        if let Some(named) = self.named.get_mut(&node.name)
-            && named.remove(&id)
-        {
+        if std::mem::take(&mut node.attached) && is_listed {
             self.installed -= 1;
         }
     }
 
-    fn resolve_edges(&mut self, id: NodeId) {
-        for position in 0..self.nodes[id].links.len() {
-            self.resolve_edge_at(EdgeId { from: id, position });
+    fn delist(&mut self, id: NodeId) -> bool {
+        let Node {
+            name, dependencies, ..
+        } = &self.nodes[id];
+        for dependency in dependencies.iter() {
+            if let Some(wanting) = self.wanting.get_mut(&dependency.name) {
+                wanting.remove(&id);
+            }
         }
-    }
-
-    fn resolve_again(&mut self, within: NodeId, name: &str) {
-        let wanting: Vec<NodeId> = self
-            .wanting
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&from| self.is_within(from, within))
-            .collect();
-        for from in wanting {
-            self.resolve_edge(from, name);
-        }
-    }
-
-    fn resolve_edge(&mut self, from: NodeId, name: &str) {
-        if let Some(position) = self.nodes[from].dependencies.position(name) {
-            self.resolve_edge_at(EdgeId { from, position });
-        }
-    }
-
-    fn resolve_edge_at(&mut self, id: EdgeId) {
-        let edge = self.edge_at(id);
-        let before = edge.to;
-        let to = self.resolve(id.from, &edge.dependency.name);
-        let fits = to.is_some_and(|to| {
-            let is_local_peer =
-                edge.is_peer() && self.nodes[to].parent == Some(id.from) && !self.is_top(id.from);
-            !is_local_peer && self.satisfies(to, edge)
-        });
-        self.nodes[id.from].links[id.position] = Link { to, fits };
-        if let Some(before) = before {
-            self.nodes[before].edges_in.remove(&id);
-        }
-        if let Some(to) = to {
-            self.nodes[to].edges_in.insert(id);
-        }
+        self.named
+            .get_mut(name)
+            .is_some_and(|named| named.remove(&id))
     }
 
     fn subtree(&self, id: NodeId) -> Vec<NodeId> {
@@ -413,15 +275,11 @@ impl Tree {
         self.nodes[id].listed = self.listings;
         let name = Rc::clone(&self.nodes[id].name);
         if self.named.entry(name).or_default().insert(id) {
-            self.installed += 1;
-        }
-    }
-
-    fn list_again(&mut self, id: NodeId) {
-        let mut to_list = vec![id];
-        while let Some(id) = to_list.pop() {
-            self.list(id);
-            to_list.extend(self.children_as_listed(id).into_iter().rev());
+            if self.nodes[id].attached {
+                self.installed += 1;
+            } else {
+                self.apart.push(id);
+            }
         }
     }
 

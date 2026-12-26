@@ -136,6 +136,7 @@ fn only_a_tree_whose_whole_state_returns_is_called_endless() {
             let name: Rc<str> = format!("package-{}-{round}", visit % 3).into();
             if let Some(old) = tree.child(ROOT, &name) {
                 tree.detach(old);
+                tree.forget_detached();
             }
             let package = packages.entry(Rc::clone(&name)).or_insert_with(|| {
                 let manifest = manifest(&name, "1.0.0", &json!({}));

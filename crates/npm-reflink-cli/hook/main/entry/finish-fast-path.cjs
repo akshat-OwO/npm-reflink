@@ -78,6 +78,7 @@ async function finishFastPath(h, f, api, served = null) {
   } = h;
   const {
     engineWarnings,
+    peerWarnings,
     gitWarnings,
     packWarnings,
     result,
@@ -131,6 +132,9 @@ async function finishFastPath(h, f, api, served = null) {
             );
           }
         }
+      }
+      for (const args of peerWarnings) {
+        log.warn(...args);
       }
       for (const args of engineWarnings) {
         log.warn('EBADENGINE', ...args);

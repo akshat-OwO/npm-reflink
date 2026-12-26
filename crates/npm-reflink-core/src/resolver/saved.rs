@@ -108,7 +108,11 @@ fn parent_and_name<'l>(tree: &Tree, location: &'l str) -> Option<(NodeId, &'l st
     None
 }
 
-pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<Resolved, LeftToArborist> {
+pub(super) fn write(
+    tree: &Tree,
+    project: Project<'_>,
+    overridden_peers: Vec<Value>,
+) -> Result<Resolved, LeftToArborist> {
     let flags_of = dependency_flags(tree);
     let prunes_extraneous = project.lockfile.is_some();
     let mut packages = Map::new();
@@ -136,7 +140,13 @@ pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<Resolved, LeftT
             extraneous.record(node.location.clone(), flags.recorded());
         }
         for edge in tree.edges_out(id) {
-            if prunes_extraneous && edge.to.is_some_and(|to| flags_of(to).extraneous) {
+            let is_pruned = prunes_extraneous && edge.to.is_some_and(|to| flags_of(to).extraneous);
+            let is_known_only_here = if edge.is_met() {
+                edge.dependency.is_by_tag_or_alias()
+            } else {
+                edge.is_overridden
+            };
+            if is_pruned || is_known_only_here {
                 open_edges.record(&node.location, &edge.dependency.name);
             }
         }
@@ -161,10 +171,16 @@ pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<Resolved, LeftT
     lockfile.insert("packages".to_owned(), Value::Object(packages));
     let lockfile = stringify_nice(&Value::Object(lockfile), SW_KEY_ORDER, project.format)
         .map_err(|err| LeftToArborist::Unwritable(err.to_string()))?;
+    let installed = tree.in_listing_order(tree.installed());
+    let locations = installed
+        .into_iter()
+        .map(|id| tree.node(id).location.clone());
     Ok(Resolved {
         lockfile,
         extraneous,
         open_edges,
+        overridden_peers,
+        locations_in_npms_order: locations.collect(),
     })
 }
 

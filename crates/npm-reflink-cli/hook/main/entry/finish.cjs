@@ -77,6 +77,7 @@ function startFinish(
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
+  const peerWarnings = overriddenPeers(result);
   const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
@@ -91,6 +92,7 @@ function startFinish(
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
+      writeOverriddenPeers(npmDir, peerWarnings, colorNow);
       writeEngineWarnings(npmDir, engineWarnings, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
@@ -287,6 +289,7 @@ function startFinish(
     warnUnreviewed,
     configWarnings,
     engineWarnings,
+    peerWarnings,
     gitWarnings,
     packWarnings,
     result,

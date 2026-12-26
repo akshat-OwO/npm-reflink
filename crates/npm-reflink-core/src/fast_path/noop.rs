@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     bin_links::{BinLinksError, plan_bin_links, relink_bins},
-    eligibility::{Plan, PlannedNodeKind, node_modules_depth},
+    eligibility::{Plan, PlannedNodeKind},
     fast_path::{
         HIDDEN_LOCKFILE_FORMAT_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         in_place::CreatedDirs,
@@ -29,8 +29,8 @@ use crate::{
         store_access::{set_file_modified, touch_file_now},
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenLockfileRewrite, NoopTree, en_locale_cmp,
-        hidden_lockfile_needs_format, noop_tree_state, rewrite_hidden_lockfile_format,
+        HIDDEN_LOCKFILE_REL, HiddenLockfileRewrite, NoopTree, hidden_lockfile_needs_format,
+        noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -198,11 +198,7 @@ pub(crate) fn build_noop_or_fallback(
             return Some(FastPathResult::fallback(reason, elapsed));
         }
     };
-    unreviewed_scripts.sort_by(|a, b| {
-        node_modules_depth(&a.location)
-            .cmp(&node_modules_depth(&b.location))
-            .then_with(|| en_locale_cmp(&a.location, &b.location))
-    });
+    unreviewed_scripts.sort_by(|a, b| plan.compare_as_npm_lists(&a.location, &b.location));
 
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),

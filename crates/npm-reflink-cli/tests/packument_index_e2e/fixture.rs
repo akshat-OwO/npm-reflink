@@ -237,6 +237,25 @@ impl Fixture {
         }
     }
 
+    pub(super) fn publish(&self, packages: &[(&str, &[(&str, Value)])]) {
+        let base = self.registry.base_url();
+        let mut routes = self.registry.routes.lock().unwrap();
+        for (name, versions) in packages {
+            let versions: Vec<FixtureVersion<'_>> = versions
+                .iter()
+                .map(|(version, fields)| {
+                    (
+                        *version,
+                        fields.clone(),
+                        &[][..],
+                        "2024-01-01T00:00:00.000Z",
+                    )
+                })
+                .collect();
+            add_package(&mut routes, &base, name, &versions, json!({}));
+        }
+    }
+
     pub(super) fn project(&self, label: &str, deps: Value) -> PathBuf {
         let dir = self.scratch.path().join("projects").join(label);
         fs::create_dir_all(&dir).unwrap();

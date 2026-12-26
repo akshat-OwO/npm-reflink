@@ -2,7 +2,9 @@ use super::{Edge, NodeId, NodeSet, ROOT, Tree};
 
 impl Tree {
     pub(in crate::resolver) fn is_to_be_resolved(&self, edge: &Edge<'_>) -> bool {
-        edge.is_problem() && !self.bundles(edge.from(), &edge.dependency.name)
+        edge.is_problem()
+            && !edge.is_overridden
+            && !self.bundles(edge.from(), &edge.dependency.name)
     }
 
     pub(in crate::resolver) fn has_bundled_children(&self, id: NodeId) -> bool {
@@ -34,7 +36,7 @@ impl Tree {
         })
     }
 
-    fn bundles(&self, id: NodeId, name: &str) -> bool {
+    pub(in crate::resolver) fn bundles(&self, id: NodeId, name: &str) -> bool {
         let package = self.nodes[id].package.as_ref();
         id != ROOT && package.is_some_and(|package| package.bundles.contains(name))
     }
