@@ -3,12 +3,21 @@ use super::*;
 const REACT: &str = "https://registry.npmjs.org/react/-/react-19.0.0.tgz";
 
 fn access(npmrc: &str, env: &[(&str, &str)], argv: &[&str]) -> Result<RegistryAccess, String> {
+    access_of_npm("11.6.0", npmrc, env, argv)
+}
+
+fn access_of_npm(
+    npm: &str,
+    npmrc: &str,
+    env: &[(&str, &str)],
+    argv: &[&str],
+) -> Result<RegistryAccess, String> {
     let env: BTreeMap<String, String> = env
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
     let config = NpmConfig::from_sources(None, None, Some(npmrc), &env, test_platform())
-        .with_npm_version("11.6.0")
+        .with_npm_version(npm)
         .with_node_version("24.1.0");
     let cli = parse_cli_flags(argv).unwrap();
     let effective = flatten_config(&config, &cli, InstallCommand::Ci).unwrap();
@@ -287,4 +296,121 @@ fn asks_as_the_running_npm() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn names_the_ci_service_as_the_running_npm() {
+    let github = ("GITHUB_ACTIONS", "true");
+    let server = |url| ("GITHUB_SERVER_URL", url);
+    let runner = |kind| ("RUNNER_ENVIRONMENT", kind);
+    let hosted = [
+        github,
+        server("https://github.com"),
+        runner("github-hosted"),
+    ];
+    for (npm, env, expected) in [
+        ("11.17.0", vec![], Some("")),
+        ("11.17.0", vec![("CI", "true")], Some("")),
+        ("10.9.11", hosted.to_vec(), Some("ci/github-actions")),
+        ("11.16.0", hosted.to_vec(), Some("ci/github-actions")),
+        (
+            "11.17.0",
+            hosted.to_vec(),
+            Some("ci/github-actions/dotcom-hosted"),
+        ),
+        (
+            "12.2.3",
+            hosted.to_vec(),
+            Some("ci/github-actions/dotcom-hosted"),
+        ),
+        (
+            "12.2.3",
+            vec![
+                github,
+                server(" https://GitHub.com/ "),
+                runner("self-hosted"),
+            ],
+            Some("ci/github-actions/dotcom-selfhosted"),
+        ),
+        (
+            "12.2.3",
+            vec![github, server("https://github.com")],
+            Some("ci/github-actions/dotcom"),
+        ),
+        (
+            "12.2.3",
+            vec![
+                github,
+                server("https://corp.ghe.com"),
+                runner("github-hosted"),
+            ],
+            Some("ci/github-actions/ghecom"),
+        ),
+        (
+            "12.2.3",
+            vec![github, server("https://git.corp.test:8443")],
+            Some("ci/github-actions/ghes"),
+        ),
+        (
+            "12.2.3",
+            vec![github, server("github.com")],
+            Some("ci/github-actions"),
+        ),
+        ("12.2.3", vec![github, server("ssh://github.com")], None),
+        (
+            "12.2.3",
+            [&hosted[..], &[("CI", "false")]].concat(),
+            Some(""),
+        ),
+        ("12.2.3", vec![("JENKINS_URL", "x")], Some("")),
+        (
+            "12.2.3",
+            vec![("JENKINS_URL", "x"), ("BUILD_ID", "1")],
+            Some("ci/jenkins"),
+        ),
+        (
+            "12.2.3",
+            vec![("BUILDKITE", "true"), ("VERCEL", "1")],
+            Some("ci/vercel"),
+        ),
+        ("12.2.3", vec![("CI_NAME", "codeship")], Some("ci/codeship")),
+        (
+            "12.2.3",
+            vec![("NODE", "/app/.heroku/node/bin/node")],
+            Some("ci/heroku"),
+        ),
+        ("10.9.2", vec![("CF_PAGES", "1")], Some("")),
+        (
+            "10.9.3",
+            vec![("CF_PAGES", "1")],
+            Some("ci/cloudflare-pages"),
+        ),
+        ("11.2.0", vec![("CF_PAGES", "1")], Some("")),
+        (
+            "11.3.0",
+            vec![("CF_PAGES", "1")],
+            Some("ci/cloudflare-pages"),
+        ),
+        ("10.9.4", vec![("WORKERS_CI", "1")], Some("")),
+        (
+            "10.9.5",
+            vec![("WORKERS_CI", "1")],
+            Some("ci/cloudflare-workers"),
+        ),
+        ("11.4.0", vec![("WORKERS_CI", "1")], Some("")),
+        (
+            "11.5.0",
+            vec![("WORKERS_CI", "1")],
+            Some("ci/cloudflare-workers"),
+        ),
+        ("10.9.5", vec![("ALPIC_HOST", "x")], Some("ci/alpic")),
+        ("11.8.0", vec![("ALPIC_HOST", "x")], Some("")),
+        ("11.9.0", vec![("ALPIC_HOST", "x")], Some("ci/alpic")),
+    ] {
+        let sent = access_of_npm(npm, "user-agent=x {ci}", &env, &[])
+            .ok()
+            .and_then(|reg| header(&reg, "react", REACT, "user-agent"));
+        let wanted = expected.map(|ci| format!("x {ci}").trim().to_owned());
+        assert_eq!(sent, wanted, "npm {npm}, {env:?}");
+    }
 }

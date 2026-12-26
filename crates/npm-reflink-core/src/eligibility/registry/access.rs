@@ -2,8 +2,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 
-use super::*;
-use crate::registry_client::{ClientSettings, RegistryRequest};
+use super::{ci, *};
+use crate::{
+    npm_semver::Version,
+    registry_client::{ClientSettings, RegistryRequest},
+};
 
 const DEFAULT_MAX_SOCKETS: usize = 15;
 const MOST_SOCKETS: usize = 64;
@@ -38,23 +41,6 @@ const TLS_VARIABLES: [&str; 3] = [
     "NODE_EXTRA_CA_CERTS",
     "NODE_TLS_REJECT_UNAUTHORIZED",
     "NODE_USE_SYSTEM_CA",
-];
-
-const CI_NAMES: [(&str, &str); 14] = [
-    ("APPVEYOR", "appveyor"),
-    ("CODEBUILD_BUILD_ARN", "aws-codebuild"),
-    ("TF_BUILD", "azure-pipelines"),
-    ("BITBUCKET_COMMIT", "bitbucket-pipelines"),
-    ("BUILDKITE", "buildkite"),
-    ("CIRCLECI", "circleci"),
-    ("DRONE", "drone"),
-    ("GITHUB_ACTIONS", "github-actions"),
-    ("GITLAB_CI", "gitlab-ci"),
-    ("NETLIFY", "netlify-ci"),
-    ("RENDER", "render"),
-    ("TEAMCITY_VERSION", "teamcity"),
-    ("TRAVIS", "travis-ci"),
-    ("VERCEL", "vercel"),
 ];
 
 pub(crate) struct RegistryAccess {
@@ -329,15 +315,12 @@ fn user_agent(
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let unknown = |what: &str| format!("npm's {what} is unknown");
-    let ci = CI_NAMES
-        .iter()
-        .find(|(variable, _)| env.get(*variable).is_some_and(|value| !value.is_empty()))
-        .map(|(_, name)| format!("ci/{name}"))
-        .unwrap_or_default();
     let npm = config
         .npm_version
         .as_deref()
         .ok_or_else(|| unknown("version"))?;
+    let version = Version::parse(npm).ok_or_else(|| unknown("version"))?;
+    let ci = ci::user_agent_token(&version, env)?;
     let node = format!(
         "v{}",
         config

@@ -128,8 +128,14 @@ fn npms_cache_holds_what_npm_would_keep_of_each_answer() {
     let packages = served.iter().map(|(name, _)| Pkg::plain(name)).collect();
     let f = Fixture::new(packages, &served);
     let vanilla_cache = f.dir("vanilla-cache");
+    let runner = [
+        ("GITHUB_ACTIONS", "true"),
+        ("GITHUB_SERVER_URL", "https://github.com"),
+        ("RUNNER_ENVIRONMENT", "github-hosted"),
+    ];
     assert_ok(
         &f.npm(&f.project("vanilla"), &vanilla_cache, CI)
+            .envs(runner)
             .output()
             .unwrap(),
         "vanilla npm ci",
@@ -137,6 +143,7 @@ fn npms_cache_holds_what_npm_would_keep_of_each_answer() {
     let cache = f.dir("cache");
     let out = f
         .hooked(&f.project("hooked"), &cache, &f.dir("store"), CI, NATIVE)
+        .envs(runner)
         .output()
         .unwrap();
     assert_ok(&out, "hooked npm ci");

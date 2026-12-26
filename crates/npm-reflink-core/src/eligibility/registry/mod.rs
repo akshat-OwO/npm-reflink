@@ -260,6 +260,7 @@ pub(super) fn validate_registry_fetch_without_resolved(
 }
 
 mod access;
+mod ci;
 pub(crate) use access::*;
 
 mod fetch_url;

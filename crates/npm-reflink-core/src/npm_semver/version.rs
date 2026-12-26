@@ -48,6 +48,10 @@ impl Version {
         }
     }
 
+    pub(crate) fn numbers(&self) -> (u64, u64, u64) {
+        (self.major, self.minor, self.patch)
+    }
+
     pub(super) fn new(major: u64, minor: u64, patch: u64, pre: Vec<Identifier>) -> Self {
         Self {
             major,
