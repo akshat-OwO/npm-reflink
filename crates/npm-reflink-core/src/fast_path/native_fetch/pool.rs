@@ -101,7 +101,7 @@ impl Drop for DiskWorkGuard<'_> {
     }
 }
 
-struct UnpackQueue {
+pub(super) struct UnpackQueue {
     capacity: usize,
     state: Mutex<UnpackState>,
     not_empty: Condvar,
@@ -119,7 +119,7 @@ struct SenderGuard {
 }
 
 impl UnpackQueue {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
             state: Mutex::new(UnpackState {
@@ -140,7 +140,7 @@ impl UnpackQueue {
         }
     }
 
-    fn push(&self, item: Small) -> bool {
+    pub(super) fn push(&self, item: Small) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while !state.closed && state.items.len() >= self.capacity {
             state = self
@@ -176,7 +176,7 @@ impl UnpackQueue {
         }
     }
 
-    fn close(&self) {
+    pub(super) fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         state.items.clear();
@@ -227,6 +227,18 @@ type Queue = Arc<Mutex<VecDeque<Job>>>;
 
 impl Pool {
     pub(super) fn start(round: Round, bridge: &CacacheBridge, start_until: Instant) -> Self {
+        Self::start_with(round, bridge, start_until, spawn)
+    }
+
+    pub(super) fn start_with(
+        round: Round,
+        bridge: &CacacheBridge,
+        start_until: Instant,
+        mut spawn_worker: impl FnMut(
+            &str,
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<thread::JoinHandle<()>>,
+    ) -> Self {
         let Round {
             client,
             settings,
@@ -263,29 +275,39 @@ impl Pool {
         let mut fetch_workers = Vec::with_capacity(MOST_FETCHERS.min(total));
         let mut unpack_workers = Vec::with_capacity(unpackers);
 
-        for (_, jobs) in origins {
-            let fetchers = settings.max_sockets.min(jobs.len());
-            let jobs: Queue = Arc::new(Mutex::new(jobs));
-            for _ in 0..fetchers {
-                let shared = Arc::clone(&shared);
-                let jobs = Arc::clone(&jobs);
-                let sender = unpack_queue.add_sender();
-                let finish = finish.clone();
-                if let Ok(handle) = spawn("native-fetch", move || {
-                    fetch_tarballs(&shared, &jobs, &sender, &finish);
-                }) {
-                    fetch_workers.push(handle);
-                }
-            }
-        }
         for _ in 0..unpackers {
             let shared = Arc::clone(&shared);
             let queue = Arc::clone(&unpack_queue);
             let finish = finish.clone();
-            if let Ok(handle) = spawn("native-unpack", move || {
-                unpack_tarballs(&shared, &queue, &finish);
-            }) {
+            if let Ok(handle) = spawn_worker(
+                "native-unpack",
+                Box::new(move || {
+                    unpack_tarballs(&shared, &queue, &finish);
+                }),
+            ) {
                 unpack_workers.push(handle);
+            }
+        }
+        if unpackers > 0 && unpack_workers.is_empty() {
+            unpack_queue.close();
+        } else {
+            for (_, jobs) in origins {
+                let fetchers = settings.max_sockets.min(jobs.len());
+                let jobs: Queue = Arc::new(Mutex::new(jobs));
+                for _ in 0..fetchers {
+                    let shared = Arc::clone(&shared);
+                    let jobs = Arc::clone(&jobs);
+                    let sender = unpack_queue.add_sender();
+                    let finish = finish.clone();
+                    if let Ok(handle) = spawn_worker(
+                        "native-fetch",
+                        Box::new(move || {
+                            fetch_tarballs(&shared, &jobs, &sender, &finish);
+                        }),
+                    ) {
+                        fetch_workers.push(handle);
+                    }
+                }
             }
         }
         Self {
@@ -359,10 +381,7 @@ impl Drop for Pool {
     }
 }
 
-fn spawn(
-    name: &str,
-    work: impl FnOnce() + Send + 'static,
-) -> std::io::Result<thread::JoinHandle<()>> {
+fn spawn(name: &str, work: Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new().name(name.to_owned()).spawn(work)
 }
 

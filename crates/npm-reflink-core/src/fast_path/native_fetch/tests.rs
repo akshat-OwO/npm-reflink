@@ -14,7 +14,7 @@ use super::{
     Round,
     answers::{Failure, OriginSlots, redirect_target},
     needed_fetchers,
-    pool::{DiskWork, Job, MOST_FETCHERS, Pool},
+    pool::{DiskWork, Finished, Job, MOST_FETCHERS, Pool, UnpackQueue},
     tarball::{Downloaded, download, store_small},
 };
 use crate::{
@@ -650,4 +650,121 @@ fn multi_origin_connection_budget_counts_per_origin_fetchers() {
     assert_eq!(needed_fetchers(&make(1, 200), 15).unwrap(), 15);
     assert_eq!(needed_fetchers(&make(5, 5), 15).unwrap(), 25);
     assert!(needed_fetchers(&make(5, 15), 15).unwrap() > MOST_FETCHERS);
+}
+
+#[test]
+fn no_unpacker_threads_fails_promptly_instead_of_stalling() {
+    use std::{
+        io,
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let bridge = CacacheBridge::new(
+        Store::new(dir.path().join("store")),
+        dir.path().join("_cacache"),
+    );
+    let (bytes, integrity) = tarball(10);
+    let replies = (0..16)
+        .map(|i| {
+            (
+                format!("https://registry.test/p-{i}.tgz"),
+                (200, Vec::new(), bytes.clone()),
+            )
+        })
+        .collect();
+    let client = Arc::new(FakeRegistry {
+        replies,
+        asked: Mutex::new(Vec::new()),
+    });
+    let jobs = (0..16)
+        .map(|i| Job {
+            integrity,
+            request: RegistryRequest {
+                url: format!("https://registry.test/p-{i}.tgz"),
+                headers: Vec::new(),
+                stays_on_host: false,
+            },
+        })
+        .collect();
+    let pool = Pool::start_with(
+        Round {
+            client: Arc::clone(&client) as Arc<dyn RegistryClient>,
+            settings: ClientSettings {
+                max_sockets: 4,
+                timeout: Duration::from_secs(30),
+            },
+            jobs,
+        },
+        &bridge,
+        Instant::now() + Duration::from_secs(30),
+        |name, work| {
+            if name == "native-unpack" {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                thread::Builder::new().name(name.to_owned()).spawn(work)
+            }
+        },
+    );
+    let started = Instant::now();
+    let event = pool.wait(Duration::from_secs(2));
+    assert!(matches!(event, Some(Finished::Ended)));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    pool.finish(true);
+    assert!(client.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn closing_full_unpack_queue_wakes_blocked_producer() {
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let (bytes, integrity) = tarball(10);
+    let dir = TempDir::new().unwrap();
+    let bridge = CacacheBridge::new(
+        Store::new(dir.path().join("store")),
+        dir.path().join("_cacache"),
+    );
+    let registry = FakeRegistry {
+        replies: BTreeMap::from([(URL.to_owned(), (200, Vec::new(), bytes))]),
+        asked: Mutex::new(Vec::new()),
+    };
+    let make_small = || {
+        let slots = OriginSlots::new(1);
+        let disk = DiskWork::new();
+        match download(
+            &registry,
+            &bridge,
+            &slots,
+            &disk,
+            Job {
+                integrity,
+                request: RegistryRequest {
+                    url: URL.to_owned(),
+                    headers: Vec::new(),
+                    stays_on_host: false,
+                },
+            },
+        )
+        .unwrap()
+        {
+            Downloaded::Small(small) => *small,
+            Downloaded::Stored => unreachable!(),
+        }
+    };
+    let queue = Arc::new(UnpackQueue::new(1));
+    assert!(queue.push(make_small()));
+    let blocked = Arc::clone(&queue);
+    let second = make_small();
+    let producer = thread::spawn(move || blocked.push(second));
+    thread::sleep(Duration::from_millis(30));
+    let started = Instant::now();
+    queue.close();
+    assert!(!producer.join().unwrap());
+    assert!(started.elapsed() < Duration::from_millis(500));
 }
