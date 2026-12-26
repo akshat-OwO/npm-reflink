@@ -253,7 +253,7 @@ jobs:
           fi
 
   fs-linux:
-    name: fs (${{ matrix.os }}, ${{ matrix.fs.name }})
+    name: fs (${{ matrix.os }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
@@ -263,13 +263,6 @@ jobs:
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-        fs:
-          - name: btrfs
-            expect: reflink
-          - name: xfs
-            expect: reflink
-          - name: ext4
-            expect: hardlink
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -281,58 +274,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install filesystem tools
+        id: tools
         run: |
           set -euo pipefail
           pkgs=()
-          case "${{ matrix.fs.name }}" in
-            btrfs) command -v mkfs.btrfs >/dev/null 2>&1 || pkgs+=(btrfs-progs) ;;
-            xfs)   command -v mkfs.xfs   >/dev/null 2>&1 || pkgs+=(xfsprogs) ;;
-            ext4)  command -v mkfs.ext4  >/dev/null 2>&1 || pkgs+=(e2fsprogs) ;;
-          esac
+          command -v mkfs.btrfs >/dev/null 2>&1 || pkgs+=(btrfs-progs)
+          command -v mkfs.xfs >/dev/null 2>&1 || pkgs+=(xfsprogs)
           command -v mkfs.ext4 >/dev/null 2>&1 || pkgs+=(e2fsprogs)
           if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
-      - name: Create and mount loopback filesystems
-        run: |
-          set -euo pipefail
-          IMG_MAIN="${RUNNER_TEMP}/fs-main.img"
-          IMG_XDEV="${RUNNER_TEMP}/fs-xdev.img"
-          MNT_MAIN="${RUNNER_TEMP}/mnt-main"
-          MNT_XDEV="${RUNNER_TEMP}/mnt-xdev"
+      - name: Test btrfs materialization and cross-device copy
+        run: scripts/test-fs-linux.sh btrfs
 
-          mkdir -p "$MNT_MAIN" "$MNT_XDEV"
-          truncate -s 350M "$IMG_MAIN"
-          truncate -s 64M "$IMG_XDEV"
+      # Keep failures visible and still run the remaining filesystems.
+      - name: Test XFS materialization and cross-device copy
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: scripts/test-fs-linux.sh xfs
 
-          case "${{ matrix.fs.name }}" in
-            btrfs) mkfs.btrfs -q "$IMG_MAIN" ;;
-            xfs)   mkfs.xfs -q -m reflink=1 "$IMG_MAIN" ;;
-            ext4)  mkfs.ext4 -q "$IMG_MAIN" ;;
-          esac
-          mkfs.ext4 -q "$IMG_XDEV"
-
-          sudo mount -o loop "$IMG_MAIN" "$MNT_MAIN"
-          sudo mount -o loop "$IMG_XDEV" "$MNT_XDEV"
-          sudo chown "$(id -u):$(id -g)" "$MNT_MAIN" "$MNT_XDEV"
-
-          df -T "$MNT_MAIN" "$MNT_XDEV"
-          echo "NPM_REFLINK_TEST_ROOT=$MNT_MAIN" >> "$GITHUB_ENV"
-          echo "NPM_REFLINK_TEST_XDEV_ROOT=$MNT_XDEV" >> "$GITHUB_ENV"
-
-      - name: Run filesystem materialization tests
-        env:
-          NPM_REFLINK_TEST_EXPECT: ${{ matrix.fs.expect }}
-        run: cargo test -p npm-reflink-fs -- --nocapture
-
-      - name: Unmount loopback filesystems
-        if: always()
-        run: |
-          sudo umount "${RUNNER_TEMP}/mnt-main" || true
-          sudo umount "${RUNNER_TEMP}/mnt-xdev" || true
-          rm -f "${RUNNER_TEMP}/fs-main.img" "${RUNNER_TEMP}/fs-xdev.img"
+      - name: Test ext4 materialization and cross-device copy
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: scripts/test-fs-linux.sh ext4
 
   fs-macos:
     name: fs (macos-latest, apfs)
