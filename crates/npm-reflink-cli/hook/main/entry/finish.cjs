@@ -1,3 +1,9 @@
+function peerWarningsOf(result) {
+  return Array.isArray(result.overriddenPeers) && canLoadLaterPart()
+    ? laterPart().overriddenPeers(result)
+    : [];
+}
+
 function startFinish(
   h,
   result,
@@ -77,7 +83,7 @@ function startFinish(
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
-  const peerWarnings = overriddenPeers(result);
+  const peerWarnings = peerWarningsOf(result);
   const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
@@ -92,7 +98,9 @@ function startFinish(
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
-      writeOverriddenPeers(npmDir, peerWarnings, colorNow);
+      if (peerWarnings.length > 0) {
+        laterPart().writeOverriddenPeers(npmDir, peerWarnings, colorNow);
+      }
       writeEngineWarnings(npmDir, engineWarnings, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);

@@ -171,7 +171,7 @@ pub(crate) fn run_fast_path_inner(
 ) -> Result<FastPathResult, FastPathError> {
     let mut opened = None;
     let mut native = native;
-    let mut resolution = if session.is_none() && early.is_none() {
+    let mut resolution = if session.is_none() && (early.is_none() || native.is_some()) {
         Resolution::HereIfPossible
     } else {
         Resolution::ByNpm
@@ -186,11 +186,12 @@ pub(crate) fn run_fast_path_inner(
         &mut resolution,
     );
     if resolution == Resolution::Here
-        && let Ok(result) = &installed
+        && let Ok(result) = &mut installed
     {
         if matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop) {
             counters::inc(Counter::Stage4Hit);
-        } else {
+        } else if !result.fetches_natively && result.status != FastPathStatus::Interrupted {
+            let untrusted = result.untrusted.take();
             resolution = Resolution::ByNpm;
             installed = run_passes(
                 opts,
@@ -201,6 +202,9 @@ pub(crate) fn run_fast_path_inner(
                 &mut opened,
                 &mut resolution,
             );
+            if let Ok(left_to_npm) = &mut installed {
+                left_to_npm.untrusted = left_to_npm.untrusted.take().or(untrusted);
+            }
         }
     }
     let Some(OpenedStore { store, bridge }) = opened else {

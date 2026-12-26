@@ -163,3 +163,107 @@ fn overridden_peers_are_explained_as_vanilla_does() {
         assert_install_parity(&vanilla, &hooked, label);
     }
 }
+
+fn forget_packages(cache: &Path, store: &Path) {
+    let cacache = cache.join("_cacache");
+    let mut dirs = vec![cacache.join("content-v2"), cacache.join("index-v5")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            let is_index_of_tarball = String::from_utf8_lossy(&bytes).contains(".tgz\"");
+            if bytes.starts_with(&[0x1f, 0x8b])
+                || path.starts_with(cacache.join("index-v5")) && is_index_of_tarball
+            {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    let index = Path::new(STORE_VERSION_DIR).join(PACKUMENT_INDEX_DIR);
+    let old = (1..)
+        .map(|n| store.with_extension(format!("old-{n}")))
+        .find(|old| !old.exists())
+        .unwrap();
+    fs::rename(store, &old).unwrap();
+    fs::create_dir_all(store.join(STORE_VERSION_DIR)).unwrap();
+    fs::rename(old.join(&index), store.join(&index)).unwrap();
+}
+
+#[test]
+fn packages_missing_after_resolving_here_are_downloaded_natively() {
+    let f = Fixture::new();
+    let caches = [f.cache("vanilla"), f.cache("hook")];
+    let store = f.store("main");
+    let before = json!({ "alpha": "^1.0.0" });
+    let after = json!({ "alpha": "^1.0.0", "extra": "^1.0.0" });
+    let warm_up = [("v-warm", &caches[0]), ("h-warm", &caches[1])]
+        .map(|(label, cache)| (f.project(label, after.clone()), cache));
+    assert_ok(&f.vanilla(&warm_up[0].0, warm_up[0].1, INSTALL), "vanilla");
+    assert_ok(
+        &f.hooked(&warm_up[1].0, warm_up[1].1, &store, INSTALL),
+        "hook",
+    );
+    wait_for_packument_indexes(&store, 4);
+    let vanilla = f.project("v-project", before.clone());
+    let locked = f.project("h-locked", before);
+    assert_ok(&f.vanilla(&vanilla, &caches[0], INSTALL), "old lockfile");
+    fs::copy(
+        vanilla.join("package-lock.json"),
+        locked.join("package-lock.json"),
+    )
+    .unwrap();
+    f.project("v-project", after.clone());
+    f.project("h-locked", after.clone());
+    assert_ok(&f.vanilla(&vanilla, &caches[0], INSTALL), "plain npm");
+
+    let resolves_here = !npm_is_before([11, 11, 0]);
+    let unlocked = f.project("h-unlocked", after.clone());
+    for (label, project) in [("no lockfile", &unlocked), ("outdated lockfile", &locked)] {
+        forget_packages(&caches[1], &store);
+        let mut install = f.hooked_cmd(project, &caches[1], &store, INSTALL);
+        install
+            .env_remove("NPM_REFLINK_RESOLVER")
+            .env("NPM_REFLINK_COUNTERS", "1");
+        let ours = install.output().unwrap();
+        assert_ok(&ours, label);
+        let stderr = stderr_str(&ours);
+        for (counter, what) in [
+            ("\"stage4_hit\":1", "whether npm was left out"),
+            ("\"native_fetch_tarballs\":4", "whether npm downloaded"),
+            ("\"stage4_resolve\":1", "whether the resolver ran"),
+        ] {
+            assert_eq!(
+                stderr.contains(counter),
+                resolves_here,
+                "{label}: {what}\n{stderr}"
+            );
+        }
+        assert!(
+            stderr.contains("\"spawn_fast_path\":2"),
+            "{label}: {stderr}"
+        );
+        assert_install_parity(&vanilla, project, label);
+    }
+
+    forget_packages(&caches[1], &store);
+    f.registry
+        .routes
+        .lock()
+        .unwrap()
+        .remove("/extra/-/extra-1.0.0.tgz");
+    let refused = f.project("h-refused", after);
+    let mut install = f.hooked_cmd(&refused, &caches[1], &store, INSTALL);
+    let ours = install.env_remove("NPM_REFLINK_RESOLVER").output().unwrap();
+    assert!(!ours.status.success(), "a missing tarball fails as in npm");
+    assert!(
+        stderr_str(&ours).contains("npm error code E404"),
+        "{}",
+        stderr_str(&ours)
+    );
+    assert!(!refused.join("node_modules").exists());
+    assert!(!refused.join("package-lock.json").exists());
+}

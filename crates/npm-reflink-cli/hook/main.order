@@ -1,7 +1,6 @@
 prelude.cjs
 cli/npm-command.cjs
 ui/warnings.cjs
-ui/overridden-peers.cjs
 ui/store-repairs.cjs
 ui/progress.cjs
 ui/npm-display.cjs
@@ -35,6 +34,7 @@ entry/finish-npm.cjs
 entry/main.cjs
 exports.cjs
 
+ui/overridden-peers.cjs
 git-memo/session-keys.cjs
 fast-path-prefetch/download.cjs
 build-cache/extract-hook-build.cjs

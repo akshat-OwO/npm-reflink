@@ -160,7 +160,11 @@ function dispatchFastPath(h) {
     running.catch(() => {});
     prepareLaterPartWhileWaiting();
     deferToMain(async () => {
-      const { task, outcome } = afterRun(await running);
+      const answer = await running;
+      if (answer.result && answer.result.status === 'fallback' && answer.result.untrusted) {
+        await laterPart().rejectedByNode(h, answer.result.untrusted);
+      }
+      const { task, outcome } = afterRun(answer);
       return task ? task() : outcome;
     });
     return;

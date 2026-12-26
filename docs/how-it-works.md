@@ -115,7 +115,7 @@ With `--timing`, npm writes its usual `*-timing.json` file in the logs directory
 
 ### In-Process Resolver
 
-`npm install` with a missing or out-of-date `package-lock.json` normally starts npm's Arborist to resolve the tree. For a small set of projects the Fast-Path resolves the tree itself, from the packuments in npm's cache, and installs it in the same run. npm's own modules then never load. [ADR 0018](adr/0018-resolve-simple-projects-without-arborist.md) gives the reasons.
+`npm install` with a missing or out-of-date `package-lock.json` normally starts npm's Arborist to resolve the tree. For a small set of projects the Fast-Path resolves the tree itself, from the packuments in npm's cache, and installs it in the same run. npm's own modules then never load. [ADR 0021](adr/0021-resolve-simple-projects-without-arborist.md) gives the reasons.
 
 It sends no request. It uses a packument only while npm would use it without asking the registry: the cached response is npm's own request, its `Cache-Control` has a `max-age` and nothing that asks for revalidation, and at least 10 seconds of that `max-age` are left. The npm registry sends `max-age=300`, so this works for about five minutes after npm last fetched or revalidated every packument the project needs. The packument also needs a Packument Index. The resolver checks the BLAKE3 of each version it reads.
 
@@ -142,6 +142,8 @@ The resolver knows from the packument which packages bundle others, but only the
 Peers of peers have no depth limit. The resolver keeps its work on the heap, never on the thread's stack, so only the machine's memory limits it. npm itself runs out of memory at about 1,000 levels with Node's default heap.
 
 After the first eight packages, up to three threads read ahead: they open the packuments of dependencies the resolver is about to need and parse the version it will probably pick. The resolver still picks every version itself, so a wrong guess only costs time.
+
+If only tarballs are missing, the binary downloads them itself, as in an install from a lockfile. Its second start resolves the tree again. If the download fails, npm does the install.
 
 If the Fast-Path can't install the tree it resolved, it starts over and npm resolves the tree, as without the resolver. Set `NPM_REFLINK_RESOLVER=0` to turn it off. `NPM_REFLINK_DEBUG=1` prints why a project was left to npm.
 

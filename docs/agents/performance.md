@@ -43,10 +43,10 @@ Available `--profile` values:
 - `bundled`: bundled dependencies plus regular dependencies (`npm ci`, warm store).
 - `scripts`: `npm ci` with a dependency `postinstall` script (warm store).
 - `resolve-peers`: `npm install` without a lockfile, with plugins that share peers and every packument fresh, so the In-Process Resolver does it.
-- `resolve-give-up-deep`: the same with a chain of 300 packages whose last one has a bundle, so the In-Process Resolver reads the whole chain before it leaves the project to npm.
+- `resolve-give-up-deep`: the same with a chain of 300 packages whose last one has a stale packument, so the In-Process Resolver reads the whole chain before it leaves the project to npm.
 - `resolve-give-up-stale`: about 300 packages whose packuments are all stale, the usual reason for the resolver to leave a project to npm.
-- `resolve-app-300`: an application-like tree of about 300 packages with every packument fresh, which the In-Process Resolver installs.
-- `resolve-give-up-app-100`, `-300`, `-1000`: such a tree where one of the last packages has a bundle, so the In-Process Resolver leaves it to npm late.
+- `resolve-app-100`, `-300`, `-1000`: an application-like tree of that many packages with every packument fresh, which the In-Process Resolver installs.
+- `resolve-give-up-app-100`, `-300`, `-1000`: such a tree where one of the last packages has a stale packument, so the In-Process Resolver leaves it to npm late.
 - `resolve-give-up-app-outdated`: the same with an outdated lockfile of 300 packages and 100 new ones.
 - `all`: runs every profile above.
 
@@ -69,7 +69,7 @@ When a 3–4 ms delta is hard to separate from machine noise, set `NPM_REFLINK_C
 ```
 
 - When `NPM_REFLINK_COUNTERS` is unset, recording is gated by a single relaxed `AtomicBool` load (and one env check in `hook/loader.cjs`) and emits nothing on stderr.
-- `stage4_resolve` counts attempts of the [In-Process Resolver](../how-it-works.md#in-process-resolver), and `stage4_hit` the installs it finished without npm. An attempt without a hit was left to Arborist.
+- `stage4_resolve` counts attempts of the [In-Process Resolver](../how-it-works.md#in-process-resolver), and `stage4_hit` the installs it finished without npm. An attempt without a hit was left to Arborist, or was the first of two starts and only offered to download the missing tarballs.
 - Never set `NPM_REFLINK_COUNTERS=1` during timed latency rounds. `scripts/bench-pr.mjs --counters` runs all timed rounds with `NPM_REFLINK_COUNTERS` unset and then performs a separate dedicated counter pass to diff `base` vs `head`.
 - `spawn_run_scripts` counts the starts of `npm-reflink run-scripts`, and `lifecycle_scripts_ran` the scripts it ran. Both stay 0 when the Build Cache serves every script or npm's lifecycle code runs them. The `scripts` profile of `bench-pr.mjs` is such a case: its store is warm, so no script runs in the timed rounds.
 - Current coverage gaps on `main`: private-file isolation walks/copies (`fast_path::own_files`, `Materializer::copy_private`), APFS bulk build-cache listing (`build_cache::bulk` via `getattrlistbulk`), and JS-side saved-npm-answer file checks (`confirm.cjs`/`npm-answer.cjs`) are not yet included in `fs_*`, `kept_pkg_check`, or `file_copy` (their `spawn_fast_path`/`spawn_worker` spawns remain counted).
