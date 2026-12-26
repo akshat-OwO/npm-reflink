@@ -28,7 +28,10 @@ fn only_an_install_that_can_download_natively_runs_the_binary_again() {
         assert!(log.contains("fast-path status=done"), "{case}: {log}");
         (runs_of_the_binary(&log), log)
     };
-    let (cold, log) = count("cold", &cache, &store, NATIVE);
+    let (first, log) = count("first-in-home", &cache, &store, NATIVE);
+    assert_eq!(first, 1, "{log}");
+    assert!(log.contains("native fetch: "), "{log}");
+    let (cold, log) = count("cold", &f.dir("cold-cache"), &f.dir("cold-store"), NATIVE);
     assert_eq!(cold, 2, "{log}");
     assert!(log.contains("native fetch: "), "{log}");
     let (warm, log) = count("warm", &cache, &store, NATIVE);

@@ -1,4 +1,5 @@
 const INTERRUPTED_BESIDE_TREE = 'node_modules.npm-reflink-';
+const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json'];
 
 function hasInterruptedInstall(fs, cwd) {
   try {
@@ -6,6 +7,10 @@ function hasInterruptedInstall(fs, cwd) {
   } catch {
     return true;
   }
+}
+
+function hasLockfile(fs, path, cwd) {
+  return LOCKFILES.some((name) => fs.existsSync(path.join(cwd, name)));
 }
 
 function dispatchFastPath(h) {
@@ -17,9 +22,7 @@ function dispatchFastPath(h) {
     runFastPath,
     prefetchArgs,
     runNatively,
-    rejectedByNode,
     ui,
-    savedAnswer,
     cwd,
     postResolveRun,
     reportReasons,
@@ -91,11 +94,11 @@ function dispatchFastPath(h) {
     fallBackToNpm(`status=fallback reason=${reason}`);
     return;
   }
-  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedAnswer(true) : null;
+  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedNpmAnswer(h, true) : null;
   if (answerForCi && !hasInterruptedInstall(fs, cwd)) {
     const { rulesOutLinked } = answerForCi;
     const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
-    deferToMain(() => withDownloads(h).confirmedByNpm(first, answerForCi));
+    deferToMain(() => laterPart().withDownloads(h).confirmedByNpm(first, answerForCi));
     return;
   }
   const afterRun = (first) => {
@@ -111,7 +114,7 @@ function dispatchFastPath(h) {
     }
     const result = first.result;
     if (result.status === 'git') {
-      return { task: () => withDownloads(h).gitFastPath(result) };
+      return { task: () => laterPart().withDownloads(h).gitFastPath(result) };
     }
     if (result.status === 'prefetch') {
       return { task: () => fetchTheRest(result) };
@@ -121,9 +124,9 @@ function dispatchFastPath(h) {
         fastPathFailed.add(req.integrity);
       }
     }
-    const answer = mayUseNpmAnswer(result) ? savedAnswer(result.installsIfConfirmed) : null;
+    const answer = mayUseNpmAnswer(result) ? savedNpmAnswer(h, result.installsIfConfirmed) : null;
     if (answer) {
-      return { task: () => withDownloads(h).confirmedByNpm(result, answer) };
+      return { task: () => laterPart().withDownloads(h).confirmedByNpm(result, answer) };
     }
     if (result.status !== 'done' && result.status !== 'noop') {
       const outcome = {
@@ -138,9 +141,10 @@ function dispatchFastPath(h) {
   };
 
   const fetchTheRest = async (result) => {
-    const rejection = result.untrusted ? await rejectedByNode(result.untrusted) : null;
+    const { untrusted } = result;
+    const rejection = untrusted ? await laterPart().rejectedByNode(h, untrusted) : null;
     if (!rejection) {
-      return withDownloads(h).prefetchFastPath(result);
+      return laterPart().withDownloads(h).prefetchFastPath(result);
     }
     for (const req of result.prefetch) {
       fastPathFailed.add(req.integrity);
@@ -149,10 +153,12 @@ function dispatchFastPath(h) {
   };
 
   const offer = nativeFetchMs > 0 ? ['--offer-native-fetch'] : [];
-  const first = runFastPath([...prefetchArgs, ...offer]);
-  if (first.result && first.result.fetchesNatively) {
+  const usesWait = nativeFetchMs > 0 && isFirstStartOfHook() && hasLockfile(fs, path, cwd);
+  const first = usesWait ? null : runFastPath([...prefetchArgs, ...offer]);
+  if (usesWait || (first.result && first.result.fetchesNatively)) {
     const running = runNatively();
     running.catch(() => {});
+    prepareLaterPartWhileWaiting();
     deferToMain(async () => {
       const { task, outcome } = afterRun(await running);
       return task ? task() : outcome;

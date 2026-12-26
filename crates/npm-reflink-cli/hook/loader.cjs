@@ -2,6 +2,7 @@
 'use strict';
 
 const MAIN_MODULE = '__NPM_REFLINK_MAIN__';
+const LATER_PART = '\nfunction npmReflinkLaterPart(';
 const HANDLED_COMMANDS = [
   'install',
   'i',
@@ -70,27 +71,48 @@ const HANDLED_COMMANDS = [
     }
   } catch {
   }
-  let cachedData;
-  if (cacheFile !== null) {
-    try {
-      cachedData = fs.readFileSync(cacheFile);
-    } catch {
-    }
-  }
 
-  let script = null;
-  let compiled = null;
-  try {
+  const compile = (code, cache, options) => {
+    let cachedData;
+    if (cache !== null) {
+      try {
+        cachedData = fs.readFileSync(cache);
+      } catch {
+      }
+    }
     const vm = require('node:vm');
-    script = new vm.Script(
-      `(function (exports, require, module, __filename, __dirname) { ${source}\n})`,
-      { filename: file, cachedData },
+    const script = new vm.Script(`(${code}\n)`, { filename: file, cachedData, ...options });
+    const isNew = cachedData === undefined || script.cachedDataRejected;
+    const save = () => {
+      if (cache === null || !isNew) {
+        return;
+      }
+      const tmp = `${cache}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+      try {
+        fs.writeFileSync(tmp, script.createCachedData());
+        fs.renameSync(tmp, cache);
+      } catch {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+        }
+      }
+    };
+    const cachedBytes = cachedData ? cachedData.length : 0;
+    return { value: script.runInThisContext(), save, isNew, cachedBytes };
+  };
+
+  const laterAt = source.indexOf(LATER_PART);
+  const first = laterAt === -1 ? source : source.slice(0, laterAt);
+  let part = null;
+  try {
+    part = compile(
+      `function (exports, require, module, __filename, __dirname) { ${first}\n}`,
+      cacheFile,
     );
-    compiled = script.runInThisContext();
   } catch {
-    compiled = null;
   }
-  if (typeof compiled !== 'function') {
+  if (part === null || typeof part.value !== 'function') {
     module.exports = require(file);
     return;
   }
@@ -102,29 +124,26 @@ const HANDLED_COMMANDS = [
   if (process.env.NPM_REFLINK_COUNTERS === '1') {
     main.npmReflinkLoad = [
       Buffer.byteLength(source, 'utf8'),
-      cachedData ? cachedData.length : 0,
-      cachedData !== undefined && !script.cachedDataRejected ? 1 : 0,
+      part.cachedBytes,
+      part.isNew ? 0 : 1,
     ];
   }
   require.cache[file] = main;
-  if (cacheFile !== null && (cachedData === undefined || script.cachedDataRejected)) {
+  if (part.isNew) {
     process.once('exit', () => {
-      if (main.npmReflinkServed !== true) {
-        return;
-      }
-      const tmp = `${cacheFile}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
-      try {
-        fs.writeFileSync(tmp, script.createCachedData());
-        fs.renameSync(tmp, cacheFile);
-      } catch {
-        try {
-          fs.unlinkSync(tmp);
-        } catch {
-        }
+      if (main.npmReflinkServed === true) {
+        part.save();
       }
     });
   }
-  compiled.call(main.exports, main.exports, Module.createRequire(file), main, file, __dirname);
+  if (laterAt !== -1) {
+    const cache = cacheFile && cacheFile.replace(`${file}.`, `${file}.later-`);
+    main.npmReflinkLater = {
+      isFirstStart: part.isNew,
+      compile: (line) => compile(source.slice(laterAt + 1), cache, { lineOffset: line - 1 }),
+    };
+  }
+  part.value.call(main.exports, main.exports, Module.createRequire(file), main, file, __dirname);
   main.loaded = true;
   module.exports = main.exports;
 })();

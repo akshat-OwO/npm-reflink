@@ -18,7 +18,7 @@ function listOtherFailures(log, failures) {
   log.error('npm-reflink', [`${count} failed:`, ...lines].join('\n'));
 }
 
-async function exitThroughNpm(api, session, err, buildsPublished, alsoFailed) {
+async function exitThroughNpm(api, session, err, publishedBuilds, alsoFailed) {
   const { getError, outputError, log } = api;
   const { npm, exitHandler } = session;
   if (npm.loaded) {
@@ -32,7 +32,7 @@ async function exitThroughNpm(api, session, err, buildsPublished, alsoFailed) {
     }
     npm.finish(err);
   }
-  await buildsPublished;
+  await publishedBuilds;
   exitHandler.exit(err);
 }
 
@@ -104,7 +104,7 @@ async function finishFastPath(h, f, api, served = null) {
     let err;
     let handledByNpmLoad = false;
     let buildsRead = null;
-    let buildsPublished = null;
+    let publishedBuilds = null;
     let alsoFailed = [];
     try {
       try {
@@ -192,7 +192,7 @@ async function finishFastPath(h, f, api, served = null) {
         buildsRead = buildCache
           .save(skip)
           .catch((saveErr) => debugLog(`build save failed: ${saveErr && saveErr.message}`));
-        buildsPublished = buildsRead
+        publishedBuilds = buildsRead
           .then(() => buildCache.published())
           .then(() => buildCache.report());
         return buildsRead;
@@ -345,7 +345,7 @@ async function finishFastPath(h, f, api, served = null) {
       }
     }
 
-    await exitThroughNpm(api, session, err, buildsPublished, alsoFailed);
+    await exitThroughNpm(api, session, err, publishedBuilds, alsoFailed);
     return;
   }
 

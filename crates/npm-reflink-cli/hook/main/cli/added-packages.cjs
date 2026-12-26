@@ -17,7 +17,7 @@ function packagesToAdd(parsed, npmDir) {
     return [];
   }
   fillNpmCompileCache(npmDir);
-  findNpmModulesFaster(npmDir);
+  laterPart().findNpmModulesFaster(npmDir);
   try {
     const { config } = createNpmConfig(require('node:path'), npmDir, process.env);
     config.loadDefaults();

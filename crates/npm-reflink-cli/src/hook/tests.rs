@@ -109,6 +109,36 @@ fn a_hook_file_that_differs_in_any_way_is_written_again() {
 }
 
 #[test]
+fn writing_the_hook_keeps_the_code_caches_of_both_its_parts() {
+    const KINDS: [&str; 2] = ["", "later-"];
+    let home = TempDir::new().unwrap();
+    let bin = Path::new("/opt/npm-reflink");
+    let hook = ensure_hook_file(home.path(), Some(bin)).unwrap();
+    let main = hook_main_module(&fs::read_to_string(&hook).unwrap())
+        .unwrap()
+        .to_owned();
+    let caches_of = |main: &str| {
+        KINDS.map(|kind| {
+            hook.with_file_name(format!("{main}.{kind}v26.1.0-linux-x64-0123abcd.v8cache"))
+        })
+    };
+    let current = caches_of(&main);
+    let stale = caches_of("hook-main-0123456789abcdef.cjs");
+    let unknown = hook.with_file_name(format!("{main}.other-v26.1.0-linux-x64-0123abcd.v8cache"));
+    for file in current.iter().chain(&stale).chain([&unknown]) {
+        fs::write(file, "").unwrap();
+    }
+    fs::write(&hook, "an older hook").unwrap();
+    ensure_hook_file(home.path(), Some(bin)).unwrap();
+    for file in &current {
+        assert!(file.is_file(), "{} is gone", file.display());
+    }
+    for file in stale.iter().chain([&unknown]) {
+        assert!(!file.exists(), "{} is left", file.display());
+    }
+}
+
+#[test]
 fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
     let scratch = TempDir::new().unwrap();
     let hook = ensure_hook_file(scratch.path(), None).unwrap();
@@ -158,13 +188,66 @@ fn each_node_and_set_of_flags_keeps_its_own_code_cache() {
         return;
     }
     let written = caches();
+    let of_the_later_part = written
+        .keys()
+        .filter(|name| name.to_string_lossy().contains(".later-"))
+        .count();
     assert_eq!(
-        written.len(),
-        starts.len(),
+        (written.len() - of_the_later_part, of_the_later_part),
+        (starts.len(), starts.len()),
         "caches overwrite each other: {written:?}"
     );
     assert!(starts.into_iter().all(start));
     assert_eq!(caches(), written, "a second start writes a cache again");
+}
+
+#[test]
+fn both_parts_of_the_hook_come_from_the_text_read_at_the_start() {
+    let scratch = TempDir::new().unwrap();
+    let hook = ensure_hook_file(scratch.path(), None).unwrap();
+    let npm = scratch.path().join("npm");
+    fs::create_dir_all(npm.join("bin")).unwrap();
+    let too_old = r#"{"name":"npm","version":"1.0.0"}"#;
+    fs::write(npm.join("package.json"), too_old).unwrap();
+    let entry = npm.join("bin/npm-cli.js");
+    let script = r"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const file = Object.keys(require.cache).find((name) => name.includes('hook-main-'));
+const text = fs.readFileSync(file, 'utf8');
+const placeOfError = ({ patchBinLinksFixBin }) => {
+  try {
+    return patchBinLinksFixBin();
+  } catch (err) {
+    return err.stack.split('\n')[1];
+  }
+};
+const hook = require.cache[file].exports;
+fs.writeFileSync(file, 'an upgrade replaced this file');
+const place = placeOfError(hook);
+for (const name of Object.getOwnPropertyNames(hook)) {
+  assert.notEqual(hook[name], undefined, name);
+  if (typeof hook[name] === 'function') {
+    assert.throws(() => hook[name].caller, TypeError, `${name} runs in sloppy mode`);
+  }
+}
+fs.writeFileSync(file, text);
+delete require.cache[file];
+assert.match(place, /hook-main-/);
+assert.equal(place, placeOfError(require(file)), 'an error names another place');
+";
+    fs::write(&entry, script).unwrap();
+    let require = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
+    for start in ["without a code cache", "with a code cache"] {
+        let ran = run_node(
+            &[entry.to_str().unwrap(), "ci"],
+            &[("NODE_OPTIONS", &require)],
+        );
+        assert!(
+            ran.is_some() || std::env::var_os("CI").is_none(),
+            "{start}: Node is required in CI"
+        );
+    }
 }
 
 #[test]

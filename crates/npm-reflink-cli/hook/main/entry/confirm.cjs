@@ -1,34 +1,8 @@
-function attachSavedAnswer(h) {
-  const { fs, path, cwd } = h;
-  const forgetAnswer = (isCi) => fs.rmSync(npmAnswerFile(path, cwd, isCi), { force: true });
-
-  const savedAnswer = (isCi) => {
-    if (process.env.NPM_REFLINK_POST_RESOLVE === '0') {
-      return null;
-    }
-    const answer = readNpmAnswer(fs, path, cwd, isCi);
-    if (!answer) {
-      return null;
-    }
-    const { files } = answer;
-    try {
-      if (sameDigests(files, digestFiles(fs, path, cwd, Object.keys(files)))) {
-        return answer;
-      }
-      debugLog('npm resolves again: the project changed');
-      forgetAnswer(isCi);
-    } catch (err) {
-      debugLog(`npm resolves again: ${err && (err.code || err.message)}`);
-    }
-    return null;
-  };
-  Object.assign(h, { savedAnswer, forgetAnswer });
-}
-
 function attachConfirmation(h) {
   const { fs, path, cwd, npmDir, npmVersion, parsed, postResolveRun } = h;
   const { fpArgs, prefetchArgs, runFastPath, gitFastPath, prefetchFastPath } = h;
-  const { prefetchWorker, forgetAnswer } = h;
+  const { prefetchWorker } = h;
+  const forgetAnswer = (isCi) => fs.rmSync(npmAnswerFile(path, cwd, isCi), { force: true });
 
   const installLockfile = async (npmConfig, leaveToNpm) => {
     const { result, error, spawnError } = runFastPath(prefetchArgs);
@@ -113,4 +87,17 @@ function attachConfirmation(h) {
     }
   };
   Object.assign(h, { confirmedByNpm });
+}
+
+function isAnswerForProject({ fs, path, cwd }, { files }, isCi) {
+  try {
+    if (sameDigests(files, digestFiles(fs, path, cwd, Object.keys(files)))) {
+      return true;
+    }
+    debugLog('npm resolves again: the project changed');
+    fs.rmSync(npmAnswerFile(path, cwd, isCi), { force: true });
+  } catch (err) {
+    debugLog(`npm resolves again: ${err && (err.code || err.message)}`);
+  }
+  return false;
 }
