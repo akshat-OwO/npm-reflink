@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use super::*;
 use crate::{
     extraneous::{BinDir, TopEntry, js_truthy, top_entry_from_disk},
+    manifest_extensions::{check_manifest_extensions, check_project_extensions},
     resolver::{
         Caches, DeclaredNames, LeftToArborist, PeerRules, Project, RegistryRules, Resolved,
         resolve_lockfile,
@@ -136,6 +137,8 @@ pub(crate) fn evaluate_resolving_here(
 
     let manifests = ProjectManifests::load_from_dir_skipping(cwd, inputs.owned)
         .map_err(|_| left("`package.json` can't be read"))?;
+    let extends = |_| left("npm extends manifests here");
+    check_project_extensions(cwd, runtime, &config, &manifests).map_err(extends)?;
     let (root_entry, root_names) = root_entry(cwd, &config, &manifests)?;
     let peers = PeerRules {
         are_edges: !effective.legacy_peer_deps,
@@ -194,10 +197,7 @@ pub(crate) fn evaluate_resolving_here(
         .iter()
         .map(|loc| Cow::Borrowed(loc.as_str()))
         .collect();
-    crate::manifest_extensions::check_manifest_extensions(
-        cwd, runtime, &config, &lockfile, &manifests,
-    )
-    .map_err(|_| left("npm extends manifests here"))?;
+    check_manifest_extensions(cwd, runtime, &config, &lockfile, &manifests).map_err(extends)?;
     let mut cli = new_cli();
     let mut lookup = inputs.dirs.lookup(cwd, inputs.env, inputs.home, &config);
     let mut plan = evaluate_inner(
