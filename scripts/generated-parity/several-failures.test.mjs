@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { known, WORK } from './known-run.mjs';
 import { isLifecycleCase, lifecycleCase, SEVERAL_FAILURES } from './lifecycle.mjs';
-import { KNOWN_CASES } from './known-cases.mjs';
+import { hasCpusFor, KNOWN_CASES } from './known-cases.mjs';
 
 const NAME = 'several failed install scripts';
 const { packages } = lifecycleCase(SEVERAL_FAILURES);
@@ -65,6 +65,12 @@ test('explains no other output, exit code or file', () => {
   const changed = { 'node_modules/first': { version: '1.0.0', dev: true }, 'node_modules/second': { version: '1.0.0' } };
   assert.equal(explained(plain, run('first', listed('second'), { packages: changed }))[1], 1, 'the lockfile');
   assert.equal(explained(plain, run('first', listed('second'), { stdout: 'added\n' }))[1], 1, 'stdout');
+});
+
+test('the case runs only where npm runs two scripts at once', () => {
+  const testCase = KNOWN_CASES.find(({ known: name }) => name === NAME);
+  assert.deepEqual([1, 2, 3, 16].map((cpus) => hasCpusFor(testCase, cpus)), [false, false, true, true]);
+  assert.ok(KNOWN_CASES.filter((other) => other !== testCase).every((other) => hasCpusFor(other, 1)));
 });
 
 test('only the intact known case may run its scripts', () => {

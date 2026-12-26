@@ -46,8 +46,8 @@ export function lifecycleCase(seed) {
 }
 
 export function isLifecycleCase(testCase) {
-  // A known case also says which rule it is for and which npm has the difference.
-  const { known, npm, publicTarballs, ...project } = testCase;
+  // A known case also says which rule it is for, and which npm and how many CPUs it needs.
+  const { known, npm, cpus, publicTarballs, ...project } = testCase;
   const extra = testCase.seed === SEVERAL_FAILURES ? project : testCase;
   return isDeepStrictEqual(extra, lifecycleCase(testCase.seed));
 }
