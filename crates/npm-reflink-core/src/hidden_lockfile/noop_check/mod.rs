@@ -41,8 +41,8 @@ pub(crate) struct NoopTree {
 }
 
 impl HiddenEntries {
-    fn new(hidden: &Lockfile<'_>, plan: &Plan, flags_built_gyp: bool) -> Self {
-        if flags_built_gyp || !workspace_entries_current(hidden, plan) {
+    fn new(hidden: &Lockfile<'_>, plan: &Plan, stale_entries: bool) -> Self {
+        if stale_entries || !workspace_entries_current(hidden, plan) {
             Self::Stale
         } else {
             Self::Current

@@ -24,12 +24,21 @@ impl Plan {
                         let Some(entry) = installed.get(node.path.as_str()) else {
                             return true;
                         };
-                        let recorded = DepFlags::of_entry(entry);
-                        match self.recomputed.flags.get(&node.path) {
-                            Some(planned) => !planned.saves_like(recorded),
-                            None => !DepFlags::of_planned(node).saves_like(recorded),
-                        }
+                        !self.matches_hidden_flags(node, entry)
                     }))
+    }
+
+    pub(crate) fn matches_hidden_flags(
+        &self,
+        node: &PlannedNode,
+        entry: &LockfilePackage<'_>,
+    ) -> bool {
+        self.recomputed
+            .flags
+            .get(&node.path)
+            .copied()
+            .unwrap_or_else(|| DepFlags::of_planned(node))
+            .saves_like(DepFlags::of_entry(entry))
     }
 
     fn bundled_nodes(&self) -> impl Iterator<Item = &PlannedNode> {

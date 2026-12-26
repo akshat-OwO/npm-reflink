@@ -84,7 +84,7 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
     std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
     let hidden = format_hidden_lockfile(lock_raw, &plan, &manifests).unwrap();
     let hidden_path = nm.join(HIDDEN_LOCKFILE_NAME);
-    fs::write(&hidden_path, hidden).unwrap();
+    fs::write(&hidden_path, &hidden).unwrap();
     let lock_mtime = fs::metadata(&hidden_path).unwrap().modified().unwrap();
     let set_mtime = |path: &Path, time: SystemTime| {
         fs::File::open(path).unwrap().set_modified(time).unwrap();
@@ -102,6 +102,19 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
         set_mtime(&nm.join(dir), older);
     }
     assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+
+    let entries = || {
+        noop_tree_state(tmp.path(), &plan, &manifests)
+            .unwrap()
+            .entries
+    };
+    assert_eq!(entries(), HiddenEntries::Current);
+    let mut stale: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+    stale["packages"]["node_modules/a/node_modules/b"]["dev"] = json!(true);
+    fs::write(&hidden_path, stale.to_string()).unwrap();
+    assert_eq!(entries(), HiddenEntries::Stale);
+    fs::write(&hidden_path, hidden).unwrap();
+    set_mtime(&hidden_path, lock_mtime);
 
     let nested = nm.join("a/node_modules/b");
     set_mtime(&nested, lock_mtime + std::time::Duration::from_secs(60));
