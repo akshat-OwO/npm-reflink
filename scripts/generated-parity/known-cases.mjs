@@ -6,12 +6,19 @@
 // With `timing`, a case may also not differ. Delete the case together with the rule.
 
 import { order } from './known-issues.mjs';
+import { lifecycleCase, SEVERAL_FAILURES } from './lifecycle.mjs';
 
 const manifest = (fields) => ({ name: 'project', version: '1.0.0', ...fields });
 const step = (command, ...edits) => ({ edits, run: command.split(' ') });
 const set = (section, name, value, file = 'package.json') => ({ file, key: [section, name], value });
 
 const CASES = [
+  {
+    // npm prints one of the two failures. npm-reflink lists the other one below it.
+    known: 'several failed install scripts',
+    npm: [10, 11, 12],
+    ...lifecycleCase(SEVERAL_FAILURES),
+  },
   {
     // npm prints "and audited 2 packages" and "found 0 vulnerabilities". The Fast-Path doesn't.
     known: 'no audit on the Fast-Path',

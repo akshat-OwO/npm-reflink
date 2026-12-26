@@ -6,12 +6,28 @@ function openNpmSession({ ExitHandler, Npm }) {
   return { exitHandler, npm };
 }
 
-async function exitThroughNpm({ getError, outputError }, session, err, buildsPublished) {
+function listOtherFailures(log, failures) {
+  const lines = failures.map(({ pkgid, path, event, code, signal, message, stdout, stderr }) => {
+    const exited = typeof code === 'number' ? `exit code ${code}` : message;
+    const output = [stdout, stderr].map((text) => (text || '').trim()).filter(Boolean).join('\n');
+    const separator = output.includes('\n') ? '\n' : ' ';
+    const shown = output && `:${separator}${output}`.replaceAll('\n', '\n    ');
+    return `  ${pkgid || path} (${event}, ${signal ? `signal ${signal}` : exited})${shown}`;
+  });
+  const count = pluralCount(failures.length, 'more install script');
+  log.error('npm-reflink', [`${count} failed:`, ...lines].join('\n'));
+}
+
+async function exitThroughNpm(api, session, err, buildsPublished, alsoFailed) {
+  const { getError, outputError, log } = api;
   const { npm, exitHandler } = session;
   if (npm.loaded) {
     if (err) {
       const errorInfo = getError(err, { npm });
       outputError(errorInfo);
+      if (alsoFailed.length > 0) {
+        listOtherFailures(log, alsoFailed);
+      }
       Object.assign(err, errorInfo);
     }
     npm.finish(err);
@@ -89,6 +105,7 @@ async function finishFastPath(h, f, api, served = null) {
     let handledByNpmLoad = false;
     let buildsRead = null;
     let buildsPublished = null;
+    let alsoFailed = [];
     try {
       try {
         await npm.load();
@@ -233,6 +250,9 @@ async function finishFastPath(h, f, api, served = null) {
             linkBinPhase(h, where, phase.links, trashedLocations, result.status === 'done'),
           saveBuilds: buildCache ? saveBuilds : null,
           run: runDependencyScript,
+          onOtherFailures: (failures) => {
+            alsoFailed = failures;
+          },
           onSkipped: () => {
             scriptsToRun -= 1;
             if (ui) {
@@ -325,7 +345,7 @@ async function finishFastPath(h, f, api, served = null) {
       }
     }
 
-    await exitThroughNpm(api, session, err, buildsPublished);
+    await exitThroughNpm(api, session, err, buildsPublished, alsoFailed);
     return;
   }
 

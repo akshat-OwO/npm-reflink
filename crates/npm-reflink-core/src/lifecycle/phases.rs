@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::{
         Mutex, PoisonError,
@@ -10,22 +10,24 @@ use std::{
 };
 
 use super::{
-    LifecycleError, LifecycleHost, LifecycleNotice, Runner, RunningScript, ScriptRun,
-    package::ScriptPackage, resolve_path,
+    LifecycleError, LifecycleHost, LifecycleNotice, LoggedRun, Runner, RunningScript,
+    ScriptFailure, ScriptRun, package::ScriptPackage, resolve_path,
 };
 use crate::{
     bin_links::relink_replaced_bins,
     fast_path::{BinPhase, PlannedScript},
 };
 
-pub(super) fn run_plan<H: LifecycleHost>(runner: &Runner<'_, H>) -> Result<usize, LifecycleError> {
+pub(super) fn run_plan<H: LifecycleHost>(
+    runner: &Runner<'_, H>,
+    progress: &PlanProgress,
+) -> Result<usize, LifecycleError> {
     let job = runner.job;
-    let progress = PlanProgress::default();
     let mut bin_phases = job.bin_phases.iter().peekable();
     let mut saves_builds = job.saves_builds;
     for batch in script_batches(&job.scripts, &job.bin_phases) {
         while let Some(phase) = bin_phases.next_if(|phase| phase.before <= batch.start) {
-            link_bins(runner, phase, &progress)?;
+            link_bins(runner, phase, progress)?;
         }
         if saves_builds && job.scripts[batch.clone()].iter().any(|s| s.is_workspace) {
             saves_builds = false;
@@ -39,21 +41,63 @@ pub(super) fn run_plan<H: LifecycleHost>(runner: &Runner<'_, H>) -> Result<usize
             );
             runner.ask(&LifecycleNotice::SaveBuilds { skip })?;
         }
-        run_batch(runner, batch, &progress)?;
+        run_batch(runner, batch, progress)?;
     }
     for phase in bin_phases {
-        link_bins(runner, phase, &progress)?;
+        link_bins(runner, phase, progress)?;
     }
-    Ok(progress.ran.into_inner())
+    Ok(progress.ran.load(Ordering::Relaxed))
 }
 
 #[derive(Default)]
-struct PlanProgress {
+pub(super) struct PlanProgress {
     trashed: Mutex<BTreeSet<String>>,
     ran: AtomicUsize,
+    log: Mutex<Vec<LoggedRun>>,
+    also_failed: Mutex<Vec<ScriptFailure>>,
 }
 
 impl PlanProgress {
+    pub(super) fn into_log_and_other_failures(self) -> (Vec<LoggedRun>, Vec<ScriptFailure>) {
+        let log = self.log.into_inner();
+        let also_failed = self.also_failed.into_inner();
+        (
+            log.unwrap_or_else(PoisonError::into_inner),
+            also_failed.unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    fn log(&self, run: LoggedRun) {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(run);
+    }
+
+    fn log_start(&self, script: usize, run: &ScriptFailure) {
+        self.log(LoggedRun::Started {
+            script,
+            package_id: run.package_id.clone(),
+            command: run.command.clone(),
+        });
+    }
+
+    fn log_end(&self, script: usize, outcome: &Result<(), LifecycleError>) {
+        let (code, signal, spawn_errno) = match outcome {
+            Ok(()) => (Some(0), None, None),
+            Err(LifecycleError::Script(failure)) => {
+                (failure.code, failure.signal, failure.spawn_errno)
+            }
+            Err(_) => return,
+        };
+        self.log(LoggedRun::Ended {
+            script,
+            code,
+            signal,
+            spawn_errno,
+        });
+    }
+
     fn trashed(&self) -> BTreeSet<String> {
         self.trashed
             .lock()
@@ -144,13 +188,14 @@ fn run_batch<H: LifecycleHost>(
         }
         return Ok(());
     }
-    let mut first_failure: Option<LifecycleError> = None;
+    let mut failures = BatchFailures::default();
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let mut pending = queue.into_iter();
         let mut in_flight = 0usize;
+        let mut said_failing = false;
         loop {
-            while first_failure.is_none() && in_flight < limit {
+            while failures.first.is_none() && in_flight < limit {
                 let Some(index) = pending.next() else {
                     break;
                 };
@@ -164,13 +209,17 @@ fn run_batch<H: LifecycleHost>(
                             let _ = tx.send((index, ended, failure, inherits));
                         });
                     }
-                    Err(err) => {
-                        first_failure.get_or_insert(err);
-                    }
+                    Err(err) => failures.add(index, err),
                 }
             }
             if in_flight == 0 {
                 break;
+            }
+            if failures.first.is_some() && !said_failing {
+                said_failing = true;
+                if runner.tell(&LifecycleNotice::Failing).is_err() {
+                    break;
+                }
             }
             let Ok((index, ended, failure, inherits)) = rx.recv() else {
                 break;
@@ -179,13 +228,34 @@ fn run_batch<H: LifecycleHost>(
             if let Err(err) =
                 complete_planned_script(runner, index, progress, ended, failure, inherits)
             {
-                first_failure.get_or_insert(err);
+                failures.add(index, err);
             }
         }
     });
-    match first_failure {
-        Some(err) => Err(err),
-        None => Ok(()),
+    let Some(first) = failures.first else {
+        return Ok(());
+    };
+    progress
+        .also_failed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(failures.others.into_values());
+    Err(first)
+}
+
+#[derive(Default)]
+struct BatchFailures {
+    first: Option<LifecycleError>,
+    others: BTreeMap<usize, ScriptFailure>,
+}
+
+impl BatchFailures {
+    fn add(&mut self, index: usize, err: LifecycleError) {
+        if self.first.is_none() {
+            self.first = Some(err);
+        } else if let LifecycleError::Script(failure) = err {
+            self.others.insert(index, *failure);
+        }
     }
 }
 
@@ -221,14 +291,22 @@ fn start_planned_script<H: LifecycleHost>(
         stdio: runner.dependency_stdio(),
         capture_output: !script.optional,
     }) {
-        Ok(Some(running)) => Ok(StartedScript::Running(Box::new(running))),
+        Ok(Some(running)) => {
+            progress.log_start(index, &running.failure);
+            Ok(StartedScript::Running(Box::new(running)))
+        }
         Ok(None) => {
             runner.tell(&LifecycleNotice::Finished { script: index })?;
             Ok(StartedScript::Done)
         }
         Err(err) => {
+            if let LifecycleError::Script(failure) = &err {
+                progress.log_start(index, failure);
+            }
+            let outcome = Err(err);
+            progress.log_end(index, &outcome);
             runner.tell(&LifecycleNotice::Finished { script: index })?;
-            handle_script_outcome(runner, index, progress, Err(err))?;
+            handle_script_outcome(runner, index, progress, outcome)?;
             Ok(StartedScript::Done)
         }
     }
@@ -239,10 +317,11 @@ fn complete_planned_script<H: LifecycleHost>(
     index: usize,
     progress: &PlanProgress,
     ended: std::io::Result<super::process::Ended>,
-    failure: super::ScriptFailure,
+    failure: ScriptFailure,
     inherits: bool,
 ) -> Result<(), LifecycleError> {
     let outcome = runner.finish(ended, failure, inherits);
+    progress.log_end(index, &outcome);
     runner.tell(&LifecycleNotice::Finished { script: index })?;
     handle_script_outcome(runner, index, progress, outcome)
 }

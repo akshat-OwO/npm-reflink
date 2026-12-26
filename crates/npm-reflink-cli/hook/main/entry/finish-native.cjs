@@ -98,7 +98,7 @@ function writeWarningsBeforeScripts(h, f) {
   f.result = { ...f.result, deprecations: [] };
 }
 
-async function failWithNpm(h, f, error) {
+async function failWithNpm(h, f, error, { alsoFailed = [], log = [] } = {}) {
   const { npmDir, path, ui, parsed } = h;
   if (ui) {
     ui.close();
@@ -109,11 +109,12 @@ async function failWithNpm(h, f, error) {
   try {
     await session.npm.load();
     process.env.npm_command = parsed.command;
+    logScriptRuns(api.log, log, f.scriptPlan);
   } catch (loadError) {
     session.exitHandler.exit(loadError);
     return;
   }
-  await exitThroughNpm(api, session, error, f.buildsPublished);
+  await exitThroughNpm(api, session, error, f.buildsPublished, alsoFailed.map(scriptError));
 }
 
 async function finishNatively(h, f, finishWithNpm) {
@@ -203,6 +204,10 @@ async function finishNatively(h, f, finishWithNpm) {
       debugLog(`optional script failed (${item.location} ${item.event}): ${message}`);
       trashFailedOptional(item, where, path, { verbose() {} }, trashed);
     },
+    failing: () => {
+      readNpmCompileCache(npmDir);
+      loadNpmLifecycleApi(path, npmDir);
+    },
     'save-builds': ({ skip }, answer) => saveBuilds(new Set(skip)).then(answer),
     banner: (shown, answer) => {
       if (ui && planFinished && !job.foreground) {
@@ -291,7 +296,7 @@ async function finishNatively(h, f, finishWithNpm) {
     }
     const error = thrown || (await nativeFailure(h, where, last, reason));
     debugLog(`lifecycle script failed: ${error.message}`);
-    await failWithNpm(h, f, error);
+    await failWithNpm(h, f, error, last || {});
     return;
   }
   if (ui && steps.events !== undefined) {

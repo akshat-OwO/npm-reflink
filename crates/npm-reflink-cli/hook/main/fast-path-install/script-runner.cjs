@@ -21,6 +21,27 @@ function signalName(number) {
   return Object.keys(signals).find((name) => signals[name] === number);
 }
 
+function scriptEnd({ code, signal, spawnErrno }) {
+  if (spawnErrno !== null) {
+    return { code: require('node:util').getSystemErrorName(-spawnErrno), signal: undefined };
+  }
+  return { code, signal: signal === null ? null : signalName(signal) };
+}
+
+function logScriptRuns(log, runs, scriptPlan) {
+  const ids = [];
+  for (const { started, ended } of runs) {
+    const { script } = started || ended;
+    const { event, location } = scriptPlan[script];
+    if (started) {
+      ids[script] = started.packageId ?? undefined;
+      log.info('run', ids[script], event, location, started.command);
+    } else {
+      log.info('run', ids[script], event, scriptEnd(ended));
+    }
+  }
+}
+
 function scriptError(failure) {
   const { shell, command, scriptEvent, packageId, path, spawnErrno } = failure;
   const text = (output) => (output === null ? null : output.trim());
@@ -28,7 +49,7 @@ function scriptError(failure) {
   if (spawnErrno === null) {
     error = new Error('command failed');
   } else {
-    const code = require('node:util').getSystemErrorName(-spawnErrno);
+    const { code } = scriptEnd(failure);
     const syscall = `spawn ${shell}`;
     error = new Error(`${syscall} ${code}`);
     Object.assign(error, { errno: -spawnErrno, code, syscall, path: shell });
@@ -36,8 +57,7 @@ function scriptError(failure) {
   }
   Object.assign(error, { cmd: shell, args: ['-c', command] });
   if (spawnErrno === null) {
-    const signal = failure.signal === null ? null : signalName(failure.signal);
-    Object.assign(error, { code: failure.code, signal });
+    Object.assign(error, scriptEnd(failure));
   }
   const { stdout, stderr } = failure;
   return Object.assign(error, {

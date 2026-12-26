@@ -25,7 +25,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use self::{environment::BaseEnvironment, package::ScriptPackage};
+use self::{environment::BaseEnvironment, package::ScriptPackage, phases::PlanProgress};
 use crate::{
     bin_links::BinLinksError,
     counters::{self, Counter},
@@ -81,6 +81,7 @@ pub enum LifecycleNotice {
         script: usize,
         message: String,
     },
+    Failing,
     Banner {
         id: Option<String>,
         script_event: String,
@@ -138,6 +139,31 @@ impl ScriptFailure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum LoggedRun {
+    Started {
+        script: usize,
+        package_id: Option<String>,
+        command: String,
+    },
+    Ended {
+        script: usize,
+        code: Option<i32>,
+        signal: Option<i32>,
+        spawn_errno: Option<i32>,
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct FailedRun {
+    #[source]
+    pub error: LifecycleError,
+    pub also_failed: Vec<ScriptFailure>,
+    pub log: Vec<LoggedRun>,
+}
+
 #[derive(Debug, Error)]
 pub enum LifecycleError {
     #[error("the `{}` script of {} failed", .0.script_event, .0.path.display())]
@@ -157,6 +183,23 @@ pub fn run_lifecycle_scripts(
     job: &LifecycleJob,
     umask: Umask,
     host: &impl LifecycleHost,
+) -> Result<(), Box<FailedRun>> {
+    let progress = PlanProgress::default();
+    run_with_progress(job, umask, host, &progress).map_err(|error| {
+        let (log, also_failed) = progress.into_log_and_other_failures();
+        Box::new(FailedRun {
+            error,
+            also_failed,
+            log,
+        })
+    })
+}
+
+fn run_with_progress(
+    job: &LifecycleJob,
+    umask: Umask,
+    host: &impl LifecycleHost,
+    progress: &PlanProgress,
 ) -> Result<(), LifecycleError> {
     crate::fault::point("run-scripts-before-ready");
     host.ask(&LifecycleNotice::Ready)
@@ -172,7 +215,7 @@ pub fn run_lifecycle_scripts(
         .runs_dependencies_scripts
         .then(|| ScriptPackage::of_project(&job.project))
         .transpose()?;
-    let ran = phases::run_plan(&runner)?;
+    let ran = phases::run_plan(&runner, progress)?;
     let finished = LifecycleNotice::PlanFinished { ran };
     if root.is_none() && job.root_events.is_empty() {
         return host.tell(&finished).map_err(LifecycleError::HostGone);

@@ -9,10 +9,13 @@ After a Fast-Path Install, npm was loaded only to run lifecycle scripts: `npm.lo
 - **npm's environment, in npm's order.** The order of variables is visible: `node-gyp` writes `npm_config_*` into `config.gypi` as it finds them. Rust's `Command` sorts variables, so the child calls `execve` with its own list. For the same reason `package.json` is parsed in JavaScript's key order.
 - **npm reports failures.** After a failed script the hook rolls back, loads npm and hands it an error with the fields `@npmcli/promise-spawn` sets. npm prints it, writes its debug log and picks the exit code.
 - **Every script starts from one process that isn't Node.** Starting a shell from it is cheap, and it adds `.bin` links between phases itself.
-
 - **Scripts stay in npm's process group.** As with npm, they can read a password from `/dev/tty`, and Ctrl-C in a terminal reaches them and their children. When npm dies, the runner exits too, so nothing but the scripts themselves outlives npm.
 
-When several required scripts fail within a few milliseconds, the error can name another one of them than npm's would. The runner starts scripts in npm's order and reports the failure it sees first, as npm does, but it starts them about four times as fast, so they end in another order. For scripts that end at once, npm names the last one that ended before its event loop first looked, because libuv closes handles last in, first out. That depends on how long Node takes to start a process, so the runner doesn't imitate it.
+When several required scripts fail, npm prints one of them. npm-reflink prints npm's error for the first one it notices, takes the exit code from it, and lists the others below, in npm's script order, with their exit codes and output. So you see everything there is to fix, whichever failed first. Optional packages that failed aren't listed, because npm goes on without them.
+
+The first failure can be another one than npm's when scripts fail within a few milliseconds of each other. The runner starts scripts in npm's order, but about four times as fast, so they end in another order. For scripts that end at once, npm names the last one that ended before its event loop first looked, because libuv closes handles last in, first out. That depends on how long Node takes to start a process, so the runner doesn't imitate it.
+
+npm's debug log of a failed install has npm's `run` lines for every script. The hook writes them when it loads npm to report the failure, so their timestamps are those of the end of the install. When every script succeeds, npm isn't loaded and there is no log.
 
 npm's lifecycle code still runs the scripts:
 

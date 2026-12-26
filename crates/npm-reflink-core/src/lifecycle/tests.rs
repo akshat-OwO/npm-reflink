@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs, io,
     os::unix::{
@@ -100,7 +101,7 @@ impl Project {
 }
 
 fn run(job: &LifecycleJob, host: &RecordingHost) -> Result<(), LifecycleError> {
-    run_lifecycle_scripts(job, Umask::new(0o022), host)
+    run_lifecycle_scripts(job, Umask::new(0o022), host).map_err(|failed| failed.error)
 }
 
 fn log(text: &str) -> String {
@@ -167,6 +168,55 @@ fn a_required_failure_waits_for_running_scripts_and_starts_no_more() {
     assert_eq!(failure.stderr.as_deref(), Some("err\n"));
     assert_eq!(failure.package_id.as_deref(), Some("a@1.0.0"));
     assert_eq!(project.log(), ["b"]);
+    let notices = host.notices();
+    let failing = notices
+        .iter()
+        .position(|notice| *notice == LifecycleNotice::Failing);
+    let last = LifecycleNotice::Finished { script: 1 };
+    let ended = notices.iter().position(|notice| *notice == last);
+    assert!(failing.is_some() && failing < ended, "{notices:?}");
+}
+
+#[test]
+fn every_required_failure_is_kept_in_plan_order() {
+    let mut project = Project::new();
+    let ends_after = |other: &str, code: u32| {
+        format!("while [ ! -e ../{other}-ended ]; do sleep 0.02; done; sleep 0.2; exit {code}")
+    };
+    project.script("a", "install", "touch ../a-ended; exit 3", json!({}));
+    project.script("b", "install", &ends_after("c", 4), json!({}));
+    let last = format!("trap 'touch ../c-ended' EXIT; {}", ends_after("a", 5));
+    project.script("c", "install", &last, json!({}));
+    project.script("d", "install", "exit 6", json!({ "optional": true }));
+    project.script("e", "install", "true", json!({}));
+    let job = project.job(json!({ "concurrency": 5 }));
+    let host = RecordingHost::default();
+    let failed = run_lifecycle_scripts(&job, Umask::new(0o022), &host).unwrap_err();
+    let LifecycleError::Script(first) = &failed.error else {
+        panic!("{failed}");
+    };
+    assert_eq!(first.code, Some(3));
+    let others = failed.also_failed.iter();
+    let others: Vec<_> = others
+        .map(|failure| (failure.package_id.as_deref(), failure.code))
+        .collect();
+    assert_eq!(
+        others,
+        [(Some("b@1.0.0"), Some(4)), (Some("c@1.0.0"), Some(5))]
+    );
+    let mut started = Vec::new();
+    let mut ended = BTreeMap::new();
+    for run in failed.log {
+        match run {
+            LoggedRun::Started { script, .. } => started.push(script),
+            LoggedRun::Ended { script, code, .. } => {
+                ended.insert(script, code);
+            }
+        }
+    }
+    assert_eq!(started, [0, 1, 2, 3, 4]);
+    let codes: Vec<_> = ended.into_values().map(Option::unwrap).collect();
+    assert_eq!(codes, [3, 4, 5, 6, 0]);
 }
 
 #[test]

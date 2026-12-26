@@ -35,18 +35,21 @@ function scriptPhaseBatches(scriptPlan, binPhases) {
   return batches;
 }
 
-async function runScriptsLimited(items, limit, start) {
+async function runScriptsLimited(items, limit, start, onOtherFailures) {
   let next = 0;
   let failure = null;
+  const others = [];
   const worker = async () => {
     while (failure === null && next < items.length) {
-      const item = items[next];
+      const index = next;
       next += 1;
       try {
-        await start(item);
+        await start(items[index]);
       } catch (err) {
         if (failure === null) {
           failure = { err };
+        } else {
+          others[index] = err;
         }
       }
     }
@@ -57,13 +60,14 @@ async function runScriptsLimited(items, limit, start) {
   }
   await Promise.all(workers);
   if (failure !== null) {
+    onOtherFailures(others.filter(Boolean));
     throw failure.err;
   }
 }
 
 async function runPlannedScripts(scriptPlan, binPhases, opts) {
   const { limit, trashedLocations, isBuilt, linkBins, saveBuilds, run } = opts;
-  const { onOptionalFailure, onSkipped } = opts;
+  const { onOptionalFailure, onOtherFailures, onSkipped } = opts;
   let nextBinPhase = 0;
   const linkBinPhasesBefore = (upTo) => {
     while (nextBinPhase < binPhases.length && binPhases[nextBinPhase].before <= upTo) {
@@ -85,7 +89,7 @@ async function runPlannedScripts(scriptPlan, binPhases, opts) {
       await saveBuilds(unbuilt);
     }
     const queue = batch.items.filter((item) => !isBuilt(item));
-    await runScriptsLimited(queue, limit, async (item) => {
+    const start = async (item) => {
       if (trashedLocations.has(item.location)) {
         onSkipped(item);
         return;
@@ -98,7 +102,8 @@ async function runPlannedScripts(scriptPlan, binPhases, opts) {
         }
         onOptionalFailure(item, err);
       }
-    });
+    };
+    await runScriptsLimited(queue, limit, start, onOtherFailures);
   }
   linkBinPhasesBefore(Infinity);
   if (!buildSaved) {

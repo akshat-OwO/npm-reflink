@@ -36,6 +36,7 @@ const harness = (scripts, opts = {}) => {
   let peak = 0;
   const trashedLocations = new Set();
   const saves = [];
+  const others = [];
   const run = async (item) => {
     active += 1;
     peak = Math.max(peak, active);
@@ -58,6 +59,7 @@ const harness = (scripts, opts = {}) => {
     },
     run,
     onSkipped: (item) => log.push(`skip ${item.event} ${item.location}`),
+    onOtherFailures: (failures) => others.push(...failures.map((err) => err.message)),
     onOptionalFailure: (item) => {
       log.push(`optional ${item.location}`);
       for (const loc of item.optionalRemovePaths) {
@@ -65,7 +67,7 @@ const harness = (scripts, opts = {}) => {
       }
     },
   });
-  return { result, log, saves, peak: () => peak, trashedLocations };
+  return { result, log, saves, others, peak: () => peak, trashedLocations };
 };
 
 const post = ['a', 'b', 'c', 'd'].map((n) => dep(`node_modules/${n}`, 'postinstall'));
@@ -148,6 +150,14 @@ const main = async () => {
       ],
       'case required: in-flight scripts finish, nothing new starts, no later phase or save',
     );
+    assert.deepEqual(h.others, [], 'case required: one failure has no others');
+  }
+  {
+    const locations = post.map((item) => item.location);
+    const [a, b, c] = locations;
+    const h = harness(post, { limit: 4, fail: [a, b, c], delays: { [a]: 90, [b]: 1, [c]: 40 } });
+    await assert.rejects(h.result, /failed node_modules\/b/, 'case several: the first one surfaces');
+    assert.deepEqual(h.others, [`failed ${a}`, `failed ${c}`], 'case several: others in plan order');
   }
   {
     const h = harness(

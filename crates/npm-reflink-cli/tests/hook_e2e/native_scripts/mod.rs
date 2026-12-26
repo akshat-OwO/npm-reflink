@@ -1,3 +1,4 @@
+mod failures;
 mod signals;
 
 use std::os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _};

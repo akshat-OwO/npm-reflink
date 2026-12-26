@@ -7,7 +7,7 @@ use std::{
 };
 
 use npm_reflink_core::lifecycle::{
-    LifecycleError, LifecycleHost, LifecycleJob, LifecycleNotice, run_lifecycle_scripts,
+    FailedRun, LifecycleError, LifecycleHost, LifecycleJob, LifecycleNotice, run_lifecycle_scripts,
 };
 use serde_json::{Value, json};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -57,16 +57,24 @@ fn serve() -> Result<(), ServeError> {
     let outcome = run_lifecycle_scripts(&job, npm_reflink_fs::process_umask(), &hook);
     let last = match outcome {
         Ok(()) => json!({ "event": "done" }),
-        Err(LifecycleError::HostGone(_)) => return Err(ServeError::HookGone),
-        Err(LifecycleError::Script(failure)) => json!({ "event": "failed", "script": failure }),
-        Err(LifecycleError::UnreadableManifest { reason, .. }) => {
-            json!({ "event": "failed", "unreadableManifest": reason })
-        }
-        Err(LifecycleError::Bins(err)) => {
-            json!({ "event": "failed", "message": err.to_string() })
-        }
+        Err(failed) => failed_message(*failed)?,
     };
     Ok(hook.write_line(&last)?)
+}
+
+fn failed_message(failed: FailedRun) -> Result<Value, ServeError> {
+    let (field, why) = match failed.error {
+        LifecycleError::HostGone(_) => return Err(ServeError::HookGone),
+        LifecycleError::Script(failure) => ("script", json!(failure)),
+        LifecycleError::UnreadableManifest { reason, .. } => ("unreadableManifest", json!(reason)),
+        LifecycleError::Bins(err) => ("message", json!(err.to_string())),
+    };
+    Ok(json!({
+        "event": "failed",
+        field: why,
+        "alsoFailed": failed.also_failed,
+        "log": failed.log,
+    }))
 }
 
 fn answers_until_npm_ends(from_hook: BufReader<UnixStream>) -> io::Result<mpsc::Receiver<()>> {

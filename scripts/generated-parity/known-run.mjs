@@ -6,10 +6,10 @@ import { splitKnown } from './known-issues.mjs';
 
 export const WORK = '/work';
 
-function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}' } = {}) {
+function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', tree = '', packages = {}, hidden = '{}', trace } = {}) {
   const locks = { 'package-lock.json': JSON.stringify({ packages }), 'node_modules/.package-lock.json': hidden };
   const files = Object.entries(locks).map(([file, text]) => `f ${file} 0644 1 ${createHash('sha256').update(text).digest('hex')} links=1\n`);
-  return { exit, stdout, stderr, locks, tree: files.join('') + tree };
+  return { exit, stdout, stderr, trace, locks, tree: files.join('') + tree };
 }
 
 export function known(plain, reflink, { npmMajor = 11, npmVersion = `${npmMajor}.99.0`, status = 'done', reason = null, run = ['ci'], packages = {}, testCase = {}, history = [{ edits: [], run, exit: 0 }] } = {}) {

@@ -195,7 +195,48 @@ const sameCounts = (before, after, ...names) => ['rest', ...names].every((name) 
 /** Whether `to` is at least `from`, and at most `limit` more. */
 const growsBy = (from, to, limit) => to >= from && to - from <= limit;
 
+/** The required dependency scripts that failed in a run, in npm's order, from what they recorded. */
+function requiredFailures({ trace = [] }, { packages = {} }, locked) {
+  return trace
+    .map(({ event, cwd, args }) => {
+      const [name, script] = event.split(':');
+      const at = cwd.slice(cwd.indexOf('node_modules/'));
+      const version = locked[at]?.version;
+      return { at, cwd, script, event, code: Number(args[1]), id: `${name}@${version}`, optional: locked[at]?.optional, command: packages[name]?.[version]?.scripts?.[script] };
+    })
+    .filter(({ code, command, optional }) => code !== 0 && command && !optional)
+    .sort((a, b) => a.at.localeCompare(b.at, 'en'));
+}
+
+/** What npm prints for one failed script. The recorder prints the event. */
+const npmErrorBlock = ({ code, cwd, command, event }) =>
+  [`code ${code}`, `path ${cwd}`, 'command failed', `command <work>/script-shell -c ${command}`, event].map((line) => `npm error ${line}\n`).join('');
+
+/** What npm-reflink prints below it for the others. */
+const otherFailures = (failures) =>
+  [
+    `${failures.length} more install script${failures.length === 1 ? '' : 's'} failed:`,
+    ...failures.map(({ id, script, code, event }) => `  ${id} (${script}, exit code ${code}): ${event}`),
+  ].map((line) => `npm error npm-reflink ${line}\n`).join('');
+
 export const RULES = [
+  {
+    // npm prints and exits with the failure it notices first. npm-reflink can notice another one first,
+    // and lists the others below npm's error.
+    known: 'several failed install scripts',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, workDir, testCase }) {
+      const [npmFailed, ourFailed] = [plain, reflink].map((run) => requiredFailures(run, testCase, lockedPackages(run)));
+      if (npmFailed.length < 2 || ourFailed.length < 2) return [];
+      const [npm, ours] = [plain, reflink].map(({ stderr }) => normalizeOutput(stderr, workDir).join('\n'));
+      const named = npmFailed.find((failure) => failure.code === plain.exit && npm.includes(npmErrorBlock(failure)));
+      const first = ourFailed.find((failure) => failure.code === reflink.exit && ours.includes(npmErrorBlock(failure)));
+      if (!named || !first) return [];
+      const listed = npmErrorBlock(first) + otherFailures(ourFailed.filter((failure) => failure !== first));
+      if (npm.replace(npmErrorBlock(named), () => listed) !== ours) return [];
+      return keysOf(entriesOf(found, 'stderr', 'exit'));
+    },
+  },
   {
     // An install straight from the lockfile runs no audit and prints npm's summary line without it.
     known: 'no audit on the Fast-Path',
