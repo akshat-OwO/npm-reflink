@@ -1,5 +1,6 @@
 const GIVE_OWN_FILES_TIMEOUT_MS = 30 * 60_000;
 const FIRST_NPM_MAJOR_IGNORING_PREPARE = 11;
+const LINK_LIFECYCLE_EVENTS = ['preinstall', 'install', 'postinstall', 'prepare'];
 
 function warnSharedFiles(message) {
   process.emit('log', 'warn', 'npm-reflink', stripControl(message));
@@ -69,44 +70,77 @@ function attachOwnFiles(x) {
     }
     return given.get(root);
   };
-  const preparedLinks = new WeakMap();
-  const linksWithPrepare = (tree) => {
+  x.giveOwnFilesToLink = async (prefix, folder, opts) => {
+    const trees = (await x.giveOwnFilesOnce(prefix, opts)) || [];
+    const modules = path.join(folder, 'node_modules');
+    if (!trees.includes(path.relative(prefix, modules)) && x.fs.existsSync(modules)) {
+      await x.giveOwnFilesOnce(folder, opts);
+    }
+  };
+  const linksByTree = new WeakMap();
+  const linksOf = (tree) => {
     if (!tree || !tree.inventory) {
       return [];
     }
-    if (!preparedLinks.has(tree)) {
-      const links = [...tree.inventory.values()].filter((node) => {
-        const { scripts } = (node.isLink && !node.isStoreLink && node.target.package) || {};
-        return Boolean(scripts && scripts.prepare);
-      });
-      preparedLinks.set(tree, links);
+    if (!linksByTree.has(tree)) {
+      const links = [...tree.inventory.values()].filter((node) => node.isLink && !node.isStoreLink);
+      linksByTree.set(tree, links);
     }
-    return preparedLinks.get(tree);
+    return linksByTree.get(tree);
   };
-  x.preparesLinksAnyway = () => {
-    const arb = x.activeArborist;
+  const runsScripts = (arb, link, ignoreScripts) => {
+    const options = arb.options || {};
+    const { filterSet } = arb.diff || {};
+    const omit = new Set(Array.isArray(options.omit) ? options.omit : []);
     if (
-      !arb ||
-      arb.options.binLinks === false ||
-      Number.parseInt(x.npmVersion, 10) >= FIRST_NPM_MAJOR_IGNORING_PREPARE
+      (filterSet && filterSet.size > 0 && !filterSet.has(link)) ||
+      link.inert ||
+      (omit.size > 0 && typeof link.shouldOmit === 'function' && link.shouldOmit(omit))
     ) {
       return false;
     }
-    const { filterSet } = arb.diff || {};
-    return linksWithPrepare(arb.idealTree).some(
-      (link) => !filterSet || filterSet.size === 0 || filterSet.has(link),
-    );
-  };
-  x.isPrepareOfLink = ({ event, path: folder }) => {
-    if (event !== 'prepare' || typeof folder !== 'string') {
+    const pkg = link.target.package || {};
+    const scripts = pkg.scripts || {};
+    if (ignoreScripts) {
+      return Boolean(scripts.prepare);
+    }
+    if (
+      !LINK_LIFECYCLE_EVENTS.some((event) => scripts[event]) &&
+      (pkg.gypfile === false || !x.fs.existsSync(path.join(link.target.path, 'binding.gyp')))
+    ) {
       return false;
     }
+    const gate = x.scriptGate();
+    return !gate || gate(link, options);
+  };
+  const answers = new WeakMap();
+  x.runsLinkScripts = (ignoreScripts) => {
     const arb = x.activeArborist;
-    return (
+    if (
       !arb ||
-      linksWithPrepare(arb.idealTree).some(
-        (link) => path.resolve(link.target.path) === path.resolve(folder),
-      )
+      !arb.diff ||
+      (ignoreScripts &&
+        (arb.options.binLinks === false ||
+          Number.parseInt(x.npmVersion, 10) >= FIRST_NPM_MAJOR_IGNORING_PREPARE))
+    ) {
+      return false;
+    }
+    if (!answers.has(arb.diff)) {
+      const runs = linksOf(arb.idealTree).some((link) => runsScripts(arb, link, ignoreScripts));
+      answers.set(arb.diff, runs);
+    }
+    return answers.get(arb.diff);
+  };
+  x.isScriptOfLink = ({ event, path: folder }, ignoreScripts) => {
+    if (!LINK_LIFECYCLE_EVENTS.includes(event) || typeof folder !== 'string') {
+      return false;
+    }
+    const { idealTree } = x.activeArborist || {};
+    const { actualTree } = x.loadedArborist || {};
+    return linksOf(idealTree || actualTree).some(
+      (link) =>
+        (ignoreScripts || !link.isWorkspace) &&
+        path.resolve(link.target.path) === path.resolve(folder),
     );
   };
   x.renewOwnFiles = async (prefix, opts) => {

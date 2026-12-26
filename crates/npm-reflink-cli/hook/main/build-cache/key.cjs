@@ -317,7 +317,7 @@ function arboristScriptGate(fs, path, arboristLib) {
     return (node, options) =>
       Boolean(options.dangerouslyAllowAllScripts) ||
       Boolean(node.isWorkspace) ||
-      isScriptAllowed(node, options.allowScripts) === true;
+      isScriptAllowed(node.target || node, options.allowScripts) === true;
   }
   if (source.includes('isScriptAllowed(node, this.options.allowScripts) === false')) {
     return (node, options) =>
