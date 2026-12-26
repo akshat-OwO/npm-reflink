@@ -27,9 +27,11 @@ pub enum Counter {
     LifecycleScriptsRan = 16,
     NativeFetchTarballs = 17,
     NativeFetchFallback = 18,
+    Stage4Resolve = 19,
+    Stage4Hit = 20,
 }
 
-const COUNTER_COUNT: usize = 19;
+const COUNTER_COUNT: usize = 21;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static VALUES: [AtomicU64; COUNTER_COUNT] = [const { AtomicU64::new(0) }; COUNTER_COUNT];
@@ -100,6 +102,8 @@ pub struct CountersSnapshot {
     pub lifecycle_scripts_ran: u64,
     pub native_fetch_tarballs: u64,
     pub native_fetch_fallback: u64,
+    pub stage4_resolve: u64,
+    pub stage4_hit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -130,6 +134,8 @@ pub fn snapshot() -> CountersSnapshot {
         lifecycle_scripts_ran: get(Counter::LifecycleScriptsRan),
         native_fetch_tarballs: get(Counter::NativeFetchTarballs),
         native_fetch_fallback: get(Counter::NativeFetchFallback),
+        stage4_resolve: get(Counter::Stage4Resolve),
+        stage4_hit: get(Counter::Stage4Hit),
     }
 }
 

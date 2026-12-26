@@ -1,10 +1,11 @@
 use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
 use super::{
-    LoadedProject, Pass, RunCtx,
+    LoadedProject, Pass, Resolution, RunCtx,
     private_files::{
         entries_scripts_may_change, give_own_files_before_scripts, own_files, trees_with_own_files,
     },
+    resolve_here::resolve_here,
     unchanged::answer_if_unchanged,
 };
 use crate::{
@@ -94,6 +95,7 @@ pub(super) fn evaluate<'r>(
     materializer: &'r dyn PackageMaterializer,
     early: Option<&EarlyStaging<'_>>,
     pass: Pass,
+    resolution: &mut Resolution,
 ) -> Result<ControlFlow<FastPathResult, RunCtx<'r>>, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -115,7 +117,7 @@ pub(super) fn evaluate<'r>(
     if !opts.post_resolve() && pass == Pass::First {
         recover_interrupted(opts, materializer, &owned);
     }
-    let evaluated = evaluate_dir_skipping(
+    let mut evaluated = evaluate_dir_skipping(
         &opts.cwd,
         opts.command.as_deref(),
         &opts.npm_argv,
@@ -126,6 +128,11 @@ pub(super) fn evaluate<'r>(
         &opts.integrity_dirs(),
         &owned,
     );
+    if pass == Pass::First
+        && let Some(resolved) = resolve_here(opts, &evaluated, &owned, resolution)
+    {
+        evaluated = resolved;
+    }
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
     let resolvable = evaluated.resolvable;

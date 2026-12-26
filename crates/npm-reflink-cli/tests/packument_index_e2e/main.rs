@@ -30,6 +30,8 @@ mod cold_ingest;
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
+mod resolver;
+#[cfg(test)]
 mod support;
 #[cfg(test)]
 mod warm_index;

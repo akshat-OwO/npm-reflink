@@ -8,6 +8,7 @@ use std::{
 
 use crate::{
     cacache::{CacacheBridge, UsedEntries},
+    counters::{self, Counter},
     eligibility::{IneligibleReason, InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
@@ -30,6 +31,7 @@ use crate::{
 mod commit;
 mod plan;
 mod private_files;
+mod resolve_here;
 mod rounds;
 mod stage;
 mod unchanged;
@@ -153,6 +155,13 @@ pub(super) enum Pass {
     WithBundles,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Resolution {
+    HereIfPossible,
+    Here,
+    ByNpm,
+}
+
 pub(crate) fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
@@ -161,7 +170,39 @@ pub(crate) fn run_fast_path_inner(
     native: Option<&mut NativeRun<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let mut opened = None;
-    let installed = run_passes(opts, materializer, session, early, native, &mut opened);
+    let mut native = native;
+    let mut resolution = if session.is_none() && early.is_none() {
+        Resolution::HereIfPossible
+    } else {
+        Resolution::ByNpm
+    };
+    let mut installed = run_passes(
+        opts,
+        materializer,
+        session,
+        early,
+        native.as_deref_mut(),
+        &mut opened,
+        &mut resolution,
+    );
+    if resolution == Resolution::Here
+        && let Ok(result) = &installed
+    {
+        if matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop) {
+            counters::inc(Counter::Stage4Hit);
+        } else {
+            resolution = Resolution::ByNpm;
+            installed = run_passes(
+                opts,
+                materializer,
+                None,
+                None,
+                native,
+                &mut opened,
+                &mut resolution,
+            );
+        }
+    }
     let Some(OpenedStore { store, bridge }) = opened else {
         return installed;
     };
@@ -218,11 +259,18 @@ fn run_passes(
     mut early: Option<&mut EarlyStaging<'_>>,
     mut native: Option<&mut NativeRun<'_>>,
     opened: &mut Option<OpenedStore>,
+    resolution: &mut Resolution,
 ) -> Result<FastPathResult, FastPathError> {
     let mut pass = Pass::First;
     let mut unread_before: BTreeSet<String> = BTreeSet::new();
     loop {
-        let mut ctx = proceed!(plan::evaluate(opts, materializer, early.as_deref(), pass)?);
+        let mut ctx = proceed!(plan::evaluate(
+            opts,
+            materializer,
+            early.as_deref(),
+            pass,
+            resolution
+        )?);
         let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
         let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
         ctx.reads_bundles = !unread.is_empty() && unread != unread_before;

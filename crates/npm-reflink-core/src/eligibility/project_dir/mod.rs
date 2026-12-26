@@ -82,17 +82,24 @@ impl IntegrityDirs {
         home: Option<&Path>,
         config: &NpmConfig,
     ) -> LocalLookup {
-        let store_root = self
-            .store_dir
+        let store_root = self.store_root(env, home);
+        let cacache_dir = self.cacache_root(cwd, home, config);
+        LocalLookup::new(store_root.as_deref(), cacache_dir).fetching_misses(self.fetch_misses)
+    }
+
+    fn store_root(&self, env: &BTreeMap<String, String>, home: Option<&Path>) -> Option<PathBuf> {
+        self.store_dir
             .clone()
             .or_else(|| {
                 env.get(crate::store::STORE_DIR_ENV)
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             })
-            .or_else(|| home.map(|h| h.join(crate::store::DEFAULT_STORE_DIR_NAME)));
-        let cacache_dir = self
-            .cacache_dir
+            .or_else(|| home.map(|h| h.join(crate::store::DEFAULT_STORE_DIR_NAME)))
+    }
+
+    fn cacache_root(&self, cwd: &Path, home: Option<&Path>, config: &NpmConfig) -> Option<PathBuf> {
+        self.cacache_dir
             .clone()
             .or_else(|| {
                 config
@@ -104,8 +111,7 @@ impl IntegrityDirs {
                     h.join(crate::cacache::DEFAULT_NPM_CACHE_DIR_NAME)
                         .join(crate::cacache::CACACHE_DIR_NAME)
                 })
-            });
-        LocalLookup::new(store_root.as_deref(), cacache_dir).fetching_misses(self.fetch_misses)
+            })
     }
 }
 
@@ -426,3 +432,6 @@ pub(crate) fn evaluate_lockfile_raw(
 
 mod load;
 use load::*;
+
+mod resolve_here;
+pub(crate) use resolve_here::{ProjectInputs, could_resolve_here, evaluate_resolving_here};

@@ -205,6 +205,7 @@ pub(crate) enum LockfileSaveReason {
     NormalizedBin,
     TopEntry,
     Recomputed,
+    ResolvedHere,
     #[default]
     FormatMismatch,
 }
@@ -373,6 +374,12 @@ impl Plan {
             converted: fresh.converted,
             reason: fresh.reason,
         }))
+    }
+
+    pub(crate) fn is_resolved_here(&self) -> bool {
+        self.noop_lockfile_save
+            .as_deref()
+            .is_some_and(|save| save.reason == LockfileSaveReason::ResolvedHere)
     }
 
     pub fn is_linked(&self) -> bool {

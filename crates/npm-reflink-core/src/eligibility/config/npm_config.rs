@@ -362,6 +362,11 @@ impl NpmConfig {
         }
     }
 
+    pub(in crate::eligibility) fn resolves_like_verified_npm(&self) -> bool {
+        self.version()
+            .is_some_and(|version| ((11, 11, 0)..(13, 0, 0)).contains(&version))
+    }
+
     pub fn with_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
         self

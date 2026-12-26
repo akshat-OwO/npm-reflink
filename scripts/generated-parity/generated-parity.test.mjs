@@ -16,6 +16,7 @@ import { known, WORK } from './known-run.mjs';
 import { describeCase } from './project.mjs';
 import { Registry, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
+import { resolverCase } from './resolver-cases.mjs';
 import { failsLike, shrink, signatureOf } from './shrink.mjs';
 import { renderSummary } from './summary.mjs';
 
@@ -53,6 +54,18 @@ test('generated projects have everything the generator promises', () => {
   }
   assert.deepEqual([...missing], []);
   assert.ok(colliding > 30, `only ${colliding} projects have packages that claim the same bin`);
+});
+
+test('projects for the resolver have nothing it leaves to npm', () => {
+  let updates = 0;
+  for (let i = 0; i < 200; i += 1) {
+    const testCase = resolverCase(`resolver:${i}`);
+    assert.doesNotMatch(JSON.stringify(testCase), /peerDep|bundle|overrides|workspaces|npm:|npm-shrinkwrap/i, testCase.seed);
+    assert.deepEqual(Object.keys(testCase.files), ['package.json'], testCase.seed);
+    assert.ok(testCase.steps[1].edits.some(({ remove }) => remove === 'package-lock.json'), testCase.seed);
+    updates += testCase.steps.filter(({ edits }) => edits.some(({ key }) => key)).length;
+  }
+  assert.ok(updates > 200, `only ${updates} steps change package.json`);
 });
 
 test('an edit sets, deletes and creates, and drops a section it empties', () => {

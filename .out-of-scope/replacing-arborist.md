@@ -29,7 +29,9 @@ On large repositories (`gutenberg`), #146 showed that Arborist's `reify` step—
 
 Closing that gap would require skipping Arborist and implementing dependency resolution and lockfile generation in Rust. Reproducing Arborist's hoisting (`placeDep`), peer-dependency resolution and conflicts, overrides, workspaces, dependency flag computation, HTTP cache freshness semantics ([ADR 0002](../docs/adr/0002-delegate-network-fetches-to-npm.md)), and exact `package-lock.json` v3 output across npm 10, 11, and 12 carries too much drift risk against **Parity with npm**. The project's priority is correctness, bug fixes, and beating plain npm in every scenario rather than racing `pnpm`/`bun` by reimplementing Arborist.
 
-A future proposal to revisit this should start with a strictly scoped, warm-cache-only Fast-Path design (falling back to npm on any stale packument, peer conflict, workspace, or unsupported option) backed by a byte-for-byte `package-lock.json` parity suite across npm 10, 11, and 12.
+## What was added since
+
+[ADR 0018](../docs/adr/0018-resolve-simple-projects-without-arborist.md) adds the strictly scoped design this note asked for: the In-Process Resolver resolves projects without peers, overrides, workspaces, bundles or non-registry dependencies, only while every packument is fresh in npm's cache. Everything else still goes to Arborist, and widening that set stays out of scope unless a proposal brings byte-for-byte `package-lock.json` evidence for the added case on every npm version it covers. npm 10, and npm 11 before 11.11.0, always go to Arborist.
 
 ## Prior requests
 

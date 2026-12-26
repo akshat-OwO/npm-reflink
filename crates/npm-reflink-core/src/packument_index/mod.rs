@@ -2,6 +2,7 @@ mod atomic_write;
 mod index_builder;
 mod json_scanner;
 mod model;
+mod reader;
 mod store;
 
 use std::{
@@ -18,6 +19,7 @@ use flate2::read::MultiGzDecoder;
 pub use index_builder::build_from_bytes;
 use json_scanner::JsonScanner;
 pub use model::{AltVersion, PackumentIndex, SliceRef, SubVersionsIndex, VersionEntry};
+pub(crate) use reader::{IndexedPackument, IndexedVersion};
 use serde::{Serialize, Serializer, ser::SerializeSeq as _};
 use serde_json::Value;
 use sha2::{Digest as _, Sha512};

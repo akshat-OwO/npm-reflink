@@ -64,6 +64,10 @@ _Avoid_: integrity cache, sha cache
 The record in the Package Store of what version selection reads from a packument npm cached (its dist-tags, publish times, and each version's deprecation and engines), keyed by the integrity of the cached packument body, so a warm resolving install picks versions without parsing the whole packument.
 _Avoid_: packument cache, metadata cache, packument digest
 
+**In-Process Resolver**:
+What resolves a missing or out-of-date lockfile inside the Fast-Path Install, from packuments that are fresh in npm's cache, for projects without peers, overrides, workspaces, bundles or non-registry dependencies. Everything else is left to npm's Arborist.
+_Avoid_: stage 4, Rust resolver, Arborist replacement
+
 **Git Memo**:
 The record in the Package Store (`<store>/v2/git`) of which Store Entry holds what npm prepared and packed for a Git dependency, and of the `gitignore-fallback` warning npm printed while packing it, keyed by the dependency's pinned `resolved` URL, where npm got the files (the host's tarball or a clone), and the npm, Node, platform, and config inputs that can change that result.
 _Avoid_: git cache, prepared cache, git index

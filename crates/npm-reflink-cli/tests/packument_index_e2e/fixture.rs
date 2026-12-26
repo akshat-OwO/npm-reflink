@@ -313,6 +313,7 @@ impl Fixture {
             .env_remove("NPM_REFLINK_NATIVE_FETCH")
             .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
             .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+            .env("NPM_REFLINK_RESOLVER", "0")
             .args(args);
         cmd
     }
