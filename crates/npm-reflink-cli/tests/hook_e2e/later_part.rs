@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use super::*;
 
 const LATER_PART: &str = "\nfunction npmReflinkLaterPart(";
-const LATER_CACHE: &str = ".later-";
+const LATER_CACHE: &str = ".later-used-";
 
 fn cut_off_in_the_later_part(hook: &Path) {
     let main = fs::read_dir(hook.parent().unwrap())

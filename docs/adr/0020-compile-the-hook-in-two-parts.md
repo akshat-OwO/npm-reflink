@@ -16,6 +16,10 @@ An install with a lockfile never calls about half of the hook. As one part, ever
 
 There is no code cache yet, so someone has to compile the later part, and an install that never uses it shouldn't wait for that. The first install therefore compiles it while the binary works. If the project has a lockfile, the hook starts the binary without blocking right away and compiles in the meantime. In every other install the binary starts blocking, and only starts again without blocking if it has something to download ([ADR 0018](0018-download-plain-registry-tarballs-in-rust.md)). An install that ends without such a wait compiles the later part when npm exits.
 
+## The later part's cache is written twice
+
+V8 puts only the functions it has compiled so far into a code cache. A cache written before the later part has run holds little more than its top level, so each install that uses the part would compile its functions again. When an install has used the later part, the hook therefore writes a second cache, `later-used`, at npm's exit. Later installs read that one first. It is written once, and again only if V8 rejects it.
+
 ## Considered options
 
 - **Two files.** Rejected: an upgrade between the two reads gives an install parts of two versions.

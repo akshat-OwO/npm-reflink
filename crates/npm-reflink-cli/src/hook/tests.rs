@@ -110,7 +110,7 @@ fn a_hook_file_that_differs_in_any_way_is_written_again() {
 
 #[test]
 fn writing_the_hook_keeps_the_code_caches_of_both_its_parts() {
-    const KINDS: [&str; 2] = ["", "later-"];
+    const KINDS: [&str; 3] = ["", "later-", "later-used-"];
     let home = TempDir::new().unwrap();
     let bin = Path::new("/opt/npm-reflink");
     let hook = ensure_hook_file(home.path(), Some(bin)).unwrap();

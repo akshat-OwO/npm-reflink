@@ -72,19 +72,22 @@ const HANDLED_COMMANDS = [
   } catch {
   }
 
-  const compile = (code, cache, options) => {
+  const compile = (code, caches, options) => {
     let cachedData;
-    if (cache !== null) {
+    let readFrom = null;
+    for (const cache of caches) {
       try {
         cachedData = fs.readFileSync(cache);
+        readFrom = cache;
+        break;
       } catch {
       }
     }
     const vm = require('node:vm');
     const script = new vm.Script(`(${code}\n)`, { filename: file, cachedData, ...options });
     const isNew = cachedData === undefined || script.cachedDataRejected;
-    const save = () => {
-      if (cache === null || !isNew) {
+    const save = (cache) => {
+      if (!cache || (!isNew && cache === readFrom)) {
         return;
       }
       const tmp = `${cache}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
@@ -108,7 +111,7 @@ const HANDLED_COMMANDS = [
   try {
     part = compile(
       `function (exports, require, module, __filename, __dirname) { ${first}\n}`,
-      cacheFile,
+      cacheFile ? [cacheFile] : [],
     );
   } catch {
   }
@@ -132,15 +135,21 @@ const HANDLED_COMMANDS = [
   if (part.isNew) {
     process.once('exit', () => {
       if (main.npmReflinkServed === true) {
-        part.save();
+        part.save(cacheFile);
       }
     });
   }
   if (laterAt !== -1) {
-    const cache = cacheFile && cacheFile.replace(`${file}.`, `${file}.later-`);
+    const [used, unused] = ['later-used', 'later'].map(
+      (name) => cacheFile && cacheFile.replace(`${file}.`, `${file}.${name}-`),
+    );
     main.npmReflinkLater = {
       isFirstStart: part.isNew,
-      compile: (line) => compile(source.slice(laterAt + 1), cache, { lineOffset: line - 1 }),
+      caches: { used, unused },
+      compile: (line) =>
+        compile(source.slice(laterAt + 1), cacheFile ? [used, unused] : [], {
+          lineOffset: line - 1,
+        }),
     };
   }
   part.value.call(main.exports, main.exports, Module.createRequire(file), main, file, __dirname);

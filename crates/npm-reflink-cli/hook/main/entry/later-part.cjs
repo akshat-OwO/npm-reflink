@@ -19,7 +19,8 @@ function laterPart() {
 }
 
 function saveLaterPart() {
-  compileLaterPart().save();
+  const { used, unused } = module.npmReflinkLater.caches;
+  compileLaterPart().save(loadedLaterPart ? used : unused);
   isLaterPartSaved = true;
 }
 
