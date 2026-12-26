@@ -1,5 +1,5 @@
 use crate::{
-    Rule::{self, HookHeader, HookManifest},
+    Rule::{self, HookHeader, HookLiteral, HookManifest},
     classify::LOADER_HEADER,
     rules::{HookTree, check_hook},
 };
@@ -116,6 +116,26 @@ fn placeholders_live_once_in_the_prelude() {
             row(HookHeader, "main/other.cjs", 2),
             row(HookHeader, "main/other.cjs", 3),
             row(HookHeader, "main/prelude.cjs", 1),
+        ]
+    );
+}
+
+#[test]
+fn literals_that_dropped_indentation_would_change_are_reported() {
+    let order = "prelude.cjs\nother.cjs\n";
+    let other = "const code = `${\n  a ? `b ${c}` : ''\n}`;\nconst quote = /[`]/;\n\
+                 const text = `first\n  second`;\nconst tail = `${a} b\n  c`;\n\
+                 const string = 'one\\\n  two';\n";
+    let t = tree(
+        Some(order),
+        &[("prelude.cjs", PRELUDE), ("other.cjs", other)],
+    );
+    assert_eq!(
+        found(&t),
+        [
+            row(HookLiteral, "main/other.cjs", 5),
+            row(HookLiteral, "main/other.cjs", 7),
+            row(HookLiteral, "main/other.cjs", 9),
         ]
     );
 }

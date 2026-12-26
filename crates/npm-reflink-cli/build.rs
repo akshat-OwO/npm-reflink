@@ -70,7 +70,16 @@ fn bundle(manifest_dir: &Path) -> BuildResult<String> {
         }
     }
     check_functions(&out)?;
-    one_byte_per_character(&out)
+    one_byte_per_character(&without_indentation(&out))
+}
+
+fn without_indentation(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    for line in script.lines() {
+        out.push_str(line.trim_start_matches(' '));
+        out.push('\n');
+    }
+    out
 }
 
 fn one_byte_per_character(script: &str) -> BuildResult<String> {

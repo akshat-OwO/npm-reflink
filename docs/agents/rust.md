@@ -46,6 +46,7 @@ A test file is one of `crates/*/tests/**/*.rs`, `src/**/tests.rs`, `src/**/tests
 | L10 `hook-manifest` | `hook/main.order` lists every fragment under `hook/main/` exactly once and nothing else. Fragments are kebab-case `.cjs` files. |
 | L11 `hook-header` | `loader.cjs` keeps its line-1 header. `'__NPM_REFLINK_VERSION__'`, `'__NPM_REFLINK_BIN__'`, `'__NPM_REFLINK_BIN_SIZE__'`, `'__NPM_REFLINK_SUPPORTED_NPM_MAJORS__'` and `'__NPM_REFLINK_MINIMUM_NPM_VERSION__'` occur once each, in `prelude.cjs`. |
 | L12 `silent-error-drop` | No `let _ = ..` without `?` discarding the result of critical filesystem write, link, store ingest/repair, swap/rollback, lock, or Hidden Lockfile persistence calls in production Rust files. |
+| L13 `hook-literal` | No string or template literal in `hook/main/` spans lines, because `build.rs` drops the bundle's indentation. A `${...}` may. |
 
 - **Module roots are `foo/mod.rs`.** Never put `foo.rs` beside a `foo/` directory. `clippy::self_named_module_files` denies it.
 - **Tests sit beside the module, never inline.** Write `#[cfg(test)] mod tests;` in `foo/mod.rs` and put the tests in `foo/tests.rs`, or in `foo/tests/mod.rs` and its children past 800 lines. `use super::*` works unchanged. An integration test that outgrows one file becomes a directory target ([testing guide](testing.md#where-tests-live)).
