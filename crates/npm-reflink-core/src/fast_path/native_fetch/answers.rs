@@ -3,6 +3,7 @@ use std::{
     fmt,
     io::{self, Read},
     path::Path,
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::SystemTime,
 };
 
@@ -13,6 +14,86 @@ use crate::{
 
 const MOST_REDIRECTS: usize = 20;
 const REDIRECT_DRAIN_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone)]
+pub(super) struct OriginSlots {
+    inner: Arc<(Mutex<OriginState>, Condvar)>,
+}
+
+struct OriginState {
+    limit: usize,
+    in_flight: BTreeMap<String, usize>,
+    cancelled: bool,
+}
+
+pub(super) struct OriginPermit {
+    slots: OriginSlots,
+    origin: String,
+}
+
+impl OriginSlots {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(OriginState {
+                    limit: limit.max(1),
+                    in_flight: BTreeMap::new(),
+                    cancelled: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub(super) fn acquire(&self, origin: String) -> Option<OriginPermit> {
+        let (lock, notify) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.cancelled && state.in_flight.get(&origin).copied().unwrap_or(0) >= state.limit
+        {
+            state = notify.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.cancelled {
+            return None;
+        }
+        *state.in_flight.entry(origin.clone()).or_insert(0) += 1;
+        Some(OriginPermit {
+            slots: self.clone(),
+            origin,
+        })
+    }
+
+    pub(super) fn cancel(&self) {
+        let (lock, notify) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        notify.notify_all();
+    }
+}
+
+impl Drop for OriginPermit {
+    fn drop(&mut self) {
+        let (lock, notify) = &*self.slots.inner;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = state.in_flight.get_mut(&self.origin) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.in_flight.remove(&self.origin);
+            }
+        }
+        notify.notify_all();
+    }
+}
+
+struct PermittedBody {
+    inner: Box<dyn Read + Send>,
+    _permit: OriginPermit,
+}
+
+impl Read for PermittedBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
 
 const KEPT_RESPONSE_HEADERS: [&str; 12] = [
     "cache-control",
@@ -67,6 +148,7 @@ pub(super) struct Tarball {
 pub(super) fn request_tarball(
     client: &dyn RegistryClient,
     cacache_dir: &Path,
+    slots: &OriginSlots,
     mut request: RegistryRequest,
 ) -> Result<Tarball, Failure> {
     let mut redirects = Vec::new();
@@ -77,6 +159,11 @@ pub(super) fn request_tarball(
             Ok(Some(_)) => return Err("npm's cache has an answer for the URL".to_owned().into()),
             Err(err) => return Err(format!("npm's cache can't be read: {err}").into()),
         }
+        let origin = request_origin_key(&request.url)
+            .ok_or_else(|| "the request URL is not a plain URL".to_owned())?;
+        let permit = slots
+            .acquire(origin)
+            .ok_or_else(|| "download cancelled".to_owned())?;
         let RegistryResponse {
             status,
             headers,
@@ -89,11 +176,15 @@ pub(super) fn request_tarball(
                 return Ok(Tarball {
                     redirects,
                     answer,
-                    body,
+                    body: Box::new(PermittedBody {
+                        inner: body,
+                        _permit: permit,
+                    }),
                 });
             }
             301 | 302 | 303 | 307 | 308 => {
                 let _ = io::copy(&mut body.take(REDIRECT_DRAIN_BYTES), &mut io::sink());
+                drop(permit);
                 let target = headers
                     .get("location")
                     .and_then(|location| redirect_target(&request.url, location))
@@ -211,6 +302,15 @@ fn split_url(url: &str) -> Option<(&str, &str, &str)> {
     let slash = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(slash);
     Some((scheme, authority, path))
+}
+
+pub(super) fn request_origin_key(url: &str) -> Option<String> {
+    let (scheme, host, port) = url_origin(url)?;
+    Some(format!(
+        "{}://{}:{port}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    ))
 }
 
 fn url_origin(url: &str) -> Option<(&str, &str, u16)> {

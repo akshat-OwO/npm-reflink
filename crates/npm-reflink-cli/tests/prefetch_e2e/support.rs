@@ -306,7 +306,9 @@ impl Fixture {
         env: &[(&str, &str)],
     ) -> Command {
         let mut cmd = hooked_npm_cmd(project, self.scratch.path(), cache, store, &self.hook, true);
-        cmd.env_remove("NPM_REFLINK_PREFETCH").args(args);
+        cmd.env_remove("NPM_REFLINK_PREFETCH")
+            .env_remove("NPM_REFLINK_NATIVE_FETCH")
+            .args(args);
         for (key, value) in env {
             cmd.env(key, value);
         }

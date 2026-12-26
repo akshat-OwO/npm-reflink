@@ -72,6 +72,7 @@ fn hooked_install(
 ) -> Output {
     hooked_npm_cmd(dir, scratch, cache, store, hook, true)
         .env_remove("NPM_REFLINK_PREFETCH")
+        .env_remove("NPM_REFLINK_NATIVE_FETCH")
         .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
         .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
         .env("npm_config_registry", registry.url(""))

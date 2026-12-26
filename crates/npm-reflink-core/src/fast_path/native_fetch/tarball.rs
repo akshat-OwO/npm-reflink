@@ -3,8 +3,8 @@ use std::io::{self, Cursor, Read, Write as _};
 use sha2::{Digest as _, Sha512};
 
 use super::{
-    answers::{Failure, Tarball, request_tarball},
-    pool::Job,
+    answers::{Failure, OriginSlots, Tarball, request_tarball},
+    pool::{DiskWork, Job},
 };
 use crate::{
     cacache::{
@@ -35,6 +35,8 @@ pub(super) enum Downloaded {
 pub(super) fn download(
     client: &dyn RegistryClient,
     bridge: &CacacheBridge,
+    slots: &OriginSlots,
+    disk: &DiskWork,
     job: Job,
 ) -> Result<Downloaded, Failure> {
     let Job { integrity, request } = job;
@@ -43,7 +45,7 @@ pub(super) fn download(
         redirects,
         answer,
         mut body,
-    } = request_tarball(client, bridge.cacache_dir(), request)?;
+    } = request_tarball(client, bridge.cacache_dir(), slots, request)?;
     let answers = Answers {
         redirects,
         last: answer,
@@ -60,12 +62,19 @@ pub(super) fn download(
             bytes,
         })));
     }
-    store_large(bridge, integrity, &answers, Cursor::new(bytes).chain(body))?;
+    store_large(
+        bridge,
+        disk,
+        integrity,
+        &answers,
+        Cursor::new(bytes).chain(body),
+    )?;
     Ok(Downloaded::Stored)
 }
 
 pub(super) fn store_small(
     bridge: &CacacheBridge,
+    disk: &DiskWork,
     small: Small,
     stored: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), Failure> {
@@ -79,6 +88,9 @@ pub(super) fn store_small(
     if Integrity::from_sha512_bytes(digest) != integrity {
         return Err(Failure::wrong_content());
     }
+    let _disk = disk
+        .enter()
+        .ok_or_else(|| "download cancelled".to_owned())?;
     let _guard = bridge
         .store()
         .read_guard()
@@ -98,10 +110,14 @@ pub(super) fn store_small(
 
 fn store_large(
     bridge: &CacacheBridge,
+    disk: &DiskWork,
     integrity: Integrity,
     answers: &Answers,
     body: impl Read,
 ) -> Result<(), Failure> {
+    let _disk = disk
+        .enter()
+        .ok_or_else(|| "download cancelled".to_owned())?;
     let content = ContentWriter::create(bridge.cacache_dir()).map_err(|err| err.to_string())?;
     let mut tee = Tee {
         body,
@@ -123,7 +139,12 @@ fn store_large(
             }
         }
     }
-    let Tee { content, size, .. } = tee;
+    let Tee {
+        content,
+        size,
+        body,
+    } = tee;
+    drop(body);
     content
         .commit_verified(&integrity)
         .and_then(|()| answers.record(bridge, &integrity, size))

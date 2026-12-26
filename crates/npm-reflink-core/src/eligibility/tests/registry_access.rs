@@ -198,6 +198,9 @@ fn leaves_settings_it_cannot_follow_to_npm() {
             true,
         ),
         ("maxsockets=0", "maxsockets=0", vec![], vec![], false),
+        ("maxsockets=64", "maxsockets=64", vec![], vec![], true),
+        ("maxsockets=65", "maxsockets=65", vec![], vec![], false),
+        ("maxsockets=100", "maxsockets=100", vec![], vec![], false),
         ("proxy variable", "", vec![proxy], vec![], false),
         (
             "proxy bypassed",

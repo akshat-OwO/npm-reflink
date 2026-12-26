@@ -163,6 +163,7 @@ mkdir -p "$ISO_HOME" "$ISO_CACHE" "$ISO_STORE" "$PROJECTS"
 
 run_env() {
   env -u NODE_OPTIONS -u NPM_REFLINK -u NPM_REFLINK_BIN -u NPM_REFLINK_ACTIVE_DIRS \
+    -u NPM_REFLINK_NATIVE_FETCH \
     HOME="$ISO_HOME" \
     npm_config_cache="$ISO_CACHE" \
     npm_config_userconfig="$ISO_USERCONFIG" \

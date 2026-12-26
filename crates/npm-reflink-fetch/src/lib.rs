@@ -47,6 +47,7 @@ impl HttpClient {
             .user_agent(AutoHeaderValue::None)
             .accept(AutoHeaderValue::None)
             .accept_encoding(AutoHeaderValue::None)
+            .timeout_resolve(Some(settings.timeout))
             .timeout_connect(Some(settings.timeout))
             .timeout_send_request(Some(settings.timeout))
             .timeout_recv_response(Some(settings.timeout))
@@ -54,14 +55,15 @@ impl HttpClient {
             .timeout_per_write(Some(settings.timeout))
             .input_buffer_size(BUFFER_BYTES)
             .output_buffer_size(REQUEST_BUFFER_BYTES)
-            .max_idle_connections(settings.max_sockets.saturating_mul(4))
+            .max_idle_connections(settings.max_sockets.saturating_mul(4).max(64))
             .max_idle_connections_per_host(settings.max_sockets)
             .tls_config(tls)
             .build();
         let connector = RacingConnector::default();
+        let resolver = CachingResolver::new(connector.clone());
         let chained = connector.clone().chain(RustlsConnector::default());
         Self {
-            agent: Agent::with_parts(config, chained, CachingResolver::default()),
+            agent: Agent::with_parts(config, chained, resolver),
             connector,
         }
     }
@@ -73,6 +75,9 @@ impl HttpClient {
 
 impl RegistryClient for HttpClient {
     fn get(&self, request: &RegistryRequest) -> Result<RegistryResponse, RegistryError> {
+        if self.connector.is_cancelled() {
+            return Err(RegistryError("download cancelled".to_owned()));
+        }
         let mut call = self
             .agent
             .get(&request.url)

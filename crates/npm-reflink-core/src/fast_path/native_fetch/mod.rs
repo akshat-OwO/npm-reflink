@@ -1,11 +1,11 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
 use self::{
-    answers::Failure,
-    pool::{Finished, Job, Pool},
+    answers::{Failure, request_origin_key},
+    pool::{Finished, Job, MOST_FETCHERS, Pool},
 };
 use crate::{
     cacache::CacacheBridge,
@@ -145,7 +145,16 @@ impl NativeRun<'_> {
                 request: tarball,
             });
         }
-        let settings = access.settings();
+        let mut settings = access.settings();
+        if needed_fetchers(&jobs, settings.max_sockets)? > MOST_FETCHERS {
+            return Err(format!(
+                "needs more than {MOST_FETCHERS} concurrent connections"
+            ));
+        }
+        let budget = self.fetch.budget();
+        if !budget.is_zero() {
+            settings.timeout = settings.timeout.min(budget);
+        }
         let client = self
             .fetch
             .connect(settings)
@@ -249,4 +258,17 @@ impl NativeRun<'_> {
         });
         Downloads::Complete(fetched)
     }
+}
+
+fn needed_fetchers(jobs: &[Job], max_sockets: usize) -> Result<usize, String> {
+    let mut by_origin: BTreeMap<String, usize> = BTreeMap::new();
+    for job in jobs {
+        let origin = request_origin_key(&job.request.url)
+            .ok_or_else(|| "a tarball URL is not a plain URL".to_owned())?;
+        *by_origin.entry(origin).or_insert(0) += 1;
+    }
+    Ok(by_origin
+        .values()
+        .map(|count| max_sockets.min(*count))
+        .sum())
 }

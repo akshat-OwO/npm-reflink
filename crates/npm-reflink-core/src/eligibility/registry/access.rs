@@ -120,10 +120,15 @@ impl RegistryAccess {
                 _ => Err(format!("`{key}` is not a positive number")),
             },
         };
+        let max_sockets = match number("maxsockets")? {
+            None => DEFAULT_MAX_SOCKETS,
+            Some(sockets) => match usize::try_from(sockets) {
+                Ok(sockets) if sockets <= MOST_SOCKETS => sockets,
+                _ => return Err(format!("`maxsockets` is above {MOST_SOCKETS}")),
+            },
+        };
         let settings = ClientSettings {
-            max_sockets: number("maxsockets")?.map_or(DEFAULT_MAX_SOCKETS, |sockets| {
-                usize::try_from(sockets).map_or(MOST_SOCKETS, |sockets| sockets.min(MOST_SOCKETS))
-            }),
+            max_sockets,
             timeout: number("fetch-timeout")?.map_or(DEFAULT_FETCH_TIMEOUT, |ms| {
                 Duration::from_millis(u64::from(ms))
             }),

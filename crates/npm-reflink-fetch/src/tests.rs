@@ -149,7 +149,66 @@ fn stalled_request_times_out_and_cancel_unblocks_it() {
     thread::sleep(Duration::from_millis(80));
     client.cancel();
     assert!(worker.join().unwrap().is_err());
+    assert!(
+        client
+            .get(&RegistryRequest {
+                url: format!("http://{address}/after-cancel"),
+                headers: Vec::new(),
+                stays_on_host: false,
+            })
+            .is_err()
+    );
 
     done.store(true, Ordering::Relaxed);
     server.join().unwrap();
+}
+
+#[test]
+fn connected_after_cancel_is_shut_down_and_rejected() {
+    use std::{net::TcpStream, sync::Arc};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let connector = crate::connect::RacingConnector::default();
+    let client_stream = Arc::new(TcpStream::connect(address).unwrap());
+    let (mut server_stream, _) = listener.accept().unwrap();
+    server_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    connector.cancel();
+    assert!(connector.track(&client_stream).is_err());
+
+    let mut byte = [0u8; 1];
+    assert_eq!(server_stream.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn cancelled_dns_lookup_returns_immediately() {
+    use ureq::{
+        Timeout,
+        config::Config,
+        http::Uri,
+        unversioned::{resolver::Resolver as _, transport::NextTimeout},
+    };
+
+    let connector = crate::connect::RacingConnector::default();
+    let resolver = crate::dns::CachingResolver::new(connector.clone());
+    connector.cancel();
+    let uri: Uri = "https://registry.npmjs.org/react/-/react-19.0.0.tgz"
+        .parse()
+        .unwrap();
+    let err = resolver
+        .resolve(
+            &uri,
+            &Config::default(),
+            NextTimeout {
+                after: Duration::from_secs(10).into(),
+                reason: Timeout::Resolve,
+                per_read: None,
+                per_write: None,
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
 }
