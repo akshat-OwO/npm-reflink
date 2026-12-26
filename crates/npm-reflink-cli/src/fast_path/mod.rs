@@ -15,9 +15,9 @@ use std::{
 
 use npm_reflink_core::fast_path::{
     FastPathOptions, GitKeys, PublicationOutcome, ResolvedLockfile, is_debug_enabled_in,
-    publication_outcome, run_fast_path, run_fast_path_with_git_session,
-    run_fast_path_with_native_fetch, run_fast_path_with_prefetch_session, set_publication_listener,
-    take_entries_a_failed_run_used,
+    publication_outcome, run_fast_path, run_fast_path_offering_native_fetch,
+    run_fast_path_with_git_session, run_fast_path_with_native_fetch,
+    run_fast_path_with_prefetch_session, set_publication_listener, take_entries_a_failed_run_used,
 };
 use npm_reflink_fs::Materializer;
 
@@ -187,6 +187,9 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
         let installed = run_fast_path_with_native_fetch(&opts, &materializer, &mut fetch);
         fetch.end_process_unless_npm_reports();
         installed
+    } else if args.offer_native_fetch {
+        let mut fetch = InterruptibleFetch::new(Duration::ZERO);
+        run_fast_path_offering_native_fetch(&opts, &materializer, &mut fetch)
     } else {
         run_fast_path(&opts, &materializer)
     };

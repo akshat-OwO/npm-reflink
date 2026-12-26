@@ -24,6 +24,8 @@ mod certificates;
 #[cfg(test)]
 mod native_fetch;
 #[cfg(test)]
+mod offered_fetch;
+#[cfg(test)]
 mod support;
 #[cfg(test)]
 mod without_sha512;

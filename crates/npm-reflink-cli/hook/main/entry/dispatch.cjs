@@ -148,7 +148,9 @@ function dispatchFastPath(h) {
     return { fallback: `prefetch failed (${rejection})` };
   };
 
-  if (nativeFetchMs > 0) {
+  const offer = nativeFetchMs > 0 ? ['--offer-native-fetch'] : [];
+  const first = runFastPath([...prefetchArgs, ...offer]);
+  if (first.result && first.result.fetchesNatively) {
     const running = runNatively();
     running.catch(() => {});
     deferToMain(async () => {
@@ -157,7 +159,7 @@ function dispatchFastPath(h) {
     });
     return;
   }
-  const { task, outcome } = afterRun(runFastPath(prefetchArgs));
+  const { task, outcome } = afterRun(first);
   if (task) {
     deferToMain(task);
     return;

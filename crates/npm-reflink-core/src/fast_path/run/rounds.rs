@@ -245,6 +245,11 @@ pub(super) fn ensure_store_entries(
                     prefetch_session::can_stage_early(&opts.cwd, &ctx.plan, &ctx.manifests);
             }
             let native_round = match native.as_deref_mut() {
+                Some(native) if native.only_offers() => {
+                    answer.fetches_natively = fetches_only_packages(&answer)
+                        && native.could_download(ctx, store.root(), &answer.prefetch);
+                    None
+                }
                 Some(native) if fetches_only_packages(&answer) => Some((
                     native.plan_round(ctx, store.root(), &answer.prefetch),
                     native,

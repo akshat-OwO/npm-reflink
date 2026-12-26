@@ -60,6 +60,7 @@ pub fn run_fast_path_with_native_fetch(
     early.end_opening();
     let mut run = NativeRun {
         fetch,
+        only_offers: false,
         downloaded: 0,
         gave_up: false,
     };
@@ -71,8 +72,23 @@ pub fn run_fast_path_with_native_fetch(
     Ok(result)
 }
 
+pub fn run_fast_path_offering_native_fetch(
+    opts: &FastPathOptions,
+    materializer: &dyn PackageMaterializer,
+    fetch: &mut dyn NativeFetch,
+) -> Result<FastPathResult, FastPathError> {
+    let mut run = NativeRun {
+        fetch,
+        only_offers: true,
+        downloaded: 0,
+        gave_up: false,
+    };
+    run_fast_path_inner(opts, materializer, None, None, Some(&mut run))
+}
+
 pub(crate) struct NativeRun<'f> {
     fetch: &'f mut dyn NativeFetch,
+    only_offers: bool,
     downloaded: usize,
     gave_up: bool,
 }
@@ -97,6 +113,25 @@ pub(crate) struct Round {
 }
 
 impl NativeRun<'_> {
+    pub(crate) fn only_offers(&self) -> bool {
+        self.only_offers
+    }
+
+    pub(crate) fn could_download(
+        &mut self,
+        ctx: &RunCtx<'_>,
+        store_root: &Path,
+        requests: &[PrefetchRequest],
+    ) -> bool {
+        match self.plan_requests(ctx, store_root, requests) {
+            Ok(_) => true,
+            Err(reason) => {
+                self.leave_to_npm(ctx.opts.debug, requests.len(), &reason);
+                false
+            }
+        }
+    }
+
     pub(crate) fn plan_round(
         &mut self,
         ctx: &RunCtx<'_>,
@@ -131,6 +166,28 @@ impl NativeRun<'_> {
         store_root: &Path,
         requests: &[PrefetchRequest],
     ) -> Result<Round, String> {
+        let (mut settings, jobs) = self.plan_requests(ctx, store_root, requests)?;
+        let budget = self.fetch.budget();
+        if !budget.is_zero() {
+            settings.timeout = settings.timeout.min(budget);
+        }
+        let client = self
+            .fetch
+            .connect(settings)
+            .map_err(|err| err.to_string())?;
+        Ok(Round {
+            client,
+            settings,
+            jobs,
+        })
+    }
+
+    fn plan_requests(
+        &self,
+        ctx: &RunCtx<'_>,
+        store_root: &Path,
+        requests: &[PrefetchRequest],
+    ) -> Result<(ClientSettings, Vec<Job>), String> {
         let opts = ctx.opts;
         let access = registry_access(
             opts.command.as_deref(),
@@ -162,7 +219,7 @@ impl NativeRun<'_> {
                 request: tarball,
             });
         }
-        let mut settings = access.settings();
+        let settings = access.settings();
         let origins = jobs_by_origin(&jobs)?;
         if needed_fetchers(&origins, settings.max_sockets) > MOST_FETCHERS {
             return Err(format!(
@@ -176,19 +233,7 @@ impl NativeRun<'_> {
         ) {
             return Err(format!("only Node trusts the certificate of {origin}"));
         }
-        let budget = self.fetch.budget();
-        if !budget.is_zero() {
-            settings.timeout = settings.timeout.min(budget);
-        }
-        let client = self
-            .fetch
-            .connect(settings)
-            .map_err(|err| err.to_string())?;
-        Ok(Round {
-            client,
-            settings,
-            jobs,
-        })
+        Ok((settings, jobs))
     }
 
     pub(crate) fn download(

@@ -329,6 +329,22 @@ pub(crate) struct FastPathArgs {
 
     #[arg(
         long,
+        requires = "prefetch",
+        conflicts_with_all = [
+            "confirmed_by_npm",
+            "git_keys_stdin",
+            "git_session",
+            "native_fetch_ms",
+            "prefetch_session",
+            "resolved_lockfile_stdin",
+        ],
+        help = "Mark a `prefetch` answer with `fetchesNatively` when a run with \
+                `--native-fetch-ms` could download its packages"
+    )]
+    pub(crate) offer_native_fetch: bool,
+
+    #[arg(
+        long,
         conflicts_with_all = ["git_session", "git_keys_stdin"],
         requires = "prefetch",
         group = "staging_owner",
