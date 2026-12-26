@@ -97,6 +97,17 @@ function pathTable(steps) {
   return out;
 }
 
+/** What the In-Process Resolver did, by npm version and the way plain npm ends. */
+function resolverTable(steps) {
+  const asked = steps.filter(({ path }) => path.resolver);
+  if (asked.length === 0) return [];
+  const rows = tally(asked.map(({ npm, exit, code, path }) => {
+    const outcome = path.resolver.replace(/`[^`]*`/g, '`...`').replace(/\d+/g, 'N').replaceAll('|', '\\|');
+    return `${npm} | ${exit === 0 ? 'succeeds' : (code ?? 'fails')} | ${outcome.slice(0, 140)} | ${path.status}`;
+  }));
+  return ['', '| npm | Plain npm | In-Process Resolver | Path | Installs |', '| --- | --- | --- | --- | ---: |', ...rows.map(([row, n]) => `| ${row} | ${n} |`)];
+}
+
 const TRIAGE_ROWS = ['new-regression', 'pre-existing', 'npm-flake', 'known'];
 
 function triageTable(results) {
@@ -123,7 +134,7 @@ export function renderSummary(results, { differential = false } = {}) {
   // The known cases are there to differ, so they say nothing about the Fast-Path's share.
   const generated = results.filter(({ known }) => known === undefined);
   const steps = generated.flatMap(({ npm, publicTarballs, steps: all }) =>
-    all.map((step, index) => ({ ...step, publicTarballs, row: `${npm} | ${index === 0 ? `cold ${step.run[0]}` : step.run[0]}` })),
+    all.map((step, index) => ({ ...step, npm, publicTarballs, row: `${npm} | ${index === 0 ? `cold ${step.run[0]}` : step.run[0]}` })),
   );
   const installed = steps.filter(({ exit }) => exit === 0);
   const fast = installed.filter(({ path }) => FAST_PATHS.includes(path.status)).length;
@@ -139,6 +150,7 @@ export function renderSummary(results, { differential = false } = {}) {
     `The Fast-Path did ${fast} of the ${installed.length} installs that succeed with plain npm (${percent(fast, installed.length)}). In ${steps.length - installed.length} more steps, plain npm fails, and npm-reflink has to fail the same way.`,
     '',
     ...pathTable(installed),
+    ...resolverTable(steps),
   ];
   const reasons = tally(
     installed

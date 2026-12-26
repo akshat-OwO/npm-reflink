@@ -10,6 +10,8 @@ import http from 'node:http';
 const PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 // What the registry leaves out of a packument when npm asks for the abbreviated one.
 const FULL_ONLY = ['description', 'scripts'];
+// As registry.npmjs.org.
+const CACHE_CONTROL = 'public, max-age=300';
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall'];
 
 function octal(value, width) {
@@ -124,7 +126,7 @@ function packument(packages, name, { full, base, tarballs }) {
   const latest = all.filter((version) => !version.includes('-')).at(-1) ?? all.at(-1);
   const document = { name, 'dist-tags': { latest }, versions };
   if (full) {
-    const times = all.map((version, i) => [version, `2020-01-${10 + i}T00:00:00.000Z`]);
+    const times = all.map((version, i) => [version, new Date(Date.UTC(2020, 0, 10 + i)).toISOString()]);
     document.time = { created: times[0][1], modified: times.at(-1)[1], ...Object.fromEntries(times) };
   } else {
     document.modified = '2020-02-01T00:00:00.000Z';
@@ -148,6 +150,7 @@ export function routesOf(packages, base) {
 
 export class Registry {
   #routes = routesOf({}, '');
+  #cacheControl = CACHE_CONTROL;
   #server = http.createServer((request, response) => this.#answer(request, response));
 
   async start() {
@@ -157,7 +160,8 @@ export class Registry {
     return this;
   }
 
-  serve({ packages, publicTarballs }) {
+  serve({ packages, publicTarballs, cacheControl = CACHE_CONTROL }) {
+    this.#cacheControl = cacheControl;
     this.#routes = routesOf(packages, publicTarballs ? PUBLIC_REGISTRY : this.url.replace(/\/$/, ''));
   }
 
@@ -184,7 +188,7 @@ export class Registry {
     const abbreviated = (request.headers.accept ?? '').includes('application/vnd.npm.install-v1+json');
     const body = abbreviated ? document.abbreviated : document.full;
     const etag = `"${createHash('sha1').update(body).digest('hex')}"`;
-    const headers = { etag, 'cache-control': 'public, max-age=300', vary: 'accept' };
+    const headers = { etag, 'cache-control': this.#cacheControl, vary: 'accept' };
     if (request.headers['if-none-match'] === etag) return send(304, 'application/json', Buffer.alloc(0), headers);
     const type = abbreviated ? 'application/vnd.npm.install-v1+json' : 'application/json';
     return send(200, type, body, headers);

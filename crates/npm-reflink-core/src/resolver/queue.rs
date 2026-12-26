@@ -38,6 +38,10 @@ impl BuildQueue {
         });
     }
 
+    pub(super) fn ids(&self) -> BTreeSet<NodeId> {
+        self.0.iter().map(|queued| queued.id).collect()
+    }
+
     pub(super) fn pop(&mut self) -> Option<NodeId> {
         self.0.pop_first().map(|queued| queued.id)
     }

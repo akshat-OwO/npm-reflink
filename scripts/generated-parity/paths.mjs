@@ -31,3 +31,31 @@ export function pathDifferences({ seed, steps, reason, status }, expected, { bas
   }
   return differences;
 }
+
+const RESOLVES_FROM = [11, 11, 0];
+
+function comparedToFirstResolving(npm) {
+  const [major, minor, patch] = npm.split('.').map((part) => Number.parseInt(part, 10));
+  const [fromMajor, fromMinor, fromPatch] = RESOLVES_FROM;
+  return major - fromMajor || minor - fromMinor || patch - fromPatch;
+}
+
+const removesLockfile = ({ edits }) => edits.some(({ remove }) => remove === 'package-lock.json');
+
+/**
+ * Installs of a resolver project that never got to the In-Process Resolver. Without it, every one of them
+ * would still match npm, because npm did the work. `done` and `noop` need no resolver while the
+ * lockfile is in date.
+ */
+export function resolverSkips({ steps: planned }, { seed, npm, steps }) {
+  if (comparedToFirstResolving(npm) < 0) return [];
+  return steps.flatMap(({ path: taken }, index) => {
+    const needsNoResolver = ['done', 'noop'].includes(taken.status) && !removesLockfile(planned[index]);
+    if (taken.resolver || needsNoResolver) return [];
+    const step = index + 1;
+    return [{
+      kind: 'path', step,
+      text: `seed ${seed}, step ${step}: the In-Process Resolver never ran, ${taken.status}, reason: ${taken.reason ?? 'none'}`,
+    }];
+  });
+}

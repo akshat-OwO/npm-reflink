@@ -42,6 +42,12 @@ Available `--profile` values:
 - `post-resolve`: 18-package `npm install` without a lockfile (post-resolve Fast-Path, warm store).
 - `bundled`: bundled dependencies plus regular dependencies (`npm ci`, warm store).
 - `scripts`: `npm ci` with a dependency `postinstall` script (warm store).
+- `resolve-peers`: `npm install` without a lockfile, with plugins that share peers and every packument fresh, so the In-Process Resolver does it.
+- `resolve-give-up-deep`: the same with a chain of 300 packages whose last one has a bundle, so the In-Process Resolver reads the whole chain before it leaves the project to npm.
+- `resolve-give-up-stale`: about 300 packages whose packuments are all stale, the usual reason for the resolver to leave a project to npm.
+- `resolve-app-300`: an application-like tree of about 300 packages with every packument fresh, which the In-Process Resolver installs.
+- `resolve-give-up-app-100`, `-300`, `-1000`: such a tree where one of the last packages has a bundle, so the In-Process Resolver leaves it to npm late.
+- `resolve-give-up-app-outdated`: the same with an outdated lockfile of 300 packages and 100 new ones.
 - `all`: runs every profile above.
 
 To run the same comparison on GitHub Actions Linux (ext4) and/or macOS (APFS) runners:

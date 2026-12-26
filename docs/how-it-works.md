@@ -123,11 +123,21 @@ Everything else goes to Arborist, before anything in the project changes:
 
 - npm older than 11.11.0, which leaves `libc` out of the lockfile, and majors npm-reflink doesn't support.
 - A project with `overrides`, `workspaces`, `packageExtensions`, `patchedDependencies`, `npm-shrinkwrap.json` or `yarn.lock`, or one that has `node_modules` but no `package-lock.json`.
-- Peer dependencies and bundled dependencies, in the project or in any package of the tree.
-- A dependency that isn't a plain registry range, version or tag: `file:`, `git:`, a URL, an `npm:` alias.
-- A lockfile that isn't version 3, or has links, aliases or tarballs outside the configured registry.
+- Bundled dependencies, in the project or in any package of the tree.
+- A peer conflict npm reports with `ERESOLVE`, as an error or as a warning. npm prints it.
+- A project npm itself would never finish resolving, because its peers make npm repeat the same steps forever. The resolver stops when its whole state is one it was in before.
+- A dependency that isn't a registry range, version or tag, or an `npm:` alias of one: `file:`, `git:`, a URL.
+- A project where two packages have names that differ only in case.
+- A lockfile that isn't version 3, or has links or tarballs outside the configured registry.
+- A packument with a publish time npm can't read, because npm then treats that version as unavailable.
 - A range no cached version matches, an engine mismatch npm warns about, or a package without a SHA-512 `integrity`.
-- Config that changes how npm resolves, such as `install-strategy`, `legacy-peer-deps`, `before`, `prefer-online` or `tag`, and `audit=true`.
+- Config that changes how npm resolves, such as `install-strategy`, `before`, `prefer-online` or `tag`, and `audit=true`.
+
+Peer dependencies follow Arborist's rules. A package and its peers form a set that is loaded into a virtual tree first, where the set has to agree on one version of each peer. The set is then placed in the real tree together, as high as all its members fit. `peerDependenciesMeta`, `legacy-peer-deps` and `strict-peer-deps` work as in npm. npm sets some peers in the order a manifest lists them, so the resolver keeps that order.
+
+Peers of peers have no depth limit. The resolver keeps its work on the heap, never on the thread's stack, so only the machine's memory limits it. npm itself runs out of memory at about 1,000 levels with Node's default heap.
+
+After the first eight packages, up to three threads read ahead: they open the packuments of dependencies the resolver is about to need and parse the version it will probably pick. The resolver still picks every version itself, so a wrong guess only costs time.
 
 If the Fast-Path can't install the tree it resolved, it starts over and npm resolves the tree, as without the resolver. Set `NPM_REFLINK_RESOLVER=0` to turn it off. `NPM_REFLINK_DEBUG=1` prints why a project was left to npm.
 
@@ -290,7 +300,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync, engines, links, Git and registry entries. |
 | `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. `native_fetch/` downloads tarballs through the `RegistryClient` trait (`registry_client.rs`) and writes them to npm's cache and the Package Store. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
-| `resolver/` | The [In-Process Resolver](#in-process-resolver). `fresh.rs` decides whether npm would use a cached packument without asking the registry, `pick.rs` picks a version as `npm-pick-manifest` does, `tree.rs`, `place.rs` and `queue.rs` build and hoist the tree as Arborist does, `flags.rs` marks `dev` and `optional` packages, and `saved.rs` reads and writes `package-lock.json`. `eligibility/project_dir/resolve_here.rs` checks the project and config, and `fast_path/run/resolve_here.rs` runs it. |
+| `resolver/` | The [In-Process Resolver](#in-process-resolver). `fresh.rs` decides whether npm would use a cached packument without asking the registry, `pick.rs` picks a version as `npm-pick-manifest` does, `dependencies.rs` reads what a manifest depends on, in npm's order, `read_ahead.rs` reads packuments before they are needed, `tree/` and `queue.rs` hold the tree and what is left to visit, `peer_sets.rs` loads a package with its peers, `repeats.rs` notices a project npm would resolve forever, `can_place.rs`, `peers_fit.rs` and `place.rs` find a package's place and put it there as Arborist does, `flags.rs` marks `dev`, `optional` and `peer` packages, and `saved.rs` reads and writes `package-lock.json`. `eligibility/project_dir/resolve_here.rs` checks the project and config, and `fast_path/run/resolve_here.rs` runs it. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
 | `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), which entries reached the disk (`store/sync/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership, ACL, boot id, sync and bulk listing syscalls. |
 | `lifecycle/` | Runs lifecycle scripts as npm does: the environment, the phases and their concurrency, and the root project's scripts ([ADR 0019](adr/0019-run-lifecycle-scripts-without-npm.md)). |

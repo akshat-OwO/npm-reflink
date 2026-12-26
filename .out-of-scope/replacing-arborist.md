@@ -31,7 +31,7 @@ Closing that gap would require skipping Arborist and implementing dependency res
 
 ## What was added since
 
-[ADR 0018](../docs/adr/0018-resolve-simple-projects-without-arborist.md) adds the strictly scoped design this note asked for: the In-Process Resolver resolves projects without peers, overrides, workspaces, bundles or non-registry dependencies, only while every packument is fresh in npm's cache. Everything else still goes to Arborist, and widening that set stays out of scope unless a proposal brings byte-for-byte `package-lock.json` evidence for the added case on every npm version it covers. npm 10, and npm 11 before 11.11.0, always go to Arborist.
+[ADR 0018](../docs/adr/0018-resolve-simple-projects-without-arborist.md) adds the strictly scoped design this note asked for: the In-Process Resolver resolves projects without overrides, workspaces, bundles or non-registry dependencies, only while every packument is fresh in npm's cache. It resolves peer dependencies by Arborist's own rules, and leaves every project where npm would report `ERESOLVE`, as an error or a warning, to npm. Everything else still goes to Arborist, and widening that set stays out of scope unless a proposal brings byte-for-byte `package-lock.json` evidence for the added case on every npm version it covers. npm 10, and npm 11 before 11.11.0, always go to Arborist.
 
 ## Prior requests
 

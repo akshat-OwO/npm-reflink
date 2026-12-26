@@ -1,10 +1,12 @@
 # Resolve simple projects without Arborist
 
-A warm `npm install` that has to resolve the tree spends most of its time starting npm and running Arborist, even with the Packument Index and the post-resolve Fast-Path. [ADR 0006](0006-serve-cached-packuments-from-the-packument-index.md) rejected a general resolver in Rust, because peers, overrides, workspaces and bundles carry too much parity risk. Many small trees use none of these. For those, npm-reflink now resolves the tree inside the Fast-Path Install and never loads npm's modules.
+A warm `npm install` that has to resolve the tree spends most of its time starting npm and running Arborist, even with the Packument Index and the post-resolve Fast-Path. [ADR 0006](0006-serve-cached-packuments-from-the-packument-index.md) rejected a general resolver in Rust, because peers, overrides, workspaces and bundles carry too much parity risk. Many projects use none of these except peers. For those, npm-reflink now resolves the tree inside the Fast-Path Install and never loads npm's modules.
 
 ## Decisions
 
-- **A closed set, checked before anything changes.** The resolver runs only where `npm install` would otherwise go to npm because `package-lock.json` is missing or out of date. Whatever it doesn't model goes to Arborist: peers, bundles, overrides, workspaces, aliases, Git, `file:` and URL dependencies, unusual lockfiles, and config that changes how npm resolves. [How it works](../how-it-works.md#in-process-resolver) lists all of it.
+- **A closed set, checked before anything changes.** The resolver runs only where `npm install` would otherwise go to npm because `package-lock.json` is missing or out of date. Whatever it doesn't model goes to Arborist: bundles, overrides, workspaces, Git, `file:` and URL dependencies, unusual lockfiles, and config that changes how npm resolves. [How it works](../how-it-works.md#in-process-resolver) lists all of it.
+- **Peers by Arborist's rules, conflicts by Arborist.** Most applications have a peer somewhere, so a resolver without them helps few. `peer_sets.rs`, `can_place.rs` and `place.rs` follow `#loadPeerSet`, `CanPlaceDep` and `PlaceDep` step by step, including the order in which npm visits edges, because the result depends on it. Where npm would stop with `ERESOLVE` or warn about a peer it overrides, the project goes to npm, which words the report. Some peer graphs make npm place the same packages forever. The resolver stops there and leaves those to npm too.
+- **No depth limit.** Peers can nest as deep as the machine's memory allows. Everything that grows with the project works on the heap, because a limit would be a new reason to fall back. A project that npm would resolve forever is recognised by its whole state, never by a count or a hash alone.
 - **The Fast-Path does the rest.** The resolver produces the text of `package-lock.json`. The usual evaluation then plans the install from that text, as if the user had committed it, and the hook saves the text after publication. If that plan would save the lockfile differently, the project goes to npm.
 - **A failed attempt loses nothing.** When the Fast-Path can't install the resolved tree, it runs again without the resolver, so the hook gets the same answer as before and npm's post-resolve Fast-Path still applies.
 - **Freshness is stricter than npm's.** The resolver accepts a cached response only when npm's own request stored it, with a `max-age` that has at least 10 seconds left and no directive that asks for revalidation. It never sends a request ([ADR 0002](0002-delegate-network-fetches-to-npm.md)). It reads versions through the Packument Index and checks the BLAKE3 of each one.
@@ -19,7 +21,6 @@ A warm `npm install` that has to resolve the tree spends most of its time starti
 
 ## Considered options
 
-- **Peers in the first version.** Rejected: Arborist resolves a peer set in a virtual tree and has several version-dependent rules for conflicts.
 - **Resolve with an existing `node_modules` and no lockfile.** Rejected: Arborist starts from the installed tree there.
 - **A separate resolver process.** Rejected: it adds a process start and a second read of the lockfile.
 - **Remember resolved lockfiles.** Rejected in ADR 0006. It misses on every change to `package.json`, which is where this helps.

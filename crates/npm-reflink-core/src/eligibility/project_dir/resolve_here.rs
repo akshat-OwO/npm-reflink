@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 use super::*;
 use crate::{
     extraneous::{BinDir, TopEntry, js_truthy, top_entry_from_disk},
-    resolver::{Caches, LeftToArborist, Project, RegistryRules, resolve_lockfile},
+    resolver::{
+        Caches, DeclaredNames, LeftToArborist, PeerRules, Project, RegistryRules, resolve_lockfile,
+    },
 };
 
 const SWITCHES: [&str; 3] = [
@@ -14,7 +16,7 @@ const SWITCHES: [&str; 3] = [
     "NPM_REFLINK_PACKUMENT_INDEX",
 ];
 
-const UNMODELED_CONFIG: [&str; 16] = [
+const UNMODELED_CONFIG: [&str; 15] = [
     "before",
     "cache-max",
     "cache-min",
@@ -29,7 +31,6 @@ const UNMODELED_CONFIG: [&str; 16] = [
     "prefer-offline",
     "prefer-online",
     "scope",
-    "strict-peer-deps",
     "tag",
 ];
 
@@ -53,10 +54,6 @@ struct ConfiguredRegistry<'a> {
 }
 
 impl RegistryRules for ConfiguredRegistry<'_> {
-    fn packument_url(&self, name: &str) -> Option<String> {
-        packument_url(name, self.effective).ok()
-    }
-
     fn owns_tarball(&self, name: &str, url: &str) -> bool {
         !url.contains(['?', '#', '\\', '%'])
             && url.ends_with(".tgz")
@@ -81,7 +78,11 @@ impl RegistryRules for ConfiguredRegistry<'_> {
 }
 
 pub(crate) fn could_resolve_here(evaluated: &EvaluatedDir) -> bool {
-    evaluated.resolvable
+    evaluated
+        .config
+        .as_ref()
+        .is_some_and(NpmConfig::resolves_like_verified_npm)
+        && evaluated.resolvable
         && matches!(
             evaluated.decision,
             Eligibility::Ineligible(
@@ -131,7 +132,13 @@ pub(crate) fn evaluate_resolving_here(
 
     let manifests = ProjectManifests::load_from_dir_skipping(cwd, inputs.owned)
         .map_err(|_| left("`package.json` can't be read"))?;
-    let root_entry = root_entry(cwd, &config, &manifests)?;
+    let (root_entry, root_names) = root_entry(cwd, &config, &manifests)?;
+    let peers = PeerRules {
+        are_edges: !effective.legacy_peer_deps,
+        are_strict: config
+            .strict_peer_deps()
+            .ok_or(left("`strict-peer-deps` isn't modeled"))?,
+    };
     let folder = name_from_folder(&cwd.to_string_lossy()).ok_or(left("the folder has no name"))?;
     let (Some(store_root), Some(cacache_dir)) = (
         inputs.dirs.store_root(inputs.env, inputs.home),
@@ -149,6 +156,8 @@ pub(crate) fn evaluate_resolving_here(
         Project {
             name: &folder,
             root_entry,
+            root_names,
+            peers,
             lockfile: existing_lockfile,
             format: &manifests.root_format,
         },
@@ -156,6 +165,7 @@ pub(crate) fn evaluate_resolving_here(
             store_root: &store_root,
             cacache_dir: &cacache_dir,
             now_ms,
+            packument_url: &|name| packument_url(name, &effective).ok(),
         },
         &mut ConfiguredRegistry {
             effective: &effective,
@@ -283,7 +293,6 @@ fn modeled_config(
     let is_modeled = !sets_unmodeled
         && effective.install_strategy == InstallStrategy::Hoisted
         && effective.save == Some(true)
-        && !effective.legacy_peer_deps
         && !effective.audit_requested
         && !effective.release_age_filter
         && !effective.timing
@@ -303,13 +312,14 @@ fn root_entry(
     cwd: &Path,
     config: &NpmConfig,
     manifests: &ProjectManifests<'_>,
-) -> Result<Map<String, Value>, LeftToArborist> {
+) -> Result<(Map<String, Value>, DeclaredNames), LeftToArborist> {
     let unusual = || LeftToArborist::Project("`package.json` isn't a plain one");
     let text = manifests.raw_text.get("").ok_or_else(unusual)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(text) else {
         return Err(unusual());
     };
+    let names = serde_json::from_str(text).map_err(|_| unusual())?;
     let is_plain_text = |key: &str| {
         manifest
             .get(key)
@@ -334,7 +344,7 @@ fn root_entry(
         step: &|| config.top_bin_dir_step(),
     };
     match top_entry_from_disk(manifest, &manifests.root, None, &bin_dir, &Map::new()) {
-        TopEntry::Rewritten(entry) => Ok(entry),
+        TopEntry::Rewritten(entry) => Ok((entry, names)),
         TopEntry::Same | TopEntry::Unmodeled => Err(unusual()),
     }
 }

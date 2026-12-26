@@ -181,7 +181,8 @@ export class CaseRunner {
       }
       const taken = installPath(reflink[index].stderr);
       const { unknown, known, diverged } = compare(index, reflink[index]);
-      const result = { run: step.run, exit: plain[index].exit, path: taken, known, differences: [], discarded: 0 };
+      const code = /^npm (?:error|ERR!) code (\S+)$/m.exec(plain[index].stderr)?.[1];
+      const result = { run: step.run, exit: plain[index].exit, ...(code && { code }), path: taken, known, differences: [], discarded: 0 };
       const diffKeys = new Map();
       steps.push(result);
       if (isLifecycleCase(testCase)) {

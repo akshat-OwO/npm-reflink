@@ -1,57 +1,42 @@
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
-use super::wanted::Wanted;
+use super::dependencies::{DeclaredNames, Dependencies, PeerRules};
 use crate::{
     extraneous::js_truthy,
     lockfile::{BinField, BinNormalization, classify_bin_field},
     npm_semver::Version,
 };
 
-const COPIED_KEYS: [&str; 8] = [
+const COPIED_KEYS: [&str; 10] = [
     "version",
     "dependencies",
+    "peerDependencies",
     "peerDependenciesMeta",
     "optionalDependencies",
     "engines",
     "os",
     "cpu",
     "libc",
+    "workspaces",
 ];
 
-const UNMODELED_KEYS: [&str; 8] = [
-    "peerDependencies",
+const UNMODELED_KEYS: [&str; 6] = [
     "bundleDependencies",
     "bundledDependencies",
     "acceptDependencies",
-    "workspaces",
     "hasShrinkwrap",
     "_hasShrinkwrap",
     "inBundle",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EdgeKind {
-    Prod,
-    Dev,
-    Optional,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct Dependency {
-    pub(super) wanted: Rc<Wanted>,
-    pub(super) spec: Rc<str>,
-    pub(super) kind: EdgeKind,
-}
-
-pub(super) type Dependencies = BTreeMap<String, Dependency>;
-
 #[derive(Debug)]
 pub(super) struct Package {
+    pub(super) name: Rc<str>,
     pub(super) version: Version,
     pub(super) integrity: String,
-    pub(super) dependencies: Dependencies,
+    pub(super) dependencies: Rc<Dependencies>,
     pub(super) entry: Map<String, Value>,
 }
 
@@ -62,6 +47,8 @@ impl Package {
     pub(super) fn from_packument(
         name: &str,
         manifest: &Map<String, Value>,
+        names: &DeclaredNames,
+        peers: PeerRules,
     ) -> Result<Self, Unmodeled> {
         let identifies_itself = manifest.get("name").and_then(Value::as_str) == Some(name)
             && manifest.get("_id").is_none_or(|id| {
@@ -73,32 +60,67 @@ impl Package {
         }
         let dist = manifest.get("dist");
         let fact = |key: &str| dist.and_then(|dist| dist.get(key)).and_then(Value::as_str);
-        Self::normalized(name, manifest, fact("tarball"), fact("integrity"))
+        let entry = Self::entry(name, manifest, fact("tarball"), fact("integrity"))?;
+        Self::with_entry(name, entry, names, peers)
     }
 
-    pub(super) fn from_lockfile(name: &str, entry: &Map<String, Value>) -> Result<Self, Unmodeled> {
-        if entry.contains_key("name") || entry.contains_key("link") {
-            return Err(Unmodeled("an alias or a link"));
+    pub(super) fn from_lockfile(
+        name: &str,
+        entry: &Map<String, Value>,
+        names: &DeclaredNames,
+        peers: PeerRules,
+    ) -> Result<Self, Unmodeled> {
+        if entry.contains_key("link") {
+            return Err(Unmodeled("a link"));
         }
+        let name = match entry.get("name") {
+            Some(name) => name
+                .as_str()
+                .filter(|name| is_plain_name(name))
+                .ok_or(Unmodeled("a name outside the plain ones"))?,
+            None => name,
+        };
         let fact = |key: &str| entry.get(key).and_then(Value::as_str);
-        Self::normalized(name, entry, fact("resolved"), fact("integrity"))
+        let entry = Self::entry(name, entry, fact("resolved"), fact("integrity"))?;
+        Self::with_entry(name, entry, names, peers)
     }
 
     pub(super) fn resolved(&self) -> Option<&str> {
         self.entry.get("resolved").and_then(Value::as_str)
     }
 
-    fn normalized(
+    fn with_entry(
+        name: &str,
+        entry: Map<String, Value>,
+        names: &DeclaredNames,
+        peers: PeerRules,
+    ) -> Result<Self, Unmodeled> {
+        let version = entry
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(Version::parse)
+            .ok_or(Unmodeled("a version npm-reflink can't read"))?;
+        let integrity = entry.get("integrity").and_then(Value::as_str);
+        Ok(Self {
+            name: Rc::from(name),
+            version,
+            integrity: integrity.unwrap_or_default().to_owned(),
+            dependencies: Rc::new(Dependencies::declared(&entry, names, peers, false)?),
+            entry,
+        })
+    }
+
+    fn entry(
         name: &str,
         manifest: &Map<String, Value>,
         resolved: Option<&str>,
         integrity: Option<&str>,
-    ) -> Result<Self, Unmodeled> {
+    ) -> Result<Map<String, Value>, Unmodeled> {
         if UNMODELED_KEYS
             .iter()
             .any(|key| manifest.get(*key).is_some_and(says_something))
         {
-            return Err(Unmodeled("peer, bundled or accepted dependencies"));
+            return Err(Unmodeled("bundled or accepted dependencies"));
         }
         let (Some(resolved), Some(integrity)) = (resolved, integrity) else {
             return Err(Unmodeled("no tarball URL or integrity"));
@@ -106,12 +128,6 @@ impl Package {
         if !integrity.starts_with("sha512-") || integrity.contains([' ', '?']) {
             return Err(Unmodeled("an integrity other than one SHA-512"));
         }
-        let version = manifest
-            .get("version")
-            .and_then(Value::as_str)
-            .and_then(Version::parse)
-            .ok_or(Unmodeled("a version npm-reflink can't read"))?;
-
         let mut entry = Map::new();
         for key in COPIED_KEYS {
             if let Some(value) = manifest.get(key).filter(|value| says_something(value)) {
@@ -136,39 +152,23 @@ impl Package {
         }
         entry.insert("resolved".to_owned(), resolved.into());
         entry.insert("integrity".to_owned(), integrity.into());
-
-        let dependencies = dependencies(
-            &entry,
-            &[
-                ("dependencies", EdgeKind::Prod),
-                ("optionalDependencies", EdgeKind::Optional),
-            ],
-        )?;
-        Ok(Self {
-            version,
-            integrity: integrity.to_owned(),
-            dependencies,
-            entry,
-        })
+        Ok(entry)
     }
 }
 
-pub(super) fn root_dependencies(entry: &Map<String, Value>) -> Result<Dependencies, Unmodeled> {
+pub(super) fn root_dependencies(
+    entry: &Map<String, Value>,
+    names: &DeclaredNames,
+    peers: PeerRules,
+) -> Result<Dependencies, Unmodeled> {
     if UNMODELED_KEYS
         .iter()
-        .chain(&["peerDependenciesMeta"])
+        .chain(&["workspaces"])
         .any(|key| entry.get(*key).is_some_and(says_something))
     {
-        return Err(Unmodeled("peer, bundled or accepted dependencies"));
+        return Err(Unmodeled("bundled or accepted dependencies"));
     }
-    dependencies(
-        entry,
-        &[
-            ("dependencies", EdgeKind::Prod),
-            ("optionalDependencies", EdgeKind::Optional),
-            ("devDependencies", EdgeKind::Dev),
-        ],
-    )
+    Dependencies::declared(entry, names, peers, true)
 }
 
 pub(super) fn is_plain_name(name: &str) -> bool {
@@ -177,7 +177,7 @@ pub(super) fn is_plain_name(name: &str) -> bool {
             && !segment.starts_with(['.', '_'])
             && segment
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-._".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
     };
     let is_name = match name.strip_prefix('@') {
         Some(scoped) => scoped
@@ -185,41 +185,10 @@ pub(super) fn is_plain_name(name: &str) -> bool {
             .is_some_and(|(scope, package)| is_segment(scope) && is_segment(package)),
         None => is_segment(name),
     };
-    is_name && name != "node_modules" && name != "favicon.ico"
-}
-
-fn dependencies(
-    entry: &Map<String, Value>,
-    sections: &[(&str, EdgeKind)],
-) -> Result<Dependencies, Unmodeled> {
-    let mut out = Dependencies::new();
-    for (section, kind) in sections {
-        let Some(specs) = entry.get(*section) else {
-            continue;
-        };
-        let specs = specs
-            .as_object()
-            .ok_or(Unmodeled("a dependency section that isn't an object"))?;
-        for (name, spec) in specs {
-            if !is_plain_name(name) {
-                return Err(Unmodeled("a dependency name outside the plain ones"));
-            }
-            let spec = spec
-                .as_str()
-                .ok_or(Unmodeled("a dependency spec that isn't a string"))?;
-            let wanted = Wanted::parse(spec)
-                .ok_or(Unmodeled("a dependency that isn't a plain registry spec"))?;
-            let dependency = Dependency {
-                wanted: Rc::new(wanted),
-                spec: Rc::from(spec),
-                kind: *kind,
-            };
-            if out.insert(name.clone(), dependency).is_some() {
-                return Err(Unmodeled("a dependency listed in two sections"));
-            }
-        }
-    }
-    Ok(out)
+    is_name
+        && !["node_modules", "favicon.ico"]
+            .iter()
+            .any(|taken| name.eq_ignore_ascii_case(taken))
 }
 
 fn says_something(value: &Value) -> bool {

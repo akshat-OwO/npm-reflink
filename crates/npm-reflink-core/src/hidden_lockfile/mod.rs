@@ -18,7 +18,10 @@ pub(crate) use self::{
     format::format_hidden_lockfile_with_mode,
     noop_check::{HiddenEntries, NoopTree, SkipEntries, noop_tree_state},
     rewrite::keep_listed_skips,
-    stringify::{en_locale_cmp, stringify_nice, stringify_nice_nested, sw_entry_cmp, sw_key_cmp},
+    stringify::{
+        en_locale_cmp, js_array_index, stringify_nice, stringify_nice_nested, sw_entry_cmp,
+        sw_key_cmp,
+    },
 };
 pub use self::{
     format::{format_hidden_lockfile, hidden_lockfile_format, hidden_lockfile_needs_format},

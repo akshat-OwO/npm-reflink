@@ -49,6 +49,7 @@ pub(super) struct ConfigLayer {
     pub(super) foreground_scripts: Option<ConfigValue<bool>>,
     pub(super) install_links: Option<ConfigValue<bool>>,
     pub(super) legacy_peer_deps: Option<ConfigValue<bool>>,
+    pub(super) strict_peer_deps: Option<ConfigValue<bool>>,
     pub(super) package_lock: Option<ConfigValue<bool>>,
     pub(super) shrinkwrap: Option<ConfigValue<bool>>,
     pub(super) save: Option<ConfigValue<bool>>,

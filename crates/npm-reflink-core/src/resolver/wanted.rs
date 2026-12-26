@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use super::package::is_plain_name;
 use crate::npm_semver::{Range, Version};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +12,36 @@ pub(super) enum Wanted {
     },
     Version(Version),
     Tag(String),
+}
+
+pub(super) struct Asked<'s> {
+    pub(super) package: &'s str,
+    pub(super) wanted: Wanted,
+}
+
+impl<'s> Asked<'s> {
+    pub(super) fn parse(name: &'s str, spec: &'s str) -> Option<Self> {
+        let (package, spec) = match spec.strip_prefix("npm:") {
+            Some(target) => name_and_spec(target).filter(|(name, _)| is_plain_name(name))?,
+            None => (name, spec),
+        };
+        Some(Self {
+            package,
+            wanted: Wanted::parse(spec)?,
+        })
+    }
+}
+
+fn name_and_spec(target: &str) -> Option<(&str, &str)> {
+    let name_end = target
+        .char_indices()
+        .skip(1)
+        .find_map(|(at, c)| (c == '@').then_some(at));
+    let (name, spec) = match name_end {
+        Some(at) => (&target[..at], &target[at + 1..]),
+        None => (target, "*"),
+    };
+    (!names_a_tarball(name)).then_some((name, spec))
 }
 
 impl Wanted {

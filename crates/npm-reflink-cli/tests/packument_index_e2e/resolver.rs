@@ -81,7 +81,11 @@ fn installs_and_updates_without_arborist_match_vanilla() {
         assert_ok(&ours, step);
 
         let stderr = stderr_str(&ours);
-        assert!(stderr.contains("\"stage4_resolve\":1"), "{step}:\n{stderr}");
+        assert_eq!(
+            stderr.contains("\"stage4_resolve\":1"),
+            resolves_here,
+            "{step}: whether the resolver was tried\n{stderr}"
+        );
         assert_eq!(
             stderr.contains("\"stage4_hit\":1") && parse_packument_stats(&stderr).is_none(),
             resolves_here,

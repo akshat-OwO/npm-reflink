@@ -57,6 +57,10 @@ pub(super) fn hidden_lockfile_save(
     if text_current {
         return Ok(unchanged);
     }
+    let installs_nothing = plan.nodes.is_empty() && missing_dirs(cwd, plan, &tree).is_empty();
+    if installs_nothing && fs::symlink_metadata(cwd.join("node_modules")).is_err() {
+        return Ok(HiddenLockfileSave::Keep);
+    }
     let expected = format_hidden_lockfile_with_mode(
         lockfile_raw,
         plan,

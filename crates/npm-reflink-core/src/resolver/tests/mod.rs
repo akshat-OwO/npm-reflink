@@ -13,6 +13,9 @@ use crate::{
     store::Integrity,
 };
 
+mod names;
+mod peers;
+
 type Installed<'a> = &'a [(&'a str, &'a str)];
 
 const NOW_MS: u64 = 1_800_000_000_000;
@@ -22,10 +25,6 @@ const MAX_AGE: &str = "public, max-age=300";
 struct TestRegistry;
 
 impl RegistryRules for TestRegistry {
-    fn packument_url(&self, name: &str) -> Option<String> {
-        Some(format!("https://registry.test/{name}"))
-    }
-
     fn owns_tarball(&self, _name: &str, url: &str) -> bool {
         url.starts_with("https://registry.test/")
     }
@@ -51,12 +50,17 @@ const FRESH: Response<'static> = Response {
 
 struct NpmCache {
     root: TempDir,
+    peers: PeerRules,
 }
 
 impl NpmCache {
     fn holding(packages: &Value) -> Self {
         let cache = Self {
             root: TempDir::new().unwrap(),
+            peers: PeerRules {
+                are_edges: true,
+                are_strict: false,
+            },
         };
         for (name, versions) in packages.as_object().unwrap() {
             cache.store(name, versions, &FRESH);
@@ -81,9 +85,12 @@ impl NpmCache {
             "dist-tags": { "latest": latest },
             "versions": versions,
         });
-        let body = serde_json::to_vec(&packument).unwrap();
-        let integrity = Integrity::from_sha512_bytes(Sha512::digest(&body).into());
-        write(&content_path(&self.cacache_dir(), &integrity), &body);
+        self.store_body(name, &serde_json::to_vec(&packument).unwrap(), response);
+    }
+
+    fn store_body(&self, name: &str, body: &[u8], response: &Response<'_>) {
+        let integrity = Integrity::from_sha512_bytes(Sha512::digest(body).into());
+        write(&content_path(&self.cacache_dir(), &integrity), body);
         if response.is_indexed {
             PackumentIndexStore::new(&self.root.path().join("store"))
                 .build_from_cacache(&self.cacache_dir(), &integrity, false)
@@ -117,6 +124,8 @@ impl NpmCache {
             Project {
                 name: "project",
                 root_entry: root.as_object().unwrap().clone(),
+                root_names: serde_json::from_str(&root.to_string()).unwrap(),
+                peers: self.peers,
                 lockfile,
                 format: &JsonFormat::default(),
             },
@@ -124,6 +133,7 @@ impl NpmCache {
                 store_root: &self.root.path().join("store"),
                 cacache_dir: &self.cacache_dir(),
                 now_ms: NOW_MS,
+                packument_url: &|name| Some(format!("https://registry.test/{name}")),
             },
             &mut TestRegistry,
         )
@@ -306,7 +316,6 @@ fn an_outdated_lockfile_changes_only_where_the_manifest_did() {
 #[test]
 fn what_the_resolver_does_not_model_is_left_to_arborist() {
     let cache = NpmCache::holding(&json!({
-        "needs-peer": { "1.0.0": { "peerDependencies": { "lib": "*" } } },
         "bundler": { "1.0.0": { "bundleDependencies": ["lib"] } },
         "needs-git": { "1.0.0": { "dependencies": { "lib": "github:some/lib" } } },
         "elsewhere": { "1.0.0": { "dist": {
@@ -377,7 +386,9 @@ fn what_the_resolver_does_not_model_is_left_to_arborist() {
         ("no-index", "*", "no usable Packument Index"),
         ("lib", "^9.0.0", "can be picked"),
         ("lib", "next", "can be picked"),
-        ("lib", "npm:other@1", "isn't a plain registry spec"),
+        ("lib", "npm:other@1", "no fresh packument for `other`"),
+        ("lib", "npm:other/lib", "isn't a plain registry spec"),
+        ("lib", "npm:other@npm:lib@1", "isn't a plain registry spec"),
         ("lib", "file:../lib", "isn't a plain registry spec"),
         (
             "lib",
@@ -385,9 +396,9 @@ fn what_the_resolver_does_not_model_is_left_to_arborist() {
             "isn't a plain registry spec",
         ),
         ("lib", "some/lib", "isn't a plain registry spec"),
-        ("Lib", "*", "a dependency name outside the plain ones"),
-        ("needs-peer", "*", "peer, bundled or accepted"),
-        ("bundler", "*", "peer, bundled or accepted"),
+        ("Lib", "*", "no fresh packument for `Lib`"),
+        ("li b", "*", "a dependency name outside the plain ones"),
+        ("bundler", "*", "bundled or accepted"),
         ("needs-git", "*", "isn't a plain registry spec"),
         ("elsewhere", "*", "a tarball outside its registry"),
         ("sha1-only", "*", "no tarball URL or integrity"),
@@ -400,7 +411,4 @@ fn what_the_resolver_does_not_model_is_left_to_arborist() {
             "{name}@{spec}: {left:?}"
         );
     }
-
-    let root = json!({ "peerDependencies": { "lib": "*" } });
-    assert!(cache.resolve(&root, None).is_err(), "a peer of the project");
 }

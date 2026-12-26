@@ -1,27 +1,41 @@
 use std::{collections::BTreeMap, rc::Rc};
 
+use serde_json::{Map, Value};
+
 use super::{
-    Caches, LeftToArborist, RegistryRules,
-    fresh::fresh_packument,
-    package::{Dependency, Package},
+    LeftToArborist, RegistryRules,
+    dependencies::{DeclaredNames, Dependency, EdgeKind, PeerRules},
+    package::Package,
     pick::pick,
+    read_ahead::{ManifestText, ReadAhead},
 };
-use crate::packument_index::{IndexedPackument, PackumentIndexStore};
+use crate::packument_index::IndexedPackument;
+
+const PACKUMENTS_BEFORE_READING_AHEAD: usize = 8;
 
 pub(super) struct CachedRegistry<'a> {
-    caches: &'a Caches<'a>,
+    ahead: &'a ReadAhead<'a>,
+    start_reading_ahead: &'a mut dyn FnMut(),
     rules: &'a mut dyn RegistryRules,
-    index: PackumentIndexStore,
+    peers: PeerRules,
+    likely: BTreeMap<String, ManifestText>,
     packuments: BTreeMap<String, IndexedPackument>,
     packages: BTreeMap<(String, String), Rc<Package>>,
 }
 
 impl<'a> CachedRegistry<'a> {
-    pub(super) fn new(caches: &'a Caches<'a>, rules: &'a mut dyn RegistryRules) -> Self {
+    pub(super) fn new(
+        ahead: &'a ReadAhead<'a>,
+        start_reading_ahead: &'a mut dyn FnMut(),
+        rules: &'a mut dyn RegistryRules,
+        peers: PeerRules,
+    ) -> Self {
         Self {
-            caches,
+            ahead,
+            start_reading_ahead,
             rules,
-            index: PackumentIndexStore::new(caches.store_root),
+            peers,
+            likely: BTreeMap::new(),
             packuments: BTreeMap::new(),
             packages: BTreeMap::new(),
         }
@@ -29,12 +43,11 @@ impl<'a> CachedRegistry<'a> {
 
     pub(super) fn package(
         &mut self,
-        name: &str,
         dependency: &Dependency,
     ) -> Result<Rc<Package>, LeftToArborist> {
+        let name = &*dependency.package;
         if !self.packuments.contains_key(name) {
-            let packument = self.open(name)?;
-            self.packuments.insert(name.to_owned(), packument);
+            self.read(name)?;
         }
         let not_indexed = || LeftToArborist::NotIndexed {
             name: name.to_owned(),
@@ -50,12 +63,23 @@ impl<'a> CachedRegistry<'a> {
         if let Some(package) = self.packages.get(&key) {
             return Ok(Rc::clone(package));
         }
-        let manifest = packument.manifest(picked)?.ok_or_else(not_indexed)?;
+        let likely = self.likely.remove(name);
+        let text = match likely.filter(|likely| likely.version == picked.version) {
+            Some(likely) => likely.text,
+            None => packument.manifest_text(picked)?.ok_or_else(not_indexed)?,
+        };
+        let (Ok(manifest), Ok(names)) = (
+            serde_json::from_slice::<Map<String, Value>>(&text),
+            serde_json::from_slice::<DeclaredNames>(&text),
+        ) else {
+            return Err(not_indexed());
+        };
         let left = |what| LeftToArborist::Package {
             name: name.to_owned(),
             what,
         };
-        let package = Package::from_packument(name, &manifest).map_err(|why| left(why.0))?;
+        let package = Package::from_packument(name, &manifest, &names, self.peers)
+            .map_err(|why| left(why.0))?;
         if !package
             .resolved()
             .is_some_and(|url| self.rules.owns_tarball(name, url))
@@ -63,21 +87,31 @@ impl<'a> CachedRegistry<'a> {
             return Err(left("a tarball outside its registry"));
         }
         let package = Rc::new(package);
+        self.ahead.plan(
+            package
+                .dependencies
+                .iter()
+                .filter(|dependency| dependency.kind != EdgeKind::PeerOptional)
+                .map(|dependency| (&*dependency.package, &dependency.wanted)),
+        );
         self.packages.insert(key, Rc::clone(&package));
         Ok(package)
     }
 
-    fn open(&self, name: &str) -> Result<IndexedPackument, LeftToArborist> {
-        let not_fresh = || LeftToArborist::NotFresh {
-            name: name.to_owned(),
+    fn read(&mut self, name: &str) -> Result<(), LeftToArborist> {
+        let packument = match self.ahead.take(name) {
+            Some(read) => {
+                if let Some(likely) = read.likely {
+                    self.likely.insert(name.to_owned(), likely);
+                }
+                read.packument
+            }
+            None => self.ahead.open(name)?,
         };
-        let url = self.rules.packument_url(name).ok_or_else(not_fresh)?;
-        let integrity = fresh_packument(self.caches.cacache_dir, &url, self.caches.now_ms)?
-            .ok_or_else(not_fresh)?;
-        IndexedPackument::open(&self.index, self.caches.cacache_dir, &integrity)?
-            .filter(|packument| packument.name() == Some(name))
-            .ok_or_else(|| LeftToArborist::NotIndexed {
-                name: name.to_owned(),
-            })
+        self.packuments.insert(name.to_owned(), packument);
+        if self.packuments.len() == PACKUMENTS_BEFORE_READING_AHEAD {
+            (self.start_reading_ahead)();
+        }
+        Ok(())
     }
 }

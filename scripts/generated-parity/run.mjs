@@ -10,11 +10,11 @@ import { Sandbox } from '../nightly-parity/sandbox.mjs';
 import { CaseRunner } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
 import { GeneratedSandbox, isLifecycleCase, lifecycleCase } from './lifecycle.mjs';
-import { CI_NPM, CI_PATHS, pathDifferences } from './paths.mjs';
+import { CI_NPM, CI_PATHS, pathDifferences, resolverSkips } from './paths.mjs';
 import { describeCase } from './project.mjs';
 import { appliesTo, hasCpusFor, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
-import { RESOLVER_SEED, resolverCase } from './resolver-cases.mjs';
+import { FIXED_SEEDS, RESOLVER_SEED, resolverCase } from './resolver-cases.mjs';
 import { parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
 import { failures, nameOf, renderSummary } from './summary.mjs';
 import { exitCodeFor, summarizeTriage, triageCase, verifyShrunkRegression } from './triage.mjs';
@@ -127,6 +127,7 @@ function* cases({ seed: seeds, case: file, known, resolver, base, cases: limit, 
     return;
   }
   if (known) yield* KNOWN_CASES;
+  if (resolver) yield* FIXED_SEEDS.map(caseOf);
   for (const seed of seeds) yield caseOf(seed);
   if ((known || seeds.length > 0) && !limit && !minutes) return;
   const count = Number(limit ?? (minutes ? Infinity : 30));
@@ -303,8 +304,10 @@ async function main() {
       const expected = !values.control && !baselineRunner && values.seed.includes(seed) && npm === CI_NPM
         ? CI_PATHS.get(seed) : undefined;
       const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
-      const mismatches = expected ? pathDifferences(entry, expected) : [];
+      const skips = seed.startsWith(RESOLVER_SEED) && !values.control ? resolverSkips(testCase, entry) : [];
+      const mismatches = expected ? pathDifferences(entry, expected) : skips;
       if (mismatches.length) {
+        if (baselineRunner) entry.triage = { verdict: 'new-regression' };
         await recordFailure(runner, null, entry, testCase, result, npm, mismatches);
       } else if (baselineRunner) {
         const triage = await triageCase({

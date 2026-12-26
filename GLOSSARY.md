@@ -65,7 +65,7 @@ The record in the Package Store of what version selection reads from a packument
 _Avoid_: packument cache, metadata cache, packument digest
 
 **In-Process Resolver**:
-What resolves a missing or out-of-date lockfile inside the Fast-Path Install, from packuments that are fresh in npm's cache, for projects without peers, overrides, workspaces, bundles or non-registry dependencies. Everything else is left to npm's Arborist.
+What resolves a missing or out-of-date lockfile inside the Fast-Path Install, from packuments that are fresh in npm's cache, for projects without overrides, workspaces, bundles, non-registry dependencies or peer conflicts. Everything else is left to npm's Arborist.
 _Avoid_: stage 4, Rust resolver, Arborist replacement
 
 **Git Memo**:

@@ -11,7 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CaseRunner, sharedNodeModulesFiles } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
-import { CI_PATHS, pathDifferences } from './paths.mjs';
+import { CI_PATHS, pathDifferences, resolverSkips } from './paths.mjs';
 import { failsLike, matchesShrinkKinds, parseShrinkKinds, shrink, signatureOf } from './shrink.mjs';
 import { failures, renderSummary, replay } from './summary.mjs';
 import {
@@ -759,4 +759,19 @@ test('CI checks every path, including missing steps and changes between Fast-Pat
   const stopped = { seed, status: 'different', steps: steps.slice(0, 1) };
   assert.equal(pathDifferences(stopped, expected).length, 1, 'a real difference stops comparison');
   assert.deepEqual(pathDifferences({ seed, steps: [steps[1]] }, ['noop'], { baseline: true }), []);
+});
+
+test('a resolver project whose installs never reach the resolver fails the run', () => {
+  const planned = { steps: [{ edits: [] }, { edits: [{ remove: 'package-lock.json' }] }, { edits: [] }, { edits: [] }] };
+  const seed = 'resolver:g-1';
+  const ran = { status: 'done', resolver: 'resolved' };
+  const steps = [{ path: { status: 'done' } }, { path: ran }, { path: { ...ran, status: 'done-after-resolve' } }, { path: { status: 'noop' } }];
+  const skippedAt = (npm, changed) => {
+    const all = steps.map((step, index) => changed[index] ?? step);
+    return resolverSkips(planned, { seed, npm, steps: all }).map(({ step }) => step);
+  };
+  assert.deepEqual(skippedAt('12.2.3', {}), []);
+  const withoutResolver = { 1: { path: { status: 'done' } }, 2: { path: { status: 'done-after-resolve' } } };
+  assert.deepEqual(skippedAt('11.11.0', withoutResolver), [2, 3]);
+  assert.deepEqual(skippedAt('11.10.9', withoutResolver), []);
 });

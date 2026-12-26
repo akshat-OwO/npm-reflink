@@ -2,6 +2,7 @@ mod atomic_write;
 mod index_builder;
 mod json_scanner;
 mod model;
+mod publish_times;
 mod reader;
 mod store;
 

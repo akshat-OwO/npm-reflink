@@ -15,7 +15,10 @@ pub(super) fn pick<'p>(
     wanted: &Wanted,
     rules: &mut dyn RegistryRules,
 ) -> Option<&'p IndexedVersion> {
-    if packument.has_key("stagedVersions") || packument.has_key("policyRestrictions") {
+    if packument.has_key("stagedVersions")
+        || packument.has_key("policyRestrictions")
+        || packument.has_unreadable_times()
+    {
         return None;
     }
     let picked = match wanted {

@@ -198,6 +198,10 @@ test('names the path an install took', () => {
       line('fast-path status=prefetch') + line('hook fallback: prefetch failed (x)') + line('fast-path status=done'),
       { status: 'done-after-resolve', reason: 'prefetch failed (x)', extract: null },
     ],
+    [
+      line('in-process resolver: left to npm (it has `a` time=1) time=0.25ms') + fallback,
+      { status: 'fallback', reason: 'missing \\"x\\" lockfile', extract: null, resolver: 'left to npm (it has `a` time=1)' },
+    ],
     [fallback + line('fast-path status=done'), { status: 'done-after-resolve', reason: 'missing \\"x\\" lockfile', extract: null }],
   ];
   for (const [stderr, expected] of cases) assert.deepEqual(installPath(stderr), expected);

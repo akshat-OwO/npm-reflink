@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 
 use super::{
-    package::EdgeKind,
+    dependencies::EdgeKind,
     tree::{NodeId, ROOT, Tree},
 };
 
@@ -11,6 +11,7 @@ pub(super) struct Flags {
     dev: bool,
     optional: bool,
     dev_optional: bool,
+    peer: bool,
 }
 
 const UNREACHED: Flags = Flags {
@@ -18,6 +19,7 @@ const UNREACHED: Flags = Flags {
     dev: true,
     optional: true,
     dev_optional: true,
+    peer: true,
 };
 
 const REQUIRED: Flags = Flags {
@@ -25,18 +27,20 @@ const REQUIRED: Flags = Flags {
     dev: false,
     optional: false,
     dev_optional: false,
+    peer: false,
 };
 
 impl Flags {
     fn through(self, from: Self, kind: EdgeKind) -> Self {
         let is_dev = kind == EdgeKind::Dev;
-        let is_optional = kind == EdgeKind::Optional;
+        let is_optional = kind.is_optional();
         let is_required_there = !from.dev_optional && !from.dev && !from.optional;
         Self {
-            extraneous: self.extraneous && from.extraneous,
+            extraneous: self.extraneous && (from.extraneous || kind == EdgeKind::PeerOptional),
             dev: self.dev && (from.dev || is_dev),
             optional: self.optional && (from.optional || is_optional),
             dev_optional: self.dev_optional && !(is_required_there && !is_dev && !is_optional),
+            peer: self.peer && (from.peer || kind.is_peer()),
         }
     }
 
@@ -45,6 +49,7 @@ impl Flags {
             ("extraneous", self.extraneous),
             ("dev", !self.extraneous && self.dev),
             ("optional", !self.extraneous && self.optional),
+            ("peer", self.peer),
             (
                 "devOptional",
                 !self.extraneous && self.dev_optional && !self.dev && !self.optional,
@@ -63,7 +68,7 @@ pub(super) fn dependency_flags(tree: &Tree) -> impl Fn(NodeId) -> Flags {
     let mut stack = vec![ROOT];
     while let Some(id) = stack.pop() {
         let from = flags[id];
-        for edge in tree.node(id).edges_out.values() {
+        for edge in tree.edges_out(id) {
             let Some(to) = edge.to else {
                 continue;
             };

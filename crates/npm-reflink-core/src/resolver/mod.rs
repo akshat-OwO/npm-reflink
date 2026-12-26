@@ -1,23 +1,33 @@
+mod can_place;
+mod dependencies;
 mod flags;
 mod fresh;
 mod package;
+mod peer_sets;
+mod peers_fit;
 mod pick;
 mod place;
 mod queue;
+mod read_ahead;
 mod registry;
+mod repeats;
 mod saved;
 mod tree;
 mod wanted;
 
-use std::{collections::BTreeSet, io, path::Path};
+use std::{collections::BTreeSet, io, path::Path, thread};
 
+pub(crate) use dependencies::{DeclaredNames, PeerRules};
 use package::root_dependencies;
-use place::{Placed, place};
+use peer_sets::{PeerSetLoader, PeerSets};
+use place::{Placed, Placer};
 use queue::BuildQueue;
+use read_ahead::ReadAhead;
 use registry::CachedRegistry;
+use repeats::Visits;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tree::{NodeId, ROOT, Tree};
+use tree::{Edge, EdgeId, NodeId, ROOT, Tree};
 
 use crate::{hidden_lockfile::en_locale_cmp, json_format::JsonFormat};
 
@@ -35,6 +45,8 @@ pub(crate) enum LeftToArborist {
     NotPicked { name: String, spec: String },
     #[error("npm would link `{name}` to one of its own dependents")]
     LinkedCycle { name: String },
+    #[error("npm reports a peer conflict over `{name}`, or may")]
+    PeerConflict { name: String },
     #[error("the resolved tree has packages nothing depends on")]
     Extraneous,
     #[error("the npm cache can't be read: {0}")]
@@ -44,7 +56,6 @@ pub(crate) enum LeftToArborist {
 }
 
 pub(crate) trait RegistryRules {
-    fn packument_url(&self, name: &str) -> Option<String>;
     fn owns_tarball(&self, name: &str, url: &str) -> bool;
     fn engines_ok(&mut self, engines: &Value) -> Option<bool>;
 }
@@ -52,6 +63,8 @@ pub(crate) trait RegistryRules {
 pub(crate) struct Project<'a> {
     pub(crate) name: &'a str,
     pub(crate) root_entry: Map<String, Value>,
+    pub(crate) root_names: DeclaredNames,
+    pub(crate) peers: PeerRules,
     pub(crate) lockfile: Option<&'a str>,
     pub(crate) format: &'a JsonFormat,
 }
@@ -60,6 +73,7 @@ pub(crate) struct Caches<'a> {
     pub(crate) store_root: &'a Path,
     pub(crate) cacache_dir: &'a Path,
     pub(crate) now_ms: u64,
+    pub(crate) packument_url: &'a (dyn Fn(&str) -> Option<String> + Sync),
 }
 
 pub(crate) fn resolve_lockfile(
@@ -67,66 +81,103 @@ pub(crate) fn resolve_lockfile(
     caches: &Caches<'_>,
     rules: &mut dyn RegistryRules,
 ) -> Result<String, LeftToArborist> {
-    let dependencies =
-        root_dependencies(&project.root_entry).map_err(|why| LeftToArborist::Package {
-            name: ".".to_owned(),
-            what: why.0,
-        })?;
+    let dependencies = root_dependencies(&project.root_entry, &project.root_names, project.peers)
+        .map_err(|why| LeftToArborist::Package {
+        name: ".".to_owned(),
+        what: why.0,
+    })?;
     let mut tree = Tree::new(dependencies);
     if let Some(text) = project.lockfile {
         saved::load(&mut tree, text, &project, rules)?;
     }
-    build(&mut tree, &mut CachedRegistry::new(caches, rules))?;
+    let installed = tree
+        .installed()
+        .filter_map(|id| Some(tree.node(id).package.as_ref()?.name.to_string()));
+    let ahead = ReadAhead::new(caches, project.peers, installed.collect());
+    thread::scope(|scope| {
+        let mut start = || ahead.start(scope);
+        let mut registry = CachedRegistry::new(&ahead, &mut start, rules, project.peers);
+        let built = build(&mut tree, &mut registry, project.peers.are_strict);
+        ahead.stop();
+        built
+    })?;
+    if tree.has_names_that_differ_in_case() {
+        return Err(LeftToArborist::Project(
+            "two packages have names that differ only in case",
+        ));
+    }
     saved::write(&tree, project)
 }
 
-fn build(tree: &mut Tree, registry: &mut CachedRegistry<'_>) -> Result<(), LeftToArborist> {
+fn build(
+    tree: &mut Tree,
+    registry: &mut CachedRegistry<'_>,
+    is_strict: bool,
+) -> Result<(), LeftToArborist> {
     let mut queue = BuildQueue::default();
     for id in reachable(tree) {
-        if tree.node(id).edges_out.values().any(tree::Edge::is_problem) {
+        if tree.edges_out(id).any(|edge| edge.is_problem()) {
             queue.push(tree, id);
         }
     }
     queue.push(tree, ROOT);
 
+    let mut sets = PeerSets::default();
+    let mut visits = Visits::default();
     let mut seen: BTreeSet<NodeId> = BTreeSet::new();
     while let Some(from) = queue.pop() {
         if !tree.is_attached(from) || !seen.insert(from) {
             continue;
         }
+        visits.check(tree, from, &queue, &seen, &sets)?;
+        let problems: Vec<EdgeId> = tree
+            .edges_out(from)
+            .filter(Edge::is_problem)
+            .map(|edge| edge.id)
+            .collect();
         let mut found = Vec::new();
-        for (name, edge) in &tree.node(from).edges_out {
-            if edge.is_problem() {
-                found.push((name.clone(), registry.package(name, &edge.dependency)?));
-            }
-        }
-        found.sort_by(|(a, _), (b, _)| en_locale_cmp(a, b));
-        for (name, package) in found {
-            let placed = match place(tree, from, &name, &package) {
-                Placed::Nothing => continue,
-                Placed::AsLink => return Err(LeftToArborist::LinkedCycle { name }),
-                Placed::At(placed) => placed,
+        for edge in problems {
+            let mut loader = PeerSetLoader {
+                tree,
+                registry,
+                sets: &mut sets,
+                is_strict,
             };
-            let broken: Vec<NodeId> = tree
-                .edges_into(placed)
-                .filter(|(dependent, edge)| *dependent != from && !edge.is_valid())
-                .map(|(dependent, _)| dependent)
-                .collect();
-            for dependent in broken {
-                seen.remove(&dependent);
-                queue.push(tree, dependent);
+            let dep = loader.package_for(edge)?;
+            found.push((edge, dep));
+        }
+        let name_of = |edge: EdgeId| &*tree.edge_at(edge).dependency.name;
+        found.sort_by(|&(a, _), &(b, _)| en_locale_cmp(name_of(a), name_of(b)));
+        for (edge, dep) in found {
+            let placed = Placer::new(tree, is_strict).place(edge, dep)?;
+            for id in to_visit_again(tree, &placed) {
+                seen.remove(&id);
+                queue.push(tree, id);
             }
-            queue.push(tree, placed);
+            for &(node, _) in &placed.nodes {
+                queue.push(tree, node);
+            }
         }
     }
     Ok(())
+}
+
+fn to_visit_again(tree: &Tree, placed: &Placed) -> BTreeSet<NodeId> {
+    let mut again = placed.lost_peers.clone();
+    for &(node, brought_by) in &placed.nodes {
+        let broken = tree
+            .edges_into(node)
+            .filter(|edge| edge.id != brought_by && !edge.is_valid());
+        again.extend(broken.map(|edge| edge.from()));
+    }
+    again
 }
 
 fn reachable(tree: &Tree) -> BTreeSet<NodeId> {
     let mut found = BTreeSet::from([ROOT]);
     let mut stack = vec![ROOT];
     while let Some(id) = stack.pop() {
-        for to in tree.node(id).edges_out.values().filter_map(|edge| edge.to) {
+        for to in tree.edges_out(id).filter_map(|edge| edge.to) {
             if found.insert(to) {
                 stack.push(to);
             }

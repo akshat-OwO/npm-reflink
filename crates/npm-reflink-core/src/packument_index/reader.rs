@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::{Seek as _, SeekFrom},
+    sync::{Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -8,9 +9,8 @@ use serde::{
     Deserialize, Deserializer,
     de::{Error as _, IgnoredAny, SeqAccess, Visitor},
 };
-use serde_json::Map;
 
-use super::*;
+use super::{publish_times::PublishTimes, *};
 use crate::cacache::open_content_blob;
 
 const EVICTION_TOUCH_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -76,6 +76,8 @@ struct IndexFile {
     #[serde(default)]
     dist_tags: Value,
     #[serde(default)]
+    time: PublishTimes,
+    #[serde(default)]
     engines: Vec<Value>,
     #[serde(default)]
     versions: Vec<IndexedVersion>,
@@ -84,7 +86,8 @@ struct IndexFile {
 #[derive(Debug)]
 pub(crate) struct IndexedPackument {
     index: IndexFile,
-    body: File,
+    body: PathBuf,
+    opened: Mutex<Option<File>>,
 }
 
 impl IndexedPackument {
@@ -102,12 +105,14 @@ impl IndexedPackument {
         let Ok(index) = serde_json::from_slice::<IndexFile>(&raw) else {
             return Ok(None);
         };
-        let body = match open_content_blob(&content_path(cacache_dir, integrity)) {
-            Ok(body) => body,
+        let body = content_path(cacache_dir, integrity);
+        let opened = match open_content_blob(&body) {
+            Ok(opened) => opened,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        let body_meta = body.metadata()?;
+        let body_meta = opened.metadata()?;
+
         if index.v != PACKUMENT_INDEX_FORMAT_VERSION
             || index.integrity != integrity.to_sri()
             || !body_meta.is_file()
@@ -116,7 +121,11 @@ impl IndexedPackument {
             return Ok(None);
         }
         keep_from_eviction(&path);
-        Ok(Some(Self { index, body }))
+        Ok(Some(Self {
+            index,
+            body,
+            opened: Mutex::new(Some(opened)),
+        }))
     }
 
     pub(crate) fn name(&self) -> Option<&str> {
@@ -125,6 +134,10 @@ impl IndexedPackument {
 
     pub(crate) fn has_key(&self, key: &str) -> bool {
         self.index.keys.iter().any(|known| known == key)
+    }
+
+    pub(crate) fn has_unreadable_times(&self) -> bool {
+        self.index.time.has_unreadable
     }
 
     pub(crate) fn dist_tag(&self, tag: &str) -> Option<&str> {
@@ -146,10 +159,7 @@ impl IndexedPackument {
         self.index.engines.get(entry.engines?)
     }
 
-    pub(crate) fn manifest(
-        &self,
-        entry: &IndexedVersion,
-    ) -> io::Result<Option<Map<String, Value>>> {
+    pub(crate) fn manifest_text(&self, entry: &IndexedVersion) -> io::Result<Option<Vec<u8>>> {
         if entry
             .start
             .checked_add(entry.len)
@@ -158,13 +168,21 @@ impl IndexedPackument {
             return Ok(None);
         }
         let mut slice = Vec::new();
-        let mut body = &self.body;
+        let opened = self
+            .opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut body = match opened {
+            Some(body) => body,
+            None => open_content_blob(&self.body)?,
+        };
         body.seek(SeekFrom::Start(entry.start))?;
         body.take(entry.len).read_to_end(&mut slice)?;
         if BASE64_STANDARD.encode(blake3::hash(&slice).as_bytes()) != entry.blake3_b64 {
             return Ok(None);
         }
-        Ok(serde_json::from_slice(&slice).ok())
+        Ok(Some(slice))
     }
 }
 

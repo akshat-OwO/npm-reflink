@@ -367,6 +367,21 @@ impl NpmConfig {
             .is_some_and(|version| ((11, 11, 0)..(13, 0, 0)).contains(&version))
     }
 
+    pub(in crate::eligibility) fn strict_peer_deps(&self) -> Option<bool> {
+        if self.env.strict_peer_deps.is_some() {
+            return None;
+        }
+        let mut is_strict = false;
+        for layer in [&self.builtin, &self.global, &self.user, &self.project] {
+            match &layer.strict_peer_deps {
+                Some(ConfigValue::Valid(value)) => is_strict = *value,
+                Some(ConfigValue::Invalid { .. }) => return None,
+                None => {}
+            }
+        }
+        Some(is_strict)
+    }
+
     pub fn with_platform(mut self, platform: Platform) -> Self {
         self.platform = platform;
         self
