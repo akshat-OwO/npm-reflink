@@ -6,7 +6,8 @@ use super::*;
 use crate::{
     extraneous::{BinDir, TopEntry, js_truthy, top_entry_from_disk},
     resolver::{
-        Caches, DeclaredNames, LeftToArborist, PeerRules, Project, RegistryRules, resolve_lockfile,
+        Caches, DeclaredNames, LeftToArborist, PeerRules, Project, RegistryRules, Resolved,
+        resolve_lockfile,
     },
 };
 
@@ -152,7 +153,11 @@ pub(crate) fn evaluate_resolving_here(
         .and_then(|now| u64::try_from(now.as_millis()).ok())
         .ok_or(left("the clock is before 1970"))?;
 
-    let resolved = resolve_lockfile(
+    let Resolved {
+        lockfile: resolved,
+        extraneous,
+        open_edges,
+    } = resolve_lockfile(
         Project {
             name: &folder,
             root_entry,
@@ -173,7 +178,9 @@ pub(crate) fn evaluate_resolving_here(
         },
     )?;
 
-    let lockfile = Lockfile::parse(&resolved).map_err(|_| left("the result can't be parsed"))?;
+    let mut lockfile =
+        Lockfile::parse(&resolved).map_err(|_| left("the result can't be parsed"))?;
+    extraneous.restore(&mut lockfile);
     crate::manifest_extensions::check_manifest_extensions(
         cwd, runtime, &config, &lockfile, &manifests,
     )
@@ -195,10 +202,12 @@ pub(crate) fn evaluate_resolving_here(
         false,
         KnownPackages {
             unchecked_specs: true,
+            is_final_tree: true,
+            left_open: LeftOpen::Listed(&open_edges),
             ..KnownPackages::default()
         },
     )
-    .map_err(|_| left("the resolved tree isn't one the Fast-Path installs"))?;
+    .map_err(|why| LeftToArborist::NotInstallable(why.to_string()))?;
     if plan.lockfile_save.is_some() || plan.noop_lockfile_save.is_some() {
         return Err(left("npm would save the resolved lockfile differently"));
     }
@@ -215,6 +224,7 @@ pub(crate) fn evaluate_resolving_here(
         plan.lockfile_save = Some(save.clone());
         plan.noop_lockfile_save = Some(save);
     }
+    plan.resolved_here = Some(extraneous);
     let argv = cli.normalized.take().unwrap_or_else(|| args.args.clone());
     Ok(EvaluatedDir {
         decision: Eligibility::Eligible(Box::new(plan)),

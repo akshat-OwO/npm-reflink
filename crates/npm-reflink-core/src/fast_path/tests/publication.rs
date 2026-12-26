@@ -95,6 +95,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         config_warnings: Vec::new(),
         lockfile_save: None,
         noop_lockfile_save: None,
+        resolved_here: None,
         has_unnormalized_bins: false,
         node_constructor_normalizes_bin: false,
         raw_bin_diff_checks: Box::default(),

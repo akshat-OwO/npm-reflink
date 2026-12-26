@@ -134,6 +134,8 @@ pub struct Plan {
     #[serde(skip)]
     pub noop_lockfile_save: Option<Box<LockfileSave>>,
     #[serde(skip)]
+    pub(crate) resolved_here: Option<ExtraneousFlags>,
+    #[serde(skip)]
     pub has_unnormalized_bins: bool,
     #[serde(skip)]
     pub(crate) node_constructor_normalizes_bin: bool,
@@ -377,9 +379,7 @@ impl Plan {
     }
 
     pub(crate) fn is_resolved_here(&self) -> bool {
-        self.noop_lockfile_save
-            .as_deref()
-            .is_some_and(|save| save.reason == LockfileSaveReason::ResolvedHere)
+        self.resolved_here.is_some()
     }
 
     pub fn is_linked(&self) -> bool {

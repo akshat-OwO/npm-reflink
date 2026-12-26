@@ -94,6 +94,7 @@ use unpruned_flags::UnprunedFlags;
 use crate::{
     bundle_synthesis::bundled_lockfile,
     extraneous::BinDirStep,
+    ideal_tree::LeftOpen,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
         Sha1Digest, TarballRewrite,

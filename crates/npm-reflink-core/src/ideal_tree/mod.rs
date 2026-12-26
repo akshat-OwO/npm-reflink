@@ -1,5 +1,6 @@
 mod depth_flags;
 mod flags;
+mod left_open;
 mod shadowed;
 use std::{
     borrow::Cow,
@@ -8,6 +9,7 @@ use std::{
 };
 
 pub(crate) use flags::{DepFlags, FlagGraph, FlagWalk, LazyFlagGraph};
+pub(crate) use left_open::{LeftOpen, OpenEdges};
 
 use crate::{
     eligibility::{
@@ -161,6 +163,7 @@ pub(crate) fn first_problem_edge(
     trusts_peer_optional: &mut dyn FnMut() -> bool,
     unchecked_specs: UncheckedSpecs,
     adds_missing_optional: &dyn Fn() -> bool,
+    left_open: LeftOpen<'_>,
 ) -> Option<ProblemEdge> {
     let unverified = crate::overrides::OverriddenEdges::new();
     let overridden = verified_overrides.unwrap_or(&unverified);
@@ -184,7 +187,7 @@ pub(crate) fn first_problem_edge(
         let top = is_top_node(loc, workspace_paths);
         let checks_bundle = !loc.is_empty() && !workspace_paths.contains(loc);
         for (name, (spec, _)) in edge_specs(entry, top, legacy_peer_deps) {
-            if checks_bundle && bundles(entry, name) {
+            if checks_bundle && bundles(entry, name) || left_open.contains(loc, name) {
                 continue;
             }
             let peer = if legacy_peer_deps {
@@ -273,7 +276,7 @@ pub(crate) fn first_problem_edge(
             let Some(optional) = effective_peer(entry, name, top) else {
                 continue;
             };
-            if bundles(entry, name) {
+            if bundles(entry, name) || left_open.contains(loc, name) {
                 continue;
             }
             let (Some(Problem { detail, unchecked }), _) = edge_problem(

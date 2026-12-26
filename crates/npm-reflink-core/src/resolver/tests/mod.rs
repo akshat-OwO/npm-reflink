@@ -137,6 +137,7 @@ impl NpmCache {
             },
             &mut TestRegistry,
         )
+        .map(|resolved| resolved.lockfile)
     }
 }
 

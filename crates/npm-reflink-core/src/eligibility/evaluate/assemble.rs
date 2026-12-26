@@ -263,6 +263,7 @@ pub(super) fn assemble(
         lockfile_save: saves.fresh,
         saves_lockfile: saves_lockfile && !resolved_by_npm && effective.save == Some(true),
         noop_lockfile_save: saves.noop,
+        resolved_here: None,
         has_unnormalized_bins,
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),

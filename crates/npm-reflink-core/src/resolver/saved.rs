@@ -7,13 +7,17 @@ use serde::{
 use serde_json::{Map, Value, value::RawValue};
 
 use super::{
-    LeftToArborist, Project, RegistryRules,
+    LeftToArborist, Project, RegistryRules, Resolved,
     dependencies::{DeclaredNames, PeerRules},
     flags::dependency_flags,
     package::{Package, is_plain_name},
     tree::{NodeId, ROOT, Tree},
 };
-use crate::hidden_lockfile::{SW_KEY_ORDER, stringify_nice};
+use crate::{
+    eligibility::ExtraneousFlags,
+    hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
+    ideal_tree::OpenEdges,
+};
 
 const LOCKFILE_VERSION: u32 = 3;
 
@@ -105,24 +109,32 @@ fn parent_and_name<'l>(tree: &Tree, location: &'l str) -> Option<(NodeId, &'l st
     None
 }
 
-pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<String, LeftToArborist> {
-    let flags = dependency_flags(tree);
+pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<Resolved, LeftToArborist> {
+    let flags_of = dependency_flags(tree);
+    let prunes_extraneous = project.lockfile.is_some();
     let mut packages = Map::new();
+    let mut extraneous = ExtraneousFlags::default();
+    let mut open_edges = OpenEdges::default();
     let root_name = project.root_entry.get("name").cloned();
     let root_version = project.root_entry.get("version").cloned();
     packages.insert(String::new(), Value::Object(project.root_entry));
     for id in tree.installed() {
         let node = tree.node(id);
-        let flags = flags(id);
-        if flags.extraneous {
-            if project.lockfile.is_none() {
-                return Err(LeftToArborist::Extraneous);
-            }
-            continue;
-        }
+        let flags = flags_of(id);
         let Some(package) = &node.package else {
             continue;
         };
+        if flags.extraneous && prunes_extraneous {
+            continue;
+        }
+        if flags.extraneous {
+            extraneous.record(node.location.clone(), flags.recorded());
+        }
+        for edge in tree.edges_out(id) {
+            if prunes_extraneous && edge.to.is_some_and(|to| flags_of(to).extraneous) {
+                open_edges.record(&node.location, &edge.dependency.name);
+            }
+        }
         let mut entry = package.entry.clone();
         if package.name != node.name {
             entry.insert("name".to_owned(), Value::from(&*package.name));
@@ -142,8 +154,13 @@ pub(super) fn write(tree: &Tree, project: Project<'_>) -> Result<String, LeftToA
     lockfile.insert("lockfileVersion".to_owned(), LOCKFILE_VERSION.into());
     lockfile.insert("requires".to_owned(), Value::Bool(true));
     lockfile.insert("packages".to_owned(), Value::Object(packages));
-    stringify_nice(&Value::Object(lockfile), SW_KEY_ORDER, project.format)
-        .map_err(|err| LeftToArborist::Unwritable(err.to_string()))
+    let lockfile = stringify_nice(&Value::Object(lockfile), SW_KEY_ORDER, project.format)
+        .map_err(|err| LeftToArborist::Unwritable(err.to_string()))?;
+    Ok(Resolved {
+        lockfile,
+        extraneous,
+        open_edges,
+    })
 }
 
 struct InFileOrder<'t>(Vec<(String, &'t RawValue)>);

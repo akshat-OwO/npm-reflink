@@ -41,6 +41,10 @@ pub struct IntegrityDirs {
 pub struct ExtraneousFlags(BTreeMap<String, DepFlags>);
 
 impl ExtraneousFlags {
+    pub(crate) fn record(&mut self, location: String, flags: DepFlags) {
+        self.0.insert(location, flags);
+    }
+
     fn restore(&self, lockfile: &mut Lockfile<'_>) {
         let Some(packages) = &mut lockfile.packages else {
             return;
@@ -66,6 +70,7 @@ impl IntegrityDirs {
             unpacked: None,
             is_final_tree: self.resolved_by_npm(),
             unchecked_specs: self.confirmed_by_npm,
+            left_open: LeftOpen::default(),
         }
     }
 
@@ -426,6 +431,7 @@ pub(crate) fn evaluate_lockfile_raw(
             unpacked: Some(unpacked),
             is_final_tree: dirs.resolved_by_npm(),
             unchecked_specs: true,
+            left_open: LeftOpen::Nothing,
         },
     )
 }

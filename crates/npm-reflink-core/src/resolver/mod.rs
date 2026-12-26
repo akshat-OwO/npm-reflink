@@ -29,7 +29,10 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tree::{Edge, EdgeId, NodeId, ROOT, Tree};
 
-use crate::{hidden_lockfile::en_locale_cmp, json_format::JsonFormat};
+use crate::{
+    eligibility::ExtraneousFlags, hidden_lockfile::en_locale_cmp, ideal_tree::OpenEdges,
+    json_format::JsonFormat,
+};
 
 #[derive(Debug, Error)]
 pub(crate) enum LeftToArborist {
@@ -47,8 +50,8 @@ pub(crate) enum LeftToArborist {
     LinkedCycle { name: String },
     #[error("npm reports a peer conflict over `{name}`, or may")]
     PeerConflict { name: String },
-    #[error("the resolved tree has packages nothing depends on")]
-    Extraneous,
+    #[error("the Fast-Path doesn't install the resolved tree: {0}")]
+    NotInstallable(String),
     #[error("the npm cache can't be read: {0}")]
     Cache(#[from] io::Error),
     #[error("the resolved lockfile can't be written: {0}")]
@@ -69,6 +72,12 @@ pub(crate) struct Project<'a> {
     pub(crate) format: &'a JsonFormat,
 }
 
+pub(crate) struct Resolved {
+    pub(crate) lockfile: String,
+    pub(crate) extraneous: ExtraneousFlags,
+    pub(crate) open_edges: OpenEdges,
+}
+
 pub(crate) struct Caches<'a> {
     pub(crate) store_root: &'a Path,
     pub(crate) cacache_dir: &'a Path,
@@ -80,7 +89,7 @@ pub(crate) fn resolve_lockfile(
     project: Project<'_>,
     caches: &Caches<'_>,
     rules: &mut dyn RegistryRules,
-) -> Result<String, LeftToArborist> {
+) -> Result<Resolved, LeftToArborist> {
     let dependencies = root_dependencies(&project.root_entry, &project.root_names, project.peers)
         .map_err(|why| LeftToArborist::Package {
         name: ".".to_owned(),

@@ -46,6 +46,7 @@ fn problem_with(
         &mut || trusts,
         unchecked_specs,
         &|| adds_missing_optional,
+        LeftOpen::Nothing,
     )
 }
 

@@ -21,6 +21,7 @@ pub(crate) struct KnownPackages<'s> {
     pub(crate) unpacked: Option<&'s BTreeSet<String>>,
     pub(crate) is_final_tree: bool,
     pub(crate) unchecked_specs: bool,
+    pub(crate) left_open: LeftOpen<'s>,
 }
 
 #[derive(Debug, Clone, Copy)]

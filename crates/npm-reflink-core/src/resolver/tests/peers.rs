@@ -152,6 +152,53 @@ fn only_a_tree_whose_whole_state_returns_is_called_endless() {
     assert!(visit_often(true).is_ok(), "the tree differs by one package");
 }
 
+fn entry_at<'l>(lockfile: &'l Value, location: &str) -> Option<&'l Value> {
+    lockfile["packages"].get(location)
+}
+
+#[test]
+fn a_package_only_an_optional_peer_wants_stays_until_a_lockfile_exists() {
+    const UNNEEDED: &str = "node_modules/tool/node_modules/yaml";
+    let cache = NpmCache::holding(&json!({
+        "tool": { "1.0.0": { "dependencies": { "loader": "*" } } },
+        "loader": { "1.0.0": {
+            "peerDependencies": { "yaml": "^2.0.0" },
+            "peerDependenciesMeta": { "yaml": { "optional": true } },
+        } },
+        "yaml": { "1.0.0": {}, "2.0.0": {} },
+        "other": { "1.0.0": {} },
+    }));
+    let root = json!({ "dependencies": { "tool": "*", "yaml": "^1.0.0" } });
+    let fresh = cache.resolve(&root, None).unwrap();
+    let written: Value = serde_json::from_str(&fresh).unwrap();
+    let kept = entry_at(&written, UNNEEDED).unwrap();
+    assert_eq!(kept["extraneous"], true);
+    assert_eq!(kept.get("peer"), None);
+
+    let added = json!({ "dependencies": { "tool": "*", "yaml": "^1.0.0", "other": "*" } });
+    let updated = cache.resolve(&added, Some(&fresh)).unwrap();
+    let written: Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(entry_at(&written, UNNEEDED), None);
+    assert!(entry_at(&written, "node_modules/other").is_some());
+}
+
+#[test]
+fn a_peer_npm_puts_into_a_removed_package_is_placed_again() {
+    let cache = NpmCache::holding(&json!({
+        "app": {
+            "1.0.0": { "peerDependencies": { "kit": "*" } },
+            "2.0.0": { "dependencies": { "plugin": "*" } },
+        },
+        "plugin": { "1.0.0": { "peerDependencies": { "app": "1.0.0" } } },
+        "kit": { "1.0.0": {} },
+    }));
+    let root = json!({ "dependencies": { "app": "1.0.0 || 2.0.0" } });
+    assert_eq!(
+        listed(&cache.resolve(&root, None).unwrap()),
+        expected(&[("app", "1.0.0"), ("kit", "1.0.0")])
+    );
+}
+
 fn nested_peers(levels: usize, peers_of: impl Fn(usize) -> Value) -> Value {
     let levels = (0..levels).map(|level| {
         let peers = if level + 1 < levels {

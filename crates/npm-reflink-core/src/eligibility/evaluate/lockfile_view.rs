@@ -90,7 +90,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     left_out: &BTreeSet<&str>,
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
-    confirmed_by_npm: bool,
+    known: KnownPackages<'_>,
 ) -> Result<FlaggedView<'p, 'a>, IneligibleReason> {
     let verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
@@ -112,12 +112,13 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             effective.legacy_peer_deps,
             verified.then_some(&overridden),
             &mut trusts_peer_optional,
-            if confirmed_by_npm {
+            if known.unchecked_specs {
                 UncheckedSpecs::ConfirmedByNpm
             } else {
                 UncheckedSpecs::ResolvedAgain
             },
             &adds_missing_optional,
+            known.left_open,
         ) {
             let detail = format!(
                 "dependency `{}` (`{}`): {}",

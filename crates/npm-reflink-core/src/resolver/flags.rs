@@ -4,6 +4,7 @@ use super::{
     dependencies::EdgeKind,
     tree::{NodeId, ROOT, Tree},
 };
+use crate::ideal_tree::DepFlags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Flags {
@@ -44,12 +45,22 @@ impl Flags {
         }
     }
 
+    pub(super) fn recorded(self) -> DepFlags {
+        DepFlags {
+            extraneous: self.extraneous,
+            dev: self.dev,
+            optional: self.optional,
+            dev_optional: self.dev_optional,
+            peer: self.peer,
+        }
+    }
+
     pub(super) fn write_to(self, entry: &mut Map<String, Value>) {
         let written = [
             ("extraneous", self.extraneous),
             ("dev", !self.extraneous && self.dev),
             ("optional", !self.extraneous && self.optional),
-            ("peer", self.peer),
+            ("peer", !self.extraneous && self.peer),
             (
                 "devOptional",
                 !self.extraneous && self.dev_optional && !self.dev && !self.optional,

@@ -77,6 +77,9 @@ impl<'p> Placer<'p> {
             prune_duplicates(self.tree, target);
             return Ok(None);
         }
+        if !self.tree.is_attached(target) {
+            return Ok(None);
+        }
         if self
             .tree
             .ancestry(target)
