@@ -72,8 +72,8 @@ pub(super) fn is_hoisted_tree_up_to_date(
         let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
             return false;
         };
-        stale_entries |=
-            (entry.has_install_script && !node.mutable) || !plan.matches_hidden_flags(node, entry);
+        stale_entries |= (entry.has_install_script && !node.mutable)
+            || !plan.matches_hidden_flags(node, entry, hidden_pkgs);
         match &node.kind {
             PlannedNodeKind::Package {
                 integrity,

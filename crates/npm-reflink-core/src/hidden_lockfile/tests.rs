@@ -140,6 +140,67 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
 }
 
 #[cfg(unix)]
+#[test]
+fn noop_check_reads_the_flags_of_a_link_from_its_target() {
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
+    let dir = tmp.path();
+    let nm = dir.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    fs::create_dir(dir.join("local")).unwrap();
+    std::os::unix::fs::symlink("../local", nm.join("local")).unwrap();
+    let root = json!({
+        "name": "project", "version": "1.0.0", "devDependencies": {"local": "file:./local"},
+    });
+    let target = json!({"name": "local", "version": "1.0.0"});
+    let lock_raw = json!({
+        "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": root,
+            "local": {"version": "1.0.0", "dev": true},
+            "node_modules/local": {"resolved": "local", "link": true},
+        },
+    })
+    .to_string();
+    fs::write(dir.join("package.json"), root.to_string()).unwrap();
+    fs::write(dir.join("local/package.json"), target.to_string()).unwrap();
+    fs::write(dir.join("package-lock.json"), &lock_raw).unwrap();
+    fs::create_dir(dir.join("npm")).unwrap();
+    let npm = json!({"name": "npm", "version": "11.21.3"});
+    fs::write(dir.join("npm/package.json"), npm.to_string()).unwrap();
+    let evaluated = evaluate_dir_with_integrity_dirs(
+        dir,
+        None,
+        &["install".to_owned()],
+        Platform::new("linux", "x64", None::<String>),
+        &BTreeMap::new(),
+        None,
+        Some(&NpmRuntime {
+            node_exec_path: dir.join("node"),
+            npm_dir: dir.join("npm"),
+            node_version: Some("v22.0.0".to_owned()),
+        }),
+        &IntegrityDirs::default(),
+    );
+    let Eligibility::Eligible(plan) = evaluated.decision else {
+        panic!("expected eligible: {:?}", evaluated.decision);
+    };
+    let manifests = ProjectManifests::load_from_dir(dir).unwrap();
+    let hidden = format_hidden_lockfile(&lock_raw, &plan, &manifests).unwrap();
+    let entries_with = |hidden: &str| {
+        fs::write(nm.join(HIDDEN_LOCKFILE_NAME), hidden).unwrap();
+        noop_tree_state(dir, &plan, &manifests).unwrap().entries
+    };
+
+    assert_eq!(entries_with(&hidden), HiddenEntries::Current);
+    let mut stale: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+    stale["packages"]["local"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dev");
+    assert_eq!(entries_with(&stale.to_string()), HiddenEntries::Stale);
+}
+
+#[cfg(unix)]
 #[derive(PartialEq)]
 enum OtherBundler {
     NeededBySkipped,

@@ -24,7 +24,7 @@ impl Plan {
                         let Some(entry) = installed.get(node.path.as_str()) else {
                             return true;
                         };
-                        !self.matches_hidden_flags(node, entry)
+                        !self.matches_hidden_flags(node, entry, installed)
                     }))
     }
 
@@ -32,13 +32,19 @@ impl Plan {
         &self,
         node: &PlannedNode,
         entry: &LockfilePackage<'_>,
+        installed: &Packages<'_>,
     ) -> bool {
-        self.recomputed
+        let flagged_entry = match &node.kind {
+            PlannedNodeKind::Link { link_target } => installed.get(link_target.as_str()),
+            _ => Some(entry),
+        };
+        let planned = self
+            .recomputed
             .flags
             .get(&node.path)
             .copied()
-            .unwrap_or_else(|| DepFlags::of_planned(node))
-            .saves_like(DepFlags::of_entry(entry))
+            .unwrap_or_else(|| DepFlags::of_planned(node));
+        flagged_entry.is_none_or(|entry| planned.saves_like(DepFlags::of_entry(entry)))
     }
 
     fn bundled_nodes(&self) -> impl Iterator<Item = &PlannedNode> {
