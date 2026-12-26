@@ -67,12 +67,13 @@ pub(super) fn is_hoisted_tree_up_to_date(
     }
 
     let mut workspace_targets: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    let mut flags_built_gyp = false;
+    let mut stale_entries = false;
     for node in &plan.nodes {
         let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
             return false;
         };
-        flags_built_gyp |= entry.has_install_script && !node.mutable;
+        stale_entries |= (entry.has_install_script && !node.mutable)
+            || !plan.matches_hidden_flags(node, entry, hidden_pkgs);
         match &node.kind {
             PlannedNodeKind::Package {
                 integrity,
@@ -310,7 +311,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     let (counted_as_changed, bin_dirs) = listed_skips.changed(newer_workspace);
 
     *tree = NoopTree {
-        entries: HiddenEntries::new(&hidden, plan, flags_built_gyp),
+        entries: HiddenEntries::new(&hidden, plan, stale_entries),
         installed_bundles_differ: plan.installed_bundles_differ(hidden_pkgs),
         skip_entries,
         counted_as_added,

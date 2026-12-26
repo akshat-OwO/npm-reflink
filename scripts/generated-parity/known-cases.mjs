@@ -21,14 +21,6 @@ const CASES = [
     steps: [step('ci')],
   },
   {
-    // `b` is no longer only a dev dependency. The Hidden Lockfile keeps `"dev": true` on it.
-    known: 'old flags in the Hidden Lockfile',
-    npm: [10, 11, 12],
-    packages: { a: { '1.0.0': { dependencies: { b: '1.0.0' } } }, b: { '1.0.0': {} } },
-    files: { 'package.json': manifest({ devDependencies: { a: '1.0.0' } }) },
-    steps: [step('ci'), step('install', set('dependencies', 'b', '^1.0.0'))],
-  },
-  {
     // npm 10 links no `tool`, because the skipped `a` claims the name. The Fast-Path links `b`'s.
     known: 'bin of a skipped package',
     npm: [10, 11],
