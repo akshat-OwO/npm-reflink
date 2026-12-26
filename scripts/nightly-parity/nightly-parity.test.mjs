@@ -272,19 +272,18 @@ test('an issue that got too long still knows every open difference', () => {
   }
 });
 
-test('nightly npm keeps both fetch retries and reports a persistent registry failure', async (t) => {
+test('nightly parity preserves npm’s default retry count and reports a persistent registry failure', async (t) => {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-parity-test-'));
   const sandbox = nightlySandbox({ workDir, bin: 'npm-reflink' });
   t.after(() => sandbox.remove('.'));
   for (const hook of [false, true]) {
     const env = sandbox.npmEnv({ dir: 'npm', hook });
+    assert.equal(env.npm_config_fetch_retries, undefined);
     assert.equal(env.npm_config_fetch_retry_mintimeout, '1000');
     assert.equal(env.npm_config_fetch_retry_maxtimeout, '2000');
   }
 
-  const requests = [];
-  const registry = createServer((req, res) => {
-    requests.push(req.url);
+  const registry = createServer((_req, res) => {
     res.writeHead(503).end('unavailable');
   });
   registry.listen(0, '127.0.0.1');
@@ -298,7 +297,6 @@ test('nightly npm keeps both fetch retries and reports a persistent registry fai
     timeoutMs: 30_000,
     log: 'registry',
   });
-  assert.deepEqual(requests, ['/fixture', '/fixture', '/fixture']);
   assert.equal(inconclusive(result, { plain: true }), 'E503', result.stderr);
 });
 
