@@ -272,6 +272,7 @@ impl Pool {
             .min(MOST_UNPACKERS)
             .min(total);
         let unpack_queue = Arc::new(UnpackQueue::new(unpackers));
+        let startup_sender = unpack_queue.add_sender();
         let mut fetch_workers = Vec::with_capacity(MOST_FETCHERS.min(total));
         let mut unpack_workers = Vec::with_capacity(unpackers);
 
@@ -310,6 +311,7 @@ impl Pool {
                 }
             }
         }
+        drop(startup_sender);
         Self {
             events: Some(events),
             shared,

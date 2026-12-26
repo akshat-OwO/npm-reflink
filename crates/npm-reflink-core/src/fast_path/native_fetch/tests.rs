@@ -11,25 +11,21 @@ use npm_reflink_testing::TempDir;
 use sha2::{Digest as _, Sha512};
 
 use super::{
-    Round,
     answers::{Failure, OriginSlots, redirect_target},
-    needed_fetchers,
-    pool::{DiskWork, Finished, Job, MOST_FETCHERS, Pool, UnpackQueue},
+    pool::{DiskWork, Job},
     tarball::{Downloaded, download, store_small},
 };
 use crate::{
     cacache::{CacacheBridge, read_request_cache_entries, read_verified_content},
-    registry_client::{
-        ClientSettings, RegistryClient, RegistryError, RegistryRequest, RegistryResponse,
-    },
+    registry_client::{RegistryClient, RegistryError, RegistryRequest, RegistryResponse},
     store::{Integrity, Store},
 };
 
-type Reply = (u16, Vec<(&'static str, String)>, Vec<u8>);
+pub(super) type Reply = (u16, Vec<(&'static str, String)>, Vec<u8>);
 
-struct FakeRegistry {
-    replies: BTreeMap<String, Reply>,
-    asked: Mutex<Vec<RegistryRequest>>,
+pub(super) struct FakeRegistry {
+    pub(super) replies: BTreeMap<String, Reply>,
+    pub(super) asked: Mutex<Vec<RegistryRequest>>,
 }
 
 impl RegistryClient for FakeRegistry {
@@ -50,9 +46,9 @@ impl RegistryClient for FakeRegistry {
     }
 }
 
-const URL: &str = "https://registry.test/a/-/a-1.0.0.tgz";
+pub(super) const URL: &str = "https://registry.test/a/-/a-1.0.0.tgz";
 
-fn tarball(filler: usize) -> (Vec<u8>, Integrity) {
+pub(super) fn tarball(filler: usize) -> (Vec<u8>, Integrity) {
     let mut noise = vec![0u8; filler];
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     for byte in &mut noise {
@@ -129,7 +125,7 @@ fn fetch(replies: Vec<(&str, Reply)>, integrity: Integrity, stays_on_host: bool)
     }
 }
 
-fn files_under(dir: &Path) -> usize {
+pub(super) fn files_under(dir: &Path) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -433,338 +429,4 @@ fn cross_origin_redirects_respect_destination_max_sockets() {
         assert!(handle.join().unwrap().is_ok());
     }
     assert_eq!(peak.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn cancel_during_connect_returns_without_waiting() {
-    use std::{
-        sync::{Arc, Condvar, Mutex},
-        time::{Duration, Instant},
-    };
-
-    struct BlockingConnect {
-        started: Arc<(Mutex<bool>, Condvar)>,
-        release: Arc<(Mutex<bool>, Condvar)>,
-        bytes: Vec<u8>,
-    }
-
-    impl RegistryClient for BlockingConnect {
-        fn get(&self, _request: &RegistryRequest) -> Result<RegistryResponse, RegistryError> {
-            {
-                let mut started = self.started.0.lock().unwrap();
-                *started = true;
-                self.started.1.notify_all();
-            }
-            let mut release = self.release.0.lock().unwrap();
-            while !*release {
-                release = self.release.1.wait(release).unwrap();
-            }
-            Ok(RegistryResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: Box::new(Cursor::new(self.bytes.clone())),
-            })
-        }
-    }
-
-    let dir = TempDir::new().unwrap();
-    let bridge = CacacheBridge::new(
-        Store::new(dir.path().join("store")),
-        dir.path().join("_cacache"),
-    );
-    let (bytes, integrity) = tarball(10);
-    let started = Arc::new((Mutex::new(false), Condvar::new()));
-    let release = Arc::new((Mutex::new(false), Condvar::new()));
-    let client = Arc::new(BlockingConnect {
-        started: Arc::clone(&started),
-        release: Arc::clone(&release),
-        bytes,
-    });
-    let pool = Pool::start(
-        Round {
-            client,
-            settings: ClientSettings {
-                max_sockets: 2,
-                timeout: Duration::from_secs(30),
-            },
-            jobs: vec![Job {
-                integrity,
-                request: RegistryRequest {
-                    url: URL.to_owned(),
-                    headers: Vec::new(),
-                    stays_on_host: false,
-                },
-            }],
-        },
-        &bridge,
-        Instant::now() + Duration::from_secs(30),
-    );
-    {
-        let mut flag = started.0.lock().unwrap();
-        while !*flag {
-            flag = started.1.wait(flag).unwrap();
-        }
-    }
-    let before = Instant::now();
-    pool.finish(true);
-    assert!(
-        before.elapsed() < Duration::from_millis(500),
-        "finish(true) waited {:?}",
-        before.elapsed()
-    );
-    assert_eq!(files_under(bridge.cacache_dir()), 0);
-
-    {
-        let mut flag = release.0.lock().unwrap();
-        *flag = true;
-        release.1.notify_all();
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(files_under(bridge.cacache_dir()), 0);
-    assert!(bridge.store().lookup(&integrity).is_none());
-}
-
-#[test]
-fn cancel_during_large_store_waits_for_temp_file_cleanup() {
-    use std::{
-        io::{self, Read},
-        sync::{Arc, Condvar, Mutex},
-        time::{Duration, Instant},
-    };
-
-    struct BlockingLargeBody {
-        prefix: Cursor<Vec<u8>>,
-        entered_tail: Arc<(Mutex<bool>, Condvar)>,
-        cancelled: Arc<(Mutex<bool>, Condvar)>,
-    }
-
-    impl Read for BlockingLargeBody {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.prefix.read(buf)?;
-            if n > 0 {
-                return Ok(n);
-            }
-            {
-                let mut entered = self.entered_tail.0.lock().unwrap();
-                *entered = true;
-                self.entered_tail.1.notify_all();
-            }
-            let mut cancelled = self.cancelled.0.lock().unwrap();
-            while !*cancelled {
-                cancelled = self.cancelled.1.wait(cancelled).unwrap();
-            }
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "download cancelled",
-            ))
-        }
-    }
-
-    struct LargeClient {
-        prefix: Vec<u8>,
-        entered_tail: Arc<(Mutex<bool>, Condvar)>,
-        cancelled: Arc<(Mutex<bool>, Condvar)>,
-    }
-
-    impl RegistryClient for LargeClient {
-        fn get(&self, _request: &RegistryRequest) -> Result<RegistryResponse, RegistryError> {
-            Ok(RegistryResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: Box::new(BlockingLargeBody {
-                    prefix: Cursor::new(self.prefix.clone()),
-                    entered_tail: Arc::clone(&self.entered_tail),
-                    cancelled: Arc::clone(&self.cancelled),
-                }),
-            })
-        }
-
-        fn cancel(&self) {
-            let mut cancelled = self.cancelled.0.lock().unwrap();
-            *cancelled = true;
-            self.cancelled.1.notify_all();
-        }
-    }
-
-    let dir = TempDir::new().unwrap();
-    let bridge = CacacheBridge::new(
-        Store::new(dir.path().join("store")),
-        dir.path().join("_cacache"),
-    );
-    let (bytes, integrity) = tarball(1_500_000);
-    let prefix = bytes[..(1024 * 1024 + 64)].to_vec();
-    let entered_tail = Arc::new((Mutex::new(false), Condvar::new()));
-    let cancelled = Arc::new((Mutex::new(false), Condvar::new()));
-    let client = Arc::new(LargeClient {
-        prefix,
-        entered_tail: Arc::clone(&entered_tail),
-        cancelled: Arc::clone(&cancelled),
-    });
-    let pool = Pool::start(
-        Round {
-            client,
-            settings: ClientSettings {
-                max_sockets: 1,
-                timeout: Duration::from_secs(30),
-            },
-            jobs: vec![Job {
-                integrity,
-                request: RegistryRequest {
-                    url: URL.to_owned(),
-                    headers: Vec::new(),
-                    stays_on_host: false,
-                },
-            }],
-        },
-        &bridge,
-        Instant::now() + Duration::from_secs(30),
-    );
-    {
-        let mut flag = entered_tail.0.lock().unwrap();
-        while !*flag {
-            flag = entered_tail.1.wait(flag).unwrap();
-        }
-    }
-    pool.finish(true);
-    assert_eq!(files_under(&bridge.cacache_dir().join("tmp")), 0);
-    assert!(bridge.store().lookup(&integrity).is_none());
-}
-
-#[test]
-fn multi_origin_connection_budget_counts_per_origin_fetchers() {
-    let (_, integrity) = tarball(10);
-    let make = |origins: usize, per_origin: usize| -> Vec<Job> {
-        (0..origins)
-            .flat_map(|o| {
-                (0..per_origin).map(move |i| Job {
-                    integrity,
-                    request: RegistryRequest {
-                        url: format!("https://reg-{o}.test/p-{i}.tgz"),
-                        headers: Vec::new(),
-                        stays_on_host: false,
-                    },
-                })
-            })
-            .collect()
-    };
-    assert_eq!(needed_fetchers(&make(1, 200), 15).unwrap(), 15);
-    assert_eq!(needed_fetchers(&make(5, 5), 15).unwrap(), 25);
-    assert!(needed_fetchers(&make(5, 15), 15).unwrap() > MOST_FETCHERS);
-}
-
-#[test]
-fn no_unpacker_threads_fails_promptly_instead_of_stalling() {
-    use std::{
-        io,
-        sync::Arc,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let dir = TempDir::new().unwrap();
-    let bridge = CacacheBridge::new(
-        Store::new(dir.path().join("store")),
-        dir.path().join("_cacache"),
-    );
-    let (bytes, integrity) = tarball(10);
-    let replies = (0..16)
-        .map(|i| {
-            (
-                format!("https://registry.test/p-{i}.tgz"),
-                (200, Vec::new(), bytes.clone()),
-            )
-        })
-        .collect();
-    let client = Arc::new(FakeRegistry {
-        replies,
-        asked: Mutex::new(Vec::new()),
-    });
-    let jobs = (0..16)
-        .map(|i| Job {
-            integrity,
-            request: RegistryRequest {
-                url: format!("https://registry.test/p-{i}.tgz"),
-                headers: Vec::new(),
-                stays_on_host: false,
-            },
-        })
-        .collect();
-    let pool = Pool::start_with(
-        Round {
-            client: Arc::clone(&client) as Arc<dyn RegistryClient>,
-            settings: ClientSettings {
-                max_sockets: 4,
-                timeout: Duration::from_secs(30),
-            },
-            jobs,
-        },
-        &bridge,
-        Instant::now() + Duration::from_secs(30),
-        |name, work| {
-            if name == "native-unpack" {
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
-            } else {
-                thread::Builder::new().name(name.to_owned()).spawn(work)
-            }
-        },
-    );
-    let started = Instant::now();
-    let event = pool.wait(Duration::from_secs(2));
-    assert!(matches!(event, Some(Finished::Ended)));
-    assert!(started.elapsed() < Duration::from_millis(500));
-    pool.finish(true);
-    assert!(client.asked.lock().unwrap().is_empty());
-}
-
-#[test]
-fn closing_full_unpack_queue_wakes_blocked_producer() {
-    use std::{
-        sync::Arc,
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let (bytes, integrity) = tarball(10);
-    let dir = TempDir::new().unwrap();
-    let bridge = CacacheBridge::new(
-        Store::new(dir.path().join("store")),
-        dir.path().join("_cacache"),
-    );
-    let registry = FakeRegistry {
-        replies: BTreeMap::from([(URL.to_owned(), (200, Vec::new(), bytes))]),
-        asked: Mutex::new(Vec::new()),
-    };
-    let make_small = || {
-        let slots = OriginSlots::new(1);
-        let disk = DiskWork::new();
-        match download(
-            &registry,
-            &bridge,
-            &slots,
-            &disk,
-            Job {
-                integrity,
-                request: RegistryRequest {
-                    url: URL.to_owned(),
-                    headers: Vec::new(),
-                    stays_on_host: false,
-                },
-            },
-        )
-        .unwrap()
-        {
-            Downloaded::Small(small) => *small,
-            Downloaded::Stored => unreachable!(),
-        }
-    };
-    let queue = Arc::new(UnpackQueue::new(1));
-    assert!(queue.push(make_small()));
-    let blocked = Arc::clone(&queue);
-    let second = make_small();
-    let producer = thread::spawn(move || blocked.push(second));
-    thread::sleep(Duration::from_millis(30));
-    let started = Instant::now();
-    queue.close();
-    assert!(!producer.join().unwrap());
-    assert!(started.elapsed() < Duration::from_millis(500));
 }

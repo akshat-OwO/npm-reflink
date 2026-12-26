@@ -26,6 +26,8 @@ use crate::{
 
 mod answers;
 mod pool;
+#[cfg(test)]
+mod pool_tests;
 mod tarball;
 #[cfg(test)]
 mod tests;
