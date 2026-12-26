@@ -1,10 +1,12 @@
 mod failures;
 mod signals;
+mod terminate;
 
 use std::os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _};
 
 use serde_json::{Value, json};
 
+use self::terminate::{SignalGoesTo, terminate_once};
 use super::*;
 
 const SEE_JS: &str = r#"const fs = require('node:fs');
@@ -554,26 +556,6 @@ fn wait_for(path: &Path) {
     }
 }
 
-fn terminate_once(started: &Path, npm: &mut Command) -> Output {
-    use std::process::Stdio;
-
-    let npm = npm
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    wait_for(started);
-    let pid = npm.id().to_string();
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
-    npm.wait_with_output().unwrap()
-}
-
 #[test]
 fn a_signal_to_npm_alone_reaches_the_root_script_it_waits_for() {
     if skip("a_signal_to_npm_alone_reaches_the_root_script_it_waits_for") {
@@ -587,9 +569,10 @@ fn a_signal_to_npm_alone_reaches_the_root_script_it_waits_for() {
     );
     let dir = lab.project.path();
     let run = |mut npm: Command| {
-        let out = terminate_once(
+        let (out, _scripts) = terminate_once(
             &dir.join("started"),
             npm.args(["ci", "--no-audit", "--no-fund"]),
+            SignalGoesTo::ForegroundScript,
         );
         let log = fs::read_to_string(dir.join("log")).unwrap();
         fs::remove_file(dir.join("started")).unwrap();
@@ -615,7 +598,7 @@ fn no_script_starts_after_a_signal_ended_npm() {
     let mut npm = lab.hooked();
     npm.args(["ci", "--no-audit", "--no-fund"])
         .env("GATE", gate.path());
-    let out = terminate_once(&gate.path().join("started"), &mut npm);
+    let (out, _scripts) = terminate_once(&gate.path().join("started"), &mut npm, SignalGoesTo::Npm);
     let debug = stderr_str(&out);
     assert_eq!(out.status.signal(), Some(15), "{debug}");
     assert!(debug.contains("scripts run natively"), "{debug}");
