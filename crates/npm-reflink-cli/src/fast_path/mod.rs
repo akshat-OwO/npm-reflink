@@ -1,4 +1,5 @@
 mod git_session;
+mod native_fetch;
 mod prefetch_session;
 mod staging_owner;
 
@@ -9,19 +10,21 @@ use std::{
     path::Path,
     process::ExitCode,
     sync::{Arc, Mutex},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use npm_reflink_core::fast_path::{
     FastPathOptions, GitKeys, PublicationOutcome, ResolvedLockfile, is_debug_enabled_in,
     publication_outcome, run_fast_path, run_fast_path_with_git_session,
-    run_fast_path_with_prefetch_session, set_publication_listener, take_entries_a_failed_run_used,
+    run_fast_path_with_native_fetch, run_fast_path_with_prefetch_session, set_publication_listener,
+    take_entries_a_failed_run_used,
 };
 use npm_reflink_fs::Materializer;
 
 pub(crate) use self::staging_owner::parse_staging_tag;
 use self::{
     git_session::StdioGitSession,
+    native_fetch::InterruptibleFetch,
     prefetch_session::StdioPrefetchSession,
     staging_owner::{PublicationGate, SessionStagingOwner, ask_session_to_publish},
 };
@@ -179,6 +182,11 @@ pub(crate) fn run_fast_path_cmd(args: FastPathArgs) -> ExitCode {
             None => materializer,
         };
         run_fast_path_with_prefetch_session(&opts, &materializer, &mut session)
+    } else if let Some(budget) = args.native_fetch_ms {
+        let mut fetch = InterruptibleFetch::new(Duration::from_millis(budget));
+        let installed = run_fast_path_with_native_fetch(&opts, &materializer, &mut fetch);
+        fetch.end_process_unless_npm_reports();
+        installed
     } else {
         run_fast_path(&opts, &materializer)
     };

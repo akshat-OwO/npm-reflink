@@ -171,6 +171,7 @@ impl PhaseTimings {
             FastPathStatus::Git => "git",
             FastPathStatus::GitProbe => "git-probe",
             FastPathStatus::Prefetch => "prefetch",
+            FastPathStatus::Interrupted => "interrupted",
         };
         let reason_part = reason.map_or_else(String::new, |r| format!(" reason={r:?}"));
         debug_log(format_args!(

@@ -245,6 +245,7 @@ impl Fixture {
             true,
         );
         cmd.env_remove("NPM_REFLINK_PREFETCH")
+            .env_remove("NPM_REFLINK_NATIVE_FETCH")
             .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
             .env_remove("NPM_REFLINK_RESOLVE_PREFETCH_DRAIN")
             .args(args);

@@ -179,10 +179,18 @@ fn apply_cli_flag_body<'a>(
             reject_eq_val(flag, eq_val)?;
             state.layer.timing = Some(false);
         }
-        "--prefer-online" | "--prefer-offline" | "--offline" => {
+        "--offline" => {
+            let offline = parse_cli_bool(flag, eq_val, true)?;
+            state.layer.set_offline(offline);
+        }
+        "--no-offline" => {
+            reject_eq_val(flag, eq_val)?;
+            state.layer.set_offline(false);
+        }
+        "--prefer-online" | "--prefer-offline" => {
             let _ = parse_cli_bool(flag, eq_val, true)?;
         }
-        "--no-prefer-online" | "--no-prefer-offline" | "--no-offline" => {
+        "--no-prefer-online" | "--no-prefer-offline" => {
             reject_eq_val(flag, eq_val)?;
         }
         "--foreground-scripts" => {

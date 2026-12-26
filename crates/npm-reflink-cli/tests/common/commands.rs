@@ -38,6 +38,7 @@ pub fn isolated_npm_cmd(cwd: &Path, scratch: &Path, cache_dir: &Path) -> Command
         .env_remove("NPM_REFLINK_BIN")
         .env_remove("NPM_REFLINK_DIR")
         .env_remove("NPM_REFLINK_DEBUG")
+        .env_remove("NPM_REFLINK_NATIVE_FETCH")
         .env_remove("NPM_REFLINK_ACTIVE_DIRS")
         .env_remove("NPM_REFLINK_TIMEOUT_MS")
         .env_remove("NPM_REFLINK_WORKER_TIMEOUT_MS")

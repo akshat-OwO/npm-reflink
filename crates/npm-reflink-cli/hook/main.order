@@ -65,8 +65,11 @@ extract-hook/interrupt.cjs
 extract-hook/rebuild.cjs
 extract-hook/git-extract.cjs
 extract-hook/extract.cjs
+entry/native-fetch.cjs
 entry/guards.cjs
 entry/fast-path-run.cjs
+entry/node-roots.cjs
+entry/native-run.cjs
 entry/fast-path-session.cjs
 entry/interrupts.cjs
 entry/prefetch.cjs

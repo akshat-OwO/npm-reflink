@@ -44,7 +44,7 @@ function attachPrefetchFastPath(h) {
       const worker = prefetchWorker(ctx);
       const asked = new Set();
       let answer = first;
-      let downloaded = 0;
+      let downloaded = first.downloaded || 0;
       let rounds = 0;
       for (;;) {
         const requests = Array.isArray(answer.prefetch) ? answer.prefetch : [];

@@ -183,10 +183,15 @@ function hookContext() {
   const prefetchArgs = process.env.NPM_REFLINK_PREFETCH === '0' ? [] : ['--prefetch'];
 
   const timeoutRaw = Number.parseInt(process.env.NPM_REFLINK_TIMEOUT_MS || '', 10);
-  const timeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : 120_000;
+  const hasCustomTimeout = Number.isFinite(timeoutRaw) && timeoutRaw > 0;
+  const timeout = hasCustomTimeout ? timeoutRaw : 120_000;
+  const fetchBudget = hasCustomTimeout ? Math.ceil(timeout / 2) : 600_000;
+
+  const nativeFetchMs = prefetchArgs.length > 0 && canFetchNatively() ? fetchBudget : 0;
 
   const { spawn, spawnSync } = require('node:child_process');
   return {
+    nativeFetchMs,
     fpArgs,
     ui,
     spawnSync,

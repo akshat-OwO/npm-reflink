@@ -13,6 +13,7 @@ pub trait Reporter: Send + Sync {
 pub enum StepKind {
     Plan,
     StoreCheck,
+    Download,
     Link,
 }
 

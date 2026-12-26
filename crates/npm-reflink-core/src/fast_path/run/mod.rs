@@ -13,6 +13,7 @@ use crate::{
         git::GitSession,
         in_place::InPlace,
         materializer::PackageMaterializer,
+        native_fetch::NativeRun,
         noop::has_existing_tree_to_reconcile,
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
@@ -44,15 +45,15 @@ macro_rules! proceed {
     };
 }
 
-pub(super) struct RunCtx<'r> {
-    pub(super) opts: &'r FastPathOptions,
+pub(in crate::fast_path) struct RunCtx<'r> {
+    pub(in crate::fast_path) opts: &'r FastPathOptions,
     pub(super) materializer: &'r dyn PackageMaterializer,
     pub(super) total_start: Instant,
     pub(super) timings: PhaseTimings,
     pub(super) owned: BTreeSet<String>,
     pub(super) plan_only: bool,
-    pub(super) plan: Box<Plan>,
-    pub(super) config: NpmConfig,
+    pub(in crate::fast_path) plan: Box<Plan>,
+    pub(in crate::fast_path) config: NpmConfig,
     pub(super) lockfile_raw: String,
     pub(super) manifests: ProjectManifests<'static>,
     pub(super) argv: Vec<String>,
@@ -135,7 +136,7 @@ pub fn run_fast_path(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
 ) -> Result<FastPathResult, FastPathError> {
-    run_fast_path_inner(opts, materializer, None, None)
+    run_fast_path_inner(opts, materializer, None, None, None)
 }
 
 pub fn run_fast_path_with_git_session(
@@ -143,7 +144,7 @@ pub fn run_fast_path_with_git_session(
     materializer: &dyn PackageMaterializer,
     session: &mut dyn GitSession,
 ) -> Result<FastPathResult, FastPathError> {
-    run_fast_path_inner(opts, materializer, Some(session), None)
+    run_fast_path_inner(opts, materializer, Some(session), None, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,9 +158,10 @@ pub(crate) fn run_fast_path_inner(
     materializer: &dyn PackageMaterializer,
     session: Option<&mut dyn GitSession>,
     early: Option<&mut EarlyStaging<'_>>,
+    native: Option<&mut NativeRun<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let mut opened = None;
-    let installed = run_passes(opts, materializer, session, early, &mut opened);
+    let installed = run_passes(opts, materializer, session, early, native, &mut opened);
     let Some(OpenedStore { store, bridge }) = opened else {
         return installed;
     };
@@ -214,6 +216,7 @@ fn run_passes(
     materializer: &dyn PackageMaterializer,
     mut session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
+    mut native: Option<&mut NativeRun<'_>>,
     opened: &mut Option<OpenedStore>,
 ) -> Result<FastPathResult, FastPathError> {
     let mut pass = Pass::First;
@@ -263,6 +266,7 @@ fn run_passes(
                 None => None,
             },
             early.as_deref_mut(),
+            native.as_deref_mut(),
         )?);
         if ctx.reads_bundles {
             if opts.debug {

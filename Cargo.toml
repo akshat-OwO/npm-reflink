@@ -4,6 +4,7 @@ members = [
   "crates/npm-reflink-core",
   "crates/npm-reflink-fs",
   "crates/npm-reflink-cli",
+  "crates/npm-reflink-fetch",
   "crates/npm-reflink-lint",
   "crates/npm-reflink-testing",
 ]
@@ -24,10 +25,13 @@ libc = "0.2"
 memchr = "2"
 miette = "7.6"
 npm-reflink-core = { path = "crates/npm-reflink-core" }
+npm-reflink-fetch = { path = "crates/npm-reflink-fetch" }
 npm-reflink-fs = { path = "crates/npm-reflink-fs" }
 npm-reflink-testing = { path = "crates/npm-reflink-testing" }
 proptest = "1"
 rayon = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -39,6 +43,8 @@ stateright = "0.31"
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+webpki-roots = "1"
 
 [workspace.lints.rust]
 unexpected_cfgs = "warn"

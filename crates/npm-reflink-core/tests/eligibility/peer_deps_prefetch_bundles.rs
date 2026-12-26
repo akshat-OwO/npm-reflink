@@ -166,6 +166,7 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
     let spec = |allow_remote_all| PrefetchSpec {
         allow_remote_all,
         is_root: false,
+        is_remote_tarball: false,
     };
     for (major, ar) in [(10, false), (11, true), (12, true)] {
         let pf = pf_for(&root, pub_pkgs.clone(), None, major);

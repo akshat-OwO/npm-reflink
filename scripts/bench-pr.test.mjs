@@ -519,20 +519,29 @@ test('local smoke run executes 2 interleaved rounds with A/A control and counter
     assert.equal(emptyCold.arms.head.storeEntriesAfter, 4);
     assert.equal(emptyCold.counters.head.bySource.hook.hook_v8_cache_hit, 0);
     assert.equal(emptyCold.counters.head.bySource.hook.hook_v8_cache_miss, 1);
-    const emptyColdWorker = emptyCold.counters.head.bySource.worker;
-    if (emptyColdWorker) {
-      assert.equal(emptyColdWorker.store_hit || 0, 0, `expected 0 worker store hits on empty store: ${JSON.stringify(emptyColdWorker)}`);
-      assert.ok((emptyColdWorker.store_lookup || 0) >= 4, `expected >= 4 worker store lookups: ${JSON.stringify(emptyColdWorker)}`);
-    }
     const emptyColdTotals = emptyCold.counters.head.totals;
     assert.ok(
       (emptyColdTotals.store_lookup || 0) - (emptyColdTotals.store_hit || 0) >= 4,
       `expected >= 4 empty-store misses on cold cache, got ${JSON.stringify(emptyColdTotals)}`,
     );
     assert.ok(
-      (emptyCold.counters.head.bySource.hook?.spawn_ingest_stream || 0) > 0 ||
-        (emptyCold.counters.head.bySource.hook?.spawn_worker || 0) > 0,
-      `expected cold-cache prefetch ingest spawn, got ${JSON.stringify(emptyCold.counters.head)}`,
+      (emptyColdTotals.native_fetch_tarballs || 0) > 0,
+      `expected native_fetch_tarballs > 0 on cold cache, got ${JSON.stringify(emptyColdTotals)}`,
+    );
+    assert.equal(
+      emptyColdTotals.native_fetch_fallback || 0,
+      0,
+      `expected native_fetch_fallback = 0 on cold cache, got ${JSON.stringify(emptyColdTotals)}`,
+    );
+    assert.equal(
+      emptyCold.counters.head.bySource.hook?.spawn_worker || 0,
+      0,
+      `expected no worker spawn on cold cache native fetch, got ${JSON.stringify(emptyCold.counters.head)}`,
+    );
+    assert.equal(
+      emptyCold.counters.head.bySource.hook?.spawn_ingest_stream || 0,
+      0,
+      `expected no ingest-stream spawn on cold cache native fetch, got ${JSON.stringify(emptyCold.counters.head)}`,
     );
 
     assert.ok(fs.existsSync(jsonOut));

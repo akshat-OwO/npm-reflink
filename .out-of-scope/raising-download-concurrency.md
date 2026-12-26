@@ -1,6 +1,6 @@
 # Raising Download Concurrency
 
-npm-reflink fetches packuments and tarballs through npm's own pacote and agent, so downloads share npm's `maxsockets` limit (15 by default). This project keeps that limit. It does not open more sockets than npm's config allows, and it does not add an HTTP/2 or Rust fetcher to download faster.
+npm-reflink fetches packuments through npm's own pacote and agent, and tarballs through them or in the binary. Both keep npm's `maxsockets` limit (15 by default). This project does not open more sockets than npm's config allows, and it does not add HTTP/2 to download faster. The Rust fetcher ([ADR 0018](../docs/adr/0018-download-plain-registry-tarballs-in-rust.md)) saves the time to load pacote, not time on the wire.
 
 ## Why this is out of scope
 
@@ -10,11 +10,11 @@ The original Resolution Prefetch investigation (#75) measured bandwidth-bound do
 - A cold lockfile install of TypeScript spends about 2.7 s of 3.0 s downloading 33.4 MiB. `curl` takes the same 2.5–3.3 s over HTTP/1.1 and HTTP/2.
 - `vscode` (520 MiB) shows the same: npm, npm-reflink and bun all finish within 1.2 s of `curl`'s 45–49 s.
 
-On those links, bandwidth sets the time. ADR 0002 keeps registry transport in npm so that npm handles auth, proxies, CAs and scoped registries.
+On those links, bandwidth sets the time. ADR 0002 keeps registry transport in npm so that npm handles proxies, CAs and everything else ADR 0018 does not model.
 
 ## Adaptive Fast-Path Prefetch queue depth
 
-Keep the per-origin limit of twice `maxsockets` for outstanding downloads. Skip adaptive queue sizing and unbounded submission. A download releases its slot when pacote finishes, even if Package Store ingestion continues.
+When fetching through pacote, keep the per-origin limit of twice `maxsockets` for outstanding downloads. Skip adaptive queue sizing and unbounded submission. A download releases its slot when pacote finishes, even if Package Store ingestion continues. The Rust fetcher keeps `maxsockets` fetch threads per origin and unpacks small tarballs on separate threads.
 
 [Issue #154](https://github.com/akshat-OwO/npm-reflink/issues/154) varied only the queue depth on `9660a3b`. With 15 sockets, Gutenberg averaged 14.6 requests in flight. A socket waited just 0.57 ms for its next request. The link could sit idle while all sockets waited for responses.
 

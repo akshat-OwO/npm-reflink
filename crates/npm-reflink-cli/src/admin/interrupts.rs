@@ -13,14 +13,14 @@ use signal_hook::{
 };
 
 #[cfg(unix)]
-const SIGNALS: [i32; 4] = [
+pub(crate) const SIGNALS: [i32; 4] = [
     SIGINT,
     SIGTERM,
     signal_hook::consts::SIGHUP,
     signal_hook::consts::SIGQUIT,
 ];
 #[cfg(not(unix))]
-const SIGNALS: [i32; 2] = [SIGINT, SIGTERM];
+pub(crate) const SIGNALS: [i32; 2] = [SIGINT, SIGTERM];
 
 pub struct Interrupts(Arc<AtomicUsize>);
 

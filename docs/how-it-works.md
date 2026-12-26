@@ -1,6 +1,6 @@
 # How it works
 
-npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Package Store and leaves the network to npm.
+npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Package Store. It downloads missing tarballs from the registry itself when it can make the same request as npm, and leaves the rest of the network to npm.
 
 [GLOSSARY.md](../GLOSSARY.md) defines the capitalized terms. [Platforms and limitations](platforms.md) lists what each platform supports and when npm-reflink falls back to npm.
 
@@ -39,7 +39,7 @@ flowchart TD
     eligible -->|no| npmpath["npm's normal install, with the Extract Hook"]
     eligible -->|yes| present{"Every package in the Package Store or npm's cache?"}
     present -->|yes| fast["Fast-Path Install"]
-    present -->|no| prefetch["Fast-Path Prefetch: npm's pacote fetches only the missing tarballs"]
+    present -->|no| prefetch["Fast-Path Prefetch: fetches only the missing tarballs"]
     prefetch -->|"all fetched"| fast
     prefetch -->|"a fetch failed"| npmpath
 ```
@@ -88,13 +88,13 @@ The Fast-Path Install builds `node_modules` straight from `package-lock.json`, b
 
 When some packages are in neither the Package Store nor npm's cache, the Fast-Path still runs. This happens on the first install on a machine, or after a lockfile change adds a few packages.
 
-1. The binary tells the hook which packages are missing.
-2. The hook fetches only those tarballs with npm's own pacote and npm's config, so registry, proxy, and auth settings apply. pacote checks each integrity and writes the tarball to npm's cache.
-3. The worker adds each tarball to the Package Store as it arrives. Tarballs over 1 MiB are unpacked while they download.
+1. The binary reads npm's network config. If it can make every request as npm would, it downloads the missing tarballs itself, in the same run. It checks each SHA-512 and writes the tarball to npm's cache, unless the registry forbids that with `no-store`, and the Package Store ([ADR 0018](adr/0018-download-plain-registry-tarballs-in-rust.md)).
+2. Otherwise it tells the hook which packages are missing, and the hook fetches only those tarballs with npm's own pacote and npm's config. That covers proxies, custom CAs, client certificates, `strict-ssl=false`, `--offline`, Git dependencies, other `NODE_OPTIONS`, and what is left after the registry didn't answer. pacote checks each integrity and writes the tarball to npm's cache, and the worker adds it to the Package Store. Set `NPM_REFLINK_NATIVE_FETCH=0` to always fetch this way.
+3. Each package reaches the Package Store as it arrives. Tarballs over 1 MiB are unpacked while they download.
 4. While the downloads run, the binary builds a private staging tree beside `node_modules`: it creates the tree's symlinks, and clones or links each package into it as the package reaches the Package Store. The downloads start without waiting for this step. A project whose workspaces have install scripts skips this step, unless scripts are off.
 5. After the last download, the binary checks the install again and runs the Fast-Path Install. It keeps each staged package and symlink that matches what it would place at that path, with the same file modes, and materializes the rest. Nothing reaches `node_modules` before the final swap.
 
-If a fetch fails, the binary removes the staging tree before npm starts, the install goes to npm's normal path, and npm reports the error. If the binary runs past its time limit or crashes before it swaps anything into place, the hook removes the staging trees the binary announced, and only those, before npm starts. Once the swap starts, the hook doesn't stop the binary until it is done. Set `NPM_REFLINK_PREFETCH=0` to send any install with missing packages to npm instead.
+If a fetch fails, the binary removes the staging tree before npm starts, the install goes to npm's normal path, and npm reports the error. The binary leaves a 404, a rejected login, a wrong checksum or a certificate Node doesn't trust to npm the same way. If the binary runs past its time limit or crashes before it swaps anything into place, the hook removes the staging trees the binary announced, and only those, before npm starts. Once the swap starts, the hook doesn't stop the binary until it is done. Set `NPM_REFLINK_PREFETCH=0` to send any install with missing packages to npm instead.
 
 ### Lockfile entries without a SHA-512
 
@@ -187,7 +187,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/trash` | Replaced and removed folders waiting for deletion. |
 
 - A Store Entry never changes after Ingestion.
-- On a store miss, npm-reflink first unpacks the tarball from npm's cache, `_cacache`. npm-reflink never goes to the network itself ([ADR 0002](adr/0002-delegate-network-fetches-to-npm.md)).
+- On a store miss, npm-reflink first unpacks the tarball from npm's cache, `_cacache`. What the cache lacks is downloaded by the [Fast-Path Prefetch](#fast-path-prefetch), or by npm.
 - `npm-reflink gc` deletes entries, Packument Indexes and saved npm answers that no install used recently.
 - `npm-reflink verify` checks every Store Entry on demand against its Entry Record and npm's cache, and `npm-reflink verify --repair` removes or rebuilds damaged entries.
 
@@ -235,7 +235,7 @@ What this leaves uncovered:
 
 ```mermaid
 flowchart LR
-    registry["npm registry"] -->|"npm's pacote"| cache["npm cache (_cacache)"]
+    registry["npm registry"] -->|"Fast-Path Prefetch or npm"| cache["npm cache (_cacache)"]
     cache -->|"Ingestion"| store["Package Store (~/.npm-reflink)"]
     store -->|"clone or hardlink"| a["project/node_modules"]
     store -->|"clone or hardlink"| b["worktree-1/node_modules"]
@@ -262,13 +262,14 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `crates/npm-reflink-cli/hook/` | The hook's JavaScript, bundled by `crates/npm-reflink-cli/build.rs`. See [The hook bundle](#the-hook-bundle). |
 | `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
 | `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree, swaps it into `node_modules` under the project lock, and clears what an interrupted install left (`recover.rs`). `sys/` holds the platform syscalls. |
+| `crates/npm-reflink-fetch/src/` | The HTTPS client the binary downloads tarballs with: `ureq` and `rustls`, with a connector that tries addresses as Node does (`connect.rs`) and a DNS cache (`dns.rs`). |
 | `crates/npm-reflink-lint/` | `cargo repo-lint`, which enforces file size, the comment ban and module layout ([rules](agents/rust.md#module-layout-and-the-repo-linter)). |
 | `crates/npm-reflink-testing/` | The temp folder every crate's tests use ([why](agents/testing.md#leave-nothing-behind)). |
 
 | `npm-reflink-core` module | What it does |
 | --- | --- |
 | `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync, engines, links, Git and registry entries. |
-| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. |
+| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. `native_fetch/` downloads tarballs through the `RegistryClient` trait (`registry_client.rs`) and writes them to npm's cache and the Package Store. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
 | `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), which entries reached the disk (`store/sync/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership, ACL, boot id, sync and bulk listing syscalls. |
