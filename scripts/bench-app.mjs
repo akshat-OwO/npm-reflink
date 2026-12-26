@@ -13,10 +13,10 @@ function versionsOf(fields) {
 }
 
 /**
- * `count` packages below `dependencies`. With `bundler`, one package of the deepest level has a bundle, which
- * the In-Process Resolver leaves to npm.
+ * `count` packages below `dependencies`. With `stale`, npm has to ask the registry about one package of the
+ * deepest level, so the In-Process Resolver leaves the project to npm.
  */
-export function makeAppTree(tree, count, { bundler = false } = {}) {
+export function makeAppTree(tree, count, { stale = false } = {}) {
   const random = new Random(`bench-app:${tree}:${count}`);
   const packages = {};
   const perLevel = Math.floor(count / LEVELS);
@@ -34,17 +34,10 @@ export function makeAppTree(tree, count, { bundler = false } = {}) {
   }
   const [linter, ...others] = levels[0];
   const peers = new Set(others.slice(0, PLUGINS));
-  if (bundler) {
-    const name = `${tree}-zz-bundler`;
+  if (stale) {
+    const name = `${tree}-zz-stale`;
     needs.get(levels[LEVELS - 1].at(-1))[name] = '^1.0.0';
-    packages[`${tree}-zz-leaf`] = { '1.0.0': {} };
-    packages[name] = {
-      '1.0.0': {
-        dependencies: { [`${tree}-zz-leaf`]: '1.0.0' },
-        bundleDependencies: [`${tree}-zz-leaf`],
-        $bundled: { [`${tree}-zz-leaf`]: '1.0.0' },
-      },
-    };
+    packages[name] = { '1.0.0': { $stale: true } };
   }
   for (const [name, dependencies] of needs) {
     packages[name] = versionsOf({ dependencies, ...(peers.has(name) && { peerDependencies: { [linter]: '^1.0.0' } }) });

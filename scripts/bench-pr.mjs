@@ -40,7 +40,9 @@ export const PROFILE_NAMES = [
   'resolve-peers',
   'resolve-give-up-deep',
   'resolve-give-up-stale',
+  'resolve-app-100',
   'resolve-app-300',
+  'resolve-app-1000',
   'resolve-give-up-app-100',
   'resolve-give-up-app-300',
   'resolve-give-up-app-1000',
@@ -627,33 +629,34 @@ function buildProfileFixture(profileName) {
   if (name === 'resolve-give-up-deep') {
     const count = 300;
     const packages = makeLinearChainPackages('deep', count, (i) =>
-      i === count ? { dependencies: { leaf: '1.0.0' }, bundleDependencies: ['leaf'], $bundled: { leaf: '1.0.0' } } : {},
+      i === count ? { $stale: true } : {},
     );
-    return resolving({ ...packages, leaf: { '1.0.0': {} } }, { 'deep-pkg-01': '1.0.0' }, {
-      description: '`npm install` without lockfile, a chain of 300 packages whose last one npm has to resolve',
+    return resolving(packages, { 'deep-pkg-01': '1.0.0' }, {
+      description: '`npm install` without lockfile, a chain of 300 packages whose last one has a stale packument',
     });
   }
 
-  if (name === 'resolve-app-300') {
-    const app = makeAppTree('app', 300);
+  const resolvedAppOf = /^resolve-app-(\d+)$/.exec(name)?.[1];
+  if (resolvedAppOf) {
+    const app = makeAppTree('app', Number(resolvedAppOf));
     return resolving(app.packages, app.dependencies, {
-      description: '`npm install` without lockfile, an application of about 300 packages (warm store)',
+      description: `\`npm install\` without lockfile, an application of about ${resolvedAppOf} packages (warm store)`,
     });
   }
 
   const appOf = /^resolve-give-up-app-(\d+)$/.exec(name)?.[1];
   if (appOf) {
-    const app = makeAppTree('app', Number(appOf), { bundler: true });
+    const app = makeAppTree('app', Number(appOf), { stale: true });
     return resolving(app.packages, app.dependencies, {
-      description: `\`npm install\` without lockfile, an application of about ${appOf} packages, one of the last with a bundle`,
+      description: `\`npm install\` without lockfile, an application of about ${appOf} packages, one of the last with a stale packument`,
     });
   }
 
   if (name === 'resolve-give-up-app-outdated') {
     const app = makeAppTree('app', 300);
-    const added = makeAppTree('added', 100, { bundler: true });
+    const added = makeAppTree('added', 100, { stale: true });
     return resolving({ ...app.packages, ...added.packages }, { ...app.dependencies, ...added.dependencies }, {
-      description: '`npm install` with an outdated lockfile of about 300 packages, 100 new ones, one of the last with a bundle',
+      description: '`npm install` with an outdated lockfile of about 300 packages, 100 new ones, one of the last with a stale packument',
       removeLockfileEachTrial: false,
       lockfileDependencies: app.dependencies,
     });

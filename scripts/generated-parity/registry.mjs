@@ -62,8 +62,8 @@ function gzip(bytes) {
 
 /** Splits a case's package version into its package.json and the parts only the tarball shows. */
 function manifestOf(name, version, definition) {
-  const { $bundled = {}, $binMode = 0o755, ...fields } = definition;
-  return { manifest: { name, version, ...fields }, bundled: $bundled, binMode: $binMode };
+  const { $bundled = {}, $binMode = 0o755, $stale = false, ...fields } = definition;
+  return { manifest: { name, version, ...fields }, bundled: $bundled, binMode: $binMode, stale: $stale };
 }
 
 function addFiles(files, folder, packages, name, version) {
@@ -141,6 +141,8 @@ export function routesOf(packages, base) {
   for (const name of Object.keys(packages)) {
     if (Object.keys(packages[name]).length === 0) continue;
     documents.set(`/${name}`, {
+      // npm asks the registry about such a packument in every install.
+      stale: Object.entries(packages[name]).some(([version, definition]) => manifestOf(name, version, definition).stale),
       full: packument(packages, name, { full: true, base, tarballs }),
       abbreviated: packument(packages, name, { full: false, base, tarballs }),
     });
@@ -188,7 +190,7 @@ export class Registry {
     const abbreviated = (request.headers.accept ?? '').includes('application/vnd.npm.install-v1+json');
     const body = abbreviated ? document.abbreviated : document.full;
     const etag = `"${createHash('sha1').update(body).digest('hex')}"`;
-    const headers = { etag, 'cache-control': this.#cacheControl, vary: 'accept' };
+    const headers = { etag, 'cache-control': document.stale ? 'public, max-age=0' : this.#cacheControl, vary: 'accept' };
     if (request.headers['if-none-match'] === etag) return send(304, 'application/json', Buffer.alloc(0), headers);
     const type = abbreviated ? 'application/vnd.npm.install-v1+json' : 'application/json';
     return send(200, type, body, headers);
