@@ -23,6 +23,11 @@ fn a_tag_that_only_a_bundled_package_satisfies_is_checked_as_npm_does() {
         "dependencies": { "host": "1.0.0" },
     });
     let both = SideBySide::new(&newest_last(), &pkg);
+    let registry = both.registry.server.url("/");
+    both.write(
+        ".npmrc",
+        &format!("registry={registry}\nfetch-retry-mintimeout=1\n"),
+    );
     let workspace = |dependencies: Value| {
         json!({ "name": "ws", "version": "1.0.0", "dependencies": dependencies }).to_string()
     };
@@ -51,7 +56,7 @@ fn a_tag_that_only_a_bundled_package_satisfies_is_checked_as_npm_does() {
     both.install(&["ci"], SAVED);
 
     both.registry.fail();
-    let failed = both.install(&["ci"], NOT_CONFIRMED);
+    let failed = both.install(&["ci"], &format!("{NOT_CONFIRMED}E503"));
     assert!(
         !failed.status.success(),
         "npm needs the registry to check the tag"
