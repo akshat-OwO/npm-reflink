@@ -327,3 +327,15 @@ export class Sandbox {
     };
   }
 }
+
+export function nightlySandbox(options) {
+  // The runner also retries the entire install after 10 and 20 seconds. Keep npm's own
+  // retries, but avoid another 10 + 60 seconds of sleep per failed request.
+  return new Sandbox({
+    ...options,
+    env: {
+      npm_config_fetch_retry_mintimeout: '1000',
+      npm_config_fetch_retry_maxtimeout: '2000',
+    },
+  });
+}

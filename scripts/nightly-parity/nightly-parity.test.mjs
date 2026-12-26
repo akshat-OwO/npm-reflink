@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,7 +13,7 @@ import { compareRuns, inconclusive, installPath, normalizeOutput, settle } from 
 import { readCorpus, shardOf } from './corpus.mjs';
 import { planShards } from './plan.mjs';
 import { mergeState, parseState, renderIssue, renderSummary, updateIssue } from './report.mjs';
-import { Sandbox } from './sandbox.mjs';
+import { nightlySandbox, Sandbox } from './sandbox.mjs';
 
 const WORK = '/work';
 const HASH = 'a'.repeat(64);
@@ -269,6 +270,36 @@ test('an issue that got too long still knows every open difference', () => {
     state = mergeState(parseState(body), [], corpus, '2026-01-03').state;
     assert.deepEqual(keys({ state }), everything);
   }
+});
+
+test('nightly npm keeps both fetch retries and reports a persistent registry failure', async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-parity-test-'));
+  const sandbox = nightlySandbox({ workDir, bin: 'npm-reflink' });
+  t.after(() => sandbox.remove('.'));
+  for (const hook of [false, true]) {
+    const env = sandbox.npmEnv({ dir: 'npm', hook });
+    assert.equal(env.npm_config_fetch_retry_mintimeout, '1000');
+    assert.equal(env.npm_config_fetch_retry_maxtimeout, '2000');
+  }
+
+  const requests = [];
+  const registry = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(503).end('unavailable');
+  });
+  registry.listen(0, '127.0.0.1');
+  await once(registry, 'listening');
+  t.after(() => registry.close());
+  fs.mkdirSync(sandbox.checkout);
+  fs.writeFileSync(path.join(sandbox.checkout, 'package.json'), '{"dependencies":{"fixture":"1.0.0"}}');
+  const result = await sandbox.npmIn({ dir: 'npm' }, sandbox.checkout, {
+    args: ['install', '--ignore-scripts', '--no-audit', '--no-fund',
+      `--registry=http://127.0.0.1:${registry.address().port}`],
+    timeoutMs: 30_000,
+    log: 'registry',
+  });
+  assert.deepEqual(requests, ['/fixture', '/fixture', '/fixture']);
+  assert.equal(inconclusive(result, { plain: true }), 'E503', result.stderr);
 });
 
 test('deleting a checkout leaves the Package Store files it links to unchanged', async () => {

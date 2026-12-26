@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { compareRuns, DISK_FULL, inconclusive, installPath, settle } from './compare.mjs';
 import { CORPUS_FILE, readCorpus, selectProjects, shardOf } from './corpus.mjs';
-import { Sandbox } from './sandbox.mjs';
+import { nightlySandbox } from './sandbox.mjs';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -215,7 +215,7 @@ async function main() {
   if (fs.existsSync(workDir)) throw new Error(`--work-dir '${workDir}' already exists`);
 
   const totals = { identical: 0, different: 0, skipped: 0 };
-  const sandbox = new Sandbox({ workDir, bin: values.bin });
+  const sandbox = nightlySandbox({ workDir, bin: values.bin });
   for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
     process.once(signal, () => {
       sandbox.stop();
