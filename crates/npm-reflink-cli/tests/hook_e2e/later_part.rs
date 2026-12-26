@@ -78,6 +78,66 @@ fn an_install_whose_later_hook_part_cannot_load_is_left_to_npm() {
         assert_project_parity(&plain, &hooked, &[], &args.join(" "));
     }
     assert!(hooked.join("node_modules/added/package.json").is_file());
+    #[cfg(unix)]
+    a_git_dependency_is_left_to_npm(scratch.path(), &cache, &store);
+}
+
+#[cfg(unix)]
+fn a_git_dependency_is_left_to_npm(root: &Path, cache: &Path, store: &Path) {
+    if !git_available() {
+        return;
+    }
+    let manifest = r#"{"name":"from-git","version":"1.0.0"}"#;
+    let from_git = bare_git_dependency(root, "from-git", &[("package.json", manifest)]);
+    let [plain, hooked] = ["plain-git", "hooked-git"].map(|name| {
+        let project = root.join(name);
+        fs::create_dir_all(&project).unwrap();
+        let manifest =
+            serde_json::json!({ "name": "git", "dependencies": { "from-git": from_git } });
+        fs::write(project.join("package.json"), manifest.to_string()).unwrap();
+        if npm_major_version().unwrap_or(0) >= 12 {
+            fs::write(project.join(".npmrc"), "allow-git=all\n").unwrap();
+        }
+        project
+    });
+    let quiet = ["--no-audit", "--no-fund"];
+    let with_npm = |command: &str| {
+        let out = isolated_npm_cmd(&plain, root, cache)
+            .arg(command)
+            .args(quiet)
+            .output()
+            .unwrap();
+        assert_ok(&out, "npm");
+        out
+    };
+    with_npm("install");
+    fs::copy(
+        plain.join("package-lock.json"),
+        hooked.join("package-lock.json"),
+    )
+    .unwrap();
+    let npm = with_npm("ci");
+
+    let hook = write_isolated_hook(root);
+    let with_the_hook = |shows_log: bool| {
+        let out = hooked_npm_cmd(&hooked, root, cache, store, &hook, shows_log)
+            .arg("ci")
+            .args(quiet)
+            .output()
+            .unwrap();
+        assert_ok(&out, "npm with the hook");
+        out
+    };
+    with_the_hook(false);
+    wait_for_git_records(store, 1);
+    let log = stderr_str(&with_the_hook(true));
+    assert!(log.contains("fast-path status=git "), "{log}");
+
+    cut_off_in_the_later_part(&hook);
+    let ours = with_the_hook(false);
+    assert_eq!(npm_summary(&ours), npm_summary(&npm));
+    assert_eq!(stderr_str(&ours), stderr_str(&npm));
+    assert_project_parity(&plain, &hooked, &[], "ci with a Git dependency");
 }
 
 fn code_caches(hook: &Path, name: &str) -> Vec<PathBuf> {

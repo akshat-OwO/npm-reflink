@@ -70,7 +70,7 @@ function dispatchFastPath(h) {
       const self = this;
       const args = arguments;
       const runNpm = () => origLoad.apply(self, args);
-      task()
+      new Promise((resolve) => resolve(task()))
         .catch((err) => ({ fallback: `fast-path failed (${err && err.message})` }))
         .then((outcome) => finishWith(outcome, runNpm));
       return {};
