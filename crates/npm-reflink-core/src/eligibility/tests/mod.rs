@@ -19,6 +19,7 @@ mod npmrc;
 #[cfg(test)]
 mod platform;
 #[cfg(test)]
+mod registry_access;
 mod registry_urls;
 #[cfg(test)]
 mod support;

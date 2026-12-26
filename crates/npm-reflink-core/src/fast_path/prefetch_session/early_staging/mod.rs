@@ -10,6 +10,7 @@ use crate::{
         materialize::root_last,
         materializer::{DeferredTrash, PackageMaterializer},
         publish::transaction::StagedRoot,
+        result::FastPathResult,
     },
     policy::Policy,
     store::{Integrity, Store, StoreEntry},
@@ -36,14 +37,18 @@ pub(crate) struct Parked {
 }
 
 impl Parked {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub(crate) fn into_trash(self) -> DeferredTrash {
-        DeferredTrash {
-            store_root: self.store_root.unwrap_or_default(),
-            entries: self.entries,
+    pub(crate) fn add_to(self, result: &mut FastPathResult) {
+        if self.entries.is_empty() {
+            return;
+        }
+        match &mut result.deferred_trash {
+            Some(trash) => trash.entries.extend(self.entries),
+            None => {
+                result.deferred_trash = Some(DeferredTrash {
+                    store_root: self.store_root.unwrap_or_default(),
+                    entries: self.entries,
+                });
+            }
         }
     }
 }

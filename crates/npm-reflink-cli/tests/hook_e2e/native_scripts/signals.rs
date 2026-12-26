@@ -89,7 +89,11 @@ fn foreground_dependency_script_finishes_sigterm_trap_before_rollback() {
     let mut npm = lab.hooked();
     npm.args(["ci", "--foreground-scripts", "--no-audit", "--no-fund"])
         .env("GATE", gate.path());
-    let out = terminate_once(&gate.path().join("started"), &mut npm);
+    let (out, _scripts) = terminate_once(
+        &gate.path().join("started"),
+        &mut npm,
+        SignalGoesTo::ForegroundScript,
+    );
     let debug = stderr_str(&out);
     assert_eq!(out.status.signal(), Some(15), "{debug}");
     let log = fs::read_to_string(gate.path().join("log")).unwrap_or_default();
@@ -173,7 +177,7 @@ fn killed_npm_leaves_no_runner_holding_its_output_open() {
     let mut npm = lab.hooked();
     npm.args(["ci", "--no-audit", "--no-fund"])
         .env("GATE", gate.path());
-    let out = terminate_once(&gate.path().join("started"), &mut npm);
+    let (out, _scripts) = terminate_once(&gate.path().join("started"), &mut npm, SignalGoesTo::Npm);
     let debug = stderr_str(&out);
     assert_eq!(out.status.signal(), Some(15), "{debug}");
     assert!(debug.contains("scripts run natively"), "{debug}");

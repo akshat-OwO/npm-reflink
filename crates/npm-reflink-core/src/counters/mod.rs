@@ -25,9 +25,11 @@ pub enum Counter {
     SpawnReapTrash = 14,
     SpawnNodeVersion = 15,
     LifecycleScriptsRan = 16,
+    NativeFetchTarballs = 17,
+    NativeFetchFallback = 18,
 }
 
-const COUNTER_COUNT: usize = 17;
+const COUNTER_COUNT: usize = 19;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static VALUES: [AtomicU64; COUNTER_COUNT] = [const { AtomicU64::new(0) }; COUNTER_COUNT];
@@ -96,6 +98,8 @@ pub struct CountersSnapshot {
     pub spawn_reap_trash: u64,
     pub spawn_node_version: u64,
     pub lifecycle_scripts_ran: u64,
+    pub native_fetch_tarballs: u64,
+    pub native_fetch_fallback: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -124,6 +128,8 @@ pub fn snapshot() -> CountersSnapshot {
         spawn_reap_trash: get(Counter::SpawnReapTrash),
         spawn_node_version: get(Counter::SpawnNodeVersion),
         lifecycle_scripts_ran: get(Counter::LifecycleScriptsRan),
+        native_fetch_tarballs: get(Counter::NativeFetchTarballs),
+        native_fetch_fallback: get(Counter::NativeFetchFallback),
     }
 }
 

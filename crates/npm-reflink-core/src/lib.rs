@@ -34,6 +34,7 @@ mod pause;
 pub mod policy;
 pub mod progress;
 pub mod reconcile;
+pub mod registry_client;
 pub mod store;
 pub mod store_lock;
 pub mod umask;

@@ -1,13 +1,13 @@
 # How it works
 
-npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Package Store and leaves the network to npm.
+npm-reflink runs inside npm. It builds `node_modules` from a machine-wide Package Store. It downloads missing tarballs from the registry itself when it can make the same request as npm, and leaves the rest of the network to npm.
 
 [GLOSSARY.md](../GLOSSARY.md) defines the capitalized terms. [Platforms and limitations](platforms.md) lists what each platform supports and when npm-reflink falls back to npm.
 
 ## The hook
 
 - `npm-reflink enable` writes `~/.npm-reflink/hook.cjs` and adds a block to your shell profile. The block adds `--require <hook>` to `NODE_OPTIONS` if the hook file exists. It uses only shell builtins, so it starts no process.
-- `hook.cjs` is a small loader. The hook itself is `hook-main-<digest>.cjs` next to it, named after a hash of its contents. `build.rs` hashes the bundle, so a command knows the name without filling in the hook. The loader compiles it from a V8 code cache, `hook-main-<digest>.cjs.<node version>-<platform>-<arch>-<tag>.v8cache`, which the first install the hook sees on that Node and set of V8 flags writes at exit. The tag is a hash of Node's path when this hook is all that `NODE_OPTIONS` and the command line give Node. Otherwise it is V8's own tag for its version and flags, which takes longer to get. V8 rejects a cache of another version or other flags, whatever its name. Compiling the hook without the cache adds about 2 ms to every npm start. The loader checks `NPM_REFLINK=0` and npm's entry point first, so other Node processes read nothing more. `npm-reflink` holds `hook.lock` while it writes these files and removes other versions' files.
+- `hook.cjs` is a small loader. The hook itself is `hook-main-<digest>.cjs` next to it, named after a hash of its contents. `build.rs` hashes the bundle, so a command knows the name without filling in the hook. The loader compiles it from a V8 code cache, `hook-main-<digest>.cjs.<node version>-<platform>-<arch>-<tag>.v8cache`, which the first install the hook sees on that Node and set of V8 flags writes at exit. The tag is a hash of Node's path when this hook is all that `NODE_OPTIONS` and the command line give Node. Otherwise it is V8's own tag for its version and flags, which takes longer to get. V8 rejects a cache of another version or other flags, whatever its name. Compiling the hook without the cache adds about 2 ms to every npm start. The loader compiles only the first part of the file, which an install from `package-lock.json` runs. The hook compiles the later part when an install first needs it, from the text already read, with its own cache `hook-main-<digest>.cjs.later-<…>.v8cache`, or `….later-used-<…>.v8cache` once an install has run that part ([ADR 0020](adr/0020-compile-the-hook-in-two-parts.md)). The loader checks `NPM_REFLINK=0` and npm's entry point first, so other Node processes read nothing more. `npm-reflink` holds `hook.lock` while it writes these files and removes other versions' files.
 - Node loads the hook in every process. The hook returns at once unless the process is npm.
 - It acts on these npm commands:
 
@@ -39,7 +39,7 @@ flowchart TD
     eligible -->|no| npmpath["npm's normal install, with the Extract Hook"]
     eligible -->|yes| present{"Every package in the Package Store or npm's cache?"}
     present -->|yes| fast["Fast-Path Install"]
-    present -->|no| prefetch["Fast-Path Prefetch: npm's pacote fetches only the missing tarballs"]
+    present -->|no| prefetch["Fast-Path Prefetch: fetches only the missing tarballs"]
     prefetch -->|"all fetched"| fast
     prefetch -->|"a fetch failed"| npmpath
 ```
@@ -88,13 +88,13 @@ The Fast-Path Install builds `node_modules` straight from `package-lock.json`, b
 
 When some packages are in neither the Package Store nor npm's cache, the Fast-Path still runs. This happens on the first install on a machine, or after a lockfile change adds a few packages.
 
-1. The binary tells the hook which packages are missing.
-2. The hook fetches only those tarballs with npm's own pacote and npm's config, so registry, proxy, and auth settings apply. pacote checks each integrity and writes the tarball to npm's cache.
-3. The worker adds each tarball to the Package Store as it arrives. Tarballs over 1 MiB are unpacked while they download.
+1. The binary reads npm's network config. If it can make every request as npm would, it downloads the missing tarballs itself. The hook then starts it a second time without blocking, except on the first install in a home, where it does so from the start ([ADR 0020](adr/0020-compile-the-hook-in-two-parts.md)). The binary checks each SHA-512 and writes the tarball to npm's cache, unless the registry forbids that with `no-store`, and the Package Store ([ADR 0018](adr/0018-download-plain-registry-tarballs-in-rust.md)).
+2. Otherwise it tells the hook which packages are missing, and the hook fetches only those tarballs with npm's own pacote and npm's config. That covers proxies, custom CAs, client certificates, `strict-ssl=false`, `--offline`, Git dependencies, other `NODE_OPTIONS`, and what is left after the registry didn't answer. pacote checks each integrity and writes the tarball to npm's cache, and the worker adds it to the Package Store. Set `NPM_REFLINK_NATIVE_FETCH=0` to always fetch this way.
+3. Each package reaches the Package Store as it arrives. Tarballs over 1 MiB are unpacked while they download.
 4. While the downloads run, the binary builds a private staging tree beside `node_modules`: it creates the tree's symlinks, and clones or links each package into it as the package reaches the Package Store. The downloads start without waiting for this step. A project whose workspaces have install scripts skips this step, unless scripts are off.
 5. After the last download, the binary checks the install again and runs the Fast-Path Install. It keeps each staged package and symlink that matches what it would place at that path, with the same file modes, and materializes the rest. Nothing reaches `node_modules` before the final swap.
 
-If a fetch fails, the binary removes the staging tree before npm starts, the install goes to npm's normal path, and npm reports the error. If the binary runs past its time limit or crashes before it swaps anything into place, the hook removes the staging trees the binary announced, and only those, before npm starts. Once the swap starts, the hook doesn't stop the binary until it is done. Set `NPM_REFLINK_PREFETCH=0` to send any install with missing packages to npm instead.
+If a fetch fails, the binary removes the staging tree before npm starts, the install goes to npm's normal path, and npm reports the error. The binary leaves a 404, a rejected login, a wrong checksum or a certificate Node doesn't trust to npm the same way. If the binary runs past its time limit or crashes before it swaps anything into place, the hook removes the staging trees the binary announced, and only those, before npm starts. Once the swap starts, the hook doesn't stop the binary until it is done. Set `NPM_REFLINK_PREFETCH=0` to send any install with missing packages to npm instead.
 
 ### Lockfile entries without a SHA-512
 
@@ -183,11 +183,12 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/integrity` | The integrity memo. |
 | `v2/git` | The Git Memo. |
 | `v2/npm-answers` | What npm asked and was told about tags, Git repositories and URLs that a bundled package satisfies, one file per project folder, and one ending in `-ci` for `npm ci` ([ADR 0016](adr/0016-remember-npms-answers-for-packages-it-cannot-check.md)). |
+| `v2/node-trusted` | One small file for each server whose certificate Node accepted and Mozilla's roots rejected. For 30 days, installs leave downloads from it to npm's pacote ([ADR 0018](adr/0018-download-plain-registry-tarballs-in-rust.md)). |
 | `v2/install-scripts` | Whether each Store Entry's `package.json` has a `preinstall`, `install` or `postinstall` script, one line per entry: its SHA-512 in hex, then `Y` or `N`. A linked Fast-Path Install writes the Hidden Lockfile's `hasInstallScript` from it, reads `package.json` only for entries it doesn't list yet and appends their answers. It skips the record and reads every `package.json` when the record holds more than 64 lines per package the install needs. A line that isn't whole counts as missing. `gc` drops the lines of removed entries ([ADR 0011](adr/0011-record-install-scripts-per-store-entry.md)). |
 | `v2/trash` | Replaced and removed folders waiting for deletion. |
 
 - A Store Entry never changes after Ingestion.
-- On a store miss, npm-reflink first unpacks the tarball from npm's cache, `_cacache`. npm-reflink never goes to the network itself ([ADR 0002](adr/0002-delegate-network-fetches-to-npm.md)).
+- On a store miss, npm-reflink first unpacks the tarball from npm's cache, `_cacache`. What the cache lacks is downloaded by the [Fast-Path Prefetch](#fast-path-prefetch), or by npm.
 - `npm-reflink gc` deletes entries, Packument Indexes and saved npm answers that no install used recently.
 - `npm-reflink verify` checks every Store Entry on demand against its Entry Record and npm's cache, and `npm-reflink verify --repair` removes or rebuilds damaged entries.
 
@@ -235,7 +236,7 @@ What this leaves uncovered:
 
 ```mermaid
 flowchart LR
-    registry["npm registry"] -->|"npm's pacote"| cache["npm cache (_cacache)"]
+    registry["npm registry"] -->|"Fast-Path Prefetch or npm"| cache["npm cache (_cacache)"]
     cache -->|"Ingestion"| store["Package Store (~/.npm-reflink)"]
     store -->|"clone or hardlink"| a["project/node_modules"]
     store -->|"clone or hardlink"| b["worktree-1/node_modules"]
@@ -262,13 +263,14 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 | `crates/npm-reflink-cli/hook/` | The hook's JavaScript, bundled by `crates/npm-reflink-cli/build.rs`. See [The hook bundle](#the-hook-bundle). |
 | `crates/npm-reflink-core/src/` | Planning and the Package Store, with no CLI and no Node. See the table below. |
 | `crates/npm-reflink-fs/src/` | Materialization. `materializer/` clones, hardlinks or copies a Store Entry. `probe.rs` picks the backend for a filesystem. `swap/` stages a tree, swaps it into `node_modules` under the project lock, and clears what an interrupted install left (`recover.rs`). `sys/` holds the platform syscalls. |
+| `crates/npm-reflink-fetch/src/` | The HTTPS client the binary downloads tarballs with: `ureq` and `rustls`, with a connector that tries addresses as Node does (`connect.rs`) and a DNS cache (`dns.rs`). |
 | `crates/npm-reflink-lint/` | `cargo repo-lint`, which enforces file size, the comment ban and module layout ([rules](agents/rust.md#module-layout-and-the-repo-linter)). |
 | `crates/npm-reflink-testing/` | The temp folder every crate's tests use ([why](agents/testing.md#leave-nothing-behind)). |
 
 | `npm-reflink-core` module | What it does |
 | --- | --- |
 | `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync, engines, links, Git and registry entries. |
-| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. |
+| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. `native_fetch/` downloads tarballs through the `RegistryClient` trait (`registry_client.rs`) and writes them to npm's cache and the Package Store. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `overrides/`, `linked/`, `ideal_tree/`, `bundle_synthesis/` | npm's tree rules: `overrides`, the store keys of `install-strategy=linked`, dependency flags and bundled dependencies. |
 | `store/`, `store_lock.rs`, `maintenance/` | The Package Store layout, Ingestion, Store Entry lookup, Entry Records (`store/record/`), which entries reached the disk (`store/sync/`), repairs, trash, the Store Lock and `gc`. `store/sys/` holds the ownership, ACL, boot id, sync and bulk listing syscalls. |
@@ -290,10 +292,11 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 
 - `build.rs` writes the version header and `'use strict';`, then concatenates the fragments in the order `hook/main.order` lists them, into `$OUT_DIR/hook.bundle.cjs`. It writes non-ASCII characters as `\uXXXX`, because one character outside Latin-1 makes V8 keep the whole script with two bytes per character, which takes longer to read and compile. So such characters may stand in strings, but not in `String.raw` or on a line with `//`, where the build fails. It drops the indentation, because without a code cache V8 takes about 17 µs to compile each KB, and every install reads the file. Line numbers stay. `src/hook/` embeds the bundle and fills in its placeholders.
 - The bundle is one script with one top-level scope, as if the hook were one file. Fragments hold only top-level declarations and never `require` each other. A function in one fragment calls a function in another by name.
+- A blank line in `main.order` separates the first part from the later part. `build.rs` wraps the later part in the function `npmReflinkLaterPart`, passes it the functions, classes and constants of the first part and returns its own. The first part calls them as `laterPart().name` (`entry/later-part.cjs`), and `cargo repo-lint` rejects any other use. Put a fragment into the first part only if an install from `package-lock.json` runs it.
 - Top-level `function` declarations are hoisted, so calls between fragments at run time work in any order. Top-level `const` and `let` bindings stay in the temporal dead zone until their fragment runs, so an expression evaluated at load may use only bindings from fragments earlier in `main.order`. Moving a fragment in the manifest changes the load order.
 - Module state, such as `fastPathFailed`, `packumentIndexState` and `npmStderrColor`, is one top-level binding that every fragment shares. Never declare a top-level name another fragment declares, and never shadow module state in a function. `build.rs` rejects duplicate top-level functions.
 - `prelude.cjs` comes first. It holds the version, binary, binary size, supported npm major and minimum npm version placeholders, and `const RECORDED_BIN` stays on one line, because `scripts/release/verify-package.sh` matches it.
-- `entry/main.cjs`, the `npmReflinkHook` IIFE that runs the hook, comes last, followed only by `exports.cjs`, the test-only `module.exports`.
+- `entry/main.cjs`, the `npmReflinkHook` IIFE that runs the hook, comes last in the first part, followed only by `exports.cjs`, the test-only `module.exports`.
 - To add a fragment, create the file and add its path to `main.order`. `cargo build` and `cargo repo-lint` fail on a fragment the manifest doesn't list.
 
 | `hook/main/` directory | What it does |

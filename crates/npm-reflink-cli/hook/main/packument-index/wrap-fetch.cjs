@@ -41,7 +41,7 @@ function wrapRegistryFetch(pk, fetchPaths) {
         }
         const status = res.headers.get('x-local-cache-status');
         const rawCache = res.headers.get('x-local-cache');
-        if (!rawCache) {
+        if (!rawCache || !canLoadLaterPart()) {
           return res;
         }
         let cachePath;
@@ -66,7 +66,7 @@ function wrapRegistryFetch(pk, fetchPaths) {
             cacheKey = null;
           }
           const sha512 = pickSha512(cacheHash);
-          const hex = sha512HexOf(sha512);
+          const hex = laterPart().sha512HexOf(sha512);
           if (!sha512 || !hex) {
             return res;
           }
@@ -82,7 +82,7 @@ function wrapRegistryFetch(pk, fetchPaths) {
           const origJson = res.json.bind(res);
           res.json = async function npmReflinkPackumentJson() {
             const [indexResult, bodyStat] = await Promise.all([
-              readPackumentIndexFile(fs, indexPath),
+              laterPart().readPackumentIndexFile(fs, indexPath),
               fs.promises.stat(bodyPath).catch(() => null),
             ]);
             if (indexResult.kind === 'missing') {
@@ -95,7 +95,7 @@ function wrapRegistryFetch(pk, fetchPaths) {
               indexResult.kind !== 'ok' ||
               !bodyStat ||
               !bodyStat.isFile() ||
-              !validatePackumentIndex(indexResult.data, sha512, bodyStat.size)
+              !laterPart().validatePackumentIndex(indexResult.data, sha512, bodyStat.size)
             ) {
               state.stats.fallback += 1;
               const full = await origJson();
@@ -111,7 +111,7 @@ function wrapRegistryFetch(pk, fetchPaths) {
             }
             state.stats.hit += 1;
             const rawLen = res.headers.get('content-length');
-            return createIndexedPackument({
+            return laterPart().createIndexedPackument({
               fs,
               crypto,
               index: indexResult.data,

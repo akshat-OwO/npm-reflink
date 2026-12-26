@@ -6,6 +6,10 @@ pub(super) fn apply_config_entry(
     value: IniValue,
     env: &BTreeMap<String, String>,
 ) -> bool {
+    if is_network_key(key) {
+        let network = NetworkValue::read(key, &value, env);
+        layer.network.insert(key.to_owned(), network);
+    }
     if key.starts_with('@')
         && key.len() > ":registry".len()
         && key[key.len() - ":registry".len()..].eq_ignore_ascii_case(":registry")

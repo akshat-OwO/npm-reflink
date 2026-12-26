@@ -1,4 +1,5 @@
 const INTERRUPTED_BESIDE_TREE = 'node_modules.npm-reflink-';
+const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json'];
 
 function hasInterruptedInstall(fs, cwd) {
   try {
@@ -6,6 +7,10 @@ function hasInterruptedInstall(fs, cwd) {
   } catch {
     return true;
   }
+}
+
+function hasLockfile(fs, path, cwd) {
+  return LOCKFILES.some((name) => fs.existsSync(path.join(cwd, name)));
 }
 
 function dispatchFastPath(h) {
@@ -16,19 +21,43 @@ function dispatchFastPath(h) {
     bin,
     runFastPath,
     prefetchArgs,
+    runNatively,
     ui,
-    gitFastPath,
-    prefetchFastPath,
-    confirmedByNpm,
-    savedAnswer,
     cwd,
     postResolveRun,
     reportReasons,
     parsed,
     npmDir,
+    nativeFetchMs,
   } = h;
   const Module = require('node:module');
   const origLoad = Module._load;
+
+  const leaveToNpm = ({ fallback, postResolve, rulesOutLinked, reasonsOf }) => {
+    fallBackToNpm(fallback, postResolve, rulesOutLinked);
+    if (reasonsOf) {
+      reportReasons(reasonsOf);
+    }
+  };
+
+  const finishWith = (outcome, runNpm) => {
+    if (outcome.result) {
+      startFinish(
+        h,
+        outcome.result,
+        runNpm,
+        outcome.warnings,
+        outcome.npmConfig,
+        outcome.downloaded || 0,
+        outcome.prepared || 0,
+      );
+      return;
+    }
+    if (outcome.fallback) {
+      leaveToNpm(outcome);
+    }
+    runNpm();
+  };
 
   const deferToMain = (task) => {
     let deferred = false;
@@ -41,24 +70,9 @@ function dispatchFastPath(h) {
       const self = this;
       const args = arguments;
       const runNpm = () => origLoad.apply(self, args);
-      task()
+      new Promise((resolve) => resolve(task()))
         .catch((err) => ({ fallback: `fast-path failed (${err && err.message})` }))
-        .then((outcome) => {
-          if (outcome.result) {
-            startFinish(
-              h,
-              outcome.result,
-              runNpm,
-              outcome.warnings,
-              outcome.npmConfig,
-              outcome.downloaded || 0,
-              outcome.prepared || 0,
-            );
-            return;
-          }
-          fallBackToNpm(outcome.fallback, outcome.postResolve, outcome.rulesOutLinked);
-          runNpm();
-        });
+        .then((outcome) => finishWith(outcome, runNpm));
       return {};
     };
   };
@@ -80,46 +94,86 @@ function dispatchFastPath(h) {
     fallBackToNpm(`status=fallback reason=${reason}`);
     return;
   }
-  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedAnswer(true) : null;
+  const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedNpmAnswer(h, true) : null;
   if (answerForCi && !hasInterruptedInstall(fs, cwd)) {
     const { rulesOutLinked } = answerForCi;
     const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
-    deferToMain(() => confirmedByNpm(first, answerForCi));
+    deferToMain(() => laterPart().withDownloads(h).confirmedByNpm(first, answerForCi));
     return;
   }
-  const first = runFastPath(prefetchArgs);
-  if (first.spawnError) {
-    debugLog(`fallback: ${first.spawnError}`);
-    if (ui) {
-      ui.close();
+  const afterRun = (first) => {
+    if (first.spawnError) {
+      debugLog(`fallback: ${first.spawnError}`);
+      if (ui) {
+        ui.close();
+      }
+      return { outcome: {} };
     }
+    if (first.error) {
+      return { outcome: { fallback: first.error } };
+    }
+    const result = first.result;
+    if (result.status === 'git') {
+      return { task: () => laterPart().withDownloads(h).gitFastPath(result) };
+    }
+    if (result.status === 'prefetch') {
+      return { task: () => fetchTheRest(result) };
+    }
+    if (result.status === 'fallback' && Array.isArray(result.prefetch)) {
+      for (const req of result.prefetch) {
+        fastPathFailed.add(req.integrity);
+      }
+    }
+    const answer = mayUseNpmAnswer(result) ? savedNpmAnswer(h, result.installsIfConfirmed) : null;
+    if (answer) {
+      return { task: () => laterPart().withDownloads(h).confirmedByNpm(result, answer) };
+    }
+    if (result.status !== 'done' && result.status !== 'noop') {
+      const outcome = {
+        fallback: `status=${result.status} reason=${result.reason || 'unknown'}`,
+        postResolve: postResolveRun(result),
+        rulesOutLinked: result.rulesOutLinked === true,
+        reasonsOf: result,
+      };
+      return { outcome };
+    }
+    return { outcome: { result, warnings: [], downloaded: result.downloaded || 0 } };
+  };
+
+  const fetchTheRest = async (result) => {
+    const { untrusted } = result;
+    const rejection = untrusted ? await laterPart().rejectedByNode(h, untrusted) : null;
+    if (!rejection) {
+      return laterPart().withDownloads(h).prefetchFastPath(result);
+    }
+    for (const req of result.prefetch) {
+      fastPathFailed.add(req.integrity);
+    }
+    return { fallback: `prefetch failed (${rejection})` };
+  };
+
+  const offer = nativeFetchMs > 0 ? ['--offer-native-fetch'] : [];
+  const usesWait = nativeFetchMs > 0 && isFirstStartOfHook() && hasLockfile(fs, path, cwd);
+  const first = usesWait ? null : runFastPath([...prefetchArgs, ...offer]);
+  if (usesWait || (first.result && first.result.fetchesNatively)) {
+    const running = runNatively();
+    running.catch(() => {});
+    prepareLaterPartWhileWaiting();
+    deferToMain(async () => {
+      const { task, outcome } = afterRun(await running);
+      return task ? task() : outcome;
+    });
     return;
   }
-  if (first.error) {
-    fallBackToNpm(first.error);
+  const { task, outcome } = afterRun(first);
+  if (task) {
+    deferToMain(task);
     return;
   }
-  const result = first.result;
-  if (result.status === 'git') {
-    deferToMain(() => gitFastPath(result));
-    return;
-  }
-  if (result.status === 'prefetch') {
-    deferToMain(() => prefetchFastPath(result));
-    return;
-  }
-  const answer = mayUseNpmAnswer(result) ? savedAnswer(result.installsIfConfirmed) : null;
-  if (answer) {
-    deferToMain(() => confirmedByNpm(result, answer));
-    return;
-  }
-  if (result.status !== 'done' && result.status !== 'noop') {
-    fallBackToNpm(
-      `status=${result.status} reason=${result.reason || 'unknown'}`,
-      postResolveRun(result),
-      result.rulesOutLinked === true,
-    );
-    reportReasons(result);
+  if (!outcome.result) {
+    if (outcome.fallback) {
+      leaveToNpm(outcome);
+    }
     return;
   }
 
@@ -131,9 +185,10 @@ function dispatchFastPath(h) {
       const self = this;
       const args = arguments;
       let main = {};
-      startFinish(h, result, () => {
+      const runNpm = () => {
         main = origLoad.apply(self, args);
-      });
+      };
+      finishWith(outcome, runNpm);
       return main;
     }
     return origLoad.apply(this, arguments);

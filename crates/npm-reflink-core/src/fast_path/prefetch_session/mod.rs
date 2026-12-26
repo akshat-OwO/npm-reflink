@@ -46,7 +46,7 @@ pub fn run_fast_path_with_prefetch_session(
     let mut round = opts.clone();
     round.prefetch = true;
     let mut result = loop {
-        let answer = run_fast_path_inner(&round, materializer, None, Some(&mut early))?;
+        let answer = run_fast_path_inner(&round, materializer, None, Some(&mut early), None)?;
         let opening = early.end_opening();
         if !opening || opts.post_resolve() {
             if answer.status != FastPathStatus::Prefetch {
@@ -82,13 +82,7 @@ pub fn run_fast_path_with_prefetch_session(
         }
         round.prefetch = cache_only;
     };
-    let parked = early.finish();
-    if !parked.is_empty() {
-        match &mut result.deferred_trash {
-            Some(trash) => trash.entries.extend(parked.entries),
-            None => result.deferred_trash = Some(parked.into_trash()),
-        }
-    }
+    early.finish().add_to(&mut result);
     Ok(result)
 }
 

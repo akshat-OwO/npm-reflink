@@ -1,4 +1,5 @@
 const CONFIRMED_BY_NPM = '--confirmed-by-npm';
+const MOST_ANSWER_BYTES = 64 * 1024 * 1024;
 
 function printStatusWithoutRun(status) {
   if (isDebugEnabled()) {
@@ -34,26 +35,23 @@ function attachFastPathRun(h) {
     return { result: parsedResult };
   };
 
-  const runFastPath = (extraArgs, input) => {
+  const prepareRun = (extraArgs, input) => {
     const args = fpArgs.slice();
     const sep = args.indexOf('--');
     const display = ui ? ui.handOff() : [];
     args.splice(sep === -1 ? args.length : sep, 0, ...extraArgs, ...display);
     const spawnedAt = Date.now();
     incHookCounter('spawn_fast_path');
-    const res = spawnSync(bin, args, {
-      encoding: 'utf8',
-      input: input === undefined ? undefined : input,
-      stdio: [
-        input === undefined ? 'ignore' : 'pipe',
-        'pipe',
-        debug || counters ? 'inherit' : 'pipe',
-        ...(display.length > 0 ? [2] : []),
-      ],
-      timeout,
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-    });
+    const stdio = [
+      input === undefined ? 'ignore' : 'pipe',
+      'pipe',
+      debug || counters ? 'inherit' : 'pipe',
+      ...(display.length > 0 ? [2] : []),
+    ];
+    return { args, stdio, spawnedAt };
+  };
+
+  const readRun = ({ spawnedAt }, res) => {
     const answer = readAnswer(res);
     if (debug) {
       const status =
@@ -65,6 +63,19 @@ function attachFastPathRun(h) {
     return answer;
   };
 
+  const runFastPath = (extraArgs, input) => {
+    const run = prepareRun(extraArgs, input);
+    const res = spawnSync(bin, run.args, {
+      encoding: 'utf8',
+      input: input === undefined ? undefined : input,
+      stdio: run.stdio,
+      timeout,
+      maxBuffer: MOST_ANSWER_BYTES,
+      windowsHide: true,
+    });
+    return readRun(run, res);
+  };
+
   const readAnswer = (res) => {
     if (res.error && res.error.code === 'ENOBUFS') {
       return { error: 'fast-path answer too large (ENOBUFS)' };
@@ -73,7 +84,7 @@ function attachFastPathRun(h) {
       return { spawnError: `spawn error (${res.error.code || res.error.message})` };
     }
     if (res.signal) {
-      return { error: `terminated by signal ${res.signal}` };
+      return { error: `terminated by signal ${res.signal}`, signal: res.signal };
     }
     if (res.status !== 0) {
       return { error: `fast-path exited with status ${res.status}` };
@@ -147,6 +158,8 @@ function attachFastPathRun(h) {
     showAnswerProgress,
     probedSources,
     reportReasons,
+    prepareRun,
+    readRun,
     runFastPath,
     fallBackToNpm,
     postResolveRun,

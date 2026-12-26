@@ -57,7 +57,7 @@ Pass `-f include_release=true` to add the latest published release as a third ar
 When a 3–4 ms delta is hard to separate from machine noise, set `NPM_REFLINK_COUNTERS=1` to emit deterministic syscall, materialization, hook, and helper-process spawn counts as single-line JSON on stderr at process exit:
 
 ```text
-[npm-reflink] counters {"source":"fast-path","fs_lstat":...,"fs_stat":...,"fs_readdir":...,"store_lookup":...,"store_hit":...,"kept_pkg_check":...,"pkg_clonefile":...,"pkg_reflink":...,"pkg_hardlink":...,"pkg_copy":...,"file_reflink":...,"file_hardlink":...,"file_copy":...,"spawn_check_entries":...,"spawn_reap_trash":...,"spawn_node_version":...}
+[npm-reflink] counters {"source":"fast-path","fs_lstat":...,"fs_stat":...,"fs_readdir":...,"store_lookup":...,"store_hit":...,"kept_pkg_check":...,"pkg_clonefile":...,"pkg_reflink":...,"pkg_hardlink":...,"pkg_copy":...,"file_reflink":...,"file_hardlink":...,"file_copy":...,"spawn_check_entries":...,"spawn_reap_trash":...,"spawn_node_version":...,"native_fetch_tarballs":...,"native_fetch_fallback":...}
 [npm-reflink] counters {"source":"hook","hook_bundle_bytes":...,"hook_v8_cache_bytes":...,"hook_v8_cache_hit":...,"hook_v8_cache_miss":...,"hook_compiled":...,"spawn_fast_path":...,"spawn_worker":...,"spawn_ingest_stream":...,"spawn_reap_trash":...,"spawn_relink_bins":...,"spawn_rollback_publication":...,"spawn_run_scripts":...}
 [npm-reflink] counters {"source":"run-scripts","lifecycle_scripts_ran":...}
 ```

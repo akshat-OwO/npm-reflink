@@ -4,7 +4,6 @@ const PACKUMENT_HYDRATE_THRESHOLD = 16;
 const STANDIN_META = Symbol('npmReflinkStandInMeta');
 const STANDIN_NEEDS_FULL = Symbol('npmReflinkStandInNeedsFull');
 const indexedPackuments = new WeakMap();
-let packumentIndexState = null;
 
 const BLAKE3_IV = new Uint32Array([
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,

@@ -79,14 +79,15 @@ pub use project_dir::{
     evaluate_dir_all_reasons, evaluate_dir_with_context, evaluate_dir_with_integrity_dirs,
 };
 pub(crate) use project_dir::{
-    evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, written_workspaces,
+    evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, registry_access,
+    written_workspaces,
 };
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};
 pub(crate) use recompute::RecomputedFields;
 use recompute::*;
-pub(crate) use registry::dist_tarball_fetch_url;
 use registry::*;
+pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url};
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;
 

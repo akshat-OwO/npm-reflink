@@ -311,8 +311,8 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
 
 async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
   readNpmCompileCache(npmDir);
-  installPackumentIndexHook(fs, path, npmDir);
-  installResolutionWrappers(path, npmDir);
+  laterPart().installPackumentIndexHook(fs, path, npmDir);
+  laterPart().installResolutionWrappers(path, npmDir);
   const pacotePath = require.resolve('pacote', { paths: [npmDir] });
   const pacote = require(pacotePath);
   const getFetcher = require(path.join(path.dirname(pacotePath), 'fetcher.js')).get;

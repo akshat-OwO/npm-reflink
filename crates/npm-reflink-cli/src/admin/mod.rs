@@ -4,7 +4,7 @@ mod doctor;
 mod error;
 mod format;
 mod gc;
-mod interrupts;
+pub(crate) mod interrupts;
 pub(crate) mod node_options;
 mod parity;
 mod profile;

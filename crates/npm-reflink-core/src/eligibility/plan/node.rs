@@ -20,6 +20,7 @@ pub struct IntegrityFetch {
 pub struct PrefetchSpec {
     pub allow_remote_all: bool,
     pub is_root: bool,
+    pub is_remote_tarball: bool,
 }
 
 pub(in crate::eligibility) fn default_loglevel() -> String {

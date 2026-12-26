@@ -1,6 +1,8 @@
 const RAW_PACKUMENT = Symbol('npmReflinkRawPackument');
 const RUST_PACKUMENT_STORE = Symbol('npmReflinkRustPackumentStore');
 
+let packumentIndexState = null;
+
 function installPackumentIndexHook(fs, path, npmDir) {
   if (process.env.NPM_REFLINK_PACKUMENT_INDEX === '0') {
     return null;

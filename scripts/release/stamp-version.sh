@@ -44,9 +44,9 @@ replace_once "$package_json" "  \"version\": \"${PLACEHOLDER}\"," "  \"version\"
 tmp="${cargo_lock}.stamp-tmp"
 awk -v from="version = \"${PLACEHOLDER}\"" -v to="version = \"${version}\"" '
   stamp && $0 == from { print to; stamp = 0; n++; next }
-  { stamp = ($0 ~ /^name = "npm-reflink-(cli|core|fs)"$/) }
+  { stamp = ($0 ~ /^name = "npm-reflink-(cli|core|fetch|fs)"$/) }
   { print }
-  END { if (n != 3) { print "stamped " n " of 3 workspace crates in Cargo.lock" > "/dev/stderr"; exit 1 } }
+  END { if (n != 4) { print "stamped " n " of 4 workspace crates in Cargo.lock" > "/dev/stderr"; exit 1 } }
 ' "$cargo_lock" >"$tmp" || { rm -f "$tmp"; die "could not stamp Cargo.lock"; }
 mv "$tmp" "$cargo_lock"
 

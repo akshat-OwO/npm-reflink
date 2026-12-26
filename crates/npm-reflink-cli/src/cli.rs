@@ -313,6 +313,38 @@ pub(crate) struct FastPathArgs {
 
     #[arg(
         long,
+        value_name = "MS",
+        requires = "prefetch",
+        conflicts_with_all = [
+            "confirmed_by_npm",
+            "git_keys_stdin",
+            "git_session",
+            "prefetch_session",
+            "resolved_lockfile_stdin",
+        ],
+        help = "Download missing registry packages in this run for up to this long, and leave \
+                the rest to the `prefetch` answer"
+    )]
+    pub(crate) native_fetch_ms: Option<u64>,
+
+    #[arg(
+        long,
+        requires = "prefetch",
+        conflicts_with_all = [
+            "confirmed_by_npm",
+            "git_keys_stdin",
+            "git_session",
+            "native_fetch_ms",
+            "prefetch_session",
+            "resolved_lockfile_stdin",
+        ],
+        help = "Mark a `prefetch` answer with `fetchesNatively` when a run with \
+                `--native-fetch-ms` could download its packages"
+    )]
+    pub(crate) offer_native_fetch: bool,
+
+    #[arg(
+        long,
         conflicts_with_all = ["git_session", "git_keys_stdin"],
         requires = "prefetch",
         group = "staging_owner",
