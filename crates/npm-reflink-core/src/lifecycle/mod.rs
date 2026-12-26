@@ -16,6 +16,7 @@ mod tests;
 
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     io,
     num::NonZeroUsize,
     path::{Component, Path, PathBuf},
@@ -65,6 +66,7 @@ pub struct LifecycleJob {
     rename_all_fields = "camelCase"
 )]
 pub enum LifecycleNotice {
+    Ready,
     Started {
         script: usize,
         package: Option<String>,
@@ -88,6 +90,12 @@ pub enum LifecycleNotice {
         pid: u32,
     },
     Exited,
+    PipedRunning {
+        pid: u32,
+    },
+    PipedExited {
+        pid: u32,
+    },
     EndedBySignal {
         signal: i32,
     },
@@ -156,6 +164,10 @@ pub fn run_lifecycle_scripts(
     umask: Umask,
     host: &impl LifecycleHost,
 ) -> Result<(), LifecycleError> {
+    crate::fault::point("run-scripts-before-ready");
+    host.ask(&LifecycleNotice::Ready)
+        .map_err(LifecycleError::HostGone)?;
+    crate::fault::point("run-scripts-after-ready");
     let runner = Runner {
         job,
         umask,
@@ -195,8 +207,9 @@ struct ScriptRun<'a> {
     package: &'a ScriptPackage,
     dir: &'a Path,
     event: &'a str,
-    marks: Vec<(&'static str, Option<String>)>,
+    marks: Vec<(&'static str, Option<OsString>)>,
     stdio: ScriptStdio,
+    capture_output: bool,
 }
 
 impl<H: LifecycleHost> Runner<'_, H> {
@@ -230,7 +243,7 @@ impl<H: LifecycleHost> Runner<'_, H> {
         }
         let env = self.base.for_script(self.job, &run, &command);
         let shell = self.job.script_shell.as_deref().unwrap_or("sh");
-        counters::inc(Counter::Stage2ScriptsRan);
+        counters::inc(Counter::LifecycleScriptsRan);
         let ended = process::run_shell(
             &process::ShellCommand {
                 shell,
@@ -238,12 +251,13 @@ impl<H: LifecycleHost> Runner<'_, H> {
                 dir: run.dir,
                 env: &env,
                 stdio: run.stdio,
+                capture_output: run.capture_output,
             },
             |pid| {
                 if inherits {
                     self.host.tell(&LifecycleNotice::Running { pid })
                 } else {
-                    Ok(())
+                    self.host.tell(&LifecycleNotice::PipedRunning { pid })
                 }
             },
         );
@@ -260,6 +274,8 @@ impl<H: LifecycleHost> Runner<'_, H> {
             Err(process::ShellError::Spawn(source)) => {
                 return Err(LifecycleError::Script(Box::new(ScriptFailure {
                     spawn_errno: Some(source.raw_os_error().unwrap_or(libc::EINVAL)),
+                    stdout: (!inherits).then(String::new),
+                    stderr: (!inherits).then(String::new),
                     ..failure
                 })));
             }
@@ -269,6 +285,8 @@ impl<H: LifecycleHost> Runner<'_, H> {
         };
         if inherits {
             self.tell(&LifecycleNotice::Exited)?;
+        } else {
+            self.tell(&LifecycleNotice::PipedExited { pid: ended.pid })?;
         }
         if ended.code == Some(0) {
             return Ok(());

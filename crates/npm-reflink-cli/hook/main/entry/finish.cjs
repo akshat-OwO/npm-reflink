@@ -142,24 +142,26 @@ function startFinish(
     }
     process.stdout.write(`${lines.join('\n')}\n`);
   };
+  const reportInterrupt = (rolledBack) =>
+    writeInterrupted(
+      startedAt,
+      rolledBack
+        ? 'node_modules rolled back'
+        : 'node_modules may be incomplete; run npm install again',
+      { color: result.color !== false, silent },
+    );
   const disarmInterrupt =
     scriptPlan.length > 0 && publishedTrees.length > 0
       ? armInterruptRollback(
-          () => {
+          (signal) => {
             if (f.stopScripts) {
-              f.stopScripts();
+              f.stopScripts(signal);
             }
             const where = f.rollbackWhere;
             return rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
           },
-          (rolledBack) =>
-            writeInterrupted(
-              startedAt,
-              rolledBack
-                ? 'node_modules rolled back'
-                : 'node_modules may be incomplete; run npm install again',
-              { color: result.color !== false, silent },
-            ),
+          reportInterrupt,
+          (signal) => Boolean(f.deferInterrupt && f.deferInterrupt(signal)),
         )
       : () => {};
 
@@ -292,6 +294,7 @@ function startFinish(
     serveBuildCache,
     binPhases,
     disarmInterrupt,
+    reportInterrupt,
     publishedTrees,
     scriptPlan,
     added,

@@ -19,18 +19,43 @@ pub(crate) fn lower_priority() {}
 #[cfg(unix)]
 pub(crate) fn close_open_files_on_exec() {
     const FIRST_AFTER_STDERR: i32 = 3;
-    let open: Vec<i32> = std::fs::read_dir("/dev/fd")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|fd| fd.file_name().to_str()?.parse().ok())
-        .filter(|fd| *fd >= FIRST_AFTER_STDERR)
-        .collect();
-    for fd in open {
-        // SAFETY: `fcntl(F_SETFD)` takes integers and no pointers. It only sets a flag, and fails
-        // with `EBADF` when the descriptor is not open.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    const FALLBACK_MAX_FD: i32 = 65_536;
+    let listed = std::fs::read_dir("/proc/self/fd").or_else(|_| std::fs::read_dir("/dev/fd"));
+    match listed {
+        Ok(entries) => {
+            let open: Vec<i32> = entries
+                .flatten()
+                .filter_map(|fd| fd.file_name().to_str()?.parse().ok())
+                .filter(|fd| *fd >= FIRST_AFTER_STDERR)
+                .collect();
+            for fd in open {
+                // SAFETY: `fcntl(F_SETFD)` takes integers and no pointers. It only sets a flag,
+                // and fails with `EBADF` when the descriptor is not open.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Err(_) => {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is a valid writable `libc::rlimit` struct.
+            let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+                i32::try_from(limit.rlim_cur)
+                    .unwrap_or(FALLBACK_MAX_FD)
+                    .min(FALLBACK_MAX_FD)
+            } else {
+                FALLBACK_MAX_FD
+            };
+            for fd in FIRST_AFTER_STDERR..max_fd {
+                // SAFETY: `fcntl(F_SETFD)` takes integers and no pointers. It only sets a flag,
+                // and fails with `EBADF` when the descriptor is not open.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
         }
     }
 }
@@ -51,6 +76,11 @@ pub(crate) fn adopt_socket(fd: i32) -> std::io::Result<std::os::unix::net::UnixS
     // SAFETY: `fcntl(F_GETFD)` takes integers and no pointers. It only reads a flag, and fails with
     // `EBADF` when the descriptor is not open.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl(F_SETFD)` takes integers and no pointers. Setting `FD_CLOEXEC` directly
+    // ensures the inherited hook socket never reaches child processes even if `/dev/fd` is absent.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());
     }
     if ADOPTED.swap(true, Ordering::Relaxed) {

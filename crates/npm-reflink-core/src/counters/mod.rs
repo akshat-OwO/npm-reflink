@@ -24,7 +24,7 @@ pub enum Counter {
     SpawnCheckEntries = 13,
     SpawnReapTrash = 14,
     SpawnNodeVersion = 15,
-    Stage2ScriptsRan = 16,
+    LifecycleScriptsRan = 16,
 }
 
 const COUNTER_COUNT: usize = 17;
@@ -95,7 +95,7 @@ pub struct CountersSnapshot {
     pub spawn_check_entries: u64,
     pub spawn_reap_trash: u64,
     pub spawn_node_version: u64,
-    pub stage2_scripts_ran: u64,
+    pub lifecycle_scripts_ran: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -123,7 +123,7 @@ pub fn snapshot() -> CountersSnapshot {
         spawn_check_entries: get(Counter::SpawnCheckEntries),
         spawn_reap_trash: get(Counter::SpawnReapTrash),
         spawn_node_version: get(Counter::SpawnNodeVersion),
-        stage2_scripts_ran: get(Counter::Stage2ScriptsRan),
+        lifecycle_scripts_ran: get(Counter::LifecycleScriptsRan),
     }
 }
 

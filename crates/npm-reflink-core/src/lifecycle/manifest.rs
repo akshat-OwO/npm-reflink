@@ -58,7 +58,7 @@ impl Fields {
         self.0.is_empty()
     }
 
-    fn put_array_indexes_first(&mut self) {
+    pub(super) fn put_array_indexes_first(&mut self) {
         let index_of = |name: &str| {
             let index = name.parse::<u32>().ok()?;
             (index != u32::MAX && index.to_string() == name).then_some(index)

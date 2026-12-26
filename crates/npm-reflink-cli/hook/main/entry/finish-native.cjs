@@ -29,7 +29,7 @@ function rootNeedsNpm(h, f, where) {
   }
   try {
     const text = h.fs.readFileSync(h.path.join(where, 'package.json'), 'utf8');
-    const { bin, directories } = JSON.parse(text);
+    const { bin, directories } = JSON.parse(text.replace(/^\uFEFF/, ''));
     return !bin && Boolean(directories && directories.bin);
   } catch {
     return true;
@@ -153,12 +153,7 @@ async function finishNatively(h, f, finishWithNpm) {
     return;
   }
   const { job, banner } = native;
-  debugLog(`npm load skipped: ${pending} of ${scriptPlan.length} scripts run natively`);
   f.rollbackWhere = where;
-  if (ui && job.foreground) {
-    ui.close();
-  }
-  writeWarningsBeforeScripts(h, f);
 
   const trashed = { locations: new Set(), uncounted: new Set(), bins: new Set() };
   const steps = { total: pending, done: 0 };
@@ -179,10 +174,18 @@ async function finishNatively(h, f, finishWithNpm) {
       ui.update(change);
     }
   };
-  if (ui && pending > 0) {
-    ui.start('Running scripts', { total: pending });
-  }
   const handlers = {
+    ready: (_msg, answer) => {
+      debugLog(`npm load skipped: ${pending} of ${scriptPlan.length} scripts run natively`);
+      if (ui && job.foreground) {
+        ui.close();
+      }
+      writeWarningsBeforeScripts(h, f);
+      if (ui && pending > 0) {
+        ui.start('Running scripts', { total: pending });
+      }
+      answer();
+    },
     started: ({ script, package: name }) => {
       const { location, event } = scriptPlan[script];
       update({ done: steps.done, detail: `${name || location} ${event}` });
@@ -238,16 +241,47 @@ async function finishNatively(h, f, finishWithNpm) {
       update({ done: steps.done, detail: scriptEvent });
     },
   };
-  const runner = startScriptRunner({ spawn, bin, env, job, handlers });
+  const runner = startScriptRunner({
+    spawn,
+    bin,
+    env,
+    job,
+    handlers,
+    shouldDieOnSignal: () => planFinished,
+  });
   f.stopScripts = runner.stop;
-  const { heard, last, reason, thrown } = await runner.finished.catch((err) => ({
-    heard: true,
-    last: null,
-    thrown: err,
-  }));
+  f.deferInterrupt = runner.deferSignal;
+  const { heard, last, reason, thrown, interruptedSignal } = await runner.finished.catch(
+    (err) => ({
+      heard: true,
+      last: null,
+      thrown: err,
+      interruptedSignal: null,
+    }),
+  );
+  f.stopScripts = null;
+  f.deferInterrupt = null;
   if (!heard) {
-    f.stopScripts = null;
     useNpm(`run-scripts ${reason}`);
+    return;
+  }
+  if (interruptedSignal !== null) {
+    if (!planFinished) {
+      f.disarmInterrupt();
+      const rolledBack = rollbackPublishedTrees(
+        spawnSync,
+        bin,
+        where,
+        publishedTrees,
+        parsed.command,
+      );
+      f.reportInterrupt(rolledBack);
+    }
+    try {
+      process.kill(process.pid, interruptedSignal);
+    } catch {
+      process.exit(INTERRUPT_SIGNALS[interruptedSignal] || 1);
+    }
     return;
   }
   if (!last || last.event === 'failed') {

@@ -179,18 +179,21 @@ What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notic
 
 ## `run-scripts`
 
-`npm-reflink run-scripts` is a one-shot command that runs an install's lifecycle scripts ([ADR 0018](adr/0018-run-lifecycle-scripts-without-npm.md)). stdin, stdout and stderr are npm's own, because scripts may inherit them. The hook and the command talk over file descriptor 3, a two-way socket that no script inherits, in JSON lines.
+`npm-reflink run-scripts` is a one-shot command that runs an install's lifecycle scripts ([ADR 0019](adr/0019-run-lifecycle-scripts-without-npm.md)). stdin, stdout and stderr are npm's own, because scripts may inherit them. The hook and the command talk over file descriptor 3, a two-way socket that no script inherits, in JSON lines.
 
 - The hook's first line is the job: `LifecycleJob` in `crates/npm-reflink-core/src/lifecycle/mod.rs`. The command inherits the environment npm's config left behind, and derives each script's from it.
+- The command sends `ready` and waits for the hook's reply before it links bins or starts any script. The hook goes back to npm's lifecycle code only if the command ended without sending anything, so no script can ever run twice.
 - The command sends one line per event. After those marked "waits", it goes on when the hook answers with an empty line.
-- `done` or `failed` is the last line. The hook goes back to npm's lifecycle code only if the command ended without sending anything, because then no script has run.
+- `done` or `failed` is the last line.
 
 | `event` | Meaning |
 | --- | --- |
+| `ready` (waits) | The runner accepted the job and has not mutated the tree or started a script yet. |
 | `started`, `finished`, `skipped` | A dependency script, by its index in the job's `scripts`. |
+| `piped-running`, `piped-exited` | A background (piped) script runs in its own process group `pid`, so the hook can kill its process group on interrupt or runner crash. |
 | `optional-failed` | A script of an optional package failed. The hook removes the package. |
 | `banner` (waits) | Print npm's banner of a script that inherits npm's stdio. |
-| `running`, `exited` | Such a script runs as `pid`. The hook passes `SIGINT` and `SIGTERM` on to it, as npm does. |
+| `running`, `exited` | A foreground script runs as `pid`. The hook passes `SIGINT` and `SIGTERM` on to it, as npm does. |
 | `ended-by-signal` (waits) | A signal ended such a script. The hook sends the same one to itself, as npm does. |
 | `save-builds` (waits) | The dependency scripts are done and nothing has touched their packages yet. The Build Cache copies them now. |
 | `plan-finished` (waits if project scripts follow) | Save the lockfiles, before the project's own scripts. |

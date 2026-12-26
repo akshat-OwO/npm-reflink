@@ -6,6 +6,7 @@ import { compareRuns, inconclusive, installPath, settle } from '../nightly-parit
 import { checkLifecycle, isLifecycleCase } from './lifecycle.mjs';
 import { splitKnown } from './known-issues.mjs';
 import { applyEdits, writeProject } from './project.mjs';
+import { FAST_PATHS } from './summary.mjs';
 
 const PLAIN = { dir: 'npm', hook: false };
 const REFLINK = { dir: 'reflink', hook: true };
@@ -46,8 +47,25 @@ export function sharedNodeModulesFiles(tree) {
 
 export class CaseRunner {
   /** `control` runs plain npm on both sides, to show what the harness itself makes different. */
-  constructor({ sandbox, registry, npmVersion, npmMajor, timeoutMs = 120_000, control = false, assertNoHardlinks = false }) {
-    Object.assign(this, { sandbox, registry, npmVersion, npmMajor, timeoutMs, assertNoHardlinks });
+  constructor({
+    sandbox,
+    registry,
+    npmVersion,
+    npmMajor,
+    timeoutMs = 120_000,
+    control = false,
+    isBaseline = false,
+    assertNoHardlinks = false,
+  }) {
+    Object.assign(this, {
+      sandbox,
+      registry,
+      npmVersion,
+      npmMajor,
+      timeoutMs,
+      isBaseline,
+      assertNoHardlinks,
+    });
     this.other = control ? { ...REFLINK, hook: false } : REFLINK;
     this.control = control;
   }
@@ -168,7 +186,9 @@ export class CaseRunner {
       steps.push(result);
       if (isLifecycleCase(testCase)) {
         result.lifecycle = { plain: plain[index].trace, other: reflink[index].trace };
-        const difference = checkLifecycle(testCase.seed, plain[index], reflink[index]);
+        const difference = checkLifecycle(testCase.seed, plain[index], reflink[index], {
+          requireNative: !this.control && !this.isBaseline && FAST_PATHS.includes(taken.status),
+        });
         if (difference) {
           result.differences.push(difference);
           diffKeys.set('lifecycle\0', difference);

@@ -1,7 +1,8 @@
 function hasRootLifecycleScripts(fs, path, cwd, events) {
   let pkg;
   try {
-    pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+    const text = fs.readFileSync(path.join(cwd, 'package.json'), 'utf8');
+    pkg = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch {
     return false;
   }
@@ -265,7 +266,7 @@ function isStoreFile(stat) {
 
 const INTERRUPT_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 
-function armInterruptRollback(rollback, report = () => {}) {
+function armInterruptRollback(rollback, report = () => {}, deferInterrupt = () => false) {
   const listeners = new Map();
   const disarm = () => {
     for (const [signal, listener] of listeners) {
@@ -276,8 +277,11 @@ function armInterruptRollback(rollback, report = () => {}) {
   for (const signal of Object.keys(INTERRUPT_SIGNALS)) {
     const listener = () => {
       disarm();
+      if (deferInterrupt(signal)) {
+        return;
+      }
       debugLog(`interrupted by ${signal}: rolling back the published tree`);
-      report(rollback());
+      report(rollback(signal));
       if (process.listenerCount(signal) === 0) {
         try {
           process.kill(process.pid, signal);

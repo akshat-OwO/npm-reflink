@@ -281,12 +281,20 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
   const env = { ...process.env };
   const captured = createNpmConfig(path, npmDir, env);
   const { config } = captured;
+  try {
+    const which = require(require.resolve('which', { paths: [npmDir] }));
+    const node = await which(process.argv[0]).catch(() => null);
+    if (node && node.toUpperCase() !== process.execPath.toUpperCase()) {
+      config.execPath = node;
+    }
+  } catch {
+  }
   await config.load();
   const scope = config.get('scope');
   if (scope && !/^@/.test(scope)) {
     config.set('scope', `@${scope}`, config.find('scope'));
   }
-  const written = ['npm_config_user_agent', 'NODE_ENV'];
+  const written = ['NODE_ENV', 'npm_config_user_agent'];
   const before = written.map((name) => [name, Object.hasOwn(process.env, name), process.env[name]]);
   let flatConfig;
   try {

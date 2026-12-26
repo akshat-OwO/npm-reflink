@@ -224,6 +224,7 @@ async function main() {
               registry,
               npmVersion: npm.version,
               npmMajor: npm.major,
+              isBaseline: true,
               assertNoHardlinks: Boolean(values['assert-no-hardlinks']),
             });
           }

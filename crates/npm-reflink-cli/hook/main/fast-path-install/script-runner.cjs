@@ -75,8 +75,8 @@ function dieAsTheScriptDid(number) {
   });
 }
 
-function startScriptRunner({ spawn, bin, env, job, handlers }) {
-  incHookCounter('spawn_stage2_scripts');
+function startScriptRunner({ spawn, bin, env, job, handlers, shouldDieOnSignal = () => true }) {
+  incHookCounter('spawn_run_scripts');
   const child = spawn(bin, ['run-scripts'], {
     stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
     env,
@@ -84,23 +84,66 @@ function startScriptRunner({ spawn, bin, env, job, handlers }) {
   const socket = child.stdio[3];
   let heard = false;
   let last = null;
+  let foregroundPid = null;
   let stopForwarding = null;
+  let interruptedSignal = null;
+  const pipedPids = new Set();
   let working = Promise.resolve();
   const answer = () => socket.write('\n');
+  const killPipedGroups = () => {
+    for (const pid of pipedPids) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+      }
+    }
+    pipedPids.clear();
+  };
   const own = {
     running: ({ pid }) => {
+      foregroundPid = pid;
       stopForwarding = forwardSignalsTo(pid);
     },
     exited: () => {
+      foregroundPid = null;
       if (stopForwarding) {
         stopForwarding();
         stopForwarding = null;
       }
+      if (interruptedSignal !== null && !last) {
+        child.kill('SIGKILL');
+      }
     },
-    'ended-by-signal': ({ signal }) => dieAsTheScriptDid(signal).then(answer),
+    'piped-running': ({ pid }) => {
+      pipedPids.add(pid);
+    },
+    'piped-exited': ({ pid }) => {
+      pipedPids.delete(pid);
+    },
+    'ended-by-signal': ({ signal }) => {
+      if (interruptedSignal !== null || !shouldDieOnSignal()) {
+        answer();
+        return null;
+      }
+      return dieAsTheScriptDid(signal).then(answer);
+    },
+  };
+  const deferSignal = (signal) => {
+    if (foregroundPid !== null && SIGNALS_FOR_THE_SCRIPT.includes(signal)) {
+      interruptedSignal = signal;
+      return true;
+    }
+    return false;
   };
   const stop = () => {
-    if (!stopForwarding && !last) {
+    if (!last) {
+      if (foregroundPid !== null) {
+        try {
+          process.kill(foregroundPid, 'SIGKILL');
+        } catch {
+        }
+      }
+      killPipedGroups();
       child.kill('SIGKILL');
     }
   };
@@ -114,35 +157,53 @@ function startScriptRunner({ spawn, bin, env, job, handlers }) {
       const handle = own[message.event] || handlers[message.event];
       return handle(message, answer);
     };
-    let buffered = '';
+    const parts = [];
     socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
-      const lines = (buffered + chunk).split('\n');
-      buffered = lines.pop();
+      if (!chunk.includes('\n')) {
+        parts.push(chunk);
+        return;
+      }
+      const combined = parts.length > 0 ? `${parts.join('')}${chunk}` : chunk;
+      parts.length = 0;
+      const lines = combined.split('\n');
+      const tail = lines.pop();
+      if (tail) {
+        parts.push(tail);
+      }
       for (const line of lines) {
         try {
           const handling = receive(JSON.parse(line));
           if (handling) {
             working = Promise.all([working, handling]);
             working.catch((err) => {
+              killPipedGroups();
               child.kill('SIGKILL');
               reject(err);
             });
           }
         } catch (err) {
+          killPipedGroups();
           child.kill('SIGKILL');
           reject(err);
         }
       }
     });
     socket.on('error', (err) => debugLog(`scripts: runner socket ${err && err.message}`));
-    child.on('error', (err) => resolve({ heard, last: null, reason: err.message }));
+    child.on('error', (err) => {
+      killPipedGroups();
+      resolve({ heard, last: null, reason: err.message, interruptedSignal });
+    });
     child.on('close', (code, signal) => {
       own.exited();
+      if (!last) {
+        killPipedGroups();
+      }
       process.removeListener('exit', stop);
       const reason = `exited with ${signal || code}`;
-      const ended = () => working.then(() => resolve({ heard, last, reason }), reject);
-      if (!last && Object.hasOwn(INTERRUPT_SIGNALS, signal || '')) {
+      const ended = () =>
+        working.then(() => resolve({ heard, last, reason, interruptedSignal }), reject);
+      if (!last && interruptedSignal === null && Object.hasOwn(INTERRUPT_SIGNALS, signal || '')) {
         setTimeout(ended, INTERRUPT_GRACE_MS);
       } else {
         ended();
@@ -151,5 +212,5 @@ function startScriptRunner({ spawn, bin, env, job, handlers }) {
   });
   process.once('exit', stop);
   socket.write(`${JSON.stringify(job)}\n`);
-  return { finished, stop };
+  return { finished, stop, deferSignal };
 }

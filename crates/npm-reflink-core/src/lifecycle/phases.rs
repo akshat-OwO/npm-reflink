@@ -173,6 +173,7 @@ fn run_planned_script<H: LifecycleHost>(
     let project = &runner.job.project;
     let dir = resolve_path(project, &script.cwd_rel);
     let package = ScriptPackage::installed(&dir);
+    crate::fault::point("run-scripts-before-started");
     runner.tell(&LifecycleNotice::Started {
         script: index,
         package: package.name(),
@@ -184,6 +185,7 @@ fn run_planned_script<H: LifecycleHost>(
         event: script.event.name(),
         marks: runner.base.dependency_marks(script, project),
         stdio: runner.dependency_stdio(),
+        capture_output: !script.optional,
     });
     runner.tell(&LifecycleNotice::Finished { script: index })?;
     match ended {

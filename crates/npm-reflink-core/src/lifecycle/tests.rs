@@ -1,4 +1,13 @@
-use std::{ffi::OsString, fs, io, path::Path, sync::Mutex};
+use std::{
+    ffi::OsString,
+    fs, io,
+    os::unix::{
+        ffi::{OsStrExt as _, OsStringExt as _},
+        fs::PermissionsExt as _,
+    },
+    path::Path,
+    sync::Mutex,
+};
 
 use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
@@ -194,7 +203,14 @@ fn builds_are_saved_once_before_the_first_workspace_script() {
     let steps: Vec<_> = host
         .notices()
         .into_iter()
-        .filter(|notice| !matches!(notice, LifecycleNotice::Finished { .. }))
+        .filter(|notice| {
+            !matches!(
+                notice,
+                LifecycleNotice::Finished { .. }
+                    | LifecycleNotice::PipedRunning { .. }
+                    | LifecycleNotice::PipedExited { .. }
+            )
+        })
         .collect();
     let started = |script: usize, package: &str| LifecycleNotice::Started {
         script,
@@ -203,6 +219,7 @@ fn builds_are_saved_once_before_the_first_workspace_script() {
     assert_eq!(
         steps,
         [
+            LifecycleNotice::Ready,
             started(0, "a"),
             LifecycleNotice::SaveBuilds {
                 skip: BTreeSet::from(["late".to_owned()])
@@ -222,7 +239,7 @@ fn no_script_starts_once_npm_is_gone() {
     project.script("a", "install", &log("a"), json!({}));
     project.script("b", "postinstall", &log("b"), json!({}));
     let host = RecordingHost {
-        gone_after: Some(1),
+        gone_after: Some(2),
         ..RecordingHost::default()
     };
     let lost = run(&project.job(json!({})), &host).unwrap_err();
@@ -333,9 +350,10 @@ fn the_search_path_starts_at_the_package_and_keeps_every_spelling() {
         event: "install",
         marks: vec![
             ("npm_package_resolved", None),
-            ("npm_package_dev", Some("1".to_owned())),
+            ("npm_package_dev", Some(OsString::from("1"))),
         ],
         stdio: ScriptStdio::Piped,
+        capture_output: true,
     };
     let path = "/w/node_modules/p/node_modules/.bin:/w/node_modules/node_modules/.bin:\
                 /w/node_modules/.bin:/node_modules/.bin:/npm/node-gyp-bin:/one:/two:/one:/three";
@@ -353,4 +371,175 @@ fn the_search_path_starts_at_the_package_and_keeps_every_spelling() {
             ("npm_config_node_gyp", "/npm/node-gyp.js"),
         ])
     );
+}
+
+#[test]
+fn non_utf8_empty_and_large_environments_reach_the_script() {
+    let raw_val = OsString::from_vec(vec![b'x', 0xff, b'y']);
+    let raw_path = OsString::from_vec(b"/opt/dir\xff:/bin:/usr/bin".to_vec());
+    let raw_node_path = OsString::from_vec(b"/lib/\xfe".to_vec());
+    let mut vars = vec![
+        (OsString::from("RAW_VAR"), raw_val.clone()),
+        (OsString::from("EMPTY_VAR"), OsString::new()),
+        (OsString::from("Path"), raw_path.clone()),
+        (OsString::from("PATH"), OsString::from("/bin:/usr/bin")),
+        (OsString::from("NODE_PATH"), raw_node_path),
+    ];
+    for i in 0..500 {
+        vars.push((
+            OsString::from(format!("BULK_{i:03}")),
+            OsString::from("v".repeat(120)),
+        ));
+    }
+    let base = BaseEnvironment::from_variables(vars);
+    let project = Project::new();
+    let job = project.job(json!({}));
+    let (_dir, package) = manifest(json!({ "name": "envpkg" }));
+    let planned: PlannedScript = serde_json::from_value(json!({
+        "location": "node_modules/envpkg",
+        "cwdRel": "node_modules/envpkg",
+        "event": "install",
+        "nodePath": "node_modules",
+    }))
+    .unwrap();
+    let run = ScriptRun {
+        package: &package,
+        dir: Path::new("/w/node_modules/envpkg"),
+        event: "install",
+        marks: base.dependency_marks(&planned, Path::new("/w")),
+        stdio: ScriptStdio::Piped,
+        capture_output: true,
+    };
+    let built = base.for_script(&job, &run, "true");
+    let find = |name: &str| {
+        built
+            .iter()
+            .find_map(|(k, v)| (k == name).then_some(v.as_bytes()))
+            .unwrap()
+    };
+    assert_eq!(find("RAW_VAR"), raw_val.as_bytes());
+    assert_eq!(find("EMPTY_VAR"), b"");
+    assert!(find("PATH").windows(9).any(|w| w == b"/opt/dir\xff"));
+    assert_eq!(find("PATH"), find("Path"));
+    assert_eq!(find("NODE_PATH"), b"/w/node_modules:/lib/\xfe");
+    assert_eq!(find("BULK_499").len(), 120);
+}
+
+#[test]
+fn manifests_handle_boms_invalid_utf8_and_array_index_keys() {
+    let dir = TempDir::new().unwrap();
+    let mut dep = b"\xef\xbb\xbf{\"name\":\"bom\xff\",\"version\":\"1.0.0\",\"config\":{\"10\":\"ten\",\"2\":\"two\",\"a\":\"alpha\",\"2\":\"two2\"},\"scripts\":{\"install\":\"true\"}}".to_vec();
+    fs::write(dir.path().join("package.json"), &dep).unwrap();
+    let installed = ScriptPackage::installed(dir.path());
+    assert_eq!(installed.name().as_deref(), Some("bom\u{fffd}"));
+    assert_eq!(
+        installed.command("install", dir.path()).as_deref(),
+        Some("true")
+    );
+    let config_keys: Vec<_> = installed
+        .variables()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("npm_package_config_"))
+        .collect();
+    assert_eq!(
+        config_keys,
+        vec![
+            ("npm_package_config_2".to_owned(), "two2".to_owned()),
+            ("npm_package_config_10".to_owned(), "ten".to_owned()),
+            ("npm_package_config_a".to_owned(), "alpha".to_owned()),
+        ]
+    );
+    dep.clear();
+    let root = b"\xef\xbb\xbf{\"name\":\"r\",\"version\":\"1.0.0\",\"bin\":{\"a\":\"./a.js\",\"./0\":\"./z.js\"}}";
+    fs::write(dir.path().join("package.json"), root).unwrap();
+    let proj = ScriptPackage::of_project(dir.path()).unwrap();
+    let bins: Vec<_> = proj
+        .variables()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("npm_package_bin_"))
+        .collect();
+    assert_eq!(
+        bins,
+        vec![
+            ("npm_package_bin_0".to_owned(), "z.js".to_owned()),
+            ("npm_package_bin_a".to_owned(), "a.js".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn piped_output_handles_large_partial_invalid_utf8_and_optional_drain() {
+    let mut project = Project::new();
+    let loud = "node -e \"const s = 'x'.repeat(65536); for (let i = 0; i < 32; i++) process.stdout.write(s);\"";
+    project.script("loud-ok", "install", loud, json!({}));
+    project.script(
+        "loud-opt-fail",
+        "install",
+        &format!("{loud}; exit 2"),
+        json!({ "optional": true }),
+    );
+    let host = RecordingHost::default();
+    run(&project.job(json!({})), &host).unwrap();
+    assert!(host.notices().iter().any(|n| matches!(
+        n,
+        LifecycleNotice::OptionalFailed { script: 1, message } if message == "command failed"
+    )));
+
+    let mut project = Project::new();
+    project.script(
+        "partial",
+        "install",
+        "node -e \"process.stdout.write(Buffer.from([0x61, 0xff, 0x62])); process.stderr.write(Buffer.from([0x63, 0xfe])); process.exit(5);\"",
+        json!({}),
+    );
+    let host = RecordingHost::default();
+    let Err(LifecycleError::Script(failure)) = run(&project.job(json!({})), &host) else {
+        panic!("expected script failure");
+    };
+    assert_eq!(failure.code, Some(5));
+    assert_eq!(failure.stdout.as_deref(), Some("a\u{fffd}b"));
+    assert_eq!(failure.stderr.as_deref(), Some("c\u{fffd}"));
+}
+
+#[test]
+fn a_background_child_holding_stdout_open_finishes_before_the_script_ends() {
+    let mut project = Project::new();
+    project.script(
+        "bg",
+        "install",
+        "(sleep 0.15; printf 'bg') & printf 'fg'; exit 4",
+        json!({}),
+    );
+    let host = RecordingHost::default();
+    let Err(LifecycleError::Script(failure)) = run(&project.job(json!({})), &host) else {
+        panic!("expected script failure");
+    };
+    assert_eq!(failure.code, Some(4));
+    let out = failure.stdout.as_deref().unwrap_or("");
+    assert!(out.contains("fg") && out.contains("bg"), "{out:?}");
+}
+
+#[test]
+fn spawn_errors_distinguish_missing_and_non_executable_shells() {
+    let mut project = Project::new();
+    project.script("a", "install", "true", json!({}));
+    let no_exec = project.dir.path().join("a/not-exec");
+    fs::write(&no_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    let subdir = project.dir.path().join("a/dir-shell");
+    fs::create_dir(&subdir).unwrap();
+    for (shell, expected) in [
+        ("no-such-shell-npm-reflink", libc::ENOENT),
+        ("./no-such-shell", libc::ENOENT),
+        ("./not-exec", libc::EACCES),
+        ("./dir-shell", libc::EACCES),
+    ] {
+        let host = RecordingHost::default();
+        let Err(LifecycleError::Script(failure)) =
+            run(&project.job(json!({ "scriptShell": shell })), &host)
+        else {
+            panic!("{shell}: expected spawn failure");
+        };
+        assert_eq!(failure.spawn_errno, Some(expected), "{shell}");
+    }
 }

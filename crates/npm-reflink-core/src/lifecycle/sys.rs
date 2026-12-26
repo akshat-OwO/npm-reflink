@@ -67,18 +67,43 @@ fn null_terminated(strings: &[CString]) -> Vec<*const libc::c_char> {
         .collect()
 }
 
+pub(super) fn is_executable(path: &Path) -> bool {
+    let Ok(path) = CString::new(OsStr::as_bytes(path.as_os_str())) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string owned for the duration of the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
+
 pub(super) fn command_with_ordered_variables(
     path: &Path,
     arguments: &[&str],
     variables: &[(OsString, OsString)],
+    own_process_group: bool,
 ) -> io::Result<Command> {
     let program = Program::new(path, arguments, variables)?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: `getpid(2)` takes no pointers and always succeeds.
+    let parent_pid = unsafe { libc::getpid() };
     let mut command = Command::new(path);
     // SAFETY: the closure runs in the forked child, where only async-signal-safe calls are allowed.
-    // It calls `execve(2)` with arrays built before the fork, and reads `errno`. It doesn't
-    // allocate or lock.
+    // `setpgid(2)`, `prctl(PR_SET_PDEATHSIG)`, `getppid(2)`, `_exit(2)`, `execve(2)`, and reading
+    // `errno` are all async-signal-safe, and all strings/pointer arrays were built before the fork.
+    // It does not allocate or lock.
     unsafe {
-        command.pre_exec(move || Err(program.replace_this_process()));
+        command.pre_exec(move || {
+            if own_process_group {
+                let _ = libc::setpgid(0, 0);
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(128 + libc::SIGKILL);
+                    }
+                }
+            }
+            Err(program.replace_this_process())
+        });
     }
     Ok(command)
 }

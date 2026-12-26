@@ -11,8 +11,8 @@ async function exitThroughNpm({ getError, outputError }, session, err, buildsPub
   if (npm.loaded) {
     if (err) {
       const errorInfo = getError(err, { npm });
-      Object.assign(err, errorInfo);
       outputError(errorInfo);
+      Object.assign(err, errorInfo);
     }
     npm.finish(err);
   }

@@ -197,7 +197,9 @@ fn store_entry_has_install_script(entry: &StoreEntry) -> Result<bool, FastPathEr
         source,
     };
     let bytes = fs::read(&path).map_err(read_err)?;
-    let pkg: UnpackedScripts = serde_json::from_slice(&bytes)
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let pkg: UnpackedScripts = serde_json::from_str(text)
         .map_err(|err| read_err(io::Error::new(io::ErrorKind::InvalidData, err)))?;
     Ok(unpacked_has_install_script(pkg.scripts.as_ref()))
 }
@@ -274,9 +276,13 @@ pub(crate) fn read_pkg_install_scripts(
     dir: &Path,
     include_prepare: bool,
 ) -> Vec<(LifecycleEvent, String)> {
-    let manifest = fs::read_to_string(dir.join("package.json"))
+    let manifest = fs::read(dir.join("package.json"))
         .ok()
-        .and_then(|raw| Manifest::parse(&raw).ok().map(Manifest::into_owned))
+        .and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            Manifest::parse(text).ok().map(Manifest::into_owned)
+        })
         .unwrap_or_default();
     manifest
         .resolve_install_scripts(dir, include_prepare)

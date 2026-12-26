@@ -26,6 +26,7 @@ pub(super) fn run_dependencies_scripts<H: LifecycleHost>(
             event,
             marks: Vec::new(),
             stdio: runner.dependency_stdio(),
+            capture_output: true,
         })?;
     }
     Ok(())
@@ -43,6 +44,7 @@ pub(super) fn run_root_scripts<H: LifecycleHost>(
             event,
             marks: Vec::new(),
             stdio: ScriptStdio::Inherited,
+            capture_output: true,
         })?;
     }
     Ok(())

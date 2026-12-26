@@ -1,4 +1,6 @@
-use std::os::unix::process::ExitStatusExt as _;
+mod signals;
+
+use std::os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _};
 
 use serde_json::{Value, json};
 
@@ -49,7 +51,11 @@ impl Lab {
         let mut locked = Vec::new();
         for (manifest, optional) in packages {
             let name = manifest["name"].as_str().unwrap();
-            let text = manifest.to_string();
+            let text = if *optional {
+                format!("\u{feff}{manifest}")
+            } else {
+                manifest.to_string()
+            };
             let (tgz, integrity) = build_tgz(&[
                 ("package.json", text.as_bytes(), 0o644),
                 ("see.js", SEE_JS.as_bytes(), 0o644),
@@ -201,6 +207,8 @@ impl Lab {
         let hooked = self.install(self.hooked(), args, env);
         let debug = &hooked.debug;
         assert!(debug.contains("scripts run natively"), "{debug}");
+        assert!(!debug.contains("npm load:"), "{debug}");
+        assert!(!debug.contains("scripts: npm runs them"), "{debug}");
         assert_same_scripts(&hooked.seen, &vanilla.seen);
         assert_eq!(hooked.stdout, vanilla.stdout, "{args:?}: {debug}");
         assert_eq!(hooked.stderr, vanilla.stderr, "{args:?}: {debug}");
@@ -222,13 +230,16 @@ fn name_of(manifest: &Value) -> String {
 }
 
 fn by_script(mut seen: Value) -> (String, Value) {
-    let env: serde_json::Map<String, Value> = seen["env"]
+    let entries: Vec<(String, Value)> = seen["env"]
         .as_array()
         .unwrap()
         .iter()
         .map(|entry| (entry[0].as_str().unwrap().to_owned(), entry[1].clone()))
         .filter(|(name, _)| name != "NODE_OPTIONS" && !name.starts_with("NPM_REFLINK"))
         .collect();
+    let order: Vec<Value> = entries.iter().map(|(k, _)| json!(k)).collect();
+    let env: serde_json::Map<String, Value> = entries.into_iter().collect();
+    seen["envOrder"] = Value::Array(order);
     seen["env"] = env.into();
     let script = format!("{} {}", seen["cwd"], seen["event"]);
     (script, seen)
@@ -269,9 +280,10 @@ fn native_scripts_see_what_npm_gives_them() {
     if skip("native_scripts_see_what_npm_gives_them") {
         return;
     }
+    let check_fd3 = "( : <&3 ) 2>/dev/null && { echo fd3-leaked >&2; exit 9; }; node see.js";
     let mut rich = package(
         "rich",
-        json!({ "preinstall": "node see.js", "install": "node see.js", "postinstall": "node see.js" }),
+        json!({ "preinstall": check_fd3, "install": "node see.js", "postinstall": "node see.js" }),
     );
     rich["engines"] = json!({ "node": ">=1", "npm": "*" });
     rich["bin"] = json!({ "zeta": "see.js", "alpha": "see.js" });
@@ -298,12 +310,26 @@ fn native_scripts_see_what_npm_gives_them() {
     );
     let quiet: [(&str, &str); 1] = [("npm_config_loglevel", "silent")];
     let paths: [(&str, &str); 2] = [("Path", "/opt/other:/usr/bin"), ("NODE_PATH", "/opt/lib")];
-    let ended = lab.assert_native_parity(&[], &[]);
+    let ended = lab.assert_native_parity(&[], &[("NPM_REFLINK_COUNTERS", "1")]);
     assert_eq!(ended.seen.len(), 9, "{}", ended.debug);
+    assert!(
+        ended.debug.contains("\"spawn_run_scripts\":1"),
+        "{}",
+        ended.debug
+    );
+    assert!(
+        ended.debug.contains("\"lifecycle_scripts_ran\":9"),
+        "{}",
+        ended.debug
+    );
     lab.assert_native_parity(&["--foreground-scripts"], &[]);
     lab.assert_native_parity(&["--foreground-scripts"], &quiet);
     lab.assert_native_parity(&["--foreground-scripts", "--loglevel=warn"], &paths);
     lab.assert_native_parity(&[], &[("npm_config_script_shell", "/bin/bash")]);
+    lab.assert_native_parity(
+        &["--omit=dev"],
+        &[("npm_config_node_gyp", "/custom/node-gyp.js")],
+    );
 }
 
 #[test]
@@ -322,9 +348,7 @@ fn native_script_failures_end_the_install_as_npm_does() {
         let ended = lab.assert_native_parity(&[], &[]);
         assert_ne!(ended.code, Some(0));
         assert!(ended.seen.is_empty());
-        if script == fails {
-            lab.assert_native_parity(&["--foreground-scripts"], &[]);
-        }
+        lab.assert_native_parity(&["--foreground-scripts"], &[]);
 
         let lab = Lab::new(
             &[
@@ -355,10 +379,38 @@ fn native_script_failures_end_the_install_as_npm_does() {
         )],
         json!({}),
     );
+    let no_exec = lab.scratch.path().join("no-exec-shell");
+    fs::write(&no_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    let no_exec_str = no_exec.to_str().unwrap();
     for shell in ["no-such-shell", "./no-such-shell"] {
         let ended = lab.assert_native_parity(&[], &[("npm_config_script_shell", shell)]);
         assert_ne!(ended.code, Some(0));
     }
+    let vanilla = lab.install(
+        lab.vanilla(),
+        &[],
+        &[("npm_config_script_shell", no_exec_str)],
+    );
+    let hooked = lab.install(
+        lab.hooked(),
+        &[],
+        &[("npm_config_script_shell", no_exec_str)],
+    );
+    assert!(
+        hooked.debug.contains("scripts run natively"),
+        "{}",
+        hooked.debug
+    );
+    assert!(!hooked.debug.contains("npm load:"), "{}", hooked.debug);
+    assert_eq!((hooked.code, hooked.signal), (vanilla.code, vanilla.signal));
+    let drop_stack = |text: &str| {
+        text.lines()
+            .filter(|line| !line.starts_with("npm error     at "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(drop_stack(&hooked.stderr), drop_stack(&vanilla.stderr));
 }
 
 #[test]
@@ -551,8 +603,8 @@ fn no_script_starts_after_a_signal_ended_npm() {
     if skip("no_script_starts_after_a_signal_ended_npm") {
         return;
     }
-    let waits = "touch \"$GATE/started\"; while [ ! -e \"$GATE/release\" ]; do sleep 0.05; done; \
-                 touch \"$GATE/ended\"";
+    let waits = "echo $$ > \"$GATE/pid\"; touch \"$GATE/started\"; \
+                 while [ ! -e \"$GATE/release\" ]; do sleep 0.05; done; touch \"$GATE/ended\"";
     let scripts = json!({ "install": waits, "postinstall": "touch \"$GATE/late\"" });
     let lab = Lab::new(&[(package("slow", scripts), false)], json!({}));
     let gate = TempDir::new().unwrap();
@@ -567,8 +619,13 @@ fn no_script_starts_after_a_signal_ended_npm() {
         !lab.project.path().join("node_modules/slow").exists(),
         "{debug}"
     );
+    let pid = fs::read_to_string(gate.path().join("pid"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    signals::wait_until_dead(&pid);
     fs::write(gate.path().join("release"), "").unwrap();
-    wait_for(&gate.path().join("ended"));
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!gate.path().join("ended").exists(), "{debug}");
     assert!(!gate.path().join("late").exists(), "{debug}");
 }

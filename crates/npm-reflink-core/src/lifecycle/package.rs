@@ -22,10 +22,7 @@ pub(super) struct ScriptPackage {
 
 impl ScriptPackage {
     pub(super) fn installed(dir: &Path) -> Self {
-        let fields: Fields = fs::read(dir.join("package.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_str(&String::from_utf8_lossy(&bytes)).ok())
-            .unwrap_or_default();
+        let fields: Fields = read_project_manifest(&dir.join("package.json")).unwrap_or_default();
         let id = match fields.truthy("_id") {
             Some(id) => id.text(),
             None => id_of(&fields),
@@ -164,6 +161,7 @@ fn normalized_bin(fields: &Fields) -> Option<Field> {
             bins.set(&kept, Field::Plain(Value::String(target)));
         }
     }
+    bins.put_array_indexes_first();
     (!bins.is_empty()).then_some(Field::Object(bins))
 }
 

@@ -109,7 +109,7 @@ export class GeneratedSandbox extends Sandbox {
 
 // A disabled script on both sides must never make a project pass. npm versions disagree
 // about when root preinstall runs, so only npm supplies the reference order.
-export function checkLifecycle(seed, plain, other) {
+export function checkLifecycle(seed, plain, other, { requireNative = false } = {}) {
   const required = seed === 'scripts-required';
   const expected = required ? ['required:install'] : [
     'builder:preinstall', 'builder:install', 'builder:postinstall', 'optional:install',
@@ -121,6 +121,17 @@ export function checkLifecycle(seed, plain, other) {
   if (plain.exit !== (required ? 17 : 0) || !isDeepStrictEqual([...events].sort(), expected.sort())
       || (!required && (!foreground || keptOptional))) {
     throw new Error(`${seed}: incomplete plain npm lifecycle, exit ${plain.exit}, events ${events.join(', ')}\n${plain.stderr}`);
+  }
+  if (requireNative && process.platform !== 'win32') {
+    const stderr = other.stderr ?? '';
+    const ranNatively = stderr.includes('scripts run natively');
+    const fellBack = stderr.includes('npm load:') || stderr.includes('scripts: npm runs them');
+    if (!ranNatively || fellBack) {
+      return {
+        kind: 'lifecycle',
+        text: `${seed}: expected native script runner, fell back to npm`,
+      };
+    }
   }
   for (let i = 0; i < Math.max(plain.trace.length, other.trace.length); i += 1) {
     const a = plain.trace[i];

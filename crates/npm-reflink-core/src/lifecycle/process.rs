@@ -4,10 +4,7 @@ use std::{
     io::{self, Read as _},
     os::{
         fd::OwnedFd,
-        unix::{
-            ffi::OsStrExt as _, fs::PermissionsExt as _, net::UnixStream,
-            process::ExitStatusExt as _,
-        },
+        unix::{ffi::OsStrExt as _, net::UnixStream, process::ExitStatusExt as _},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -17,7 +14,10 @@ use std::{
 
 use thiserror::Error;
 
-use super::{ScriptStdio, sys::command_with_ordered_variables};
+use super::{
+    ScriptStdio,
+    sys::{command_with_ordered_variables, is_executable},
+};
 
 const DEFAULT_SEARCH_PATH: &str = "/bin:/usr/bin";
 
@@ -29,10 +29,12 @@ pub(super) struct ShellCommand<'a> {
     pub(super) dir: &'a Path,
     pub(super) env: &'a [(OsString, OsString)],
     pub(super) stdio: ScriptStdio,
+    pub(super) capture_output: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Ended {
+    pub(super) pid: u32,
     pub(super) code: Option<i32>,
     pub(super) signal: Option<i32>,
     pub(super) stdout: Option<String>,
@@ -54,28 +56,47 @@ pub(super) fn run_shell(
 ) -> Result<Ended, ShellError> {
     let program = find_program(shell).map_err(ShellError::Spawn)?;
     let arguments = [shell.shell, "-c", shell.script];
-    let mut command = command_with_ordered_variables(&program, &arguments, shell.env)
-        .map_err(ShellError::Spawn)?;
+    let own_process_group = shell.stdio == ScriptStdio::Piped;
+    let mut command =
+        command_with_ordered_variables(&program, &arguments, shell.env, own_process_group)
+            .map_err(ShellError::Spawn)?;
     command.current_dir(shell.dir);
     match shell.stdio {
         ScriptStdio::Inherited => {
             let mut child = command.spawn().map_err(ShellError::Spawn)?;
-            let reported = on_started(child.id());
+            let pid = child.id();
+            crate::fault::point("run-scripts-after-spawn");
+            let reported = on_started(pid);
             let status = child.wait().map_err(ShellError::Spawn)?;
             reported.map_err(ShellError::Host)?;
             Ok(Ended {
+                pid,
                 code: status.code(),
                 signal: status.signal(),
                 stdout: None,
                 stderr: None,
             })
         }
-        ScriptStdio::Piped => run_piped(command).map_err(ShellError::Spawn),
+        ScriptStdio::Piped => run_piped(command, shell.capture_output, on_started),
     }
 }
 
-fn run_piped(mut command: Command) -> io::Result<Ended> {
-    let (mut stdout, mut stderr, mut child) = {
+fn drain_stream(stream: &mut UnixStream, capture: bool) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    if capture {
+        stream.read_to_end(&mut out)?;
+    } else {
+        io::copy(stream, &mut io::sink())?;
+    }
+    Ok(out)
+}
+
+fn run_piped(
+    mut command: Command,
+    capture_output: bool,
+    on_started: impl FnOnce(u32) -> io::Result<()>,
+) -> Result<Ended, ShellError> {
+    let (mut stdout, mut stderr, mut child) = (|| -> io::Result<_> {
         let _alone = (!cfg!(target_os = "linux")).then(|| {
             SOCKETS_BEFORE_SPAWN
                 .lock()
@@ -90,32 +111,45 @@ fn run_piped(mut command: Command) -> io::Result<Ended> {
             .stderr(Stdio::from(OwnedFd::from(script_stderr)));
         let child = command.spawn()?;
         drop(command);
-        (stdout, stderr, child)
-    };
-    let mut out = Vec::new();
-    let mut err = Vec::new();
+        Ok((stdout, stderr, child))
+    })()
+    .map_err(ShellError::Spawn)?;
+    let pid = child.id();
+    crate::fault::point("run-scripts-after-spawn");
+    let reported = on_started(pid);
     let (read_out, read_err) = thread::scope(|scope| {
-        let errors = scope.spawn(|| stderr.read_to_end(&mut err));
-        let read_out = stdout.read_to_end(&mut out);
+        let errors = scope.spawn(|| drain_stream(&mut stderr, capture_output));
+        let read_out = drain_stream(&mut stdout, capture_output);
         let read_err = errors
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the stderr reader stopped")));
         (read_out, read_err)
     });
-    let status = child.wait()?;
-    read_out?;
-    read_err?;
+    let status = child.wait().map_err(ShellError::Spawn)?;
+    reported.map_err(ShellError::Host)?;
+    let out = read_out.map_err(ShellError::Spawn)?;
+    let err = read_err.map_err(ShellError::Spawn)?;
+    let failed = status.code() != Some(0);
+    let decode = |bytes: Vec<u8>| {
+        (failed && capture_output).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    };
     Ok(Ended {
+        pid,
         code: status.code(),
         signal: status.signal(),
-        stdout: Some(String::from_utf8_lossy(&out).into_owned()),
-        stderr: Some(String::from_utf8_lossy(&err).into_owned()),
+        stdout: decode(out),
+        stderr: decode(err),
     })
 }
 
 fn find_program(shell: &ShellCommand<'_>) -> io::Result<PathBuf> {
+    let base = if shell.dir.is_absolute() {
+        shell.dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(shell.dir)
+    };
     if shell.shell.contains('/') {
-        return Ok(shell.dir.join(shell.shell));
+        return Ok(base.join(shell.shell));
     }
     let search_path = shell
         .env
@@ -124,11 +158,11 @@ fn find_program(shell: &ShellCommand<'_>) -> io::Result<PathBuf> {
         .unwrap_or(OsStr::new(DEFAULT_SEARCH_PATH));
     let mut denied = false;
     for folder in search_path.as_bytes().split(|byte| *byte == b':') {
-        let candidate = shell.dir.join(OsStr::from_bytes(folder)).join(shell.shell);
+        let candidate = base.join(OsStr::from_bytes(folder)).join(shell.shell);
         let Ok(meta) = fs::metadata(&candidate) else {
             continue;
         };
-        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+        if meta.is_file() && is_executable(&candidate) {
             return Ok(candidate);
         }
         denied = true;

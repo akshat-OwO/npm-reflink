@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt as _, OsStringExt as _},
     path::Path,
 };
 
@@ -11,7 +12,7 @@ const UNKNOWN: &str = "null";
 
 pub(super) struct BaseEnvironment {
     variables: Vec<(OsString, OsString)>,
-    search_path: String,
+    search_path: OsString,
 }
 
 impl BaseEnvironment {
@@ -20,23 +21,30 @@ impl BaseEnvironment {
     }
 
     pub(super) fn from_variables(variables: Vec<(OsString, OsString)>) -> Self {
-        let mut folders: Vec<String> = Vec::new();
+        let mut folders: Vec<Vec<u8>> = Vec::new();
         for (name, value) in &variables {
             if !is_search_path(name) || value.is_empty() {
                 continue;
             }
-            let earlier: BTreeSet<String> = folders.iter().cloned().collect();
+            let earlier: BTreeSet<Vec<u8>> = folders.iter().cloned().collect();
             folders.extend(
                 value
-                    .to_string_lossy()
-                    .split(':')
+                    .as_bytes()
+                    .split(|byte| *byte == b':')
                     .filter(|folder| !earlier.contains(*folder))
-                    .map(str::to_owned),
+                    .map(<[u8]>::to_vec),
             );
+        }
+        let mut search_path = Vec::new();
+        for (index, folder) in folders.iter().enumerate() {
+            if index > 0 {
+                search_path.push(b':');
+            }
+            search_path.extend_from_slice(folder);
         }
         Self {
             variables,
-            search_path: folders.join(":"),
+            search_path: OsString::from_vec(search_path),
         }
     }
 
@@ -54,7 +62,7 @@ impl BaseEnvironment {
             };
         for (name, value) in &run.marks {
             if let Some(value) = value {
-                set(name, OsStr::new(value));
+                set(name, value.as_os_str());
             }
         }
         for (name, value) in run.package.variables() {
@@ -83,9 +91,10 @@ impl BaseEnvironment {
         &self,
         script: &PlannedScript,
         project: &Path,
-    ) -> Vec<(&'static str, Option<String>)> {
-        let flag = |set: bool| Some(if set { "1" } else { "" }.to_owned());
-        let recorded = |value: &Option<String>| value.clone().or_else(|| Some(UNKNOWN.to_owned()));
+    ) -> Vec<(&'static str, Option<OsString>)> {
+        let flag = |set: bool| Some(OsString::from(if set { "1" } else { "" }));
+        let recorded =
+            |value: &Option<String>| Some(OsString::from(value.as_deref().unwrap_or(UNKNOWN)));
         let dev_optional = script.dev_optional && !script.dev && !script.optional;
         let resolved = if script.resolved_unset {
             None
@@ -96,31 +105,24 @@ impl BaseEnvironment {
         let mut marks = vec![
             ("npm_package_resolved", resolved),
             ("npm_package_integrity", recorded(&script.integrity)),
-            (
-                "npm_package_json",
-                Some(manifest.to_string_lossy().into_owned()),
-            ),
+            ("npm_package_json", Some(manifest.into_os_string())),
             ("npm_package_optional", flag(script.optional)),
             ("npm_package_dev", flag(script.dev)),
             ("npm_package_peer", flag(script.peer)),
             ("npm_package_dev_optional", flag(dev_optional)),
         ];
         if let Some(node_path) = script.node_path.as_deref().filter(|path| !path.is_empty()) {
-            let own = resolve_path(project, node_path)
-                .to_string_lossy()
-                .into_owned();
+            let mut value = resolve_path(project, node_path).into_os_string();
             let inherited = self
                 .variables
                 .iter()
                 .find_map(|(name, path)| (name == "NODE_PATH").then_some(path))
                 .filter(|path| !path.is_empty());
-            marks.push((
-                "NODE_PATH",
-                Some(match inherited {
-                    Some(path) => format!("{own}:{}", path.to_string_lossy()),
-                    None => own,
-                }),
-            ));
+            if let Some(path) = inherited {
+                value.push(":");
+                value.push(path);
+            }
+            marks.push(("NODE_PATH", Some(value)));
         }
         marks
     }
