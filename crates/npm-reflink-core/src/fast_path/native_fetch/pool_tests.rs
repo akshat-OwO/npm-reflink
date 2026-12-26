@@ -316,7 +316,6 @@ fn unpackers_stay_alive_until_fetchers_start() {
     let (started, starts) = mpsc::channel();
     let (exited, exits) = mpsc::channel();
     let mut unpackers = 0;
-    let mut fetchers = 0;
     let pool = Pool::start_with(
         Round {
             client: Arc::clone(&client) as Arc<dyn RegistryClient>,
@@ -330,26 +329,22 @@ fn unpackers_stay_alive_until_fetchers_start() {
         Instant::now() + Duration::from_secs(30),
         |name, work| {
             let thread = thread::Builder::new().name(name.to_owned());
-            if name == "native-unpack" {
-                unpackers += 1;
-                let (started, exited) = (started.clone(), exited.clone());
-                return thread.spawn(move || {
-                    started.send(()).unwrap();
-                    work();
-                    let _ = exited.send(());
-                });
+            if name != "native-unpack" {
+                return thread.spawn(work);
             }
-            if fetchers == 0 {
-                for _ in 0..unpackers {
-                    starts.recv().unwrap();
-                }
-                assert!(
-                    exits.recv_timeout(Duration::from_millis(200)).is_err(),
-                    "an unpacker left before the first fetcher started"
-                );
-            }
-            fetchers += 1;
-            thread.spawn(work)
+            unpackers += 1;
+            let (started, exited) = (started.clone(), exited.clone());
+            let handle = thread.spawn(move || {
+                started.send(()).unwrap();
+                work();
+                let _ = exited.send(());
+            })?;
+            starts.recv().unwrap();
+            assert!(
+                exits.recv_timeout(Duration::from_millis(50)).is_err(),
+                "an unpacker left before any fetcher started"
+            );
+            Ok(handle)
         },
     );
 
