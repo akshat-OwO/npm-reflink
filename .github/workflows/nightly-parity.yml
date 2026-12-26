@@ -118,6 +118,9 @@ jobs:
           SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
         run: |
           set -euo pipefail
+          # Some pinned tarballs resolve to unreachable networks. Fail unanswered TCP
+          # handshakes sooner on this disposable runner, leaving connected downloads alone.
+          sudo sysctl -w net.ipv4.tcp_syn_retries=3
           chmod +x "$RUNNER_TEMP/bin/npm-reflink"
           df -hT "$RUNNER_TEMP"
           node scripts/nightly-parity/run.mjs --bin "$RUNNER_TEMP/bin/npm-reflink" \
