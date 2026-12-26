@@ -109,3 +109,17 @@ fn a_publish_time_npm_cannot_read_is_left_to_npm() {
         assert_eq!(cache.resolve(&root, None).is_ok(), is_readable, "{time}");
     }
 }
+
+#[test]
+fn a_tag_beside_a_range_is_ignored_as_npm_does() {
+    let cache = NpmCache::holding(&json!({
+        "plugin": { "1.0.0": { "peerDependencies": { "lib": ">=3.0.0 || insiders" } } },
+        "lib": { "2.0.0": {}, "3.1.0": {}, "4.0.0": {} },
+    }));
+    for (lib, installed) in [("^3.0.0", Some("3.1.0")), ("2.0.0", None)] {
+        let root = json!({ "dependencies": { "plugin": "*", "lib": lib } });
+        let resolved = cache.resolve(&root, None).ok();
+        let version = resolved.map(|text| packages_of(&text)["node_modules/lib"]["version"].take());
+        assert_eq!(version, installed.map(Value::from), "{lib}");
+    }
+}

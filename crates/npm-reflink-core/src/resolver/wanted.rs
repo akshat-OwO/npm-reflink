@@ -1,7 +1,10 @@
 use std::cmp::Ordering;
 
 use super::package::is_plain_name;
-use crate::npm_semver::{Range, Version};
+use crate::{
+    npm_semver::{Range, Version},
+    overrides::parse_loose_range,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Wanted {
@@ -59,7 +62,7 @@ impl Wanted {
         if let Some(version) = Version::parse(spec) {
             return Some(Self::Version(version));
         }
-        if let Some(range) = Range::parse(spec) {
+        if let Some(range) = Range::parse(spec).or_else(|| parse_loose_range(spec)) {
             return Some(Self::Range {
                 range,
                 names_prerelease: spec.contains('-'),

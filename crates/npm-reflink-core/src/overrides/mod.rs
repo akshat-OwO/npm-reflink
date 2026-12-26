@@ -22,8 +22,8 @@ use npm10::{
     npm10_toggle_ends_applied,
 };
 use override_tree::{Context, OverrideTree, ROOT, SetId};
-pub(crate) use spec::registry_spec_valid;
 use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, resolve_reference};
+pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverrideConflictMode {

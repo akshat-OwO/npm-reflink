@@ -1,7 +1,7 @@
 // Projects the In-Process Resolver is made for: no bundles, overrides or workspaces of the project. Most projects of
 // generate.mjs have one of these, so few of their installs reach the resolver. Many have dense peer graphs, with
 // peers that conflict, optional peers and several versions of the same package. Some have aliases, upper-case
-// names and packages that were published with a `workspaces` field.
+// names, packages that were published with a `workspaces` field and peer ranges that also name a tag.
 //
 // The first `npm install` fills the npm cache. The later ones find `package-lock.json` missing or out of
 // date while every packument is still fresh.
@@ -56,6 +56,15 @@ function addAliases(random, packages) {
         delete manifest[section][name];
         manifest[section][alias] = random.chance(10) ? `npm:${name}` : `npm:${name}@${range}`;
       }
+    }
+  }
+}
+
+/** Ranges like `>=3.0.0 || insiders`, of which npm ignores the tag. */
+function addTagsToRanges(random, packages) {
+  for (const { peerDependencies = {} } of Object.values(packages).flatMap((versions) => Object.values(versions))) {
+    for (const [name, range] of Object.entries(peerDependencies)) {
+      if (/^\W*\d/.test(range) && random.chance(25)) peerDependencies[name] = `${range} || insiders`;
     }
   }
 }
@@ -152,6 +161,8 @@ export function resolverCase(seed) {
   const names = new Random(`${seed}:names`);
   if (names.chance(40)) addAliases(names, packages);
   if (names.chance(40)) addPublishedWorkspaces(names, packages);
+  const tags = new Random(`${seed}:tags`);
+  if (tags.chance(25)) addTagsToRanges(tags, packages);
   const install = (edits) => {
     const omit = random.weighted([[75, []], [15, ['--omit=dev']], [10, ['--omit=optional']]]);
     return { edits, run: ['install', ...omit] };

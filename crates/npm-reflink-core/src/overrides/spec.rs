@@ -19,20 +19,21 @@ pub(crate) fn registry_spec_valid(
     dep_valid(loc, entry, &parsed).ok()
 }
 
+pub(crate) fn parse_loose_range(spec: &str) -> Option<Range> {
+    let kept = without_loosely_dropped_alternatives(spec);
+    let plain = without_leading_zeros(kept.as_deref().unwrap_or(spec));
+    Range::parse(&plain.or(kept)?)
+}
+
 fn parse_loose_dep_spec(raw: &str) -> Option<DepSpec> {
-    let loose_range = |spec: &str| {
-        let kept = without_loosely_dropped_alternatives(spec);
-        let plain = without_leading_zeros(kept.as_deref().unwrap_or(spec));
-        Range::parse(&plain.or(kept)?)
-    };
     if let Some(prefix) = raw.get(..4).filter(|p| p.eq_ignore_ascii_case("npm:")) {
         let (name, spec) = split_name_spec(&raw[prefix.len()..])?;
         return Some(DepSpec::Alias {
             name: name.to_owned(),
-            range: Some(loose_range(spec)?),
+            range: Some(parse_loose_range(spec)?),
         });
     }
-    loose_range(raw).map(DepSpec::Range)
+    parse_loose_range(raw).map(DepSpec::Range)
 }
 
 fn without_loosely_dropped_alternatives(raw: &str) -> Option<String> {
