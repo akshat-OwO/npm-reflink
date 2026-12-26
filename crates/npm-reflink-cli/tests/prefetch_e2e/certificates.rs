@@ -139,6 +139,13 @@ fn binary_without_extra_roots(f: &Fixture) -> PathBuf {
     script
 }
 
+fn node_was_built_with_only_its_own_roots() -> bool {
+    let defines = "process.config.target_defaults.defines.join(' ')";
+    let out = Command::new("node").args(["-p", defines]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    !String::from_utf8_lossy(&out.stdout).contains("NODE_OPENSSL_CERT_STORE")
+}
+
 #[test]
 fn a_certificate_node_rejects_ends_as_in_npm() {
     if !assert_npm_available() {
@@ -155,7 +162,7 @@ fn a_certificate_node_rejects_ends_as_in_npm() {
     expired.not_after = date_time_ymd(2021, 1, 1);
     let good = leaf("127.0.0.1");
     let elsewhere = leaf("elsewhere.test");
-    let at_once = Some("untrusted certificate");
+    let at_once = node_was_built_with_only_its_own_roots().then_some("untrusted certificate");
     let f = Fixture::new(vec![Pkg::plain("alpha-pkg")], &[]);
     let without_extra_roots = binary_without_extra_roots(&f);
     for (case, served, node_trusts_root, code, reason) in [
