@@ -11,6 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CaseRunner, sharedNodeModulesFiles } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
+import { CI_PATHS, pathDifferences } from './paths.mjs';
 import { failsLike, matchesShrinkKinds, parseShrinkKinds, shrink, signatureOf } from './shrink.mjs';
 import { failures, renderSummary, replay } from './summary.mjs';
 import {
@@ -711,4 +712,44 @@ test('differential shrinking preserves new regressions and rejects candidates th
     }),
     true,
   );
+});
+
+test('a lost Fast-Path fails even when fallback installs exactly what npm did', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-paths-'));
+  for (const name of ['head', 'base']) fs.mkdirSync(path.join(root, name));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const testCase = minimalCase([{ edits: [], run: ['ci'] }, { edits: [], run: ['install'] }]);
+  const runner = (which, second) => runnerFor(path.join(root, which), async ({ hook }, cwd, { log }) => {
+    const status = log.startsWith('2.') ? second : 'done';
+    return makeRun({ stderr: hook ? `[npm-reflink] fast-path status=${status} reason="planted"\n` : '' });
+  });
+  const headRunner = runner('head', 'fallback');
+  const headResult = await headRunner.run(testCase);
+  assert.equal(headResult.status, 'identical', 'no baseline or pinned sequence');
+  for (const [status, lost] of [['done', true], ['noop', true], ['fallback', false]]) {
+    const baselineRunner = runner('base', status);
+    const triage = await triageCase({ testCase, headResult, headRunner, baselineRunner });
+    assert.equal(triage.verdict, lost ? 'new-regression' : 'identical', status);
+    assert.equal(exitCodeFor([{ ...headResult, triage }], { differential: true }), Number(lost), status);
+    if (lost) {
+      assert.equal(triage.paths[0].text, `seed test-seed, step 2: expected ${status}, actual fallback, reason: planted`);
+    }
+  }
+});
+
+test('CI checks every path, including missing steps and changes between Fast-Paths', () => {
+  const seed = 'g-58';
+  const expected = CI_PATHS.get(seed);
+  const steps = expected.map((status) => ({ path: { status } }));
+  assert.deepEqual(pathDifferences({ seed, steps }, expected), []);
+  steps[0].path = { status: 'fallback', reason: 'planted' };
+  steps[1].path.status = 'done';
+  steps.pop();
+  const diffs = pathDifferences({ seed, steps }, expected);
+  assert.deepEqual(diffs.map(({ step }) => step), [1, 2, 4]);
+  assert.match(diffs[0].text, /seed g-58, step 1: expected done, actual fallback, reason: planted/);
+  assert.match(diffs[2].text, /actual missing/);
+  const stopped = { seed, status: 'different', steps: steps.slice(0, 1) };
+  assert.equal(pathDifferences(stopped, expected).length, 1, 'a real difference stops comparison');
+  assert.deepEqual(pathDifferences({ seed, steps: [steps[1]] }, ['noop'], { baseline: true }), []);
 });

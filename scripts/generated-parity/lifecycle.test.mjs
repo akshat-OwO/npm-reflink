@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { Sandbox } from '../nightly-parity/sandbox.mjs';
+import { checkLifecycle, GeneratedSandbox, isLifecycleCase, lifecycleCase } from './lifecycle.mjs';
+
+test('only an intact generated project can enable its scripts', () => {
+  const original = lifecycleCase('scripts-foreground');
+  assert.ok(isLifecycleCase(JSON.parse(JSON.stringify(original))));
+  for (const [label, change] of [
+    ['root', (c) => { c.files['package.json'].scripts.prepare = 'exit 1'; }],
+    ['dependency', (c) => { c.packages.builder['1.0.0'].scripts.install = 'exit 1'; }],
+    ['extra package', (c) => { c.packages.another = { '1.0.0': {} }; }],
+    ['shell override', (c) => { c.steps[0].run.push('--script-shell=sh'); }],
+    ['edits', (c) => { c.steps[0].edits.push({ remove: 'package.json' }); }],
+  ]) {
+    const changed = structuredClone(original);
+    change(changed);
+    assert.equal(isLifecycleCase(changed), false, label);
+  }
+});
+
+test('the generated shell refuses other commands and packages, and nightly never selects it', (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-scripts-'));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+  const options = { workDir, bin: process.execPath };
+  const side = { dir: 'npm', lifecycle: true };
+  const nightly = new Sandbox(options);
+  const generated = new GeneratedSandbox(options);
+  for (const [sandbox, lifecycle] of [[nightly, true], [generated, false]]) {
+    const env = sandbox.npmEnv({ ...side, lifecycle });
+    assert.equal(env.npm_config_ignore_scripts, 'true');
+    assert.equal(env.npm_config_script_shell, sandbox.noShell);
+  }
+  const env = generated.npmEnv(side);
+  const run = (cwd, command) => spawnSync(env.npm_config_script_shell, ['-c', command], { cwd, env }).status;
+  const other = path.join(generated.checkout, 'node_modules', 'other');
+  fs.mkdirSync(other, { recursive: true });
+  const command = lifecycleCase('scripts-foreground').files['package.json'].scripts.install;
+  assert.equal(run(generated.checkout, command), 0);
+  assert.equal(run(generated.checkout, command + '; exit 0'), 125);
+  assert.equal(run(other, command), 125);
+});
+
+test('lifecycle checks reject empty controls and identify changes inside a script', () => {
+  const seed = 'scripts-required';
+  const trace = [{ event: 'required:install', cwd: 'required', args: ['two words', '17'], env: { PATH: 'bin' } }];
+  const plain = { exit: 17, stdout: '', trace };
+  assert.throws(() => checkLifecycle(seed, { ...plain, trace: [] }, plain), /incomplete plain npm lifecycle/);
+  assert.equal(checkLifecycle(seed, plain, structuredClone(plain)), undefined);
+  const hooked = structuredClone(plain);
+  hooked.hookEnv = { NPM_REFLINK_ACTIVE_DIRS: 'project' };
+  assert.match(checkLifecycle(seed, plain, hooked).text, /NPM_REFLINK_ACTIVE_DIRS/);
+  Object.assign(hooked.trace[0].env, hooked.hookEnv);
+  assert.equal(checkLifecycle(seed, plain, hooked), undefined);
+  for (const [field, changed] of [
+    ['cwd', { cwd: 'elsewhere' }],
+    ['args', { args: ['two', 'words', '17'] }],
+    ['PATH', { env: {} }],
+    ['event 1', { event: 'required:postinstall' }],
+  ]) {
+    const diff = checkLifecycle(seed, plain, { trace: [{ ...trace[0], ...changed }] });
+    assert.ok(diff.text.includes(field), field);
+  }
+});

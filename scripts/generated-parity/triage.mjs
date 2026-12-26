@@ -9,7 +9,8 @@
 import { compareRuns, inconclusive } from '../nightly-parity/compare.mjs';
 import { hasStopped } from './known-cases.mjs';
 import { classOf, failsLike, signatureOf } from './shrink.mjs';
-import { nameOf } from './summary.mjs';
+import { pathDifferences } from './paths.mjs';
+import { FAST_PATHS, nameOf } from './summary.mjs';
 
 export const PLAIN_STABILITY_REPEATS = 2;
 
@@ -127,7 +128,7 @@ function headOnlySignatures(headResult, baselineResult, plainNoise) {
 
 /**
  * Replays `testCase` against `baselineRunner` (and verifies plain-npm stability when needed)
- * whenever `headResult` differs from plain npm, returning a structured triage verdict.
+ * when head differs from plain npm or could have lost a Fast-Path step.
  */
 export async function triageCase({
   testCase,
@@ -137,6 +138,29 @@ export async function triageCase({
   control = false,
   plainStabilityRepeats = PLAIN_STABILITY_REPEATS,
 }) {
+  let baselineResult;
+  if (headResult.status === 'different' || headResult.steps.some(({ path }) => !FAST_PATHS.includes(path.status))) {
+    try {
+      baselineResult = await baselineRunner.run(testCase);
+    } finally {
+      await baselineRunner.clean?.();
+    }
+    const paths = pathDifferences(
+      { ...headResult, seed: testCase.seed },
+      baselineResult.steps.map(({ path }) => path.status),
+      { baseline: true },
+    );
+    if (paths.length > 0) {
+      return {
+        verdict: 'new-regression',
+        baselineStatus: baselineResult.status,
+        step: paths[0].step,
+        signature: paths.map(({ text }) => text),
+        detail: 'the baseline took the Fast-Path',
+        paths,
+      };
+    }
+  }
   if (headResult.status === 'skipped') {
     return { verdict: 'skipped', detail: headResult.reason ?? 'skipped' };
   }
@@ -164,13 +188,6 @@ export async function triageCase({
       };
     }
     return { verdict: 'identical' };
-  }
-
-  let baselineResult;
-  try {
-    baselineResult = await baselineRunner.run(testCase);
-  } finally {
-    await baselineRunner.clean?.();
   }
 
   const stepIndex = headResult.steps.length - 1;
@@ -297,7 +314,7 @@ export async function verifyShrunkRegression({
     baselineRunner,
     control,
   });
-  return shrunkTriage.verdict === 'new-regression';
+  return shrunkTriage.verdict === 'new-regression' && !shrunkTriage.paths;
 }
 
 /** Grouped JSON summary of differential triage results. */

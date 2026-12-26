@@ -76,6 +76,24 @@ fn with_config(edit: impl FnOnce(&mut Value)) -> Integrity {
 }
 
 #[test]
+fn saved_builds_keep_their_store_addresses() {
+    let key = inputs().prepare().unwrap();
+    let secret = secret();
+    assert_eq!(
+        [
+            key.entry_integrity(&secret).to_sri(),
+            key.linkable_entry_integrity(&secret).to_sri(),
+            key.lost_link_note_integrity(&secret).to_sri(),
+        ],
+        [
+            "sha512-L4julej+UB11CTELzh9BxtX9z7WmJDDW4NB5lhdjDvepGdrChhPv9P0ZAQdqsv4fx8ArzqKD6bnL7PHrdChQlQ==",
+            "sha512-FftODsdi+AkNwq7I8VXoOwqtcVA1H1o6Yxl85GGSmBhSG+dUOu4L+HWf9RKgdrIoskyD6iNIlJSE9GK5tgtCiA==",
+            "sha512-PxsWddSzybLKEinHqWi54obELW9afN6ThmmIa/Vx6oVQ2VlF7sNIdymY6FrGxuyr9VfqocREkhrBU5E+bZ6N5g==",
+        ]
+    );
+}
+
+#[test]
 fn every_input_changes_the_key() {
     let mut variants: Vec<(&str, Integrity)> = Vec::new();
     let mut push = |name, edit: &dyn Fn(&mut BuildKeyInputs)| {

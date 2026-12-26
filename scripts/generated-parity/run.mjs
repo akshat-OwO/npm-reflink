@@ -9,6 +9,8 @@ import { parseArgs } from 'node:util';
 import { Sandbox } from '../nightly-parity/sandbox.mjs';
 import { CaseRunner } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
+import { GeneratedSandbox, isLifecycleCase, lifecycleCase } from './lifecycle.mjs';
+import { CI_NPM, CI_PATHS, pathDifferences } from './paths.mjs';
 import { describeCase } from './project.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
@@ -20,6 +22,7 @@ const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 
 
 const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
 
+  --ci                   Run the fixed CI projects on npm ${CI_NPM} with exact install paths.
   --seed <seed>          Only the project of this seed. Repeatable.
   --case <file>          Only the project in this file, such as the case.json of a failure.
   --known                Also install the project of each known difference, and fail when one no longer
@@ -31,8 +34,8 @@ const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
                          Default: npm on PATH.
   --npm-bin <dir>        Folder with the npm command to test. Repeatable, like --npm.
   --bin <path>           npm-reflink binary. Default: target/release/npm-reflink.
-  --baseline-bin <path>  Baseline npm-reflink binary for differential triage. Replays differing seeds
-                         against this binary and classifies each into new-regression, pre-existing,
+  --baseline-bin <path>  Baseline npm-reflink binary for differential triage. Checks for lost Fast-Path
+                         steps and classifies differences as new-regression, pre-existing,
                          npm-flake, or known. Exits 1 only on new-regression (or stopped known cases).
   --jobs <n>             Projects at a time, each with one npm process. Default: 2.
   --out <dir>            results.json, and a folder per failure. Default: target/generated-parity.
@@ -53,6 +56,7 @@ const SHRINK_MINUTES = 6;
 function options() {
   const { values } = parseArgs({
     options: {
+      ci: { type: 'boolean' },
       seed: { type: 'string', multiple: true, default: [] },
       case: { type: 'string' },
       base: { type: 'string', default: String(Math.floor(Date.now() / 1000)) },
@@ -74,6 +78,14 @@ function options() {
     },
   });
   if (values.help) return values;
+  if (values.ci) {
+    const customNpm = values.npm.length || values['npm-bin'].length;
+    if (customNpm || values.seed.length || values.case || values.known || values.cases || values.minutes) {
+      throw new Error('--ci sets its own seeds and npm version');
+    }
+    values.seed = [...CI_PATHS.keys()];
+    values.npm = [CI_NPM];
+  }
   for (const name of ['cases', 'minutes', 'jobs']) {
     if (values[name] !== undefined && !(Number(values[name]) > 0)) {
       throw new Error(`--${name} '${values[name]}' is not a positive number`);
@@ -98,11 +110,17 @@ function options() {
 /** The cases to run, in order. Endless with --minutes and no --cases. */
 function* cases({ seed: seeds, case: file, known, base, cases: limit, minutes }) {
   if (file) {
-    yield JSON.parse(fs.readFileSync(file, 'utf8'));
+    const replay = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (lifecycleCase(replay.seed) && !isLifecycleCase(replay)) {
+      throw new Error(`refusing modified lifecycle project '${replay.seed}'`);
+    }
+    yield replay;
     return;
   }
   if (known) yield* KNOWN_CASES;
-  for (const seed of seeds) yield KNOWN_CASES.find((testCase) => testCase.seed === seed) ?? generateCase(seed);
+  for (const seed of seeds) {
+    yield KNOWN_CASES.find((testCase) => testCase.seed === seed) ?? lifecycleCase(seed) ?? generateCase(seed);
+  }
   if ((known || seeds.length > 0) && !limit && !minutes) return;
   const count = Number(limit ?? (minutes ? Infinity : 30));
   for (let index = 0; index < count; index += 1) yield generateCase(`${base}-${index}`);
@@ -125,13 +143,13 @@ async function installNpms(sandbox, { npm: specs, 'npm-bin': dirs }) {
   return npms;
 }
 
-function writeFailure(out, name, { original, small, result, text }) {
+function writeFailure(out, name, { original, small, result, text, differences }) {
   const dir = path.join(out, name);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'case.json'), `${JSON.stringify(small, null, 2)}\n`);
   fs.writeFileSync(path.join(dir, 'original.json'), `${JSON.stringify(original, null, 2)}\n`);
   if (result.lockfile) fs.writeFileSync(path.join(dir, 'package-lock.json'), result.lockfile);
-  const lines = result.steps.at(-1).differences.map(({ kind, text: line }) => `[${kind}] ${line}`);
+  const lines = differences.map(({ kind, text: line }) => `[${kind}] ${line}`);
   fs.writeFileSync(path.join(dir, 'report.txt'), `${text}\n\nall differences:\n${lines.join('\n')}\n`);
 }
 
@@ -162,6 +180,7 @@ async function main() {
   try {
     const npms = await installNpms(setup, values);
     console.log(`npm ${npms.map(({ version }) => version).join(', ')}, node ${process.version}, ${process.platform} ${process.arch}`);
+    if (values.ci && npms[0].version !== CI_NPM) throw new Error(`--ci requires npm ${CI_NPM}`);
     const queue = cases(values);
     let index = 0;
     const work = async (id) => {
@@ -175,10 +194,10 @@ async function main() {
         NO_PROXY: '127.0.0.1',
         ...(values['assert-no-hardlinks'] ? { NPM_REFLINK_HARDLINKS: '0' } : {}),
       };
-      const sandbox = new Sandbox({ workDir: path.join(workDir, `job-${id}`), bin: values.bin, env });
+      const sandbox = new GeneratedSandbox({ workDir: path.join(workDir, `job-${id}`), bin: values.bin, env });
       await sandbox.prepare();
       const baselineSandbox = values['baseline-bin']
-        ? new Sandbox({ workDir: path.join(workDir, `job-${id}-baseline`), bin: values['baseline-bin'], env })
+        ? new GeneratedSandbox({ workDir: path.join(workDir, `job-${id}-baseline`), bin: values['baseline-bin'], env })
         : null;
       if (baselineSandbox) await baselineSandbox.prepare();
       for (let next = queue.next(); !next.done && !broken && Date.now() < deadline; next = queue.next()) {
@@ -212,10 +231,10 @@ async function main() {
         }
       }
     };
-    const recordFailure = async (runner, baselineRunner, entry, testCase, result, npm) => {
+    const recordFailure = async (runner, baselineRunner, entry, testCase, result, npm, paths = []) => {
       let small = testCase;
       let finalResult = result;
-      if (!values['no-shrink']) {
+      if (!values['no-shrink'] && !isLifecycleCase(testCase) && !paths.length) {
         const requiredSignatures = values.shrinkKinds.length === 0 ? (entry.triage?.newSignatures ?? []) : [];
         const until = Math.min(deadline, Date.now() + SHRINK_MINUTES * 60_000);
         const shrunk = await shrink(testCase, result, {
@@ -239,22 +258,24 @@ async function main() {
           if (valid) [small, finalResult] = [shrunk.testCase, again];
         }
       }
-      const last = finalResult.steps.at(-1);
+      const step = paths[0]?.step ?? finalResult.steps.length;
+      const differences = [...paths, ...(finalResult.steps.at(-1)?.differences ?? [])];
+      entry.status = 'different';
       entry.failure = {
-        signature: signatureOf(finalResult),
+        signature: paths.length ? paths.map(({ text }) => text) : signatureOf(finalResult),
         size: JSON.stringify(small).length,
         description: describeCase(small),
-        path: last.path,
-        step: finalResult.steps.length,
-        differences: last.differences.slice(0, 12).map((d) => ({ ...d, text: d.text.slice(0, 400) })),
-        differenceCount: last.differences.length,
+        path: finalResult.steps[step - 1]?.path ?? { status: 'missing', reason: result.reason },
+        step,
+        differences: differences.slice(0, 12).map((d) => ({ ...d, text: d.text.slice(0, 400) })),
+        differenceCount: differences.length,
       };
       const [text] = failures([entry]);
-      writeFailure(out, `${testCase.seed}-npm-${npm}`, { original: testCase, small, result: finalResult, text });
+      writeFailure(out, `${testCase.seed}-npm-${npm}`, { original: testCase, small, result: finalResult, text, differences });
       console.log(`\n${text}\n`);
     };
     const check = async (runner, baselineRunner, testCase, npm) => {
-      let result = await runner.run(testCase);
+      const result = await runner.run(testCase);
       const { status, reason } = result;
       const { seed, known, publicTarballs } = testCase;
       const entry = {
@@ -267,8 +288,13 @@ async function main() {
         reason,
         steps: result.steps,
       };
+      const expected = !values.control && !baselineRunner && values.seed.includes(seed) && npm === CI_NPM
+        ? CI_PATHS.get(seed) : undefined;
       const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
-      if (baselineRunner) {
+      const mismatches = expected ? pathDifferences(entry, expected) : [];
+      if (mismatches.length) {
+        await recordFailure(runner, null, entry, testCase, result, npm, mismatches);
+      } else if (baselineRunner) {
         const triage = await triageCase({
           testCase,
           headResult: result,
@@ -278,7 +304,7 @@ async function main() {
         });
         entry.triage = triage;
         if (triage.verdict === 'new-regression') {
-          await recordFailure(runner, baselineRunner, entry, testCase, result, npm);
+          await recordFailure(runner, baselineRunner, entry, testCase, result, npm, triage.paths);
         } else if (triage.verdict === 'stopped') {
           entry.status = 'stopped';
           entry.failure = {
