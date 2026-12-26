@@ -1,6 +1,6 @@
 # Resolve simple projects without Arborist
 
-A warm `npm install` that has to resolve the tree spends most of its time starting npm and running Arborist, even with the Packument Index and the post-resolve Fast-Path. [ADR 0006](0006-serve-cached-packuments-from-the-packument-index.md) rejected a general resolver in Rust, because peers, overrides, workspaces and bundles carry too much parity risk. Many projects use none of these except peers. For those, npm-reflink now resolves the tree inside the Fast-Path Install and never loads npm's modules.
+A warm `npm install` that has to resolve the tree spends most of its time starting npm and running Arborist, even with the Packument Index and the post-resolve Fast-Path. [ADR 0006](0006-serve-cached-packuments-from-the-packument-index.md) rejected a general resolver in Rust, because peers, overrides, workspaces and bundles carry too much parity risk. Most projects use only peers and bundled packages of these. For those, npm-reflink now resolves the tree inside the Fast-Path Install and never loads npm's modules.
 
 ## Decisions
 
@@ -16,11 +16,14 @@ A warm `npm install` that has to resolve the tree spends most of its time starti
 ## Consequences
 
 - The npm registry sends `max-age=300`. The resolver therefore helps repeated installs within about five minutes, such as switching branches, trying a version, or a second worktree. The first install after a break still starts npm.
-- Most applications have a package with a peer dependency somewhere in the tree, and go to npm. Such a project pays for the attempt until the resolver meets that package. A lockfile that lists a peer ends the attempt right away. Without a lockfile, and while every packument is fresh, the attempt costs about 0.05 ms per package it reads. In a chain of 300 packages with the peer on the last one, that made the install 16 ms (2%) slower on tmpfs. With 18 packages the difference was too small to measure. A stale packument ends the attempt after the first one, in under 1 ms.
+- **A late give-up costs time.** When the resolver leaves a project to npm, the time it spent is lost. If every packument is stale, it stops at the first one, after less than 1 ms. If nearly all are fresh and one near the end isn't, it has read the rest for nothing: about 0.05 ms for each package, or 1 to 2% of an install of 100 to 1,000 packages. Installs it finishes take about a tenth of the time.
+- An install that must download tarballs resolves twice, because the binary starts twice ([ADR 0018](0018-download-plain-registry-tarballs-in-rust.md)). The second time costs what the first did.
+- npm can't resolve some very deep chains of peers that the resolver can, because npm runs out of memory. Such a project then installs with npm-reflink and fails with npm.
 - A change to Arborist's placement, `npm-pick-manifest` or the lockfile format needs a check here. The generated parity run compares both lockfiles byte for byte.
 
 ## Considered options
 
 - **Resolve with an existing `node_modules` and no lockfile.** Rejected: Arborist starts from the installed tree there.
+- **Stop as soon as a reader thread meets a stale packument.** Rejected: the readers guess versions, so a stale packument that npm doesn't need would send a project to npm that the Fast-Path could install.
 - **A separate resolver process.** Rejected: it adds a process start and a second read of the lockfile.
 - **Remember resolved lockfiles.** Rejected in ADR 0006. It misses on every change to `package.json`, which is where this helps.
