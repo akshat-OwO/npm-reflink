@@ -197,6 +197,8 @@ pub struct FastPathResult {
     pub prefetch: Vec<PrefetchRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub early_staging: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted_origin: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub downloaded: usize,
     #[serde(skip)]
@@ -298,6 +300,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
+            untrusted_origin: None,
             downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
@@ -360,6 +363,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
+            untrusted_origin: None,
             downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
@@ -416,6 +420,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
+            untrusted_origin: None,
             downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),

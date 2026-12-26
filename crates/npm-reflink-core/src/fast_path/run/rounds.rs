@@ -282,7 +282,11 @@ pub(super) fn ensure_store_entries(
                         fetched.extend(done);
                         continue;
                     }
-                    Downloads::Partial(done) => {
+                    Downloads::Partial {
+                        fetched: done,
+                        untrusted_origin,
+                    } => {
+                        answer.untrusted_origin = untrusted_origin;
                         answer
                             .prefetch
                             .retain(|request| !has(request, &|found| done.contains(found)));

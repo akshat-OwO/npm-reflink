@@ -72,8 +72,14 @@ pub(crate) struct NativeRun<'f> {
 
 pub(crate) enum Downloads {
     Complete(BTreeSet<Integrity>),
-    Partial(BTreeSet<Integrity>),
-    Refused { integrity: Integrity, code: String },
+    Partial {
+        fetched: BTreeSet<Integrity>,
+        untrusted_origin: Option<String>,
+    },
+    Refused {
+        integrity: Integrity,
+        code: String,
+    },
     Interrupted,
 }
 
@@ -185,6 +191,7 @@ impl NativeRun<'_> {
         let mut succeeded = 0;
         let mut failure: Option<String> = None;
         let mut refused = None;
+        let mut untrusted_origin = None;
         let mut cancel = false;
         let mut finished = 0;
         while finished < total {
@@ -212,8 +219,16 @@ impl NativeRun<'_> {
                     Finished::Failed(integrity, why) => {
                         finished += 1;
                         failure.get_or_insert_with(|| why.to_string());
-                        if let Failure::Refused { code } = why {
-                            refused.get_or_insert((integrity, code));
+                        match why {
+                            Failure::Refused { code } => {
+                                refused.get_or_insert((integrity, code));
+                            }
+                            Failure::Untrusted { origin, .. } => {
+                                untrusted_origin.get_or_insert(origin);
+                            }
+                            Failure::Unsupported(_) => {}
+                        }
+                        if !cancel && (refused.is_some() || untrusted_origin.is_some()) {
                             cancel = true;
                             pool.cancel();
                         }
@@ -225,7 +240,7 @@ impl NativeRun<'_> {
                 }
                 event = pool.poll();
             }
-            if refused.is_some() {
+            if refused.is_some() || untrusted_origin.is_some() {
                 break;
             }
             if !stored.is_empty() {
@@ -252,7 +267,10 @@ impl NativeRun<'_> {
             self.leave_to_npm(debug, total - succeeded, &reason);
             return match refused {
                 Some((integrity, code)) => Downloads::Refused { integrity, code },
-                None => Downloads::Partial(fetched),
+                None => Downloads::Partial {
+                    fetched,
+                    untrusted_origin,
+                },
             };
         }
         progress::done(progress::StepKind::Download, || {

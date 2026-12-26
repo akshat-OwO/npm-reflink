@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, Write as _},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -11,7 +11,7 @@ use npm_reflink_core::{
     fast_path::NativeFetch,
     registry_client::{ClientSettings, RegistryError, SharedClient},
 };
-use npm_reflink_fetch::HttpClient;
+use npm_reflink_fetch::{Handshake, HttpClient};
 use signal_hook::{consts::SIGINT, flag, low_level};
 
 use crate::admin::interrupts::SIGNALS;
@@ -67,10 +67,10 @@ impl InterruptibleFetch {
 impl NativeFetch for InterruptibleFetch {
     fn connect(&mut self, settings: ClientSettings) -> Result<SharedClient, RegistryError> {
         self.listen()
-            .map_err(|err| RegistryError(format!("can't listen for signals: {err}")))?;
+            .map_err(|err| RegistryError::Failed(format!("can't listen for signals: {err}")))?;
         let client = self
             .client
-            .get_or_insert_with(|| HttpClient::shared(settings));
+            .get_or_insert_with(|| Arc::new(HttpClient::reporting(settings, Box::new(notify_hook))));
         Ok(Arc::clone(client))
     }
 
@@ -88,6 +88,15 @@ impl NativeFetch for InterruptibleFetch {
             let _ = low_level::emulate_default_handler(signal);
         }
     }
+}
+
+fn notify_hook(handshake: Handshake) {
+    let notice = match handshake {
+        Handshake::Started => "checking-certificate",
+        Handshake::Trusted => "certificate-trusted",
+    };
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{{\"notice\":\"{notice}\"}}").and_then(|()| out.flush());
 }
 
 #[cfg(unix)]

@@ -23,8 +23,9 @@ pub(super) struct Small {
 }
 
 struct Answers {
+    url: String,
     redirects: Vec<CachedAnswer>,
-    last: CachedAnswer,
+    last: Option<CachedAnswer>,
 }
 
 pub(super) enum Downloaded {
@@ -40,13 +41,14 @@ pub(super) fn download(
     job: Job,
 ) -> Result<Downloaded, Failure> {
     let Job { integrity, request } = job;
-    let url = request.url.clone();
     let Tarball {
         redirects,
+        url,
         answer,
         mut body,
     } = request_tarball(client, bridge.cacache_dir(), slots, request)?;
     let answers = Answers {
+        url,
         redirects,
         last: answer,
     };
@@ -54,7 +56,7 @@ pub(super) fn download(
     body.by_ref()
         .take(SMALL_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| format!("{}: {err}", safe_url(&url)))?;
+        .map_err(|err| format!("{}: {err}", safe_url(&answers.url)))?;
     if bytes.len() as u64 <= SMALL_BYTES {
         return Ok(Downloaded::Small(Box::new(Small {
             integrity,
@@ -83,7 +85,7 @@ pub(super) fn store_small(
         answers,
         bytes,
     } = small;
-    let failed = |why: String| format!("{}: {why}", safe_url(&answers.last.url));
+    let failed = |why: String| format!("{}: {why}", safe_url(&answers.url));
     let digest: [u8; 64] = Sha512::digest(&bytes).into();
     if Integrity::from_sha512_bytes(digest) != integrity {
         return Err(Failure::wrong_content());
@@ -100,9 +102,11 @@ pub(super) fn store_small(
         .map_err(|err| failed(err.to_string()))?;
     stored()?;
     let cache = || {
-        let mut content = ContentWriter::create(bridge.cacache_dir())?;
-        content.write_all(&bytes)?;
-        content.commit_verified(&integrity)?;
+        if answers.last.is_some() {
+            let mut content = ContentWriter::create(bridge.cacache_dir())?;
+            content.write_all(&bytes)?;
+            content.commit_verified(&integrity)?;
+        }
         answers.record(bridge, &integrity, bytes.len() as u64)
     };
     cache().map_err(|err| failed(format!("npm's cache can't be written: {err}")).into())
@@ -118,7 +122,12 @@ fn store_large(
     let _disk = disk
         .enter()
         .ok_or_else(|| "download cancelled".to_owned())?;
-    let content = ContentWriter::create(bridge.cacache_dir()).map_err(|err| err.to_string())?;
+    let content = answers
+        .last
+        .is_some()
+        .then(|| ContentWriter::create(bridge.cacache_dir()))
+        .transpose()
+        .map_err(|err| err.to_string())?;
     let mut tee = Tee {
         body,
         content,
@@ -146,7 +155,7 @@ fn store_large(
     } = tee;
     drop(body);
     content
-        .commit_verified(&integrity)
+        .map_or(Ok(()), |content| content.commit_verified(&integrity))
         .and_then(|()| answers.record(bridge, &integrity, size))
         .map_err(|err| format!("npm's cache can't be written: {err}").into())
 }
@@ -156,7 +165,10 @@ impl Answers {
         for redirect in &self.redirects {
             append_answer(bridge.cacache_dir(), redirect, None)?;
         }
-        append_answer(bridge.cacache_dir(), &self.last, Some((integrity, size)))
+        match &self.last {
+            Some(answer) => append_answer(bridge.cacache_dir(), answer, Some((integrity, size))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -166,15 +178,16 @@ fn safe_url(url: &str) -> &str {
 
 struct Tee<R> {
     body: R,
-    content: ContentWriter,
+    content: Option<ContentWriter>,
     size: u64,
 }
 
 impl<R: Read> Read for Tee<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.body.read(buf)?;
-        self.content
-            .write_all(buf.get(..read).unwrap_or_default())?;
+        if let Some(content) = &mut self.content {
+            content.write_all(buf.get(..read).unwrap_or_default())?;
+        }
         self.size += read as u64;
         Ok(read)
     }

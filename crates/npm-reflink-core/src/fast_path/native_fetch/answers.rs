@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     cacache::{CachedAnswer, REQUEST_CACHE_KEY_PREFIX, read_index_entry},
-    registry_client::{RegistryClient, RegistryRequest, RegistryResponse},
+    registry_client::{RegistryClient, RegistryError, RegistryRequest, RegistryResponse},
 };
 
 const MOST_REDIRECTS: usize = 20;
@@ -113,6 +113,7 @@ const KEPT_RESPONSE_HEADERS: [&str; 12] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Failure {
     Refused { code: String },
+    Untrusted { origin: String, reason: String },
     Unsupported(String),
 }
 
@@ -134,14 +135,15 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused { code } => f.write_str(code),
-            Self::Unsupported(reason) => f.write_str(reason),
+            Self::Untrusted { reason, .. } | Self::Unsupported(reason) => f.write_str(reason),
         }
     }
 }
 
 pub(super) struct Tarball {
     pub(super) redirects: Vec<CachedAnswer>,
-    pub(super) answer: CachedAnswer,
+    pub(super) url: String,
+    pub(super) answer: Option<CachedAnswer>,
     pub(super) body: Box<dyn Read + Send>,
 }
 
@@ -162,19 +164,23 @@ pub(super) fn request_tarball(
         let origin = request_origin_key(&request.url)
             .ok_or_else(|| "the request URL is not a plain URL".to_owned())?;
         let permit = slots
-            .acquire(origin)
+            .acquire(origin.clone())
             .ok_or_else(|| "download cancelled".to_owned())?;
         let RegistryResponse {
             status,
             headers,
             body,
-        } = client.get(&request).map_err(|err| err.to_string())?;
+        } = client.get(&request).map_err(|err| match err {
+            RegistryError::Failed(reason) => Failure::Unsupported(reason),
+            RegistryError::UntrustedCertificate(reason) => Failure::Untrusted { origin, reason },
+        })?;
         let headers = joined(headers)?;
         match status {
             200 => {
                 let answer = cached_answer(&request, status, &headers)?;
                 return Ok(Tarball {
                     redirects,
+                    url: request.url,
                     answer,
                     body: Box::new(PermittedBody {
                         inner: body,
@@ -192,7 +198,7 @@ pub(super) fn request_tarball(
                 if matches!(status, 301 | 308) {
                     let mut headers = headers;
                     headers.insert("location".to_owned(), target.clone());
-                    redirects.push(cached_answer(&request, status, &headers)?);
+                    redirects.extend(cached_answer(&request, status, &headers)?);
                 }
                 let Some((from_scheme, from_host, from_port)) = url_origin(&request.url) else {
                     return Err("the redirect source is not a plain URL".to_owned().into());
@@ -268,18 +274,15 @@ fn cached_answer(
     request: &RegistryRequest,
     status: u16,
     headers: &BTreeMap<String, String>,
-) -> Result<CachedAnswer, String> {
-    if tokens(headers.get("cache-control")).any(|token| token.starts_with("no-store")) {
-        return Err("the registry forbids storing the answer".to_owned());
-    }
+) -> Result<Option<CachedAnswer>, String> {
     if tokens(headers.get("content-encoding")).any(|token| token != "identity") {
         return Err("the answer is encoded".to_owned());
     }
+    if forbids_storing(headers.get("cache-control")) {
+        return Ok(None);
+    }
     let mut request_headers = BTreeMap::new();
     for name in tokens(headers.get("vary")) {
-        if matches!(name.as_str(), "*" | "authorization" | "cookie") {
-            return Err(format!("the answer varies by `{name}`"));
-        }
         if let Some((_, value)) = request.headers.iter().find(|(sent, _)| *sent == name) {
             request_headers.insert(name, value.clone());
         }
@@ -288,13 +291,23 @@ fn cached_answer(
         .iter()
         .filter_map(|name| Some(((*name).to_owned(), headers.get(*name)?.clone())))
         .collect();
-    Ok(CachedAnswer {
+    Ok(Some(CachedAnswer {
         url: request.url.clone(),
         status,
         request_headers,
         response_headers,
         received: SystemTime::now(),
-    })
+    }))
+}
+
+fn forbids_storing(cache_control: Option<&String>) -> bool {
+    let directives: Vec<&str> = cache_control
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(|directive| directive.split('=').next().unwrap_or_default().trim())
+        .collect();
+    let has = |name: &str| directives.contains(&name);
+    has("no-store") && !(has("pre-check") && has("post-check"))
 }
 
 fn split_url(url: &str) -> Option<(&str, &str, &str)> {

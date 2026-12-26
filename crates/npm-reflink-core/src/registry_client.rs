@@ -48,7 +48,10 @@ pub struct ClientSettings {
 
 #[derive(Debug, Error)]
 #[error("{0}")]
-pub struct RegistryError(pub String);
+pub enum RegistryError {
+    Failed(String),
+    UntrustedCertificate(String),
+}
 
 pub trait RegistryClient: Send + Sync {
     fn get(&self, request: &RegistryRequest) -> Result<RegistryResponse, RegistryError>;
