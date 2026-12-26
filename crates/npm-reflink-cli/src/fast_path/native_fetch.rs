@@ -11,7 +11,7 @@ use npm_reflink_core::{
     fast_path::NativeFetch,
     registry_client::{ClientSettings, RegistryError, SharedClient},
 };
-use npm_reflink_fetch::{Handshake, HttpClient};
+use npm_reflink_fetch::{Handshake, HttpClient, built_in_roots_digest};
 use signal_hook::{consts::SIGINT, flag, low_level};
 
 use crate::admin::interrupts::SIGNALS;
@@ -82,6 +82,10 @@ impl NativeFetch for InterruptibleFetch {
 
     fn budget(&self) -> Duration {
         self.budget
+    }
+
+    fn roots_digest(&self) -> [u8; 32] {
+        built_in_roots_digest()
     }
 
     fn finished(&mut self) {

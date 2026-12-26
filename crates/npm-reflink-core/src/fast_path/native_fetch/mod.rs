@@ -1,10 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
+    path::Path,
+    time::{Duration, Instant, SystemTime},
 };
 
 use self::{
     answers::{Failure, request_origin_key},
+    node_trusted::NodeTrustedRecords,
     pool::{Finished, Job, MOST_FETCHERS, Pool},
 };
 use crate::{
@@ -25,6 +27,9 @@ use crate::{
 };
 
 mod answers;
+mod node_trusted;
+#[cfg(test)]
+mod node_trusted_tests;
 mod pool;
 #[cfg(test)]
 mod pool_tests;
@@ -40,6 +45,8 @@ pub trait NativeFetch {
     fn interrupted(&self) -> bool;
 
     fn budget(&self) -> Duration;
+
+    fn roots_digest(&self) -> [u8; 32];
 
     fn finished(&mut self) {}
 }
@@ -93,12 +100,13 @@ impl NativeRun<'_> {
     pub(crate) fn plan_round(
         &mut self,
         ctx: &RunCtx<'_>,
+        store_root: &Path,
         requests: &[PrefetchRequest],
     ) -> Option<Round> {
         if self.gave_up {
             return None;
         }
-        match self.try_plan_round(ctx, requests) {
+        match self.try_plan_round(ctx, store_root, requests) {
             Ok(round) => Some(round),
             Err(reason) => {
                 self.leave_to_npm(ctx.opts.debug, requests.len(), &reason);
@@ -120,6 +128,7 @@ impl NativeRun<'_> {
     fn try_plan_round(
         &mut self,
         ctx: &RunCtx<'_>,
+        store_root: &Path,
         requests: &[PrefetchRequest],
     ) -> Result<Round, String> {
         let opts = ctx.opts;
@@ -154,10 +163,18 @@ impl NativeRun<'_> {
             });
         }
         let mut settings = access.settings();
-        if needed_fetchers(&jobs, settings.max_sockets)? > MOST_FETCHERS {
+        let origins = jobs_by_origin(&jobs)?;
+        if needed_fetchers(&origins, settings.max_sockets) > MOST_FETCHERS {
             return Err(format!(
                 "needs more than {MOST_FETCHERS} concurrent connections"
             ));
+        }
+        if let Some(origin) = NodeTrustedRecords::in_store(store_root).first_recorded(
+            || self.fetch.roots_digest(),
+            origins.keys().map(String::as_str),
+            SystemTime::now(),
+        ) {
+            return Err(format!("only Node trusts the certificate of {origin}"));
         }
         let budget = self.fetch.budget();
         if !budget.is_zero() {
@@ -177,6 +194,7 @@ impl NativeRun<'_> {
     pub(crate) fn download(
         &mut self,
         debug: bool,
+        store_root: &Path,
         round: Round,
         bridge: &CacacheBridge,
         early: &mut EarlyStaging<'_>,
@@ -223,7 +241,14 @@ impl NativeRun<'_> {
                             Failure::Refused { code } => {
                                 refused.get_or_insert((integrity, code));
                             }
-                            Failure::Untrusted { server, .. } => {
+                            Failure::Untrusted {
+                                mut server,
+                                asked_origin,
+                                ..
+                            } => {
+                                let record = NodeTrustedRecords::in_store(store_root)
+                                    .record_of(&self.fetch.roots_digest(), &asked_origin);
+                                server.node_trusted_record = record.to_str().map(str::to_owned);
                                 untrusted.get_or_insert(server);
                             }
                             Failure::Unsupported(_) => {}
@@ -277,15 +302,19 @@ impl NativeRun<'_> {
     }
 }
 
-fn needed_fetchers(jobs: &[Job], max_sockets: usize) -> Result<usize, String> {
-    let mut by_origin: BTreeMap<String, usize> = BTreeMap::new();
+fn jobs_by_origin(jobs: &[Job]) -> Result<BTreeMap<String, usize>, String> {
+    let mut by_origin = BTreeMap::new();
     for job in jobs {
         let origin = request_origin_key(&job.request.url)
             .ok_or_else(|| "a tarball URL is not a plain URL".to_owned())?;
         *by_origin.entry(origin).or_insert(0) += 1;
     }
-    Ok(by_origin
+    Ok(by_origin)
+}
+
+fn needed_fetchers(by_origin: &BTreeMap<String, usize>, max_sockets: usize) -> usize {
+    by_origin
         .values()
         .map(|count| max_sockets.min(*count))
-        .sum())
+        .sum()
 }

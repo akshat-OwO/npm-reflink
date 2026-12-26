@@ -38,6 +38,8 @@ use crate::{
 pub struct UntrustedServer {
     pub origin: String,
     pub certificates: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_trusted_record: Option<String>,
 }
 
 #[derive(Debug, Error)]

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3.workspace = true
 npm-reflink-core.workspace = true
 rustls.workspace = true
 ureq.workspace = true

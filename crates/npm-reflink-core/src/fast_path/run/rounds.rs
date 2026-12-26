@@ -245,9 +245,10 @@ pub(super) fn ensure_store_entries(
                     prefetch_session::can_stage_early(&opts.cwd, &ctx.plan, &ctx.manifests);
             }
             let native_round = match native.as_deref_mut() {
-                Some(native) if fetches_only_packages(&answer) => {
-                    Some((native.plan_round(ctx, &answer.prefetch), native))
-                }
+                Some(native) if fetches_only_packages(&answer) => Some((
+                    native.plan_round(ctx, store.root(), &answer.prefetch),
+                    native,
+                )),
                 _ => None,
             };
             let stages = !matches!(native_round, Some((None, _)));
@@ -277,7 +278,7 @@ pub(super) fn ensure_store_entries(
                         .and_then(|raw| Integrity::parse(raw).ok())
                         .is_some_and(|integrity| wanted(&integrity))
                 };
-                match native.download(opts.debug, round, bridge, early) {
+                match native.download(opts.debug, store.root(), round, bridge, early) {
                     Downloads::Complete(done) => {
                         fetched.extend(done);
                         continue;

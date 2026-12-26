@@ -11,7 +11,7 @@ use npm_reflink_testing::TempDir;
 use sha2::{Digest as _, Sha512};
 
 use super::{
-    answers::{Failure, OriginSlots, redirect_target},
+    answers::{Failure, OriginSlots, redirect_target, request_tarball},
     pool::{DiskWork, Job},
     tarball::{Downloaded, download, store_small},
 };
@@ -347,12 +347,59 @@ fn an_untrusted_server_is_named_with_its_certificates() {
     )
     .err()
     .unwrap();
-    let Failure::Untrusted { server, reason } = failure else {
+    let Failure::Untrusted {
+        server,
+        asked_origin,
+        reason,
+    } = failure
+    else {
         panic!("{failure}");
     };
     assert_eq!(reason, "unknown issuer");
     assert_eq!(server.origin, "https://registry.test:443");
+    assert_eq!(asked_origin, server.origin);
     assert_eq!(server.certificates, ["bGVhZg==", "aXNzdWVy"]);
+}
+
+#[test]
+fn an_untrusted_redirect_target_counts_for_the_server_asked_first() {
+    struct Redirecting;
+
+    impl RegistryClient for Redirecting {
+        fn get(&self, request: &RegistryRequest) -> Result<RegistryResponse, RegistryError> {
+            if request.url == URL {
+                return Ok(RegistryResponse {
+                    status: 302,
+                    headers: vec![("location".to_owned(), "https://cdn.test/b.tgz".to_owned())],
+                    body: Box::new(std::io::empty()),
+                });
+            }
+            Err(RegistryError::UntrustedCertificate {
+                reason: "unknown issuer".to_owned(),
+                presented: Vec::new(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let request = RegistryRequest {
+        url: URL.to_owned(),
+        headers: Vec::new(),
+        stays_on_host: false,
+    };
+    let failure = request_tarball(&Redirecting, dir.path(), &OriginSlots::new(1), request)
+        .err()
+        .unwrap();
+    let Failure::Untrusted {
+        server,
+        asked_origin,
+        ..
+    } = failure
+    else {
+        panic!("{failure}");
+    };
+    assert_eq!(server.origin, "https://cdn.test:443");
+    assert_eq!(asked_origin, "https://registry.test:443");
 }
 
 #[test]

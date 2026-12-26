@@ -64,7 +64,28 @@ function npmModulesInSteps({ fs, path, npmDir }) {
   };
 }
 
-function certificateErrorInNode(origin) {
+function recordNodeTrusts(record) {
+  if (!record) {
+    return;
+  }
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const folder = path.dirname(record);
+  const staged = path.join(folder, `.tmp-${require('node:crypto').randomUUID()}`);
+  try {
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(staged, `${Math.floor(Date.now() / 1000)}\n`, { mode: 0o600 });
+    fs.renameSync(staged, record);
+  } catch (err) {
+    debugLog(`native fetch: could not record that Node trusts the server (${err && err.message})`);
+    try {
+      fs.rmSync(staged, { force: true });
+    } catch {
+    }
+  }
+}
+
+function nodeVerdictOn(origin) {
   const tls = require('node:tls');
   const net = require('node:net');
   const { hostname, port } = new URL(origin);
@@ -72,9 +93,12 @@ function certificateErrorInNode(origin) {
   return new Promise((resolve) => {
     let socket;
     const settle = () => {
-      const { authorizationError } = socket;
+      const { authorizationError, authorized } = socket;
       socket.destroy();
-      resolve(authorizationError ? String(authorizationError) : null);
+      resolve({
+        isTrusted: authorized === true,
+        error: authorizationError ? String(authorizationError) : null,
+      });
     };
     socket = tls.connect({
       host,
@@ -195,15 +219,18 @@ function attachNativeRun(h) {
     return answer;
   };
 
-  const rejectedByNode = async ({ origin, certificates }) => {
+  const rejectedByNode = async ({ origin, certificates, nodeTrustedRecord }) => {
     if (isRejectedByBuiltInRoots(certificates)) {
       return 'untrusted certificate';
     }
     modules ??= npmModulesInSteps(h);
     modules.start();
-    const code = await certificateErrorInNode(origin);
+    const { isTrusted, error } = await nodeVerdictOn(origin);
     modules.stop();
-    return code;
+    if (isTrusted) {
+      recordNodeTrusts(nodeTrustedRecord);
+    }
+    return error;
   };
   Object.assign(h, { runNatively, rejectedByNode });
 }

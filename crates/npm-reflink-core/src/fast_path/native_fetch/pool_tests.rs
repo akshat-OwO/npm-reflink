@@ -11,7 +11,7 @@ use npm_reflink_testing::TempDir;
 use super::{
     Round,
     answers::OriginSlots,
-    needed_fetchers,
+    jobs_by_origin, needed_fetchers,
     pool::{DiskWork, Finished, Job, MOST_FETCHERS, Pool, UnpackQueue},
     tarball::{Downloaded, download},
     tests::{FakeRegistry, URL, files_under, tarball},
@@ -225,9 +225,15 @@ fn multi_origin_connection_budget_counts_per_origin_fetchers() {
             })
             .collect()
     };
-    assert_eq!(needed_fetchers(&make(1, 200), 15).unwrap(), 15);
-    assert_eq!(needed_fetchers(&make(5, 5), 15).unwrap(), 25);
-    assert!(needed_fetchers(&make(5, 15), 15).unwrap() > MOST_FETCHERS);
+    assert_eq!(
+        needed_fetchers(&jobs_by_origin(&make(1, 200)).unwrap(), 15),
+        15
+    );
+    assert_eq!(
+        needed_fetchers(&jobs_by_origin(&make(5, 5)).unwrap(), 15),
+        25
+    );
+    assert!(needed_fetchers(&jobs_by_origin(&make(5, 15)).unwrap(), 15) > MOST_FETCHERS);
 }
 
 #[test]

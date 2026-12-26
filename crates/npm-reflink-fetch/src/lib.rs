@@ -31,6 +31,18 @@ use crate::{
 const BUFFER_BYTES: usize = 64 * 1024;
 const REQUEST_BUFFER_BYTES: usize = 16 * 1024;
 
+pub fn built_in_roots_digest() -> [u8; 32] {
+    let mut digest = blake3::Hasher::new();
+    for root in TLS_SERVER_ROOTS {
+        let limits = root.name_constraints.as_deref().unwrap_or_default();
+        for part in [&*root.subject, &*root.subject_public_key_info, limits] {
+            digest.update(&part.len().to_le_bytes());
+            digest.update(part);
+        }
+    }
+    *digest.finalize().as_bytes()
+}
+
 pub struct HttpClient {
     agent: Agent,
     connector: RacingConnector,

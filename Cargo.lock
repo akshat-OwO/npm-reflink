@@ -775,6 +775,7 @@ dependencies = [
 name = "npm-reflink-fetch"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "npm-reflink-core",
  "rcgen",
  "rustls",

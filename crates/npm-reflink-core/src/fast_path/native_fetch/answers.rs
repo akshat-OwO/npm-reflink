@@ -120,6 +120,7 @@ pub(super) enum Failure {
     },
     Untrusted {
         server: UntrustedServer,
+        asked_origin: String,
         reason: String,
     },
     Unsupported(String),
@@ -162,6 +163,7 @@ pub(super) fn request_tarball(
     mut request: RegistryRequest,
 ) -> Result<Tarball, Failure> {
     let mut redirects = Vec::new();
+    let asked = request.url.clone();
     for _ in 0..=MOST_REDIRECTS {
         let key = format!("{REQUEST_CACHE_KEY_PREFIX}{}", request.url);
         match read_index_entry(cacache_dir, &key) {
@@ -184,7 +186,9 @@ pub(super) fn request_tarball(
                 server: UntrustedServer {
                     origin,
                     certificates: presented.iter().map(|der| BASE64.encode(der)).collect(),
+                    node_trusted_record: None,
                 },
+                asked_origin: request_origin_key(&asked).unwrap_or_default(),
                 reason,
             },
         })?;

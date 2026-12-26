@@ -25,6 +25,8 @@ server.on('tlsClientError', () => {});
 server.listen(0, '127.0.0.1', () => console.log(server.address().port));
 ";
 
+const RECORDS: &str = "v2/node-trusted";
+
 struct TlsProxy {
     child: Child,
     port: u16,
@@ -255,6 +257,7 @@ fn a_certificate_node_rejects_ends_as_in_npm() {
             "{case}: {log}"
         );
         assert!(!project.join("node_modules").exists(), "{case}");
+        assert!(!store.join(RECORDS).exists(), "{case}");
         assert_eq!(f.take_requests(), Vec::<String>::new(), "{case}");
     }
 }
@@ -306,6 +309,106 @@ fn a_certificate_only_node_trusts_still_installs() {
             "{case}"
         );
     }
+}
+
+#[test]
+fn only_the_first_install_from_a_server_node_trusts_tries_natively() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let served = issued(
+        &leaf("127.0.0.1"),
+        &[(DnType::CommonName, "Own Root")],
+        false,
+    );
+    let proxy = serve_tls(&f, "remembered", &served);
+    let extra = f.dir("roots").join("remembered.pem");
+    fs::write(&extra, served.root.unwrap().pem()).unwrap();
+    let bin = binary_without_extra_roots(&f);
+    let install = |case: &str, record: Option<(&str, &str)>, https: bool| {
+        let project = if https {
+            https_project(&f, case, &proxy)
+        } else {
+            f.project(case)
+        };
+        let cache = f.dir(&format!("{case}-cache"));
+        let store = f.dir(&format!("{case}-store"));
+        if let Some((name, contents)) = record {
+            fs::create_dir_all(store.join(RECORDS)).unwrap();
+            fs::write(store.join(RECORDS).join(name), contents).unwrap();
+        }
+        let out = f
+            .hooked(&project, &cache, &store, CI, NATIVE)
+            .env("NODE_EXTRA_CA_CERTS", &extra)
+            .env("NPM_REFLINK_BIN", &bin)
+            .output()
+            .unwrap();
+        assert_ok(&out, case);
+        let log = stderr_str(&out);
+        assert!(log.contains("fast-path status=done"), "{case}: {log}");
+        (store.join(RECORDS), log)
+    };
+    let tried = "invalid peer certificate";
+    let (records, log) = install("first", None, true);
+    assert!(log.contains(tried), "{log}");
+    let written: Vec<_> = fs::read_dir(&records).unwrap().flatten().collect();
+    let [record] = written.as_slice() else {
+        panic!("{written:?}");
+    };
+    let name = record.file_name().into_string().unwrap();
+    let fresh = fs::read_to_string(record.path()).unwrap();
+    let recorded: u64 = fresh.trim_end().parse().unwrap();
+
+    let (_, log) = install("second", Some((&name, &fresh)), true);
+    assert!(!log.contains(tried), "{log}");
+    assert!(log.contains("only Node trusts the certificate"), "{log}");
+
+    let expired = (recorded - 31 * 24 * 60 * 60).to_string();
+    for (case, contents) in [("expired", expired.as_str()), ("damaged", "?")] {
+        let (records, log) = install(case, Some((&name, contents)), true);
+        assert!(log.contains(tried), "{case}: {log}");
+        let renewed = fs::read_to_string(records.join(&name)).unwrap();
+        assert!(
+            renewed.trim_end().parse::<u64>().unwrap() >= recorded,
+            "{case}"
+        );
+    }
+
+    let (_, log) = install("other-registry", Some((&name, &fresh)), false);
+    let native = format!("native fetch: {} packages", f.packages.len());
+    assert!(log.contains(&native), "{log}");
+}
+
+#[test]
+fn a_record_that_cannot_be_written_changes_nothing() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let served = issued(
+        &leaf("127.0.0.1"),
+        &[(DnType::CommonName, "Own Root")],
+        false,
+    );
+    let proxy = serve_tls(&f, "unwritable", &served);
+    let extra = f.dir("roots").join("unwritable.pem");
+    fs::write(&extra, served.root.unwrap().pem()).unwrap();
+    let store = f.dir("unwritable-store");
+    fs::create_dir_all(store.join("v2")).unwrap();
+    fs::write(store.join(RECORDS), "in the way").unwrap();
+    let project = https_project(&f, "unwritable", &proxy);
+    let out = f
+        .hooked(&project, &f.dir("unwritable-cache"), &store, CI, NATIVE)
+        .env("NODE_EXTRA_CA_CERTS", &extra)
+        .env("NPM_REFLINK_BIN", binary_without_extra_roots(&f))
+        .env_remove("NPM_REFLINK_DEBUG")
+        .output()
+        .unwrap();
+    assert_ok(&out, "unwritable");
+    let shown = stderr_str(&out);
+    assert!(!shown.contains("record"), "{shown}");
+    assert!(project.join("node_modules/.package-lock.json").is_file());
 }
 
 const TRUST_CASES: &str = r"

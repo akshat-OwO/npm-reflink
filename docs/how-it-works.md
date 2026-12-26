@@ -183,6 +183,7 @@ The Package Store lives in `~/.npm-reflink`, or in `$NPM_REFLINK_DIR`.
 | `v2/integrity` | The integrity memo. |
 | `v2/git` | The Git Memo. |
 | `v2/npm-answers` | What npm asked and was told about tags, Git repositories and URLs that a bundled package satisfies, one file per project folder, and one ending in `-ci` for `npm ci` ([ADR 0016](adr/0016-remember-npms-answers-for-packages-it-cannot-check.md)). |
+| `v2/node-trusted` | One small file for each server whose certificate Node accepted and Mozilla's roots rejected. For 30 days, installs leave downloads from it to npm's pacote ([ADR 0018](adr/0018-download-plain-registry-tarballs-in-rust.md)). |
 | `v2/install-scripts` | Whether each Store Entry's `package.json` has a `preinstall`, `install` or `postinstall` script, one line per entry: its SHA-512 in hex, then `Y` or `N`. A linked Fast-Path Install writes the Hidden Lockfile's `hasInstallScript` from it, reads `package.json` only for entries it doesn't list yet and appends their answers. It skips the record and reads every `package.json` when the record holds more than 64 lines per package the install needs. A line that isn't whole counts as missing. `gc` drops the lines of removed entries ([ADR 0011](adr/0011-record-install-scripts-per-store-entry.md)). |
 | `v2/trash` | Replaced and removed folders waiting for deletion. |
 
