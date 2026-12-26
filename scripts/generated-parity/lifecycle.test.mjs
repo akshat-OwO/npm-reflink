@@ -47,22 +47,24 @@ test('the generated shell refuses other commands and packages, and nightly never
 
 test('lifecycle checks reject empty controls and identify changes inside a script', () => {
   const seed = 'scripts-required';
-  const trace = [{ event: 'required:install', cwd: 'required', args: ['two words', '17'], env: { PATH: 'bin' } }];
+  const env = { PATH: 'bin', npm_config_cache: 'cache', npm_config_prefix: 'prefix' };
+  const trace = [{ event: 'required:install', cwd: 'required', args: ['two words', '17'], env }];
   const plain = { exit: 17, stdout: '', trace };
   assert.throws(() => checkLifecycle(seed, { ...plain, trace: [] }, plain), /incomplete plain npm lifecycle/);
   assert.equal(checkLifecycle(seed, plain, structuredClone(plain)), undefined);
   const hooked = structuredClone(plain);
   hooked.hookEnv = { NPM_REFLINK_ACTIVE_DIRS: 'project' };
   assert.match(checkLifecycle(seed, plain, hooked).text, /NPM_REFLINK_ACTIVE_DIRS/);
-  Object.assign(hooked.trace[0].env, hooked.hookEnv);
+  hooked.trace[0].env = { ...hooked.hookEnv, ...env };
   assert.equal(checkLifecycle(seed, plain, hooked), undefined);
   for (const [field, changed] of [
     ['cwd', { cwd: 'elsewhere' }],
     ['args', { args: ['two', 'words', '17'] }],
     ['PATH', { env: {} }],
+    ['environment order', { env: { PATH: 'bin', npm_config_prefix: 'prefix', npm_config_cache: 'cache' } }],
     ['event 1', { event: 'required:postinstall' }],
   ]) {
     const diff = checkLifecycle(seed, plain, { trace: [{ ...trace[0], ...changed }] });
-    assert.ok(diff.text.includes(field), field);
+    assert.ok(diff?.text.includes(field), field);
   }
 });

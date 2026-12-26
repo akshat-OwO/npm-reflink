@@ -134,5 +134,14 @@ export function checkLifecycle(seed, plain, other) {
       if (env[key] !== b.env[key]) fields.push(key);
     }
     if (fields.length) return { kind: 'lifecycle', text: `${a.event} differs in ${fields.join(', ')}` };
+    const expectedKeys = Object.keys(a.env);
+    const actualKeys = Object.keys(b.env).filter((key) => !Object.hasOwn(other.hookEnv ?? {}, key));
+    const at = expectedKeys.findIndex((key, index) => key !== actualKeys[index]);
+    if (at !== -1) {
+      return {
+        kind: 'lifecycle',
+        text: `${a.event} environment order at key ${at + 1}: ${expectedKeys[at]} -> ${actualKeys[at]}`,
+      };
+    }
   }
 }

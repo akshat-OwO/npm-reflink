@@ -540,7 +540,7 @@ test('run.mjs CLI validates --baseline-bin, --shrink-kind, and --assert-no-hardl
   assert.match(conflict.stderr, /--baseline-bin cannot be combined with --control/);
 });
 
-test('replay and failure reports preserve --assert-no-hardlinks when enabled', () => {
+test('replay and failure reports preserve the hardlink and differential checks', () => {
   assert.equal(
     replay({ seed: 's-1', npm: '11.21.3' }),
     'node scripts/generated-parity/run.mjs --npm 11.21.3 --seed s-1',
@@ -566,7 +566,14 @@ test('replay and failure reports preserve --assert-no-hardlinks when enabled', (
   assert.match(failures([withFlag])[0], /reproduce: node scripts\/generated-parity\/run\.mjs --npm 11\.21\.3 --seed s-hl --assert-no-hardlinks/);
   assert.match(renderSummary([withFlag]), /--seed s-hl --assert-no-hardlinks/);
   assert.doesNotMatch(failures([withoutFlag])[0], /--assert-no-hardlinks/);
-  assert.doesNotMatch(renderSummary([withoutFlag]), /--assert-no-hardlinks/);
+  assert.doesNotMatch(renderSummary([withoutFlag]), /--assert-no-hardlinks|--baseline-bin/);
+  const paths = [{ kind: 'path', step: 1, text: 'expected done, actual fallback' }];
+  const differential = {
+    ...withFlag,
+    failure: { ...hardlinkFailure, differences: paths },
+    triage: { verdict: 'new-regression', paths },
+  };
+  assert.match(renderSummary([differential]), /--seed s-hl --assert-no-hardlinks --baseline-bin "\$BASELINE_BIN"/);
 });
 
 test('plain-npm content fluctuation never hides a missing file on head', async (t) => {

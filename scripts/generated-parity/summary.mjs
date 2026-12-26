@@ -28,18 +28,23 @@ export const nameOf = (known) => (typeof known === 'number' ? `#${known}` : know
 
 const LINES = 12;
 
-export const replay = ({ seed, npm, assertNoHardlinks }) =>
-  `node scripts/generated-parity/run.mjs --npm ${npm} --seed ${seed}${assertNoHardlinks ? ' --assert-no-hardlinks' : ''}`;
+export function replay({ seed, npm, assertNoHardlinks, triage }) {
+  const args = [`node scripts/generated-parity/run.mjs --npm ${npm} --seed ${seed}`];
+  if (assertNoHardlinks) args.push('--assert-no-hardlinks');
+  if (triage?.paths?.length) args.push('--baseline-bin "$BASELINE_BIN"');
+  return args.join(' ');
+}
 
 /** One text per failing result: the seed, the shrunk project and what differs. */
 export function failures(results) {
   return results
     .filter(({ failure }) => failure)
-    .map(({ seed, npm, assertNoHardlinks, failure, triage }) => {
+    .map((entry) => {
+      const { seed, npm, failure, triage } = entry;
       if (failure.stopped !== undefined) {
         return [
           `${seed}, npm ${npm}: ${nameOf(failure.stopped)} no longer differs`,
-          `reproduce: ${replay({ seed, npm, assertNoHardlinks })}`,
+          `reproduce: ${replay(entry)}`,
           failure.description,
           'Check that it is gone, then delete its rule in known-issues.mjs, its case in known-cases.mjs and any row in docs/platforms.md.',
         ].join('\n');
@@ -53,7 +58,7 @@ export function failures(results) {
       return [
         `${prefix}seed ${seed}, npm ${npm}: step ${step} differs (${taken.status}${taken.reason ? `: ${taken.reason}` : ''})`,
         ...(triage?.detail ? [`triage: ${triage.detail}`] : []),
-        `reproduce: ${replay({ seed, npm, assertNoHardlinks })}`,
+        `reproduce: ${replay(entry)}`,
         description,
         'differences, plain npm -> npm-reflink:',
         ...lines,
