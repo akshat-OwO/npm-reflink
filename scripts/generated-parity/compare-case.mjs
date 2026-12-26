@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compareRuns, inconclusive, installPath, settle } from '../nightly-parity/compare.mjs';
+import { checkLifecycle, isLifecycleCase } from './lifecycle.mjs';
 import { splitKnown } from './known-issues.mjs';
 import { applyEdits, writeProject } from './project.mjs';
 
@@ -79,10 +80,11 @@ export class CaseRunner {
     writeProject(sandbox.checkout, testCase);
     if (lockfile) fs.writeFileSync(path.join(sandbox.checkout, 'package-lock.json'), lockfile);
     const runs = [];
+    const lifecycle = isLifecycleCase(testCase);
     for (const [index, { edits, run }] of testCase.steps.slice(0, count).entries()) {
       await applyEdits(sandbox.checkout, edits, (name) => sandbox.remove(path.join('project', name)));
       runs.push(
-        await sandbox.npmIn({ ...side, dir, debug: !again }, sandbox.checkout, {
+        await sandbox.npmIn({ ...side, dir, debug: !again, lifecycle }, sandbox.checkout, {
           args: run,
           timeoutMs: this.timeoutMs,
           log: `${index + 1}.${dir}`,
@@ -164,6 +166,14 @@ export class CaseRunner {
       const result = { run: step.run, exit: plain[index].exit, path: taken, known, differences: [], discarded: 0 };
       const diffKeys = new Map();
       steps.push(result);
+      if (isLifecycleCase(testCase)) {
+        result.lifecycle = { plain: plain[index].trace, other: reflink[index].trace };
+        const difference = checkLifecycle(testCase.seed, plain[index], reflink[index]);
+        if (difference) {
+          result.differences.push(difference);
+          diffKeys.set('lifecycle\0', difference);
+        }
+      }
       if (taken.status === 'not-loaded' && !this.control) {
         const hookDiff = { kind: 'hook', text: 'the hook did not load', intermittent: false };
         result.differences.push(hookDiff);
