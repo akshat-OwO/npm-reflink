@@ -64,5 +64,8 @@ module.exports = {
   patchBinLinksFixBin,
   nodeOptionWords,
   changesFetches,
+  loadsOnly,
   readsOpensslCertificates,
+  trustsOnlyBuiltInRoots,
+  mayHaveIssued,
 };

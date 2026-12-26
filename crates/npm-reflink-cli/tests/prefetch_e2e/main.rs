@@ -20,6 +20,8 @@ use npm_reflink_testing::TempDir;
 use support::*;
 
 #[cfg(test)]
+mod certificates;
+#[cfg(test)]
 mod native_fetch;
 #[cfg(test)]
 mod support;

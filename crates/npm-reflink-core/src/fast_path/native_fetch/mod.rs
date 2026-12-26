@@ -16,7 +16,7 @@ use crate::{
         options::{FastPathOptions, debug_log, ms},
         prefetch::PrefetchRequest,
         prefetch_session::EarlyStaging,
-        result::{FastPathError, FastPathResult},
+        result::{FastPathError, FastPathResult, UntrustedServer},
         run::{RunCtx, run_fast_path_inner},
     },
     progress,
@@ -74,7 +74,7 @@ pub(crate) enum Downloads {
     Complete(BTreeSet<Integrity>),
     Partial {
         fetched: BTreeSet<Integrity>,
-        untrusted_origin: Option<String>,
+        untrusted: Option<UntrustedServer>,
     },
     Refused {
         integrity: Integrity,
@@ -191,7 +191,7 @@ impl NativeRun<'_> {
         let mut succeeded = 0;
         let mut failure: Option<String> = None;
         let mut refused = None;
-        let mut untrusted_origin = None;
+        let mut untrusted = None;
         let mut cancel = false;
         let mut finished = 0;
         while finished < total {
@@ -223,12 +223,12 @@ impl NativeRun<'_> {
                             Failure::Refused { code } => {
                                 refused.get_or_insert((integrity, code));
                             }
-                            Failure::Untrusted { origin, .. } => {
-                                untrusted_origin.get_or_insert(origin);
+                            Failure::Untrusted { server, .. } => {
+                                untrusted.get_or_insert(server);
                             }
                             Failure::Unsupported(_) => {}
                         }
-                        if !cancel && (refused.is_some() || untrusted_origin.is_some()) {
+                        if !cancel && (refused.is_some() || untrusted.is_some()) {
                             cancel = true;
                             pool.cancel();
                         }
@@ -240,7 +240,7 @@ impl NativeRun<'_> {
                 }
                 event = pool.poll();
             }
-            if refused.is_some() || untrusted_origin.is_some() {
+            if refused.is_some() || untrusted.is_some() {
                 break;
             }
             if !stored.is_empty() {
@@ -267,10 +267,7 @@ impl NativeRun<'_> {
             self.leave_to_npm(debug, total - succeeded, &reason);
             return match refused {
                 Some((integrity, code)) => Downloads::Refused { integrity, code },
-                None => Downloads::Partial {
-                    fetched,
-                    untrusted_origin,
-                },
+                None => Downloads::Partial { fetched, untrusted },
             };
         }
         progress::done(progress::StepKind::Download, || {

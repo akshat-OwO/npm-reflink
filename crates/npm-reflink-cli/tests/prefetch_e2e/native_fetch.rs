@@ -78,6 +78,75 @@ fn plain_npm_installs_offline_from_a_cache_the_native_fetch_filled() {
     assert!(!report.contains("garbage-collected"), "{report}");
 }
 
+fn cached_answers(cache: &Path) -> Vec<serde_json::Value> {
+    let mut folders = vec![cache.join("_cacache/index-v5")];
+    let mut answers = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            for line in fs::read_to_string(path).unwrap().lines() {
+                let Some((_, json)) = line.split_once('\t') else {
+                    continue;
+                };
+                let mut answer: serde_json::Value = serde_json::from_str(json).unwrap();
+                answer.as_object_mut().unwrap().remove("time");
+                answer["metadata"].as_object_mut().unwrap().remove("time");
+                answers.push(answer);
+            }
+        }
+    }
+    answers.sort_by_key(|answer| answer["key"].to_string());
+    answers
+}
+
+#[test]
+fn npms_cache_holds_what_npm_would_keep_of_each_answer() {
+    if !assert_npm_available() {
+        return;
+    }
+    let served: [(&str, Serve); 6] = [
+        ("never-kept", Serve::With(&[("Cache-Control", "no-store")])),
+        (
+            "never-kept-private",
+            Serve::With(&[("Cache-Control", "private, no-store"), ("ETag", "\"e\"")]),
+        ),
+        ("kept-private", Serve::With(&[("Cache-Control", "private")])),
+        (
+            "varies-by-login",
+            Serve::With(&[("Vary", "Authorization, npm-command")]),
+        ),
+        (
+            "varies-by-client",
+            Serve::With(&[("Vary", "User-Agent, Connection, Accept, Accept-Encoding")]),
+        ),
+        ("varies-by-all", Serve::With(&[("Vary", "*")])),
+    ];
+    let packages = served.iter().map(|(name, _)| Pkg::plain(name)).collect();
+    let f = Fixture::new(packages, &served);
+    let vanilla_cache = f.dir("vanilla-cache");
+    assert_ok(
+        &f.npm(&f.project("vanilla"), &vanilla_cache, CI)
+            .output()
+            .unwrap(),
+        "vanilla npm ci",
+    );
+    let cache = f.dir("cache");
+    let out = f
+        .hooked(&f.project("hooked"), &cache, &f.dir("store"), CI, NATIVE)
+        .output()
+        .unwrap();
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr_str(&out);
+    assert!(log.contains("native fetch: 6 packages in "), "{log}");
+    let kept = cached_answers(&vanilla_cache);
+    assert_eq!(kept.len(), 4);
+    assert_eq!(cached_answers(&cache), kept);
+}
+
 #[test]
 fn an_offline_install_asks_the_registry_for_nothing() {
     if !assert_npm_available() {
@@ -120,6 +189,7 @@ const path = require('node:path');
 const {
   nodeOptionWords,
   changesFetches,
+  loadsOnly,
   readsOpensslCertificates,
 } = require(process.argv[1]);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'native-fetch-opt-'));
@@ -152,6 +222,18 @@ try {
   }
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+for (const [options, only] of [
+  ['--require /h/hook.cjs', true],
+  ['--require=/h/hook.cjs', true],
+  ['--require "/h/hook.cjs"', true],
+  ['--require="/h/hook.cjs"', true],
+  ['--require /h/hook.cjs --use-system-ca', false],
+  ['--require /h/hook.cjsx', false],
+  ['--require /h/other.cjs', false],
+  [undefined, false],
+]) {
+  assert.equal(loadsOnly('/h/hook.cjs', options), only, options);
 }
 const shared = { node_shared_openssl: true };
 const dir = { SSL_CERT_DIR: '/etc/ssl/certs' };

@@ -1,11 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
-use ureq::{
-    Error,
-    unversioned::transport::{ConnectionDetails, Connector, Transport},
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,25 +44,16 @@ impl FirstHandshake {
             (self.state.report)(Handshake::Started);
         }
     }
-}
 
-impl std::fmt::Debug for FirstHandshake {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FirstHandshake").finish_non_exhaustive()
+    pub(crate) fn succeeded(&self) {
+        if !self.state.trusted.swap(true, Ordering::SeqCst) {
+            (self.state.report)(Handshake::Trusted);
+        }
     }
 }
 
-impl<In: Transport> Connector<In> for FirstHandshake {
-    type Out = In;
-
-    fn connect(
-        &self,
-        details: &ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<In>, Error> {
-        if details.needs_tls() && !self.state.trusted.swap(true, Ordering::SeqCst) {
-            (self.state.report)(Handshake::Trusted);
-        }
-        Ok(chained)
+impl fmt::Debug for FirstHandshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FirstHandshake").finish_non_exhaustive()
     }
 }

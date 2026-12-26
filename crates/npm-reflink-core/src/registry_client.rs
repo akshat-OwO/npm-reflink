@@ -47,10 +47,14 @@ pub struct ClientSettings {
 }
 
 #[derive(Debug, Error)]
-#[error("{0}")]
 pub enum RegistryError {
+    #[error("{0}")]
     Failed(String),
-    UntrustedCertificate(String),
+    #[error("{reason}")]
+    UntrustedCertificate {
+        reason: String,
+        presented: Vec<Vec<u8>>,
+    },
 }
 
 pub trait RegistryClient: Send + Sync {

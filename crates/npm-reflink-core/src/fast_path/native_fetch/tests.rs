@@ -34,7 +34,7 @@ impl RegistryClient for FakeRegistry {
         let (status, headers, body) = self
             .replies
             .get(&request.url)
-            .ok_or_else(|| RegistryError("connection refused".to_owned()))?;
+            .ok_or_else(|| RegistryError::Failed("connection refused".to_owned()))?;
         Ok(RegistryResponse {
             status: *status,
             headers: headers
@@ -227,22 +227,8 @@ fn answers_npm_would_not_keep_leave_no_trace() {
             Some(refused("EINTEGRITY")),
         ),
         (
-            "no-store",
-            Some((
-                200,
-                header("cache-control", "private, no-store"),
-                small.clone(),
-            )),
-            None,
-        ),
-        (
             "encoded",
             Some((200, header("content-encoding", "gzip"), small.clone())),
-            None,
-        ),
-        (
-            "varies by credentials",
-            Some((200, header("vary", "Authorization"), small.clone())),
             None,
         ),
         (
@@ -290,6 +276,83 @@ fn answers_npm_would_not_keep_leave_no_trace() {
             "{case}"
         );
     }
+}
+
+#[test]
+fn no_store_answers_fill_the_store_and_leave_npms_cache_alone() {
+    for filler in [10, 1_500_000] {
+        for (cache_control, kept) in [
+            ("no-store", false),
+            ("private, no-store, max-age=0", false),
+            ("private, max-age=60", true),
+            ("No-Store", true),
+            ("no-store, pre-check=0, post-check=0", true),
+        ] {
+            let (bytes, integrity) = tarball(filler);
+            let headers = vec![("Cache-Control", cache_control.to_owned())];
+            let fetched = fetch(vec![(URL, (200, headers, bytes))], integrity, false);
+            assert_eq!(fetched.result, Ok(()), "{cache_control}");
+            assert!(fetched.bridge.store().lookup(&integrity).is_some());
+            let cacache = fetched.bridge.cacache_dir();
+            let files = if kept { 2 } else { 0 };
+            assert_eq!(files_under(cacache), files, "{cache_control} {filler}");
+        }
+    }
+}
+
+#[test]
+fn answers_that_vary_by_credentials_are_kept_with_them() {
+    let (bytes, integrity) = tarball(10);
+    let headers = vec![("Vary", "Authorization".to_owned())];
+    let fetched = fetch(vec![(URL, (200, headers, bytes))], integrity, false);
+    assert_eq!(fetched.result, Ok(()));
+    let entries = read_request_cache_entries(fetched.bridge.cacache_dir(), URL).unwrap();
+    assert_eq!(
+        entries[0].metadata["reqHeaders"],
+        serde_json::json!({ "authorization": "Bearer tok" })
+    );
+}
+
+#[test]
+fn an_untrusted_server_is_named_with_its_certificates() {
+    struct Untrusted;
+
+    impl RegistryClient for Untrusted {
+        fn get(&self, _request: &RegistryRequest) -> Result<RegistryResponse, RegistryError> {
+            Err(RegistryError::UntrustedCertificate {
+                reason: "unknown issuer".to_owned(),
+                presented: vec![b"leaf".to_vec(), b"issuer".to_vec()],
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let bridge = CacacheBridge::new(
+        Store::new(dir.path().join("store")),
+        dir.path().join("_cacache"),
+    );
+    let failure = download(
+        &Untrusted,
+        &bridge,
+        &OriginSlots::new(1),
+        &DiskWork::new(),
+        Job {
+            integrity: tarball(10).1,
+            request: RegistryRequest {
+                url: URL.to_owned(),
+                headers: Vec::new(),
+                stays_on_host: false,
+            },
+        },
+    )
+    .err()
+    .unwrap();
+    let Failure::Untrusted { server, reason } = failure else {
+        panic!("{failure}");
+    };
+    assert_eq!(reason, "unknown issuer");
+    assert_eq!(server.origin, "https://registry.test:443");
+    assert_eq!(server.certificates, ["bGVhZg==", "aXNzdWVy"]);
 }
 
 #[test]

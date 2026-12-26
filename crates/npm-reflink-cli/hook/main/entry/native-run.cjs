@@ -195,10 +195,13 @@ function attachNativeRun(h) {
     return answer;
   };
 
-  const rejectedByNode = async ({ untrustedOrigin }) => {
+  const rejectedByNode = async ({ origin, certificates }) => {
+    if (isRejectedByBuiltInRoots(certificates)) {
+      return 'untrusted certificate';
+    }
     modules ??= npmModulesInSteps(h);
     modules.start();
-    const code = await certificateErrorInNode(untrustedOrigin);
+    const code = await certificateErrorInNode(origin);
     modules.stop();
     return code;
   };

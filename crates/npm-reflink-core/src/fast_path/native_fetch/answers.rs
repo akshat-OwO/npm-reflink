@@ -7,8 +7,11 @@ use std::{
     time::SystemTime,
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD as BASE64};
+
 use crate::{
     cacache::{CachedAnswer, REQUEST_CACHE_KEY_PREFIX, read_index_entry},
+    fast_path::result::UntrustedServer,
     registry_client::{RegistryClient, RegistryError, RegistryRequest, RegistryResponse},
 };
 
@@ -112,8 +115,13 @@ const KEPT_RESPONSE_HEADERS: [&str; 12] = [
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Failure {
-    Refused { code: String },
-    Untrusted { origin: String, reason: String },
+    Refused {
+        code: String,
+    },
+    Untrusted {
+        server: UntrustedServer,
+        reason: String,
+    },
     Unsupported(String),
 }
 
@@ -172,7 +180,13 @@ pub(super) fn request_tarball(
             body,
         } = client.get(&request).map_err(|err| match err {
             RegistryError::Failed(reason) => Failure::Unsupported(reason),
-            RegistryError::UntrustedCertificate(reason) => Failure::Untrusted { origin, reason },
+            RegistryError::UntrustedCertificate { reason, presented } => Failure::Untrusted {
+                server: UntrustedServer {
+                    origin,
+                    certificates: presented.iter().map(|der| BASE64.encode(der)).collect(),
+                },
+                reason,
+            },
         })?;
         let headers = joined(headers)?;
         match status {
@@ -283,9 +297,13 @@ fn cached_answer(
     }
     let mut request_headers = BTreeMap::new();
     for name in tokens(headers.get("vary")) {
-        if let Some((_, value)) = request.headers.iter().find(|(sent, _)| *sent == name) {
-            request_headers.insert(name, value.clone());
-        }
+        let sent = request.headers.iter().find(|(sent, _)| *sent == name);
+        let value = match sent {
+            Some((_, value)) => value.clone(),
+            None if name == "connection" => "keep-alive".to_owned(),
+            None => continue,
+        };
+        request_headers.insert(name, value);
     }
     let response_headers = KEPT_RESPONSE_HEADERS
         .iter()

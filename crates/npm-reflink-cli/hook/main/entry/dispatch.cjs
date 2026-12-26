@@ -138,7 +138,7 @@ function dispatchFastPath(h) {
   };
 
   const fetchTheRest = async (result) => {
-    const rejection = result.untrustedOrigin ? await rejectedByNode(result) : null;
+    const rejection = result.untrusted ? await rejectedByNode(result.untrusted) : null;
     if (!rejection) {
       return withDownloads(h).prefetchFastPath(result);
     }

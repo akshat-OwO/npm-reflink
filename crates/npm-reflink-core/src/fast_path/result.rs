@@ -33,6 +33,13 @@ use crate::{
     store::{RepairNotice, StoreError},
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UntrustedServer {
+    pub origin: String,
+    pub certificates: Vec<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum FastPathError {
     #[error("Package Store error: {0}")]
@@ -198,7 +205,7 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "is_false")]
     pub early_staging: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub untrusted_origin: Option<String>,
+    pub untrusted: Option<UntrustedServer>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub downloaded: usize,
     #[serde(skip)]
@@ -300,7 +307,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
-            untrusted_origin: None,
+            untrusted: None,
             downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
@@ -363,7 +370,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
-            untrusted_origin: None,
+            untrusted: None,
             downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),
@@ -420,7 +427,7 @@ impl FastPathResult {
             git_prepare: Vec::new(),
             prefetch: Vec::new(),
             early_staging: false,
-            untrusted_origin: None,
+            untrusted: None,
             downloaded: 0,
             deferred_trash: None,
             repaired: Vec::new(),

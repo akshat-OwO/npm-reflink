@@ -37,7 +37,7 @@ fn one_connection_serves_several_requests() {
         }
         heads
     });
-    let client = HttpClient::new(settings());
+    let client = HttpClient::new(settings()).unwrap();
     let mut answers = Vec::new();
     for path in ["one", "two"] {
         let mut response = client
@@ -75,6 +75,7 @@ fn a_short_body_is_an_error() {
             .unwrap();
     });
     let mut response = HttpClient::new(settings())
+        .unwrap()
         .get(&RegistryRequest {
             url: format!("http://{address}/a.tgz"),
             headers: Vec::new(),
@@ -123,7 +124,8 @@ fn stalled_request_times_out_and_cancel_unblocks_it() {
     let short = HttpClient::new(ClientSettings {
         max_sockets: 1,
         timeout: Duration::from_millis(150),
-    });
+    })
+    .unwrap();
     let err = short
         .get(&RegistryRequest {
             url: format!("http://{address}/stall"),
@@ -134,10 +136,13 @@ fn stalled_request_times_out_and_cancel_unblocks_it() {
         .expect("stalled request should time out");
     assert!(!err.to_string().is_empty());
 
-    let client = HttpClient::shared(ClientSettings {
-        max_sockets: 1,
-        timeout: Duration::from_secs(30),
-    });
+    let client = Arc::new(
+        HttpClient::new(ClientSettings {
+            max_sockets: 1,
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap(),
+    );
     let client_worker = Arc::clone(&client);
     let worker = thread::spawn(move || {
         client_worker.get(&RegistryRequest {

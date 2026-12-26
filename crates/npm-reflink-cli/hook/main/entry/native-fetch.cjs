@@ -46,6 +46,13 @@ function readsOpensslCertificates(env, build) {
   return Boolean(build && build.node_shared_openssl && (env.SSL_CERT_DIR || env.SSL_CERT_FILE));
 }
 
+function loadsOnly(file, options) {
+  return [' ', '='].some(
+    (joint) =>
+      options === `--require${joint}${file}` || options === `--require${joint}"${file}"`,
+  );
+}
+
 function canFetchNatively() {
   const { env } = process;
   if (env.NPM_REFLINK_NATIVE_FETCH === '0' || process.platform === 'win32') {
@@ -57,7 +64,7 @@ function canFetchNatively() {
     return false;
   }
   const loader = module.parent && module.parent.filename;
-  if (process.execArgv.length === 0 && env.NODE_OPTIONS === `--require ${loader}`) {
+  if (process.execArgv.length === 0 && loadsOnly(loader, env.NODE_OPTIONS)) {
     return true;
   }
   const words = [...process.execArgv, ...nodeOptionWords(env.NODE_OPTIONS || '')];

@@ -100,6 +100,7 @@ pub enum Serve {
     Moved,
     Private,
     Unavailable(Arc<AtomicUsize>),
+    With(&'static [(&'static str, &'static str)]),
 }
 
 pub type PacoteHeaders = (String, Vec<String>);
@@ -145,6 +146,14 @@ impl Fixture {
                 seen_headers.lock().unwrap().push((path.to_owned(), pacote));
                 let moved = path.strip_prefix(MOVED);
                 let (serve, body) = routes.get(moved.unwrap_or(path))?;
+                if let Serve::With(headers) = serve {
+                    let mut reply = HttpReply::ok("application/octet-stream", body.clone());
+                    reply.headers = headers
+                        .iter()
+                        .map(|(name, value)| (*name, (*value).to_owned()))
+                        .collect();
+                    return Some(reply);
+                }
                 let body = match serve {
                     Serve::Moved if moved.is_none() => {
                         let mut reply = HttpReply::status("301 Moved Permanently");
@@ -163,9 +172,11 @@ impl Fixture {
                     {
                         return Some(HttpReply::status("503 Service Unavailable"));
                     }
-                    Serve::Tarball | Serve::Moved | Serve::Private | Serve::Unavailable(_) => {
-                        body.clone()
-                    }
+                    Serve::Tarball
+                    | Serve::Moved
+                    | Serve::Private
+                    | Serve::Unavailable(_)
+                    | Serve::With(_) => body.clone(),
                     Serve::NotFound => return None,
                     Serve::Corrupt => body.iter().rev().copied().collect(),
                     Serve::Held(released) => {

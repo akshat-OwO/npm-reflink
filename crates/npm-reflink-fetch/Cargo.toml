@@ -9,6 +9,10 @@ repository.workspace = true
 npm-reflink-core.workspace = true
 rustls.workspace = true
 ureq.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true

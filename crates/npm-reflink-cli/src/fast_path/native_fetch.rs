@@ -68,10 +68,12 @@ impl NativeFetch for InterruptibleFetch {
     fn connect(&mut self, settings: ClientSettings) -> Result<SharedClient, RegistryError> {
         self.listen()
             .map_err(|err| RegistryError::Failed(format!("can't listen for signals: {err}")))?;
-        let client = self
-            .client
-            .get_or_insert_with(|| Arc::new(HttpClient::reporting(settings, Box::new(notify_hook))));
-        Ok(Arc::clone(client))
+        if let Some(client) = &self.client {
+            return Ok(Arc::clone(client));
+        }
+        let client: SharedClient =
+            Arc::new(HttpClient::reporting(settings, Box::new(notify_hook))?);
+        Ok(Arc::clone(self.client.insert(client)))
     }
 
     fn interrupted(&self) -> bool {

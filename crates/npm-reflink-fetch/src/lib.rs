@@ -5,29 +5,31 @@ mod dns;
 mod handshake;
 #[cfg(test)]
 mod tests;
-
-use std::sync::Arc;
+mod tls;
+#[cfg(test)]
+mod tls_tests;
 
 use npm_reflink_core::registry_client::{
     ClientSettings, RegistryClient, RegistryError, RegistryRequest, RegistryResponse,
 };
-use rustls::crypto::{
-    SupportedKxGroup,
-    ring::kx_group::{SECP256R1, SECP384R1, X25519},
-};
+use rustls::RootCertStore;
 use ureq::{
     Agent,
     config::{AutoHeaderValue, Config},
-    tls::{RootCerts, TlsConfig, TlsProvider},
-    unversioned::transport::{Connector as _, RustlsConnector},
+    unversioned::transport::Connector as _,
 };
+use webpki_roots::TLS_SERVER_ROOTS;
 
 pub use crate::handshake::{Handshake, HandshakeReporter};
-use crate::{connect::RacingConnector, dns::CachingResolver, handshake::FirstHandshake};
+use crate::{
+    connect::RacingConnector,
+    dns::CachingResolver,
+    handshake::FirstHandshake,
+    tls::{TlsConnector, UntrustedChain},
+};
 
 const BUFFER_BYTES: usize = 64 * 1024;
 const REQUEST_BUFFER_BYTES: usize = 16 * 1024;
-const FIRST_KEY_SHARE_MOST_SERVERS_ACCEPT: [&dyn SupportedKxGroup; 3] = [X25519, SECP256R1, SECP384R1];
 
 pub struct HttpClient {
     agent: Agent,
@@ -36,23 +38,26 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    pub fn new(settings: ClientSettings) -> Self {
+    pub fn new(settings: ClientSettings) -> Result<Self, RegistryError> {
         Self::reporting(settings, Box::new(|_| {}))
     }
 
-    pub fn reporting(settings: ClientSettings, report: HandshakeReporter) -> Self {
+    pub fn reporting(
+        settings: ClientSettings,
+        report: HandshakeReporter,
+    ) -> Result<Self, RegistryError> {
+        let roots = RootCertStore {
+            roots: TLS_SERVER_ROOTS.to_vec(),
+        };
+        Self::trusting(roots, settings, report)
+    }
+
+    fn trusting(
+        roots: RootCertStore,
+        settings: ClientSettings,
+        report: HandshakeReporter,
+    ) -> Result<Self, RegistryError> {
         let first_handshake = FirstHandshake::new(report);
-        #[allow(
-            deprecated,
-            reason = "aws-lc-rs has not been built for every release target"
-        )]
-        let mut provider = rustls::crypto::ring::default_provider();
-        provider.kx_groups = FIRST_KEY_SHARE_MOST_SERVERS_ACCEPT.to_vec();
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::WebPki)
-            .unversioned_rustls_crypto_provider(Arc::new(provider))
-            .build();
         let config = Config::builder()
             .proxy(None)
             .http_status_as_error(false)
@@ -71,34 +76,30 @@ impl HttpClient {
             .output_buffer_size(REQUEST_BUFFER_BYTES)
             .max_idle_connections(settings.max_sockets.saturating_mul(4).max(64))
             .max_idle_connections_per_host(settings.max_sockets)
-            .tls_config(tls)
             .build();
         let connector = RacingConnector::default();
         let resolver = CachingResolver::new(connector.clone());
-        let chained = connector
-            .clone()
-            .chain(RustlsConnector::default())
-            .chain(first_handshake.clone());
-        Self {
+        let tls =
+            TlsConnector::new(roots, first_handshake.clone()).map_err(RegistryError::Failed)?;
+        let chained = connector.clone().chain(tls);
+        Ok(Self {
             agent: Agent::with_parts(config, chained, resolver),
             connector,
             first_handshake,
-        }
+        })
     }
 }
 
-fn registry_error(err: &ureq::Error) -> RegistryError {
-    let tls = match err {
-        ureq::Error::Rustls(tls) => Some(tls),
-        ureq::Error::Io(io) => io
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
-        _ => None,
-    };
-    if matches!(tls, Some(rustls::Error::InvalidCertificate(_))) {
-        RegistryError::UntrustedCertificate(err.to_string())
-    } else {
-        RegistryError::Failed(err.to_string())
+fn registry_error(err: ureq::Error) -> RegistryError {
+    match err {
+        ureq::Error::Other(other) => match other.downcast::<UntrustedChain>() {
+            Ok(chain) => RegistryError::UntrustedCertificate {
+                reason: chain.reason,
+                presented: chain.presented,
+            },
+            Err(other) => RegistryError::Failed(other.to_string()),
+        },
+        err => RegistryError::Failed(err.to_string()),
     }
 }
 
@@ -116,7 +117,7 @@ impl RegistryClient for HttpClient {
         for (name, value) in &request.headers {
             call = call.header(*name, value);
         }
-        let response = call.call().map_err(|err| registry_error(&err))?;
+        let response = call.call().map_err(registry_error)?;
         let (parts, body) = response.into_parts();
         let mut headers = Vec::with_capacity(parts.headers.len());
         for (name, value) in &parts.headers {
