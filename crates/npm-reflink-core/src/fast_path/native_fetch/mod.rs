@@ -168,18 +168,22 @@ impl NativeRun<'_> {
         let total = round.jobs.len();
         let deadline = started + self.fetch.budget();
         progress::start("Downloading", total);
-        let pool = Pool::start(round, bridge, started + self.fetch.budget() / 2);
+        let pool = Pool::start(round, bridge, deadline);
         early.stage(&[]);
         let mut fetched = BTreeSet::new();
+        let mut succeeded = 0;
         let mut failure: Option<String> = None;
         let mut refused = None;
+        let mut cancel = false;
         let mut finished = 0;
         while finished < total {
             if self.fetch.interrupted() {
+                pool.finish(true);
                 return Downloads::Interrupted;
             }
             if Instant::now() >= deadline {
                 failure.get_or_insert_with(|| "out of time".to_owned());
+                cancel = true;
                 break;
             }
             let mut stored = Vec::new();
@@ -189,6 +193,7 @@ impl NativeRun<'_> {
                     Finished::Stored(integrity) => stored.push(integrity),
                     Finished::Cached(integrity) => {
                         finished += 1;
+                        succeeded += 1;
                         fetched.insert(integrity);
                         progress::advance(1);
                     }
@@ -198,6 +203,8 @@ impl NativeRun<'_> {
                         failure.get_or_insert_with(|| why.to_string());
                         if let Failure::Refused { code } = why {
                             refused.get_or_insert((integrity, code));
+                            cancel = true;
+                            pool.cancel();
                         }
                     }
                     Finished::Ended => {
@@ -207,28 +214,31 @@ impl NativeRun<'_> {
                 }
                 event = pool.poll();
             }
+            if refused.is_some() {
+                break;
+            }
             if !stored.is_empty() {
                 early.stage(&stored);
             }
         }
-        pool.stop();
+        pool.finish(cancel);
         if self.fetch.interrupted() {
             return Downloads::Interrupted;
         }
         self.fetch.finished();
-        self.downloaded += fetched.len();
-        counters::add(Counter::NativeFetchTarballs, fetched.len() as u64);
+        self.downloaded += succeeded;
+        counters::add(Counter::NativeFetchTarballs, succeeded as u64);
         if debug {
             debug_log(format_args!(
                 "[npm-reflink] native fetch: {} packages in {:.2}ms, {} staged meanwhile",
-                fetched.len(),
+                succeeded,
                 ms(started.elapsed()),
                 early.staged(),
             ));
         }
-        if fetched.len() < total {
+        if succeeded < total {
             let reason = failure.unwrap_or_else(|| "out of time".to_owned());
-            self.leave_to_npm(debug, total - fetched.len(), &reason);
+            self.leave_to_npm(debug, total - succeeded, &reason);
             return match refused {
                 Some((integrity, code)) => Downloads::Refused { integrity, code },
                 None => Downloads::Partial(fetched),

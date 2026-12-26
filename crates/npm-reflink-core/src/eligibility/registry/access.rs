@@ -11,7 +11,8 @@ const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_USER_AGENT: &str =
     "npm/{npm-version} node/{node-version} {platform} {arch} workspaces/{workspaces} {ci}";
 
-const UNMODELED_KEYS: [&str; 17] = [
+const UNMODELED_KEYS: [&str; 18] = [
+    "-authtoken",
     "_auth",
     "_authToken",
     "_authtoken",
@@ -128,7 +129,11 @@ impl RegistryAccess {
             }),
         };
 
-        let template = text("user-agent")?.unwrap_or(DEFAULT_USER_AGENT);
+        let template = match network.get("user-agent") {
+            None | Some(NetworkValue::Off) => DEFAULT_USER_AGENT,
+            Some(NetworkValue::Text(text)) => text.as_str(),
+            Some(NetworkValue::Unsupported) => return Err("`user-agent` is a list".to_owned()),
+        };
         let mut headers = vec![
             ("user-agent", user_agent(template, config, cli, env)?),
             (
@@ -160,6 +165,12 @@ impl RegistryAccess {
         resolved: &str,
         integrity: &str,
     ) -> Result<RegistryRequest, &'static str> {
+        if has_userinfo(resolved)
+            || has_userinfo(&self.effective.registry)
+            || has_userinfo(configured_registry(name, &self.effective))
+        {
+            return Err("a registry URL includes credentials");
+        }
         let url = tarball_fetch_url(resolved, &self.effective)?;
         if let Some(direct) = &self.direct_only_to
             && !ParsedHttpUrl::parse(&url).is_some_and(|url| is_listed(&url.host, direct))
@@ -169,7 +180,7 @@ impl RegistryAccess {
         let mut headers = self.headers.clone();
         headers.extend([
             ("pacote-req-type", "tarball".to_owned()),
-            ("pacote-pkg-id", format!("remote:{name}@{resolved}")),
+            ("pacote-pkg-id", format!("remote:{name}@{url}")),
             ("pacote-integrity", integrity.to_owned()),
         ]);
         if let Some(authorization) = self.authorization(name, &url) {
@@ -237,7 +248,7 @@ fn decode_password(encoded: &str) -> String {
     let lenient = GeneralPurposeConfig::new()
         .with_decode_padding_mode(DecodePaddingMode::Indifferent)
         .with_decode_allow_trailing_bits(true);
-    let bytes: String = encoded
+    let mut bytes: String = encoded
         .chars()
         .take_while(|ch| *ch != '=')
         .filter_map(|ch| match ch {
@@ -247,9 +258,20 @@ fn decode_password(encoded: &str) -> String {
             _ => None,
         })
         .collect();
+    if bytes.len() % 4 == 1 {
+        bytes.pop();
+    }
     let engine = GeneralPurpose::new(&base64::alphabet::STANDARD, lenient);
     let decoded = engine.decode(bytes).unwrap_or_default();
     String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    rest[..end].contains('@')
 }
 
 fn reject_environment(env: &BTreeMap<String, String>) -> Result<(), String> {
@@ -307,24 +329,52 @@ fn user_agent(
         .find(|(variable, _)| env.get(*variable).is_some_and(|value| !value.is_empty()))
         .map(|(_, name)| format!("ci/{name}"))
         .unwrap_or_default();
-    let npm = config.npm_version.as_deref();
-    let node = config.node_version.as_deref();
+    let npm = config
+        .npm_version
+        .as_deref()
+        .ok_or_else(|| unknown("version"))?;
+    let node = format!(
+        "v{}",
+        config
+            .node_version
+            .as_deref()
+            .ok_or_else(|| unknown("Node version"))?
+            .trim_start_matches('v')
+    );
     let workspaces = names_workspaces(config, cli).to_string();
     let platform = &config.platform;
-    Ok(template
-        .replace("{npm-version}", npm.ok_or_else(|| unknown("version"))?)
-        .replace(
-            "{node-version}",
-            &format!(
-                "v{}",
-                node.ok_or_else(|| unknown("Node version"))?
-                    .trim_start_matches('v')
-            ),
-        )
-        .replace("{platform}", &platform.os)
-        .replace("{arch}", &platform.cpu)
-        .replace("{workspaces}", &workspaces)
-        .replace("{ci}", &ci)
-        .trim()
-        .to_owned())
+    let pairs = [
+        ("{npm-version}", npm),
+        ("{node-version}", node.as_str()),
+        ("{platform}", platform.os.as_str()),
+        ("{arch}", platform.cpu.as_str()),
+        ("{workspaces}", workspaces.as_str()),
+        ("{ci}", ci.as_str()),
+    ];
+    Ok(replace_tokens_ci(template, &pairs).trim().to_owned())
+}
+
+fn replace_tokens_ci(template: &str, pairs: &[(&str, &str)]) -> String {
+    let mut current = template.to_owned();
+    for (needle, replacement) in pairs {
+        let mut out = String::with_capacity(current.len());
+        let bytes = current.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes
+                .get(i..i + needle.len())
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(needle.as_bytes()))
+            {
+                out.push_str(replacement);
+                i += needle.len();
+            } else if let Some(ch) = current[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        current = out;
+    }
+    current
 }

@@ -114,27 +114,44 @@ fn an_offline_install_asks_the_registry_for_nothing() {
 
 const OPTION_CASES: &str = r#"
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
   nodeOptionWords,
   changesFetches,
   readsOpensslCertificates,
 } = require(process.argv[1]);
-const own = ['/home/u/.npm-reflink/hook.cjs', '/a "b"/hook.cjs'];
-for (const [options, changes] of [
-  ['', false],
-  ['--require /home/u/.npm-reflink/hook.cjs', false],
-  ['--require=/home/u/.npm-reflink/hook.cjs -r /home/u/.npm-reflink/hook.cjs', false],
-  [String.raw`--require "/a \"b\"/hook.cjs"`, false],
-  ['--max-old-space-size=4096 --no-warnings', false],
-  ['--max_old_space_size=4096', false],
-  ['--require /home/u/proxy.cjs', true],
-  ['--require', true],
-  ['--import ./proxy.mjs', true],
-  ['--use-system-ca', true],
-  ['--dns-result-order=ipv4first', true],
-  ['--no-warnings --use-openssl-ca', true],
-]) {
-  assert.equal(changesFetches(nodeOptionWords(options), own), changes, options);
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'native-fetch-opt-'));
+try {
+  const realDir = path.join(tmp, 'real');
+  const linkDir = path.join(tmp, 'link');
+  fs.mkdirSync(realDir);
+  const realHook = path.join(realDir, 'hook.cjs');
+  fs.writeFileSync(realHook, '');
+  fs.symlinkSync(realDir, linkDir);
+  const linkHook = path.join(linkDir, 'hook.cjs');
+  const own = ['/home/u/.npm-reflink/hook.cjs', '/a "b"/hook.cjs', fs.realpathSync(realHook), undefined];
+  for (const [options, changes] of [
+    ['', false],
+    ['--require /home/u/.npm-reflink/hook.cjs', false],
+    [`--require ${linkHook}`, false],
+    [`--require=${linkHook}`, false],
+    ['--require=/home/u/.npm-reflink/hook.cjs -r /home/u/.npm-reflink/hook.cjs', false],
+    [String.raw`--require "/a \"b\"/hook.cjs"`, false],
+    ['--max-old-space-size=4096 --no-warnings', false],
+    ['--max_old_space_size=4096', false],
+    ['--require /home/u/proxy.cjs', true],
+    ['--require', true],
+    ['--import ./proxy.mjs', true],
+    ['--use-system-ca', true],
+    ['--dns-result-order=ipv4first', true],
+    ['--no-warnings --use-openssl-ca', true],
+  ]) {
+    assert.equal(changesFetches(nodeOptionWords(options), own), changes, options);
+  }
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
 const shared = { node_shared_openssl: true };
 const dir = { SSL_CERT_DIR: '/etc/ssl/certs' };
@@ -143,6 +160,7 @@ for (const [env, build, reads] of [
   [{ SSL_CERT_FILE: '/ca.pem' }, shared, true],
   [{}, shared, false],
   [dir, { node_shared_openssl: false }, false],
+  [dir, undefined, false],
 ]) {
   assert.equal(readsOpensslCertificates(env, build), reads, JSON.stringify([env, build]));
 }
@@ -150,8 +168,10 @@ for (const [env, build, reads] of [
 
 #[test]
 fn node_options_that_can_change_a_download_leave_it_to_npm() {
+    let scratch = TempDir::new().unwrap();
     let out = Command::new("node")
         .env_remove("NODE_OPTIONS")
+        .env("TMPDIR", scratch.path())
         .args(["-e", OPTION_CASES, hook_bundle_path()])
         .output()
         .unwrap();

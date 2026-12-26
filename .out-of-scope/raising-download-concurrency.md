@@ -14,7 +14,7 @@ On those links, bandwidth sets the time. ADR 0002 keeps registry transport in np
 
 ## Adaptive Fast-Path Prefetch queue depth
 
-Keep the per-origin limit of twice `maxsockets` for outstanding downloads. Skip adaptive queue sizing and unbounded submission. A download releases its slot when pacote finishes, even if Package Store ingestion continues.
+When fetching through pacote, keep the per-origin limit of twice `maxsockets` for outstanding downloads. Skip adaptive queue sizing and unbounded submission. A download releases its slot when pacote finishes, even if Package Store ingestion continues. The Rust fetcher keeps `maxsockets` fetch threads per origin and unpacks small tarballs on separate threads.
 
 [Issue #154](https://github.com/akshat-OwO/npm-reflink/issues/154) varied only the queue depth on `9660a3b`. With 15 sockets, Gutenberg averaged 14.6 requests in flight. A socket waited just 0.57 ms for its next request. The link could sit idle while all sockets waited for responses.
 

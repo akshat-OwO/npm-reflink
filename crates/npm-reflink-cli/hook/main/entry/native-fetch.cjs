@@ -8,12 +8,43 @@ function nodeOptionWords(text) {
   );
 }
 
+function canonicalPaths(files) {
+  const fs = require('node:fs');
+  const set = new Set();
+  for (const file of files) {
+    if (!file) {
+      continue;
+    }
+    set.add(file);
+    try {
+      set.add(fs.realpathSync(file));
+    } catch {
+    }
+  }
+  return set;
+}
+
+function isOwnFile(file, allowed) {
+  if (!file) {
+    return false;
+  }
+  if (allowed.has(file)) {
+    return true;
+  }
+  try {
+    return allowed.has(require('node:fs').realpathSync(file));
+  } catch {
+    return false;
+  }
+}
+
 function changesFetches(words, ownFiles) {
+  const allowed = canonicalPaths(ownFiles);
   for (let i = 0; i < words.length; i++) {
     const [, flag, joined] = /^(--require|-r)(?:=(.*))?$/.exec(words[i]) || [];
     if (flag) {
       const file = joined === undefined ? words[++i] : joined;
-      if (!ownFiles.includes(file)) {
+      if (!isOwnFile(file, allowed)) {
         return true;
       }
     } else if (!NODE_OPTIONS_WITHOUT_EFFECT_ON_FETCHES.test(words[i])) {
@@ -24,7 +55,7 @@ function changesFetches(words, ownFiles) {
 }
 
 function readsOpensslCertificates(env, build) {
-  return Boolean(build.node_shared_openssl && (env.SSL_CERT_DIR || env.SSL_CERT_FILE));
+  return Boolean(build && build.node_shared_openssl && (env.SSL_CERT_DIR || env.SSL_CERT_FILE));
 }
 
 function canFetchNatively() {

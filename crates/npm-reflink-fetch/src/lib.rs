@@ -24,6 +24,7 @@ const REQUEST_BUFFER_BYTES: usize = 16 * 1024;
 
 pub struct HttpClient {
     agent: Agent,
+    connector: RacingConnector,
 }
 
 impl HttpClient {
@@ -46,6 +47,8 @@ impl HttpClient {
             .user_agent(AutoHeaderValue::None)
             .accept(AutoHeaderValue::None)
             .accept_encoding(AutoHeaderValue::None)
+            .timeout_connect(Some(settings.timeout))
+            .timeout_send_request(Some(settings.timeout))
             .timeout_recv_response(Some(settings.timeout))
             .timeout_per_read(Some(settings.timeout))
             .timeout_per_write(Some(settings.timeout))
@@ -55,9 +58,11 @@ impl HttpClient {
             .max_idle_connections_per_host(settings.max_sockets)
             .tls_config(tls)
             .build();
-        let connector = RacingConnector::default().chain(RustlsConnector::default());
+        let connector = RacingConnector::default();
+        let chained = connector.clone().chain(RustlsConnector::default());
         Self {
-            agent: Agent::with_parts(config, connector, CachingResolver::default()),
+            agent: Agent::with_parts(config, chained, CachingResolver::default()),
+            connector,
         }
     }
 
@@ -88,5 +93,9 @@ impl RegistryClient for HttpClient {
             headers,
             body: Box::new(body.into_reader()),
         })
+    }
+
+    fn cancel(&self) {
+        self.connector.cancel();
     }
 }

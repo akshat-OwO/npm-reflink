@@ -1,6 +1,7 @@
 use super::*;
 
-const NETWORK_KEYS: [&str; 24] = [
+const NETWORK_KEYS: [&str; 25] = [
+    "-authtoken",
     "_auth",
     "_authToken",
     "_authtoken",
@@ -27,6 +28,19 @@ const NETWORK_KEYS: [&str; 24] = [
     "username",
 ];
 
+const STRING_NETWORK_KEYS: [&str; 10] = [
+    "_auth",
+    "auth-type",
+    "ca",
+    "cafile",
+    "cert",
+    "key",
+    "noproxy",
+    "otp",
+    "scope",
+    "user-agent",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::eligibility) enum NetworkValue {
     Off,
@@ -39,10 +53,16 @@ pub(in crate::eligibility) fn is_network_key(key: &str) -> bool {
 }
 
 impl NetworkValue {
-    pub(in crate::eligibility) fn read(value: &IniValue, env: &BTreeMap<String, String>) -> Self {
+    pub(in crate::eligibility) fn read(
+        key: &str,
+        value: &IniValue,
+        env: &BTreeMap<String, String>,
+    ) -> Self {
+        let is_string_key = STRING_NETWORK_KEYS.binary_search(&key).is_ok();
         match value {
             IniValue::Bool(true) => Self::Text("true".to_owned()),
             IniValue::Bool(false) | IniValue::Null => Self::Off,
+            IniValue::String(raw) if is_string_key => Self::Text(env_replace(raw, env)),
             IniValue::String(raw) => match raw.trim() {
                 "false" | "null" | "undefined" => Self::Off,
                 raw => Self::Text(env_replace(raw, env)),

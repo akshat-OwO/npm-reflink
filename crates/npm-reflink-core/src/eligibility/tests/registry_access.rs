@@ -134,6 +134,39 @@ fn leaves_settings_it_cannot_follow_to_npm() {
         ("cafile", "cafile=/ca.pem", vec![], vec![], false),
         ("ca=null", "ca=null", vec![], vec![], true),
         (
+            "env ca=null is a string in npm",
+            "",
+            vec![("npm_config_ca", "null")],
+            vec![],
+            false,
+        ),
+        (
+            "env cafile=null is a path in npm",
+            "",
+            vec![("npm_config_cafile", "null")],
+            vec![],
+            false,
+        ),
+        (
+            "env noproxy=false overrides NO_PROXY",
+            "",
+            vec![
+                proxy,
+                ("NO_PROXY", "registry.npmjs.org"),
+                ("npm_config_noproxy", "false"),
+            ],
+            vec![],
+            false,
+        ),
+        ("-authtoken", "-authtoken=secret", vec![], vec![], false),
+        (
+            "registry URL with credentials",
+            "registry=https://me:pw@registry.npmjs.org/",
+            vec![],
+            vec![],
+            false,
+        ),
+        (
             "client certificate",
             &format!("cert=PEM{long}certfile=/c.pem"),
             vec![],
@@ -203,9 +236,9 @@ fn leaves_settings_it_cannot_follow_to_npm() {
 fn asks_as_the_running_npm() {
     let npmrc = "maxsockets=4\nfetch-timeout=1500\nscope=corp";
     let env = [("GITHUB_ACTIONS", "true")];
-    let access = access(npmrc, &env, &[]).unwrap();
-    assert_eq!(access.settings().max_sockets, 4);
-    assert_eq!(access.settings().timeout.as_millis(), 1500);
+    let reg = access(npmrc, &env, &[]).unwrap();
+    assert_eq!(reg.settings().max_sockets, 4);
+    assert_eq!(reg.settings().timeout.as_millis(), 1500);
     for (name, expected) in [
         (
             "user-agent",
@@ -217,9 +250,38 @@ fn asks_as_the_running_npm() {
         ("pacote-pkg-id", &format!("remote:react@{REACT}")),
     ] {
         assert_eq!(
-            header(&access, "react", REACT, name).as_deref(),
+            header(&reg, "react", REACT, name).as_deref(),
             Some(expected),
             "{name}"
         );
     }
+    let custom = access(
+        "user-agent=custom/{NPM-VERSION}/{Node-Version}\n\
+         registry=https://mirror.test/\n\
+         replace-registry-host=always\n\
+         //mirror.test/:_authToken=top-secret-token",
+        &[],
+        &[],
+    )
+    .unwrap();
+    let req = custom.tarball_request("react", REACT, "sha512-x").unwrap();
+    assert!(
+        req.headers
+            .iter()
+            .any(|(k, v)| *k == "user-agent" && v == "custom/11.6.0/v24.1.0")
+    );
+    assert!(req.headers.iter().any(|(k, v)| *k == "pacote-pkg-id"
+        && v == "remote:react@https://mirror.test/react/-/react-19.0.0.tgz"));
+    let debug = format!("{req:?}");
+    assert!(!debug.contains("top-secret-token"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(
+        custom
+            .tarball_request(
+                "react",
+                "https://me:pw@mirror.test/react/-/react-19.0.0.tgz",
+                "sha512-x",
+            )
+            .is_err()
+    );
 }

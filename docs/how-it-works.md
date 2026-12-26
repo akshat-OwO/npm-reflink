@@ -235,7 +235,7 @@ What this leaves uncovered:
 
 ```mermaid
 flowchart LR
-    registry["npm registry"] -->|"npm's pacote"| cache["npm cache (_cacache)"]
+    registry["npm registry"] -->|"Fast-Path Prefetch or npm"| cache["npm cache (_cacache)"]
     cache -->|"Ingestion"| store["Package Store (~/.npm-reflink)"]
     store -->|"clone or hardlink"| a["project/node_modules"]
     store -->|"clone or hardlink"| b["worktree-1/node_modules"]

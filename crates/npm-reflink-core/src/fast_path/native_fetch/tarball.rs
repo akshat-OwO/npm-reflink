@@ -52,7 +52,7 @@ pub(super) fn download(
     body.by_ref()
         .take(SMALL_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| format!("{url}: {err}"))?;
+        .map_err(|err| format!("{}: {err}", safe_url(&url)))?;
     if bytes.len() as u64 <= SMALL_BYTES {
         return Ok(Downloaded::Small(Box::new(Small {
             integrity,
@@ -74,7 +74,7 @@ pub(super) fn store_small(
         answers,
         bytes,
     } = small;
-    let failed = |why: String| format!("{}: {why}", answers.last.url);
+    let failed = |why: String| format!("{}: {why}", safe_url(&answers.last.url));
     let digest: [u8; 64] = Sha512::digest(&bytes).into();
     if Integrity::from_sha512_bytes(digest) != integrity {
         return Err(Failure::wrong_content());
@@ -137,6 +137,10 @@ impl Answers {
         }
         append_answer(bridge.cacache_dir(), &self.last, Some((integrity, size)))
     }
+}
+
+fn safe_url(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(base, _)| base)
 }
 
 struct Tee<R> {

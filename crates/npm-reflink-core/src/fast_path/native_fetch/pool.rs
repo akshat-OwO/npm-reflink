@@ -37,8 +37,9 @@ pub(super) enum Finished {
 }
 
 pub(super) struct Pool {
-    events: mpsc::Receiver<Finished>,
+    events: Option<mpsc::Receiver<Finished>>,
     shared: Arc<Shared>,
+    workers: Vec<thread::JoinHandle<()>>,
 }
 
 struct Shared {
@@ -84,13 +85,16 @@ impl Pool {
             .min(total);
         let (unpack, received) = mpsc::sync_channel::<Small>(unpackers);
         let received = Arc::new(Mutex::new(received));
+        let mut workers = Vec::with_capacity(unpackers + MOST_FETCHERS.min(total));
         for _ in 0..unpackers {
             let shared = Arc::clone(&shared);
             let received = Arc::clone(&received);
             let finish = finish.clone();
-            spawn("native-unpack", move || {
+            if let Ok(handle) = spawn("native-unpack", move || {
                 unpack_tarballs(&shared, &received, &finish);
-            });
+            }) {
+                workers.push(handle);
+            }
         }
 
         let mut spare = MOST_FETCHERS;
@@ -103,16 +107,23 @@ impl Pool {
                 let jobs = Arc::clone(&jobs);
                 let unpack = unpack.clone();
                 let finish = finish.clone();
-                spawn("native-fetch", move || {
+                if let Ok(handle) = spawn("native-fetch", move || {
                     fetch_tarballs(&shared, &jobs, &unpack, &finish);
-                });
+                }) {
+                    workers.push(handle);
+                }
             }
         }
-        Self { events, shared }
+        Self {
+            events: Some(events),
+            shared,
+            workers,
+        }
     }
 
     pub(super) fn wait(&self, at_most: Duration) -> Option<Finished> {
-        match self.events.recv_timeout(at_most) {
+        let events = self.events.as_ref()?;
+        match events.recv_timeout(at_most) {
             Ok(event) => Some(event),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Finished::Ended),
@@ -120,22 +131,46 @@ impl Pool {
     }
 
     pub(super) fn poll(&self) -> Option<Finished> {
-        self.events.try_recv().ok()
+        self.events.as_ref()?.try_recv().ok()
     }
 
     pub(super) fn stop(&self) {
         self.shared.stopped.store(true, Ordering::Relaxed);
     }
+
+    pub(super) fn cancel(&self) {
+        self.stop();
+        self.shared.client.cancel();
+    }
+
+    pub(super) fn finish(mut self, cancel: bool) {
+        if cancel {
+            self.cancel();
+        } else {
+            self.stop();
+        }
+        drop(self.events.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.stop();
+        self.cancel();
+        drop(self.events.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
-    let _ = thread::Builder::new().name(name.to_owned()).spawn(work);
+fn spawn(
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().name(name.to_owned()).spawn(work)
 }
 
 fn fetch_tarballs(

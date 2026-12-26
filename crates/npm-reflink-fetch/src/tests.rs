@@ -94,3 +94,62 @@ fn address_families_take_turns() {
     let expected = parse(&["[::1]:1", "1.1.1.1:1", "[::2]:1", "1.1.1.2:1", "[::3]:1"]);
     assert_eq!(take_turns(found), expected);
 }
+
+#[test]
+fn stalled_request_times_out_and_cancel_unblocks_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_server = Arc::clone(&done);
+    let server = thread::spawn(move || {
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head);
+            sockets.push(stream);
+        }
+        while !done_server.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(sockets);
+    });
+
+    let short = HttpClient::new(ClientSettings {
+        max_sockets: 1,
+        timeout: Duration::from_millis(150),
+    });
+    let err = short
+        .get(&RegistryRequest {
+            url: format!("http://{address}/stall"),
+            headers: Vec::new(),
+            stays_on_host: false,
+        })
+        .err()
+        .expect("stalled request should time out");
+    assert!(!err.to_string().is_empty());
+
+    let client = HttpClient::shared(ClientSettings {
+        max_sockets: 1,
+        timeout: Duration::from_secs(30),
+    });
+    let client_worker = Arc::clone(&client);
+    let worker = thread::spawn(move || {
+        client_worker.get(&RegistryRequest {
+            url: format!("http://{address}/cancel"),
+            headers: Vec::new(),
+            stays_on_host: false,
+        })
+    });
+    thread::sleep(Duration::from_millis(80));
+    client.cancel();
+    assert!(worker.join().unwrap().is_err());
+
+    done.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}

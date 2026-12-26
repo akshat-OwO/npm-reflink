@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, fmt, io::Read, path::Path, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, Read},
+    path::Path,
+    time::SystemTime,
+};
 
 use crate::{
     cacache::{CachedAnswer, REQUEST_CACHE_KEY_PREFIX, read_index_entry},
@@ -6,6 +12,7 @@ use crate::{
 };
 
 const MOST_REDIRECTS: usize = 20;
+const REDIRECT_DRAIN_BYTES: u64 = 64 * 1024;
 
 const KEPT_RESPONSE_HEADERS: [&str; 12] = [
     "cache-control",
@@ -86,6 +93,7 @@ pub(super) fn request_tarball(
                 });
             }
             301 | 302 | 303 | 307 | 308 => {
+                let _ = io::copy(&mut body.take(REDIRECT_DRAIN_BYTES), &mut io::sink());
                 let target = headers
                     .get("location")
                     .and_then(|location| redirect_target(&request.url, location))
@@ -95,13 +103,34 @@ pub(super) fn request_tarball(
                     headers.insert("location".to_owned(), target.clone());
                     redirects.push(cached_answer(&request, status, &headers)?);
                 }
-                if host_name(&request.url) != host_name(&target) {
+                let Some((from_scheme, from_host, from_port)) = url_origin(&request.url) else {
+                    return Err("the redirect source is not a plain URL".to_owned().into());
+                };
+                let Some((to_scheme, to_host, to_port)) = url_origin(&target) else {
+                    return Err("the redirect is not to a plain URL".to_owned().into());
+                };
+                if from_host != to_host {
                     if request.stays_on_host {
                         return Err("npm may follow the redirect through a proxy"
                             .to_owned()
                             .into());
                     }
                     request.headers.retain(|(name, _)| *name != "authorization");
+                } else if from_scheme != to_scheme || from_port != to_port {
+                    if request.stays_on_host {
+                        return Err("npm may follow the redirect through a proxy"
+                            .to_owned()
+                            .into());
+                    }
+                    if request
+                        .headers
+                        .iter()
+                        .any(|(name, _)| *name == "authorization")
+                    {
+                        return Err("the redirect changes scheme or port with credentials"
+                            .to_owned()
+                            .into());
+                    }
                 }
                 request.url = target;
             }
@@ -184,13 +213,29 @@ fn split_url(url: &str) -> Option<(&str, &str, &str)> {
     Some((scheme, authority, path))
 }
 
-fn host_name(url: &str) -> Option<&str> {
-    let (_, authority, _) = split_url(url)?;
-    Some(
-        authority
-            .split_once(':')
-            .map_or(authority, |(host, _)| host),
-    )
+fn url_origin(url: &str) -> Option<(&str, &str, u16)> {
+    let (scheme, authority, _) = split_url(url)?;
+    let default_port = match scheme {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..=close + 1];
+        let after = &rest[close + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if after.is_empty() => default_port,
+            None => return None,
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse().ok()?)
+    } else {
+        (authority, default_port)
+    };
+    Some((scheme, host, port))
 }
 
 pub(super) fn redirect_target(from: &str, location: &str) -> Option<String> {

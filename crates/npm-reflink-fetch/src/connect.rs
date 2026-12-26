@@ -2,9 +2,9 @@ use std::{
     collections::BTreeSet,
     fmt,
     io::{self, Read as _, Write as _},
-    net::{SocketAddr, TcpStream},
-    sync::{Mutex, PoisonError},
-    time::Duration,
+    net::{Shutdown, SocketAddr, TcpStream},
+    sync::{Arc, Mutex, PoisonError, Weak},
+    time::{Duration, Instant},
 };
 
 use ureq::{
@@ -16,39 +16,94 @@ use ureq::{
 
 const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 const LAST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+const TOLERATES_REJECTED_TIMEOUT_UPDATE: bool = cfg!(target_os = "macos");
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RacingConnector {
+    state: Arc<ConnectorState>,
+}
 
 #[derive(Debug, Default)]
-pub(crate) struct RacingConnector {
+struct ConnectorState {
     reached: Mutex<BTreeSet<SocketAddr>>,
+    active: Mutex<Vec<Weak<TcpStream>>>,
 }
 
 impl RacingConnector {
-    fn connect_to_any(&self, addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    pub(crate) fn cancel(&self) {
+        let mut active = self
+            .state
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for stream in active.drain(..) {
+            if let Some(stream) = stream.upgrade() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn track(&self, stream: &Arc<TcpStream>) {
+        let mut active = self
+            .state
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        active.retain(|entry| entry.strong_count() > 0);
+        active.push(Arc::downgrade(stream));
+    }
+
+    fn connect_to_any(
+        &self,
+        addresses: &[SocketAddr],
+        overall: NextTimeout,
+    ) -> Result<TcpStream, Error> {
+        let overall = check_timeout(overall)?;
+        let limit = overall.not_zero().map(|duration| *duration);
+        let started = Instant::now();
         let mut order: Vec<SocketAddr> = addresses.to_vec();
         {
-            let reached = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+            let reached = self
+                .state
+                .reached
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             order.sort_by_key(|address| !reached.contains(address));
         }
-        let mut failure = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let mut failure: Option<Error> = None;
         let last = order.len().saturating_sub(1);
         for (at, address) in order.iter().enumerate() {
-            let timeout = if at == last {
+            let step = if at == last {
                 LAST_ATTEMPT_TIMEOUT
             } else {
                 ATTEMPT_TIMEOUT
             };
+            let timeout = match limit {
+                Some(total) => match total.checked_sub(started.elapsed()) {
+                    Some(left) if !left.is_zero() => step.min(left),
+                    _ => return Err(Error::Timeout(overall.reason)),
+                },
+                None => step,
+            };
             match TcpStream::connect_timeout(address, timeout) {
                 Ok(stream) => {
-                    self.reached
+                    self.state
+                        .reached
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(*address);
                     return Ok(stream);
                 }
-                Err(err) => failure = err,
+                Err(err) if is_timeout(&err) => {
+                    if limit.is_some_and(|total| started.elapsed() >= total) {
+                        return Err(Error::Timeout(overall.reason));
+                    }
+                    failure = Some(Error::Timeout(overall.reason));
+                }
+                Err(err) => failure = Some(Error::Io(err)),
             }
         }
-        Err(failure)
+        Err(failure.unwrap_or_else(|| Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused))))
     }
 }
 
@@ -60,8 +115,10 @@ impl Connector for RacingConnector {
         details: &ConnectionDetails,
         _chained: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
-        let stream = self.connect_to_any(&details.addrs)?;
+        let stream = self.connect_to_any(&details.addrs, details.timeout)?;
         stream.set_nodelay(true)?;
+        let stream = Arc::new(stream);
+        self.track(&stream);
         Ok(Some(SocketTransport {
             stream,
             buffers: LazyBuffers::new(
@@ -75,7 +132,7 @@ impl Connector for RacingConnector {
 }
 
 pub(crate) struct SocketTransport {
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     buffers: LazyBuffers,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
@@ -86,11 +143,19 @@ impl SocketTransport {
         self.stream.set_nonblocking(true)?;
         let mut byte = [0];
         let idle = matches!(
-            self.stream.read(&mut byte),
+            (&*self.stream).read(&mut byte),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock
         );
         self.stream.set_nonblocking(false)?;
         Ok(idle)
+    }
+}
+
+fn check_timeout(timeout: NextTimeout) -> Result<NextTimeout, Error> {
+    if timeout.after.is_zero() {
+        Err(Error::Timeout(timeout.reason))
+    } else {
+        Ok(timeout)
     }
 }
 
@@ -101,20 +166,36 @@ fn is_timeout(err: &io::Error) -> bool {
     )
 }
 
+fn update_timeout(
+    previous: &mut Option<Duration>,
+    limit: Option<Duration>,
+    set: impl FnOnce(Option<Duration>) -> io::Result<()>,
+) -> io::Result<()> {
+    if limit == *previous {
+        return Ok(());
+    }
+    match set(limit) {
+        Ok(()) => *previous = limit,
+        Err(err)
+            if TOLERATES_REJECTED_TIMEOUT_UPDATE && err.kind() == io::ErrorKind::InvalidInput => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
 impl Transport for SocketTransport {
     fn buffers(&mut self) -> &mut dyn Buffers {
         &mut self.buffers
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
-        let timeout = timeout.for_write();
+        let timeout = check_timeout(timeout.for_write())?;
         let limit = timeout.not_zero().map(|limit| *limit);
-        if limit != self.write_timeout {
-            self.stream.set_write_timeout(limit)?;
-            self.write_timeout = limit;
-        }
+        update_timeout(&mut self.write_timeout, limit, |limit| {
+            self.stream.set_write_timeout(limit)
+        })?;
         let output = self.buffers.output().get(..amount).unwrap_or_default();
-        self.stream.write_all(output).map_err(|err| {
+        (&*self.stream).write_all(output).map_err(|err| {
             if is_timeout(&err) {
                 Error::Timeout(timeout.reason)
             } else {
@@ -124,14 +205,13 @@ impl Transport for SocketTransport {
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        let timeout = timeout.for_read();
+        let timeout = check_timeout(timeout.for_read())?;
         let limit = timeout.not_zero().map(|limit| *limit);
-        if limit != self.read_timeout {
-            self.stream.set_read_timeout(limit)?;
-            self.read_timeout = limit;
-        }
+        update_timeout(&mut self.read_timeout, limit, |limit| {
+            self.stream.set_read_timeout(limit)
+        })?;
         let read = loop {
-            match self.stream.read(self.buffers.input_append_buf()) {
+            match (&*self.stream).read(self.buffers.input_append_buf()) {
                 Ok(read) => break read,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) if is_timeout(&err) => return Err(Error::Timeout(timeout.reason)),

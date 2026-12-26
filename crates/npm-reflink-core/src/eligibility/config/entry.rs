@@ -7,7 +7,7 @@ pub(super) fn apply_config_entry(
     env: &BTreeMap<String, String>,
 ) -> bool {
     if is_network_key(key) {
-        let network = NetworkValue::read(&value, env);
+        let network = NetworkValue::read(key, &value, env);
         layer.network.insert(key.to_owned(), network);
     }
     if key.starts_with('@')

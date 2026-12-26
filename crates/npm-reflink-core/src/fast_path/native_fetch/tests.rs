@@ -243,6 +243,24 @@ fn answers_npm_would_not_keep_leave_no_trace() {
             None,
         ),
         (
+            "https to http downgrade with credentials",
+            Some((
+                302,
+                header("location", "http://registry.test/a/-/a-1.0.0.tgz"),
+                vec![],
+            )),
+            None,
+        ),
+        (
+            "port change with credentials",
+            Some((
+                302,
+                header("location", "https://registry.test:8443/a/-/a-1.0.0.tgz"),
+                vec![],
+            )),
+            None,
+        ),
+        (
             "redirect loop",
             Some((302, header("location", URL), vec![])),
             None,

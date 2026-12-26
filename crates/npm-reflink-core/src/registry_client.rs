@@ -1,12 +1,37 @@
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{fmt, io::Read, sync::Arc, time::Duration};
 
 use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RegistryRequest {
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
     pub stays_on_host: bool,
+}
+
+impl fmt::Debug for RegistryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let shown = if matches!(
+                    *name,
+                    "authorization" | "proxy-authorization" | "cookie" | "npm-otp"
+                ) {
+                    "[REDACTED]"
+                } else {
+                    value.as_str()
+                };
+                (*name, shown)
+            })
+            .collect();
+        f.debug_struct("RegistryRequest")
+            .field("url", &self.url)
+            .field("headers", &redacted)
+            .field("stays_on_host", &self.stays_on_host)
+            .finish()
+    }
 }
 
 pub struct RegistryResponse {
@@ -27,6 +52,8 @@ pub struct RegistryError(pub String);
 
 pub trait RegistryClient: Send + Sync {
     fn get(&self, request: &RegistryRequest) -> Result<RegistryResponse, RegistryError>;
+
+    fn cancel(&self) {}
 }
 
 pub type SharedClient = Arc<dyn RegistryClient>;
