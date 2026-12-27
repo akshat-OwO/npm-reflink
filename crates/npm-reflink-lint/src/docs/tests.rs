@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn checks_visible_words_across_markup_with_source_positions() {
     let rules = Rules::load().unwrap();
-    let src = "é [**Let’s** dive\ninto](https://example.org) the details.\n\n| Heading |\n| --- |\n| Utilize |";
+    let src = "é https://example.org/?filter[name]=powerful [**Let’s** dive\ninto](https://example.org) the details.\n\n| Heading |\n| --- |\n| Utilize |";
     let found = check(src, &rules, false);
     assert_eq!(
         found.iter().map(|f| (f.id, f.offset)).collect::<Vec<_>>(),
@@ -16,15 +16,24 @@ fn checks_visible_words_across_markup_with_source_positions() {
 
 #[test]
 fn excludes_examples_destinations_and_partial_words() {
-    let src = "`leverage` [API](utilize) https://example.com/powerful\n\n~~~sh\nseamless\n~~~\n\n    leverage\n\nLet that sink into the sand. Unleveraged.";
+    let src = "`leverage` [API](utilize) https://example.com/powerful https://example.org/?filter[name]=powerful\n\n~~~sh\nseamless\n~~~\n\n    leverage\n\nLet that sink into the sand. Unleveraged.";
     assert!(check(src, &Rules::load().unwrap(), true).is_empty());
 }
 
 #[test]
 fn allows_one_rule_for_one_block() {
+    let rules = Rules::load().unwrap();
+    let src = "<!-- doc-lint-allow W005 -->\n\nOne — two — three — four.\n\nA — B — C — D.";
+    let found = check(src, &rules, true);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].id, found[0].offset),
+        ("W005", src.find("A —").unwrap())
+    );
+
     let src = "<!-- doc-lint-allow D001 -->\n\nLeverage powerful tools.\n\nUtilize tools.";
     assert_eq!(
-        check(src, &Rules::load().unwrap(), false)
+        check(src, &rules, false)
             .iter()
             .map(|f| f.id)
             .collect::<Vec<_>>(),

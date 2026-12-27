@@ -80,12 +80,7 @@ fn check(src: &str, rules: &Rules, advice: bool) -> Vec<Finding> {
         match &event {
             Event::Start(Tag::CodeBlock(_)) => code = true,
             Event::End(TagEnd::CodeBlock) => code = false,
-            Event::Text(text) if !code => {
-                let clean = rules
-                    .url
-                    .replace_all(text, |m: &regex::Captures<'_>| " ".repeat(m[0].len()));
-                block.push(&clean, start);
-            }
+            Event::Text(text) if !code => block.push(text, start),
             Event::SoftBreak | Event::HardBreak => block.push(" ", start),
             Event::Code(_) => block.push("◇", start),
             Event::Start(Tag::Strong | Tag::Emphasis) => block.emphasis += 1,
@@ -102,18 +97,26 @@ fn check(src: &str, rules: &Rules, advice: bool) -> Vec<Finding> {
         if !boundary {
             continue;
         }
+        if let std::borrow::Cow::Owned(masked) = rules
+            .url
+            .replace_all(&block.text, |m: &regex::Captures<'_>| {
+                " ".repeat(m[0].len())
+            })
+        {
+            block.text = masked;
+        }
         if block.text.trim().is_empty() {
             block = Block::default();
             continue;
         }
         let allowed = exception.take();
-        let text = &block.text;
+        let mut matches = Vec::new();
         for (id, fix, re) in &rules.phrases {
-            if allowed.as_deref() == Some(id) || (!advice && id.starts_with('W')) {
+            if !advice && id.starts_with('W') {
                 continue;
             }
-            for m in re.find_iter(text) {
-                findings.push(Finding {
+            for m in re.find_iter(&block.text) {
+                matches.push(Finding {
                     id,
                     offset: block.offsets[m.start()],
                     message: format!("{} — {fix}", m.as_str()),
@@ -121,8 +124,13 @@ fn check(src: &str, rules: &Rules, advice: bool) -> Vec<Finding> {
             }
         }
         if advice {
-            advise(&block, &mut section, &mut findings);
+            advise(&block, &mut section, &mut matches);
         }
+        findings.extend(
+            matches
+                .into_iter()
+                .filter(|finding| allowed.as_deref() != Some(finding.id)),
+        );
         block = Block::default();
     }
     findings.sort_by_key(|item| item.offset);
