@@ -115,7 +115,7 @@ With `--timing`, npm writes its usual `*-timing.json` file in the logs directory
 
 ### In-Process Resolver
 
-`npm install` with a missing or out-of-date `package-lock.json` normally starts npm's Arborist to resolve the tree. For a small set of projects the Fast-Path resolves the tree itself, from the packuments in npm's cache, and installs it in the same run. npm's own modules then never load. [ADR 0021](adr/0021-resolve-simple-projects-without-arborist.md) gives the reasons.
+`npm install` with a missing or out-of-date `package-lock.json` normally starts npm's Arborist to resolve the tree. For many projects the Fast-Path resolves the tree itself, from the packuments in npm's cache, and installs it in the same run. npm's own modules then never load. [ADR 0021](adr/0021-resolve-simple-projects-without-arborist.md) gives the reasons.
 
 It sends no request. It uses a packument only while npm would use it without asking the registry: the cached response is npm's own request, its `Cache-Control` has a `max-age` and nothing that asks for revalidation, and at least 10 seconds of that `max-age` are left. The npm registry sends `max-age=300`, so this works for about five minutes after npm last fetched or revalidated every packument the project needs. The packument also needs a Packument Index. The resolver checks the BLAKE3 of each version it reads.
 
