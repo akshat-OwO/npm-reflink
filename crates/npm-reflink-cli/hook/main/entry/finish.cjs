@@ -4,6 +4,37 @@ function peerWarningsOf(result) {
     : [];
 }
 
+function writeDependencyWarnings(h, f, color, log = null) {
+  const { npmDir, parsed } = h;
+  const { reifyWarning, peerWarnings, engineWarnings } = f;
+  const warnReify = () => {
+    if (log) {
+      log.warn(...reifyWarning);
+    } else {
+      writeNpmWarnings(npmDir, [reifyWarning], color);
+    }
+  };
+  if (reifyWarning && parsed.command !== 'ci') {
+    warnReify();
+  }
+  if (log) {
+    for (const args of peerWarnings) {
+      log.warn(...args);
+    }
+    for (const args of engineWarnings) {
+      log.warn('EBADENGINE', ...args);
+    }
+  } else {
+    if (peerWarnings.length > 0) {
+      laterPart().writeOverriddenPeers(npmDir, peerWarnings, color);
+    }
+    writeEngineWarnings(npmDir, engineWarnings, color);
+  }
+  if (reifyWarning && parsed.command === 'ci') {
+    warnReify();
+  }
+}
+
 function startFinish(
   h,
   result,
@@ -101,13 +132,7 @@ function startFinish(
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
-      if (f.reifyWarning) {
-        writeNpmWarnings(npmDir, [f.reifyWarning], colorNow);
-      }
-      if (peerWarnings.length > 0) {
-        laterPart().writeOverriddenPeers(npmDir, peerWarnings, colorNow);
-      }
-      writeEngineWarnings(npmDir, engineWarnings, colorNow);
+      writeDependencyWarnings(h, f, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
       });

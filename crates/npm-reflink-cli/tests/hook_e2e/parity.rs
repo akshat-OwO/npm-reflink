@@ -481,6 +481,11 @@ fn replacing_node_modules_symlink_warns_like_npm() {
     let dir = project.path();
     let hook = write_isolated_hook(scratch.path());
     let _registry = create_warm_fixture(dir, cache.path(), serde_json::json!({}));
+    let lock_path = dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    lock["packages"]["node_modules/alpha-pkg"]["engines"] = serde_json::json!({"node": ">=999"});
+    write_json_file(&lock_path, &lock);
     let modules = dir.join("node_modules");
     fs::create_dir(dir.join("real_nm")).unwrap();
     let install = |mut cmd: std::process::Command| {
@@ -496,6 +501,7 @@ fn replacing_node_modules_symlink_warns_like_npm() {
     };
     let (plain, expected) = install(isolated_npm_cmd(dir, scratch.path(), cache.path()));
     assert!(plain.contains("Removing non-directory"), "{plain}");
+    assert!(plain.contains("EBADENGINE"), "{plain}");
     fs::rename(&modules, dir.join("plain")).unwrap();
     let (hooked, actual) = install(hooked_npm_cmd(
         dir,
@@ -509,7 +515,7 @@ fn replacing_node_modules_symlink_warns_like_npm() {
     assert_trees_match_npm(&expected, &actual);
     let warnings = |log: &str| {
         log.lines()
-            .filter(|line| line.contains("Removing non-directory"))
+            .filter(|line| line.starts_with("npm warn "))
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };

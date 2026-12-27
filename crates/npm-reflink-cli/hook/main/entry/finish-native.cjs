@@ -79,14 +79,7 @@ function writeWarningsBeforeScripts(h, f) {
     return;
   }
   const write = () => {
-    if (f.reifyWarning) {
-      writeNpmWarnings(npmDir, [f.reifyWarning], color);
-      f.reifyWarning = null;
-    }
-    if (f.peerWarnings.length > 0) {
-      laterPart().writeOverriddenPeers(npmDir, f.peerWarnings, color);
-    }
-    writeEngineWarnings(npmDir, f.engineWarnings, color);
+    writeDependencyWarnings(h, f, color);
     flushStoreRepairs((message) => {
       writeNpmWarnings(npmDir, [['npm-reflink', message]], color);
     });
@@ -100,6 +93,7 @@ function writeWarningsBeforeScripts(h, f) {
   } else {
     write();
   }
+  f.reifyWarning = null;
   f.peerWarnings = [];
   f.engineWarnings = [];
   f.packWarnings = [];
