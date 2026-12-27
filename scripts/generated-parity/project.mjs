@@ -60,6 +60,7 @@ export function describeCase(testCase) {
       out.push(`  ${name}@${version} ${JSON.stringify(fields)}${suffix}`);
     }
   }
+  for (const name of testCase.unpublished ?? []) out.push(`  ${name} is only available inside tarballs.`);
   if (testCase.publicTarballs) out.push('  Tarball URLs name registry.npmjs.org.');
   out.push('project:');
   for (const [key, value] of Object.entries(testCase.npmrc)) out.push(`  .npmrc ${key}=${value}`);

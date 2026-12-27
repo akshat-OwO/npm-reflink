@@ -6,6 +6,7 @@ export const CI_PATHS = new Map([
   ['h-154', ['fallback', 'done', 'noop', 'done-after-resolve', 'done']],
   ['h-2', ['fallback', 'done', 'noop', 'done-after-resolve']],
   ['g-10', ['done', 'done-after-resolve', 'done', 'noop']],
+  ['undeclared-bundle', ['fallback', 'fallback']],
   ['scripts-foreground', ['done']],
   ['scripts-required', ['done']],
 ]);

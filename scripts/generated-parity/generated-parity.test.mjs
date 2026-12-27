@@ -123,6 +123,10 @@ test('the registry serves what npm checks', async () => {
     const tar = gunzipSync(bytes).toString('latin1');
     assert.ok(tar.includes('package/node_modules/b/package.json') && !tar.includes('b/node_modules/b'));
     assert.equal((await get('missing')).status, 404);
+    registry.serve({ packages, unpublished: ['b'] });
+    assert.equal((await get('b')).status, 404);
+    assert.equal((await get('b/-/b-1.0.0.tgz')).status, 404);
+    assert.deepEqual(Buffer.from(await (await fetch(dist.tarball)).arrayBuffer()), bytes);
     registry.serve({ packages, publicTarballs: true });
     const mirrored = (await (await get('b')).json()).versions['1.0.0'].dist.tarball;
     assert.equal(mirrored, 'https://registry.npmjs.org/b/-/b-1.0.0.tgz');

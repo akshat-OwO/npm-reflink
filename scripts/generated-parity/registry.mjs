@@ -135,11 +135,11 @@ function packument(packages, name, { full, base, tarballs }) {
 }
 
 /** The responses for a case's packages, by request path. `base` is where its tarballs are. */
-export function routesOf(packages, base) {
+export function routesOf(packages, base, unpublished = []) {
   const documents = new Map();
   const tarballs = new Map();
   for (const name of Object.keys(packages)) {
-    if (Object.keys(packages[name]).length === 0) continue;
+    if (unpublished.includes(name) || Object.keys(packages[name]).length === 0) continue;
     documents.set(`/${name}`, {
       // npm asks the registry about such a packument in every install.
       stale: Object.entries(packages[name]).some(([version, definition]) => manifestOf(name, version, definition).stale),
@@ -162,9 +162,9 @@ export class Registry {
     return this;
   }
 
-  serve({ packages, publicTarballs, cacheControl = CACHE_CONTROL }) {
+  serve({ packages, publicTarballs, unpublished, cacheControl = CACHE_CONTROL }) {
     this.#cacheControl = cacheControl;
-    this.#routes = routesOf(packages, publicTarballs ? PUBLIC_REGISTRY : this.url.replace(/\/$/, ''));
+    this.#routes = routesOf(packages, publicTarballs ? PUBLIC_REGISTRY : this.url.replace(/\/$/, ''), unpublished);
   }
 
   stop() {
