@@ -6,8 +6,11 @@ function warnSharedFiles(message) {
 }
 
 function attachOwnFiles(x) {
-  const { path } = x;
+  const { path, fs } = x;
   const given = new Map();
+  const wholeTreePrefixes = new Set();
+  const isolatedScriptDirs = new Set();
+  const scriptChains = new Map();
   const ask = async (request, prefix, opts, local = {}) => {
     const client = x.ensureClient(opts);
     const res = client.dead
@@ -29,6 +32,7 @@ function attachOwnFiles(x) {
     try {
       const checked = await ask({ op: 'own-files', step: 'check' }, prefix, opts);
       if (checked.done) {
+        wholeTreePrefixes.add(prefix);
         return checked.trees;
       }
       if (checked.shared > 0) {
@@ -41,6 +45,7 @@ function attachOwnFiles(x) {
         timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS,
       });
       debugLog(`own files: copied ${res.given} files in ${prefix}`);
+      wholeTreePrefixes.add(prefix);
       return checked.trees;
     } catch (err) {
       warnSharedFiles(
@@ -55,6 +60,7 @@ function attachOwnFiles(x) {
       const res = await ask({ op: 'isolate-tree' }, prefix, opts, {
         timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS,
       });
+      wholeTreePrefixes.add(prefix);
       return res.trees || null;
     } catch (err) {
       debugLog(`own files: some may still be shared: ${err && err.message}`);
@@ -108,6 +114,131 @@ function attachOwnFiles(x) {
         (link) => path.resolve(link.target.path) === path.resolve(folder),
       )
     );
+  };
+  x.isolateForScripts = (prefix, dirs, opts) => {
+    const root = path.resolve(prefix);
+    if (wholeTreePrefixes.has(root)) {
+      return Promise.resolve({ scope: 'whole-tree', isolatedDirs: 0, isolatedFiles: 0 });
+    }
+    const candidates = dirs
+      .filter((dir) => typeof dir === 'string' && dir.length > 0)
+      .map((dir) => path.resolve(dir))
+      .filter(
+        (dir) => dir.split(path.sep).includes('node_modules') && !isolatedScriptDirs.has(dir),
+      );
+    if (candidates.length === 0) {
+      return Promise.resolve({ scope: 'direct-dependencies', isolatedDirs: 0, isolatedFiles: 0 });
+    }
+    const prev = scriptChains.get(root) || Promise.resolve();
+    const run = prev.catch(() => {}).then(async () => {
+      if (given.has(root)) {
+        await given.get(root);
+      }
+      if (wholeTreePrefixes.has(root)) {
+        return { scope: 'whole-tree', isolatedDirs: 0, isolatedFiles: 0 };
+      }
+      const remaining = [...new Set(candidates)].filter(
+        (dir) => !isolatedScriptDirs.has(dir) && fs.existsSync(dir),
+      );
+      if (remaining.length === 0) {
+        return { scope: 'direct-dependencies', isolatedDirs: 0, isolatedFiles: 0 };
+      }
+      let cwd = root;
+      let realCwd = null;
+      const normalized = [];
+      for (const dir of remaining) {
+        if (dir.startsWith(`${cwd}${path.sep}`)) {
+          normalized.push(dir);
+          continue;
+        }
+        try {
+          if (realCwd === null) {
+            realCwd = fs.realpathSync(root);
+          }
+          cwd = realCwd;
+          normalized.push(fs.realpathSync(dir));
+        } catch {
+          normalized.push(dir);
+        }
+      }
+      const umask = typeof opts.umask === 'number' ? opts.umask : undefined;
+      const wholeTreeRequired = hasDacOverride(fs) || process.env.NPM_REFLINK_HARDLINKS === '0';
+      const localOpts =
+        wholeTreeRequired && !process.env.NPM_REFLINK_WORKER_TIMEOUT_MS
+          ? { timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS }
+          : {};
+      const askIsolate = async (client, extra = {}) => {
+        if (!client || client.dead) {
+          return null;
+        }
+        return client.request(
+          { op: 'isolate-for-scripts', cwd, dirs: normalized, umask, ...extra },
+          localOpts,
+        );
+      };
+      let res = await askIsolate(x.ensureClient(opts));
+      if (!res && wholeTreeRequired) {
+        const integrities =
+          x.extractedIntegrity && x.extractedIntegrity.size > 0
+            ? Object.fromEntries(x.extractedIntegrity)
+            : undefined;
+        const retryClient = createWorkerClient({
+          spawn: x.spawn,
+          fs,
+          path,
+          bin: x.bin,
+          cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
+        });
+        res = await askIsolate(retryClient, integrities ? { integrities } : {});
+      }
+      if (!res) {
+        if (wholeTreeRequired) {
+          throw new Error('the npm-reflink worker stopped before whole-tree isolation');
+        }
+        const detached = detachScriptTargets(fs, path, cwd, normalized, umask);
+        for (const dir of remaining) {
+          isolatedScriptDirs.add(dir);
+        }
+        for (const dir of normalized) {
+          isolatedScriptDirs.add(dir);
+        }
+        debugLog(
+          `isolate-for-scripts fallback detached ${detached.files} files in` +
+            ` ${detached.dirs} dirs`,
+        );
+        return {
+          scope: 'direct-dependencies',
+          isolatedDirs: detached.dirs,
+          isolatedFiles: detached.files,
+          trees: [],
+        };
+      }
+      if (!res.ok) {
+        throw new Error(res.error || 'the npm-reflink worker stopped');
+      }
+      if (res.scope === 'whole-tree') {
+        wholeTreePrefixes.add(root);
+        if (Array.isArray(res.trees) && res.trees.length > 0) {
+          given.set(root, Promise.resolve(res.trees));
+        }
+      } else {
+        for (const dir of remaining) {
+          isolatedScriptDirs.add(dir);
+        }
+        for (const dir of normalized) {
+          isolatedScriptDirs.add(dir);
+        }
+      }
+      if (res.isolatedDirs > 0 || res.isolatedFiles > 0) {
+        debugLog(
+          `isolated hardlinked package before its scripts: ${normalized.join(', ')}` +
+            ` (${res.scope})`,
+        );
+      }
+      return res;
+    });
+    scriptChains.set(root, run);
+    return run;
   };
   x.renewOwnFiles = async (prefix, opts) => {
     const trees = await given.get(path.resolve(prefix));

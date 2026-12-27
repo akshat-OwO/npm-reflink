@@ -8,7 +8,7 @@ The Extract Hook starts one `npm-reflink worker` per install. The implementation
 | Read or save a package | [extract](#extract), [ingest](#ingest), [ingest-cached](#ingest-cached), [memo](#memo), [bridge](#bridge) |
 | Reuse prepared Git packages | [git-lookup](#git-lookup), [git-extract](#git-extract), [git-ingest](#git-ingest) |
 | Restore or save builds | [build-extract](#build-extract), [build-ingest](#build-ingest) |
-| Make files private | [isolate-tree](#isolate-tree), [own-files](#own-files), [isolate-package](#isolate-package) |
+| Make files private | [isolate-tree](#isolate-tree), [isolate-for-scripts](#isolate-for-scripts), [own-files](#own-files), [isolate-package](#isolate-package) |
 | Read or index registry metadata | [packument-index](#packument-index), [ingest-packument](#ingest-packument) |
 
 ## Transport
@@ -123,7 +123,7 @@ It replaces the package folder `dest` with the Built Store Entry for `key`, keep
 - If writing the `staged` line fails, the request fails before it changes `dest`.
 - `dependencies` lists direct installed dependencies without scripts. Bundled entries use the bundler's `integrity` and their own `bundlePath` inside it. `bins` lists linked targets.
 - `kept: true` means npm retained the folder outside its build list. `keptDependencies` describes retained transitive packages, using their locations as `name`.
-- Before touching `dest`, return `dependency-changed` for a missing retained Store Entry or different paths, symlinks, execute bits or contents. [Matching size and exact mtime](adr/0015-trust-size-and-mtime-of-kept-files.md) count as a content match.
+- Before touching `dest`, return `dependency-changed` for a missing retained Store Entry or different paths, symlinks, modes or contents. [Matching size and exact mtime](adr/0015-trust-size-and-mtime-of-kept-files.md) count as a content match.
 - Restore recorded hardlinks to dependency files. A missing target or different size or execute bit returns `no-link-target` before changing `dest`.
 - `linkedBins` lists the package's own bin targets that npm links, relative to `dest`. If the entry holds one of them without the execute bit, it answers `"reason":"command-not-executable"` before it changes `dest`. `key.package.unlinkedBins` names the targets of the package (`:<target>`) and of its direct dependencies (`<name>:<target>`) that npm leaves without the bit, because another package has the command's name.
 - `key` has a version, 3 since v0.7.1. Builds that v0.7.0 or an earlier release saved have version 2, so no request finds them: those releases didn't compare dependencies before a save, and a build may come from an edited one. The package's scripts run once more after the upgrade, and `gc` removes the old entry by last use.
@@ -148,8 +148,8 @@ With `dependencies`, a matching device and inode identify a hardlink into a dire
 
 Skip the save if:
 
-- A linked file differs from its Store Entry, or a direct or retained dependency differs in paths, sizes, symlink targets or execute bits.
-- A retained dependency lacks a Store Entry or has different contents. Freshly unpacked dependencies skip the general content read.
+- A linked file differs from its Store Entry, or a direct or retained dependency differs in paths, sizes, symlink targets or modes.
+- A retained dependency lacks a Store Entry or a dependency file has different contents. Files whose size and exact mtime match the Store Entry skip reading contents.
 - A linked `bins` target lacks execute permission. Only listed bins may lose one carriage return in a Windows shebang, and the remaining bytes must match.
 
 `build-*` requests validate `key` before they touch the store. Without a Built Store Entry, `build-extract` writes only the store's key secret, if the store has none. It answers first and creates the secret while the script runs, because that waits for the disk and `build-ingest` needs it next. `build-ingest` checks `src` before it writes, so a skipped request writes nothing.
@@ -177,6 +177,17 @@ The hook sends `check` and `give` with `NPM_REFLINK_HARDLINKS=0`, where it would
 - `renew`, with the `trees` of the `check`, records the tree again after npm wrote the Hidden Lockfile. It records nothing when the project has a `node_modules` that isn't in `trees`.
 
 The hook prints a warning between `check` and `give`, and another one when either fails.
+
+### `isolate-for-scripts`
+
+`{"id":16,"op":"isolate-for-scripts","cwd":"/abs","dirs":["/abs/node_modules/pkg"],"umask":0}` → `{"id":16,"ok":true,"scope":"direct-dependencies","isolatedFiles":2,"isolatedDirs":1,"trees":[]}`.
+
+It runs `npm_reflink_core::fast_path::isolate_before_dependency_scripts` before dependency lifecycle scripts start, after Build Cache hits have been restored ([ADR 0022](adr/0022-isolate-dependencies-before-scripts.md)).
+
+- With `CAP_DAC_OVERRIDE` (such as `root` on Linux) or `NPM_REFLINK_HARDLINKS=0`, `scope` is `"whole-tree"` and it delegates to `OwnFiles::give_before_scripts`, returning `trees` for later `own-files` `renew`.
+- Without `CAP_DAC_OVERRIDE`, `scope` is `"direct-dependencies"`. It expands `dirs` with each package's installed direct dependencies from `package.json` (`dependencies`, `optionalDependencies`, `peerDependencies`, `peerDependenciesMeta`, following `.store` symlinks), isolates them in one locked batch, and registers remaining hardlinked entries for background `check-entries`.
+- For packages extracted in the same worker session without xattr markers, the worker uses the integrity recorded during `extract` or `git-extract` even before `node_modules/.package-lock.json` exists.
+- The hook treats a failure as fatal and does not start scripts against exposed store files.
 
 ### `isolate-package`
 

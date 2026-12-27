@@ -795,4 +795,6 @@ fn a_half_written_key_secret_is_waited_for() {
 }
 
 #[cfg(unix)]
+mod hardlink_mutation;
+#[cfg(unix)]
 mod repair;

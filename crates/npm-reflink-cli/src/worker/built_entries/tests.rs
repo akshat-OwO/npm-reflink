@@ -511,6 +511,10 @@ fn a_kept_file_is_read_unless_its_size_and_exact_time_are_the_stores() {
     assert_eq!(fixture.save(&saved_project, true), "saved");
     let entry = fixture.service.bridge().store().lookup(&sri(DEPENDENCY));
     let published = entry.unwrap().path().to_path_buf();
+    let orig_store_time = fs::symlink_metadata(published.join("bin/tool"))
+        .unwrap()
+        .modified()
+        .unwrap();
     let set_time = |path: &Path, time: SystemTime| {
         fs::File::open(path).unwrap().set_modified(time).unwrap();
     };
@@ -564,11 +568,13 @@ fn a_kept_file_is_read_unless_its_size_and_exact_time_are_the_stores() {
                 }
             }
             let tool = project.dependency.join("bin/tool");
-            set_time(&published.join("bin/tool"), stores_time);
             if !hardlinked || text != TOOL {
+                set_time(&published.join("bin/tool"), stores_time);
                 fs::remove_file(&tool).unwrap();
                 write_file(&tool, text, 0o755);
                 set_time(&tool, time);
+            } else {
+                set_time(&published.join("bin/tool"), orig_store_time);
             }
             let mut request = fixture.request("build-extract", &project, true);
             request["dependencies"][0]["kept"] = json!(true);

@@ -112,49 +112,6 @@ function installExtractHook(
     isolatedPrefixes.set(path.resolve(prefix), Promise.resolve());
   }
 
-  const isolatedPackages = new Map();
-  function isolatePackageOnce(prefix, dir, opts) {
-    const resolvedDir = path.resolve(dir);
-    if (!resolvedDir.split(path.sep).includes('node_modules')) {
-      return Promise.resolve();
-    }
-    if (isolatedPackages.has(resolvedDir)) {
-      return isolatedPackages.get(resolvedDir);
-    }
-    const promise = (async () => {
-      if (!fs.existsSync(resolvedDir)) {
-        return;
-      }
-      let cwd = path.resolve(prefix);
-      let pkgDir = resolvedDir;
-      if (!pkgDir.startsWith(`${cwd}${path.sep}`)) {
-        cwd = fs.realpathSync(cwd);
-        pkgDir = fs.realpathSync(pkgDir);
-      }
-      const umask = typeof opts.umask === 'number' ? opts.umask : undefined;
-      let failure = 'worker unavailable';
-      try {
-        ensureClient(opts);
-        if (x.client && !x.client.dead) {
-          const res = await x.client.request({ op: 'isolate-package', cwd, dir: pkgDir, umask });
-          if (res && res.ok) {
-            if (res.isolated) {
-              debugLog(`isolated hardlinked package before its scripts: ${pkgDir}`);
-            }
-            return;
-          }
-          failure = res ? res.error : 'no answer';
-        }
-      } catch (err) {
-        failure = err && err.message;
-      }
-      const detached = detachSharedFiles(fs, path, pkgDir, umask);
-      debugLog(`isolate-package failed for ${pkgDir} (${failure}); detached ${detached} files`);
-    })();
-    isolatedPackages.set(resolvedDir, promise);
-    return promise;
-  }
-
   let arboristLib = null;
   let rebuildUnloaded = false;
   x.reifyInterrupted = null;
@@ -171,7 +128,6 @@ function installExtractHook(
     npmQuestions,
     isolateTreeOnce,
     treeNeedsNoIsolation,
-    isolatePackageOnce,
     rebuildUnloaded,
     storeExtractedDirs,
     fs,
@@ -264,4 +220,117 @@ function detachSharedFiles(fs, path, dir, npmUmask) {
   };
   walk(dir, true);
   return detached;
+}
+
+function hasDacOverride(fs) {
+  if (process.platform === 'linux') {
+    try {
+      const status = fs.readFileSync('/proc/self/status', 'utf8');
+      const match = /^CapEff:\s*([0-9a-fA-F]+)/m.exec(status);
+      if (match) {
+        return (BigInt(`0x${match[1]}`) & 2n) !== 0n;
+      }
+    } catch {
+    }
+  }
+  return typeof process.geteuid === 'function' && process.geteuid() === 0;
+}
+
+function isValidDepName(name) {
+  if (!name || name.includes('\0') || name.includes('\\')) {
+    return false;
+  }
+  const ok = (part) => part.length > 0 && part !== '.' && part !== '..';
+  const slash = name.indexOf('/');
+  if (slash === -1) {
+    return ok(name);
+  }
+  const scope = name.slice(0, slash);
+  const pkg = name.slice(slash + 1);
+  return scope.startsWith('@') && scope.length > 1 && ok(scope) && !pkg.includes('/') && ok(pkg);
+}
+
+function detachScriptTargets(fs, path, cwd, scriptDirs, npmUmask) {
+  let realCwd = path.resolve(cwd);
+  try {
+    realCwd = fs.realpathSync(realCwd);
+  } catch {
+  }
+  const targets = new Set();
+  const addTarget = (dir) => {
+    try {
+      const real = fs.realpathSync(dir);
+      const rel = path.relative(realCwd, real);
+      if (
+        !rel ||
+        rel.startsWith('..') ||
+        path.isAbsolute(rel) ||
+        !rel.split(path.sep).includes('node_modules')
+      ) {
+        return;
+      }
+      if (fs.lstatSync(real).isDirectory()) {
+        targets.add(real);
+      }
+    } catch {
+    }
+  };
+  for (const rawDir of scriptDirs) {
+    addTarget(rawDir);
+    let pkg;
+    try {
+      pkg = JSON.parse(fs.readFileSync(path.join(rawDir, 'package.json'), 'utf8'));
+    } catch {
+      continue;
+    }
+    const depNames = new Set();
+    for (const field of [
+      'dependencies',
+      'optionalDependencies',
+      'peerDependencies',
+      'peerDependenciesMeta',
+    ]) {
+      if (pkg && pkg[field] && typeof pkg[field] === 'object') {
+        for (const name of Object.keys(pkg[field])) {
+          if (isValidDepName(name)) {
+            depNames.add(name);
+          }
+        }
+      }
+    }
+    let realFrom = path.resolve(rawDir);
+    try {
+      realFrom = fs.realpathSync(realFrom);
+    } catch {
+    }
+    for (const name of depNames) {
+      let cur = realFrom;
+      while (true) {
+        if (path.basename(cur) !== 'node_modules') {
+          const candidate = path.join(cur, 'node_modules', name);
+          try {
+            const st = fs.lstatSync(candidate);
+            if (st.isDirectory() || st.isSymbolicLink()) {
+              addTarget(candidate);
+            }
+            break;
+          } catch {
+          }
+        }
+        if (cur === realCwd) {
+          break;
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) {
+          break;
+        }
+        cur = parent;
+      }
+    }
+  }
+  let files = 0;
+  for (const target of targets) {
+    files += detachSharedFiles(fs, path, target, npmUmask);
+  }
+  return { dirs: targets.size, files };
 }

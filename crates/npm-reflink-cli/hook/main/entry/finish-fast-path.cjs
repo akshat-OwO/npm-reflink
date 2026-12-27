@@ -196,6 +196,9 @@ async function finishFastPath(h, f, api, served = null) {
       };
       const isBuilt = (item) =>
         Boolean(buildCache) && !item.isWorkspace && buildCache.hits.has(item.location);
+      const pendingDirs = pendingDepScriptDirs(path, where, scriptPlan, isBuilt);
+      let isolatedTrees = null;
+      let isolationWorker = null;
       let scriptsToRun = scriptPlan.filter((item) => !isBuilt(item)).length;
       let scriptsRan = 0;
       let scriptsDone = 0;
@@ -239,6 +242,39 @@ async function finishFastPath(h, f, api, served = null) {
         log.info('run', pkg._id, item.event, { code: ran && ran.code, signal: ran && ran.signal });
       };
       try {
+        if (pendingDirs.length > 0 && !result.allMutable && !f.scriptsIsolated) {
+          let iso;
+          if (buildCache && !buildCache.dead) {
+            iso = await buildCache.isolateForScripts(pendingDirs);
+          } else {
+            const flat = npm.flatOptions || {};
+            const umask = typeof flat.umask === 'number' ? flat.umask : undefined;
+            isolationWorker = createWorkerClient({
+              spawn,
+              fs,
+              path,
+              bin,
+              cacheDir: typeof flat.cache === 'string' ? flat.cache : null,
+            });
+            iso = await isolationWorker.request(
+              { op: 'isolate-for-scripts', cwd: where, dirs: pendingDirs, umask },
+              { timeoutMs: ISOLATE_SCRIPTS_TIMEOUT_MS },
+            );
+            if (!iso || !iso.ok) {
+              throw new Error((iso && iso.error) || 'the npm-reflink worker stopped');
+            }
+          }
+          f.scriptsIsolated = true;
+          if (iso.scope === 'whole-tree' && Array.isArray(iso.trees)) {
+            isolatedTrees = iso.trees;
+          }
+          if (iso.isolatedDirs > 0 || iso.isolatedFiles > 0) {
+            debugLog(
+              `isolated hardlinked package before its scripts: ${iso.isolatedDirs} dirs` +
+                ` (${iso.scope})`,
+            );
+          }
+        }
         await runPlannedScripts(scriptPlan, binPhases, {
           limit: npmScriptConcurrency(path, h.npmDir, foregroundScripts),
           trashedLocations,
@@ -289,6 +325,19 @@ async function finishFastPath(h, f, api, served = null) {
         },
         buildsRead,
       });
+      if (isolatedTrees) {
+        if (buildCache) {
+          await buildCache.renewOwnFiles(isolatedTrees);
+        } else if (isolationWorker && !isolationWorker.dead) {
+          const flat = npm.flatOptions || {};
+          const umask = typeof flat.umask === 'number' ? flat.umask : undefined;
+          await isolationWorker
+            .request({ op: 'own-files', step: 'renew', cwd: where, trees: isolatedTrees, umask })
+            .catch((renewErr) =>
+              debugLog(`own files: not recorded: ${renewErr && renewErr.message}`),
+            );
+        }
+      }
       saveLockfile(where);
       for (const args of lockfileWarnings(where)) {
         log.warn(...args);

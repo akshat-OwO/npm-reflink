@@ -176,7 +176,7 @@ The worker copies the directory before project scripts start and publishes the B
 
 When a script links to a dependency's file, as esbuild does, the worker records and recreates the hardlink. On npm's normal path, execute bits can arrive after restore. A script linking to such a command runs every time.
 
-A build whose script changed the files of a direct dependency, or whether one is executable, isn't saved, so its script runs every time. `bun` is one: its script moves the binary out of its platform package. When projects share files with the store through hardlinks, a script's `chmod` changes the store's file too. Then the build is saved, and later projects get the execute bit with the shared file.
+Before uncached dependency scripts start, npm-reflink gives each script's package and its direct dependencies private files, or the whole tree under `CAP_DAC_OVERRIDE` ([ADR 0022](adr/0022-isolate-dependencies-before-scripts.md)). A build whose script changed the files or permissions of a direct dependency isn't saved, so its script runs every time. `bun` and `opencode-ai` fall in this group. When a dependency file still shares an inode with the Package Store, the worker verifies its mode, size and mtime against the Entry Record before saving or restoring a build.
 
 ## Git dependencies
 

@@ -13,12 +13,9 @@ function patchArboristRebuild(x) {
     settleAll,
     ensureClient,
   } = x;
-  if (process.env.NPM_REFLINK_BUILD_CACHE === '0') {
-    return;
-  }
-  if (!runScriptHooked) {
+  const buildCacheEnabled = process.env.NPM_REFLINK_BUILD_CACHE !== '0' && runScriptHooked;
+  if (process.env.NPM_REFLINK_BUILD_CACHE !== '0' && !runScriptHooked) {
     debugLog("build cache off on npm's path: Arborist's run-script can't be wrapped");
-    return;
   }
   let Arborist;
   try {
@@ -31,7 +28,7 @@ function patchArboristRebuild(x) {
   if (typeof originalRebuild !== 'function' || originalRebuild.npmReflinkRebuildHook) {
     return;
   }
-  const savesDuringReify = saveBuildsDuringReify(x, proto);
+  const savesDuringReify = buildCacheEnabled && saveBuildsDuringReify(x, proto);
   let gate;
   let normalizeBin;
   const ctx = {
@@ -59,19 +56,79 @@ function patchArboristRebuild(x) {
     linkedIntegrity,
     extractedIntegrity,
   };
+  const nodeHasDepScripts = (node, opts) => {
+    if (
+      !node ||
+      node.isLink ||
+      node.isWorkspace ||
+      node.isProjectRoot ||
+      node.isRoot ||
+      typeof node.path !== 'string' ||
+      (node.inBundle && opts.rebuildBundle === false)
+    ) {
+      return false;
+    }
+    const pkg = node.package || {};
+    const scripts = pkg.scripts || {};
+    const hasScript =
+      Boolean(node.hasInstallScript) ||
+      Boolean(scripts.preinstall || scripts.install || scripts.postinstall);
+    if (!hasScript) {
+      if (pkg.gypfile === false) {
+        return false;
+      }
+      try {
+        if (!fs.statSync(path.join(node.path, 'binding.gyp')).isFile()) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    const scriptGate = ctx.scriptGate();
+    return !scriptGate || scriptGate(node, opts);
+  };
+  const isolatePendingNodes = async (arb, nodes, hitDirs) => {
+    const opts = (arb && arb.options) || {};
+    if (opts.dryRun || opts.packageLockOnly || opts.global || opts.ignoreScripts) {
+      return;
+    }
+    if (!Array.isArray(nodes) || nodes.length === 0) {
+      return;
+    }
+    const dirs = [];
+    for (const node of nodes) {
+      if (!nodeHasDepScripts(node, opts)) {
+        continue;
+      }
+      const resolved = path.resolve(node.path);
+      if (hitDirs && hitDirs.has(resolved)) {
+        continue;
+      }
+      dirs.push(resolved);
+    }
+    if (dirs.length === 0) {
+      return;
+    }
+    const prefix = path.resolve((typeof arb.path === 'string' && arb.path) || process.cwd());
+    await x.isolateForScripts(prefix, dirs, opts);
+  };
   const wrappedRebuild = async function npmReflinkRebuild(options = {}) {
     let session = null;
     let args = options;
+    let nodes = null;
+    if (options && options.nodes && typeof options.nodes[Symbol.iterator] === 'function') {
+      nodes = Array.isArray(options.nodes) ? options.nodes : [...options.nodes];
+      args = nodes === options.nodes ? options : { ...options, nodes };
+    }
     if (
+      buildCacheEnabled &&
       !x.activeBuild &&
       options &&
       options.handleOptionalFailure === true &&
-      options.nodes &&
-      typeof options.nodes[Symbol.iterator] === 'function'
+      nodes
     ) {
       try {
-        const nodes = Array.isArray(options.nodes) ? options.nodes : [...options.nodes];
-        args = nodes === options.nodes ? options : { ...options, nodes };
         if (
           pendingResolutions.size > 0 &&
           !buildCacheOff(this) &&
@@ -109,8 +166,17 @@ function patchArboristRebuild(x) {
         session = null;
       }
     }
+    const prefix = path.resolve((typeof this.path === 'string' && this.path) || process.cwd());
+    const opts = this.options || {};
     if (!session) {
-      return originalRebuild.call(this, args);
+      await isolatePendingNodes(this, nodes, null);
+      try {
+        return await originalRebuild.call(this, args);
+      } finally {
+        if (!x.activeArborist) {
+          await x.renewOwnFiles(prefix, opts);
+        }
+      }
     }
     const quietly = async (what, task) => {
       try {
@@ -123,6 +189,7 @@ function patchArboristRebuild(x) {
     x.buildSessions.push(session);
     try {
       await quietly('restore', () => session.serve());
+      await isolatePendingNodes(this, nodes, session.hitDirs);
       const result = await originalRebuild.call(this, args);
       x.buildsRead = quietly('save', () => session.save());
       session.checkHits();
@@ -131,6 +198,9 @@ function patchArboristRebuild(x) {
       x.activeBuild = null;
       if (!savesDuringReify) {
         await buildsPublished(x);
+      }
+      if (!x.activeArborist) {
+        await x.renewOwnFiles(prefix, opts);
       }
     }
   };

@@ -435,6 +435,7 @@ fn install_from_store(
         mut staging_guard,
         entries,
         staged_hidden_path,
+        all_mutable,
     } = stage::stage_and_materialize(
         ctx,
         early,
@@ -459,5 +460,6 @@ fn install_from_store(
         &entries,
         resolved_scripts,
         published,
+        all_mutable,
     ))
 }

@@ -17,6 +17,12 @@ use crate::{
 
 #[cfg(unix)]
 pub(super) mod aliasing;
+mod dependencies;
+
+pub use dependencies::{
+    ScriptIsolation, ScriptIsolationScope, isolate_before_dependency_scripts,
+    isolate_before_dependency_scripts_with_scope,
+};
 
 #[cfg(unix)]
 pub(crate) fn is_real_dir_under(root: &Path, rel: &str) -> bool {
@@ -80,7 +86,7 @@ pub fn isolate_hardlinked_package_in_cwd(
         if !is_real_dir_under(cwd, rel) {
             return Ok(false);
         }
-        isolate_hardlinked_files_in_dir(
+        let _ = isolate_hardlinked_files_in_dir(
             pkg_dir,
             &store_dirs,
             materializer,
@@ -96,7 +102,7 @@ pub fn isolate_hardlinked_package_in_cwd(
 }
 
 #[cfg(unix)]
-fn store_dirs_for_installed_dir(
+pub(super) fn store_dirs_for_installed_dir(
     cwd: &Path,
     dir: &Path,
     store: &Store,

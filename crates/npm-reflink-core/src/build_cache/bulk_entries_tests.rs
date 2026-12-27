@@ -73,7 +73,7 @@ fn index_js() -> Entry {
             size: 42,
             seconds: 1_700_000_000,
             nanos: 123_456_789,
-            is_executable: true,
+            mode: 0o755,
         }),
     }
 }

@@ -1,13 +1,5 @@
 function patchRunScript(x) {
-  const {
-    npmDir,
-    arboristLib,
-    path,
-    npmConfig,
-    isolateTreeOnce,
-    isolatePackageOnce,
-    rebuildUnloaded,
-  } = x;
+  const { npmDir, arboristLib, path, npmConfig, isolateTreeOnce, rebuildUnloaded } = x;
   let arboristRunScript = null;
   const rsPaths = new Set();
   try {
@@ -40,6 +32,14 @@ function patchRunScript(x) {
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
       await x.buildsRead;
+      const build = x.activeBuild;
+      const dir =
+        build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
+      const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
+      if (buildEvent && build.hitDirs.has(dir)) {
+        build.ran(dir, options.event);
+        return { code: 0, signal: null };
+      }
       let packageIsolation = null;
       try {
         const cfg = npmConfig && npmConfig.config;
@@ -78,9 +78,9 @@ function patchRunScript(x) {
       }
       if (packageIsolation) {
         try {
-          await isolatePackageOnce(
+          await x.isolateForScripts(
             packageIsolation.prefix,
-            options.path,
+            [options.path],
             packageIsolation.isolationOpts,
           );
         } catch (err) {
@@ -89,14 +89,6 @@ function patchRunScript(x) {
             `npm-reflink could not make ${options.path} private before its scripts: ${detail}`,
           );
         }
-      }
-      const build = x.activeBuild;
-      const dir =
-        build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
-      const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
-      if (buildEvent && build.hitDirs.has(dir)) {
-        build.ran(dir, options.event);
-        return { code: 0, signal: null };
       }
       if (dir && build.linkDirs.has(dir)) {
         await build.save().catch((err) => debugLog(`build save failed: ${err && err.message}`));

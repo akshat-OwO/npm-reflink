@@ -17,6 +17,25 @@ const OVERLAY: FsWord = 0x794C_7630;
 const PROC: FsWord = 0x9FA0;
 
 const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
+const PROC_SELF_STATUS: &str = "/proc/self/status";
+const CAP_DAC_OVERRIDE_BIT: u64 = 1 << 1;
+
+pub(crate) fn has_dac_override() -> bool {
+    fs::read_to_string(PROC_SELF_STATUS)
+        .ok()
+        .and_then(|status| parse_cap_eff_dac_override(&status))
+        .unwrap_or_else(|| super::effective_uid() == 0)
+}
+
+pub(crate) fn parse_cap_eff_dac_override(status: &str) -> Option<bool> {
+    for line in status.lines() {
+        if let Some(raw) = line.strip_prefix("CapEff:") {
+            let mask = u64::from_str_radix(raw.trim(), 16).ok()?;
+            return Some((mask & CAP_DAC_OVERRIDE_BIT) != 0);
+        }
+    }
+    None
+}
 
 pub(in crate::store) fn boot_id() -> Option<String> {
     kernels_boot_id(Path::new(BOOT_ID_FILE))
