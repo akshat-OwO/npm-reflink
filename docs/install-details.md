@@ -75,6 +75,8 @@ For workspace and `file:` commands, npm uses the `bin` value it originally loade
 
 Arborist learns the full contents of a bundle only after extraction. The Fast-Path reads them from the Store Entry. The hook adds them to Arborist's tree for the lockfile and audit. With `install-strategy=linked`, bundled dependencies stay inside the bundler. They have no separate entries and don't contribute to its store key.
 
+If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
+
 ### Packages discovered during extraction
 
 A bundled package can depend on a sibling in the bundler's `node_modules`. npm treats the sibling and its exclusive local dependencies as bundled too. If the tarball lacks one, npm leaves an empty folder, marks it `inBundle` in both lockfiles and excludes it from the count.

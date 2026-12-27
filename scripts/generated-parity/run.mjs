@@ -289,6 +289,15 @@ async function main() {
     };
     const check = async (runner, baselineRunner, testCase, npm) => {
       const result = await runner.run(testCase);
+      for (const [index, { expectedCode }] of testCase.steps.entries()) {
+        if (!expectedCode) continue;
+        const step = result.steps[index];
+        if (!step && result.status === 'different') break;
+        if (step?.code !== expectedCode) {
+          const actual = step?.code ?? step?.exit ?? result.reason ?? 'missing step';
+          throw new Error(`${testCase.seed}, npm ${npm}, step ${index + 1}: expected plain npm ${expectedCode}, got ${actual}`);
+        }
+      }
       const { status, reason } = result;
       const { seed, known, publicTarballs } = testCase;
       const entry = {

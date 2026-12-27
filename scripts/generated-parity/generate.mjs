@@ -8,10 +8,11 @@
 //   publicTarballs  packuments and the lockfile name registry.npmjs.org, not the configured registry
 //   packages        name -> version -> package.json fields. `$bundled` maps the packages inside the
 //                   tarball to their versions, `$binMode` is the mode of its bin files there
+//   unpublished     package names available inside tarballs only
 //   files           path -> contents of every package.json in the project
-//   steps           { edits, run }: changes to the project, then npm's arguments
+//   steps           { edits, run, expectedCode? } with an optional error code for plain npm
 //
-// An edit sets one key of a package.json (`value: null` deletes it), or deletes a path (`remove`).
+// An edit sets one key of package.json or package-lock.json (`value: null` deletes it), or deletes a path (`remove`).
 
 const NAMES = [
   'alpha',
@@ -382,7 +383,31 @@ function addNestedPeer(random, files, packages) {
   return true;
 }
 
+function undeclaredBundle(seed) {
+  const version = '1.0.0';
+  const edits = [{
+    file: 'package-lock.json',
+    key: ['packages', 'node_modules/a', 'bundleDependencies'],
+    value: null,
+  }];
+  return {
+    seed,
+    npmrc: {},
+    packages: {
+      a: { [version]: { dependencies: { b: version }, bundleDependencies: ['b'], $bundled: { b: version } } },
+      b: { [version]: {} },
+    },
+    unpublished: ['b'],
+    files: { 'package.json': { name: 'project', version, dependencies: { a: version } } },
+    steps: [
+      { edits, run: ['ci'], expectedCode: 'E404' },
+      { edits: [], run: ['ci', '--no-rebuild-bundle'], expectedCode: 'E404' },
+    ],
+  };
+}
+
 export function generateCase(seed) {
+  if (seed === 'undeclared-bundle') return undeclaredBundle(seed);
   const random = new Random(seed);
   const npmrc = {};
   if (random.chance(25)) npmrc['install-strategy'] = 'linked';

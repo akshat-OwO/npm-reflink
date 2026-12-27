@@ -170,7 +170,7 @@ To add a project, append its repository, full commit SHA, path and traits to `co
 
 ```bash
 cargo build --release -p npm-reflink-cli
-node scripts/generated-parity/run.mjs --ci                              # the six PR projects
+node scripts/generated-parity/run.mjs --ci                              # the seven PR projects
 node scripts/generated-parity/run.mjs --ci --control                    # plain npm on both sides
 node scripts/generated-parity/run.mjs --seed scripts-foreground --seed scripts-required
 node scripts/generated-parity/run.mjs --npm 11 --seed 1797940000-12    # one project from a report
@@ -212,8 +212,9 @@ File an issue only when npm-reflink installs something wrong or missing, fails w
 
 The `release scripts` job runs `--ci` with the existing release binary. [paths.mjs](../../scripts/generated-parity/paths.mjs) pins npm and the expected path of every step, including fallbacks. An explicit `--seed` for one of these projects on the pinned npm uses the same expectations. With `--baseline-bin`, the baseline supplies the expectations instead. A mismatch prints the seed, step number, expected and actual path, and reason.
 
-When changing the generator or npm pin, inspect every changed path against the previous binary before updating the table. The four original seeds cover hoisted and linked installs, workspaces, bundles and aliases. Two more exercise lifecycle scripts. Together they take 44 npm installs (six lockfile setups and 19 steps on both sides), plus the same five npm setup and version calls.
+When changing the generator or npm pin, inspect every changed path against the previous binary before updating the table. The four original seeds cover hoisted and linked installs, workspaces, bundles and aliases. Two more exercise lifecycle scripts. The seventh checks inconsistent bundle metadata. Together they take 49 npm installs (seven lockfile setups and 21 steps on both sides), plus the same five npm setup and version calls.
 
+- `undeclared-bundle` removes the parent's `bundleDependencies` from npm's lockfile and leaves the child's `inBundle` intact. The registry only serves the child inside its parent. Plain `npm ci` must report `E404` with and without `--no-rebuild-bundle`. Scheduled generated runs also check this seed on every npm version.
 - `scripts-foreground` runs dependency and root preinstall, install and postinstall, workspace and root prepare, and an optional install that exits 17. Plain npm must succeed and stream dependency output under `--foreground-scripts`.
 - `scripts-required` runs a required dependency install in the background. Plain npm must exit 17. Both projects compare output, exit, tree and lockfiles as usual. Each step's `lifecycle` in `results.json` also records event order, working directories, quoted arguments, and the script's full sandbox environment. The harness normalizes its work and cache paths and the inherited part of `PATH`.
 
