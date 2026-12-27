@@ -239,11 +239,34 @@ fn written_workspaces_honors_config_layers_and_cli_overrides() {
         "cli --no-dry-run overrides env dry-run"
     );
 
-    for (key, override_flag) in [
-        ("npm_config_usage", "--no-usage"),
-        ("npm_config_version", "--no-version"),
-        ("npm_config_versions", "--no-versions"),
-    ] {
+    let mut usage_env = BTreeMap::new();
+    usage_env.insert("npm_config_usage".to_owned(), "true".to_owned());
+    assert_eq!(
+        check(
+            &project,
+            &runtime,
+            tmp.path(),
+            Some("install"),
+            &["added"],
+            &usage_env,
+        ),
+        None,
+        "npm_config_usage=true blocks recovery"
+    );
+    assert_eq!(
+        check(
+            &project,
+            &runtime,
+            tmp.path(),
+            Some("install"),
+            &["--no-usage", "added"],
+            &usage_env,
+        ),
+        expected,
+        "--no-usage overrides npm_config_usage=true"
+    );
+
+    for key in ["npm_config_version", "npm_config_versions"] {
         let mut env = BTreeMap::new();
         env.insert(key.to_owned(), "true".to_owned());
         assert_eq!(
@@ -255,20 +278,8 @@ fn written_workspaces_honors_config_layers_and_cli_overrides() {
                 &["added"],
                 &env,
             ),
-            None,
-            "{key}=true blocks recovery"
-        );
-        assert_eq!(
-            check(
-                &project,
-                &runtime,
-                tmp.path(),
-                Some("install"),
-                &[override_flag, "added"],
-                &env,
-            ),
             expected,
-            "{override_flag} overrides {key}=true"
+            "{key}=true still runs install, so recovery runs"
         );
     }
 

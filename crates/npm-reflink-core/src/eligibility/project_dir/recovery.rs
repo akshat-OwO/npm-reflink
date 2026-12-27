@@ -38,6 +38,8 @@ fn scan_tree_writing_cli(
     }
     let mut scanner = nopt::Scanner::new(nopt::NoptTables::for_npm_major(npm_major), raw_npm_argv);
     let mut cli = ConfigLayer::default();
+    let mut version = false;
+    let mut versions = false;
     while let Some(item) = scanner.next_item() {
         match item {
             nopt::Item::EndOfOptions { .. } => break,
@@ -58,12 +60,8 @@ fn scan_tree_writing_cli(
                     "usage" => {
                         cli.usage = Some(ConfigValue::Valid(nopt_bool(negated, value)));
                     }
-                    "version" => {
-                        cli.version = Some(ConfigValue::Valid(nopt_bool(negated, value)));
-                    }
-                    "versions" => {
-                        cli.versions = Some(ConfigValue::Valid(nopt_bool(negated, value)));
-                    }
+                    "version" => version = nopt_bool(negated, value),
+                    "versions" => versions = nopt_bool(negated, value),
                     "dry-run" => {
                         cli.dry_run = Some(ConfigValue::Valid(nopt_bool(negated, value)));
                     }
@@ -102,6 +100,9 @@ fn scan_tree_writing_cli(
         }
     }
     command?;
+    if version || versions {
+        return None;
+    }
     Some(cli)
 }
 
@@ -134,8 +135,6 @@ fn writes_all_project_trees(config: &NpmConfig, cli: &ConfigLayer) -> bool {
         )?;
         let dry_run = resolve_bool_in(sink, &layers, "dry-run", |l| l.dry_run.as_ref(), false)?;
         let usage = resolve_bool_in(sink, &layers, "usage", |l| l.usage.as_ref(), false)?;
-        let version = resolve_bool_in(sink, &layers, "version", |l| l.version.as_ref(), false)?;
-        let versions = resolve_bool_in(sink, &layers, "versions", |l| l.versions.as_ref(), false)?;
         let package_lock_only = resolve_bool_in(
             sink,
             &layers,
@@ -156,8 +155,6 @@ fn writes_all_project_trees(config: &NpmConfig, cli: &ConfigLayer) -> bool {
             && location != LocationMode::Global
             && !dry_run
             && !usage
-            && !version
-            && !versions
             && !package_lock_only
             && workspace.is_empty()
             && workspaces != Some(false))
