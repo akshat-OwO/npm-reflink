@@ -11,6 +11,7 @@ enum DamagedState {
 enum BuildState {
     Absent,
     PresentTainted,
+    Unreachable,
     MovedAside,
 }
 
@@ -67,6 +68,7 @@ enum RepairAction {
     RepairCheckMeanwhile,
     RepairMoveBuildsOk,
     RepairMoveBuildsFail,
+    InvalidateStuckBuilds,
     RepairWriteRecordOk,
     RepairWriteRecordFail,
     RepairMoveDamagedOk,
@@ -143,6 +145,7 @@ impl Model for RepairProtocolModel {
             RepairPhase::LockedMovingBuilds { .. } => {
                 actions.push(RepairAction::RepairMoveBuildsOk);
                 actions.push(RepairAction::RepairMoveBuildsFail);
+                actions.push(RepairAction::InvalidateStuckBuilds);
             }
             RepairPhase::LockedWritingRecord => {
                 actions.push(RepairAction::RepairWriteRecordOk);
@@ -232,6 +235,14 @@ impl Model for RepairProtocolModel {
                 if saw_b && next.build_b == BuildState::PresentTainted {
                     next.build_b = BuildState::MovedAside;
                     next.aside_count = next.aside_count.saturating_add(1);
+                }
+                next.repair_phase = RepairPhase::LockedWritingRecord;
+            }
+            RepairAction::InvalidateStuckBuilds => {
+                for build in [&mut next.build_a, &mut next.build_b] {
+                    if *build == BuildState::PresentTainted {
+                        *build = BuildState::Unreachable;
+                    }
                 }
                 next.repair_phase = RepairPhase::LockedWritingRecord;
             }
@@ -374,6 +385,9 @@ impl Model for RepairProtocolModel {
             }),
             Property::<Self>::always("fault_never_reports_success", |_, s| {
                 !(s.repair_fault && s.repair_phase == RepairPhase::Done(RepairOutcome::Success))
+            }),
+            Property::<Self>::sometimes("a_stuck_build_can_remain_after_invalidation", |_, s| {
+                s.repair_succeeded && s.build_a == BuildState::Unreachable
             }),
             Property::<Self>::sometimes("repair_succeeds", |_, s| s.repair_succeeded),
             Property::<Self>::sometimes("concurrent_build_triggers_rescan", |_, s| {

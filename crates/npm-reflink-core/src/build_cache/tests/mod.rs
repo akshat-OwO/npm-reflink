@@ -793,3 +793,6 @@ fn a_half_written_key_secret_is_waited_for() {
     let broken = secret::secret_or_create(&store).unwrap_err();
     assert_eq!(broken.kind(), io::ErrorKind::InvalidData);
 }
+
+#[cfg(unix)]
+mod repair;

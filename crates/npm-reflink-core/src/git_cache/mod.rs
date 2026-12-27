@@ -1,4 +1,5 @@
 mod record;
+mod secret;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -358,48 +359,6 @@ impl GitMemo {
         Self {
             dir: store_root.join(STORE_VERSION_DIR).join(GIT_MEMO_DIR_NAME),
         }
-    }
-
-    pub fn secret(&self) -> io::Result<Option<KeySecret>> {
-        match fs::read(self.dir.join(SECRET_FILE_NAME)) {
-            Ok(bytes) => KeySecret::from_bytes(&bytes).map(Some).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Git memo secret is not 32 bytes",
-                )
-            }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    pub fn secret_or_create(&self) -> io::Result<KeySecret> {
-        if let Some(secret) = self.secret()? {
-            return Ok(secret);
-        }
-        crate::store::ensure_sandbox_store_io(&self.dir)?;
-        fs::create_dir_all(&self.dir)?;
-        let mut bytes = [0u8; SECRET_LEN];
-        getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
-        let path = self.dir.join(SECRET_FILE_NAME);
-        let tmp = self.dir.join(format!(
-            "{STAGING_PREFIX}{}-{}-{SECRET_FILE_NAME}",
-            std::process::id(),
-            SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed),
-        ));
-        let linked = write_private(&tmp, &bytes).and_then(|()| fs::hard_link(&tmp, &path));
-        let _ = fs::remove_file(&tmp);
-        match linked {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(_) => match write_private(&path, &bytes) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err),
-            },
-        }
-        self.secret()?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Git memo secret vanished"))
     }
 
     pub fn get(&self, key: &GitKey) -> Option<GitRecord> {

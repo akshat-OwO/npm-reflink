@@ -97,7 +97,7 @@ pub fn extract_built(
         npm_umask,
     } = *restore;
     let secret = GitMemo::new(store.root())
-        .secret()
+        .build_secret()
         .map_err(io_err("read the key secret of", store.root()))?;
     let Some(secret) = secret else {
         start_creating_secret(store);

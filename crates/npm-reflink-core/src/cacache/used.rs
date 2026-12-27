@@ -173,7 +173,9 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
             .iter()
             .filter(|(_, owed)| owed.install == at)
             .map(|(key, _)| key);
-        store.drop_builds_if_used_entry_was_repaired(used, install.started);
+        if let Err(err) = store.drop_builds_if_used_entry_was_repaired(used, install.started) {
+            failure.get_or_insert(err);
+        }
     }
 }
 
