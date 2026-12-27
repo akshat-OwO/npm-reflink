@@ -7,6 +7,20 @@ use super::*;
 const ORIGINAL_TOOL: &str = "original-tool\n";
 const PATCHED_TOOL: &str = "patched-tool\n";
 
+#[cfg(target_os = "linux")]
+fn runner_has_cap_dac_override() -> bool {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(raw) = line.strip_prefix("CapEff:")
+                && let Ok(mask) = u64::from_str_radix(raw.trim(), 16)
+            {
+                return (mask & (1 << 1)) != 0;
+            }
+        }
+    }
+    false
+}
+
 fn write_cross_pkg_project(
     dir: &Path,
     registry: &LocalTarballRegistry,
@@ -171,7 +185,8 @@ fn dependency_postinstall_editing_direct_dependency_keeps_store_and_siblings_int
         fs::symlink_metadata(&fp_tool).unwrap().permissions().mode() & 0o777,
         0o755
     );
-    if cfg!(target_os = "linux") {
+    #[cfg(target_os = "linux")]
+    {
         assert_eq!(fs::read_to_string(&store_tool).unwrap(), ORIGINAL_TOOL);
         assert_eq!(
             fs::symlink_metadata(&store_tool)
@@ -181,13 +196,20 @@ fn dependency_postinstall_editing_direct_dependency_keeps_store_and_siblings_int
                 & 0o777,
             0o444
         );
-        assert!(
-            fs::symlink_metadata(fp_proj.join("node_modules/unrelated/index.js"))
-                .unwrap()
-                .nlink()
-                > 1,
-            "unrelated sibling must stay hardlinked for an ordinary user"
-        );
+        let unrelated_links = fs::symlink_metadata(fp_proj.join("node_modules/unrelated/index.js"))
+            .unwrap()
+            .nlink();
+        if runner_has_cap_dac_override() {
+            assert_eq!(
+                unrelated_links, 1,
+                "CAP_DAC_OVERRIDE must isolate unrelated siblings too"
+            );
+        } else {
+            assert!(
+                unrelated_links > 1,
+                "unrelated sibling must stay hardlinked for an ordinary user"
+            );
+        }
     }
 
     let nocache_proj = tmp.path().join("fast-path-no-build-cache");
@@ -445,6 +467,161 @@ fn warm_build_cache_hit_keeps_direct_dependency_hardlinked() {
             );
         }
     }
+}
+
+#[test]
+fn same_size_direct_dependency_patch_is_not_cached_across_clean_installs() {
+    if !assert_npm_available()
+        || skip_without_npm_lifecycle_api(
+            "same_size_direct_dependency_patch_is_not_cached_across_clean_installs",
+        )
+    {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cache = tmp.path().join("cache");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+    let hook = write_isolated_hook(&home);
+
+    let (native_tgz, native_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"native","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("data.txt", b"foo", 0o644),
+    ]);
+    let (writer_tgz, writer_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"writer","version":"1.0.0","dependencies":{"native":"1.0.0"},"scripts":{"postinstall":"node patch.cjs"}}"#,
+            0o644,
+        ),
+        (
+            "patch.cjs",
+            b"const fs = require('fs');\n\
+              const p = require('path').resolve(__dirname, '../native/data.txt');\n\
+              fs.writeFileSync(p, 'bar');\n",
+            0o644,
+        ),
+    ]);
+    let (unrelated_tgz, unrelated_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"unrelated","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 1;\n", 0o644),
+    ]);
+
+    write_cacache_blob(&cache, &native_int, &native_tgz);
+    write_cacache_blob(&cache, &writer_int, &writer_tgz);
+    write_cacache_blob(&cache, &unrelated_int, &unrelated_tgz);
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/native/-/native-1.0.0.tgz".to_owned(), native_tgz);
+    routes.insert("/writer/-/writer-1.0.0.tgz".to_owned(), writer_tgz);
+    routes.insert("/unrelated/-/unrelated-1.0.0.tgz".to_owned(), unrelated_tgz);
+    let registry = LocalTarballRegistry::start(routes);
+
+    for name in ["first-clean", "second-clean"] {
+        let proj = tmp.path().join(name);
+        write_cross_pkg_project(
+            &proj,
+            &registry,
+            &native_int.to_sri(),
+            &writer_int.to_sri(),
+            &unrelated_int.to_sri(),
+            true,
+        );
+        let mut cmd = hooked_npm_cmd(&proj, &home, &cache, &store_dir, &hook, true);
+        cmd.env("NPM_REFLINK_TEST_WAIT_FOR_ENTRY_CHECK", "1");
+        let out = cmd
+            .args(["ci", "--no-audit", "--no-fund"])
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(out.status.success(), "{name} failed: {stderr}");
+        assert!(
+            stderr.contains("fast-path status=done"),
+            "{name} expected Fast-Path: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.join("node_modules/native/data.txt")).unwrap(),
+            "bar",
+            "{name} must have the patched dependency file: {stderr}"
+        );
+    }
+    let store_data = Store::new(&store_dir)
+        .entry_path(&native_int)
+        .join("data.txt");
+    if cfg!(target_os = "linux") {
+        assert_eq!(fs::read_to_string(&store_data).unwrap(), "foo");
+    }
+}
+
+#[test]
+fn detach_script_targets_fallback_isolates_direct_dependencies_without_worker() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { detachScriptTargets } = require(process.argv[1]);
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'detach-targets-'));
+try {
+  const store = path.join(scratch, 'store');
+  const cwd = path.join(scratch, 'proj');
+  const writer = path.join(cwd, 'node_modules', 'writer');
+  const dep = path.join(cwd, 'node_modules', 'native');
+  const sibling = path.join(cwd, 'node_modules', 'unrelated');
+  fs.mkdirSync(store, { recursive: true });
+  fs.mkdirSync(writer, { recursive: true });
+  fs.mkdirSync(path.join(dep, 'bin'), { recursive: true });
+  fs.mkdirSync(sibling, { recursive: true });
+  fs.writeFileSync(path.join(store, 'writer.js'), 'w');
+  fs.writeFileSync(path.join(store, 'tool'), 'orig');
+  fs.writeFileSync(path.join(store, 'sib.js'), 's');
+  fs.chmodSync(path.join(store, 'writer.js'), 0o444);
+  fs.chmodSync(path.join(store, 'tool'), 0o444);
+  fs.chmodSync(path.join(store, 'sib.js'), 0o444);
+  fs.writeFileSync(
+    path.join(writer, 'package.json'),
+    JSON.stringify({ name: 'writer', optionalDependencies: { native: '1.0.0' } }),
+  );
+  fs.linkSync(path.join(store, 'writer.js'), path.join(writer, 'index.js'));
+  fs.linkSync(path.join(store, 'tool'), path.join(dep, 'bin', 'tool'));
+  fs.linkSync(path.join(store, 'sib.js'), path.join(sibling, 'index.js'));
+
+  const res = detachScriptTargets(fs, path, cwd, [writer], 0o022);
+  assert.equal(res.dirs, 2);
+  assert.equal(res.files, 2);
+  assert.equal(fs.lstatSync(path.join(writer, 'index.js')).nlink, 1);
+  assert.equal(fs.lstatSync(path.join(dep, 'bin', 'tool')).nlink, 1);
+  assert.equal(fs.lstatSync(path.join(sibling, 'index.js')).nlink, 2);
+} finally {
+  for (const f of ['writer.js', 'tool', 'sib.js']) {
+    try { fs.chmodSync(path.join(scratch, 'store', f), 0o644); } catch {}
+  }
+  fs.rmSync(scratch, { recursive: true, force: true });
+}
+"#;
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "detachScriptTargets fallback failed: {}",
+        stderr_str(&out)
+    );
 }
 
 #[cfg(target_os = "linux")]

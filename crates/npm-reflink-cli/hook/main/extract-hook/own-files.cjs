@@ -155,17 +155,57 @@ function attachOwnFiles(x) {
           normalized.push(dir);
         }
       }
-      const client = x.ensureClient(opts);
-      if (!client || client.dead) {
-        return null;
-      }
       const umask = typeof opts.umask === 'number' ? opts.umask : undefined;
-      const res = await client.request(
-        { op: 'isolate-for-scripts', cwd, dirs: normalized, umask },
-        { timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS },
-      );
+      const privileged = hasDacOverride(fs);
+      const localOpts =
+        privileged && !process.env.NPM_REFLINK_WORKER_TIMEOUT_MS
+          ? { timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS }
+          : {};
+      const askIsolate = async (client, extra = {}) => {
+        if (!client || client.dead) {
+          return null;
+        }
+        return client.request(
+          { op: 'isolate-for-scripts', cwd, dirs: normalized, umask, ...extra },
+          localOpts,
+        );
+      };
+      let res = await askIsolate(x.ensureClient(opts));
+      if (!res && privileged) {
+        const integrities =
+          x.extractedIntegrity && x.extractedIntegrity.size > 0
+            ? Object.fromEntries(x.extractedIntegrity)
+            : undefined;
+        const retryClient = createWorkerClient({
+          spawn: x.spawn,
+          fs,
+          path,
+          bin: x.bin,
+          cacheDir: typeof opts.cache === 'string' ? opts.cache : null,
+        });
+        res = await askIsolate(retryClient, integrities ? { integrities } : {});
+      }
       if (!res) {
-        return null;
+        if (privileged) {
+          throw new Error('the npm-reflink worker stopped before whole-tree isolation');
+        }
+        const detached = detachScriptTargets(fs, path, cwd, normalized, umask);
+        for (const dir of remaining) {
+          isolatedScriptDirs.add(dir);
+        }
+        for (const dir of normalized) {
+          isolatedScriptDirs.add(dir);
+        }
+        debugLog(
+          `isolate-for-scripts fallback detached ${detached.files} files in` +
+            ` ${detached.dirs} dirs`,
+        );
+        return {
+          scope: 'direct-dependencies',
+          isolatedDirs: detached.dirs,
+          isolatedFiles: detached.files,
+          trees: [],
+        };
       }
       if (!res.ok) {
         throw new Error(res.error || 'the npm-reflink worker stopped');

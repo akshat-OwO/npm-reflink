@@ -88,10 +88,21 @@ pub(super) fn isolate_for_scripts(
             return error_response(id.clone(), &msg);
         }
     };
-    let known = extracted_integrities
+    let mut known = extracted_integrities
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    if let Some(extra) = request.get("integrities").and_then(Value::as_object) {
+        for (raw_dir, raw_sri) in extra {
+            let path = Path::new(raw_dir);
+            if path.is_absolute()
+                && let Some(sri) = raw_sri.as_str()
+                && let Ok(integrity) = Integrity::parse(sri)
+            {
+                known.entry(path.to_path_buf()).or_insert(integrity);
+            }
+        }
+    }
     match isolate_before_dependency_scripts(
         &cwd,
         &dirs,

@@ -53,7 +53,9 @@ fn check_dependency_unchanged(
     };
     let published = entry.path().join(&dependency.bundle_path);
     #[cfg(target_os = "macos")]
-    if bulk::is_surely_unchanged(&published, Path::new(""), dependency) {
+    if entry.kind() == EntryKind::Writable
+        && bulk::is_surely_unchanged(&published, Path::new(""), dependency)
+    {
         return Ok(());
     }
     let record = HardlinkRecord::new(store, &entry, logged);
@@ -231,8 +233,7 @@ fn check_folder(
                 }
                 let removed = from_meta.len().checked_sub(meta.len());
                 let unchanged = if removed == Some(0) {
-                    !dependency.kept
-                        || same_exact_mtime(&from_meta, &meta)
+                    same_exact_mtime(&from_meta, &meta)
                         || same_bytes(&from.entry.path(), &to.entry.path()).unwrap_or(false)
                 } else {
                     is_linked_bin

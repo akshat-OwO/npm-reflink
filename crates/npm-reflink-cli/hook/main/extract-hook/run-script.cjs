@@ -1,13 +1,5 @@
 function patchRunScript(x) {
-  const {
-    npmDir,
-    arboristLib,
-    path,
-    npmConfig,
-    isolateTreeOnce,
-    isolatePackageOnce,
-    rebuildUnloaded,
-  } = x;
+  const { npmDir, arboristLib, path, npmConfig, isolateTreeOnce, rebuildUnloaded } = x;
   let arboristRunScript = null;
   const rsPaths = new Set();
   try {
@@ -86,18 +78,11 @@ function patchRunScript(x) {
       }
       if (packageIsolation) {
         try {
-          const res = await x.isolateForScripts(
+          await x.isolateForScripts(
             packageIsolation.prefix,
             [options.path],
             packageIsolation.isolationOpts,
           );
-          if (res === null) {
-            await isolatePackageOnce(
-              packageIsolation.prefix,
-              options.path,
-              packageIsolation.isolationOpts,
-            );
-          }
         } catch (err) {
           const detail = err && err.message;
           throw new Error(

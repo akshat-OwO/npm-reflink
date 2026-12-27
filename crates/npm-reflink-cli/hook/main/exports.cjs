@@ -33,6 +33,7 @@ module.exports = {
 };
 for (const name of [
   'detachSharedFiles',
+  'detachScriptTargets',
   'registryExemption',
   'linkedStoreIntegrities',
   'createStoreProbe',

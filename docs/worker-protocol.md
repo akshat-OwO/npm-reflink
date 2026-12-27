@@ -149,7 +149,7 @@ With `dependencies`, a matching device and inode identify a hardlink into a dire
 Skip the save if:
 
 - A linked file differs from its Store Entry, or a direct or retained dependency differs in paths, sizes, symlink targets or execute bits.
-- A retained dependency lacks a Store Entry or has different contents. Freshly unpacked dependencies skip the general content read.
+- A retained dependency lacks a Store Entry or a dependency file has different contents. Files whose size and exact mtime match the Store Entry skip reading contents.
 - A linked `bins` target lacks execute permission. Only listed bins may lose one carriage return in a Windows shebang, and the remaining bytes must match.
 
 `build-*` requests validate `key` before they touch the store. Without a Built Store Entry, `build-extract` writes only the store's key secret, if the store has none. It answers first and creates the secret while the script runs, because that waits for the disk and `build-ingest` needs it next. `build-ingest` checks `src` before it writes, so a skipped request writes nothing.
