@@ -83,6 +83,19 @@ fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn write_clean_writer(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, body) in [
+        ("package.json", r#"{"name":"writer"}"#),
+        ("built.txt", "ok"),
+    ] {
+        let path = dir.join(file);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
 #[test]
 fn in_place_mutation_of_hardlinked_dependency_is_rejected_on_save_and_restore() {
     for (case, filed, mutate_contents) in [
@@ -110,9 +123,7 @@ fn in_place_mutation_of_hardlinked_dependency_is_rejected_on_save_and_restore() 
         let proj = tmp.path().join("project");
         let pkg_dir = proj.join("node_modules/writer");
         let dep_dir = proj.join("node_modules/native");
-        fs::create_dir_all(&pkg_dir).unwrap();
-        fs::write(pkg_dir.join("package.json"), r#"{"name":"writer"}"#).unwrap();
-        fs::write(pkg_dir.join("built.txt"), "ok").unwrap();
+        write_clean_writer(&pkg_dir);
         fs::create_dir_all(dep_dir.join("bin")).unwrap();
         fs::hard_link(
             dep_entry.path().join("package.json"),
@@ -233,9 +244,7 @@ fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore(
         let proj = tmp.path().join("project");
         let pkg_dir = proj.join("node_modules/writer");
         let dep_dir = proj.join("node_modules/native");
-        fs::create_dir_all(&pkg_dir).unwrap();
-        fs::write(pkg_dir.join("package.json"), r#"{"name":"writer"}"#).unwrap();
-        fs::write(pkg_dir.join("built.txt"), "ok").unwrap();
+        write_clean_writer(&pkg_dir);
         copy_dir(dep_entry.path(), &dep_dir).unwrap();
         for (file, mode) in [
             ("package.json", 0o644),
