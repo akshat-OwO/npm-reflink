@@ -450,7 +450,11 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
 
     let original_body = "module.exports = 'original';\n";
     let built_body = "module.exports = 'original';\n// built\n";
-    let build_js = "require('node:fs').appendFileSync('index.js', '// built\\n');\n";
+    let build_js = "\
+const fs = require('node:fs');
+fs.appendFileSync('index.js', '// built\\n');
+fs.appendFileSync('vendor/node_modules/inner/index.js', '// built\\n');
+";
     let (tgz, parsed_integrity) = build_tgz(&[
         (
             "package.json",
@@ -459,6 +463,11 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
             0o644,
         ),
         ("index.js", original_body.as_bytes(), 0o644),
+        (
+            "vendor/node_modules/inner/index.js",
+            original_body.as_bytes(),
+            0o644,
+        ),
         ("build.js", build_js.as_bytes(), 0o644),
     ]);
     let integrity = parsed_integrity.to_sri();
@@ -559,6 +568,9 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
         .lookup(&parsed_integrity)
         .expect("scripted-dep must be in the Package Store");
     let store_index = store_entry.path().join("index.js");
+    let store_vendor_index = store_entry
+        .path()
+        .join("vendor/node_modules/inner/index.js");
 
     for (case, extra_npmrc, expect_line) in [
         ("Fast-Path", "", "fast-path status=done"),
@@ -579,11 +591,23 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
             "{case}: expected `{expect_line}`: {stderr}"
         );
         let index = proj.path().join("node_modules/scripted-dep/index.js");
+        let vendor_index = proj
+            .path()
+            .join("node_modules/scripted-dep/vendor/node_modules/inner/index.js");
         assert_eq!(fs::read_to_string(&index).unwrap(), original_body, "{case}");
+        assert_eq!(
+            fs::read_to_string(&vendor_index).unwrap(),
+            original_body,
+            "{case}"
+        );
         if cfg!(target_os = "linux") {
             assert!(
                 fs::symlink_metadata(&index).unwrap().nlink() > 1,
                 "{case}: a dependency whose install script is ignored must be hardlinked"
+            );
+            assert!(
+                fs::symlink_metadata(&vendor_index).unwrap().nlink() > 1,
+                "{case}: shipped nested node_modules file must start hardlinked"
             );
         }
 
@@ -598,9 +622,19 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
         );
         assert_eq!(fs::read_to_string(&index).unwrap(), built_body, "{case}");
         assert_eq!(
+            fs::read_to_string(&vendor_index).unwrap(),
+            built_body,
+            "{case}"
+        );
+        assert_eq!(
             fs::symlink_metadata(&index).unwrap().nlink(),
             1,
             "{case}: npm rebuild must leave the package private"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&vendor_index).unwrap().nlink(),
+            1,
+            "{case}: npm rebuild must leave shipped nested node_modules private"
         );
         if cfg!(target_os = "linux") {
             assert!(
@@ -612,6 +646,11 @@ fn hook_ignored_install_script_dep_is_hardlinked_and_npm_rebuild_isolates_it() {
             fs::read_to_string(&store_index).unwrap(),
             original_body,
             "{case}: npm rebuild must never modify the Package Store"
+        );
+        assert_eq!(
+            fs::read_to_string(&store_vendor_index).unwrap(),
+            original_body,
+            "{case}: npm rebuild must never modify shipped nested node_modules in the Package Store"
         );
     }
 
@@ -671,14 +710,22 @@ try {
   const store = path.join(scratch, 'store');
   const pkg = path.join(scratch, 'node_modules', 'dep');
   fs.mkdirSync(path.join(store, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(store, 'vendor', 'node_modules', 'inner'), { recursive: true });
   fs.mkdirSync(path.join(pkg, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(pkg, 'vendor', 'node_modules', 'inner'), { recursive: true });
   fs.mkdirSync(path.join(pkg, 'node_modules', 'nested'), { recursive: true });
   fs.writeFileSync(path.join(store, 'index.js'), 'original');
   fs.writeFileSync(path.join(store, 'bin', 'cli.js'), '#!/usr/bin/env node');
+  fs.writeFileSync(path.join(store, 'vendor', 'node_modules', 'inner', 'index.js'), 'vendor');
   fs.chmodSync(path.join(store, 'index.js'), 0o444);
   fs.chmodSync(path.join(store, 'bin', 'cli.js'), 0o555);
+  fs.chmodSync(path.join(store, 'vendor', 'node_modules', 'inner', 'index.js'), 0o444);
   fs.linkSync(path.join(store, 'index.js'), path.join(pkg, 'index.js'));
   fs.linkSync(path.join(store, 'bin', 'cli.js'), path.join(pkg, 'bin', 'cli.js'));
+  fs.linkSync(
+    path.join(store, 'vendor', 'node_modules', 'inner', 'index.js'),
+    path.join(pkg, 'vendor', 'node_modules', 'inner', 'index.js'),
+  );
   fs.linkSync(path.join(store, 'index.js'), path.join(pkg, 'node_modules', 'nested', 'kept.js'));
   fs.writeFileSync(path.join(pkg, 'private.js'), 'private');
   const squatters = [pkg, path.join(pkg, 'bin')].flatMap((dir) =>
@@ -688,23 +735,34 @@ try {
     fs.writeFileSync(squatter, 'package file');
   }
 
-  assert.equal(detachSharedFiles(fs, path, pkg, 0o022), 2, 'detached count');
-  for (const [rel, mode] of [['index.js', 0o644], ['bin/cli.js', 0o755]]) {
+  assert.equal(detachSharedFiles(fs, path, pkg, 0o022), 3, 'detached count');
+  for (const [rel, mode] of [
+    ['index.js', 0o644],
+    ['bin/cli.js', 0o755],
+    ['vendor/node_modules/inner/index.js', 0o644],
+  ]) {
     const stat = fs.statSync(path.join(pkg, rel));
     assert.equal(stat.nlink, 1, `${rel} nlink`);
     assert.equal(stat.mode & 0o777, mode, `${rel} mode`);
   }
   assert.equal(fs.statSync(path.join(pkg, 'node_modules', 'nested', 'kept.js')).nlink, 2, 'nested node_modules untouched');
   fs.appendFileSync(path.join(pkg, 'index.js'), ' changed');
+  fs.appendFileSync(path.join(pkg, 'vendor', 'node_modules', 'inner', 'index.js'), ' changed');
   assert.equal(fs.readFileSync(path.join(store, 'index.js'), 'utf8'), 'original', 'store unchanged');
+  assert.equal(
+    fs.readFileSync(path.join(store, 'vendor', 'node_modules', 'inner', 'index.js'), 'utf8'),
+    'vendor',
+    'store vendor unchanged',
+  );
   for (const squatter of squatters) {
     assert.equal(fs.readFileSync(squatter, 'utf8'), 'package file', `${squatter} kept`);
   }
   const names = (dir) => fs.readdirSync(dir).filter((name) => !name.startsWith('.npm-reflink-iso-'));
-  assert.deepEqual(names(pkg).sort(), ['bin', 'index.js', 'node_modules', 'private.js'], 'no temp files left');
-  assert.equal(fs.readdirSync(pkg).length + fs.readdirSync(path.join(pkg, 'bin')).length, 5 + squatters.length, 'only squatters besides the package files');
+  assert.deepEqual(names(pkg).sort(), ['bin', 'index.js', 'node_modules', 'private.js', 'vendor'], 'no temp files left');
+  assert.equal(fs.readdirSync(pkg).length + fs.readdirSync(path.join(pkg, 'bin')).length, 6 + squatters.length, 'only squatters besides the package files');
 } finally {
   fs.chmodSync(path.join(scratch, 'store', 'index.js'), 0o644);
+  fs.chmodSync(path.join(scratch, 'store', 'vendor', 'node_modules', 'inner', 'index.js'), 0o644);
   fs.rmSync(scratch, { recursive: true, force: true });
 }
 "#;
