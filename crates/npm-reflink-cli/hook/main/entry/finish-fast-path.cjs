@@ -133,6 +133,9 @@ async function finishFastPath(h, f, api, served = null) {
           }
         }
       }
+      if (f.reifyWarning) {
+        log.warn(...f.reifyWarning);
+      }
       for (const args of peerWarnings) {
         log.warn(...args);
       }

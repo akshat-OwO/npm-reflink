@@ -41,6 +41,9 @@ function startFinish(
   const changed = typeof result.changed === 'number' && result.changed >= 0 ? result.changed : 0;
   const publishedTrees =
     result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
+  if (publishedTrees.some((tree) => tree.wasNonDirectory && tree.path === 'node_modules')) {
+    f.reifyWarning = ['reify', 'Removing non-directory', path.join(cwd, 'node_modules')];
+  }
   f.rollbackWhere = cwd;
 
   const lockfileSave =
@@ -98,6 +101,9 @@ function startFinish(
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
+      if (f.reifyWarning) {
+        writeNpmWarnings(npmDir, [f.reifyWarning], colorNow);
+      }
       if (peerWarnings.length > 0) {
         laterPart().writeOverriddenPeers(npmDir, peerWarnings, colorNow);
       }

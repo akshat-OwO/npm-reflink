@@ -76,17 +76,20 @@ pub(super) fn commit_publication(
         )? {
             return Ok(ControlFlow::Break(res));
         }
-        let tree_existed = |rel: &str| fs::symlink_metadata(opts.cwd.join(rel)).is_ok();
         published_trees = manifests
             .workspaces
             .keys()
             .map(|ws_rel| format!("{ws_rel}/node_modules"))
             .chain(std::iter::once("node_modules".to_owned()))
-            .map(|path| PublishedTree {
-                existed: tree_existed(&path),
-                path,
-                identity: None,
-                lockfile: None,
+            .map(|path| {
+                let previous = fs::symlink_metadata(opts.cwd.join(&path));
+                PublishedTree {
+                    existed: previous.is_ok(),
+                    was_non_directory: previous.is_ok_and(|meta| !meta.is_dir()),
+                    path,
+                    identity: None,
+                    lockfile: None,
+                }
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);

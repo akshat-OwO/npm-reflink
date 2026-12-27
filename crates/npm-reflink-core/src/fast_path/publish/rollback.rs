@@ -20,6 +20,8 @@ pub(crate) fn script_plan_needs_rollback(script_plan: &[PlannedScript]) -> bool 
 pub struct PublishedTree {
     pub path: String,
     pub existed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_non_directory: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<FsIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

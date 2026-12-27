@@ -79,6 +79,10 @@ function writeWarningsBeforeScripts(h, f) {
     return;
   }
   const write = () => {
+    if (f.reifyWarning) {
+      writeNpmWarnings(npmDir, [f.reifyWarning], color);
+      f.reifyWarning = null;
+    }
     if (f.peerWarnings.length > 0) {
       laterPart().writeOverriddenPeers(npmDir, f.peerWarnings, color);
     }
