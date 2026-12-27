@@ -5,6 +5,43 @@ use npm_reflink_testing::TempDir;
 use super::*;
 use crate::store::Use;
 
+fn fill(dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    fs::write(dst.join("package.json"), b"{}")
+}
+
+fn damage(store: &Store, entry: &StoreEntry) {
+    store.file_new_records().unwrap();
+    let file = entry.path().join("package.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, b"damaged").unwrap();
+}
+
+#[test]
+fn a_damaged_build_that_cannot_move_invalidates_itself() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::new(dir.path());
+    let memo = GitMemo::new(dir.path());
+    let git = memo.secret_or_create().unwrap();
+    let key = inputs().prepare().unwrap();
+    let build = key.entry_integrity(&git);
+    let entry = store.ingest_build(&build, fill).unwrap();
+    damage(&store, &entry);
+    let shard = entry.path().parent().unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o555)).unwrap();
+    let used = Use {
+        project: dir.path(),
+        before: SystemTime::now(),
+    };
+    let result = store.check_entry(&build, entry.kind(), &used, &|_, _| Ok(false));
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    assert!(entry.path().exists());
+    let current = memo.build_secret().unwrap().unwrap();
+    assert!(store.lookup(&key.entry_integrity(&current)).is_none());
+    assert_eq!(memo.secret().unwrap(), Some(git));
+}
+
 #[test]
 fn a_build_that_cannot_be_moved_is_a_miss_after_background_repair() {
     let dir = TempDir::new().unwrap();
@@ -13,17 +50,11 @@ fn a_build_that_cannot_be_moved_is_a_miss_after_background_repair() {
     let git = memo.secret_or_create().unwrap();
     let key = inputs().prepare().unwrap();
     let build = key.entry_integrity(&git);
-    let fill = |dst: &Path| {
-        fs::create_dir_all(dst)?;
-        fs::write(dst.join("package.json"), b"{}")
-    };
+
     let stuck = store.ingest_build(&build, fill).unwrap();
     let package = Integrity::from_sha512_bytes([!build.as_bytes()[0]; 64]);
     let entry = store.ingest_with(&package, fill).unwrap();
-    store.file_new_records().unwrap();
-    let file = entry.path().join("package.json");
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::write(&file, b"damaged").unwrap();
+    damage(&store, &entry);
     let shard = stuck.path().parent().unwrap();
     fs::set_permissions(shard, fs::Permissions::from_mode(0o555)).unwrap();
     let used = Use {

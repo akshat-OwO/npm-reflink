@@ -210,10 +210,14 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn drop_builds_except(&self, kept: Option<&Integrity>) -> Result<(), StoreError> {
+    pub(super) fn drop_builds_except(&self, kept: Option<EntryKey>) -> Result<(), StoreError> {
         if matches!(self.retire_saved_builds(kept), Ok(true)) || self.is_being_deleted() {
             return Ok(());
         }
+        self.invalidate_builds()
+    }
+
+    pub(super) fn invalidate_builds(&self) -> Result<(), StoreError> {
         crate::git_cache::GitMemo::new(self.root())
             .invalidate_builds()
             .map_err(|source| StoreError::InvalidateBuilds {
@@ -222,7 +226,7 @@ impl Store {
             })
     }
 
-    fn retire_saved_builds(&self, kept: Option<&Integrity>) -> io::Result<bool> {
+    fn retire_saved_builds(&self, kept: Option<EntryKey>) -> io::Result<bool> {
         let mut complete = true;
         for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
             for shard in sync::folders_in(&self.records_dir_of(kind))? {
@@ -241,7 +245,9 @@ impl Store {
                         complete = false;
                         continue;
                     };
-                    if record.provenance != Provenance::Built || Some(&record.integrity) == kept {
+                    if record.provenance != Provenance::Built
+                        || Some((kind, record.integrity)) == kept
+                    {
                         continue;
                     }
                     if let Some(aside) = self.retire_build(&record.integrity, kind) {

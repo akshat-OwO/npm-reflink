@@ -213,11 +213,7 @@ impl PendingChecks {
             .collect()
     }
 
-    pub(super) fn resume(&self) {
-        let _ = fs::rename(
-            self.dir.join(CHECKING),
-            self.dir.join(format!("{CHECKING}-{}", unique_name())),
-        );
+    pub(super) fn resume(&self) -> io::Result<Option<OwedList>> {
         for (name, path) in self.files() {
             let is_abandoned = || {
                 fs::symlink_metadata(&path)
@@ -227,6 +223,17 @@ impl PendingChecks {
             if is_unfinished_write(&name) && is_abandoned() {
                 let _ = fs::remove_file(&path);
             }
+        }
+        match fs::read(self.dir.join(CHECKING)) {
+            Ok(bytes) => {
+                let claimed = std::str::from_utf8(&bytes).ok().and_then(OwedList::parse);
+                if claimed.is_none() {
+                    self.settle()?;
+                }
+                Ok(claimed)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
         }
     }
 

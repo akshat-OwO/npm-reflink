@@ -53,6 +53,7 @@ struct RepairState {
     install_phase: InstallPhase,
     repair_fault: bool,
     partial_build_move_failed: bool,
+    retried_cleanup: bool,
     repair_succeeded: bool,
     served_tainted_after_repair: bool,
     rescan_triggered: bool,
@@ -116,6 +117,7 @@ impl Model for RepairProtocolModel {
             install_phase: InstallPhase::Idle,
             repair_fault: false,
             partial_build_move_failed: false,
+            retried_cleanup: false,
             repair_succeeded: false,
             served_tainted_after_repair: false,
             rescan_triggered: false,
@@ -162,6 +164,11 @@ impl Model for RepairProtocolModel {
             RepairPhase::DeletingAsides { .. } => {
                 actions.push(RepairAction::RepairDeleteAsideStep);
             }
+            RepairPhase::Done(RepairOutcome::Failed)
+                if state.partial_build_move_failed && !state.retried_cleanup =>
+            {
+                actions.push(RepairAction::RepairStartScan);
+            }
             RepairPhase::Done(_) => {}
         }
 
@@ -193,6 +200,7 @@ impl Model for RepairProtocolModel {
         let mut next = state.clone();
         match action {
             RepairAction::RepairStartScan => {
+                next.retried_cleanup |= state.partial_build_move_failed;
                 next.repair_fault = false;
                 next.partial_build_move_failed = false;
                 next.repair_phase = RepairPhase::ScanningBuilds;
@@ -397,6 +405,9 @@ impl Model for RepairProtocolModel {
                 s.partial_build_move_failed
                     && s.build_b == BuildState::PresentTainted
                     && s.repair_phase == RepairPhase::Done(RepairOutcome::Failed)
+            }),
+            Property::<Self>::sometimes("failed_cleanup_can_be_retried", |_, s| {
+                s.retried_cleanup && s.repair_succeeded && !Self::has_any_present_tainted_build(s)
             }),
             Property::<Self>::sometimes("power_loss_recovers_on_next_repair", |_, s| {
                 s.crashed_once && s.repair_succeeded
