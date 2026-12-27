@@ -40,19 +40,23 @@ pub fn check_pending(store: &Store, wait: CheckWait) -> Result<(), CacacheError>
         };
         let watching = store.watch_for_deletion();
         let checked = work_off(store, &pending, wait, &mut failure, &mut can_sync)
-            .and_then(|()| pause::point());
+            .and_then(|()| pause::point().map_err(|source| check_error(store, source)));
         let is_being_deleted = store.is_being_deleted();
         drop(watching);
         drop(lock);
         if is_being_deleted {
             return Ok(());
         }
-        checked.map_err(|source| StoreError::Lock {
-            path: store.check_lock_path(),
-            source,
-        })?;
+        checked?;
     }
     failure.map_or(Ok(()), |err: StoreError| Err(err.into()))
+}
+
+fn check_error(store: &Store, source: io::Error) -> StoreError {
+    StoreError::Lock {
+        path: store.check_lock_path(),
+        source,
+    }
 }
 
 fn work_off(
@@ -61,7 +65,8 @@ fn work_off(
     wait: CheckWait,
     failure: &mut Option<StoreError>,
     can_sync: &mut bool,
-) -> io::Result<()> {
+) -> Result<(), StoreError> {
+    let failed = |source| check_error(store, source);
     let merge = || {
         pending.merge(
             |key| store.has_entry(key),
@@ -69,17 +74,17 @@ fn work_off(
             store.is_in_doubt(),
         )
     };
-    store.make_record_folders()?;
-    pending.resume();
+    store.make_record_folders().map_err(failed)?;
+    let mut resumed = pending.resume().map_err(failed)?;
     let quiet = Rc::new(RefCell::new(QuietStore::new(store, wait)));
     let mut has_checked_doubt = false;
     while !pending.installs().is_empty()
         || *can_sync && (has_checked_doubt || store.has_unsynced_entries())
     {
-        let quiet_for = quiet.borrow_mut().wait()?;
-        store.ensure_not_being_deleted()?;
+        let quiet_for = quiet.borrow_mut().wait().map_err(failed)?;
+        store.ensure_not_being_deleted().map_err(failed)?;
         if quiet_for == QuietFor::Sync {
-            match sync(store, &quiet)? {
+            match sync(store, &quiet).map_err(failed)? {
                 SyncRound::Done => has_checked_doubt = false,
                 SyncRound::StoreInUse if wait.idle_before_sync.is_zero() => *can_sync = false,
                 SyncRound::StoreInUse => std::thread::sleep(LOOK_AT_THE_LOCK_EVERY),
@@ -87,22 +92,27 @@ fn work_off(
             }
             continue;
         }
-        merge()?;
-        let Some(list) = pending.claim_merged()? else {
-            continue;
+        let list = if let Some(claimed) = resumed.take() {
+            claimed
+        } else {
+            merge().map_err(failed)?;
+            let Some(list) = pending.claim_merged().map_err(failed)? else {
+                continue;
+            };
+            list
         };
         let giving_way = Rc::clone(&quiet);
         let pausing = pause::at_points(move || giving_way.borrow_mut().give_way());
         let filed = store.file_new_records();
         if filed.is_ok() {
             has_checked_doubt |= store.is_in_doubt();
-            check_list(store, &list, failure);
+            check_list(store, &list, failure)?;
         }
         drop(pausing);
-        store.ensure_not_being_deleted()?;
-        filed?;
-        pending.settle()?;
-        pause::point()?;
+        store.ensure_not_being_deleted().map_err(failed)?;
+        filed.map_err(failed)?;
+        pending.settle().map_err(failed)?;
+        pause::point().map_err(failed)?;
     }
     Ok(())
 }
@@ -119,7 +129,11 @@ fn sync(store: &Store, quiet: &Rc<RefCell<QuietStore>>) -> io::Result<SyncRound>
     }
 }
 
-fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) {
+fn check_list(
+    store: &Store,
+    list: &OwedList,
+    failure: &mut Option<StoreError>,
+) -> Result<(), StoreError> {
     store.begin_check();
     let caches: Vec<Vec<CacacheBridge>> = list
         .installs
@@ -161,9 +175,12 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
             unpack_cached(caches, *integrity, owed.sha1, staging, hashes).map_err(io::Error::other)
         });
         if store.is_being_deleted() {
-            return;
+            return Ok(());
         }
         if let Err(err) = checked {
+            if matches!(err, StoreError::InvalidateBuilds { .. }) {
+                return Err(err);
+            }
             failure.get_or_insert(err);
         }
     }
@@ -173,8 +190,9 @@ fn check_list(store: &Store, list: &OwedList, failure: &mut Option<StoreError>) 
             .iter()
             .filter(|(_, owed)| owed.install == at)
             .map(|(key, _)| key);
-        store.drop_builds_if_used_entry_was_repaired(used, install.started);
+        store.drop_builds_if_used_entry_was_repaired(used, install.started)?;
     }
+    Ok(())
 }
 
 impl Store {

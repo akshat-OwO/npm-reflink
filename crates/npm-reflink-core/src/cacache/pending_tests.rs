@@ -694,3 +694,57 @@ fn a_check_after_a_reboot_settles_the_unsynced_entries_no_install_needed() {
         assert_eq!(left_over, 0, "{case}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_failed_overlap_cleanup_is_retried_after_permissions_recover() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let installed = Installed::new();
+    let store = &installed.env.store;
+    let wait = once_idle_for(Duration::ZERO);
+    let started = SystemTime::now();
+    installed.damage();
+    installed.owe("/first", None);
+    check_pending(store, wait).unwrap();
+    assert!(installed.is_sound());
+    assert_eq!(store.logged_repairs().len(), 1);
+
+    let memo = crate::git_cache::GitMemo::new(store.root());
+    let git = memo.secret_or_create().unwrap();
+    let build = store
+        .ingest_build(&Integrity::from_sha512_bytes([0x23; 64]), |dir| {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("result"), b"stale")
+        })
+        .unwrap();
+    installed
+        .used
+        .owe_check(&InstallUse {
+            project: Path::new("/overlap"),
+            started,
+            npm: None,
+        })
+        .unwrap();
+    let shard = build.path().parent().unwrap();
+    let keys = store.root().join(STORE_VERSION_DIR).join("git");
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = check_pending(store, wait);
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("invalidate saved builds")
+    );
+    assert!(build.path().exists());
+    assert_eq!(installed.pending().len(), 1);
+    let source = installed.file.parent().unwrap();
+    make_writable_recursive(source).unwrap();
+    fs::remove_dir_all(source).unwrap();
+    check_pending(&Store::new(store.root()), wait).unwrap();
+    assert!(!build.path().exists());
+    assert_eq!(installed.pending().len(), 0);
+    assert_eq!(memo.build_secret().unwrap(), Some(git));
+}

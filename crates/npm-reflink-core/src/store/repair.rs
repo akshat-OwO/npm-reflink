@@ -144,19 +144,27 @@ impl Store {
         checked: Option<FsIdentity>,
         damage: &Damage,
         project: &Path,
-    ) -> bool {
+    ) -> Result<bool, StoreError> {
         if self.is_being_deleted() {
-            return false;
+            return Ok(false);
         }
-        if !self.checks.builds_dropped.swap(true, Ordering::Relaxed) {
-            self.drop_builds_except(Some(&entry.integrity));
+        if !self.checks.builds_dropped.load(Ordering::Relaxed) {
+            self.drop_builds_except(Some((entry.kind, entry.integrity)))?;
+            self.checks.builds_dropped.store(true, Ordering::Relaxed);
         }
         let Some(aside) = self.move_aside(entry, checked, damage, Some(project)) else {
-            return false;
+            if !self.is_being_deleted()
+                && !matches!(entry.path.try_exists(), Ok(false))
+                && !matches!(self.entry_record(&entry.integrity, entry.kind),
+                    RecordState::Valid(record) if record.provenance != Provenance::Built)
+            {
+                self.invalidate_builds()?;
+            }
+            return Ok(false);
         };
         crate::fault::point("check-set-aside");
         let _ = remove_tree_force(&aside);
-        true
+        Ok(true)
     }
 
     pub(crate) fn move_aside(

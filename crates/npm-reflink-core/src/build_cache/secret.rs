@@ -22,13 +22,13 @@ pub(crate) struct SecretCreation {
 impl SecretCreation {
     fn create(&self, memo: &GitMemo) -> io::Result<KeySecret> {
         let _running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        memo.secret_or_create()
+        memo.build_secret_or_create()
     }
 }
 
 pub(super) fn secret_or_create(store: &Store) -> io::Result<KeySecret> {
     let memo = GitMemo::new(store.root());
-    match memo.secret() {
+    match memo.build_secret() {
         Ok(Some(secret)) => Ok(secret),
         Ok(None) => store.secret_creation.create(&memo),
         Err(err) if err.kind() == io::ErrorKind::InvalidData => store.secret_creation.create(&memo),

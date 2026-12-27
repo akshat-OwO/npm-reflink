@@ -11,6 +11,7 @@ enum DamagedState {
 enum BuildState {
     Absent,
     PresentTainted,
+    Unreachable,
     MovedAside,
 }
 
@@ -52,6 +53,7 @@ struct RepairState {
     install_phase: InstallPhase,
     repair_fault: bool,
     partial_build_move_failed: bool,
+    retried_cleanup: bool,
     repair_succeeded: bool,
     served_tainted_after_repair: bool,
     rescan_triggered: bool,
@@ -67,6 +69,7 @@ enum RepairAction {
     RepairCheckMeanwhile,
     RepairMoveBuildsOk,
     RepairMoveBuildsFail,
+    InvalidateStuckBuilds,
     RepairWriteRecordOk,
     RepairWriteRecordFail,
     RepairMoveDamagedOk,
@@ -114,6 +117,7 @@ impl Model for RepairProtocolModel {
             install_phase: InstallPhase::Idle,
             repair_fault: false,
             partial_build_move_failed: false,
+            retried_cleanup: false,
             repair_succeeded: false,
             served_tainted_after_repair: false,
             rescan_triggered: false,
@@ -143,6 +147,7 @@ impl Model for RepairProtocolModel {
             RepairPhase::LockedMovingBuilds { .. } => {
                 actions.push(RepairAction::RepairMoveBuildsOk);
                 actions.push(RepairAction::RepairMoveBuildsFail);
+                actions.push(RepairAction::InvalidateStuckBuilds);
             }
             RepairPhase::LockedWritingRecord => {
                 actions.push(RepairAction::RepairWriteRecordOk);
@@ -158,6 +163,11 @@ impl Model for RepairProtocolModel {
             }
             RepairPhase::DeletingAsides { .. } => {
                 actions.push(RepairAction::RepairDeleteAsideStep);
+            }
+            RepairPhase::Done(RepairOutcome::Failed)
+                if state.partial_build_move_failed && !state.retried_cleanup =>
+            {
+                actions.push(RepairAction::RepairStartScan);
             }
             RepairPhase::Done(_) => {}
         }
@@ -190,6 +200,7 @@ impl Model for RepairProtocolModel {
         let mut next = state.clone();
         match action {
             RepairAction::RepairStartScan => {
+                next.retried_cleanup |= state.partial_build_move_failed;
                 next.repair_fault = false;
                 next.partial_build_move_failed = false;
                 next.repair_phase = RepairPhase::ScanningBuilds;
@@ -232,6 +243,14 @@ impl Model for RepairProtocolModel {
                 if saw_b && next.build_b == BuildState::PresentTainted {
                     next.build_b = BuildState::MovedAside;
                     next.aside_count = next.aside_count.saturating_add(1);
+                }
+                next.repair_phase = RepairPhase::LockedWritingRecord;
+            }
+            RepairAction::InvalidateStuckBuilds => {
+                for build in [&mut next.build_a, &mut next.build_b] {
+                    if *build == BuildState::PresentTainted {
+                        *build = BuildState::Unreachable;
+                    }
                 }
                 next.repair_phase = RepairPhase::LockedWritingRecord;
             }
@@ -375,6 +394,9 @@ impl Model for RepairProtocolModel {
             Property::<Self>::always("fault_never_reports_success", |_, s| {
                 !(s.repair_fault && s.repair_phase == RepairPhase::Done(RepairOutcome::Success))
             }),
+            Property::<Self>::sometimes("a_stuck_build_can_remain_after_invalidation", |_, s| {
+                s.repair_succeeded && s.build_a == BuildState::Unreachable
+            }),
             Property::<Self>::sometimes("repair_succeeds", |_, s| s.repair_succeeded),
             Property::<Self>::sometimes("concurrent_build_triggers_rescan", |_, s| {
                 s.rescan_triggered && s.repair_succeeded
@@ -383,6 +405,9 @@ impl Model for RepairProtocolModel {
                 s.partial_build_move_failed
                     && s.build_b == BuildState::PresentTainted
                     && s.repair_phase == RepairPhase::Done(RepairOutcome::Failed)
+            }),
+            Property::<Self>::sometimes("failed_cleanup_can_be_retried", |_, s| {
+                s.retried_cleanup && s.repair_succeeded && !Self::has_any_present_tainted_build(s)
             }),
             Property::<Self>::sometimes("power_loss_recovers_on_next_repair", |_, s| {
                 s.crashed_once && s.repair_succeeded
