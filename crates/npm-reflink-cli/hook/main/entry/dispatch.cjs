@@ -1,12 +1,82 @@
 const INTERRUPTED_BESIDE_TREE = 'node_modules.npm-reflink-';
+const INTERRUPTED_IN_TREE = '.npm-reflink-';
+const MTIME_JITTER_MS = 10;
 const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json'];
 
-function hasInterruptedInstall(fs, cwd) {
+function hasInterruptedInside(fs, path, dir, changedAfter) {
+  let entries;
   try {
-    return fs.readdirSync(cwd).some((name) => name.startsWith(INTERRUPTED_BESIDE_TREE));
+    entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
     return true;
   }
+  for (const entry of entries) {
+    if (entry.name.startsWith(INTERRUPTED_IN_TREE)) {
+      return true;
+    }
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    if (entry.name === '.bin' || entry.name === '.store' || entry.name.startsWith('@')) {
+      const child = path.join(dir, entry.name);
+      if (changedAfter === null) {
+        if (hasInterruptedInside(fs, path, child, null)) {
+          return true;
+        }
+      } else {
+        try {
+          if (
+            fs.lstatSync(child).mtimeMs > changedAfter &&
+            hasInterruptedInside(fs, path, child, changedAfter)
+          ) {
+            return true;
+          }
+        } catch {
+        }
+      }
+    } else if (changedAfter === null && !entry.name.startsWith('.')) {
+      const nested = path.join(dir, entry.name, 'node_modules');
+      try {
+        if (fs.lstatSync(nested).isDirectory() && hasInterruptedInside(fs, path, nested, null)) {
+          return true;
+        }
+      } catch {
+      }
+    }
+  }
+  return false;
+}
+
+function hasInterruptedInstall(fs, path, cwd) {
+  try {
+    if (fs.readdirSync(cwd).some((name) => name.startsWith(INTERRUPTED_BESIDE_TREE))) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  const tree = path.join(cwd, 'node_modules');
+  let treeStat;
+  try {
+    treeStat = fs.lstatSync(tree);
+  } catch (err) {
+    return Boolean(err && err.code !== 'ENOENT');
+  }
+  if (!treeStat.isDirectory()) {
+    return false;
+  }
+  let lockStat = null;
+  try {
+    lockStat = fs.lstatSync(path.join(tree, '.package-lock.json'));
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      return true;
+    }
+  }
+  if (lockStat && treeStat.mtimeMs <= lockStat.mtimeMs + MTIME_JITTER_MS) {
+    return false;
+  }
+  return hasInterruptedInside(fs, path, tree, lockStat ? lockStat.mtimeMs + MTIME_JITTER_MS : null);
 }
 
 function hasLockfile(fs, path, cwd) {
@@ -88,14 +158,14 @@ function dispatchFastPath(h) {
   }
   const isOwnBinary = isBinaryOfThisHook(fs, bin);
   const packages = isOwnBinary ? packagesToAdd(parsed, npmDir) : [];
-  if (packages.length > 0) {
+  if (packages.length > 0 && !hasInterruptedInstall(fs, path, cwd)) {
     const reason = `positional package arguments are not eligible: ${JSON.stringify(packages)}`;
     printStatusWithoutRun(`fallback reason=${JSON.stringify(reason)}`);
     fallBackToNpm(`status=fallback reason=${reason}`);
     return;
   }
   const answerForCi = isOwnBinary && parsed.command === 'ci' ? savedNpmAnswer(h, true) : null;
-  if (answerForCi && !hasInterruptedInstall(fs, cwd)) {
+  if (answerForCi && !hasInterruptedInstall(fs, path, cwd)) {
     const { rulesOutLinked } = answerForCi;
     const first = { postResolve: true, installsIfConfirmed: true, rulesOutLinked };
     deferToMain(() => laterPart().withDownloads(h).confirmedByNpm(first, answerForCi));

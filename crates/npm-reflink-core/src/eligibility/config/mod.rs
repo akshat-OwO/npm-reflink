@@ -56,6 +56,7 @@ pub(super) struct ConfigLayer {
     pub(super) lockfile_version: Option<Option<String>>,
     pub(super) package_lock_only: Option<ConfigValue<bool>>,
     pub(super) dry_run: Option<ConfigValue<bool>>,
+    pub(super) usage: Option<ConfigValue<bool>>,
     pub(super) force: Option<ConfigValue<bool>>,
     pub(super) global: Option<ConfigValue<bool>>,
     pub(super) location: Option<ConfigValue<LocationMode>>,

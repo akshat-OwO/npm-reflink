@@ -607,10 +607,25 @@ fn recovery_waits_for_an_install_that_writes_the_tree() {
     let dir = killed("read-only");
     let left = leftovers(&dir);
     assert_eq!(left.len(), 3, "{left:?}");
-    for flag in ["--dry-run", "--package-lock-only"] {
+    for args in [
+        &["--dry-run"][..],
+        &["--package-lock-only"],
+        &["--dry-run", "added"],
+        &["--package-lock-only", "added"],
+        &["-g", "added"],
+        &["--location=global", "added"],
+        &["-w", "packages/ws", "added"],
+        &["--no-workspaces", "added"],
+        &["-C", "other", "added"],
+        &["--help"],
+        &["-v"],
+        &["--userconfig", "other.npmrc", "added"],
+    ] {
         for command in ["install", "ci"] {
-            run(&dir, &["--command", command, "--", flag]);
-            assert_eq!(leftovers(&dir), left, "{command} {flag}");
+            let mut argv = vec!["--command", command, "--"];
+            argv.extend_from_slice(args);
+            run(&dir, &argv);
+            assert_eq!(leftovers(&dir), left, "{command} {args:?}");
         }
     }
     let manifest = fs::read_to_string(dir.join("package.json")).unwrap();
@@ -622,6 +637,51 @@ fn recovery_waits_for_an_install_that_writes_the_tree() {
     fs::remove_file(dir.join("package-lock.json")).unwrap();
     run(&dir, &["--command", "install"]);
     assert_eq!(leftovers(&dir), Vec::<String>::new(), "missing lockfile");
+}
+
+#[test]
+fn adding_a_package_cleans_up_after_a_killed_install() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let f = Fixture::new();
+    let scenario = &INSTALL_NO_EXCHANGE;
+    for (point_idx, fault) in ["no-exchange,swap-aside@2", "no-exchange,swap-placed@2"]
+        .into_iter()
+        .enumerate()
+    {
+        for (case_idx, args) in [
+            &["--command", "install", "--", "added"][..],
+            &["--command", "install", "--", "-D", "added"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = f.tmp.path().join(format!("add-{point_idx}-{case_idx}"));
+            prepare(&f, &dir, scenario);
+            let out = f.run(&dir, "install", fault);
+            assert_eq!(out.status.code(), Some(KILLED), "{fault} {args:?}");
+            assert!(!leftovers(&dir).is_empty(), "{fault} {args:?}");
+
+            let store = dir.with_extension("store");
+            let next = f.command(&dir, &store, args, "").output().unwrap();
+            assert_ok(&next, &format!("{fault} {args:?}"));
+            let answer = parse_single_json_stdout(&next);
+            assert_eq!(
+                answer["status"].as_str(),
+                Some("fallback"),
+                "{fault} {args:?}"
+            );
+            assert_eq!(leftovers(&dir), Vec::<String>::new(), "{fault} {args:?}");
+            for file in DOT_FILES {
+                assert_eq!(
+                    fs::read_to_string(dir.join(file)).ok().as_deref(),
+                    Some(file),
+                    "{fault} {args:?} lost {file}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

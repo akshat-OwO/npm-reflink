@@ -8,7 +8,7 @@ use crate::{
 pub struct NpmConfig {
     pub platform: Platform,
     pub(in crate::eligibility) node_env_production: bool,
-    pub(super) builtin: ConfigLayer,
+    pub(in crate::eligibility) builtin: ConfigLayer,
     pub(in crate::eligibility) global: ConfigLayer,
     pub(in crate::eligibility) user: ConfigLayer,
     pub(in crate::eligibility) project: ConfigLayer,

@@ -117,7 +117,7 @@ fn recover_npm_command<S: ReasonSink>(
                     },
                 ));
             }
-            Some(nopt::Item::Option { origin, value }) => {
+            Some(nopt::Item::Option { origin, value, .. }) => {
                 if origin == last_origin {
                     continue;
                 }
