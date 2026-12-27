@@ -90,15 +90,6 @@ function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins
       fs.rmSync(absPath, { recursive: true, force: true });
     } catch {
     }
-    const parentDir = path.dirname(absPath);
-    if (path.basename(parentDir).startsWith('@')) {
-      try {
-        if (fs.readdirSync(parentDir).length === 0) {
-          fs.rmdirSync(parentDir);
-        }
-      } catch {
-      }
-    }
   }
 
   const hiddenLockPath = path.join(where, 'node_modules', '.package-lock.json');

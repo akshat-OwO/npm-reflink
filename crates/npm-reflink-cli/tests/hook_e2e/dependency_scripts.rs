@@ -61,7 +61,7 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
     let (opt_bad_tgz, opt_bad_int) = build_tgz(&[
         (
             "package.json",
-            br#"{"name":"optional-bad","version":"1.0.0","license":"MIT","bin":{"opt-tool":"cli.js"},"dependencies":{"optional-child":"^1.0.0"},"scripts":{"install":"node -e \"process.exit(1)\"","postinstall":"node -e \"require('node:fs').writeFileSync('should-not-run.txt','bad')\""}}"#,
+            br#"{"name":"@sc/optional-bad","version":"1.0.0","license":"MIT","bin":{"opt-tool":"cli.js"},"dependencies":{"optional-child":"^1.0.0"},"scripts":{"install":"node -e \"process.exit(1)\"","postinstall":"node -e \"require('node:fs').writeFileSync('should-not-run.txt','bad')\""}}"#,
             0o644,
         ),
         ("cli.js", b"#!/usr/bin/env node\nconsole.log('opt');\n", 0o755),
@@ -92,7 +92,7 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
     routes.insert("/good-dep/-/good-dep-1.0.0.tgz".to_owned(), good_tgz);
     routes.insert("/pair-dep/-/pair-dep-1.0.0.tgz".to_owned(), pair_tgz);
     routes.insert(
-        "/optional-bad/-/optional-bad-1.0.0.tgz".to_owned(),
+        "/@sc/optional-bad/-/optional-bad-1.0.0.tgz".to_owned(),
         opt_bad_tgz,
     );
     routes.insert(
@@ -112,8 +112,8 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                 "name": "opt-fail-fixture",
                 "version": "1.0.0",
                 "dependencies": { "good-dep": "^1.0.0", "pair-dep": "^1.0.0" },
-                "optionalDependencies": { "optional-bad": "^1.0.0" },
-                "allowScripts": { "good-dep": true, "pair-dep": true, "optional-bad": true }
+                "optionalDependencies": { "@sc/optional-bad": "^1.0.0" },
+                "allowScripts": { "good-dep": true, "pair-dep": true, "@sc/optional-bad": true }
             }),
             "\t",
             "\r\n",
@@ -131,7 +131,7 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                         "name": "opt-fail-fixture",
                         "version": "1.0.0",
                         "dependencies": { "good-dep": "^1.0.0", "pair-dep": "^1.0.0" },
-                        "optionalDependencies": { "optional-bad": "^1.0.0" }
+                        "optionalDependencies": { "@sc/optional-bad": "^1.0.0" }
                     },
                     "node_modules/good-dep": {
                         "version": "1.0.0",
@@ -148,9 +148,9 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                         "hasInstallScript": true,
                         "license": "MIT"
                     },
-                    "node_modules/optional-bad": {
+                    "node_modules/@sc/optional-bad": {
                         "version": "1.0.0",
-                        "resolved": reg.url("/optional-bad/-/optional-bad-1.0.0.tgz"),
+                        "resolved": reg.url("/@sc/optional-bad/-/optional-bad-1.0.0.tgz"),
                         "integrity": opt_bad_int.to_sri(),
                         "hasInstallScript": true,
                         "optional": true,
@@ -227,7 +227,9 @@ fn hook_failing_optional_dep_removes_dep_and_required_failure_exits_nonzero() {
                 "{name}: scripts of one phase must run concurrently, as npm runs them"
             );
         }
-        assert!(!h_opt.path().join("node_modules/optional-bad").exists());
+        assert!(!h_opt.path().join("node_modules/@sc/optional-bad").exists());
+        assert!(v_opt.path().join("node_modules/@sc").is_dir());
+        assert!(h_opt.path().join("node_modules/@sc").is_dir());
         assert!(!h_opt.path().join("node_modules/optional-child").exists());
         assert!(!h_opt.path().join("node_modules/.bin/opt-tool").exists());
 
