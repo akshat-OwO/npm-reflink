@@ -239,7 +239,66 @@ fn written_workspaces_honors_config_layers_and_cli_overrides() {
         "cli --no-dry-run overrides env dry-run"
     );
 
+    for (key, override_flag) in [
+        ("npm_config_usage", "--no-usage"),
+        ("npm_config_version", "--no-version"),
+        ("npm_config_versions", "--no-versions"),
+    ] {
+        let mut env = BTreeMap::new();
+        env.insert(key.to_owned(), "true".to_owned());
+        assert_eq!(
+            check(
+                &project,
+                &runtime,
+                tmp.path(),
+                Some("install"),
+                &["added"],
+                &env,
+            ),
+            None,
+            "{key}=true blocks recovery"
+        );
+        assert_eq!(
+            check(
+                &project,
+                &runtime,
+                tmp.path(),
+                Some("install"),
+                &[override_flag, "added"],
+                &env,
+            ),
+            expected,
+            "{override_flag} overrides {key}=true"
+        );
+    }
+
     let empty_env = BTreeMap::new();
+    fs::write(project.join(".npmrc"), "usage=true\n").unwrap();
+    assert_eq!(
+        check(
+            &project,
+            &runtime,
+            tmp.path(),
+            Some("install"),
+            &["added"],
+            &empty_env,
+        ),
+        None,
+        "project .npmrc usage=true blocks recovery"
+    );
+    assert_eq!(
+        check(
+            &project,
+            &runtime,
+            tmp.path(),
+            Some("install"),
+            &["--no-usage", "added"],
+            &empty_env,
+        ),
+        expected,
+        "cli --no-usage overrides project .npmrc usage=true"
+    );
+
     fs::write(project.join(".npmrc"), "location=global\n").unwrap();
     assert_eq!(
         check(

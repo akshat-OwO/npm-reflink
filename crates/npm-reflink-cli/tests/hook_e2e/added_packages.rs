@@ -20,6 +20,9 @@ for (const [args, packages, asksNpm] of [
   ['i added@1 ../other.tgz', ['added@1', '../other.tgz'], true],
   ['add --save-dev added', ['added'], true],
   ['install -D added', ['added'], true],
+  ['-D install added', ['added'], true],
+  ['--save-dev install added', ['added'], true],
+  ['-E install added', ['added'], true],
   ['install added --omit dev', ['added'], true],
   ['install --omit dev added', ['added'], true],
   ['--loglevel warn install added', ['added'], true],
@@ -168,9 +171,17 @@ fn adding_a_package_through_the_hook_recovers_after_a_killed_install() {
         fs::write(scratch.path().join(format!("{name}.tgz")), tarball).unwrap();
     }
 
-    for (dir, fault) in [
-        (&aside, "no-exchange,swap-aside@1"),
-        (&placed, "no-exchange,swap-placed@1"),
+    for (dir, fault, install_args) in [
+        (
+            &aside,
+            "no-exchange,swap-aside@1",
+            &["install", "../added.tgz"][..],
+        ),
+        (
+            &placed,
+            "no-exchange,swap-placed@1",
+            &["-D", "install", "../added.tgz"][..],
+        ),
     ] {
         fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
         fs::write(dir.join("node_modules/.cache/data"), "kept").unwrap();
@@ -196,7 +207,7 @@ fn adding_a_package_through_the_hook_recovers_after_a_killed_install() {
 
         let out = hooked_npm_cmd(dir, scratch.path(), &cache, &store, &hook_path, true)
             .env("HOME", scratch.path())
-            .args(["install", "../added.tgz"])
+            .args(install_args)
             .output()
             .unwrap();
         let stderr = stderr_str(&out);
@@ -220,6 +231,12 @@ fn adding_a_package_through_the_hook_recovers_after_a_killed_install() {
         assert!(dir.join("node_modules/added/package.json").is_file());
         assert!(dir.join("node_modules/alpha-pkg/package.json").is_file());
     }
+    let placed_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(placed.join("package.json")).unwrap()).unwrap();
+    assert!(
+        placed_pkg["devDependencies"]["added"].is_string(),
+        "-D before install should save added under devDependencies: {placed_pkg}"
+    );
 
     let clean = hooked_npm_cmd(&placed, scratch.path(), &cache, &store, &hook_path, true)
         .env("HOME", scratch.path())

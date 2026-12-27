@@ -129,6 +129,15 @@ pub(super) fn apply_config_entry(
         "dry-run" => {
             layer.dry_run = Some(parse_bool_value(&value, env));
         }
+        "usage" => {
+            layer.usage = Some(parse_bool_value(&value, env));
+        }
+        "version" => {
+            layer.version = Some(parse_bool_value(&value, env));
+        }
+        "versions" => {
+            layer.versions = Some(parse_bool_value(&value, env));
+        }
         "force" => {
             layer.force = Some(parse_bool_value(&value, env));
         }
