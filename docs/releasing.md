@@ -1,23 +1,17 @@
 # Releasing
 
-A release publishes the `npm-reflink` npm package and creates a GitHub Release with six
-prebuilt binaries. The workflow is `.github/workflows/release.yml`. It runs only when someone
-dispatches it. Pushing a tag does not start a release.
+Start `.github/workflows/release.yml` manually. Pushing a tag won't start it.
 
 ## What a release produces
 
-- npm: `npm-reflink@<version>`. A stable version goes to the `latest` dist-tag. A prerelease
-  goes to the dist-tag named after its first prerelease identifier, so `0.2.0-alpha.1` goes to
-  `alpha`.
-- git: the tag `v<version>` on the dispatched commit.
-- GitHub Release `v<version>`, with notes generated from the merged pull requests. These are the
-  assets:
-  - `npm-reflink-<target>.tar.gz` and `npm-reflink-<target>.tar.gz.sha256` for each target:
-    `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
-    `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, and `aarch64-unknown-linux-musl`.
-  - `npm-reflink-<version>.tgz`, the npm tarball.
-- Stable versions only: the website in `site/`, deployed to Cloudflare with the results of a
-  Benchmark run. A prerelease doesn't change the website.
+| Destination | Output |
+| --- | --- |
+| npm | `npm-reflink@<version>`. Stable releases use `latest`. The first prerelease identifier selects the tag, so `0.2.0-alpha.1` uses `alpha`. |
+| Git | `v<version>` on the commit selected for the workflow. |
+| GitHub Releases | Six binaries, checksums and notes from merged pull requests. |
+
+Each [supported target](platforms.md#supported-platforms) gets `npm-reflink-<target>.tar.gz` and its `.sha256` file.
+The release also includes `npm-reflink-<version>.tgz`. Stable versions deploy `site/` to Cloudflare with benchmark results. Prereleases leave the site unchanged.
 
 Versions are never committed. `main` carries `0.0.0` in `Cargo.toml` and
 `npm/npm-reflink/package.json`. `scripts/release/stamp-version.sh` writes the release version

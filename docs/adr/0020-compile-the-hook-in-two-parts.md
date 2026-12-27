@@ -1,8 +1,11 @@
 # Compile the hook in two parts
 
-The hook is one file, but Node compiles it in two parts. The first part is what an install from `package-lock.json` runs. The loader compiles it when npm starts. The later part is the code for installs that go through npm's resolver or installer: the Extract Hook, Resolution Prefetch, reading the Packument Index, the Post-Resolve Fast-Path and most patches to npm. The hook compiles it when an install first needs it, from the text the loader already read. Each part has its own V8 code cache.
+Keep one file and give each half its own V8 code cache.
 
-An install with a lockfile never calls about half of the hook. As one part, every such install read the code cache of all of it, and the first install in a home compiled all of it before npm could go on.
+- At startup, compile the part that installs from `package-lock.json`.
+- On demand, compile the Extract Hook, Resolution Prefetch, Packument Index reader, post-resolution install and most npm patches. Reuse the text the loader already read.
+
+Locked installs skip about half the hook. Previously even those installs read the full cache and the first run compiled everything before npm could start.
 
 ## Rules
 

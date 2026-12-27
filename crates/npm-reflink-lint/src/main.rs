@@ -1,3 +1,5 @@
+mod docs;
+
 use std::{
     env,
     fmt::Write as _,
@@ -15,6 +17,7 @@ use npm_reflink_lint::{
 
 const USAGE: &str = "usage:
   cargo repo-lint [--report-only] [PATH...]   lint crates/ or the given paths
+  cargo repo-lint docs [--advice] [PATH...]   check Markdown prose
   cargo repo-lint strip PATH...               remove banned comments, checking token equivalence
   cargo repo-lint tokens-equal A B            compare the non-comment tokens of two files
 ";
@@ -41,6 +44,7 @@ fn stderr(text: &str) {
 fn run(args: &[String]) -> Result<ExitCode, LintError> {
     let cwd = env::current_dir().map_err(LintError::io(Path::new(".")))?;
     match args.split_first() {
+        Some((command, rest)) if command == "docs" => docs::run(&workspace_root(&cwd)?, rest),
         Some((command, rest)) if command == "strip" => strip_command(&cwd, rest),
         Some((command, rest)) if command == "tokens-equal" => tokens_equal(&cwd, rest),
         Some((command, _)) if command == "-h" || command == "--help" => {

@@ -1,8 +1,8 @@
 # Remember npm's answers for packages it can't check
 
-A bundled package has no `resolved` in `package-lock.json`. When another package asks for it by a tag, a Git repository or a URL, such as `"part": "latest"`, npm can't tell whether the locked copy is the right one. npm therefore resolves that dependency again in every `npm install` and `npm ci`, and `npm ci` fails with `Missing: … from lock file` when the answer no longer fits the lockfile ([#322](https://github.com/akshat-OwO/npm-reflink/pull/322)).
+A bundled package has no `resolved` URL. For requests such as `"part": "latest"`, Git sources or URLs, npm must ask again on every install. If the answer changes, `npm ci` can [reject the lockfile](https://github.com/akshat-OwO/npm-reflink/pull/322) with `Missing: … from lock file`.
 
-Up to v0.7.0, npm-reflink trusted the lockfile there. It installed trees that npm would change or reject. Letting npm resolve the whole tree each time is correct, but about as slow as npm.
+Through v0.7.0, trusting the lockfile could install a tree npm would change or reject. Repeating only the uncertain requests avoids resolving the entire graph every time.
 
 ## Decisions
 
@@ -12,7 +12,9 @@ Up to v0.7.0, npm-reflink trusted the lockfile there. It installed trees that np
 - **The key holds every input npm can see:** `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, each workspace's and linked folder's `package.json`, for `npm install` the Hidden Lockfile, npm's and Node's version, path and platform, the command line, npm's whole config except for display settings and credentials, and the hook's version. `npm install` and `npm ci` have separate records, because npm resolves over an existing tree only for the first.
 - **When in doubt, nothing is saved.** That covers a notice or a warning while npm resolved, a question about something other than a package, URL or Git repository, a version picked to avoid an advisory, and an answer npm didn't get.
 - **A pinned Git commit needs no contact with its server** when this machine has the prepared copy of that commit in the Git Memo. A commit's contents can't change. Without a copy, npm resolves, so a new machine still gets npm's error for a removed commit. For GitHub, GitLab and Bitbucket the tarball request stays, as for every Git Memo hit.
-- **These installs may be slower than in v0.6.0 and v0.7.0,** which skipped npm's check, but not slower than npm. The accepted exception is macOS when npm resolves the tree again: about 4 to 6 ms, because npm's modules are then loaded without its compile cache ([why the hook leaves that cache empty](../../.out-of-scope/background-compile-cache.md)). Projects without such a dependency ask npm nothing. The lockfile check that finds the case is the one that ran before. Only `npm ci` does something more there: it looks for a saved answer before it starts the binary. That is one check for the `v2/npm-answers` folder, and when a project on the machine has a saved answer, also a hash of the project's path and an attempt to read its record.
+- **These installs may be slower than in v0.6.0 and v0.7.0,** which skipped npm's check, but not slower than npm. The accepted exception is macOS when npm resolves the tree again: about 4 to 6 ms, because npm's modules are then loaded without its compile cache ([why the hook leaves that cache empty](../../.out-of-scope/background-compile-cache.md)).
+
+  Projects without such a dependency ask npm nothing. The lockfile check that finds the case is the one that ran before. Only `npm ci` does something more there: it looks for a saved answer before it starts the binary. That is one check for the `v2/npm-answers` folder, and when a project on the machine has a saved answer, also a hash of the project's path and an attempt to read its record.
 
 ## Considered options
 

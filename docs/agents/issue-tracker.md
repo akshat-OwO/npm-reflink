@@ -1,6 +1,6 @@
-# Issue tracker: GitHub
+# GitHub issues
 
-Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
+Track bugs and specifications in GitHub Issues. Use `gh` for issue operations.
 
 ## Conventions
 

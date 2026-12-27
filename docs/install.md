@@ -1,6 +1,6 @@
 # Install
 
-Install the binary one of three ways. Then [turn npm-reflink on](#turn-npm-reflink-on).
+Choose [npm](#npm), the [install script](#install-script) or [Cargo](#cargo). All three need the same [shell setup](#turn-npm-reflink-on).
 
 ## npm
 
@@ -8,8 +8,8 @@ Install the binary one of three ways. Then [turn npm-reflink on](#turn-npm-refli
 npm install --global npm-reflink
 ```
 
-- The package needs Node.js 18 or later and ships a binary for every [supported platform](platforms.md#supported-platforms).
-- The `npm-reflink` command is a small Node launcher for that binary. The hook calls the binary directly, so installs don't start a second Node.
+- Use Node.js 18 or later. The package includes a binary for each [supported platform](platforms.md#supported-platforms).
+- Node launches the CLI. During installs the hook calls the binary directly.
 
 ## Install script
 
@@ -29,6 +29,8 @@ If the folder isn't on your `PATH`, the script says so. Add it to your shell pro
 
 ## Cargo
 
+Replace `v0.3.0` with the release tag you want.
+
 ```sh
 cargo install --locked --git https://github.com/akshat-OwO/npm-reflink --tag v0.3.0 npm-reflink-cli
 ```
@@ -38,40 +40,26 @@ cargo install --locked --git https://github.com/akshat-OwO/npm-reflink --tag v0.
 
 ## Turn npm-reflink on
 
-1. Add the hook to your shell profile:
+Run `npm-reflink enable` to update your shell profile. Open a new shell and run `npm-reflink doctor`. For shells that skip your profile, follow the [IDE and CI instructions](usage.md#ides-and-ci).
 
-   ```sh
-   npm-reflink enable
-   ```
+## Upgrade
 
-2. Open a new shell.
-3. Check the setup:
+Run `npm-reflink enable` after updating the binary to switch hooks immediately.
 
-   ```sh
-   npm-reflink doctor
-   ```
-
-When `install.sh` upgrades npm-reflink, it also rewrites the hook. Other upgrades (Homebrew, npm, `cargo install`) leave the previous release's hook in place for one more install. That install rewrites the hook, so every later install runs the new release's hook. To switch over at once, run `npm-reflink enable` again. Do that too if you upgraded because your npm major version was [untested](platforms.md#npm-and-nodejs-versions): the previous hook does nothing on that npm, so an install doesn't rewrite it.
-
-[Usage](usage.md) covers the other commands.
+- `install.sh` updates the hook for you.
+- With npm, Homebrew or Cargo, the next install normally runs the old hook once and replaces it.
+- If the old hook skips your [npm version](platforms.md#npm-and-nodejs-versions), it can't update itself. Run `npm-reflink enable` manually.
 
 ## Uninstall
 
-1. Remove the hook from your shell profiles:
-
-   ```sh
-   npm-reflink disable
-   ```
-
-2. Remove the binary with the tool you installed it with, for example `npm uninstall --global npm-reflink`.
-3. Close every shell and app that was open before step 1. They still load the hook from `~/.npm-reflink`.
-4. To free the disk the store uses, delete `~/.npm-reflink`, and your `NPM_REFLINK_DIR` if you set one. See [Delete the store](usage.md#delete-the-store).
-
-If you delete `~/.npm-reflink` first, see [Node stops with `Cannot find module`](#node-stops-with-cannot-find-module).
+1. Run `npm-reflink disable` while the hook still exists.
+2. Remove the binary using the original installer. For npm, run `npm uninstall --global npm-reflink`.
+3. Close shells and apps that still load the hook. Remove any manual `NODE_OPTIONS` settings in your IDE.
+4. Optionally [delete the store](usage.md#delete-the-store). Check both `~/.npm-reflink` and any custom `NPM_REFLINK_DIR`.
 
 ## Node stops with `Cannot find module`
 
-If `~/.npm-reflink` is deleted while `NODE_OPTIONS` still loads the hook, every Node process stops with this error, including `npm` and an `npm-reflink` installed through npm:
+If you delete the hook first, Node still tries to load it. This also breaks npm and the npm-installed CLI.
 
 ```text
 Error: Cannot find module '/home/you/.npm-reflink/hook.cjs'

@@ -1,19 +1,41 @@
 # Check Store Entries against a record
 
-`Store::lookup` accepted any real directory at a Store Entry's path. A file that was emptied, deleted or edited in an entry was installed into every later project, and nothing noticed ([#224](https://github.com/akshat-OwO/npm-reflink/issues/224)). npm checks a tarball's hash each time it reads its cache, so plain npm recovers from the same kind of damage.
+[Issue 224](https://github.com/akshat-OwO/npm-reflink/issues/224) showed that `Store::lookup` accepted a directory even if files were empty, missing or edited. Every later install inherited the damage. npm checks its cached tarball each time it reads it.
 
-Ingestion now writes an Entry Record for each Store Entry. After an install, the entries it used are checked against it, and a damaged one is set aside and built again.
+Write an Entry Record during Ingestion. Check used entries after the install, then isolate and rebuild damaged copies.
 
 ## The record
 
-- **Place.** `v2/records/<packages or writable-packages>/<shard>/<rest of the SHA-512>.record`. Older builds don't read that folder. Inside the entry the record would be cloned into `node_modules`. [Why not beside the entry](#where-records-are-written) is below.
-- **Contents.** A magic number and format version, the entry's SHA-512, a provenance, then each path in the order a sorted directory walk finds it: directories with their mode, files with mode, size, mtime and, for some entries, a BLAKE3 hash, symlinks with their target. A BLAKE3 checksum ends the file. The format is binary because a path can hold any byte.
-- **Provenance.** `Built` marks a Built Store Entry, whose contents only its scripts can reproduce. `Ingested` means the record describes what npm-reflink unpacked or copied, or was compared with the tarball. `Adopted` means they were read from an entry an older build left, whose tarball npm's cache no longer had. An `Adopted` record finds later damage. It can't say the entry was sound to begin with.
-- **An install that unpacks a tarball doesn't hash it.** [Why](#why-an-install-doesnt-hash) is below. When the check unpacks a tarball itself, to compare or rebuild an entry, it hashes each file's bytes as it writes them, not what it reads back from the disk. An entry copied from a folder, because npm's cache had no tarball, is hashed after the copy.
-- **A Built Store Entry is hashed by its first check.** [Why](#why-saving-a-build-doesnt-hash) is below.
-- **A migrated entry takes over the source entry's record**, sizes and mtimes included, so copying a damaged entry never makes it look sound. Only macOS migrates entries. `clonefile` keeps the mtimes. If it falls back to a plain copy, the mtimes differ and the check compares contents. If the source's record isn't filed yet when the entry is copied, the check takes it over before it compares.
-- **Order.** The record is written before the entry is renamed into place. An entry with no record comes from an older build, or its record was lost, for example because the disk was full. Both are treated the same. A filed record that is torn, empty or fails its checksum makes its entry count as damaged. A record of a newer format counts as missing.
-- **Two saves at once.** Both write a record, but only one entry stays, and the record must be that one's. Otherwise its mtimes differ from the files, and a build, which has no tarball to compare with, counts as damaged. A build's record and rename therefore happen under a lock on its shard folder. The second save finds the first one's entry there and writes nothing. If the process dies, the system releases the lock, and the next save replaces the record. A save waits for the lock at most 2 seconds. If it's still taken then and no entry is there, the build isn't saved: the install goes on, and a later one saves it. On a filesystem without locks, saves go on without one. Entries from a tarball take no lock, because an install saves many of them. The check sorts them out when it files the records: a filed record whose mtimes match the entry isn't replaced.
+Store records at `v2/records/<packages or writable-packages>/<shard>/<rest of the SHA-512>.record`. Older builds ignore that directory. A record inside a package would end up in `node_modules`.
+
+The binary format supports arbitrary path bytes. A magic number, version, entry SHA-512 and origin precede a sorted directory walk. A BLAKE3 checksum covers the record.
+
+| Path type | Recorded data |
+| --- | --- |
+| Directory | Mode |
+| File | Mode, size, mtime and sometimes BLAKE3 |
+| Symlink | Target |
+
+### What each origin proves
+
+- `Ingested` describes unpacked or copied files, or files checked against a tarball.
+- `Built` describes a script's output. The [first check adds hashes](#why-saving-a-build-doesnt-hash).
+- `Adopted` describes an existing entry when no cached tarball survived. It can detect later changes only.
+
+An [install avoids hashing](#why-an-install-doesnt-hash) individual files during unpacking. The checker hashes bytes as it writes them from a tarball. Without a tarball it hashes files after copying.
+
+On macOS, migration inherits the original record, even if the checker must file it first. This prevents a copy from legitimizing damage. `clonefile` preserves timestamps. A regular copy can change them and trigger a content comparison.
+
+### Publication and concurrent saves
+
+Write the record before renaming the entry. Handle lost records like entries from old builds. A torn, empty or corrupt record counts as damage. An unknown newer format counts as a missing record.
+
+Two concurrent saves can produce different timestamps. The record must belong to the winning entry. A build has no tarball to settle a mismatch.
+
+- A build locks the shard directory across recording and rename. A second writer skips an existing entry. After a crash the OS releases the lock and the next writer replaces the record.
+- After two seconds without a lock or entry, skip saving and let a later install retry. Filesystems without lock support proceed unlocked.
+- Tarball entries skip locking because an install writes many. When filing competing records, the checker keeps a filed record matching the entry's timestamps.
+
 
 Work that needs to know what an entry must contain builds on this: distrusting entries that were never synced before a reboot ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)), and `npm-reflink verify` ([#226](https://github.com/akshat-OwO/npm-reflink/issues/226)), which reports the two provenances and missing records apart ([below](#npm-reflink-verify)).
 
@@ -72,7 +94,9 @@ The record written at the save has every size, mode and mtime. The first check c
 
 A build whose mtimes are lost before its first check, for example because a container ended with npm and its store was then copied with `cp -r`, is dropped, and its scripts run once more. With hashes from the start, the check would have kept it. Archives that keep whole seconds don't do that: GNU `tar`, in its default and pax formats, `bsdtar` and `zip` all restored such a build so that the check kept and hashed it. `zip -X` leaves out the exact times and keeps only even seconds, so its builds are dropped as with `cp -r`.
 
-A crash can leave zeros in a file whose size and mtime are right. If npm-reflink can tell that the machine restarted, a build that was neither synced nor hashed is set aside before its first check can read it ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)). Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
+A crash can leave zeros in a file whose size and mtime are right. If npm-reflink can tell that the machine restarted, a build that was neither synced nor hashed is set aside before its first check can read it ([ADR 0014](0014-distrust-unsynced-entries-after-a-reboot.md)).
+
+Where a reboot can't be told, as in a container's own filesystem, on a network drive or without a boot id, the first check can record such damage as good. With hashes from the save, the check wouldn't normally have found it either, because the mtime matches. But the right hash would have been there for a later comparison. v0.6.0 has no record at all.
 
 ## The check
 
@@ -136,11 +160,17 @@ The check itself took 0.25 to 0.3 s, and 15 s after the first install on a store
 
 So the check stays out of the way of installs:
 
-- **It waits for a quiet store.** It starts once every npm that owes a check has exited, nothing holds the Store Lock, and no install has used the store for 5 s. The 5 s are chosen, not measured: long enough for a script that runs `npm ci` in one folder after another.
+- **It waits for a quiet store.** It starts once every npm that owes a check has exited, nothing holds the Store Lock, and no install has used the store for 5 s.
+
+  The 5 s are chosen, not measured: long enough for a script that runs `npm ci` in one folder after another.
 - **It gives way.** An install that takes the Store Lock sets the mtime of `store.lock`, at most once a second. That write is best effort, so a read-only store installs as before. A running check looks at the mtime at least every 5 ms of work: between files, and between chunks of a file it hashes or unpacks. When it changed, the check stops where it is until the store is quiet again. It doesn't stop while it replaces a damaged entry, because an install would find that entry missing.
-- **One process waits.** It holds `v2/check.lock`. A process that finds the lock taken exits, and the holder works off every list in `v2/pending-checks/`. A Fast-Path Install and the worker look at the lock themselves after they have written their list, and start no process while the lock is taken, because starting one takes about 0.3 ms. The holder looks for lists again after it lets go of the lock, so a list written just before that is still worked off. `gc` and `verify` also take the lock, for the moment in which they file the records, and an install can write its list then: the thread that writes it can outlast the install's Store Lock. So both start `check-entries` at their end if lists are left and nothing holds the lock. The kernel frees the lock of a process that was killed. It exits when the store is deleted ([below](#deleting-the-store-during-a-check)).
+- **One process waits.** It holds `v2/check.lock`. A process that finds the lock taken exits, and the holder works off every list in `v2/pending-checks/`. A Fast-Path Install and the worker look at the lock themselves after they have written their list, and start no process while the lock is taken, because starting one takes about 0.3 ms. The holder looks for lists again after it lets go of the lock, so a list written just before that is still worked off.
+
+  `gc` and `verify` also take the lock, for the moment in which they file the records, and an install can write its list then: the thread that writes it can outlast the install's Store Lock. So both start `check-entries` at their end if lists are left and nothing holds the lock. The kernel frees the lock of a process that was killed. It exits when the store is deleted ([below](#deleting-the-store-during-a-check)).
 - **It leaves the lists alone while npm runs.** The process starts while the install still works, and it used to merge the lists right away. In a repeated `npm ci` of `vscode` (1,469 packages) that took 18 million of the 385 million user instructions that npm-reflink needed, and one lookup per entry, on cores the install could use. Only 16 or more lists are merged sooner.
-- **The lists stay small.** Before a check, and while it waits once there are 16 lists, the process merges them into one that names every entry once, with the last install that used it and the npm caches of the earlier ones, and drops entries `gc` has removed. So the merged list is never longer than the store has entries. If no check process lives long enough to merge, as on a machine that only runs short containers on a shared store, an install that finds 100 files there deletes the oldest until 50 are left. What those owed is forgotten until an install uses the entries again.
+- **The lists stay small.** Before a check, and while it waits once there are 16 lists, the process merges them into one that names every entry once, with the last install that used it and the npm caches of the earlier ones, and drops entries `gc` has removed.
+
+  So the merged list is never longer than the store has entries. If no check process lives long enough to merge, as on a machine that only runs short containers on a shared store, an install that finds 100 files there deletes the oldest until 50 are left. What those owed is forgotten until an install uses the entries again.
 - **Containers that share a store** see their own process ids, so a list names npm's PID namespace too. The check doesn't wait for an npm of another namespace to exit, only for the store to be quiet.
 - **Nothing owed is forgotten.** A pending file is removed only after its last entry was checked. If the machine shuts down or a container ends first, the next install that uses a Store Entry starts a check that finishes it, and entries already checked are skipped. Entries checked longest ago come first, so checks that are always cut short still get through all of them. A list that can't be read is deleted.
 - **A store that is never quiet is checked too.** Once a check has been owed for 10 minutes, it works for one slice of 50 ms after each install, once the store has been unused for 0.1 s. An install that starts at that moment can overlap the slice. That is the one case where checking eventually can cost an install time.

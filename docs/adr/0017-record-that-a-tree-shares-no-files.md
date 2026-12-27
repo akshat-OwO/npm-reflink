@@ -1,10 +1,10 @@
 # Record that a tree shares no files
 
-With `NPM_REFLINK_HARDLINKS=0`, no file in `node_modules` may be a hardlink into the Package Store, or an edit changes every project that uses the package. An existing tree can hold such files anywhere: in a `node_modules` folder deep inside a package, or in a package whose script linked to another package's file. Releases up to 0.7.0 looked only in the packages they knew and only at paths their Store Entries have, and removed the hardlink marker afterwards. They missed both cases, and later installs couldn't tell.
+With `NPM_REFLINK_HARDLINKS=0`, edits must stay local. Root scripts such as `patch-package` also need private files even if an earlier install skipped scripts.
 
-With hardlinks on, the same holds before the project's own scripts run, such as `patch-package` in a `postinstall`. They edit any file of the tree, and an earlier install without scripts may have hardlinked it.
+Through 0.7.0, the check covered only known packages and recorded paths. It cleared the marker despite missing nested trees and script-created links to dependencies.
 
-Only a look at every file of the tree is sure to find them. For 385 packages with 8,036 files that takes 10 to 30 ms on Linux, too much for every install.
+A full scan finds both. On Linux it took 10–30 ms for 385 packages with 8,036 files. Record the result so unchanged trees can skip that cost.
 
 ## Decision
 

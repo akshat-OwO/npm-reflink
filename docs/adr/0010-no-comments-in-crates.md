@@ -1,8 +1,14 @@
 # No comments in `crates/`
 
-Source files under `crates/` have no comments. Rust files have no `//`, `/* */`, doc comments or `#[doc = ...]` attributes, and the hook's JavaScript has no `//` or `/* */`. Three exceptions remain. A `// SAFETY:` block directly before each `unsafe` keyword states the preconditions the compiler can't check, and every such block must precede an `unsafe`, so it can't carry other prose. A `#!` shebang on line 1 is syntax. Line 1 of `hook/loader.cjs`, `// npm-reflink-hook-version: __NPM_REFLINK_VERSION_COMMENT__`, is data: `npm-reflink` reads it to tell which hook version is installed. What a comment used to say goes into a name, a type, `docs/how-it-works.md`, `docs/worker-protocol.md`, an ADR or the commit message. `cargo repo-lint` enforces the ban in `cargo test --workspace` and in CI, with rules L3, L4 and L9.
+Use names and types to explain code. Put design rationale in an ADR, the commit message or [architecture guide](../how-it-works.md). Keep wire formats in the [worker protocol](../worker-protocol.md).
 
-About 10,700 comment lines had built up. Many restated the code. Some described code that had since changed. The only spec of the worker protocol was a `//!` block that missed the `isolate-tree` request. Invariants that span files, such as keeping `src/progress.rs` in step with `createInstallProgress`, sat in a comment in one file that nobody reads from the other. Nothing tests a comment, so a wrong one stays wrong. Agents write most of the code here and copy what they see, so a judgment rule drifts. A ban is a rule a tool can check.
+`cargo repo-lint` rules L3, L4 and L9 reject Rust and JavaScript comments under `crates/`, including Rust doc comments and `#[doc = ...]`. Workspace tests and CI enforce three exceptions:
+
+- Each `unsafe` requires a preceding `// SAFETY:` block explaining the unchecked preconditions. Every such block must precede `unsafe`.
+- A first-line shebang is syntax.
+- The loader's first line, `// npm-reflink-hook-version: __NPM_REFLINK_VERSION_COMMENT__`, identifies the installed hook.
+
+The old code had about 10,700 comment lines. The worker's only specification missed `isolate-tree`. The progress display contract lived on one side of a two-file implementation. A mechanical rule prevents contributors and agents from copying stale explanations.
 
 ## Considered options
 

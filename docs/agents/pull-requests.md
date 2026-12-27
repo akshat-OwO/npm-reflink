@@ -2,7 +2,7 @@
 
 ## Public text
 
-The repository is public. Issues, PR descriptions, commit messages and review replies must not name the user's private projects, internal packages, paths or numbers taken from them. Reproduce the case with a public fixture (`scripts/e2e/fixtures/`, the `bench.sh` repos) and describe it in those terms.
+Use public fixtures in issues, PRs, commit messages and review replies. Reproduce private cases with `scripts/e2e/fixtures/` or a benchmark repository. Omit private names, packages, paths and measurements.
 
 ## Pushes and Pullfrog
 

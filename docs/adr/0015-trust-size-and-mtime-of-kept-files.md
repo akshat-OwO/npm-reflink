@@ -1,6 +1,6 @@
 # Trust the size and mtime of a kept file
 
-A saved build is only right beside the dependencies it was made from. `npm install` keeps packages that are already in `node_modules`, and someone may have edited them ([#310](https://github.com/akshat-OwO/npm-reflink/issues/310)). So before the Build Cache restores or saves a build, it compares each kept package the build depends on with its Store Entry. A hardlinked file needs no comparison, because it is the store's file. A private file had to be read, together with the store's.
+`npm install` can retain locally edited dependencies ([#310](https://github.com/akshat-OwO/npm-reflink/issues/310)). Before saving or restoring a build, compare each retained dependency with its Store Entry. Hardlinks already share the same file. Private copies previously required reading both files.
 
 ## Decision
 
@@ -18,7 +18,11 @@ One package with a saved build was added to 80 kept packages with 4,000 private 
 
 macOS clones a package with one `clonefile`, which keeps the mtimes, so nearly all of its files are covered.
 
-On Linux, `FICLONE` and copies make new files with new mtimes, so an install sets the store file's mtime on each private file it makes. So does the step that gives a hardlinked package private files before its scripts run. If that fails, the file is only read later. To pay for the extra system call, a file is created with its final mode, without write access for others while it is being written, and `fchmod` runs only if the mode came out different, as with a umask of 002 or a default ACL. That check runs once per package for each file mode, and once for its folders: they are all made by one process below one new folder, so a mode that came out right once comes out right again. While it comes out wrong, every file and folder is checked and corrected. A copy is one `copy_file_range` over the length `fstat` gave for the open source. If it stops early or isn't supported, `io::copy` goes on from there, and a source that turns out shorter fails the copy instead of leaving a short file with the store's time. Hardlinks and files copied into the store are left alone.
+Linux `FICLONE` and regular copies create new timestamps. Restore the store file's mtime on private files, including packages made private before scripts. If setting it fails, a later comparison reads the file. Hardlinks and copies into the store need no adjustment.
+
+Create files with their final mode and no temporary write access for others. Use `fchmod` only for differences caused by umask or default ACLs. Within a package, check each mode and the directory mode until each succeeds. One process creates them under the same fresh parent.
+
+Copy the length returned by `fstat` with one `copy_file_range` call. If unsupported or partial, continue with `io::copy`. A shorter source fails the copy so a truncated file never inherits the store timestamp.
 
 ## Rejected
 

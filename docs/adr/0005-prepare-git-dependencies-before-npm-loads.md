@@ -1,6 +1,18 @@
 # Prepare unrecorded Git dependencies before npm loads
 
-When a Fast-Path Install needs a Git dependency the Git Memo has no usable record for, the hook prepares it during the Fast-Path Prefetch, before npm's main module loads, instead of sending the install to npm's normal path. It calls the `GitFetcher` that Arborist's `#extractOrLink` would call, with the same options, so pacote clones or downloads the source, runs `npm install` and `prepare` in it, and packs the result into `_cacache` exactly as npm does. `allow-git`, `ignore-scripts`, `foreground-scripts`, the Script Policy, and the error text therefore come from npm, not from npm-reflink. The worker ingests the packed tarball and records it in the Git Memo, and the install continues on the Fast-Path. If preparation fails, the install falls back to npm, and the Extract Hook hands npm the error pacote threw instead of preparing again, so the dependency's scripts run once, as under npm, and npm reports the failure, or skips an optional dependency, as its own; a dependency whose `prepare` fails would fail under npm too. On `npm ci`, npm empties the root's and each workspace's `node_modules` before it prepares, so the hook first moves each such tree aside and leaves an empty `node_modules` in its place: preparation sees what it sees under npm. Once the install publishes, the old tree is deleted as the Fast-Path deletes the tree it replaces; on a fallback or an interrupt it is put back first, so npm finds `node_modules` as it was. Each move is recorded under `<store>/v2/aside/` first, so if the install is killed outright, the next install retires the tree, as that `npm ci` would have. This means a dependency's own code runs before npm loads, which a reader may not expect.
+On a Git Memo miss, prepare the package during Fast-Path Prefetch. **Dependency code can run before npm's main module loads.**
+
+1. Call the same `GitFetcher` as Arborist's `#extractOrLink` with the same options. npm controls `allow-git`, `ignore-scripts`, `foreground-scripts`, Script Policy and errors.
+2. pacote downloads or clones the source, runs `npm install` and `prepare`, then packs it into `_cacache`.
+3. The worker saves the package and Git Memo record. The Fast-Path continues.
+
+If preparation fails, the Extract Hook passes the original error to npm. Scripts run once. npm reports the error or skips an optional dependency.
+
+## What preparation sees during `npm ci`
+
+npm clears root and workspace trees before preparation. The hook records each move in `<store>/v2/aside/`, moves the old tree aside and leaves an empty `node_modules`.
+
+Publication retires the old tree. A fallback or interrupt restores it first. After a forced kill the next install uses the records to retire the abandoned tree.
 
 ## Considered Options
 
