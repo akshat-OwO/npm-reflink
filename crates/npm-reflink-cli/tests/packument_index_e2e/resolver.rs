@@ -15,7 +15,10 @@ fn write_manifest(project: &Path, sections: &Value) {
 fn npm_lines(output: &Output) -> Vec<String> {
     stderr_str(output)
         .lines()
-        .filter(|line| line.replace("\u{1b}[1m", "").starts_with("npm"))
+        .filter(|line| {
+            let line = line.replace("\u{1b}[1m", "");
+            line.starts_with("npm") && !line.starts_with("npm-reflink")
+        })
         .map(str::to_owned)
         .collect()
 }
