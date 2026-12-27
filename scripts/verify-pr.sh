@@ -306,6 +306,7 @@ if [ "$SKIP_GATE" -eq 0 ]; then
   cargo "+${RUSTFMT_TOOLCHAIN}" fmt --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo repo-lint
+  cargo repo-lint docs
 fi
 
 log "Using symlinked TMPDIR=${TMPDIR} (backing dir: ${REAL_TMP})"

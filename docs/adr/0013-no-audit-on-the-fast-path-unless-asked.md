@@ -1,6 +1,8 @@
 # Skip npm's audit on the Fast-Path unless the user asked for it
 
-With npm's default config, `npm ci` and `npm install` send the package list to the registry and print the known vulnerabilities. A Fast-Path Install straight from `package-lock.json` sends nothing, so it prints no audit result ([#237](https://github.com/akshat-OwO/npm-reflink/issues/237)). Matching npm here conflicts with "No slowdowns": the request takes longer than most warm installs.
+Direct Fast-Path installs skip npm's default audit. The registry request alone can take longer than a warm install. Without that request there is no vulnerability report ([#237](https://github.com/akshat-OwO/npm-reflink/issues/237)).
+
+Users can request `npm ci --audit` or run `npm audit` separately.
 
 ## Decisions
 

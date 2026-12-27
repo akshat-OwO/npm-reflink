@@ -2,48 +2,25 @@
 
 # npm-reflink
 
-npm-reflink makes `npm ci` and `npm install` reuse one unpacked copy of each package across all your projects and worktrees.
+Run `npm ci` in a new worktree and reuse the packages you already installed elsewhere. npm-reflink shares unpacked files across projects. You keep your npm commands and lockfile.
 
 > [!WARNING]
-> npm-reflink is still very early, so expect issues. Bug reports are welcome at https://github.com/akshat-OwO/npm-reflink/issues.
-
-## How it works
-
-- `npm-reflink enable` adds a small hook to `NODE_OPTIONS`, so npm loads it on every install. You keep npm, your lockfile, and your commands.
-- The first install of a package unpacks it once into the Package Store, `~/.npm-reflink`.
-- Later installs build `node_modules` from the store with copy-on-write clones or hardlinks. A new worktree reuses those files instead of writing new copies.
-- If npm-reflink can't handle a project, npm installs it as usual.
-
-See [How it works](docs/how-it-works.md) for the details.
+> This is an early release. Please [report bugs](https://github.com/akshat-OwO/npm-reflink/issues).
 
 ## Install
 
-npm-reflink runs on macOS and Linux, on arm64 and x86_64, with npm 10 (10.8.0 or later), 11, or 12.
+Use macOS or Linux (arm64 or x86_64) and Node.js 18 or later with npm 10 (10.8.0 or later), 11, or 12.
 
-1. Install the binary:
+```sh
+npm install --global npm-reflink
+npm-reflink enable
+```
 
-   ```sh
-   npm install --global npm-reflink
-   ```
-
-2. Add the hook to your shell profile:
-
-   ```sh
-   npm-reflink enable
-   ```
-
-3. Open a new shell.
-4. Check the setup:
-
-   ```sh
-   npm-reflink doctor
-   ```
-
-For the install script or a source build, see [Install](docs/install.md).
+Open a new shell and run `npm-reflink doctor`. You can also [install the binary directly or build from source](docs/install.md).
 
 ## Use
 
-Run `npm ci` and `npm install` as usual. Nothing goes in your project, and there is nothing to commit.
+Run `npm ci` or `npm install` in your project. There's no setup file to commit. For [IDEs and CI](docs/usage.md#ides-and-ci), set `NODE_OPTIONS` where npm runs.
 
 | To | Run |
 | --- | --- |
@@ -55,13 +32,25 @@ Run `npm ci` and `npm install` as usual. Nothing goes in your project, and there
 | Delete packages unused for 30 days | `npm-reflink gc` |
 | Remove the hook from your shell profile | `npm-reflink disable` |
 
-See [Usage](docs/usage.md) for every command and environment variable.
+## How it works
+
+`enable` adds a hook to your shell profile through `NODE_OPTIONS`. On the first install, npm-reflink unpacks each package into `~/.npm-reflink`. Later installs build `node_modules` from that store. If npm-reflink can't handle the project, npm takes over.
+
+Before you start, check how your project handles writes and audits.
+
+- Hardlinked files are read-only. If a tool edits dependencies, use `NPM_REFLINK_HARDLINKS=0 npm ci`.
+- Direct installs skip the automatic audit. Run `npm audit` separately or use `npm ci --audit`.
+
+See [platforms and limitations](docs/platforms.md) for filesystem support and other differences.
 
 ## Benchmarks
 
 - **New worktree, warm cache:** 4.6× to 52× faster than npm, and faster than pnpm in 15 of 16 rows.
 - **Cold, no lockfile** (a new project): 1.7× to 3.7× faster than npm, from [Resolution Prefetch](docs/how-it-works.md#resolution-prefetch).
 - **Cold, with a lockfile** (CI without a cache): 1.1× to 2.0× faster than `npm ci`, and faster than pnpm on `vscode` on every filesystem.
+
+<details>
+<summary>See timings and disk use by project and filesystem</summary>
 
 <!-- BENCH:START -->
 Median seconds over several runs, lower is better, fastest in **bold**; a dash means the run failed or wasn't measured. npm-reflink speeds up `npm install` and `npm ci` alike: these tables use `npm install`, except the cold one, which uses `npm ci` as CI does; the full report has both. npm-reflink at `003311a`; npm 12.2.3, pnpm 12.30.1, bun 1.4.5, node v26.15.1. Every install fetches from a recorded registry mirror over an emulated 50 ms, 200 Mbit/s link. Full tables, all six scenarios and the machines: [benchmark_2026-12-20_1746.md](benchmarks/benchmark_2026-12-20_1746.md).
@@ -201,7 +190,9 @@ Median seconds over several runs, lower is better, fastest in **bold**; a dash m
 </details>
 <!-- BENCH:END -->
 
-To time npm-reflink on your own project, run `npm-reflink doctor --benchmark`. [Running the benchmarks](docs/benchmarks.md) explains how these numbers are made.
+</details>
+
+Run `npm-reflink doctor --benchmark` to [time your own project](docs/usage.md#benchmark-your-project).
 
 ## Documentation
 

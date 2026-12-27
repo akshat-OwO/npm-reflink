@@ -1,0 +1,12 @@
+D001 use “use” | leverage[sd]?|leveraging|utiliz(?:e[sd]?|ing)
+D002 name the effect | powerful|seamless(?:ly)?|cutting-edge|game(?:-| )chang(?:er|ing)|best-in-class|paradigm shift
+D003 delete the lead-in | it(?:'s| is) (?:also )?(?:worth noting|(?:important|essential|crucial) to (?:note|remember|understand))(?: that)?|needless to say|it goes without saying
+D004 start with the topic | let(?:'s| us) (?:dive (?:in|into)|delve into|take a closer look|break it down)|in today's (?:digital age|world|fast-paced world)|when it comes to|here's the thing|in this comprehensive guide
+D005 state the conclusion directly | in conclusion|to sum up|to summarize the above|at the end of the day|the key takeaway|let that sink in
+D006 use “to” | in order to
+D007 remove the redundant word | completely eliminate|end result|past history|future plans
+D008 state both effects directly | (?:it's|it is|this is) not just [^.!?]{1,100}?(?:, |\s*—\s*)(?:it's|it is|but also)
+D009 use “helps” or name the action | facilitate[sd]?
+D010 describe the action | (?:unlock|unleash|harness) the (?:power|full potential) of|plays? a (?:pivotal|crucial|vital) role|designed to (?:streamline|empower|revolutionize)
+W007 use a verb | perform an installation|make a determination|conduct an analysis
+W008 give a measurement or condition | dramatically faster|significantly faster|incredibly fast|extremely simple|highly reliable

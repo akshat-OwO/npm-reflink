@@ -1,10 +1,10 @@
 # Measuring performance
 
-`docs/benchmarks.md` documents the harness (`scripts/bench.sh`, `scripts/bench-ab.sh`) and where each filesystem runs. This file covers how to make a speed claim that holds. Prefer extending the harness over writing a one-off driver: it already isolates caches, canonicalizes paths, and records tool versions and load.
+Start with the [benchmark harness](../benchmarks.md). It isolates caches, normalizes paths and records tool versions and system load. Extend it when a scenario is missing.
 
 ## Cover every filesystem
 
-Materialization uses `clonefile` on APFS, `FICLONE` on btrfs and xfs, and hardlinks on ext4, so a change that is flat on APFS can matter on Linux, and the reverse. A speed claim needs APFS and Linux btrfs, xfs and ext4.
+Measure APFS, Btrfs, XFS and ext4. APFS clones directories. Linux normally hardlinks regular packages and can clone private files on Btrfs and XFS. The same change can affect each filesystem differently.
 
 - The Lima VM (`scripts/sandbox.sh`) is one per machine, `npm-reflink-dev`, bound to the checkout that created it. Run `limactl list` first. If another task's VM exists, wait for it or ask the user; deleting it destroys that task's run.
 - The VM and its three 8 GiB disks use several GB. Check free space first (`df -h ~`) and tell the user if it is short.
@@ -23,7 +23,9 @@ Every performance change reports the cold rows (`cold`, `cold-nolock`) next to t
 
 ## PR micro-benchmarks (`scripts/bench-pr.mjs` & `pr-bench.yml`)
 
-Use `scripts/bench-pr.mjs` instead of writing throwaway timing scripts for small-install or hot-path PRs. It runs completely offline against a local loopback registry in isolated canonical directories (`HOME`, `npm_config_cache`, `NPM_REFLINK_DIR`, hook), executes randomized interleaved rounds with an **A/A control** (`base` vs `base` in an independent store/cache), computes medians and 95% paired bootstrap confidence intervals, and stamps exact commit SHAs, binary SHA-256 prefixes, OS/FS, Node/npm versions, and load averages into a ready-to-paste Markdown table.
+Use `scripts/bench-pr.mjs` for small installs and frequently executed code. It runs offline against a loopback registry with isolated, canonical paths for `HOME`, npm cache, store and hook.
+
+Randomized rounds interleave builds. An A/A control compares the baseline to itself with independent storage. The Markdown report includes medians, paired bootstrap 95% confidence intervals, commit IDs, binary SHA-256 prefixes, OS, filesystem, Node and npm versions, and load averages.
 
 ```bash
 node scripts/bench-pr.mjs \

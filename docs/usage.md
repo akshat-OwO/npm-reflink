@@ -1,5 +1,13 @@
 # Usage
 
+After [setup](install.md), keep using `npm ci` and `npm install`. To skip the hook once, run `NPM_REFLINK=0 npm ci`.
+
+- [Set up an IDE or CI job](#ides-and-ci)
+- [Compare install results](#compare-npm-reflink-with-npm-on-your-project) or [measure install time](#benchmark-your-project)
+- [Diagnose a fallback](#find-out-why-an-install-falls-back)
+- [Fix a damaged package](#damaged-packages-in-the-store) or [free disk space](#how-gc-measures-last-use)
+- Look up [commands](#commands) and [environment variables](#environment-variables)
+
 ## Turn npm-reflink on and off
 
 ```sh
@@ -15,11 +23,9 @@ Open a new shell after either command.
 | bash | `~/.bashrc`. On macOS, also `~/.bash_profile` if it exists and doesn't source `~/.bashrc`. |
 | fish | `~/.config/fish/conf.d/npm-reflink.fish` |
 
-- By default, `enable` edits your login shell's profile and every other shell profile that already exists.
-- `--shell zsh|bash|fish` picks the shells. Repeat it for more than one.
-- The block `enable` adds loads the hook only if `~/.npm-reflink/hook.cjs` exists. After an upgrade from 0.6.0 or earlier, run `enable` again to add this check to your profiles.
-- `--print` prints the block and writes nothing, not even the hook file. To set up [an IDE or CI](#ides-and-ci), use `npm-reflink hook path`.
-- `enable` records the binary's path in the hook. Run it again after you move or reinstall the binary.
+`enable` updates your login shell and any other existing profiles. Repeat `--shell` to select specific shells, for example `npm-reflink enable --shell zsh --shell bash`. Add `--print` to preview the block without writing files.
+
+The block loads `~/.npm-reflink/hook.cjs` only if it exists. Rerun `enable` after moving or reinstalling the binary, or to add this check to profiles from 0.6.0 and earlier.
 
 If Node stops with `Cannot find module '…/.npm-reflink/hook.cjs'`, run `unset NODE_OPTIONS` in that shell. [Install](install.md#node-stops-with-cannot-find-module) has the full fix, and the steps to [uninstall](install.md#uninstall).
 
@@ -42,27 +48,24 @@ In an IDE, set `NODE_OPTIONS` to `--require "<path>"` in its environment setting
 
 | Command | What it does |
 | --- | --- |
-| `npm-reflink status` | Shows Package Store usage, the last [repair](#damaged-packages-in-the-store), and whether the hook is active in this shell. |
-| `npm-reflink verify [--repair] [--json]` | Checks every Store Entry against its Entry Record, reports damaged, unverified, and unrecorded entries, and optionally repairs damage from npm's cache. See [Verify the Package Store](#verify-the-package-store). |
-| `npm-reflink doctor` | Checks the binary and hook versions, `NODE_OPTIONS`, the store, clone support, and npm. Prints a fix for each problem. |
-| `npm-reflink doctor --json` | Prints the same report as JSON. |
-| `npm-reflink doctor --benchmark [--runs N]` | Times `npm ci` on this project with and without npm-reflink. See [Benchmark your project](#benchmark-your-project). |
-| `npm-reflink doctor --parity` | Runs `npm ci` on this project with and without npm-reflink and compares the results. See [Compare npm-reflink with npm on your project](#compare-npm-reflink-with-npm-on-your-project). |
-| `npm-reflink gc [--older-than 30d] [--dry-run]` | Deletes Store Entries no install used within `--older-than`. See [How `gc` measures last use](#how-gc-measures-last-use). |
-| `npm-reflink plan --all-reasons -- <npm command>` | Lists every reason a project falls back to npm. See [Find out why an install falls back](#find-out-why-an-install-falls-back). |
-| `npm-reflink hook path` | Updates `~/.npm-reflink/hook.cjs` and the hook module it loads, and prints the path of `hook.cjs`. |
-| `npm-reflink --version` | Prints the version. |
+| `npm-reflink status` | Show disk use, hook status and the most recent repair. |
+| `npm-reflink verify [--repair] [--json]` | Check all stored packages offline and optionally repair damage. |
+| `npm-reflink doctor [--json]` | Check versions, hook settings, store, clone support and npm. Suggest fixes. |
+| `npm-reflink doctor --benchmark [--runs N]` | Time installs with and without the hook. |
+| `npm-reflink doctor --parity` | Compare install results with plain npm. |
+| `npm-reflink gc [--older-than 30d] [--dry-run]` | Remove unused entries or preview the selection. |
+| `npm-reflink plan --all-reasons -- <npm command>` | List reasons npm might take over. |
+| `npm-reflink hook path` | Write the loader and hook module and print the loader path. |
+| `npm-reflink --version` | Show the installed version. |
 
 ### Compare npm-reflink with npm on your project
 
-Run `npm-reflink doctor --parity` in a project with a `package.json` and a `package-lock.json` (version 2 or later).
+Run `npm-reflink doctor --parity` from a project with `package.json` and a version 2 or newer `package-lock.json`. Check whether the report says the Fast-Path ran. A fallback may mean both runs used npm.
 
-- It copies what npm reads into `.npm-reflink-parity-<pid>` inside the project: those files, `.npmrc`, and the workspace and `file:` packages in the lockfile, with what their symlinks point to inside the project. Your own files and `node_modules` stay as they are.
-- It runs `npm ci --ignore-scripts --no-audit --no-fund` there with plain npm, then on a fresh copy with npm-reflink. Both use this machine's npm cache and Package Store, as any install does.
-- It compares every path, file contents, modes, symlinks, `.bin` links, both lockfiles (`package-lock.json` and `node_modules/.package-lock.json`) and the exit code. It doesn't compare npm's output.
-- If something differs, it runs plain npm again and ignores the differences npm also has with itself.
-- It says whether the Fast-Path Install ran. If npm-reflink fell back to npm, the result says less about npm-reflink.
-- It deletes the scratch folder at the end, on failure and on Ctrl-C. Only a forced kill (`kill -9`) leaves it behind.
+1. The command creates `.npm-reflink-parity-<pid>` in your project. It copies both files, `.npmrc`, workspace and `file:` packages from the lockfile, and their in-project symlink targets.
+2. It runs `npm ci --ignore-scripts --no-audit --no-fund` with plain npm, then with the hook on a fresh copy. It uses your usual caches and store.
+3. It compares exit codes, paths, contents, modes, symlinks, `.bin` links and both lockfiles. It ignores console output. If results differ, a second plain npm run filters out differences npm produces on its own.
+4. It removes the copy even on failure or Ctrl-C. A forced kill can leave it behind. Your files and `node_modules` stay in place.
 
 Install scripts don't run, so what they write isn't compared. npm 10 still runs the `prepare` script of a Git dependency, as `npm ci --ignore-scripts` always does there.
 
@@ -85,71 +88,66 @@ A report can contain private package names, paths and registry URLs. Read it bef
 
 ### Benchmark your project
 
-Run `npm-reflink doctor --benchmark` in a project with a `package.json` and a `package-lock.json` (version 2 or later).
+Run `npm-reflink doctor --benchmark` in a project with `package.json` and a version 2 or newer lockfile. Workspaces and `file:` or `link:` dependencies would produce a different tree in the copy, so the command refuses them.
 
-- It copies those files and `.npmrc` into `.npm-reflink-benchmark-<pid>` inside the project.
-- It installs once with and once without npm-reflink to warm npm's cache and the Package Store.
-- It then runs `npm ci --ignore-scripts --no-audit --no-fund` `--runs` times each way, in alternating order. The default is 3, the maximum 50.
-- It reports the median of each, and whether npm-reflink took the Fast-Path Install.
-- It deletes the scratch folder at the end, on failure and on Ctrl-C. Your own `node_modules` stays as it is.
+The benchmark copies both files and `.npmrc` to `.npm-reflink-benchmark-<pid>`. It warms the caches with one install each way, then alternates plain npm and npm-reflink. Both run `npm ci --ignore-scripts --no-audit --no-fund`.
 
-It refuses projects with workspaces or `file:` and `link:` dependencies, because the copy would install a different tree.
+The report shows median times and whether the Fast-Path ran. Use `--runs N` to change the number of timed runs per method (default 3, maximum 50). Cleanup also runs on failure and Ctrl-C. Your `node_modules` stays in place.
 
 ### How `gc` measures last use
 
-- An install marks a Store Entry as used by setting its mtime. It skips that write if the mtime is less than 10 minutes old.
-- So `gc --older-than D` keeps 10 extra minutes of grace. It deletes an entry only when its last recorded use is more than `D` plus 10 minutes ago.
-- `--older-than` takes a number and a unit: `s`, `m`, `h`, `d`, or `w`. `--older-than 0s` skips the grace period.
-- If an install is using the store, `gc` deletes nothing and reports that the store is busy.
+Preview the default 30-day cleanup with `npm-reflink gc --dry-run`. If an install is active, `gc` reports a busy store and deletes nothing.
+
+Use `--older-than` with a number and unit (`s`, `m`, `h`, `d` or `w`). Installs update an entry's modification time at most once every ten minutes. To allow for that gap, `gc` adds ten minutes to the cutoff. Only `--older-than 0s` skips this grace period.
 
 ### Delete the store
 
-On Linux the packages in the store are read-only folders, so make them writable first:
+[Disable the hook and close old shells](install.md#uninstall) first. For the default location, make the read-only directories writable and remove the store:
 
 ```sh
 chmod -R u+w ~/.npm-reflink && rm -rf ~/.npm-reflink
 ```
 
-After an install, npm-reflink [checks the store](#damaged-packages-in-the-store) in the background. The check stops when it sees that the store is being deleted. If it writes a file at the moment `rm` empties that folder, `rm` ends with `Directory not empty`. Run the command again: the check has stopped by then. In a script that deletes the store right after an install, retry the deletion.
+If `rm` reports `Directory not empty`, retry. A background check can write one last file before it detects the deletion. Allow for a retry in scripts too.
 
 ## Damaged packages in the store
 
-npm-reflink checks the packages an install took from the Package Store in the background, once no install has used the store for 5 seconds. If a file is missing, extra, truncated or edited, it throws that copy away and builds the package again from npm's cache, or the next install downloads it. The next install says so, as npm does for a corrupted tarball in its own cache:
+**Run `npm ci` in each project named in the warning.** Repairing the store leaves existing installs untouched. Hardlinks can spread the same damage across projects.
 
 ```text
 npm warn npm-reflink discarded a damaged Package Store copy of left-pad@1.3.0: `index.js` changed size. The last install in /home/me/app used it, so run `npm ci` there
 ```
 
-- Run `npm ci` in the project the warning names. Its `node_modules` has the damaged file.
-- Instead of more than three warnings you get one. It names up to three packages, how many more there were, and every project to run `npm ci` in.
-- Where packages are hardlinked, every `node_modules` installed from that copy shares the damaged file. If one package misbehaves in several projects, run `npm ci` in each.
-- `npm-reflink status` shows how many packages were repaired, and the last one. `~/.npm-reflink/v2/repairs` lists them all, one JSON object per line.
-- Run `npm-reflink verify` to check every Store Entry on demand.
+For more than three warnings, npm-reflink lists three packages, the remaining count and every affected project it recorded. Run `npm-reflink status` for the repair count and latest repair. The full log is `~/.npm-reflink/v2/repairs`, one JSON object per line.
 
-Until the check has run, installs can use a damaged copy:
+### When damage can reach a project
 
-- Several installs in a row can all get the damaged file, because the check waits until they are done.
-- A container or CI job that ends within 5 seconds of its install isn't checked. If it keeps the store, a later install's check makes up for it.
+The [background check](how-it-works.md#checking-store-entries) starts after five seconds without an install. It checks the packages just used, discards damaged copies and rebuilds from npm's cache. If the tarball is missing, the next install downloads it.
 
-If you copy the store, keep the modification times (`cp -a`, not `cp -r` or `zip -X`) or copy npm's cache too. Otherwise npm-reflink can't tell whether the packages are intact. It downloads them again, and the warning says that a file has a new modification time. Saved builds aren't in npm's cache. A build that no check has seen yet is dropped after such a copy, together with the other saved builds, and the packages' install scripts run again.
+Several installs can use a damaged copy before the check starts. Short CI jobs can exit before it runs. If the store persists, a later check picks up the work.
 
-[Checking Store Entries](how-it-works.md#checking-store-entries) says what the check doesn't cover.
+When copying the store, preserve modification times with `cp -a` or copy npm's cache too. Without either, npm-reflink warns about changed timestamps and downloads packages again. npm's cache has no saved builds. Losing timestamps before a build's first check can discard all saved builds and force scripts to run again.
 
 ### Verify the Package Store
 
-`npm-reflink verify` checks every Store Entry against its Entry Record. It pauses while an install uses the store, and an install that starts meanwhile doesn't wait for it. It never accesses the network.
+Run `npm-reflink verify` to read every entry offline. It yields to installs and reports waits longer than two seconds. Use `--json` for the full machine-readable report. Text output shows at most ten undamaged entries.
 
-- For entries whose record has content hashes, it hashes every file and checks paths, types, sizes, and symlink targets without trusting modification times.
-- For unpacked entries without content hashes, it unpacks the tarball from npm's cache and compares contents. If npm's cache doesn't have the tarball and metadata still matches, the entry is reported as `unverified` rather than `verified` or `damaged`. Once the background check has written the store to the disk, about a minute after an install, `verify` also saves the content hashes, so later runs don't unpack again.
-- An entry with no Entry Record, or with an `Adopted` one, is compared with the tarball in npm's cache too. Without the tarball, an entry with no record is reported as `no-record`.
-- `Adopted` records were created as found without a tarball to compare against, so they prove less than `Ingested` or `Built` records. `verify` counts and labels those it can't compare with a tarball separately.
-- A changed file mode alone is not damage. `verify --repair` restores the mode while keeping any added execute bit.
-- Add `--repair` to set damaged entries aside, rebuild them from npm's cache when the tarball is available, log repairs to `v2/repairs`, and drop every saved build because a build made from damaged files has a sound record of its own.
-- A repair locks the store for one package at a time. `verify` waits as long as an install uses the store, and says so after two seconds.
-- Add `--json` for machine-readable output. The text output lists at most 10 entries without damage.
-- A repair needs every saved build to be moved away, because one could be made from the damaged entry. If a build can't be moved, for example because it belongs to root after a `sudo npm ci`, the damage stays reported and `verify` names the folder.
-- `verify` exits non-zero if damage is left or a file can't be read. After a complete repair it exits with 0.
-- Existing `node_modules` directories holding hardlinks to a damaged entry still contain the damaged files after repair and need a reinstall, for example `npm ci`.
+| Evidence | What `verify` checks |
+| --- | --- |
+| Content hashes | Hash every file regardless of timestamps. Compare paths, types, sizes and symlink targets. |
+| Record without hashes | Compare against npm's cached tarball. If it's missing and metadata matches, report `unverified`. |
+| No record | Compare against the tarball or report `no-record`. |
+| `Adopted` record | Compare against the tarball if available. Count unconfirmed entries separately because the original record only describes what was on disk. |
+
+After the background sync (about a minute after installation), `verify` can save hashes to avoid unpacking the same tarball next time.
+
+### Repair the store
+
+Run `npm-reflink verify --repair`. It locks one package at a time, sets damaged entries aside, rebuilds from available cached tarballs and logs repairs. A mode change alone doesn't count as damage. Repair restores permissions and preserves added execute bits.
+
+Repair also removes **all saved builds**. A build can pass its own checks even if it used a damaged dependency. If permissions prevent removal, the report names the directory and keeps the damage open.
+
+The command exits with zero after a complete repair. Unreadable files or unresolved damage give a nonzero exit. Reinstall affected projects afterwards.
 
 ## Find out why an install falls back
 

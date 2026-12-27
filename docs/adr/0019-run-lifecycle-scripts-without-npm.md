@@ -1,6 +1,6 @@
 # Run lifecycle scripts without npm's modules
 
-After a Fast-Path Install, npm was loaded only to run lifecycle scripts: `npm.load()`, `@npmcli/run-script` and what they pull in. That is a fixed cost in every install with a script to run, however short the script.
+Even a short lifecycle script used to load `npm.load()`, `@npmcli/run-script` and their dependencies after a Fast-Path Install. Running scripts directly avoids that fixed startup cost.
 
 ## Decision
 

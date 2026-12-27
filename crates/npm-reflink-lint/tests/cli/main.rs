@@ -130,3 +130,21 @@ fn strip_runs_node_check_on_javascript_when_available() {
         .collect();
     assert_eq!(leftovers.len(), 1, "{leftovers:?}");
 }
+
+#[test]
+fn docs_gate_checks_nested_guides_and_keeps_advice_optional() {
+    let ws = Workspace::new();
+    ws.write("README.md", "Run the installer.");
+    ws.write("GLOSSARY.md", "A shared directory.");
+    ws.write("docs/nested/setup.md", "# Setup\n\n  Utilize this.");
+    ws.write("benchmarks/archive.md", "Powerful!");
+    let (code, out, err) = ws.run(&ws.root.join("docs"), &["docs"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("docs/nested/setup.md:3:3 [D001]"), "{err}");
+    assert!(out.contains("Markdown files: 3, errors: 1"), "{out}");
+
+    ws.write("docs/nested/setup.md", "Perform an installation.");
+    let (code, _, err) = ws.run(&ws.root, &["docs", "--advice", "docs"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("[W007]"), "{err}");
+}
