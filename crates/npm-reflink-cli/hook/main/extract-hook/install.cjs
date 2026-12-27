@@ -222,14 +222,14 @@ function detachSharedFiles(fs, path, dir, npmUmask) {
   const mask = typeof npmUmask === 'number' ? npmUmask & 0o777 : 0o022;
   let detached = 0;
   let attempt = 0;
-  const walk = (current) => {
+  const walk = (current, isRoot) => {
     for (const dirent of fs.readdirSync(current, { withFileTypes: true })) {
-      if (dirent.name === 'node_modules') {
+      if (isRoot && dirent.name === 'node_modules') {
         continue;
       }
       const full = path.join(current, dirent.name);
       if (dirent.isDirectory()) {
-        walk(full);
+        walk(full, false);
         continue;
       }
       if (!dirent.isFile()) {
@@ -262,6 +262,6 @@ function detachSharedFiles(fs, path, dir, npmUmask) {
       detached += 1;
     }
   };
-  walk(dir);
+  walk(dir, true);
   return detached;
 }
