@@ -337,37 +337,6 @@ pub(crate) fn registry_access(
     RegistryAccess::new(&command, config, &cli, effective, env)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the inputs evaluate_dir_skipping reads the command, config and manifests from"
-)]
-pub(crate) fn written_workspaces(
-    cwd: &Path,
-    explicit_command: Option<&str>,
-    raw_npm_argv: &[String],
-    platform: Platform,
-    env: &BTreeMap<String, String>,
-    home: Option<&Path>,
-    runtime: Option<&NpmRuntime>,
-    owned: &BTreeSet<String>,
-) -> Option<Vec<String>> {
-    let runtime = runtime?;
-    let (command, args) = command_and_args(
-        &mut FirstReason,
-        explicit_command,
-        raw_npm_argv,
-        Some(runtime),
-    )
-    .ok()?;
-    let command = InstallCommand::parse(&command)?;
-    let config = NpmConfig::load(cwd, env, home, runtime, platform);
-    if !flags_and_config_supported(command, &args, &config) {
-        return None;
-    }
-    let manifests = ProjectManifests::load_from_dir_skipping(cwd, owned).ok()?;
-    Some(manifests.workspaces.keys().cloned().collect())
-}
-
 fn command_and_args<S: ReasonSink>(
     sink: &mut S,
     explicit_command: Option<&str>,
@@ -447,6 +416,12 @@ pub(crate) fn evaluate_lockfile_raw(
 
 mod load;
 use load::*;
+
+mod recovery;
+pub(crate) use recovery::written_workspaces;
+
+#[cfg(test)]
+mod recovery_tests;
 
 mod resolve_here;
 pub(crate) use resolve_here::{ProjectInputs, could_resolve_here, evaluate_resolving_here};

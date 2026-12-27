@@ -212,7 +212,7 @@ fn read_cli_flags_nopt<S: ReasonSink>(
                     state.positionals.push(token.text);
                 }
             }
-            nopt::Item::Option { origin, value } => {
+            nopt::Item::Option { origin, value, .. } => {
                 if last_origin == Some(origin) {
                     continue;
                 }

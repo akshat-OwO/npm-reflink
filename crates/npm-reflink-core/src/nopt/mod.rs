@@ -137,8 +137,15 @@ pub(crate) struct Token {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Item {
-    Option { origin: usize, value: Option<Token> },
-    EndOfOptions { origin: usize },
+    Option {
+        origin: usize,
+        key: String,
+        negated: Option<bool>,
+        value: Option<Token>,
+    },
+    EndOfOptions {
+        origin: usize,
+    },
     Positional(Token),
 }
 
@@ -256,7 +263,12 @@ impl Scanner {
             })
         };
         let value = if take { self.queue.pop_front() } else { None };
-        Item::Option { origin, value }
+        Item::Option {
+            origin,
+            key: name.to_owned(),
+            negated: no,
+            value,
+        }
     }
 }
 

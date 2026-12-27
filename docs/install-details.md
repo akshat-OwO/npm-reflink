@@ -187,7 +187,7 @@ Some versions count even uninstalled packages as changes on repeated installs:
 
 A full disk before completion restores the old tree and lets npm report the error. Ctrl-C during downloads leaves the tree untouched. During dependency scripts it rolls back the new tree.
 
-A crash can leave staging directories, old packages or locks. A mixed tree has no trusted Hidden Lockfile. The next supported write cleans up before installation. Dry runs and unsupported configurations leave recovery pending.
+A crash can leave staging directories, old packages or locks. A mixed tree has no trusted Hidden Lockfile. The next install that writes the whole tree cleans up before installation, including `npm install <package>`. Dry runs, global installs, workspace-filtered installs and unreadable configurations leave recovery pending.
 
 `npm install` first restores user dot entries such as `.cache`. If a new one already exists, the old one stays in `node_modules.npm-reflink-kept-*` until `npm ci`.
 
