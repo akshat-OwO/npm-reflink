@@ -184,6 +184,25 @@ fn a_package_only_an_optional_peer_wants_stays_until_a_lockfile_exists() {
 }
 
 #[test]
+fn a_package_that_lost_every_dependent_is_left_to_an_npm_that_skips_it() {
+    let mut cache = NpmCache::holding(&json!({
+        "app": { "1.0.0": { "dependencies": { "plugin": "1.0.0", "user": "1.0.0" } } },
+        "plugin": { "1.0.0": { "peerDependencies": { "lib": "*" } }, "2.0.0": {} },
+        "user": { "1.0.0": { "dependencies": { "lib": "1.0.0" } }, "2.0.0": {} },
+        "lib": { "1.0.0": {}, "2.0.0": {} },
+    }));
+    let root = json!({ "dependencies": { "app": "*", "plugin": "2.0.0", "user": "2.0.0" } });
+    let written: Value = serde_json::from_str(&cache.resolve(&root, None).unwrap()).unwrap();
+    let lost = entry_at(&written, "node_modules/lib").unwrap();
+    assert_eq!(lost["extraneous"], true, "{written}");
+
+    cache.downloads_without_dependents = false;
+    let left = cache.resolve(&root, None);
+    let why = left.map_err(|why| why.to_string()).unwrap_err();
+    assert!(why.contains("no dependents left"), "{why}");
+}
+
+#[test]
 fn a_peer_npm_puts_into_a_removed_package_is_placed_again() {
     let cache = NpmCache::holding(&json!({
         "app": {

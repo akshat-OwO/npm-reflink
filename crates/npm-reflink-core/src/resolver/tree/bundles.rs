@@ -30,7 +30,7 @@ impl Tree {
             return None;
         }
         let bundled = self.installed().flat_map(|id| self.bundled_children(id));
-        bundled.into_iter().find(|&id| {
+        bundled.flat_map(|id| self.subtree(id)).find(|&id| {
             let package = self.nodes[id].package.as_ref();
             package.is_some_and(|package| !package.is_in_bundle)
         })

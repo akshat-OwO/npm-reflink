@@ -123,7 +123,8 @@ Everything else goes to Arborist, before anything in the project changes:
 
 - npm older than 11.11.0, which leaves `libc` out of the lockfile, and majors npm-reflink doesn't support.
 - A project with `overrides`, `workspaces`, `packageExtensions`, `patchedDependencies`, `npm-shrinkwrap.json` or `yarn.lock`, or one that has `node_modules` but no `package-lock.json`.
-- A project with `bundleDependencies` of its own, or a nested package that a new version of its parent bundles.
+- A project with `bundleDependencies` of its own, a nested package that a new version of its parent bundles, or a bundled package whose own dependency is missing from the bundle and would go below it.
+- On npm 12, a tree without a lockfile in which a package lost every dependent while npm resolved it. With `allow-remote` at its default, npm refuses that package's tarball and installs the rest.
 - A peer conflict that makes npm stop with `ERESOLVE`. npm reports it.
 - A project npm itself would never finish resolving, because its peers make npm repeat the same steps forever. The resolver stops when its whole state is one it was in before.
 - A dependency that isn't a registry range, version or tag, or an `npm:` alias of one: `file:`, `git:`, a URL.

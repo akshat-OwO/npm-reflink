@@ -87,5 +87,30 @@ fn a_nested_package_that_a_new_version_bundles_is_left_to_npm() {
 
     let left = cache.resolve(&root("2.0.0"), Some(&lockfile));
     let why = left.map_err(|why| why.to_string()).unwrap_err();
-    assert!(why.contains("whose new version bundles it"), "{why}");
+    assert!(why.contains("npm fills from the tarball"), "{why}");
+}
+
+#[test]
+fn a_package_missing_inside_a_bundle_is_left_to_npm() {
+    let cache = NpmCache::holding(&json!({
+        "bundler": { "1.0.0": {
+            "dependencies": { "lib": "1.0.0", "part": "1.0.0" },
+            "bundleDependencies": ["lib", "part"],
+        } },
+        "lib": { "1.0.0": { "dependencies": { "part": "2.0.0" } } },
+        "part": { "1.0.0": {}, "2.0.0": {} },
+        "other": { "1.0.0": {} },
+    }));
+    let root = json!({ "dependencies": { "bundler": "*" } });
+    let mut lockfile: Value = serde_json::from_str(&cache.resolve(&root, None).unwrap()).unwrap();
+    lockfile["packages"][BUNDLED] = json!({
+        "version": "1.0.0",
+        "inBundle": true,
+        "dependencies": { "part": "2.0.0" },
+    });
+
+    let added = json!({ "dependencies": { "bundler": "*", "other": "*" } });
+    let left = cache.resolve(&added, Some(&lockfile.to_string()));
+    let why = left.map_err(|why| why.to_string()).unwrap_err();
+    assert!(why.contains("npm fills from the tarball"), "{why}");
 }

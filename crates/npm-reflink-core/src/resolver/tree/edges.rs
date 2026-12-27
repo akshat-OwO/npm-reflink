@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, rc::Rc};
 
-use super::{NodeId, Tree};
+use super::{NodeId, ROOT, Tree};
 use crate::resolver::dependencies::{Dependency, EdgeKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,6 +90,11 @@ impl Tree {
 
     pub(in crate::resolver) fn edges_into(&self, to: NodeId) -> impl Iterator<Item = Edge<'_>> {
         self.nodes[to].edges_in.iter().map(|&id| self.edge_at(id))
+    }
+
+    pub(in crate::resolver) fn without_dependents(&self) -> Option<NodeId> {
+        self.installed()
+            .find(|&id| id != ROOT && self.nodes[id].edges_in.is_empty())
     }
 
     pub(in crate::resolver) fn edges_into_as_linked(&self, to: NodeId) -> Vec<Edge<'_>> {

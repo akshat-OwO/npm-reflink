@@ -57,6 +57,7 @@ const FRESH: Response<'static> = Response {
 struct NpmCache {
     root: TempDir,
     peers: PeerRules,
+    downloads_without_dependents: bool,
 }
 
 impl NpmCache {
@@ -67,6 +68,7 @@ impl NpmCache {
                 are_edges: true,
                 are_strict: false,
             },
+            downloads_without_dependents: true,
         };
         for (name, versions) in packages.as_object().unwrap() {
             cache.store(name, versions, &FRESH);
@@ -144,6 +146,7 @@ impl NpmCache {
                 peers: self.peers,
                 lockfile,
                 format: &JsonFormat::default(),
+                downloads_without_dependents: self.downloads_without_dependents,
             },
             &Caches {
                 store_root: &self.root.path().join("store"),

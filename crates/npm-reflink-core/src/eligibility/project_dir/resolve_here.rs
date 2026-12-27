@@ -174,6 +174,10 @@ pub(crate) fn evaluate_resolving_here(
             peers,
             lockfile: existing_lockfile,
             format: &manifests.root_format,
+            downloads_without_dependents: matches!(
+                effective.allow_remote_mode(),
+                AllowSourceMode::All
+            ),
         },
         &Caches {
             store_root: &store_root,

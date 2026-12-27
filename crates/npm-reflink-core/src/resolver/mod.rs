@@ -75,6 +75,7 @@ pub(crate) struct Project<'a> {
     pub(crate) peers: PeerRules,
     pub(crate) lockfile: Option<&'a str>,
     pub(crate) format: &'a JsonFormat,
+    pub(crate) downloads_without_dependents: bool,
 }
 
 pub(crate) struct Resolved {
@@ -131,7 +132,16 @@ pub(crate) fn resolve_lockfile(
     if let Some(id) = tree.unmarked_in_bundle() {
         return Err(LeftToArborist::Package {
             name: tree.node(id).location.clone(),
-            what: "a parent whose new version bundles it",
+            what: "a place in a bundle that npm fills from the tarball",
+        });
+    }
+    if project.lockfile.is_none()
+        && !project.downloads_without_dependents
+        && let Some(id) = tree.without_dependents()
+    {
+        return Err(LeftToArborist::Package {
+            name: tree.node(id).location.clone(),
+            what: "no dependents left, so npm refuses its tarball",
         });
     }
     saved::write(&tree, project, explanations.of_overridden_peers)
