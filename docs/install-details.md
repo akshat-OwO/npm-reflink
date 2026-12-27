@@ -85,7 +85,7 @@ The Fast-Path may already have downloaded that package before seeing the bundle.
 
 A dependency back to the bundler can make npm download other bundled packages again. npm takes over if one declares a missing bundle. Before 11.6.2 it also takes over when resolving an installed bundle whose version a package in this situation rejects. Moving or downloading packages can change bundle membership again.
 
-A tarball can contain a package that npm installs separately. If the dependency graph puts that copy outside the bundle, the hook asks npm for its exact registry version. It checks the Package Store and npm cache before downloading the tarball. The Fast-Path replaces the shipped files in the staging directory before publishing `node_modules`. Arborist reads the original manifests from the parent’s Store Entry for the lockfile and audit.
+A tarball can contain a package that npm installs separately. For a copy outside the bundle, the In-Process Resolver can reuse a fresh registry manifest and a matching Store Entry. Otherwise the hook asks npm for the exact registry version. It checks the Package Store and npm cache before downloading the tarball. The Fast-Path replaces the shipped files in the staging directory before publishing `node_modules`. Arborist reads the original manifests from the parent’s Store Entry for the lockfile and audit.
 
 If a tarball replaces a skipped package with another version, the hook removes the skipped entry and its exclusive dependencies before Arborist saves. If npm would remove an installed package, npm handles the install.
 

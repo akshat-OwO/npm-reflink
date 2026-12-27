@@ -426,6 +426,7 @@ function shadowedBundle(seed) {
     files: { 'package.json': { name: 'project', version, dependencies: { outer: version } } },
     steps: [
       { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--no-audit'] },
       { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--offline'] },
     ],
   };

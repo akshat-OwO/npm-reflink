@@ -37,6 +37,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     config: &NpmConfig,
     manifests: &ProjectManifests<'_>,
     argv: &[&str],
+    cached: impl Fn(&str) -> Option<Integrity>,
 ) -> Result<BundlePlan, FastPathError> {
     if plan.is_linked() {
         return Ok(BundlePlan::Ready);
@@ -113,6 +114,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
                 .resolved_lockfile
                 .as_ref()
                 .and_then(|r| r.bundle_integrities.get(spec))
+                .map(|sri| Integrity::parse(sri))
+                .transpose()?
+                .or_else(|| plan.is_resolved_here().then(|| cached(spec)).flatten())
             else {
                 needed.insert(spec.clone());
                 continue;
@@ -126,7 +130,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             }
             plan.unpack_skips
                 .registry_copies
-                .insert(node.path.clone(), Integrity::parse(integrity)?);
+                .insert(node.path.clone(), integrity);
         }
         if !needed.is_empty() {
             return Ok(BundlePlan::Fetch(needed.into_iter().collect()));

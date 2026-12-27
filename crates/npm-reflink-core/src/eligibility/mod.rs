@@ -79,8 +79,9 @@ pub use project_dir::{
     evaluate_dir_all_reasons, evaluate_dir_with_context, evaluate_dir_with_integrity_dirs,
 };
 pub(crate) use project_dir::{
-    ProjectInputs, could_resolve_here, evaluate_dir_collect, evaluate_dir_skipping,
-    evaluate_lockfile_raw, evaluate_resolving_here, registry_access, written_workspaces,
+    ProjectInputs, cached_bundle_integrity, could_resolve_here, evaluate_dir_collect,
+    evaluate_dir_skipping, evaluate_lockfile_raw, evaluate_resolving_here, registry_access,
+    written_workspaces,
 };
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};

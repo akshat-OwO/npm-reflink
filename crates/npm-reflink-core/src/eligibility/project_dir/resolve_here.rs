@@ -289,6 +289,34 @@ fn check_project_files(cwd: &Path, existing_lockfile: Option<&str>) -> Result<()
     Ok(())
 }
 
+pub(crate) fn cached_bundle_integrity(
+    spec: &str,
+    config: &NpmConfig,
+    argv: &[&str],
+    store_root: &Path,
+    cacache_dir: &Path,
+) -> Option<crate::store::Integrity> {
+    let effective = modeled_config(config, &mut CliArgv::plain(argv)).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    crate::resolver::cached_bundle_integrity(
+        spec,
+        &Caches {
+            store_root,
+            cacache_dir,
+            now_ms: u64::try_from(now.as_millis()).ok()?,
+            packument_url: &|name| packument_url(name, &effective).ok(),
+        },
+        &mut ConfiguredRegistry {
+            effective: &effective,
+            engines: EngineEvaluator::new(config),
+        },
+        PeerRules {
+            are_edges: !effective.legacy_peer_deps,
+            are_strict: config.strict_peer_deps()?,
+        },
+    )
+}
+
 fn modeled_config(
     config: &NpmConfig,
     cli: &mut CliArgv<'_>,

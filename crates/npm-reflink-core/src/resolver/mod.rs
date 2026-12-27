@@ -93,6 +93,33 @@ pub(crate) struct Caches<'a> {
     pub(crate) packument_url: &'a (dyn Fn(&str) -> Option<String> + Sync),
 }
 
+pub(crate) fn cached_bundle_integrity(
+    spec: &str,
+    caches: &Caches<'_>,
+    rules: &mut dyn RegistryRules,
+    peers: PeerRules,
+) -> Option<crate::store::Integrity> {
+    let (name, version) = spec.rsplit_once('@')?;
+    if !package::is_plain_name(name) {
+        return None;
+    }
+    let wanted = wanted::Wanted::parse(version)?;
+    if !matches!(wanted, wanted::Wanted::Version(_)) {
+        return None;
+    }
+    let ahead = ReadAhead::new(caches, peers, BTreeSet::new());
+    let package = CachedRegistry::new(&ahead, &mut || {}, rules, peers)
+        .package(&dependencies::Dependency {
+            name: name.into(),
+            package: name.into(),
+            spec: version.into(),
+            wanted,
+            kind: dependencies::EdgeKind::Prod,
+        })
+        .ok()?;
+    crate::store::Integrity::parse(package.integrity.as_deref()?).ok()
+}
+
 pub(crate) fn resolve_lockfile(
     project: Project<'_>,
     caches: &Caches<'_>,

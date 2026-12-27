@@ -88,6 +88,16 @@ pub(super) fn resolve_scripts(
         &ctx.config,
         &ctx.manifests,
         &argv_refs,
+        |spec| {
+            let integrity = crate::eligibility::cached_bundle_integrity(
+                spec,
+                &ctx.config,
+                &argv_refs,
+                store.root(),
+                bridge?.cacache_dir(),
+            )?;
+            store.lookup(&integrity).map(|_| integrity)
+        },
     )? {
         BundlePlan::Fallback(reason) => return Ok(ControlFlow::Break(ctx.emit_fallback(&reason))),
         BundlePlan::Fetch(specs) => {

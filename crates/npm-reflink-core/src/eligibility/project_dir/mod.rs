@@ -424,4 +424,6 @@ pub(crate) use recovery::written_workspaces;
 mod recovery_tests;
 
 mod resolve_here;
-pub(crate) use resolve_here::{ProjectInputs, could_resolve_here, evaluate_resolving_here};
+pub(crate) use resolve_here::{
+    ProjectInputs, cached_bundle_integrity, could_resolve_here, evaluate_resolving_here,
+};

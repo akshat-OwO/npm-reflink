@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadow};
+use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadows};
 use missing::{downloaded_again, missing_from_bundles, uncounted_copies};
 use serde_json::Value;
 
@@ -157,13 +157,19 @@ pub(crate) fn synthesize_omitted_bundles(
             Ok(flags) => flags,
             Err(detail) => return fallback(detail),
         };
-        if let Some(shadow) =
-            pruned_shadow(aug_packages, &planned, &bundlers, plan.legacy_peer_deps)
-        {
+        let shadows = pruned_shadows(aug_packages, &bundlers, plan.legacy_peer_deps);
+        if let Some(shadow) = shadows.iter().copied().find(|loc| planned.contains(loc)) {
             return fallback(format!(
                 "npm would prune `{shadow}`, which the bundled packages of `{}` shadow",
                 first.bundler
             ));
+        }
+        if plan.is_resolved_here()
+            && let Some(entries) = lock_json.get_mut("packages").and_then(Value::as_object_mut)
+        {
+            for shadow in shadows {
+                entries.remove(shadow);
+            }
         }
         if let Some(again) = downloaded_again(aug_packages, &synth, plan.legacy_peer_deps) {
             return fallback(format!(
