@@ -123,7 +123,7 @@ It replaces the package folder `dest` with the Built Store Entry for `key`, keep
 - If writing the `staged` line fails, the request fails before it changes `dest`.
 - `dependencies` lists direct installed dependencies without scripts. Bundled entries use the bundler's `integrity` and their own `bundlePath` inside it. `bins` lists linked targets.
 - `kept: true` means npm retained the folder outside its build list. `keptDependencies` describes retained transitive packages, using their locations as `name`.
-- Before touching `dest`, return `dependency-changed` for a missing retained Store Entry or different paths, symlinks, execute bits or contents. [Matching size and exact mtime](adr/0015-trust-size-and-mtime-of-kept-files.md) count as a content match.
+- Before touching `dest`, return `dependency-changed` for a missing retained Store Entry or different paths, symlinks, modes or contents. [Matching size and exact mtime](adr/0015-trust-size-and-mtime-of-kept-files.md) count as a content match.
 - Restore recorded hardlinks to dependency files. A missing target or different size or execute bit returns `no-link-target` before changing `dest`.
 - `linkedBins` lists the package's own bin targets that npm links, relative to `dest`. If the entry holds one of them without the execute bit, it answers `"reason":"command-not-executable"` before it changes `dest`. `key.package.unlinkedBins` names the targets of the package (`:<target>`) and of its direct dependencies (`<name>:<target>`) that npm leaves without the bit, because another package has the command's name.
 - `key` has a version, 3 since v0.7.1. Builds that v0.7.0 or an earlier release saved have version 2, so no request finds them: those releases didn't compare dependencies before a save, and a build may come from an edited one. The package's scripts run once more after the upgrade, and `gc` removes the old entry by last use.
@@ -148,7 +148,7 @@ With `dependencies`, a matching device and inode identify a hardlink into a dire
 
 Skip the save if:
 
-- A linked file differs from its Store Entry, or a direct or retained dependency differs in paths, sizes, symlink targets or execute bits.
+- A linked file differs from its Store Entry, or a direct or retained dependency differs in paths, sizes, symlink targets or modes.
 - A retained dependency lacks a Store Entry or a dependency file has different contents. Files whose size and exact mtime match the Store Entry skip reading contents.
 - A linked `bins` target lacks execute permission. Only listed bins may lose one carriage return in a Windows shebang, and the remaining bytes must match.
 

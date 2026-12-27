@@ -15,31 +15,34 @@ pub(super) fn check_dependencies_unchanged(
     store: &Store,
     dependencies: &[InstalledDependency],
     kept_dependencies: &[InstalledDependency],
+    umask: Umask,
 ) -> Result<(), String> {
     let logged = OnceLock::new();
     dependencies
         .par_iter()
         .chain(kept_dependencies)
-        .try_for_each(|dependency| check_dependency_unchanged(store, dependency, &logged))
+        .try_for_each(|dependency| check_dependency_unchanged(store, dependency, &logged, umask))
 }
 
 pub(super) fn check_kept_dependencies(
     store: &Store,
     dependencies: &[InstalledDependency],
     kept_dependencies: &[InstalledDependency],
+    umask: Umask,
 ) -> Result<(), String> {
     let logged = OnceLock::new();
     dependencies
         .par_iter()
         .chain(kept_dependencies)
         .filter(|dependency| dependency.kept)
-        .try_for_each(|dependency| check_dependency_unchanged(store, dependency, &logged))
+        .try_for_each(|dependency| check_dependency_unchanged(store, dependency, &logged, umask))
 }
 
 fn check_dependency_unchanged(
     store: &Store,
     dependency: &InstalledDependency,
     logged: &OnceLock<LoggedRecords>,
+    umask: Umask,
 ) -> Result<(), String> {
     let Some(entry) = store.lookup(&dependency.integrity) else {
         return if dependency.kept {
@@ -54,12 +57,12 @@ fn check_dependency_unchanged(
     let published = entry.path().join(&dependency.bundle_path);
     #[cfg(target_os = "macos")]
     if entry.kind() == EntryKind::Writable
-        && bulk::is_surely_unchanged(&published, Path::new(""), dependency)
+        && bulk::is_surely_unchanged(&published, Path::new(""), dependency, umask)
     {
         return Ok(());
     }
     let record = HardlinkRecord::new(store, &entry, logged);
-    check_folder(&published, Path::new(""), dependency, &record)
+    check_folder(&published, Path::new(""), dependency, &record, umask)
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +181,7 @@ fn check_folder(
     rel: &Path,
     dependency: &InstalledDependency,
     record: &HardlinkRecord<'_>,
+    umask: Umask,
 ) -> Result<(), String> {
     let changed = || format!("the files of {} changed", dependency.name);
     let cannot_read = |err: io::Error| {
@@ -231,6 +235,13 @@ fn check_folder(
                     record.verify_file(&path, &meta, &dependency.bundle_path, &changed)?;
                     continue;
                 }
+                if !private_mode_matches(&from_meta, &meta, is_linked_bin, umask) {
+                    return Err(format!(
+                        "`{}` of {} has another mode",
+                        path.display(),
+                        dependency.name
+                    ));
+                }
                 let removed = from_meta.len().checked_sub(meta.len());
                 let unchanged = if removed == Some(0) {
                     same_exact_mtime(&from_meta, &meta)
@@ -251,8 +262,42 @@ fn check_folder(
         .par_iter()
         .filter(|listed| listed.kind == Kind::Folder)
         .try_for_each(|folder| {
-            check_folder(published_root, &rel.join(&folder.name), dependency, record)
+            check_folder(
+                published_root,
+                &rel.join(&folder.name),
+                dependency,
+                record,
+                umask,
+            )
         })
+}
+
+#[cfg(unix)]
+fn private_mode_matches(
+    published: &fs::Metadata,
+    installed: &fs::Metadata,
+    is_linked_bin: bool,
+    umask: Umask,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let actual = installed.permissions().mode() & 0o7777;
+    let expected = if is_linked_bin {
+        umask.exec_mode()
+    } else {
+        umask.file_mode(published.permissions().mode())
+    };
+    actual == expected
+}
+
+#[cfg(not(unix))]
+fn private_mode_matches(
+    _published: &fs::Metadata,
+    _installed: &fs::Metadata,
+    _is_linked_bin: bool,
+    _umask: Umask,
+) -> bool {
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -37,7 +37,7 @@ pub fn ingest_built(
         npm_umask,
     } = *save;
     let umask = materializer.umask().union(npm_umask);
-    let checked = check_dependencies_unchanged(store, dependencies, kept_dependencies)
+    let checked = check_dependencies_unchanged(store, dependencies, kept_dependencies, umask)
         .and_then(|()| find_links(store, src, dependencies))
         .and_then(|links| {
             check_built_folder(src, node_modules, &links, umask)?;

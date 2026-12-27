@@ -33,7 +33,7 @@ fn list_one_by_one(dir: &Path) -> Vec<Entry> {
                 size: i64::try_from(meta.len()).unwrap(),
                 seconds: meta.mtime(),
                 nanos: meta.mtime_nsec(),
-                is_executable: meta.mode() & 0o100 != 0,
+                mode: meta.mode() & 0o7777,
             });
             Entry {
                 name: entry.file_name(),
@@ -91,7 +91,7 @@ fn only_a_folder_on_apfs_with_plain_files_and_folders_is_listed_in_bulk() {
 #[test]
 fn only_a_package_with_the_published_files_is_surely_unchanged() {
     type Edit = fn(&Path);
-    let cases: [(&str, bool, Edit); 11] = [
+    let cases: [(&str, bool, Edit); 12] = [
         ("nothing", true, |_| {}),
         ("file in node_modules", true, |dir| {
             write(&dir.join("node_modules/b/c.js"), "1", 0o644, PUBLISHED_AT);
@@ -104,6 +104,9 @@ fn only_a_package_with_the_published_files_is_surely_unchanged() {
         }),
         ("execute bit", false, |dir| {
             write(&dir.join("lib/deep/a.js"), "1", 0o755, PUBLISHED_AT);
+        }),
+        ("permission bits", false, |dir| {
+            write(&dir.join("lib/deep/a.js"), "1", 0o600, PUBLISHED_AT);
         }),
         ("bin without its execute bit", false, |dir| {
             write(&dir.join("cli.js"), "1", 0o644, PUBLISHED_AT);
@@ -144,7 +147,7 @@ fn only_a_package_with_the_published_files_is_surely_unchanged() {
             linked_bins: BTreeSet::from(["cli.js".into()]),
             kept: true,
         };
-        let found = is_surely_unchanged(&published, Path::new(""), &dependency);
+        let found = is_surely_unchanged(&published, Path::new(""), &dependency, Umask::new(0o022));
         assert_eq!(found, unchanged, "{case}");
     }
 }

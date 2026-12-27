@@ -121,7 +121,8 @@ pub fn extract_built(
     let Some(entry) = find() else {
         return Ok(BuildExtractOutcome::NotRecorded);
     };
-    if check_kept_dependencies(store, dependencies, kept_dependencies).is_err() {
+    let umask = materializer.umask().union(npm_umask);
+    if check_kept_dependencies(store, dependencies, kept_dependencies, umask).is_err() {
         return Ok(BuildExtractOutcome::DependencyChanged);
     }
     let entry = if entry.kind() == EntryKind::ReadOnly {

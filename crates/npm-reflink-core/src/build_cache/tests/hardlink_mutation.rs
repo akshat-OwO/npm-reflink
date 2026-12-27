@@ -198,3 +198,127 @@ fn in_place_mutation_of_hardlinked_dependency_is_rejected_on_save_and_restore() 
         assert!(store.owes_check(), "{case}: mutated entry must be queued");
     }
 }
+
+#[test]
+fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore() {
+    for (case, linked_bin, rel, clean_mode, mutated_mode) in [
+        (
+            "private data file chmod 0600",
+            false,
+            "data.txt",
+            0o644,
+            0o600,
+        ),
+        (
+            "private linked bin chmod 0700",
+            true,
+            "bin/tool",
+            0o755,
+            0o700,
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::new(tmp.path().join("store"));
+        let dep_integrity = Integrity::from_sha512_bytes([0x53; 64]);
+        let dep_entry = store
+            .ingest_with(&dep_integrity, |dst| {
+                fs::create_dir_all(dst.join("bin"))?;
+                fs::write(dst.join("package.json"), r#"{"name":"native"}"#)?;
+                fs::write(dst.join("data.txt"), b"foo")?;
+                fs::write(dst.join("bin/tool"), b"tool")?;
+                Ok(())
+            })
+            .unwrap();
+
+        let proj = tmp.path().join("project");
+        let pkg_dir = proj.join("node_modules/writer");
+        let dep_dir = proj.join("node_modules/native");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("package.json"), r#"{"name":"writer"}"#).unwrap();
+        fs::write(pkg_dir.join("built.txt"), "ok").unwrap();
+        copy_dir(dep_entry.path(), &dep_dir).unwrap();
+        for (file, mode) in [
+            ("package.json", 0o644),
+            ("data.txt", 0o644),
+            ("bin/tool", if linked_bin { 0o755 } else { 0o644 }),
+        ] {
+            fs::set_permissions(dep_dir.join(file), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::set_permissions(dep_dir.join(rel), fs::Permissions::from_mode(clean_mode)).unwrap();
+
+        let key = inputs().prepare().unwrap();
+        let mut linked_bins = BTreeSet::new();
+        if linked_bin {
+            linked_bins.insert(PathBuf::from(rel));
+        }
+        let dep = InstalledDependency {
+            name: "native".to_owned(),
+            dir: dep_dir.clone(),
+            integrity: dep_integrity,
+            bundle_path: PathBuf::new(),
+            linked_bins,
+            kept: true,
+        };
+
+        let saved_clean = ingest_built(
+            &store,
+            &PlainMaterializer,
+            &BuildSave {
+                key: &key,
+                src: &pkg_dir,
+                node_modules: &[],
+                dependencies: std::slice::from_ref(&dep),
+                kept_dependencies: &[],
+                npm_umask: Umask::new(0o022),
+            },
+            &|| {},
+        )
+        .unwrap();
+        assert_eq!(saved_clean, BuildIngestOutcome::Saved, "{case}");
+
+        fs::set_permissions(dep_dir.join(rel), fs::Permissions::from_mode(mutated_mode)).unwrap();
+
+        let saved_mutated = ingest_built(
+            &store,
+            &PlainMaterializer,
+            &BuildSave {
+                key: &key,
+                src: &pkg_dir,
+                node_modules: &[],
+                dependencies: std::slice::from_ref(&dep),
+                kept_dependencies: &[],
+                npm_umask: Umask::new(0o022),
+            },
+            &|| {},
+        )
+        .unwrap();
+        assert!(
+            matches!(saved_mutated, BuildIngestOutcome::Skipped(_)),
+            "{case}: chmod-only private dep change must skip save: {saved_mutated:?}"
+        );
+
+        let restore_dir = proj.join("node_modules/writer-restore");
+        fs::create_dir_all(&restore_dir).unwrap();
+        fs::write(restore_dir.join("package.json"), r#"{"name":"writer"}"#).unwrap();
+        let restored = extract_built(
+            &store,
+            &PlainMaterializer,
+            &BuildRestore {
+                key: &key,
+                dependencies: std::slice::from_ref(&dep),
+                kept_dependencies: &[],
+                linked_bins: &[],
+                dest: &restore_dir,
+                staging: &proj.join("node_modules/.stage-restore"),
+                npm_umask: Umask::new(0o022),
+            },
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            restored,
+            BuildExtractOutcome::DependencyChanged,
+            "{case}: chmod-only private dep change must reject restore"
+        );
+    }
+}

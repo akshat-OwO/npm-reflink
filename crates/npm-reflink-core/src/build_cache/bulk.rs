@@ -16,6 +16,7 @@ pub(super) fn is_surely_unchanged(
     published_root: &Path,
     rel: &Path,
     dependency: &InstalledDependency,
+    umask: Umask,
 ) -> bool {
     let list = |root: &Path| {
         let mut entries = list_folder(&root.join(rel))?;
@@ -37,7 +38,11 @@ pub(super) fn is_surely_unchanged(
                 (Some(published), Some(installed)) => {
                     let is_linked_bin = dependency.linked_bins.contains(&rel.join(&to.name));
                     let expected = FileFacts {
-                        is_executable: is_linked_bin || published.is_executable,
+                        mode: if is_linked_bin {
+                            umask.exec_mode()
+                        } else {
+                            umask.file_mode(published.mode)
+                        },
                         ..published
                     };
                     installed == expected && installed.nanos != 0
@@ -50,7 +55,9 @@ pub(super) fn is_surely_unchanged(
         && installed
             .par_iter()
             .filter(|entry| entry.file.is_none())
-            .all(|folder| is_surely_unchanged(published_root, &rel.join(&folder.name), dependency))
+            .all(|folder| {
+                is_surely_unchanged(published_root, &rel.join(&folder.name), dependency, umask)
+            })
 }
 
 pub(super) fn list_folder(dir: &Path) -> Option<Vec<Entry>> {
