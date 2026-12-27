@@ -32,6 +32,7 @@ function attachOwnFiles(x) {
     try {
       const checked = await ask({ op: 'own-files', step: 'check' }, prefix, opts);
       if (checked.done) {
+        wholeTreePrefixes.add(prefix);
         return checked.trees;
       }
       if (checked.shared > 0) {
@@ -44,6 +45,7 @@ function attachOwnFiles(x) {
         timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS,
       });
       debugLog(`own files: copied ${res.given} files in ${prefix}`);
+      wholeTreePrefixes.add(prefix);
       return checked.trees;
     } catch (err) {
       warnSharedFiles(
@@ -58,6 +60,7 @@ function attachOwnFiles(x) {
       const res = await ask({ op: 'isolate-tree' }, prefix, opts, {
         timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS,
       });
+      wholeTreePrefixes.add(prefix);
       return res.trees || null;
     } catch (err) {
       debugLog(`own files: some may still be shared: ${err && err.message}`);
@@ -114,7 +117,7 @@ function attachOwnFiles(x) {
   };
   x.isolateForScripts = (prefix, dirs, opts) => {
     const root = path.resolve(prefix);
-    if (wholeTreePrefixes.has(root) || given.has(root)) {
+    if (wholeTreePrefixes.has(root)) {
       return Promise.resolve({ scope: 'whole-tree', isolatedDirs: 0, isolatedFiles: 0 });
     }
     const candidates = dirs
@@ -128,7 +131,10 @@ function attachOwnFiles(x) {
     }
     const prev = scriptChains.get(root) || Promise.resolve();
     const run = prev.catch(() => {}).then(async () => {
-      if (wholeTreePrefixes.has(root) || given.has(root)) {
+      if (given.has(root)) {
+        await given.get(root);
+      }
+      if (wholeTreePrefixes.has(root)) {
         return { scope: 'whole-tree', isolatedDirs: 0, isolatedFiles: 0 };
       }
       const remaining = [...new Set(candidates)].filter(

@@ -601,44 +601,64 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { detachScriptTargets } = require(process.argv[1]);
+const { detachScriptTargets, attachOwnFiles } = require(process.argv[1]);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'detach-targets-'));
-try {
-  const store = path.join(scratch, 'store');
-  const cwd = path.join(scratch, 'proj');
-  const writer = path.join(cwd, 'node_modules', 'writer');
-  const dep = path.join(cwd, 'node_modules', 'native');
-  const sibling = path.join(cwd, 'node_modules', 'unrelated');
-  fs.mkdirSync(store, { recursive: true });
-  fs.mkdirSync(writer, { recursive: true });
-  fs.mkdirSync(path.join(dep, 'bin'), { recursive: true });
-  fs.mkdirSync(sibling, { recursive: true });
-  fs.writeFileSync(path.join(store, 'writer.js'), 'w');
-  fs.writeFileSync(path.join(store, 'tool'), 'orig');
-  fs.writeFileSync(path.join(store, 'sib.js'), 's');
-  fs.chmodSync(path.join(store, 'writer.js'), 0o444);
-  fs.chmodSync(path.join(store, 'tool'), 0o444);
-  fs.chmodSync(path.join(store, 'sib.js'), 0o444);
-  fs.writeFileSync(
-    path.join(writer, 'package.json'),
-    JSON.stringify({ name: 'writer', optionalDependencies: { native: '1.0.0' } }),
-  );
-  fs.linkSync(path.join(store, 'writer.js'), path.join(writer, 'index.js'));
-  fs.linkSync(path.join(store, 'tool'), path.join(dep, 'bin', 'tool'));
-  fs.linkSync(path.join(store, 'sib.js'), path.join(sibling, 'index.js'));
+(async () => {
+  try {
+    const store = path.join(scratch, 'store');
+    const cwd = path.join(scratch, 'proj');
+    const writer = path.join(cwd, 'node_modules', 'writer');
+    const dep = path.join(cwd, 'node_modules', 'native');
+    const sibling = path.join(cwd, 'node_modules', 'unrelated');
+    for (const d of [store, writer, path.join(dep, 'bin'), sibling]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    for (const [f, body] of [['writer.js', 'w'], ['tool', 'orig'], ['sib.js', 's']]) {
+      fs.writeFileSync(path.join(store, f), body);
+      fs.chmodSync(path.join(store, f), 0o444);
+    }
+    fs.writeFileSync(
+      path.join(writer, 'package.json'),
+      JSON.stringify({ name: 'writer', optionalDependencies: { native: '1.0.0' } }),
+    );
+    fs.linkSync(path.join(store, 'writer.js'), path.join(writer, 'index.js'));
+    fs.linkSync(path.join(store, 'tool'), path.join(dep, 'bin', 'tool'));
+    fs.linkSync(path.join(store, 'sib.js'), path.join(sibling, 'index.js'));
 
-  const res = detachScriptTargets(fs, path, cwd, [writer], 0o022);
-  assert.equal(res.dirs, 2);
-  assert.equal(res.files, 2);
-  assert.equal(fs.lstatSync(path.join(writer, 'index.js')).nlink, 1);
-  assert.equal(fs.lstatSync(path.join(dep, 'bin', 'tool')).nlink, 1);
-  assert.equal(fs.lstatSync(path.join(sibling, 'index.js')).nlink, 2);
-} finally {
-  for (const f of ['writer.js', 'tool', 'sib.js']) {
-    try { fs.chmodSync(path.join(scratch, 'store', f), 0o644); } catch {}
+    const res = detachScriptTargets(fs, path, cwd, [writer], 0o022);
+    assert.equal(res.dirs, 2);
+    assert.equal(res.files, 2);
+    assert.equal(fs.lstatSync(path.join(writer, 'index.js')).nlink, 1);
+    assert.equal(fs.lstatSync(path.join(dep, 'bin', 'tool')).nlink, 1);
+    assert.equal(fs.lstatSync(path.join(sibling, 'index.js')).nlink, 2);
+
+    process.env.NPM_REFLINK_HARDLINKS = '0';
+    const ops = [];
+    const x = {
+      fs,
+      path,
+      ensureClient: () => ({
+        dead: false,
+        async request(req) {
+          ops.push(req.step ? `${req.op}:${req.step}` : req.op);
+          if (req.op === 'own-files' && req.step === 'check') {
+            return { ok: true, done: false, shared: 1, trees: ['node_modules'] };
+          }
+          return { ok: false, error: 'copy failed' };
+        },
+      }),
+    };
+    attachOwnFiles(x);
+    assert.equal(await x.giveOwnFilesOnce(cwd, {}), null);
+    await assert.rejects(() => x.isolateForScripts(cwd, [writer], {}), /copy failed/);
+    assert.deepEqual(ops, ['own-files:check', 'own-files:give', 'isolate-for-scripts']);
+  } finally {
+    for (const f of ['writer.js', 'tool', 'sib.js']) {
+      try { fs.chmodSync(path.join(scratch, 'store', f), 0o644); } catch {}
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
-  fs.rmSync(scratch, { recursive: true, force: true });
-}
+})().catch((err) => { console.error(err); process.exit(1); });
 "#;
     let out = Command::new("node")
         .args(["-e", SCRIPT])
