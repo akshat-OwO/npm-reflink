@@ -327,6 +327,35 @@ fn dependency_postinstall_editing_direct_dependency_keeps_store_and_siblings_int
             0o444
         );
     }
+
+    #[cfg(target_os = "linux")]
+    if !runner_has_cap_dac_override() {
+        assert!(
+            fs::symlink_metadata(rb_proj.join("node_modules/unrelated/index.js"))
+                .unwrap()
+                .nlink()
+                > 1,
+            "unrelated sibling must remain hardlinked after normal npm rebuild: {rb_stderr}"
+        );
+    }
+
+    let rb_hl0_out = hook_cmd(&rb_proj)
+        .env("NPM_REFLINK_HARDLINKS", "0")
+        .args(["rebuild", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let rb_hl0_stderr = stderr_str(&rb_hl0_out);
+    assert!(
+        rb_hl0_out.status.success(),
+        "NPM_REFLINK_HARDLINKS=0 npm rebuild failed: {rb_hl0_stderr}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(rb_proj.join("node_modules/unrelated/index.js"))
+            .unwrap()
+            .nlink(),
+        1,
+        "NPM_REFLINK_HARDLINKS=0 npm rebuild must isolate the whole tree: {rb_hl0_stderr}"
+    );
 }
 
 #[test]

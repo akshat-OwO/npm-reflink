@@ -10,7 +10,8 @@ use npm_reflink_testing::TempDir;
 
 use crate::{
     fast_path::{
-        ScriptIsolationScope, isolate_before_dependency_scripts_with_scope,
+        ScriptIsolationScope, isolate_before_dependency_scripts,
+        isolate_before_dependency_scripts_with_scope,
         materializer::{PackageMaterializer, SwapHandle},
     },
     store::{Integrity, Store, StoreEntry},
@@ -319,6 +320,49 @@ fn whole_tree_scope_isolates_unrelated_siblings_too() {
         &isolator,
         Umask::new(0),
         ScriptIsolationScope::WholeTree,
+    )
+    .unwrap();
+
+    assert_eq!(iso.scope, ScriptIsolationScope::WholeTree);
+    assert_eq!(iso.isolated_files, 1);
+    assert_eq!(
+        fs::symlink_metadata(sibling.join("tool")).unwrap().nlink(),
+        1
+    );
+    assert_eq!(
+        fs::symlink_metadata(sibling.join("tool"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+}
+
+#[test]
+fn hardlinks_disabled_isolates_whole_tree_on_existing_hardlinked_install() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("project");
+    let nm = cwd.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    let store = Store::new(tmp.path().join("store"));
+
+    let witness = tmp.path().join("store-tool");
+    write_ro(&witness, "orig", 0o444);
+    let sibling = nm.join("undeclared-sibling");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::hard_link(&witness, sibling.join("tool")).unwrap();
+    fs::write(nm.join(".package-lock.json"), "{}").unwrap();
+
+    let mut isolator = TestIsolator::new(BTreeSet::new());
+    isolator.hardlinks_enabled = false;
+    let iso = isolate_before_dependency_scripts(
+        &cwd,
+        &[nm.join("writer")],
+        &BTreeMap::new(),
+        &store,
+        &isolator,
+        Umask::new(0),
     )
     .unwrap();
 

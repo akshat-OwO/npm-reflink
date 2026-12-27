@@ -184,7 +184,7 @@ The hook prints a warning between `check` and `give`, and another one when eithe
 
 It runs `npm_reflink_core::fast_path::isolate_before_dependency_scripts` before dependency lifecycle scripts start, after Build Cache hits have been restored ([ADR 0022](adr/0022-isolate-dependencies-before-scripts.md)).
 
-- With `CAP_DAC_OVERRIDE` (such as `root` on Linux), `scope` is `"whole-tree"` and it delegates to `OwnFiles::give_before_scripts`, returning `trees` for later `own-files` `renew`.
+- With `CAP_DAC_OVERRIDE` (such as `root` on Linux) or `NPM_REFLINK_HARDLINKS=0`, `scope` is `"whole-tree"` and it delegates to `OwnFiles::give_before_scripts`, returning `trees` for later `own-files` `renew`.
 - Without `CAP_DAC_OVERRIDE`, `scope` is `"direct-dependencies"`. It expands `dirs` with each package's installed direct dependencies from `package.json` (`dependencies`, `optionalDependencies`, `peerDependencies`, `peerDependenciesMeta`, following `.store` symlinks), isolates them in one locked batch, and registers remaining hardlinked entries for background `check-entries`.
 - For packages extracted in the same worker session without xattr markers, the worker uses the integrity recorded during `extract` or `git-extract` even before `node_modules/.package-lock.json` exists.
 - The hook treats a failure as fatal and does not start scripts against exposed store files.

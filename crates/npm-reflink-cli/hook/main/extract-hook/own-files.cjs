@@ -156,9 +156,9 @@ function attachOwnFiles(x) {
         }
       }
       const umask = typeof opts.umask === 'number' ? opts.umask : undefined;
-      const privileged = hasDacOverride(fs);
+      const wholeTreeRequired = hasDacOverride(fs) || process.env.NPM_REFLINK_HARDLINKS === '0';
       const localOpts =
-        privileged && !process.env.NPM_REFLINK_WORKER_TIMEOUT_MS
+        wholeTreeRequired && !process.env.NPM_REFLINK_WORKER_TIMEOUT_MS
           ? { timeoutMs: GIVE_OWN_FILES_TIMEOUT_MS }
           : {};
       const askIsolate = async (client, extra = {}) => {
@@ -171,7 +171,7 @@ function attachOwnFiles(x) {
         );
       };
       let res = await askIsolate(x.ensureClient(opts));
-      if (!res && privileged) {
+      if (!res && wholeTreeRequired) {
         const integrities =
           x.extractedIntegrity && x.extractedIntegrity.size > 0
             ? Object.fromEntries(x.extractedIntegrity)
@@ -186,7 +186,7 @@ function attachOwnFiles(x) {
         res = await askIsolate(retryClient, integrities ? { integrities } : {});
       }
       if (!res) {
-        if (privileged) {
+        if (wholeTreeRequired) {
           throw new Error('the npm-reflink worker stopped before whole-tree isolation');
         }
         const detached = detachScriptTargets(fs, path, cwd, normalized, umask);

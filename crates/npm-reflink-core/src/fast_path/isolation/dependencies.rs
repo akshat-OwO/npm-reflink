@@ -58,7 +58,7 @@ pub fn isolate_before_dependency_scripts(
     materializer: &dyn PackageMaterializer,
     npm_umask: Umask,
 ) -> Result<ScriptIsolation, FastPathError> {
-    let scope = if crate::store::has_dac_override() {
+    let scope = if crate::store::has_dac_override() || !materializer.hardlinks_enabled() {
         ScriptIsolationScope::WholeTree
     } else {
         ScriptIsolationScope::DirectDependencies
@@ -101,12 +101,6 @@ pub fn isolate_before_dependency_scripts_with_scope(
 
     #[cfg(unix)]
     {
-        if !materializer.hardlinks_enabled() {
-            return Ok(ScriptIsolation {
-                scope: ScriptIsolationScope::WholeTree,
-                ..ScriptIsolation::default()
-            });
-        }
         match scope {
             ScriptIsolationScope::WholeTree => {
                 isolate_whole_tree(cwd, store, materializer, npm_umask)
