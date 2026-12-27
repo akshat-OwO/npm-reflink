@@ -41,7 +41,7 @@ pub struct Mtime {
 }
 
 impl Mtime {
-    pub(super) fn of(meta: &fs::Metadata) -> io::Result<Self> {
+    pub(crate) fn of(meta: &fs::Metadata) -> io::Result<Self> {
         let modified = meta.modified()?;
         Ok(match modified.duration_since(UNIX_EPOCH) {
             Ok(after) => Self {
@@ -55,7 +55,7 @@ impl Mtime {
         })
     }
 
-    fn is_unchanged_at(self, now: Self) -> bool {
+    pub(crate) fn is_unchanged_at(self, now: Self) -> bool {
         self.secs == now.secs && (self.nanos == now.nanos || now.nanos == 0)
     }
 }

@@ -298,7 +298,7 @@ pub(crate) fn isolate_hardlinked_files_in_dir(
     contents_umask: Umask,
     has_marker: bool,
     owner_writable_under_umask: bool,
-) -> Result<(), FastPathError> {
+) -> Result<usize, FastPathError> {
     let ctx = IsolationContext {
         materializer,
         contents_umask,
@@ -313,10 +313,10 @@ fn isolate_hardlinked_files_in_dir_at(
     store_dirs: &[PathBuf],
     ctx: IsolationContext<'_>,
     at_root: bool,
-) -> Result<(), FastPathError> {
+) -> Result<usize, FastPathError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(source) => {
             return Err(FastPathError::Io {
                 operation: "read_dir",
@@ -325,6 +325,7 @@ fn isolate_hardlinked_files_in_dir_at(
             });
         }
     };
+    let mut isolated = 0usize;
     for entry_res in entries {
         let entry = entry_res.map_err(|source| FastPathError::Io {
             operation: "read_dir",
@@ -363,10 +364,11 @@ fn isolate_hardlinked_files_in_dir_at(
                         path,
                         source,
                     })?;
+                isolated += 1;
             }
         } else if ft.is_dir() {
-            isolate_hardlinked_files_in_dir_at(&path, &child_store, ctx, false)?;
+            isolated += isolate_hardlinked_files_in_dir_at(&path, &child_store, ctx, false)?;
         }
     }
-    Ok(())
+    Ok(isolated)
 }

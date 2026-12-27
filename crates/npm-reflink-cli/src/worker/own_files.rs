@@ -1,8 +1,13 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use npm_reflink_core::{
     extract::ExtractService,
-    fast_path::{OwnFiles, note_entries_in_use},
+    fast_path::{OwnFiles, isolate_before_dependency_scripts, note_entries_in_use},
+    store::Integrity,
 };
 use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
@@ -65,6 +70,69 @@ pub(super) fn isolate_tree(
             error_response(id.clone(), &why)
         }
     }
+}
+
+pub(super) fn isolate_for_scripts(
+    service: &ExtractService<Materializer>,
+    request: &Value,
+    id: &Value,
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
+) -> Value {
+    let (cwd, dirs, npm_umask) = match (
+        absolute_path(request, "cwd"),
+        parse_absolute_dirs(request, "dirs"),
+        parse_npm_umask(request),
+    ) {
+        (Ok(cwd), Ok(dirs), Ok(npm_umask)) => (cwd, dirs, npm_umask),
+        (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => {
+            return error_response(id.clone(), &msg);
+        }
+    };
+    let known = extracted_integrities
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match isolate_before_dependency_scripts(
+        &cwd,
+        &dirs,
+        &known,
+        service.bridge().store(),
+        service.materializer(),
+        npm_umask,
+    ) {
+        Ok(iso) => json!({
+            "id": id,
+            "ok": true,
+            "scope": iso.scope.as_str(),
+            "isolatedFiles": iso.isolated_files,
+            "isolatedDirs": iso.isolated_dirs,
+            "trees": iso.trees,
+        }),
+        Err(err) => error_response(id.clone(), &err.to_string()),
+    }
+}
+
+fn parse_absolute_dirs(request: &Value, key: &str) -> Result<Vec<PathBuf>, String> {
+    let Some(raw) = request.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(format!("`{key}` must be a list of absolute paths"));
+    };
+    items
+        .iter()
+        .map(|item| {
+            let s = item
+                .as_str()
+                .ok_or_else(|| format!("`{key}` must be a list of strings"))?;
+            let path = Path::new(s);
+            if path.is_absolute() {
+                Ok(path.to_path_buf())
+            } else {
+                Err(format!("`{key}` entries must be absolute: `{s}`"))
+            }
+        })
+        .collect()
 }
 
 fn checked_trees(request: &Value) -> BTreeSet<String> {

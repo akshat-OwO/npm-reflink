@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::{sync::OnceLock, time::SystemTime};
 
 use rayon::prelude::*;
 
@@ -6,6 +6,7 @@ use super::{
     links::{is_executable, same_bytes, same_bytes_reader, shared_file_id},
     *,
 };
+use crate::store::{LoggedRecords, Mtime, RecordState, RecordedNode};
 
 const CARRIAGE_RETURN_NPM_REMOVES: u64 = 1;
 const HASHBANG_PREFIX_LEN: usize = 2048;
@@ -15,10 +16,11 @@ pub(super) fn check_dependencies_unchanged(
     dependencies: &[InstalledDependency],
     kept_dependencies: &[InstalledDependency],
 ) -> Result<(), String> {
+    let logged = OnceLock::new();
     dependencies
         .par_iter()
         .chain(kept_dependencies)
-        .try_for_each(|dependency| check_dependency_unchanged(store, dependency))
+        .try_for_each(|dependency| check_dependency_unchanged(store, dependency, &logged))
 }
 
 pub(super) fn check_kept_dependencies(
@@ -26,16 +28,18 @@ pub(super) fn check_kept_dependencies(
     dependencies: &[InstalledDependency],
     kept_dependencies: &[InstalledDependency],
 ) -> Result<(), String> {
+    let logged = OnceLock::new();
     dependencies
         .par_iter()
         .chain(kept_dependencies)
         .filter(|dependency| dependency.kept)
-        .try_for_each(|dependency| check_dependency_unchanged(store, dependency))
+        .try_for_each(|dependency| check_dependency_unchanged(store, dependency, &logged))
 }
 
 fn check_dependency_unchanged(
     store: &Store,
     dependency: &InstalledDependency,
+    logged: &OnceLock<LoggedRecords>,
 ) -> Result<(), String> {
     let Some(entry) = store.lookup(&dependency.integrity) else {
         return if dependency.kept {
@@ -52,13 +56,126 @@ fn check_dependency_unchanged(
     if bulk::is_surely_unchanged(&published, Path::new(""), dependency) {
         return Ok(());
     }
-    check_folder(&published, Path::new(""), dependency)
+    let record = HardlinkRecord::new(store, &entry, logged);
+    check_folder(&published, Path::new(""), dependency, &record)
+}
+
+#[derive(Clone, Copy)]
+struct RecordedFile {
+    #[cfg(unix)]
+    mode: u32,
+    size: u64,
+    mtime: Mtime,
+}
+
+struct HardlinkRecord<'a> {
+    store: &'a Store,
+    entry: &'a StoreEntry,
+    logged: &'a OnceLock<LoggedRecords>,
+    files: OnceLock<Result<Option<BTreeMap<PathBuf, RecordedFile>>, ()>>,
+}
+
+impl<'a> HardlinkRecord<'a> {
+    fn new(store: &'a Store, entry: &'a StoreEntry, logged: &'a OnceLock<LoggedRecords>) -> Self {
+        Self {
+            store,
+            entry,
+            logged,
+            files: OnceLock::new(),
+        }
+    }
+
+    fn load(&self) -> &Result<Option<BTreeMap<PathBuf, RecordedFile>>, ()> {
+        self.files.get_or_init(|| {
+            let integrity = *self.entry.integrity();
+            let kind = self.entry.kind();
+            let state = match self.store.entry_record(&integrity, kind) {
+                RecordState::Absent => {
+                    let logged = self.logged.get_or_init(|| self.store.logged_records());
+                    self.store.best_record(&(kind, integrity), logged)
+                }
+                other => other,
+            };
+            match state {
+                RecordState::Valid(record) => {
+                    let mut files = BTreeMap::new();
+                    for recorded in record.paths {
+                        if let RecordedNode::File {
+                            mode, size, mtime, ..
+                        } = recorded.node
+                        {
+                            #[cfg(not(unix))]
+                            let _ = mode;
+                            files.insert(
+                                recorded.path,
+                                RecordedFile {
+                                    #[cfg(unix)]
+                                    mode,
+                                    size,
+                                    mtime,
+                                },
+                            );
+                        }
+                    }
+                    Ok(Some(files))
+                }
+                RecordState::Absent => Ok(None),
+                RecordState::Unreadable => {
+                    self.store.note_used(std::slice::from_ref(self.entry));
+                    Err(())
+                }
+            }
+        })
+    }
+
+    fn needs_file_check(&self) -> bool {
+        !matches!(self.load(), Ok(None))
+    }
+
+    fn verify_file(
+        &self,
+        rel_in_pkg: &Path,
+        meta: &fs::Metadata,
+        bundle_path: &Path,
+        changed: &dyn Fn() -> String,
+    ) -> Result<(), String> {
+        let Ok(maybe_files) = self.load() else {
+            return Err(changed());
+        };
+        let Some(files) = maybe_files else {
+            return Ok(());
+        };
+        let entry_rel = if bundle_path.as_os_str().is_empty() {
+            Cow::Borrowed(rel_in_pkg)
+        } else {
+            Cow::Owned(bundle_path.join(rel_in_pkg))
+        };
+        let matches = files.get(entry_rel.as_ref()).is_some_and(|recorded| {
+            let size_ok = meta.len() == recorded.size;
+            let mtime_ok = Mtime::of(meta).is_ok_and(|now| recorded.mtime.is_unchanged_at(now));
+            #[cfg(unix)]
+            let mode_ok = {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                (meta.permissions().mode() & 0o7777) == recorded.mode
+            };
+            #[cfg(not(unix))]
+            let mode_ok = true;
+            size_ok && mtime_ok && mode_ok
+        });
+        if !matches {
+            self.store.note_used(std::slice::from_ref(self.entry));
+            return Err(changed());
+        }
+        Ok(())
+    }
 }
 
 fn check_folder(
     published_root: &Path,
     rel: &Path,
     dependency: &InstalledDependency,
+    record: &HardlinkRecord<'_>,
 ) -> Result<(), String> {
     let changed = || format!("the files of {} changed", dependency.name);
     let cannot_read = |err: io::Error| {
@@ -92,6 +209,10 @@ fn check_folder(
                 let path = rel.join(&to.name);
                 let is_linked_bin = dependency.linked_bins.contains(&path);
                 if holds_hardlinks && !is_linked_bin && same_inode_number(from, to) {
+                    if record.needs_file_check() {
+                        let meta = to.entry.metadata().map_err(cannot_read)?;
+                        record.verify_file(&path, &meta, &dependency.bundle_path, &changed)?;
+                    }
                     continue;
                 }
                 let from_meta = from.entry.metadata().map_err(cannot_read)?;
@@ -105,6 +226,7 @@ fn check_folder(
                 }
                 if shared_file_id(&from_meta).is_some_and(|id| Some(id) == shared_file_id(&meta)) {
                     holds_hardlinks = true;
+                    record.verify_file(&path, &meta, &dependency.bundle_path, &changed)?;
                     continue;
                 }
                 let removed = from_meta.len().checked_sub(meta.len());
@@ -127,7 +249,9 @@ fn check_folder(
     installed
         .par_iter()
         .filter(|listed| listed.kind == Kind::Folder)
-        .try_for_each(|folder| check_folder(published_root, &rel.join(&folder.name), dependency))
+        .try_for_each(|folder| {
+            check_folder(published_root, &rel.join(&folder.name), dependency, record)
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

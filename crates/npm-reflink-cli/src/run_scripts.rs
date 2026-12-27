@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::{self, BufRead as _, BufReader, Write as _},
     os::unix::net::UnixStream,
     process::ExitCode,
@@ -6,9 +7,15 @@ use std::{
     thread,
 };
 
-use npm_reflink_core::lifecycle::{
-    FailedRun, LifecycleError, LifecycleHost, LifecycleJob, LifecycleNotice, run_lifecycle_scripts,
+use npm_reflink_core::{
+    fast_path::isolate_before_dependency_scripts,
+    lifecycle::{
+        FailedRun, LifecycleError, LifecycleHost, LifecycleJob, LifecycleNotice,
+        run_lifecycle_scripts,
+    },
+    umask::Umask,
 };
+use npm_reflink_fs::{Materializer, open_default_store};
 use serde_json::{Value, json};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use thiserror::Error;
@@ -54,12 +61,38 @@ fn serve() -> Result<(), ServeError> {
         notices: Mutex::new(socket),
         outlives_interrupts: Once::new(),
     };
+    if !job.isolate_dirs.is_empty()
+        && let Err(message) = isolate_before_run(&job)
+    {
+        return Ok(hook.write_line(&json!({
+            "event": "failed",
+            "message": message,
+            "alsoFailed": [],
+            "log": [],
+        }))?);
+    }
     let outcome = run_lifecycle_scripts(&job, npm_reflink_fs::process_umask(), &hook);
     let last = match outcome {
         Ok(()) => json!({ "event": "done" }),
         Err(failed) => failed_message(*failed)?,
     };
     Ok(hook.write_line(&last)?)
+}
+
+fn isolate_before_run(job: &LifecycleJob) -> Result<(), String> {
+    let store = open_default_store().map_err(|err| err.to_string())?;
+    let materializer = Materializer::new();
+    let umask = Umask::new(job.isolate_umask.unwrap_or(0));
+    let _iso = isolate_before_dependency_scripts(
+        &job.project,
+        &job.isolate_dirs,
+        &BTreeMap::new(),
+        &store,
+        &materializer,
+        umask,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn failed_message(failed: FailedRun) -> Result<Value, ServeError> {

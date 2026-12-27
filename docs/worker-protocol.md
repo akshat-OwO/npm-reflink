@@ -8,7 +8,7 @@ The Extract Hook starts one `npm-reflink worker` per install. The implementation
 | Read or save a package | [extract](#extract), [ingest](#ingest), [ingest-cached](#ingest-cached), [memo](#memo), [bridge](#bridge) |
 | Reuse prepared Git packages | [git-lookup](#git-lookup), [git-extract](#git-extract), [git-ingest](#git-ingest) |
 | Restore or save builds | [build-extract](#build-extract), [build-ingest](#build-ingest) |
-| Make files private | [isolate-tree](#isolate-tree), [own-files](#own-files), [isolate-package](#isolate-package) |
+| Make files private | [isolate-tree](#isolate-tree), [isolate-for-scripts](#isolate-for-scripts), [own-files](#own-files), [isolate-package](#isolate-package) |
 | Read or index registry metadata | [packument-index](#packument-index), [ingest-packument](#ingest-packument) |
 
 ## Transport
@@ -177,6 +177,17 @@ The hook sends `check` and `give` with `NPM_REFLINK_HARDLINKS=0`, where it would
 - `renew`, with the `trees` of the `check`, records the tree again after npm wrote the Hidden Lockfile. It records nothing when the project has a `node_modules` that isn't in `trees`.
 
 The hook prints a warning between `check` and `give`, and another one when either fails.
+
+### `isolate-for-scripts`
+
+`{"id":16,"op":"isolate-for-scripts","cwd":"/abs","dirs":["/abs/node_modules/pkg"],"umask":0}` → `{"id":16,"ok":true,"scope":"direct-dependencies","isolatedFiles":2,"isolatedDirs":1,"trees":[]}`.
+
+It runs `npm_reflink_core::fast_path::isolate_before_dependency_scripts` before dependency lifecycle scripts start, after Build Cache hits have been restored ([ADR 0022](adr/0022-isolate-dependencies-before-scripts.md)).
+
+- With `CAP_DAC_OVERRIDE` (such as `root` on Linux), `scope` is `"whole-tree"` and it delegates to `OwnFiles::give_before_scripts`, returning `trees` for later `own-files` `renew`.
+- Without `CAP_DAC_OVERRIDE`, `scope` is `"direct-dependencies"`. It expands `dirs` with each package's installed direct dependencies from `package.json` (`dependencies`, `optionalDependencies`, `peerDependencies`, `peerDependenciesMeta`, following `.store` symlinks), isolates them in one locked batch, and registers remaining hardlinked entries for background `check-entries`.
+- For packages extracted in the same worker session without xattr markers, the worker uses the integrity recorded during `extract` or `git-extract` even before `node_modules/.package-lock.json` exists.
+- The hook treats a failure as fatal and does not start scripts against exposed store files.
 
 ### `isolate-package`
 

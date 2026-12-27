@@ -49,6 +49,7 @@ pub(super) struct Staged<'r> {
     pub(super) staging_guard: StagingGuard<'r>,
     pub(super) entries: BTreeMap<Integrity, StoreEntry>,
     pub(super) staged_hidden_path: Option<PathBuf>,
+    pub(super) all_mutable: bool,
 }
 
 pub(super) fn resolve_scripts(
@@ -453,5 +454,6 @@ pub(super) fn stage_and_materialize<'r>(
         staging_guard,
         entries,
         staged_hidden_path,
+        all_mutable: all_mutable || !materializer.hardlinks_enabled(),
     })
 }

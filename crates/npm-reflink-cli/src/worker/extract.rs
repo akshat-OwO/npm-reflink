@@ -1,7 +1,13 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use npm_reflink_core::{
     extract::{ExtractOutcome, ExtractService, IngestOutcome, MissReason, PrivateFiles},
+    fast_path::note_entries_in_use,
     integrity_lookup::ManifestBinsMemo,
     store::Integrity,
     umask::Umask,
@@ -26,13 +32,15 @@ pub(super) fn isolate_package(
             return error_response(id.clone(), &msg);
         }
     };
-    match npm_reflink_core::fast_path::isolate_hardlinked_package_in_cwd(
+    let result = npm_reflink_core::fast_path::isolate_hardlinked_package_in_cwd(
         &cwd,
         &dir,
         service.bridge().store(),
         service.materializer(),
         npm_umask,
-    ) {
+    );
+    note_entries_in_use(&cwd, service.bridge().store());
+    match result {
         Ok(isolated) => json!({ "id": id, "ok": true, "isolated": isolated }),
         Err(err) => error_response(id.clone(), &err.to_string()),
     }
@@ -42,6 +50,7 @@ pub(super) fn extract(
     service: &ExtractService<Materializer>,
     request: &Value,
     id: &Value,
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
 ) -> Value {
     let (integrity, dest, npm_umask) = match (
         parse_integrity(request),
@@ -80,6 +89,7 @@ pub(super) fn extract(
         private_files,
         manifest_bins.as_ref(),
         npm_umask,
+        extracted_integrities,
     )
 }
 
@@ -122,6 +132,10 @@ pub(super) fn ingest_cached(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "worker extract passes request fields and the shared extracted-integrity table"
+)]
 pub(super) fn extract_response(
     service: &ExtractService<Materializer>,
     id: &Value,
@@ -130,6 +144,7 @@ pub(super) fn extract_response(
     private_files: PrivateFiles,
     manifest_bins: Option<&BTreeSet<String>>,
     npm_umask: Umask,
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
 ) -> Value {
     let tag = format!("{}-{}", std::process::id(), id_tag(id));
     match service.extract(
@@ -140,13 +155,18 @@ pub(super) fn extract_response(
         &tag,
         npm_umask,
     ) {
-        Ok(ExtractOutcome::Hit { source, mutable }) => json!({
-            "id": id,
-            "ok": true,
-            "hit": true,
-            "source": source.as_str(),
-            "mutable": mutable,
-        }),
+        Ok(ExtractOutcome::Hit { source, mutable }) => {
+            if !mutable {
+                record_extracted_integrity(extracted_integrities, dest, *integrity);
+            }
+            json!({
+                "id": id,
+                "ok": true,
+                "hit": true,
+                "source": source.as_str(),
+                "mutable": mutable,
+            })
+        }
         Ok(ExtractOutcome::Miss(reason)) => {
             let mut response = json!({
                 "id": id,
@@ -205,6 +225,22 @@ pub(super) fn record_manifest_bins(
         version,
         bins,
     );
+}
+
+fn record_extracted_integrity(
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
+    dest: &Path,
+    integrity: Integrity,
+) {
+    let mut guard = extracted_integrities
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(dest.to_path_buf(), integrity);
+    if let Ok(canonical) = fs::canonicalize(dest)
+        && canonical != dest
+    {
+        guard.insert(canonical, integrity);
+    }
 }
 
 pub(super) fn requested_private_files(request: &Value) -> PrivateFiles {

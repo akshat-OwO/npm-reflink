@@ -57,6 +57,10 @@ pub struct LifecycleJob {
     pub runs_dependencies_scripts: bool,
     #[serde(default)]
     pub root_events: Vec<String>,
+    #[serde(default)]
+    pub isolate_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub isolate_umask: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

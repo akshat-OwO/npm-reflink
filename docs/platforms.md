@@ -39,7 +39,8 @@ The store and the project must be on the same filesystem for clones and hardlink
 
 ### When packages need private files
 
-- A dependency gets private files when its install scripts run. Blocked or skipped scripts normally leave it eligible for hardlinks.
+- A dependency and its direct dependencies get private files when its install scripts actually run (after Build Cache hits), including during `npm rebuild`. Blocked, skipped or Build Cache-restored scripts leave them eligible for hardlinks.
+- When running with `CAP_DAC_OVERRIDE` (such as `root` on Linux), any uncached dependency script isolates the whole tree so writes cannot modify shared Store Entries.
 - Root and workspace lifecycle scripts can edit any dependency, so the whole tree needs private files. npm 10 also runs linked folders' `prepare` with `--ignore-scripts`.
 - On Linux, a restrictive umask can require private files.
 - Set `NPM_REFLINK_HARDLINKS=0` to request private files throughout.
@@ -54,7 +55,7 @@ npm warn npm-reflink NPM_REFLINK_HARDLINKS=0: this node_modules shares files wit
 
 Allow extra time and, without clone support, enough space for full copies. If copying fails, a second warning explains why some files may still be shared. npm proceeds and the next install retries. A clean `npm ci` avoids the conversion.
 
-Before lifecycle scripts, the hook makes shared files private silently. For dependency scripts during `npm install`, `npm ci` or `npm rebuild`, only the affected package needs this protection. **Manual `npm run` commands skip this step.**
+Before lifecycle scripts, the hook makes shared files private silently. For uncached dependency scripts during `npm install`, `npm ci` or `npm rebuild`, ordinary users isolate each script's package and its direct dependencies, while `root` (`CAP_DAC_OVERRIDE`) isolates the whole tree. Transitive dependencies and undeclared siblings stay hardlinked for ordinary users unless `NPM_REFLINK_HARDLINKS=0` is set. **Manual `npm run` commands skip this step.**
 
 ## Limitations
 

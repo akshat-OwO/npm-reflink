@@ -40,6 +40,14 @@ function patchRunScript(x) {
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
       await x.buildsRead;
+      const build = x.activeBuild;
+      const dir =
+        build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
+      const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
+      if (buildEvent && build.hitDirs.has(dir)) {
+        build.ran(dir, options.event);
+        return { code: 0, signal: null };
+      }
       let packageIsolation = null;
       try {
         const cfg = npmConfig && npmConfig.config;
@@ -78,25 +86,24 @@ function patchRunScript(x) {
       }
       if (packageIsolation) {
         try {
-          await isolatePackageOnce(
+          const res = await x.isolateForScripts(
             packageIsolation.prefix,
-            options.path,
+            [options.path],
             packageIsolation.isolationOpts,
           );
+          if (res === null) {
+            await isolatePackageOnce(
+              packageIsolation.prefix,
+              options.path,
+              packageIsolation.isolationOpts,
+            );
+          }
         } catch (err) {
           const detail = err && err.message;
           throw new Error(
             `npm-reflink could not make ${options.path} private before its scripts: ${detail}`,
           );
         }
-      }
-      const build = x.activeBuild;
-      const dir =
-        build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
-      const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
-      if (buildEvent && build.hitDirs.has(dir)) {
-        build.ran(dir, options.event);
-        return { code: 0, signal: null };
       }
       if (dir && build.linkDirs.has(dir)) {
         await build.save().catch((err) => debugLog(`build save failed: ${err && err.message}`));

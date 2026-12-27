@@ -31,7 +31,10 @@ pub use git::{
     GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,
     GitSessionError,
 };
-pub use isolation::isolate_hardlinked_package_in_cwd;
+pub use isolation::{
+    ScriptIsolation, ScriptIsolationScope, isolate_before_dependency_scripts,
+    isolate_before_dependency_scripts_with_scope, isolate_hardlinked_package_in_cwd,
+};
 pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle, SwapHandleKind};
 pub use native_fetch::{
     NativeFetch, run_fast_path_offering_native_fetch, run_fast_path_with_native_fetch,

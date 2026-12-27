@@ -1,6 +1,9 @@
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+
 use npm_reflink_core::{
     extract::{ExtractService, IngestOutcome},
     git_cache::{GitKeyInputs, GitMemo, GitRecord, GitSource, PackWarning, PreparedGitKey},
+    store::Integrity,
 };
 use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
@@ -46,6 +49,7 @@ pub(super) fn git_extract(
     service: &ExtractService<Materializer>,
     request: &Value,
     id: &Value,
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
 ) -> Value {
     let (prepared, dest, npm_umask) = match (
         parse_git_inputs(request).and_then(|inputs| prepare_git_key(&inputs)),
@@ -77,6 +81,7 @@ pub(super) fn git_extract(
         private_files,
         None,
         npm_umask,
+        extracted_integrities,
     );
     if response["hit"] == true {
         response["integrity"] = Value::String(record.integrity.to_sri());

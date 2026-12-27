@@ -173,6 +173,8 @@ pub struct FastPathResult {
     pub published_trees: Vec<PublishedTree>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_candidates: Vec<BuildCandidate>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_mutable: bool,
     pub ignore_scripts: bool,
     #[serde(default)]
     pub foreground_scripts: bool,
@@ -293,6 +295,7 @@ impl FastPathResult {
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
+            all_mutable: false,
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -358,6 +361,7 @@ impl FastPathResult {
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
+            all_mutable: false,
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -417,6 +421,7 @@ impl FastPathResult {
             config_warnings: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
+            all_mutable: false,
             ignore_scripts: false,
             foreground_scripts: false,
             silent: false,

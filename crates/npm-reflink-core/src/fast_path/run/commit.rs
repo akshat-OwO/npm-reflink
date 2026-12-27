@@ -209,6 +209,7 @@ pub(super) fn finish(
     entries: &BTreeMap<Integrity, StoreEntry>,
     resolved_scripts: ResolvedPlanScripts,
     published: Published,
+    all_mutable: bool,
 ) -> FastPathResult {
     let opts = ctx.opts;
     let plan = &ctx.plan;
@@ -273,6 +274,7 @@ pub(super) fn finish(
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     result.build_candidates = build_candidates;
+    result.all_mutable = all_mutable;
     result.deferred_trash = published.deferred_trash;
     result
 }

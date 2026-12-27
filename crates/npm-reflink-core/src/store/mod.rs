@@ -205,6 +205,9 @@ impl Store {
     reason = "platform FFI for store ownership and ACL checks"
 )]
 mod sys;
+pub(crate) use sys::has_dac_override;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use sys::parse_cap_eff_dac_override;
 #[cfg(target_os = "macos")]
 pub(crate) use sys::{is_apfs, read_attributes_in_bulk};
 
