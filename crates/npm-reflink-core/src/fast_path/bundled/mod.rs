@@ -1,10 +1,11 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
 use crate::{
-    bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
+    bundle_synthesis::{Synthesis, synthesize_omitted_bundles, without_bundle_marks},
     eligibility::{
         NpmConfig, Plan, PlannedNode, PlannedNodeKind, evaluate_lockfile_raw, node_modules_depth,
     },
@@ -56,20 +57,21 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     if bundler_dirs.is_empty() {
         return Ok(None);
     }
-    let (synthesized, unpacked, missing) = match synthesize_omitted_bundles(
+    let (synthesized, uncounted, unpacked, missing) = match synthesize_omitted_bundles(
         plan,
         lockfile_raw,
         &bundler_dirs,
         manifests.root.overrides.is_some(),
-        opts.post_resolve(),
+        opts.post_resolve() || plan.is_resolved_here(),
     ) {
         Synthesis::Unchanged => return Ok(None),
         Synthesis::Fallback(reason) => return Ok(Some(reason)),
         Synthesis::Lockfile {
             raw,
+            uncounted,
             unpacked,
             missing_from_bundles,
-        } => (raw, unpacked, missing_from_bundles),
+        } => (raw, uncounted, unpacked, missing_from_bundles),
     };
     let skipped = plan.skipped_while_unpacking(config);
     let replanned = match evaluate_lockfile_raw(
@@ -84,6 +86,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         &opts.integrity_dirs(),
         skipped.as_ref(),
         &unpacked,
+        plan.resolved_here
+            .as_ref()
+            .map(|resolved| &resolved.extraneous),
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {
@@ -101,6 +106,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         .collect();
     let mut bundled: Vec<PlannedNode> = Vec::new();
     plan.recomputed.add_bundled(replanned.recomputed);
+    plan.funding = replanned.funding;
     for node in replanned.nodes {
         if let Some(existing) = index
             .get(&node.path)
@@ -136,6 +142,19 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             .cmp(&node_modules_depth(&b.path))
             .then_with(|| a.path.cmp(&b.path))
     });
+    let marked_as_npm_does = if uncounted.is_empty() {
+        Some(Cow::Borrowed(synthesized.as_str()))
+    } else {
+        without_bundle_marks(&synthesized, &uncounted).map(Cow::Owned)
+    };
+    let Some(to_save) = marked_as_npm_does else {
+        return Ok(Some(format!(
+            "{BUNDLED_MISMATCH_REASON}: the lockfile can't be marked as npm does"
+        )));
+    };
+    if let Err(why) = plan.save_with_bundles(&to_save, &manifests.root_format) {
+        return Ok(Some(format!("{BUNDLED_MISMATCH_REASON}: {why}")));
+    }
     *lockfile_raw = synthesized;
     Ok(None)
 }

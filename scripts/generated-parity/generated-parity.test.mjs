@@ -9,13 +9,14 @@ import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { CaseRunner } from './compare-case.mjs';
-import { editManifest, generateCase } from './generate.mjs';
+import { editManifest, generateCase, SECTIONS } from './generate.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { RULES } from './known-issues.mjs';
 import { known, WORK } from './known-run.mjs';
 import { describeCase } from './project.mjs';
 import { Registry, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
+import { resolverCase } from './resolver-cases.mjs';
 import { failsLike, shrink, signatureOf } from './shrink.mjs';
 import { renderSummary } from './summary.mjs';
 
@@ -53,6 +54,41 @@ test('generated projects have everything the generator promises', () => {
   }
   assert.deepEqual([...missing], []);
   assert.ok(colliding > 30, `only ${colliding} projects have packages that claim the same bin`);
+});
+
+test('projects for the resolver have what it models: many peers, aliases and bundles, but no overrides or workspaces of the project', () => {
+  const count = { updates: 0, narrowPeers: 0, optionalPeers: 0, wideCases: 0, aliases: 0, takenNames: 0, upperCase: 0, publishedWorkspaces: 0, bundlers: 0, tagsInRanges: 0 };
+  for (let i = 0; i < 200; i += 1) {
+    const testCase = resolverCase(`resolver:${i}`);
+    assert.doesNotMatch(JSON.stringify(testCase), /overrides|npm-shrinkwrap/i, testCase.seed);
+    assert.equal(testCase.files['package.json'].workspaces, undefined, testCase.seed);
+    assert.deepEqual(Object.keys(testCase.files), ['package.json'], testCase.seed);
+    assert.ok(testCase.steps[1].edits.some(({ remove }) => remove === 'package-lock.json'), testCase.seed);
+    count.updates += testCase.steps.filter(({ edits }) => edits.some(({ key }) => key)).length;
+    const manifests = Object.values(testCase.packages).flatMap((versions) => Object.values(versions));
+    const peers = manifests.flatMap((manifest) => Object.values(manifest.peerDependencies ?? {}));
+    count.bundlers += manifests.filter(({ $bundled }) => $bundled).length;
+    count.tagsInRanges += peers.filter((range) => range.endsWith('|| insiders')).length;
+    count.narrowPeers += peers.filter((range) => !['*', '>=0.3.0'].includes(range)).length;
+    count.optionalPeers += manifests.filter((manifest) => manifest.peerDependenciesMeta).length;
+    if (peers.length >= 10) count.wideCases += 1;
+    const aliases = manifests.flatMap((manifest) => SECTIONS.flatMap((section) =>
+      Object.entries(manifest[section] ?? {}).filter(([, range]) => range.startsWith('npm:'))));
+    count.aliases += aliases.length;
+    count.takenNames += aliases.filter(([alias]) => testCase.packages[alias]).length;
+    count.publishedWorkspaces += manifests.filter(({ workspaces }) => workspaces).length;
+    if (testCase.packages.JSONStream) count.upperCase += 1;
+  }
+  assert.ok(count.updates > 200, JSON.stringify(count));
+  assert.ok(count.narrowPeers > 500, JSON.stringify(count));
+  assert.ok(count.optionalPeers > 200, JSON.stringify(count));
+  assert.ok(count.wideCases > 60, JSON.stringify(count));
+  assert.ok(count.aliases > 400, JSON.stringify(count));
+  assert.ok(count.takenNames > 80, JSON.stringify(count));
+  assert.ok(count.upperCase > 15, JSON.stringify(count));
+  assert.ok(count.publishedWorkspaces > 300, JSON.stringify(count));
+  assert.ok(count.bundlers > 50, JSON.stringify(count));
+  assert.ok(count.tagsInRanges > 60, JSON.stringify(count));
 });
 
 test('an edit sets, deletes and creates, and drops a section it empties', () => {

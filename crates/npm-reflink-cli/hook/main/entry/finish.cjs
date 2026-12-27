@@ -1,3 +1,9 @@
+function peerWarningsOf(result) {
+  return Array.isArray(result.overriddenPeers) && canLoadLaterPart()
+    ? laterPart().overriddenPeers(result)
+    : [];
+}
+
 function startFinish(
   h,
   result,
@@ -77,12 +83,13 @@ function startFinish(
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
+  const peerWarnings = peerWarningsOf(result);
   const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
     const {
       silentNow = silent,
-      colorNow = result.color !== false,
+      colorNow = result.color ?? true,
       warnedByNpm = false,
       funding = plannedFunding,
     } = options;
@@ -91,6 +98,9 @@ function startFinish(
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
+      if (peerWarnings.length > 0) {
+        laterPart().writeOverriddenPeers(npmDir, peerWarnings, colorNow);
+      }
       writeEngineWarnings(npmDir, engineWarnings, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
@@ -148,7 +158,7 @@ function startFinish(
       rolledBack
         ? 'node_modules rolled back'
         : 'node_modules may be incomplete; run npm install again',
-      { color: result.color !== false, silent },
+      { color: result.color ?? true, silent },
     );
   const disarmInterrupt =
     scriptPlan.length > 0 && publishedTrees.length > 0
@@ -248,7 +258,7 @@ function startFinish(
 
   const output = {
     silent,
-    color: result.color !== false,
+    color: result.color ?? true,
     loglevel: result.loglevel || 'notice',
   };
   const warnUnreviewed = (trashed = new Set()) => {
@@ -287,6 +297,7 @@ function startFinish(
     warnUnreviewed,
     configWarnings,
     engineWarnings,
+    peerWarnings,
     gitWarnings,
     packWarnings,
     result,

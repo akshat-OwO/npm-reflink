@@ -62,3 +62,13 @@ pub(super) fn downloaded_again<'a>(
     let bundled = counted_as_bundled(packages, legacy_peer_deps, lacks_its_bundle.clone());
     lacks_its_bundle.difference(&bundled).next().copied()
 }
+
+pub(super) fn uncounted_copies(
+    packages: &Packages<'_>,
+    copies: &BTreeSet<&str>,
+    legacy_peer_deps: bool,
+) -> BTreeSet<String> {
+    let counted = counted_as_bundled(packages, legacy_peer_deps, copies.clone());
+    let uncounted = copies.difference(&counted);
+    uncounted.map(|&loc| loc.to_owned()).collect()
+}

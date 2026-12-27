@@ -10,10 +10,11 @@ import { Sandbox } from '../nightly-parity/sandbox.mjs';
 import { CaseRunner } from './compare-case.mjs';
 import { generateCase } from './generate.mjs';
 import { GeneratedSandbox, isLifecycleCase, lifecycleCase } from './lifecycle.mjs';
-import { CI_NPM, CI_PATHS, pathDifferences } from './paths.mjs';
+import { CI_NPM, CI_PATHS, pathDifferences, resolverSkips } from './paths.mjs';
 import { describeCase } from './project.mjs';
 import { appliesTo, hasCpusFor, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { Registry } from './registry.mjs';
+import { FIXED_SEEDS, RESOLVER_SEED, resolverCase } from './resolver-cases.mjs';
 import { parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
 import { failures, nameOf, renderSummary } from './summary.mjs';
 import { exitCodeFor, summarizeTriage, triageCase, verifyShrunkRegression } from './triage.mjs';
@@ -27,6 +28,8 @@ const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
   --case <file>          Only the project in this file, such as the case.json of a failure.
   --known                Also install the project of each known difference, and fail when one no longer
                          differs. Without other seeds, only these.
+  --resolver             Generate projects the In-Process Resolver is made for. Their seeds start with
+                         "resolver:", and --seed replays them.
   --base <text>          Generate the seeds <text>-0, <text>-1, ... Default: the time.
   --cases <n>            How many seeds to generate. Default: 30, or no limit with --minutes.
   --minutes <n>          Start no new project after this time, and stop shrinking.
@@ -70,6 +73,7 @@ function options() {
       out: { type: 'string', default: path.join(REPO_ROOT, 'target', 'generated-parity') },
       'work-dir': { type: 'string' },
       known: { type: 'boolean' },
+      resolver: { type: 'boolean' },
       'no-shrink': { type: 'boolean' },
       'shrink-kind': { type: 'string', multiple: true, default: [] },
       'assert-no-hardlinks': { type: 'boolean' },
@@ -107,8 +111,13 @@ function options() {
   return values;
 }
 
+const caseOf = (seed) =>
+  KNOWN_CASES.find((testCase) => testCase.seed === seed) ??
+  lifecycleCase(seed) ??
+  (seed.startsWith(RESOLVER_SEED) ? resolverCase(seed) : generateCase(seed));
+
 /** The cases to run, in order. Endless with --minutes and no --cases. */
-function* cases({ seed: seeds, case: file, known, base, cases: limit, minutes }) {
+function* cases({ seed: seeds, case: file, known, resolver, base, cases: limit, minutes }) {
   if (file) {
     const replay = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (lifecycleCase(replay.seed) && !isLifecycleCase(replay)) {
@@ -118,12 +127,11 @@ function* cases({ seed: seeds, case: file, known, base, cases: limit, minutes })
     return;
   }
   if (known) yield* KNOWN_CASES;
-  for (const seed of seeds) {
-    yield KNOWN_CASES.find((testCase) => testCase.seed === seed) ?? lifecycleCase(seed) ?? generateCase(seed);
-  }
+  if (resolver) yield* FIXED_SEEDS.map(caseOf);
+  for (const seed of seeds) yield caseOf(seed);
   if ((known || seeds.length > 0) && !limit && !minutes) return;
   const count = Number(limit ?? (minutes ? Infinity : 30));
-  for (let index = 0; index < count; index += 1) yield generateCase(`${base}-${index}`);
+  for (let index = 0; index < count; index += 1) yield caseOf(`${resolver ? RESOLVER_SEED : ''}${base}-${index}`);
 }
 
 /** Installs the npm versions to test and returns `{ version, major, binDir }` for each. */
@@ -296,8 +304,10 @@ async function main() {
       const expected = !values.control && !baselineRunner && values.seed.includes(seed) && npm === CI_NPM
         ? CI_PATHS.get(seed) : undefined;
       const paths = entry.steps.map(({ path: taken }) => taken.status).join(', ');
-      const mismatches = expected ? pathDifferences(entry, expected) : [];
+      const skips = seed.startsWith(RESOLVER_SEED) && !values.control ? resolverSkips(testCase, entry) : [];
+      const mismatches = expected ? pathDifferences(entry, expected) : skips;
       if (mismatches.length) {
+        if (baselineRunner) entry.triage = { verdict: 'new-regression' };
         await recordFailure(runner, null, entry, testCase, result, npm, mismatches);
       } else if (baselineRunner) {
         const triage = await triageCase({

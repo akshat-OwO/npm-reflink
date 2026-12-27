@@ -144,6 +144,27 @@ impl NpmRuntime {
         self.npm_semver().map(|version| version >= (11, 11, 1))
     }
 
+    pub(crate) fn explains_overridden_peers_as_known(&self) -> bool {
+        let utils = self.npm_dir.join("lib/utils");
+        let has = |file: &str, markers: [&str; 2]| {
+            fs::read_to_string(utils.join(file))
+                .is_ok_and(|source| markers.iter().all(|marker| source.contains(marker)))
+        };
+        has(
+            "explain-eresolve.js",
+            [
+                "const explain = (expl, chalk, depth) =>",
+                "module.exports = {\n  explain,",
+            ],
+        ) && has(
+            "display.js",
+            [
+                "heading === 'ERESOLVE'",
+                "this.#writeLog(level, meta, '', explain(expl, this.#stderrChalk, 2))",
+            ],
+        )
+    }
+
     pub(crate) fn optional_set_rule(&self) -> Option<OptionalSetRule> {
         fs::read_to_string(
             self.npm_dir

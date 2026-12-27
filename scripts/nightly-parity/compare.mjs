@@ -108,7 +108,11 @@ export function installPath(stderr) {
   let resolvedByNpm = false;
   let reason = null;
   let extract = null;
+  let resolver;
   for (const line of lines) {
+    const resolved = /in-process resolver: (.*) time=[\d.]+ms$/.exec(line);
+    if (resolved) resolver = resolved[1];
+
     const answer = /fast-path status=([a-z_-]+)/.exec(line);
     if (answer) {
       status = answer[1];
@@ -131,7 +135,7 @@ export function installPath(stderr) {
   if (status === 'error') reason = /fast-path internal error: (.*)/.exec(stderr)?.[1] ?? reason;
   // `npm install` that npm resolved first: a fallback, then the Fast-Path installs npm's tree.
   if (status === 'done' && resolvedByNpm) status = 'done-after-resolve';
-  return { status, reason, extract };
+  return { status, reason, extract, ...(resolver && { resolver }) };
 }
 
 function show(value) {

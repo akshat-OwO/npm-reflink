@@ -1,5 +1,6 @@
 mod depth_flags;
 mod flags;
+mod left_open;
 mod shadowed;
 use std::{
     borrow::Cow,
@@ -8,6 +9,7 @@ use std::{
 };
 
 pub(crate) use flags::{DepFlags, FlagGraph, FlagWalk, LazyFlagGraph};
+pub(crate) use left_open::{LeftOpen, OpenEdges};
 
 use crate::{
     eligibility::{
@@ -161,6 +163,7 @@ pub(crate) fn first_problem_edge(
     trusts_peer_optional: &mut dyn FnMut() -> bool,
     unchecked_specs: UncheckedSpecs,
     adds_missing_optional: &dyn Fn() -> bool,
+    left_open: LeftOpen<'_>,
 ) -> Option<ProblemEdge> {
     let unverified = crate::overrides::OverriddenEdges::new();
     let overridden = verified_overrides.unwrap_or(&unverified);
@@ -184,7 +187,7 @@ pub(crate) fn first_problem_edge(
         let top = is_top_node(loc, workspace_paths);
         let checks_bundle = !loc.is_empty() && !workspace_paths.contains(loc);
         for (name, (spec, _)) in edge_specs(entry, top, legacy_peer_deps) {
-            if checks_bundle && bundles(entry, name) {
+            if checks_bundle && bundles(entry, name) || left_open.contains(loc, name) {
                 continue;
             }
             let peer = if legacy_peer_deps {
@@ -231,6 +234,7 @@ pub(crate) fn first_problem_edge(
             &visited,
             overridden,
             unchecked_specs,
+            left_open,
             &mut reached,
         )
     {
@@ -273,7 +277,7 @@ pub(crate) fn first_problem_edge(
             let Some(optional) = effective_peer(entry, name, top) else {
                 continue;
             };
-            if bundles(entry, name) {
+            if bundles(entry, name) || left_open.contains(loc, name) {
                 continue;
             }
             let (Some(Problem { detail, unchecked }), _) = edge_problem(
@@ -365,6 +369,7 @@ fn first_invalid_dependency(
     checked: &BTreeSet<&str>,
     overridden: &crate::overrides::OverriddenEdges,
     unchecked_specs: UncheckedSpecs,
+    left_open: LeftOpen<'_>,
     reached: &mut Option<Vec<bool>>,
 ) -> Option<ProblemEdge> {
     let entries: Vec<&LockfilePackage<'_>> = packages.values().collect();
@@ -384,7 +389,7 @@ fn first_invalid_dependency(
                 && verdict.unwrap_or(
                     unchecked_specs == UncheckedSpecs::ConfirmedByNpm || target.resolved.is_some(),
                 );
-            if in_range {
+            if in_range || left_open.contains(location, edge.name) {
                 continue;
             }
             let (Some(Problem { detail, unchecked }), _) = edge_problem(

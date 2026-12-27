@@ -13,7 +13,7 @@
 //     --base-bin <path> --base-sha <sha> \
 //     [--release-bin <path> --release-sha <sha>] \
 //     [--npm-bin <dir>] \
-//     [--profile <hook-noop|small-warm-store|small-empty-store-warm-cache|small-empty-store-cold-cache|private-files|post-resolve|bundled|scripts|all>] \
+//     [--profile <name|all>] \
 //     [--rounds <n>] [--aa-control | --no-aa-control] \
 //     [--counters | --no-counters] [--json-out <file>] \
 //     [--work-dir <dir>] [--keep-work-dir] [--seed <n>]
@@ -26,6 +26,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
+import { makeAppTree } from './bench-app.mjs';
 import { Registry } from './generated-parity/registry.mjs';
 
 export const COUNTER_PREFIX = '[npm-reflink] counters ';
@@ -36,6 +37,16 @@ export const PROFILE_NAMES = [
   'small-empty-store-cold-cache',
   'private-files',
   'post-resolve',
+  'resolve-peers',
+  'resolve-give-up-deep',
+  'resolve-give-up-stale',
+  'resolve-app-100',
+  'resolve-app-300',
+  'resolve-app-1000',
+  'resolve-give-up-app-100',
+  'resolve-give-up-app-300',
+  'resolve-give-up-app-1000',
+  'resolve-give-up-app-outdated',
   'bundled',
   'scripts',
 ];
@@ -432,6 +443,25 @@ function makeLinearChainPackages(prefix, count, extra = () => ({})) {
   return packages;
 }
 
+const pluginsOf = (count) =>
+  Object.fromEntries(Array.from({ length: count }, (_, i) => [`plugin-${i}`, '^1.0.0']));
+
+/** A host, and plugins that need it as a peer and have dependencies of their own. */
+function makePeerPackages(plugins, dependencies) {
+  const packages = { host: { '1.0.0': {}, '1.1.0': {} } };
+  for (let i = 0; i < plugins; i += 1) {
+    const own = Array.from({ length: dependencies }, (_, j) => `dep-${i}-${j}`);
+    for (const name of own) packages[name] = { '1.0.0': {}, '1.2.0': {} };
+    packages[`plugin-${i}`] = {
+      '1.0.0': {
+        dependencies: Object.fromEntries(own.map((name) => [name, '^1.0.0'])),
+        peerDependencies: { host: '^1.0.0', ...(i > 0 && { 'plugin-0': '*' }) },
+      },
+    };
+  }
+  return packages;
+}
+
 function buildProfileFixture(profileName) {
   const name = PROFILE_ALIASES[profileName] || profileName;
 
@@ -571,6 +601,72 @@ function buildProfileFixture(profileName) {
       freshCacheMode: 'reuse',
       removeLockfileEachTrial: true,
     };
+  }
+
+  const resolving = (packages, dependencies, fields) => ({
+    name,
+    packages,
+    rootManifest: { name: `bench-${name}`, version: '1.0.0', dependencies },
+    command: ['install', '--no-audit', '--no-fund'],
+    env: {},
+    noProject: false,
+    isHookNoop: false,
+    freshHomeEachTrial: false,
+    freshStoreEachTrial: false,
+    freshCacheMode: 'reuse',
+    removeLockfileEachTrial: true,
+    // Longer than any run, so that every round finds the packuments fresh.
+    cacheControl: 'public, max-age=86400',
+    ...fields,
+  });
+
+  if (name === 'resolve-peers') {
+    return resolving(makePeerPackages(6, 12), { host: '^1.0.0', ...pluginsOf(6) }, {
+      description: '`npm install` without lockfile, 6 plugins with peers and 12 dependencies each (warm store)',
+    });
+  }
+
+  if (name === 'resolve-give-up-deep') {
+    const count = 300;
+    const packages = makeLinearChainPackages('deep', count, (i) =>
+      i === count ? { $stale: true } : {},
+    );
+    return resolving(packages, { 'deep-pkg-01': '1.0.0' }, {
+      description: '`npm install` without lockfile, a chain of 300 packages whose last one has a stale packument',
+    });
+  }
+
+  const resolvedAppOf = /^resolve-app-(\d+)$/.exec(name)?.[1];
+  if (resolvedAppOf) {
+    const app = makeAppTree('app', Number(resolvedAppOf));
+    return resolving(app.packages, app.dependencies, {
+      description: `\`npm install\` without lockfile, an application of about ${resolvedAppOf} packages (warm store)`,
+    });
+  }
+
+  const appOf = /^resolve-give-up-app-(\d+)$/.exec(name)?.[1];
+  if (appOf) {
+    const app = makeAppTree('app', Number(appOf), { stale: true });
+    return resolving(app.packages, app.dependencies, {
+      description: `\`npm install\` without lockfile, an application of about ${appOf} packages, one of the last with a stale packument`,
+    });
+  }
+
+  if (name === 'resolve-give-up-app-outdated') {
+    const app = makeAppTree('app', 300);
+    const added = makeAppTree('added', 100, { stale: true });
+    return resolving({ ...app.packages, ...added.packages }, { ...app.dependencies, ...added.dependencies }, {
+      description: '`npm install` with an outdated lockfile of about 300 packages, 100 new ones, one of the last with a stale packument',
+      removeLockfileEachTrial: false,
+      lockfileDependencies: app.dependencies,
+    });
+  }
+
+  if (name === 'resolve-give-up-stale') {
+    return resolving(makePeerPackages(20, 14), { host: '^1.0.0', ...pluginsOf(20) }, {
+      description: '`npm install` without lockfile, about 300 packages whose packuments are all stale',
+      cacheControl: 'public, max-age=0',
+    });
   }
 
   if (name === 'bundled') {
@@ -1094,7 +1190,11 @@ export async function runBench(opts) {
       const fixture = buildProfileFixture(rawProfileName);
       const profileName = fixture.name;
       if (!fixture.noProject) {
-        registry.serve({ packages: fixture.packages, publicTarballs: false });
+        registry.serve({
+          packages: fixture.packages,
+          publicTarballs: false,
+          cacheControl: fixture.cacheControl,
+        });
       }
 
       const profileDir = path.join(workDir, `profile-${profileName}`);
@@ -1130,7 +1230,11 @@ export async function runBench(opts) {
         fs.mkdirSync(templateDir, { recursive: true });
         fs.writeFileSync(
           path.join(templateDir, 'package.json'),
-          `${JSON.stringify(fixture.rootManifest, null, 2)}\n`,
+          `${JSON.stringify(
+            { ...fixture.rootManifest, ...(fixture.lockfileDependencies && { dependencies: fixture.lockfileDependencies }) },
+            null,
+            2,
+          )}\n`,
         );
         if (!fixture.removeLockfileEachTrial) {
           const genHome = path.join(profileDir, 'gen-home');
@@ -1155,7 +1259,9 @@ export async function runBench(opts) {
         lockfileText = fixture.removeLockfileEachTrial
           ? null
           : fs.readFileSync(path.join(templateDir, 'package-lock.json'), 'utf8');
-        manifestText = fs.readFileSync(path.join(templateDir, 'package.json'), 'utf8');
+        manifestText = fixture.lockfileDependencies
+          ? `${JSON.stringify(fixture.rootManifest, null, 2)}\n`
+          : fs.readFileSync(path.join(templateDir, 'package.json'), 'utf8');
 
         if (fixture.freshCacheMode === 'clone-warm') {
           cacheTemplate = path.join(profileDir, 'cache-template');

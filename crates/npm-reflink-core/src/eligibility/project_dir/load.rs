@@ -78,6 +78,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                     path: lock_path.display().to_string(),
                 });
                 evaluated.resolvable = install_flags_and_config_supported(&command, &args, &config);
+                evaluated.config = Some(config);
                 return evaluated;
             }
             Err(err) => {
@@ -188,7 +189,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                                      entries from `package.json`, and it can't be written: {err}"
                                 ),
                             },
-                            LockfileSaveReason::Recomputed => {
+                            LockfileSaveReason::Recomputed | LockfileSaveReason::ResolvedHere => {
                                 IneligibleReason::LockfileFormatMismatch {
                                     detail: format!(
                                         "`npm install` re-saves `{}` with fields it recomputes, \

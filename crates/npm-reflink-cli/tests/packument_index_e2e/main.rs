@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write as _,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{Arc, Mutex},
@@ -29,6 +30,8 @@ use support::*;
 mod cold_ingest;
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod resolver;
 #[cfg(test)]
 mod support;
 #[cfg(test)]

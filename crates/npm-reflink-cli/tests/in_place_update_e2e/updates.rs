@@ -70,6 +70,11 @@ fn check_next_expecting(
         "{label}: in-place Fast-Path update ({expect:?}):\n{fast_stderr}"
     );
     assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: summary");
+    assert_eq!(
+        scripts_to_review(&fast),
+        scripts_to_review(&plain),
+        "{label}: install scripts to review"
+    );
     assert_projects_match(vanilla, hooked);
     assert_build_output_like_npm(label, vanilla, hooked, expect == Expect::InPlace);
 
@@ -88,6 +93,32 @@ fn check_next_expecting(
         "{label}: second summary"
     );
     assert_projects_match(vanilla, hooked);
+}
+
+pub(super) fn scripts_to_review(out: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| line.starts_with("npm warn install-scripts"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn in_place_update_lists_the_install_scripts_of_kept_packages_as_npm_does() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let one = h.project_files("gen-kept", &[("keep", "^1.0.0"), (SCRIPTED, "^1.0.0")]);
+    let two = h.project_files(
+        "gen-kept-added",
+        &[
+            ("added", "^1.0.0"),
+            ("keep", "^1.0.0"),
+            (SCRIPTED, "^1.0.0"),
+        ],
+    );
+    check_update(&h, "kept-script", &one, &two);
 }
 
 #[test]

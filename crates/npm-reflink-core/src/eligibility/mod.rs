@@ -49,7 +49,7 @@ use funding::*;
 use git::*;
 pub(crate) use install_options::should_omit;
 use install_options::*;
-pub use install_options::{IncludeType, InstallCommand, InstallStrategy, OmitType};
+pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};
 use links::*;
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
@@ -70,7 +70,7 @@ pub use plan::{
     PlannedNodeKind, PrefetchSpec, RegistryManifest,
 };
 pub(crate) use plan::{
-    EntryTexts, LockfileSaveReason, WorkspaceLinkBins, normalizes_bin_on_materialize,
+    EntryTexts, LockfileSaveReason, ResolvedHere, WorkspaceLinkBins, normalizes_bin_on_materialize,
 };
 pub use platform::Platform;
 use platform::*;
@@ -79,8 +79,8 @@ pub use project_dir::{
     evaluate_dir_all_reasons, evaluate_dir_with_context, evaluate_dir_with_integrity_dirs,
 };
 pub(crate) use project_dir::{
-    evaluate_dir_collect, evaluate_dir_skipping, evaluate_lockfile_raw, registry_access,
-    written_workspaces,
+    ProjectInputs, could_resolve_here, evaluate_dir_collect, evaluate_dir_skipping,
+    evaluate_lockfile_raw, evaluate_resolving_here, registry_access, written_workspaces,
 };
 pub(crate) use reason::{AllReasons, FirstReason, ReasonSink, UnplannedScriptEntry};
 pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons};
@@ -94,6 +94,7 @@ use unpruned_flags::UnprunedFlags;
 use crate::{
     bundle_synthesis::bundled_lockfile,
     extraneous::BinDirStep,
+    ideal_tree::LeftOpen,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
         Sha1Digest, TarballRewrite,

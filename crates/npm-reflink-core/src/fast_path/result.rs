@@ -129,10 +129,6 @@ pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
         .collect()
 }
 
-fn default_color() -> bool {
-    true
-}
-
 fn default_progress() -> bool {
     true
 }
@@ -170,6 +166,8 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overridden_peers: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_warnings: Vec<crate::eligibility::ConfigWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
@@ -182,8 +180,8 @@ pub struct FastPathResult {
     pub quiet: bool,
     #[serde(default = "default_result_loglevel")]
     pub loglevel: String,
-    #[serde(default = "default_color")]
-    pub color: bool,
+    #[serde(default)]
+    pub color: crate::eligibility::Colors,
     #[serde(default = "default_progress")]
     pub progress: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -291,6 +289,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
+            overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
@@ -355,6 +354,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
+            overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
@@ -413,6 +413,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: FundingCount::default(),
             engine_warnings: Vec::new(),
+            overridden_peers: Vec::new(),
             config_warnings: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
@@ -421,7 +422,7 @@ impl FastPathResult {
             silent: false,
             quiet: false,
             loglevel: default_result_loglevel(),
-            color: true,
+            color: crate::eligibility::Colors::default(),
             progress: true,
             timing: false,
             progress_report: None,

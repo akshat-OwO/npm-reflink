@@ -192,6 +192,7 @@ Set these for one command, as in `NPM_REFLINK=0 npm ci`, or in your shell profil
 | `NPM_REFLINK_NATIVE_FETCH=0` | Downloads missing packages with npm's own pacote, as npm-reflink 0.7.0 and before do, instead of [in the npm-reflink binary](how-it-works.md#fast-path-prefetch). |
 | `NPM_REFLINK_RESOLVE_PREFETCH=0` | Turns off only [Resolution Prefetch](how-it-works.md#resolution-prefetch). |
 | `NPM_REFLINK_POST_RESOLVE=0` | Sends `npm install` with a missing or out-of-date lockfile to npm, instead of installing the tree npm resolved with the [Fast-Path Install](how-it-works.md#fast-path-install). |
+| `NPM_REFLINK_RESOLVER=0` | Turns off the [In-Process Resolver](how-it-works.md#in-process-resolver). npm resolves every missing or out-of-date lockfile. |
 | `NPM_REFLINK_BUILD_CACHE=0` | Turns off [built dependencies](how-it-works.md#built-dependencies). Every dependency's install scripts run, as with npm. |
 | `NPM_REFLINK_NATIVE_SCRIPTS=0` | Runs lifecycle scripts through npm's own code after a Fast-Path Install, instead of [npm-reflink's](how-it-works.md#fast-path-install). Slower, with the same result. |
 | `NPM_REFLINK_GIT_CACHE=0` | Turns off reuse of prepared [Git dependencies](how-it-works.md#git-dependencies). Projects with Git dependencies go to npm. |

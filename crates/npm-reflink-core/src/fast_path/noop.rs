@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     bin_links::{BinLinksError, plan_bin_links, relink_bins},
-    eligibility::{Plan, PlannedNodeKind, node_modules_depth},
+    eligibility::{Plan, PlannedNodeKind},
     fast_path::{
         HIDDEN_LOCKFILE_FORMAT_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         in_place::CreatedDirs,
@@ -20,17 +20,16 @@ use crate::{
         publish::{begin_publication, replace_hidden_lockfile},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
-            LifecycleEvent, NodeScriptInfo, UnreviewedScript, make_unreviewed_entry,
+            LifecycleEvent, NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON,
             plan::queue_linked_workspace_runs,
-            read_pkg_install_scripts,
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
-            script_package_for_node,
+            script_package_for_node, unreviewed_in_tree,
         },
         store_access::{set_file_modified, touch_file_now},
     },
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenLockfileRewrite, NoopTree, en_locale_cmp,
-        hidden_lockfile_needs_format, noop_tree_state, rewrite_hidden_lockfile_format,
+        HIDDEN_LOCKFILE_REL, HiddenLockfileRewrite, NoopTree, hidden_lockfile_needs_format,
+        noop_tree_state, rewrite_hidden_lockfile_format,
     },
     lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy},
@@ -53,7 +52,21 @@ pub(crate) fn build_noop_or_fallback(
 ) -> Option<FastPathResult> {
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut workspace_dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
-    let mut unreviewed_scripts: Vec<UnreviewedScript> = Vec::new();
+    let mut unreviewed_scripts = unreviewed_in_tree(&opts.cwd, &plan.nodes, policy);
+    if policy.strict_allow_scripts() && !unreviewed_scripts.is_empty() {
+        let elapsed = total_start.elapsed();
+        if opts.debug {
+            timings.emit_debug(
+                FastPathStatus::Fallback,
+                Some(STRICT_ALLOW_SCRIPTS_REASON),
+                elapsed,
+            );
+        }
+        return Some(FastPathResult::fallback(
+            STRICT_ALLOW_SCRIPTS_REASON,
+            elapsed,
+        ));
+    }
 
     if !policy.ignore_scripts() {
         for node in &plan.nodes {
@@ -98,42 +111,6 @@ pub(crate) fn build_noop_or_fallback(
                             });
                         }
                         Decision::Skip(_) => {}
-                    }
-                }
-                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-                    if policy.has_script_policy() =>
-                {
-                    let pkg_dir = opts.cwd.join(&node.path);
-                    if !node.mutable && !pkg_dir.join("binding.gyp").is_file() {
-                        continue;
-                    }
-                    let git = matches!(node.kind, PlannedNodeKind::Git { .. });
-                    let events = read_pkg_install_scripts(&pkg_dir, node.mutable && git);
-                    let effective_events = if events.is_empty() && node.mutable {
-                        vec![(
-                            LifecycleEvent::Install,
-                            "(install scripts present)".to_owned(),
-                        )]
-                    } else if events.is_empty() {
-                        continue;
-                    } else {
-                        events
-                    };
-                    let script_pkg = script_package_for_node(node, true);
-                    if policy.strict_allow_scripts() && policy.is_unreviewed(&script_pkg) {
-                        let elapsed = total_start.elapsed();
-                        if opts.debug {
-                            timings.emit_debug(
-                                FastPathStatus::Fallback,
-                                Some("strict-allow-scripts"),
-                                elapsed,
-                            );
-                        }
-                        return Some(FastPathResult::fallback("strict-allow-scripts", elapsed));
-                    }
-                    if policy.is_unreviewed(&script_pkg) {
-                        unreviewed_scripts
-                            .push(make_unreviewed_entry(&script_pkg, &effective_events));
                     }
                 }
                 PlannedNodeKind::Package { .. }
@@ -198,11 +175,7 @@ pub(crate) fn build_noop_or_fallback(
             return Some(FastPathResult::fallback(reason, elapsed));
         }
     };
-    unreviewed_scripts.sort_by(|a, b| {
-        node_modules_depth(&a.location)
-            .cmp(&node_modules_depth(&b.location))
-            .then_with(|| en_locale_cmp(&a.location, &b.location))
-    });
+    unreviewed_scripts.sort_by(|a, b| plan.compare_as_npm_lists(&a.location, &b.location));
 
     let refreshed = match hidden_lockfile_needs_format(&opts.cwd, plan, manifests) {
         Ok(false) => Ok(()),

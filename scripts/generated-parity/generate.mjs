@@ -106,7 +106,7 @@ export class Random {
 }
 
 /** A range that at least one version matches, and the version it was made from. */
-function rangeFor(random, versions) {
+export function rangeFor(random, versions) {
   const version = random.pick(versions);
   // Only a range that names a prerelease matches it.
   if (version === PRERELEASE) return { range: random.pick([version, `^${version}`]), version };

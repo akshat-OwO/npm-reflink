@@ -46,6 +46,7 @@ fn problem_with(
         &mut || trusts,
         unchecked_specs,
         &|| adds_missing_optional,
+        LeftOpen::Nothing,
     )
 }
 
@@ -489,4 +490,42 @@ fn older_npm_resolves_a_missing_optional_dependency_of_a_package_with_an_invalid
         let gone = || ("node_modules/a".to_owned(), "gone".to_owned());
         assert_eq!(found, expected.then(gone), "{case}");
     }
+}
+
+#[test]
+fn an_edge_the_resolver_has_checked_is_no_problem() {
+    let raw = serde_json::json!({
+        "lockfileVersion": 3,
+        "packages": {
+            "": { "dependencies": { "host": "1.0.0", "lib": "1.0.0" } },
+            "node_modules/host": {
+                "version": "1.0.0",
+                "dependencies": { "lib": "npm:other@1.x" },
+            },
+            "node_modules/lib": { "version": "1.0.0" },
+        },
+    })
+    .to_string();
+    let lock = parse(&raw);
+    let packages = lock.packages.as_ref().unwrap();
+    let graph = crate::eligibility::build_lockfile_graph(packages, &BTreeSet::new(), false);
+    let with = |left_open| {
+        first_problem_edge(
+            packages,
+            &graph,
+            &BTreeSet::new(),
+            false,
+            Some(&BTreeSet::new()),
+            &mut || false,
+            UncheckedSpecs::ConfirmedByNpm,
+            &|| true,
+            left_open,
+        )
+        .map(|edge| (edge.from, edge.name))
+    };
+    let edge = ("node_modules/host".to_owned(), "lib".to_owned());
+    assert_eq!(with(LeftOpen::Nothing), Some(edge));
+    let mut checked = OpenEdges::default();
+    checked.record("node_modules/host", "lib");
+    assert_eq!(with(LeftOpen::Listed(&checked)), None);
 }

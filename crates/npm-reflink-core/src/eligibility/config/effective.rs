@@ -15,7 +15,7 @@ pub(in crate::eligibility) struct EffectiveConfig {
     pub(in crate::eligibility) foreground_scripts: bool,
     pub(in crate::eligibility) strict_allow_scripts: bool,
     pub(in crate::eligibility) dangerously_allow_all_scripts: bool,
-    pub(in crate::eligibility) color: bool,
+    pub(in crate::eligibility) color: Colors,
     pub(in crate::eligibility) loglevel: String,
     pub(in crate::eligibility) progress: bool,
     pub(in crate::eligibility) audit_requested: bool,
@@ -35,6 +35,17 @@ pub(in crate::eligibility) struct EffectiveConfig {
     pub(in crate::eligibility) lockfile_version: Option<String>,
     pub(in crate::eligibility) refused_lockfile_version: Option<String>,
     pub(in crate::eligibility) config_warnings: Vec<ConfigWarning>,
+}
+
+impl EffectiveConfig {
+    pub(in crate::eligibility) fn allow_remote_mode(&self) -> AllowSourceMode {
+        self.allow_remote
+            .unwrap_or(if self.npm_major.is_some_and(|major| major < 12) {
+                AllowSourceMode::All
+            } else {
+                AllowSourceMode::None
+            })
+    }
 }
 
 pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
@@ -306,7 +317,13 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         })?;
     }
 
-    let color = resolve_value_in(sink, &layers, "color", |l| l.color.as_ref(), true)?;
+    let color = resolve_value_in(
+        sink,
+        &layers,
+        "color",
+        |l| l.color.as_ref(),
+        Colors::default(),
+    )?;
     let timing = layers
         .iter()
         .filter_map(|(_, layer)| layer.timing)

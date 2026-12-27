@@ -1,4 +1,7 @@
+use std::cmp::Ordering;
+
 use super::*;
+use crate::hidden_lockfile::en_locale_cmp;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
@@ -59,6 +62,13 @@ pub struct LeftOutPackage {
     pub bins: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedHere {
+    pub(crate) extraneous: ExtraneousFlags,
+    pub(crate) overridden_peers: Vec<serde_json::Value>,
+    pub(crate) locations_in_npms_order: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub command: InstallCommand,
@@ -74,8 +84,8 @@ pub struct Plan {
     pub strict_allow_scripts: bool,
     #[serde(default)]
     pub dangerously_allow_all_scripts: bool,
-    #[serde(default = "default_true")]
-    pub color: bool,
+    #[serde(default)]
+    pub color: Colors,
     #[serde(default = "default_loglevel")]
     pub loglevel: String,
     #[serde(default = "default_true")]
@@ -133,6 +143,8 @@ pub struct Plan {
     pub(crate) saves_lockfile: bool,
     #[serde(skip)]
     pub noop_lockfile_save: Option<Box<LockfileSave>>,
+    #[serde(skip)]
+    pub(crate) resolved_here: Option<Box<ResolvedHere>>,
     #[serde(skip)]
     pub has_unnormalized_bins: bool,
     #[serde(skip)]
@@ -205,6 +217,7 @@ pub(crate) enum LockfileSaveReason {
     NormalizedBin,
     TopEntry,
     Recomputed,
+    ResolvedHere,
     #[default]
     FormatMismatch,
 }
@@ -228,6 +241,19 @@ impl LockfileSave {
             converted: None,
             reason: LockfileSaveReason::Recomputed,
         }
+    }
+
+    pub(in crate::eligibility) fn of_resolved(contents: String) -> Self {
+        Self {
+            contents,
+            reason: LockfileSaveReason::ResolvedHere,
+            ..Self::of_recomputed()
+        }
+    }
+
+    pub(in crate::eligibility) fn saving(self, contents: String, planned: &str) -> Option<Self> {
+        let is_on_disk = self.reason != LockfileSaveReason::ResolvedHere && contents == planned;
+        (!is_on_disk).then_some(Self { contents, ..self })
     }
 }
 
@@ -312,8 +338,8 @@ impl Plan {
                 .recomputed
                 .rewrite_lockfile(lockfile_raw, format)
                 .ok()
-                .filter(|contents| contents != lockfile_raw)
-                .map(|contents| Box::new(LockfileSave { contents, ..*save }));
+                .and_then(|contents| save.saving(contents, lockfile_raw))
+                .map(Box::new);
             self.lockfile_save.clone_from(&self.noop_lockfile_save);
         }
     }
@@ -373,6 +399,48 @@ impl Plan {
             converted: fresh.converted,
             reason: fresh.reason,
         }))
+    }
+
+    pub(crate) fn save_with_bundles(
+        &mut self,
+        lockfile_raw: &str,
+        format: &crate::json_format::JsonFormat,
+    ) -> Result<(), String> {
+        if self.is_resolved_here() {
+            let contents = self.recomputed.rewrite_lockfile(lockfile_raw, format)?;
+            self.lockfile_save = Some(Box::new(LockfileSave::of_resolved(contents)));
+            self.noop_lockfile_save.clone_from(&self.lockfile_save);
+        }
+        Ok(())
+    }
+
+    pub(in crate::eligibility) fn save_planned(&mut self, lockfile_raw: &str) {
+        self.noop_lockfile_save = self
+            .noop_lockfile_save
+            .take()
+            .and_then(|save| save.saving(lockfile_raw.to_owned(), lockfile_raw))
+            .map(Box::new);
+        self.lockfile_save.clone_from(&self.noop_lockfile_save);
+    }
+
+    pub(crate) fn is_resolved_here(&self) -> bool {
+        self.resolved_here.is_some()
+    }
+
+    pub(crate) fn overridden_peers(&self) -> Vec<serde_json::Value> {
+        let resolved = self.resolved_here.as_ref();
+        resolved.map_or_else(Vec::new, |resolved| resolved.overridden_peers.clone())
+    }
+
+    pub(crate) fn compare_as_npm_lists(&self, a: &str, b: &str) -> Ordering {
+        let place = |loc: &str| {
+            let listed = &self.resolved_here.as_ref()?.locations_in_npms_order;
+            listed.iter().position(|listed| listed == loc)
+        };
+        place(a)
+            .cmp(&place(b))
+            .then_with(|| node_modules_depth(a).cmp(&node_modules_depth(b)))
+            .then_with(|| en_locale_cmp(a, b))
     }
 
     pub fn is_linked(&self) -> bool {
