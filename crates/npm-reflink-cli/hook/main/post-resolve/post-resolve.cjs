@@ -214,7 +214,9 @@ async function postResolveLoadBundles(arb, tree, bundlers, result) {
     if (node.root !== tree || !placed.has(postResolveLocation(node))) {
       continue;
     }
-    await postResolveLoadBundle(arb, node, node.path, new Set(node.children.keys()));
+    const source = result.bundleSources?.[postResolveLocation(node)];
+    const dir = source && realStoreEntry(require('node:fs'), { storeEntry: source });
+    await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
     loaded += 1;
   }
   return loaded;

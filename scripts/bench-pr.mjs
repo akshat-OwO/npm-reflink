@@ -27,6 +27,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import { makeAppTree } from './bench-app.mjs';
+import { generateCase } from './generated-parity/generate.mjs';
 import { Registry } from './generated-parity/registry.mjs';
 
 export const COUNTER_PREFIX = '[npm-reflink] counters ';
@@ -48,6 +49,7 @@ export const PROFILE_NAMES = [
   'resolve-give-up-app-1000',
   'resolve-give-up-app-outdated',
   'bundled',
+  'shadowed-bundle',
   'scripts',
 ];
 export const PROFILE_ALIASES = {
@@ -619,6 +621,13 @@ function buildProfileFixture(profileName) {
     cacheControl: 'public, max-age=86400',
     ...fields,
   });
+
+  if (name === 'shadowed-bundle') {
+    const { packages, files } = generateCase(name);
+    return resolving(packages, files['package.json'].dependencies, {
+      description: 'Warm `npm install` that replaces a shipped copy with the registry version',
+    });
+  }
 
   if (name === 'resolve-peers') {
     return resolving(makePeerPackages(6, 12), { host: '^1.0.0', ...pluginsOf(6) }, {

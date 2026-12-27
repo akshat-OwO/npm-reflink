@@ -100,6 +100,7 @@ pub enum FastPathStatus {
     Fallback,
     Git,
     GitProbe,
+    FetchBundles,
     Prefetch,
     Interrupted,
 }
@@ -202,6 +203,10 @@ pub struct FastPathResult {
     pub git_probe: Vec<GitProbeRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_prepare: Vec<GitPrepareRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle_specs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bundle_sources: BTreeMap<String, PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<PrefetchRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -311,6 +316,8 @@ impl FastPathResult {
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
+            bundle_specs: Vec::new(),
+            bundle_sources: BTreeMap::new(),
             prefetch: Vec::new(),
             early_staging: false,
             fetches_natively: false,
@@ -377,6 +384,8 @@ impl FastPathResult {
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
+            bundle_specs: Vec::new(),
+            bundle_sources: BTreeMap::new(),
             prefetch: Vec::new(),
             early_staging: false,
             fetches_natively: false,
@@ -437,6 +446,8 @@ impl FastPathResult {
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
+            bundle_specs: Vec::new(),
+            bundle_sources: BTreeMap::new(),
             prefetch: Vec::new(),
             early_staging: false,
             fetches_natively: false,

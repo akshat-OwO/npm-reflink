@@ -228,3 +228,30 @@ function postResolveUseInstalledManifests(fetched, installed) {
   }
   return changed;
 }
+
+async function fetchBundleCopies(x, opts, specs) {
+  const { pacote, spawn, bin } = x;
+  const worker = x.ensureClient(opts);
+  const fetch = async (spec) => {
+    const fetcher = x.getFetcher(spec, { ...opts, resolved: null, integrity: null });
+    if (!(fetcher instanceof pacote.RegistryFetcher) || fetcher.spec.type !== 'version') {
+      throw new Error(`expected an exact registry version for ${spec}`);
+    }
+    const manifest = await fetcher.manifest();
+    const integrity = pickSha512(manifest._integrity);
+    if (!integrity) {
+      throw new Error(`missing registry integrity for ${spec}`);
+    }
+    const found = await worker.request({ op: 'ingest-cached', integrity });
+    if (!found || !found.ok || !['present', 'cacache'].includes(found.ingested)) {
+      await downloadIntoStore({ spawn, bin, worker, fetcher, integrity });
+    }
+    return [spec, integrity];
+  };
+  const results = await settleBounded(specs, prefetchLimit(opts), () => 'registry', fetch);
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed) {
+    throw failed.reason;
+  }
+  return Object.fromEntries(results.map((result) => result.value));
+}

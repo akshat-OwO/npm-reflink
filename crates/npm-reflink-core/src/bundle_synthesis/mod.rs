@@ -24,7 +24,7 @@ pub(crate) enum Synthesis {
     Unchanged,
     Lockfile {
         raw: String,
-        uncounted: BTreeSet<String>,
+        uncounted: BTreeMap<String, String>,
         unpacked: BTreeSet<String>,
         missing_from_bundles: BTreeSet<String>,
     },
@@ -197,7 +197,13 @@ pub(crate) fn synthesize_omitted_bundles(
     match serde_json::to_string(&lock_json) {
         Ok(raw) => Synthesis::Lockfile {
             raw,
-            uncounted,
+            uncounted: uncounted
+                .into_iter()
+                .filter_map(|loc| {
+                    let pkg = &found.get(&loc)?.pkg;
+                    Some((loc, format!("{}@{}", pkg.name, pkg.version)))
+                })
+                .collect(),
             missing_from_bundles: missing,
             unpacked: found.into_keys().collect(),
         },
@@ -207,10 +213,13 @@ pub(crate) fn synthesize_omitted_bundles(
     }
 }
 
-pub(crate) fn without_bundle_marks(lockfile_raw: &str, locs: &BTreeSet<String>) -> Option<String> {
+pub(crate) fn without_bundle_marks(
+    lockfile_raw: &str,
+    locs: &BTreeMap<String, String>,
+) -> Option<String> {
     let mut lock_json: Value = serde_json::from_str(lockfile_raw).ok()?;
     let packages = lock_json.get_mut("packages")?.as_object_mut()?;
-    for loc in locs {
+    for loc in locs.keys() {
         packages.get_mut(loc)?.as_object_mut()?.remove("inBundle");
     }
     serde_json::to_string(&lock_json).ok()

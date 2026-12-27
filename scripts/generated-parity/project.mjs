@@ -52,9 +52,10 @@ function describeEdit(edit) {
 export function describeCase(testCase) {
   const out = ['registry:'];
   for (const [name, versions] of Object.entries(testCase.packages)) {
-    for (const [version, { $bundled, $binMode, ...fields }] of Object.entries(versions)) {
+    for (const [version, { $bundled, $markBundled, $binMode, ...fields }] of Object.entries(versions)) {
       const notes = [];
       if ($bundled) notes.push(`tarball bundles ${Object.entries($bundled).map((entry) => entry.join('@')).join(', ')}`);
+      if ($markBundled) notes.push('bundled copies have a license and distinct index.js files');
       if ($binMode === 0o644) notes.push('bin files have mode 0644');
       const suffix = notes.length > 0 ? `  (${notes.join('; ')})` : '';
       out.push(`  ${name}@${version} ${JSON.stringify(fields)}${suffix}`);

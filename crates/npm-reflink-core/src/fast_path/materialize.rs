@@ -268,6 +268,28 @@ pub(crate) fn materialize_plan_nodes(
         }
     }
 
+    for (location, integrity) in &plan.unpack_skips.registry_copies {
+        let dst = resolve_planned_in_staged(cwd, staged_nm_roots, location)?;
+        let entry = entries
+            .get(integrity)
+            .ok_or_else(|| FastPathError::MissingStoreEntry {
+                integrity: integrity.to_sri(),
+                path: store.entry_path(integrity),
+            })?;
+        remove_tree_force(&dst).map_err(|source| FastPathError::Io {
+            operation: "remove_bundled_copy",
+            path: dst.clone(),
+            source,
+        })?;
+        materializer
+            .materialize_package(entry, &dst, true, Umask::new(plan.npm_umask))
+            .map_err(|source| FastPathError::Materialize {
+                package: location.clone(),
+                src: entry.path().to_path_buf(),
+                dst,
+                source,
+            })?;
+    }
     let staged_copies = plan
         .unpack_skips
         .bundled

@@ -31,6 +31,7 @@ on:
           - private-files
           - post-resolve
           - bundled
+          - shadowed-bundle
           - scripts
         default: all
       rounds:

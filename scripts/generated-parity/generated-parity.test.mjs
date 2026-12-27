@@ -104,6 +104,19 @@ test('an edit sets, deletes and creates, and drops a section it empties', () => 
   assert.deepEqual(manifest, { name: 'a', dependencies: { b: '1' } });
 });
 
+test('the shadowed bundle reveals which copy npm installed', () => {
+  const { packages } = generateCase('shadowed-bundle');
+  const contents = (name, version) => gunzipSync(tarball(packages, name, version)).toString('latin1');
+  const parent = contents('outer', '1.0.0');
+  for (const [name, version] of [['inner', '1.0.0'], ['leaf', '2.0.0']]) {
+    assert.ok(parent.includes(`module.exports = '${name}@${version} bundled';`));
+    assert.ok(contents(name, version).includes(`module.exports = '${name}@${version}';`));
+  }
+  assert.ok(parent.includes('"license": "MIT"'));
+  assert.ok(!contents('leaf', '2.0.0').includes('"license"'));
+  assert.ok(!parent.includes('$markBundled'));
+});
+
 test('the registry serves what npm checks', async () => {
   const packages = {
     '@s/a': { '1.0.0': { bin: 'cli.js', scripts: { install: 'x' }, $bundled: { b: '1.0.0' } } },
@@ -311,8 +324,8 @@ test('a rule for a bundled package leaves the other packages alone', () => {
     stdout: `\nadded ${count} packages in 2s\n`,
     hidden: JSON.stringify({ packages: { 'node_modules/a': packages['node_modules/a'], 'node_modules/a/node_modules/c': { inBundle } } }),
   });
-  assert.deepEqual(known(added(4), added(3), resolved), [['bundled package counted as added'], 0, false]);
-  assert.deepEqual(known(added(4), added(3, true)), [['bundled package counted as added'], 0, true], 'from the lockfile');
+  assert.deepEqual(known(added(4), added(3), resolved), [[], 2, false]);
+  assert.deepEqual(known(added(4), added(3, true)), [[], 3, false], 'from the lockfile');
   assert.deepEqual(known(added(5), added(3), resolved)[0], [], 'more than it bundles');
   const marked = (at, resolvedTo, inBundle) => ({
     hidden: JSON.stringify({ packages: { 'node_modules/a': packages['node_modules/a'], [at]: { resolved: resolvedTo, inBundle } } }),
@@ -585,12 +598,11 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ stderr: tar }, {}, linked)[0], [], 'the install did not fail');
 });
 
-test('adds up the skipped and the bundled packages that npm counts', () => {
+test('a skipped package does not excuse a wrong bundle count', () => {
   const packages = { 'node_modules/a': { bundleDependencies: ['b'] }, 'node_modules/a/node_modules/c': {} };
   const adds = (added, hidden) => ({ packages, stdout: `\nadded ${added} packages in 2s\n`, hidden: JSON.stringify({ packages: hidden }) });
   const skipped = { 'node_modules/s': { ideallyInert: true } };
-  const rules = ['ideallyInert packages', 'bundled package counted as added'];
-  assert.deepEqual(known(adds(5, skipped), adds(3, {})), [rules, 0, true]);
+  assert.deepEqual(known(adds(5, skipped), adds(3, {})), [['ideallyInert packages'], 2, true]);
   assert.ok(known(adds(6, skipped), adds(3, {}))[1] > 0, 'one more than both');
 
   const linked = { status: 'done-after-resolve', testCase: { npmrc: { 'install-strategy': 'linked' } } };

@@ -43,6 +43,7 @@ Available `--profile` values:
 - `private-files`: 28-package `npm ci` with `NPM_REFLINK_HARDLINKS=0` (warm store).
 - `post-resolve`: 18-package `npm install` without a lockfile (post-resolve Fast-Path, warm store).
 - `bundled`: bundled dependencies plus regular dependencies (`npm ci`, warm store).
+- `shadowed-bundle` runs a warm `npm install` without a lockfile where npm replaces a shipped copy with registry files.
 - `scripts`: `npm ci` with a dependency `postinstall` script (warm store).
 - `resolve-peers`: `npm install` without a lockfile, with plugins that share peers and every packument fresh, so the In-Process Resolver does it.
 - `resolve-give-up-deep`: the same with a chain of 300 packages whose last one has a stale packument, so the In-Process Resolver reads the whole chain before it leaves the project to npm.
