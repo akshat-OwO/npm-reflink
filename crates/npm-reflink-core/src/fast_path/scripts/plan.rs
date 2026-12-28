@@ -147,7 +147,7 @@ pub(crate) fn resolve_plan_scripts(
                 }
             }
             PlannedNodeKind::Bundled { bundler, .. } => {
-                if !plan.rebuild_bundle {
+                if !plan.rebuilds(node) {
                     continue;
                 }
                 let Some(bundler_entry) = entry_by_path.get(bundler.as_str()) else {
@@ -178,6 +178,9 @@ pub(crate) fn resolve_plan_scripts(
                     gyp.insert(node.path.clone());
                 }
                 let script_pkg = script_package_for_node(node, true);
+                if policy.is_unreviewed(&script_pkg) {
+                    unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
+                }
                 match policy.decide(&script_pkg) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {

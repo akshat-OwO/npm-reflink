@@ -243,9 +243,7 @@ pub(super) fn finish(
         &opts.cwd,
     );
     let counted = plan.nodes.iter().filter(|node| match node.kind {
-        PlannedNodeKind::Bundled { .. } => {
-            plan.unpack_skips.registry_copies.contains_key(&node.path)
-        }
+        PlannedNodeKind::Bundled { .. } => !node.installed_from_bundle(),
         PlannedNodeKind::Link { .. } => !plan.is_linked(),
         _ => {
             !plan.unlisted.contains(&node.path)

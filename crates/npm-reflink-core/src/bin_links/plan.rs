@@ -30,13 +30,10 @@ fn plan_bins_of(
             continue;
         }
         match node.kind {
-            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } => {
-                if !links_only {
-                    dep_nodes.push(node);
-                }
-            }
-            PlannedNodeKind::Bundled { .. } => {
-                if plan.rebuild_bundle && !links_only {
+            PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. } => {
+                if !links_only && plan.rebuilds(node) {
                     dep_nodes.push(node);
                 }
             }

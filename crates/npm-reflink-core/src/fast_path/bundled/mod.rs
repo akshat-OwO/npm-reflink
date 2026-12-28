@@ -80,7 +80,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         } => (raw, uncounted, unpacked, missing_from_bundles),
     };
     let skipped = plan.skipped_while_unpacking(config);
-    let replanned = match evaluate_lockfile_raw(
+    let mut replanned = match evaluate_lockfile_raw(
         &opts.cwd,
         "ci",
         argv,
@@ -106,7 +106,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     };
     if !uncounted.is_empty() {
         let mut needed = BTreeSet::new();
-        for node in &replanned.nodes {
+        for node in &mut replanned.nodes {
             let Some(spec) = uncounted.get(&node.path) else {
                 continue;
             };
@@ -128,6 +128,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
                     .bundle_sources
                     .insert(bundler.clone(), source.to_path_buf());
             }
+            node.in_bundle = false;
             plan.unpack_skips
                 .registry_copies
                 .insert(node.path.clone(), integrity);

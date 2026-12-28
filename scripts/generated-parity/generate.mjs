@@ -420,14 +420,14 @@ function shadowedBundle(seed) {
         $bundled: { inner: version, leaf: '2.0.0' },
         $markBundled: true,
       } },
-      inner: { [version]: {} },
-      leaf: { [version]: { os: ['npm-reflink-nowhere'] }, '2.0.0': {} },
+      inner: { [version]: { bin: 'inner.js' } },
+      leaf: { [version]: { os: ['npm-reflink-nowhere'] }, '2.0.0': { bin: 'leaf.js' } },
     },
     files: { 'package.json': { name: 'project', version, dependencies: { outer: version } } },
     steps: [
       { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
       { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--no-audit'] },
-      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--offline'] },
+      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--offline', '--no-rebuild-bundle'] },
     ],
   };
 }

@@ -173,7 +173,7 @@ pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool
     let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
     };
-    if matches!(node.kind, PlannedNodeKind::Bundled { .. }) && !plan.rebuild_bundle {
+    if !plan.rebuilds(node) {
         return true;
     }
     plan.bin_path_bins(node)
@@ -202,7 +202,7 @@ pub(crate) fn keeps_package_without_its_bin(
     plan.nodes
         .iter()
         .filter(|node| !staged.contains(node.path.as_str()))
-        .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }) || plan.rebuild_bundle)
+        .filter(|node| plan.rebuilds(node))
         .filter_map(|node| Some((node, split_nm_dir_and_entry(&node.path)?.0)))
         .any(|(node, nm_dir)| {
             plan.bin_path_bins(node).iter().any(|(name, target)| {
