@@ -11,7 +11,7 @@ use crate::{
     bin_links::PlannedBinLink,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::result::FastPathError,
-    lockfile::Manifest,
+    lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreEntry},
 };
@@ -367,6 +367,55 @@ pub(crate) fn npm_runs_ignored_prepare(policy: &Policy, npm_major: u32) -> bool 
 
 pub(crate) fn npm_prepares_links_anyway(ignore_scripts: bool, npm_major: u32) -> bool {
     ignore_scripts && npm_major < FIRST_NPM_MAJOR_IGNORING_PREPARE
+}
+
+pub(crate) fn linked_prepare_script(
+    cwd: &Path,
+    link_target: &str,
+    manifests: &ProjectManifests<'_>,
+) -> Option<String> {
+    if let Some(ws) = manifests.workspaces.get(link_target) {
+        return ws
+            .scripts
+            .get("prepare")
+            .filter(|cmd| !cmd.is_empty())
+            .map(|cmd| cmd.clone().into_owned());
+    }
+    let path = cwd.join(link_target).join("package.json");
+    fs::read_to_string(&path).ok().and_then(|raw| {
+        Manifest::parse_with_path(&raw, &path)
+            .ok()?
+            .scripts
+            .get("prepare")
+            .filter(|cmd| !cmd.is_empty())
+            .map(|cmd| cmd.clone().into_owned())
+    })
+}
+
+pub(crate) fn linked_events_for_install(
+    cwd: &Path,
+    link_target: &str,
+    manifests: &ProjectManifests<'_>,
+    policy: &Policy,
+    npm_major: u32,
+) -> Vec<(LifecycleEvent, String)> {
+    if let Some(ws_manifest) = manifests.workspaces.get(link_target) {
+        return workspace_events_for_install(
+            policy,
+            npm_major,
+            ws_manifest
+                .resolve_install_scripts(&cwd.join(link_target), true)
+                .into_iter()
+                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                .collect(),
+        );
+    }
+    if npm_runs_ignored_prepare(policy, npm_major)
+        && let Some(cmd) = linked_prepare_script(cwd, link_target, manifests)
+    {
+        return vec![(LifecycleEvent::Prepare, cmd)];
+    }
+    Vec::new()
 }
 
 pub(crate) fn workspace_events_for_install(

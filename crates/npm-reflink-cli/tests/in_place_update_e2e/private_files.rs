@@ -503,7 +503,7 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
 }
 
 #[test]
-fn a_workspace_prepare_runs_on_the_fast_path_with_private_files_on_npm_10() {
+fn a_linked_folder_prepare_runs_on_the_fast_path_with_private_files_on_npm_10() {
     if !assert_npm_available() {
         return;
     }
@@ -651,6 +651,106 @@ fn a_workspace_prepare_runs_on_the_fast_path_with_private_files_on_npm_10() {
             assert!(
                 fs::metadata(hooked.join(KEEP)).unwrap().nlink() > 1,
                 "add keeps hardlinks on npm 11+: {stderr}"
+            );
+        }
+    }
+
+    let local_gen = h.dir("fp-local-gen");
+    write_project(&local_gen, &with_file_dependency_for_workspace(&old));
+    h.npm(&local_gen, false, &["install", "--package-lock-only"]);
+    let mut local_files = with_file_dependency_for_workspace(&old);
+    local_files.push((
+        "package-lock.json".to_owned(),
+        fs::read_to_string(local_gen.join("package-lock.json")).unwrap(),
+    ));
+    let local_files = with_prepare(&local_files, EDIT_KEEP);
+    let [local_vanilla, local_hooked] =
+        ["fp-local-vanilla", "fp-local-hooked"].map(|side| h.dir(side));
+    for dir in [&local_vanilla, &local_hooked] {
+        write_project(dir, &local_files);
+    }
+    let plain = run(&local_vanilla, false, &["ci", "--ignore-scripts"]);
+    let out = run(&local_hooked, true, &["ci", "--ignore-scripts"]);
+    let stderr = stderr_str(&out);
+    assert!(
+        stderr.contains("status=done"),
+        "expected Fast-Path done on file: ci: {stderr}"
+    );
+    assert_eq!(npm_summary(&out), npm_summary(&plain), "file ci: {stderr}");
+    assert_projects_match(&local_vanilla, &local_hooked);
+    assert_eq!(
+        edited_count(&local_vanilla),
+        usize::from(npm_runs_prepare),
+        "file ci vanilla"
+    );
+    assert_eq!(
+        edited_count(&local_hooked),
+        usize::from(npm_runs_prepare),
+        "file ci hooked"
+    );
+    assert_eq!(
+        snapshot_tree(&other.join("node_modules")),
+        others,
+        "file ci: another project's files changed"
+    );
+    if npm_runs_prepare {
+        assert!(stderr.contains("scripts=1"), "file ci scripts: {stderr}");
+        assert_eq!(
+            shared_or_read_only(&local_hooked),
+            Vec::<PathBuf>::new(),
+            "file ci private files"
+        );
+    } else {
+        assert!(stderr.contains("scripts=0"), "file ci scripts: {stderr}");
+        if hardlinks_expected {
+            assert!(
+                fs::metadata(local_hooked.join(KEEP)).unwrap().nlink() > 1,
+                "file ci keeps hardlinks on npm 11+: {stderr}"
+            );
+        }
+    }
+
+    let plain = run(&local_vanilla, false, &["install", "--ignore-scripts"]);
+    let out = run(&local_hooked, true, &["install", "--ignore-scripts"]);
+    let stderr = stderr_str(&out);
+    assert!(
+        stderr.contains("status=noop"),
+        "expected Fast-Path noop on repeat file: install: {stderr}"
+    );
+    assert_eq!(
+        npm_summary(&out),
+        npm_summary(&plain),
+        "file noop: {stderr}"
+    );
+    assert_projects_match(&local_vanilla, &local_hooked);
+    assert_eq!(
+        edited_count(&local_vanilla),
+        expected_after_noop,
+        "file noop vanilla"
+    );
+    assert_eq!(
+        edited_count(&local_hooked),
+        expected_after_noop,
+        "file noop hooked"
+    );
+    assert_eq!(
+        snapshot_tree(&other.join("node_modules")),
+        others,
+        "file noop: another project's files changed"
+    );
+    if npm_runs_prepare {
+        assert!(stderr.contains("scripts=1"), "file noop scripts: {stderr}");
+        assert_eq!(
+            shared_or_read_only(&local_hooked),
+            Vec::<PathBuf>::new(),
+            "file noop private files"
+        );
+    } else {
+        assert!(stderr.contains("scripts=0"), "file noop scripts: {stderr}");
+        if hardlinks_expected {
+            assert!(
+                fs::metadata(local_hooked.join(KEEP)).unwrap().nlink() > 1,
+                "file noop keeps hardlinks on npm 11+: {stderr}"
             );
         }
     }

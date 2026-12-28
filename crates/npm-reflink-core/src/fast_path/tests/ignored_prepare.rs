@@ -113,9 +113,12 @@ impl PackageMaterializer for RecordingMaterializer {
     }
 }
 
-fn ws_fixture(
+fn linked_fixture(
     tmp: &TempDir,
-    ws_scripts: serde_json::Value,
+    rel_target: &str,
+    pkg_name: &str,
+    pkg_scripts: serde_json::Value,
+    register_workspace: bool,
     include_dep: bool,
 ) -> (
     Plan,
@@ -124,29 +127,31 @@ fn ws_fixture(
     BTreeMap<Integrity, StoreEntry>,
 ) {
     let cwd = tmp.path();
-    let ws_dir = cwd.join("packages/ws");
-    fs::create_dir_all(&ws_dir).unwrap();
-    let ws_pkg = serde_json::json!({
-        "name": "ws",
+    let target_dir = cwd.join(rel_target);
+    fs::create_dir_all(&target_dir).unwrap();
+    let pkg_json = serde_json::json!({
+        "name": pkg_name,
         "version": "1.0.0",
-        "scripts": ws_scripts,
+        "scripts": pkg_scripts,
     });
-    fs::write(ws_dir.join("package.json"), ws_pkg.to_string()).unwrap();
+    fs::write(target_dir.join("package.json"), pkg_json.to_string()).unwrap();
 
     let mut manifests = ProjectManifests::default();
-    let ws_manifest = Manifest::parse(&ws_pkg.to_string()).unwrap().into_owned();
-    manifests
-        .workspaces
-        .insert("packages/ws".to_owned(), ws_manifest);
+    if register_workspace {
+        let ws_manifest = Manifest::parse(&pkg_json.to_string()).unwrap().into_owned();
+        manifests
+            .workspaces
+            .insert(rel_target.to_owned(), ws_manifest);
+    }
 
     let store = Store::new(cwd.join("store"));
     let mut entries = BTreeMap::new();
     let mut nodes = vec![PlannedNode {
-        path: "node_modules/ws".to_owned(),
-        name: "ws".to_owned(),
+        path: format!("node_modules/{pkg_name}"),
+        name: pkg_name.to_owned(),
         version: Some("1.0.0".to_owned()),
         kind: PlannedNodeKind::Link {
-            link_target: "packages/ws".to_owned(),
+            link_target: rel_target.to_owned(),
         },
         mutable: false,
         in_bundle: false,
@@ -252,6 +257,19 @@ fn ws_fixture(
     };
 
     (plan, manifests, store, entries)
+}
+
+fn ws_fixture(
+    tmp: &TempDir,
+    ws_scripts: serde_json::Value,
+    include_dep: bool,
+) -> (
+    Plan,
+    ProjectManifests<'static>,
+    Store,
+    BTreeMap<Integrity, StoreEntry>,
+) {
+    linked_fixture(tmp, "packages/ws", "ws", ws_scripts, true, include_dep)
 }
 
 fn opts_for(cwd: &Path, npm_major: u32) -> FastPathOptions {
@@ -438,5 +456,135 @@ fn can_stage_early_and_plan_in_place_respect_npm_10_ignored_prepare() {
     )
     .err()
     .unwrap();
+    assert!(err_11.contains("lock-reached"), "{err_11}");
+}
+
+#[test]
+fn non_workspace_file_link_prepare_follows_npm_10_rules_everywhere() {
+    let tmp = TempDir::new().unwrap();
+    let (plan, manifests, store, entries) = linked_fixture(
+        &tmp,
+        "local",
+        "local",
+        serde_json::json!({
+            "prepare": "echo local-prep",
+            "postinstall": "echo local-post",
+        }),
+        false,
+        true,
+    );
+    assert!(manifests.workspaces.is_empty());
+
+    let config = NpmConfig::new(Platform::new("linux", "x64", Some("glibc")));
+    let root = Manifest::default();
+    let git = BTreeSet::new();
+    let lock_raw = r#"{"lockfileVersion":3,"packages":{}}"#;
+    let timings = PhaseTimings::default();
+
+    let policy_10 = ScriptPolicy::resolve(10, &root, &config, &["--ignore-scripts"]);
+    let outcome_10 = resolve_plan_scripts(
+        tmp.path(),
+        &plan,
+        lock_raw,
+        &git,
+        &manifests,
+        &entries,
+        &store,
+        &policy_10,
+        10,
+        &|| true,
+        false,
+    )
+    .unwrap();
+    let ScriptPlanOutcome::Ready(resolved_10) = outcome_10 else {
+        panic!("expected Ready on npm 10");
+    };
+    assert_eq!(resolved_10.script_plan.len(), 1);
+    assert_eq!(resolved_10.script_plan[0].cwd_rel, "local");
+    assert_eq!(resolved_10.script_plan[0].location, "node_modules/local");
+    assert_eq!(resolved_10.script_plan[0].event, LifecycleEvent::Prepare);
+    assert!(resolved_10.script_plan[0].is_workspace);
+    assert!(resolved_10.mutable_paths.is_empty());
+
+    let policy_11 = ScriptPolicy::resolve(11, &root, &config, &["--ignore-scripts"]);
+    let outcome_11 = resolve_plan_scripts(
+        tmp.path(),
+        &plan,
+        lock_raw,
+        &git,
+        &manifests,
+        &entries,
+        &store,
+        &policy_11,
+        11,
+        &|| true,
+        false,
+    )
+    .unwrap();
+    let ScriptPlanOutcome::Ready(resolved_11) = outcome_11 else {
+        panic!("expected Ready on npm 11");
+    };
+    assert!(resolved_11.script_plan.is_empty());
+
+    let res_10 = build_noop_or_fallback(
+        &opts_for(tmp.path(), 10),
+        &plan,
+        &manifests,
+        &policy_10,
+        10,
+        &timings,
+        Instant::now(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_10.status, FastPathStatus::Noop);
+    assert_eq!(res_10.script_plan.len(), 1);
+    assert_eq!(res_10.script_plan[0].cwd_rel, "local");
+    assert_eq!(res_10.script_plan[0].location, "node_modules/local");
+    assert_eq!(res_10.script_plan[0].event, LifecycleEvent::Prepare);
+    assert!(res_10.script_plan[0].is_workspace);
+
+    let res_11 = build_noop_or_fallback(
+        &opts_for(tmp.path(), 11),
+        &plan,
+        &manifests,
+        &policy_11,
+        11,
+        &timings,
+        Instant::now(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_11.status, FastPathStatus::Noop);
+    assert!(res_11.script_plan.is_empty());
+
+    assert!(!can_stage_early(tmp.path(), &plan, &manifests, 10));
+    assert!(can_stage_early(tmp.path(), &plan, &manifests, 11));
+
+    let tmp_post = TempDir::new().unwrap();
+    let (plan_post, manifests_post, _store_post, _entries_post) = linked_fixture(
+        &tmp_post,
+        "local",
+        "local",
+        serde_json::json!({ "postinstall": "echo local-post" }),
+        false,
+        false,
+    );
+    assert!(can_stage_early(
+        tmp_post.path(),
+        &plan_post,
+        &manifests_post,
+        10
+    ));
+
+    let materializer = RecordingMaterializer::new(true);
+    let err_10 = plan_in_place(&opts_for(tmp.path(), 10), &plan, &manifests, &materializer)
+        .err()
+        .unwrap();
+    assert!(err_10.contains("`prepare` in linked folders"), "{err_10}");
+
+    let err_11 = plan_in_place(&opts_for(tmp.path(), 11), &plan, &manifests, &materializer)
+        .err()
+        .unwrap();
     assert!(err_11.contains("lock-reached"), "{err_11}");
 }

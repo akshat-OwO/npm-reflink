@@ -9,7 +9,7 @@ use crate::{
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
-            plan_has_workspace_prepare, project_has_any_scripts, publish_noop,
+            plan_has_linked_prepare, project_has_any_scripts, publish_noop,
             root_has_project_scripts,
         },
         options::{FastPathOptions, PhaseTimings, debug_log},
@@ -202,7 +202,7 @@ pub(crate) fn revalidate_under_lock(
                 && (!materializer.hardlinks_enabled()
                     || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
                     || (npm_runs_ignored_prepare(policy, npm_major)
-                        && plan_has_workspace_prepare(plan, manifests)))
+                        && plan_has_linked_prepare(&opts.cwd, plan, manifests)))
             {
                 let _ = own_files().give_what_can_be_read(ProjectLock::Held);
             }

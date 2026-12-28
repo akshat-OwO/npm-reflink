@@ -14,7 +14,8 @@ use crate::{
         scripts::{
             LifecycleEvent, NodeScriptInfo, ResolvedPlanScripts, ScriptPlanOutcome,
             UnreviewedScript, decide_linked_workspace, decide_workspace_script,
-            make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
+            linked_events_for_install, make_unreviewed_entry, npm_runs_ignored_prepare,
+            read_pkg_install_scripts,
             rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
             script_package_for_node, workspace_events_for_install,
         },
@@ -200,20 +201,8 @@ pub(crate) fn resolve_plan_scripts(
                 if plan.is_linked() {
                     continue;
                 }
-                let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
-                    continue;
-                };
-                let events = workspace_events_for_install(
-                    policy,
-                    npm_major,
-                    ws_manifest
-                        .resolve_install_scripts(&cwd.join(link_target), true)
-                        .into_iter()
-                        .filter_map(|(ev, cmd)| {
-                            LifecycleEvent::from_event_name(ev).map(|e| (e, cmd))
-                        })
-                        .collect(),
-                );
+                let events =
+                    linked_events_for_install(cwd, link_target, manifests, policy, npm_major);
                 if events.is_empty() {
                     continue;
                 }

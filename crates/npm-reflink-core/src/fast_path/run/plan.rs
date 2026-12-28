@@ -22,7 +22,7 @@ use crate::{
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
-            plan_has_workspace_prepare, project_has_any_scripts, publish_noop,
+            plan_has_linked_prepare, project_has_any_scripts, publish_noop,
             root_has_project_scripts,
         },
         noop_save::npm_would_save_the_same,
@@ -301,7 +301,7 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
         && ctx.materializer.hardlinks_enabled()
         && ((!ctx.plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &ctx.manifests))
             || (npm_runs_ignored_prepare(&ctx.policy, ctx.npm_major)
-                && plan_has_workspace_prepare(&ctx.plan, &ctx.manifests)))
+                && plan_has_linked_prepare(&opts.cwd, &ctx.plan, &ctx.manifests)))
     {
         let _ = give_own_files_before_scripts(ctx);
     }

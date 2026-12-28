@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::{
-        noop::plan_has_workspace_prepare,
+        noop::plan_has_linked_prepare,
         prefetch_session::early_staging::{Parent, StagedNode},
         scripts::{npm_prepares_links_anyway, read_pkg_install_scripts},
     },
@@ -20,7 +20,7 @@ pub(crate) fn can_stage_early(
 ) -> bool {
     if plan.ignore_scripts {
         return !npm_prepares_links_anyway(plan.ignore_scripts, npm_major)
-            || !plan_has_workspace_prepare(plan, manifests);
+            || !plan_has_linked_prepare(cwd, plan, manifests);
     }
     manifests
         .workspaces
