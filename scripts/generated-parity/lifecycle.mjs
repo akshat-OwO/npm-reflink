@@ -22,7 +22,7 @@ export function lifecycleCase(seed) {
     project.seed = seed;
     project.files['package.json'].allowScripts = { leaf: true };
     project.packages.leaf['2.0.0'].scripts = { install: fail };
-    project.steps = project.steps.slice(0, 2);
+    project.steps[2].npmScripts = true;
     for (const step of project.steps) step.run = ['install', '--no-audit', '--no-rebuild-bundle'];
     return project;
   }
@@ -105,6 +105,7 @@ export class GeneratedSandbox extends Sandbox {
     fs.writeFileSync(script, recorder);
     return {
       ...env,
+      ...(side.npmScripts ? { NPM_REFLINK_NATIVE_SCRIPTS: '0' } : {}),
       PARITY_NODE: process.execPath,
       PARITY_ROOT: this.checkout,
       PARITY_RECORDER: script,
@@ -142,7 +143,7 @@ export class GeneratedSandbox extends Sandbox {
 
 // A disabled script on both sides must never make a project pass. npm versions disagree
 // about when root preinstall runs, so only npm supplies the reference order.
-export function checkLifecycle(seed, plain, other, { requireNative = false } = {}) {
+export function checkLifecycle(seed, plain, other, { requireNative = false, requireNpm = false } = {}) {
   const several = seed === SEVERAL_FAILURES;
   const required = several || seed === 'scripts-required';
   const failures = several ? ['first:install', 'second:install'] : ['required:install'];
@@ -159,6 +160,9 @@ export function checkLifecycle(seed, plain, other, { requireNative = false } = {
   if (!exits.includes(plain.exit) || !isDeepStrictEqual([...events].sort(), expected.sort())
       || (!required && ((!replacement && !foreground) || keptOptional))) {
     throw new Error(`${seed}: incomplete plain npm lifecycle, exit ${plain.exit}, events ${events.join(', ')}\n${plain.stderr}`);
+  }
+  if (requireNpm && !other.stderr?.includes('scripts: npm runs them (')) {
+    return { kind: 'lifecycle', text: `${seed}: expected npm-backed script runner` };
   }
   if (requireNative && process.platform !== 'win32') {
     const stderr = other.stderr ?? '';
