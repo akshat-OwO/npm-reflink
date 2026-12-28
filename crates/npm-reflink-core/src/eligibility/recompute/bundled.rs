@@ -79,8 +79,10 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 has_shrinkwrap(packages, bundler) && loc != bundler && is_at_or_below(loc, bundler)
             })
         };
+        let mut bundled_dev_optional = false;
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
             let is_loaded = loaded.contains(&at);
+            bundled_dev_optional |= is_loaded && flags.written().dev_optional;
             if !is_loaded && !flags.saves_like(before[at]) {
                 fields
                     .changed_by_loading
@@ -103,7 +105,10 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 .recalculation
                 .repeats_installed_tree(graph, nodes, packages, &loaded, fields);
         fields.forgets_skipped = self.forgets_skipped;
-        if self.forgets_skipped || resolved_by_npm {
+        if self.forgets_skipped
+            || resolved_by_npm
+            || (bundled_dev_optional && self.recalculation.clears_dev_optional_before_workspaces())
+        {
             fields.installed_tree_changes_flags = self.recalculation.keeps_installed_packages()
                 && self.recalculation.changes_in_installed_tree(
                     graph,

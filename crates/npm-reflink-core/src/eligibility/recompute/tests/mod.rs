@@ -2,6 +2,7 @@ mod lockfile_layout;
 mod missing_bundles;
 mod same_text;
 mod without_skipped;
+mod workspaces;
 
 use npm_reflink_testing::TempDir;
 use serde_json::json;
