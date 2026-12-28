@@ -9,7 +9,7 @@ use crate::{
     fast_path::{
         in_place::mount::same_mount, materializer::PackageMaterializer,
         noop::project_has_any_scripts, options::FastPathOptions, preflight::effective_npm_major,
-        publish::set_dir_mode, result::FastPathError,
+        publish::set_dir_mode, result::FastPathError, scripts::npm_prepares_links_anyway,
     },
     fault,
     lockfile::{Manifest, ProjectManifests},
@@ -92,10 +92,7 @@ pub(crate) fn plan_in_place(
     if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
         return Err("the project runs lifecycle scripts".to_owned());
     }
-    if !materializer.hardlinks_enabled()
-        && plan.ignore_scripts
-        && npm_prepares_linked_folders_anyway(opts, plan)
-    {
+    if plan.ignore_scripts && npm_prepares_linked_folders_anyway(opts, plan) {
         return Err("this npm runs `prepare` in linked folders with --ignore-scripts".to_owned());
     }
     if plan.is_linked() {
@@ -129,7 +126,7 @@ pub(crate) fn plan_in_place(
 }
 
 fn npm_prepares_linked_folders_anyway(opts: &FastPathOptions, plan: &Plan) -> bool {
-    effective_npm_major(opts) < 11
+    npm_prepares_links_anyway(plan.ignore_scripts, effective_npm_major(opts))
         && plan.nodes.iter().any(|node| {
             matches!(&node.kind, PlannedNodeKind::Link { link_target }
                 if has_prepare_script(&opts.cwd.join(link_target)))

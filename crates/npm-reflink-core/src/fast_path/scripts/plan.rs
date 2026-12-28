@@ -13,10 +13,10 @@ use crate::{
         result::FastPathError,
         scripts::{
             LifecycleEvent, NodeScriptInfo, ResolvedPlanScripts, ScriptPlanOutcome,
-            UnreviewedScript, decide_linked_workspace, make_unreviewed_entry,
-            read_pkg_install_scripts,
+            UnreviewedScript, decide_linked_workspace, decide_workspace_script,
+            make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
             rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
-            script_package_for_node,
+            script_package_for_node, workspace_events_for_install,
         },
     },
     hidden_lockfile::join_posix,
@@ -203,16 +203,22 @@ pub(crate) fn resolve_plan_scripts(
                 let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
                     continue;
                 };
-                let events: Vec<(LifecycleEvent, String)> = ws_manifest
-                    .resolve_install_scripts(&cwd.join(link_target), true)
-                    .into_iter()
-                    .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-                    .collect();
+                let events = workspace_events_for_install(
+                    policy,
+                    npm_major,
+                    ws_manifest
+                        .resolve_install_scripts(&cwd.join(link_target), true)
+                        .into_iter()
+                        .filter_map(|(ev, cmd)| {
+                            LifecycleEvent::from_event_name(ev).map(|e| (e, cmd))
+                        })
+                        .collect(),
+                );
                 if events.is_empty() {
                     continue;
                 }
                 let script_pkg = script_package_for_node(node, true);
-                match policy.decide(&script_pkg) {
+                match decide_workspace_script(policy, npm_major, &script_pkg) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         link_runs.push(NodeScriptInfo {
@@ -290,11 +296,15 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
         let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
             continue;
         };
-        let events: Vec<(LifecycleEvent, String)> = ws_manifest
-            .resolve_install_scripts(&cwd.join(ws_rel), true)
-            .into_iter()
-            .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-            .collect();
+        let events = workspace_events_for_install(
+            policy,
+            npm_major,
+            ws_manifest
+                .resolve_install_scripts(&cwd.join(ws_rel), true)
+                .into_iter()
+                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                .collect(),
+        );
         if !events.is_empty() {
             events_by_ws.insert(ws_rel, events);
         }
@@ -308,7 +318,13 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
         let events: Vec<(LifecycleEvent, String)> = events_by_ws
             .get(ws_rel)?
             .iter()
-            .filter(|(event, _)| !store_link || *event != LifecycleEvent::Prepare)
+            .filter(|(event, _)| {
+                (!store_link || *event != LifecycleEvent::Prepare)
+                    && (!policy.ignore_scripts()
+                        || (!store_link
+                            && npm_runs_ignored_prepare(policy, npm_major)
+                            && *event == LifecycleEvent::Prepare))
+            })
             .cloned()
             .collect();
         if events.is_empty() {

@@ -453,6 +453,7 @@ fn install_from_store(
         store,
         required_nm_roots,
         staged_hidden_path.as_deref(),
+        all_mutable,
     )?);
 
     Ok(commit::finish(

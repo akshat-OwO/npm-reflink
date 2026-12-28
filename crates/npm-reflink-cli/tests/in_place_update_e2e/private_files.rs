@@ -501,3 +501,162 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
     h.npm(&later, true, &["ci"]);
     assert_trees_match_npm(&snapshot_tree(&later.join("node_modules")), &others);
 }
+
+#[test]
+fn a_workspace_prepare_runs_on_the_fast_path_with_private_files_on_npm_10() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let old = h.workspace_files("gen-old", &[]);
+    let added = h.workspace_files("gen-added", &[("added", "^1.0.0")]);
+    let other = h.dir("other");
+    write_project(&other, &old);
+    h.npm(&other, true, &["ci"]);
+    fs::set_permissions(other.join(KEEP), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(other.join(KEEP), h.tmp.path().join("keep.js")).unwrap();
+    let others = snapshot_tree(&other.join("node_modules"));
+    let [vanilla, hooked] = ["fp-vanilla", "fp-hooked"].map(|side| h.dir(side));
+    let edited_count = |dir: &Path| {
+        fs::read_to_string(dir.join(KEEP))
+            .unwrap()
+            .matches("edited\n")
+            .count()
+    };
+    let run = |dir: &Path, hook: bool, args: &[&str]| {
+        let out = h.npm_cmd(dir, hook).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+        out
+    };
+    let npm_runs_prepare = npm_major_version().is_some_and(|major| major < 11);
+    let hardlinks_expected = cfg!(target_os = "linux")
+        && std::env::var_os("NPM_REFLINK_HARDLINKS").as_deref() != Some(std::ffi::OsStr::new("0"));
+
+    for dir in [&vanilla, &hooked] {
+        write_project(dir, &with_prepare(&old, EDIT_KEEP));
+    }
+    let plain = run(&vanilla, false, &["ci", "--ignore-scripts"]);
+    let out = run(&hooked, true, &["ci", "--ignore-scripts"]);
+    let stderr = stderr_str(&out);
+    assert!(
+        stderr.contains("status=done"),
+        "expected Fast-Path done on ci: {stderr}"
+    );
+    assert_eq!(npm_summary(&out), npm_summary(&plain), "ci: {stderr}");
+    assert_projects_match(&vanilla, &hooked);
+    assert_eq!(
+        edited_count(&vanilla),
+        usize::from(npm_runs_prepare),
+        "ci vanilla"
+    );
+    assert_eq!(
+        edited_count(&hooked),
+        usize::from(npm_runs_prepare),
+        "ci hooked"
+    );
+    assert_eq!(
+        snapshot_tree(&other.join("node_modules")),
+        others,
+        "ci: another project's files changed"
+    );
+    if npm_runs_prepare {
+        assert!(stderr.contains("scripts=1"), "ci scripts: {stderr}");
+        assert_eq!(
+            shared_or_read_only(&hooked),
+            Vec::<PathBuf>::new(),
+            "ci private files"
+        );
+    } else {
+        assert!(stderr.contains("scripts=0"), "ci scripts: {stderr}");
+        if hardlinks_expected {
+            assert!(
+                fs::metadata(hooked.join(KEEP)).unwrap().nlink() > 1,
+                "ci keeps hardlinks on npm 11+: {stderr}"
+            );
+        }
+    }
+
+    let plain = run(&vanilla, false, &["install", "--ignore-scripts"]);
+    let out = run(&hooked, true, &["install", "--ignore-scripts"]);
+    let stderr = stderr_str(&out);
+    assert!(
+        stderr.contains("status=noop"),
+        "expected Fast-Path noop on repeat install: {stderr}"
+    );
+    assert_eq!(npm_summary(&out), npm_summary(&plain), "noop: {stderr}");
+    assert_projects_match(&vanilla, &hooked);
+    let expected_after_noop = usize::from(npm_runs_prepare) * 2;
+    assert_eq!(edited_count(&vanilla), expected_after_noop, "noop vanilla");
+    assert_eq!(edited_count(&hooked), expected_after_noop, "noop hooked");
+    assert_eq!(
+        snapshot_tree(&other.join("node_modules")),
+        others,
+        "noop: another project's files changed"
+    );
+    if npm_runs_prepare {
+        assert!(stderr.contains("scripts=1"), "noop scripts: {stderr}");
+        assert!(
+            stderr.contains("own files: copied 0 files")
+                || stderr.contains("own files: every file is its own")
+                || stderr.contains("own files: recorded"),
+            "noop has no shared files to copy: {stderr}"
+        );
+        assert_eq!(
+            shared_or_read_only(&hooked),
+            Vec::<PathBuf>::new(),
+            "noop private files"
+        );
+    } else {
+        assert!(stderr.contains("scripts=0"), "noop scripts: {stderr}");
+        if hardlinks_expected {
+            assert!(
+                fs::metadata(hooked.join(KEEP)).unwrap().nlink() > 1,
+                "noop keeps hardlinks on npm 11+: {stderr}"
+            );
+        }
+    }
+
+    for dir in [&vanilla, &hooked] {
+        add_build_output(dir);
+        write_project(dir, &with_prepare(&added, UNLOCK_AND_EDIT_KEEP));
+    }
+    let plain = run(&vanilla, false, &["install", "--ignore-scripts"]);
+    let out = run(&hooked, true, &["install", "--ignore-scripts"]);
+    let stderr = stderr_str(&out);
+    assert_eq!(npm_summary(&out), npm_summary(&plain), "add: {stderr}");
+    assert_projects_match(&vanilla, &hooked);
+    assert_eq!(
+        snapshot_tree(&other.join("node_modules")),
+        others,
+        "add: another project's files changed"
+    );
+    if npm_runs_prepare {
+        assert!(
+            stderr.contains("status=fallback"),
+            "add falls back on npm 10: {stderr}"
+        );
+        assert_eq!(edited_count(&hooked), 3, "add hooked");
+        assert_eq!(
+            shared_or_read_only(&hooked),
+            Vec::<PathBuf>::new(),
+            "add private files"
+        );
+    } else {
+        assert!(
+            stderr.contains("in-place update: added="),
+            "add updates in place on npm 11+: {stderr}"
+        );
+        assert_eq!(edited_count(&hooked), 0, "add hooked");
+        if hardlinks_expected {
+            assert!(
+                fs::metadata(hooked.join(KEEP)).unwrap().nlink() > 1,
+                "add keeps hardlinks on npm 11+: {stderr}"
+            );
+        }
+    }
+
+    let later = h.dir("fp-later");
+    write_project(&later, &old);
+    h.npm(&later, true, &["ci"]);
+    assert_trees_match_npm(&snapshot_tree(&later.join("node_modules")), &others);
+}

@@ -22,7 +22,8 @@ use crate::{
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
-            project_has_any_scripts, publish_noop, root_has_project_scripts,
+            plan_has_workspace_prepare, project_has_any_scripts, publish_noop,
+            root_has_project_scripts,
         },
         noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
@@ -32,6 +33,7 @@ use crate::{
             post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
+        scripts::npm_runs_ignored_prepare,
     },
     hidden_lockfile::{NoopTree, noop_tree_state},
     npm_support::blocked_npm_major,
@@ -297,8 +299,9 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     }
     if !opts.post_resolve()
         && ctx.materializer.hardlinks_enabled()
-        && !ctx.plan.ignore_scripts
-        && project_has_any_scripts(&opts.cwd, &ctx.manifests)
+        && ((!ctx.plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &ctx.manifests))
+            || (npm_runs_ignored_prepare(&ctx.policy, ctx.npm_major)
+                && plan_has_workspace_prepare(&ctx.plan, &ctx.manifests)))
     {
         let _ = give_own_files_before_scripts(ctx);
     }
@@ -364,9 +367,9 @@ pub(super) fn noop_or_in_place(
                     ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
                 ));
             }
-            let runs_scripts = !ctx.plan.ignore_scripts
-                && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
-                    || !res.script_plan.is_empty());
+            let runs_scripts = (!ctx.plan.ignore_scripts
+                && root_has_project_scripts(&ctx.manifests.root, &opts.cwd))
+                || !res.script_plan.is_empty();
             if res.status == FastPathStatus::Noop {
                 if opts.post_resolve() && runs_scripts {
                     return Ok(ControlFlow::Break(

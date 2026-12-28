@@ -3,20 +3,29 @@ use std::{collections::BTreeMap, fs, path::Path};
 use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::{
+        noop::plan_has_workspace_prepare,
         prefetch_session::early_staging::{Parent, StagedNode},
-        scripts::read_pkg_install_scripts,
+        scripts::{npm_prepares_links_anyway, read_pkg_install_scripts},
     },
     lockfile::ProjectManifests,
     store::Integrity,
     umask::Umask,
 };
 
-pub(crate) fn can_stage_early(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<'_>) -> bool {
-    plan.ignore_scripts
-        || manifests
-            .workspaces
-            .iter()
-            .all(|(rel, ws)| ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+pub(crate) fn can_stage_early(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    npm_major: u32,
+) -> bool {
+    if plan.ignore_scripts {
+        return !npm_prepares_links_anyway(plan.ignore_scripts, npm_major)
+            || !plan_has_workspace_prepare(plan, manifests);
+    }
+    manifests
+        .workspaces
+        .iter()
+        .all(|(rel, ws)| ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
 }
 
 pub(crate) fn staged_under(staged: &StagedNode, npm_umask: Umask) -> bool {
