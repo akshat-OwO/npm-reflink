@@ -168,6 +168,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn rebuilds(&self, node: &PlannedNode) -> bool {
+        self.rebuild_bundle || !node.installed_from_bundle()
+    }
+
     pub(crate) fn skipped_while_unpacking(&self, config: &NpmConfig) -> Option<BTreeSet<String>> {
         config.optional_set_rule().skips_while_unpacking().then(|| {
             self.inert

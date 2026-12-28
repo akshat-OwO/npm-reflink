@@ -262,19 +262,6 @@ const CASES = [
     steps: [step('ci'), step('ci')],
   },
   {
-    // npm says "added 2 packages", and npm-reflink "added 1 package". Only npm-reflink writes
-    // `"inBundle": true` on `c`.
-    known: 'bundled package counted as added',
-    npm: [10, 11, 12],
-    packages: {
-      a: { '1.0.0': { dependencies: { b: '1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0', c: '1.0.0' } } },
-      b: { '1.0.0': { dependencies: { a: '1.0.0', c: '1.0.0' } } },
-      c: { '1.0.0': {} },
-    },
-    files: { 'package.json': manifest({}) },
-    steps: [step('install', set('dependencies', 'a', '1.0.0'))],
-  },
-  {
     // npm 10 warns that `b` 2.0.0 and `b` 3.0.0 are deprecated, though they don't stay in `node_modules`.
     known: 'deprecated package below a skipped one on npm 10',
     npm: [10],

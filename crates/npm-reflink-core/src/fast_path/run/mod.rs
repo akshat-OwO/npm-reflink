@@ -359,6 +359,7 @@ fn run_passes(
         )?;
         if result.status == FastPathStatus::Done {
             result.pack_warnings = pack_warnings;
+            result.bundle_sources = std::mem::take(&mut ctx.plan.unpack_skips.bundle_sources);
         }
         return Ok(finished(&ctx, result));
     }
@@ -391,7 +392,7 @@ fn install_from_store(
     early: Option<&mut EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let rounds::Ensured {
-        entries,
+        mut entries,
         git_locations,
         store_guard,
         bridge,
@@ -402,7 +403,7 @@ fn install_from_store(
     let (resolved_scripts, manifest_bins) = proceed!(stage::resolve_scripts(
         ctx,
         &mut in_place,
-        &entries,
+        &mut entries,
         store,
         &git_locations,
         bridge.as_ref(),

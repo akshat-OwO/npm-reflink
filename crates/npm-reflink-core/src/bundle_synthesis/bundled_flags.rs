@@ -194,12 +194,11 @@ pub(super) fn calc_bundled_flags<'a>(
     Ok(flags)
 }
 
-pub(super) fn pruned_shadow<'a>(
+pub(super) fn pruned_shadows<'a>(
     packages: &'a Packages<'a>,
-    planned: &BTreeSet<&str>,
     bundlers: &BTreeSet<&'a str>,
     legacy_peer_deps: bool,
-) -> Option<&'a str> {
+) -> BTreeSet<&'a str> {
     let is_top = |loc: &str| loc.is_empty() || !loc.contains("node_modules/");
 
     let mut shadowed: BTreeSet<&'a str> = BTreeSet::new();
@@ -221,7 +220,7 @@ pub(super) fn pruned_shadow<'a>(
         }
     }
     if shadowed.is_empty() {
-        return None;
+        return shadowed;
     }
 
     let mut queue: Vec<&'a str> = shadowed.iter().copied().collect();
@@ -278,5 +277,5 @@ pub(super) fn pruned_shadow<'a>(
             shadowed.remove(loc);
         }
     }
-    shadowed.into_iter().find(|loc| planned.contains(loc))
+    shadowed
 }

@@ -598,28 +598,6 @@ export const RULES = [
     },
   },
   {
-    // A package bundles its own dependent, whose dependency is in the tarball too. npm counts that
-    // one as added. npm-reflink says `inBundle` in the Hidden Lockfile, as `npm ci` does.
-    known: 'bundled package counted as added',
-    explains({ found, plain, reflink, path, workDir }) {
-      if (!['done', 'done-after-resolve'].includes(path.status)) return [];
-      const packages = lockedPackages(plain);
-      // npm can leave a bundled package out of package-lock.json.
-      const installed = lockedPackages(plain, 'node_modules/.package-lock.json');
-      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
-        return installed[location] && isBundled(installed, location) && text.endsWith(': (absent) -> true');
-      });
-      const npm = outputOf(plain, workDir);
-      const fewer = -moreAdded(path.status === 'done' ? withoutAudit(npm) : npm, outputOf(reflink, workDir));
-      const unmarked = Object.keys(packages).filter((at) => at !== '' && !packages[at].inBundle && isBundled(packages, at));
-      // On npm 11.3.0 to 11.6.1, the count can have the packages it skipped too.
-      const limit = Math.max(flags.length, unmarked.length);
-      if (limit === 0 || fewer <= 0 || fewer > limit + inertPackages(plain).length) return keysOf(flags);
-      return keysOf([...flags, ...entriesOf(found, 'stdout')]);
-    },
-  },
-  {
     // npm 10 downloads what a skipped optional package depends on, so it warns about it too.
     known: 'deprecated package below a skipped one on npm 10',
     docs: ACCEPTED,

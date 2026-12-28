@@ -166,7 +166,10 @@ fn subtree_digest<'a>(
         next += 1;
         let content_id: Value = match published_in(path, nodes)? {
             (integrity, None) => Value::String(integrity.to_owned()),
-            (integrity, Some(rel)) => json!(["bundled", integrity, rel]),
+            (integrity, Some(rel)) => match plan.unpack_skips.registry_copies.get(path) {
+                Some(copy) => json!(["registry-copy", integrity, rel, copy.to_sri()]),
+                None => json!(["bundled", integrity, rel]),
+            },
         };
         let pkg = packages.get(plan.source_lockfile_path(path))?;
         let names: BTreeSet<&str> = pkg

@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadow};
+use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadows};
 use missing::{downloaded_again, missing_from_bundles, uncounted_copies};
 use serde_json::Value;
 
@@ -24,7 +24,7 @@ pub(crate) enum Synthesis {
     Unchanged,
     Lockfile {
         raw: String,
-        uncounted: BTreeSet<String>,
+        uncounted: BTreeMap<String, String>,
         unpacked: BTreeSet<String>,
         missing_from_bundles: BTreeSet<String>,
     },
@@ -157,13 +157,19 @@ pub(crate) fn synthesize_omitted_bundles(
             Ok(flags) => flags,
             Err(detail) => return fallback(detail),
         };
-        if let Some(shadow) =
-            pruned_shadow(aug_packages, &planned, &bundlers, plan.legacy_peer_deps)
-        {
+        let shadows = pruned_shadows(aug_packages, &bundlers, plan.legacy_peer_deps);
+        if let Some(shadow) = shadows.iter().copied().find(|loc| planned.contains(loc)) {
             return fallback(format!(
                 "npm would prune `{shadow}`, which the bundled packages of `{}` shadow",
                 first.bundler
             ));
+        }
+        if plan.is_resolved_here()
+            && let Some(entries) = lock_json.get_mut("packages").and_then(Value::as_object_mut)
+        {
+            for shadow in shadows {
+                entries.remove(shadow);
+            }
         }
         if let Some(again) = downloaded_again(aug_packages, &synth, plan.legacy_peer_deps) {
             return fallback(format!(
@@ -197,7 +203,13 @@ pub(crate) fn synthesize_omitted_bundles(
     match serde_json::to_string(&lock_json) {
         Ok(raw) => Synthesis::Lockfile {
             raw,
-            uncounted,
+            uncounted: uncounted
+                .into_iter()
+                .filter_map(|loc| {
+                    let pkg = &found.get(&loc)?.pkg;
+                    Some((loc, format!("{}@{}", pkg.name, pkg.version)))
+                })
+                .collect(),
             missing_from_bundles: missing,
             unpacked: found.into_keys().collect(),
         },
@@ -207,10 +219,13 @@ pub(crate) fn synthesize_omitted_bundles(
     }
 }
 
-pub(crate) fn without_bundle_marks(lockfile_raw: &str, locs: &BTreeSet<String>) -> Option<String> {
+pub(crate) fn without_bundle_marks(
+    lockfile_raw: &str,
+    locs: &BTreeMap<String, String>,
+) -> Option<String> {
     let mut lock_json: Value = serde_json::from_str(lockfile_raw).ok()?;
     let packages = lock_json.get_mut("packages")?.as_object_mut()?;
-    for loc in locs {
+    for loc in locs.keys() {
         packages.get_mut(loc)?.as_object_mut()?.remove("inBundle");
     }
     serde_json::to_string(&lock_json).ok()

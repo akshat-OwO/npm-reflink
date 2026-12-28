@@ -359,6 +359,7 @@ fn script(location: &str) -> PlannedScript {
     PlannedScript {
         location: location.to_owned(),
         cwd_rel: location.to_owned(),
+        bundled_manifest_dir: None,
         event: LifecycleEvent::Install,
         is_workspace: false,
         links_pass: false,
@@ -536,21 +537,12 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
     let mut bundler = node("node_modules/bundler", sri(1));
     bundler.has_bundle_dependencies = true;
     let bundled = PlannedNode {
-        path: "node_modules/bundler/node_modules/inner".to_owned(),
-        name: "inner".to_owned(),
-        version: Some("1.0.0".to_owned()),
         kind: PlannedNodeKind::Bundled {
-            bundler: "node_modules/bundler".to_owned(),
+            bundler: bundler.path.clone(),
         },
         mutable: true,
         in_bundle: true,
-        has_bundle_dependencies: false,
-        optional: false,
-        dev: false,
-        peer: false,
-        dev_optional: false,
-        optional_set: Vec::new(),
-        bins: BTreeMap::new(),
+        ..node("node_modules/bundler/node_modules/inner", sri(7))
     };
     let consumer = node("node_modules/consumer", sri(2));
     let p1 = plan(vec![bundler.clone(), bundled.clone(), consumer.clone()]);
@@ -560,10 +552,10 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
         ("node_modules/consumer", &["bundler"], &[]),
     ]);
     let root = npm_reflink_testing::TempDir::new().unwrap();
-    let scripts = vec![
-        script("node_modules/bundler"),
-        script("node_modules/bundler/node_modules/inner"),
-        script("node_modules/consumer"),
+    let scripts = [
+        script(&bundler.path),
+        script(&bundled.path),
+        script(&consumer.path),
     ];
     let c1 = plan_build_candidates(&p1, &pkgs, &scripts, &[], root.path());
     assert_eq!(
@@ -571,21 +563,27 @@ fn bundlers_and_bundled_children_are_not_build_candidates_and_dependents_hash_bu
         ["node_modules/consumer"]
     );
 
-    let scripts_no_inner = vec![
-        script("node_modules/bundler"),
-        script("node_modules/consumer"),
-    ];
+    let scripts_no_inner = [script(&bundler.path), script(&consumer.path)];
     let c2 = plan_build_candidates(&p1, &pkgs, &scripts_no_inner, &[], root.path());
     assert_eq!(c2.len(), 1);
     assert_ne!(c1[0].key.subtree, c2[0].key.subtree);
 
-    let mut bundler_v2 = bundler;
-    bundler_v2.kind = PlannedNodeKind::Package {
-        integrity: sri(9),
-        resolved: None,
-        derived: None,
+    let replaced = |seed| {
+        let mut p = p1.clone();
+        p.unpack_skips.registry_copies.insert(
+            bundled.path.clone(),
+            Integrity::from_sha512_bytes([seed; 64]),
+        );
+        plan_build_candidates(&p, &pkgs, &scripts, &[], root.path())[0]
+            .key
+            .subtree
+            .clone()
     };
-    let p2 = plan(vec![bundler_v2, bundled, consumer]);
+    assert_ne!(c1[0].key.subtree, replaced(3));
+    assert_ne!(replaced(3), replaced(4));
+
+    bundler.kind = node(&bundler.path, sri(9)).kind;
+    let p2 = plan(vec![bundler, bundled, consumer]);
     let c3 = plan_build_candidates(&p2, &pkgs, &scripts, &[], root.path());
     assert_eq!(c3.len(), 1);
     assert_ne!(c1[0].key.subtree, c3[0].key.subtree);

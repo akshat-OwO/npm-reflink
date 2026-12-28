@@ -57,6 +57,12 @@ pub struct PlannedNode {
     pub bins: BTreeMap<String, String>,
 }
 
+impl PlannedNode {
+    pub(crate) fn installed_from_bundle(&self) -> bool {
+        self.in_bundle && matches!(self.kind, PlannedNodeKind::Bundled { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlannedNodeKind {

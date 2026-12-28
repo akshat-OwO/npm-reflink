@@ -55,6 +55,8 @@ impl LifecycleEvent {
 pub struct PlannedScript {
     pub location: String,
     pub cwd_rel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_manifest_dir: Option<std::path::PathBuf>,
     pub event: LifecycleEvent,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_workspace: bool,

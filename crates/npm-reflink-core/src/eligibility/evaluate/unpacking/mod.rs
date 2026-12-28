@@ -17,6 +17,8 @@ pub(crate) struct UnpackSkips {
     pub(crate) unread_shrinkwrap: Option<String>,
     pub(crate) read_for_lockfile: Vec<PlannedNode>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
+    pub(crate) bundle_sources: BTreeMap<String, PathBuf>,
+    pub(crate) registry_copies: BTreeMap<String, crate::store::Integrity>,
     pub(crate) missing_bundlers: BTreeSet<String>,
     pub(crate) skipped_after_unpacking: BTreeMap<String, SkippedBundler>,
     pub(super) shadowed: BTreeSet<String>,

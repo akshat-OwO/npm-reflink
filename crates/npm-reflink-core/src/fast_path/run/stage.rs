@@ -12,7 +12,7 @@ use crate::{
     fast_path::{
         EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON, NO_ROLLBACK_IDENTITY_REASON,
         POST_RESOLVE_SCRIPTS_REASON,
-        bundled::synthesize_omitted_bundles_into_plan,
+        bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::{InPlace, hoisted::publish_in_place},
         manifest_bins::registry_manifest_bins,
@@ -55,7 +55,7 @@ pub(super) struct Staged<'r> {
 pub(super) fn resolve_scripts(
     ctx: &mut RunCtx<'_>,
     in_place: &mut Option<InPlace>,
-    entries: &BTreeMap<Integrity, StoreEntry>,
+    entries: &mut BTreeMap<Integrity, StoreEntry>,
     store: &Store,
     git_locations: &BTreeSet<String>,
     bridge: Option<&CacacheBridge>,
@@ -80,7 +80,7 @@ pub(super) fn resolve_scripts(
         }
     }
     let argv_refs: Vec<&str> = ctx.argv.iter().map(String::as_str).collect();
-    if let Some(reason) = synthesize_omitted_bundles_into_plan(
+    match synthesize_omitted_bundles_into_plan(
         opts,
         &mut ctx.plan,
         &mut ctx.lockfile_raw,
@@ -88,8 +88,44 @@ pub(super) fn resolve_scripts(
         &ctx.config,
         &ctx.manifests,
         &argv_refs,
+        |spec| {
+            let integrity = crate::eligibility::cached_bundle_integrity(
+                spec,
+                &ctx.config,
+                &argv_refs,
+                store.root(),
+                bridge?.cacache_dir(),
+            )?;
+            store.lookup(&integrity).map(|_| integrity)
+        },
     )? {
-        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+        BundlePlan::Fallback(reason) => return Ok(ControlFlow::Break(ctx.emit_fallback(&reason))),
+        BundlePlan::Fetch(specs) => {
+            if !opts.post_resolve() {
+                let mut request = ctx.emit_fallback("bundle needs registry resolution");
+                request.post_resolve = true;
+                return Ok(ControlFlow::Break(request));
+            }
+            let mut request = FastPathResult::fallback(String::new(), ctx.total_start.elapsed());
+            request.status = FastPathStatus::FetchBundles;
+            request.reason = None;
+            request.bundle_specs = specs;
+            return Ok(ControlFlow::Break(request));
+        }
+        BundlePlan::Ready => {}
+    }
+    for integrity in ctx.plan.unpack_skips.registry_copies.values() {
+        if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(*integrity) {
+            let entry =
+                store
+                    .lookup(integrity)
+                    .ok_or_else(|| FastPathError::MissingStoreEntry {
+                        integrity: integrity.to_sri(),
+                        path: store.entry_path(integrity),
+                    })?;
+            store.note_used([&entry]);
+            slot.insert(entry);
+        }
     }
     let resolved_scripts = match resolve_plan_scripts(
         &opts.cwd,

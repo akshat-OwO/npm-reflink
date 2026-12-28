@@ -67,6 +67,10 @@ test('lifecycle checks reject empty controls and identify changes inside a scrip
     const diff = checkLifecycle(seed, plain, { trace: [{ ...trace[0], ...changed }] });
     assert.ok(diff?.text.includes(field), field);
   }
+  const npmRunner = { ...hooked, stderr: 'scripts: npm runs them (NPM_REFLINK_NATIVE_SCRIPTS=0)' };
+  assert.equal(checkLifecycle(seed, plain, npmRunner, { requireNpm: true }), undefined);
+  assert.match(checkLifecycle(seed, plain, hooked, { requireNpm: true }).text, /expected npm-backed/);
+  assert.match(checkLifecycle(seed, plain, { ...npmRunner, trace: [] }, { requireNpm: true }).text, /missing/);
   if (process.platform !== 'win32') {
     const native = { ...hooked, stderr: '[npm-reflink] hook npm load skipped: 1 of 1 scripts run natively\n' };
     assert.equal(checkLifecycle(seed, plain, native, { requireNative: true }), undefined);

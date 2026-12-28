@@ -297,7 +297,8 @@ pub(crate) fn publish_in_place(
         .added
         .iter()
         .filter(|loc| !full.unlisted.contains(*loc))
-        .count();
+        .count()
+        + plan.unpack_skips.registry_copies.len();
     let mut result =
         FastPathResult::done(&full, added, elapsed, Vec::new(), Vec::new(), Vec::new());
     result.removed = removed;
@@ -305,7 +306,12 @@ pub(crate) fn publish_in_place(
     result.lockfile_save = lockfile_save;
     if opts.post_resolve() {
         result.diff = Some(ResultDiff {
-            added: delta.added.iter().cloned().collect(),
+            added: delta
+                .added
+                .iter()
+                .chain(plan.unpack_skips.registry_copies.keys())
+                .cloned()
+                .collect(),
             uncounted: BTreeSet::new(),
             changed: delta.changed.iter().cloned().collect(),
             changed_then_removed: delta.changed_then_removed.iter().cloned().collect(),

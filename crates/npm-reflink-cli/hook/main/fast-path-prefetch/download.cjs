@@ -7,6 +7,7 @@ async function downloadIntoStore({
   opts,
   integrity,
   onDownloaded,
+  fetcher,
 }) {
   let streaming = null;
   const handler = (stream) =>
@@ -100,7 +101,11 @@ async function downloadIntoStore({
       });
     });
   try {
-    await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+    if (fetcher) {
+      await fetcher.tarballStream(handler);
+    } else {
+      await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+    }
   } finally {
     if (onDownloaded) {
       onDownloaded();

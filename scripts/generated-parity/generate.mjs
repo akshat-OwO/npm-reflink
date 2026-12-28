@@ -7,7 +7,8 @@
 //   npmrc           the project's npm config
 //   publicTarballs  packuments and the lockfile name registry.npmjs.org, not the configured registry
 //   packages        name -> version -> package.json fields. `$bundled` maps the packages inside the
-//                   tarball to their versions, `$binMode` is the mode of its bin files there
+//                   tarball to their versions, `$binMode` is the mode of its bin files there,
+//                   and `$markBundled` distinguishes bundled index.js files from registry copies
 //   unpublished     package names available inside tarballs only
 //   files           path -> contents of every package.json in the project
 //   steps           { edits, run, expectedCode? } with an optional error code for plain npm
@@ -406,7 +407,33 @@ function undeclaredBundle(seed) {
   };
 }
 
+function shadowedBundle(seed) {
+  const version = '1.0.0';
+  return {
+    seed,
+    npmrc: {},
+    packages: {
+      outer: { [version]: {
+        dependencies: { inner: version },
+        optionalDependencies: { leaf: '^1.0.0' },
+        bundleDependencies: ['inner'],
+        $bundled: { inner: version, leaf: '2.0.0' },
+        $markBundled: true,
+      } },
+      inner: { [version]: { bin: 'inner.js' } },
+      leaf: { [version]: { os: ['npm-reflink-nowhere'] }, '2.0.0': { bin: 'leaf.js' } },
+    },
+    files: { 'package.json': { name: 'project', version, dependencies: { outer: version } } },
+    steps: [
+      { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--no-audit'] },
+      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--offline', '--no-rebuild-bundle'] },
+    ],
+  };
+}
+
 export function generateCase(seed) {
+  if (seed === 'shadowed-bundle') return shadowedBundle(seed);
   if (seed === 'undeclared-bundle') return undeclaredBundle(seed);
   const random = new Random(seed);
   const npmrc = {};
@@ -414,6 +441,13 @@ export function generateCase(seed) {
   if (random.chance(8)) npmrc['legacy-peer-deps'] = 'true';
   const publicTarballs = random.chance(15);
   const world = makePackages(random);
+  if (String(seed).startsWith('marked-')) {
+    for (const versions of Object.values(world.packages)) {
+      for (const definition of Object.values(versions)) {
+        if (definition.$bundled) definition.$markBundled = true;
+      }
+    }
+  }
   const files = makeFiles(random, world);
   // Random numbers of its own, so that a project without the peer stays the same.
   const hasNestedPeer = addNestedPeer(new Random(`${seed}:nested-peer`), files, world.packages);

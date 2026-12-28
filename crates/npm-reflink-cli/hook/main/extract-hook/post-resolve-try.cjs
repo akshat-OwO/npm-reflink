@@ -223,6 +223,15 @@ async function tryPostResolve(x, r, arb, options) {
       answer = await run();
     }
   }
+  if (answer.result && answer.result.status === 'fetch_bundles') {
+    try {
+      facts.bundleIntegrities = await fetchBundleCopies(x, opts, answer.result.bundleSpecs);
+    } catch (err) {
+      return declineAfterAudit(`bundle fetch: ${err && err.message}`);
+    }
+    git = startGit();
+    answer = await run();
+  }
   if (answer.unsettled) {
     const err = new Error(
       `npm-reflink: the Fast-Path Install stopped while it updated` +
