@@ -563,3 +563,113 @@ fn cap_dac_override_isolates_undeclared_sibling_before_dependency_scripts() {
         0o444
     );
 }
+
+#[test]
+fn missing_worker_blocks_project_scripts_only_when_they_run() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cache = tmp.path().join("cache");
+    let store_dir = tmp.path().join("store");
+    let proj = tmp.path().join("proj");
+    let ws = proj.join("packages/ws-a");
+    let dep = proj.join("node_modules/shared-dep");
+    for dir in [&home, &cache, &store_dir, &ws, &dep] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let hook = write_isolated_hook(&home);
+    let store_file = store_dir.join("index.js");
+    let dep_file = dep.join("index.js");
+    fs::write(&store_file, ORIGINAL_TOOL).unwrap();
+    fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(&store_file, &dep_file).unwrap();
+
+    write_json_file(
+        &dep.join("package.json"),
+        &serde_json::json!({
+            "name": "shared-dep",
+            "version": "1.0.0",
+        }),
+    );
+    let run = |command: &str| {
+        hooked_npm_cmd(&proj, &home, &cache, &store_dir, &hook, true)
+            .env("NPM_REFLINK_BIN", tmp.path().join("missing-npm-reflink"))
+            .env_remove("NPM_REFLINK_FAST_PATH")
+            .args([command, "--offline"])
+            .output()
+            .unwrap()
+    };
+    let assert_blocked = |out: &std::process::Output, marker: &Path| {
+        let stderr = stderr_str(out);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            !marker.exists(),
+            "unexpected script at {}: {stderr}",
+            marker.display()
+        );
+        assert!(
+            stderr.contains("npm-reflink could not make")
+                && stderr.contains("before its scripts: the npm-reflink worker stopped"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&store_file).unwrap(), ORIGINAL_TOOL);
+        assert_eq!(fs::symlink_metadata(&dep_file).unwrap().nlink(), 2);
+    };
+    let mut root = serde_json::json!({
+        "name": "worker-unavailable",
+        "version": "1.0.0",
+        "private": true,
+        "dependencies": { "shared-dep": "1.0.0" },
+    });
+    write_json_file(
+        &proj.join("package-lock.json"),
+        &serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": root,
+                "node_modules/shared-dep": { "version": "1.0.0" },
+            },
+        }),
+    );
+    let root_marker = proj.join("prepared.txt");
+    let edit = "echo ran > prepared.txt && chmod u+w node_modules/shared-dep/index.js && echo changed >> node_modules/shared-dep/index.js";
+    root["scripts"] = serde_json::json!({ "dependencies": edit });
+    write_json_file(&proj.join("package.json"), &root);
+    let unchanged = run("install");
+    let log = stderr_str(&unchanged);
+    assert!(unchanged.status.success(), "{log}");
+    assert!(log.contains("extract worker unavailable"), "{log}");
+    assert!(!root_marker.exists(), "{log}");
+
+    root["scripts"] = serde_json::json!({ "prepare": edit });
+    write_json_file(&proj.join("package.json"), &root);
+    assert_blocked(&run("install"), &root_marker);
+
+    root["scripts"] = serde_json::json!({});
+    write_json_file(&proj.join("package.json"), &root);
+    let binding = proj.join("binding.gyp");
+    fs::write(&binding, "{}").unwrap();
+    assert_blocked(&run("install"), &root_marker);
+    fs::remove_file(binding).unwrap();
+
+    root["workspaces"] = serde_json::json!(["packages/*"]);
+    write_json_file(&proj.join("package.json"), &root);
+    let marker = ws.join("prepared.txt");
+    write_json_file(
+        &ws.join("package.json"),
+        &serde_json::json!({
+            "name": "ws-a",
+            "version": "1.0.0",
+            "scripts": {
+                "prepare": "echo ran > prepared.txt && chmod u+w ../../node_modules/shared-dep/index.js && echo changed >> ../../node_modules/shared-dep/index.js",
+            },
+        }),
+    );
+    std::os::unix::fs::symlink("../packages/ws-a", proj.join("node_modules/ws-a")).unwrap();
+
+    assert_blocked(&run("rebuild"), &marker);
+}

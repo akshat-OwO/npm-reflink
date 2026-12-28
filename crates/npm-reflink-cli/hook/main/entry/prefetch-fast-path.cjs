@@ -120,7 +120,7 @@ function attachPrefetchFastPath(h) {
           res = runFastPath(mayNeedMore ? prefetchArgs : []);
         }
         if (!res.result) {
-          return { fallback: res.error || res.spawnError };
+          return { fallback: res.error };
         }
         const { status } = res.result;
         if (status === 'done' || status === 'noop') {

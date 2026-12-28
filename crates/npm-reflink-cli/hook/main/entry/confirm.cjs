@@ -5,9 +5,9 @@ function attachConfirmation(h) {
   const forgetAnswer = (isCi) => fs.rmSync(npmAnswerFile(path, cwd, isCi), { force: true });
 
   const installLockfile = async (npmConfig, leaveToNpm) => {
-    const { result, error, spawnError } = runFastPath(prefetchArgs);
+    const { result, error } = runFastPath(prefetchArgs);
     if (!result) {
-      return { fallback: error || spawnError };
+      return { fallback: error };
     }
     if (result.status === 'git') {
       return gitFastPath(result);
