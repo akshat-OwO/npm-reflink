@@ -41,7 +41,7 @@ The store and the project must be on the same filesystem for clones and hardlink
 
 - A dependency and its direct dependencies get private files when its install scripts actually run (after Build Cache hits), including during `npm rebuild`. Blocked, skipped or Build Cache-restored scripts leave them eligible for hardlinks.
 - When running with `CAP_DAC_OVERRIDE` (such as `root` on Linux), any uncached dependency script isolates the whole tree so writes cannot modify shared Store Entries.
-- Root and workspace lifecycle scripts can edit any dependency, so the whole tree needs private files. npm 10 also runs linked folders' `prepare` with `--ignore-scripts`.
+- Root and workspace lifecycle scripts can edit any dependency, so the whole tree needs private files. If the worker fails to start or stops before confirming the files are private, npm-reflink aborts before running those scripts. npm 10 also runs linked folders' `prepare` with `--ignore-scripts`.
 - On Linux, a restrictive umask can require private files.
 - Set `NPM_REFLINK_HARDLINKS=0` to request private files throughout.
 
@@ -53,7 +53,7 @@ The first `npm install` copies shared files even in unchanged packages. This inc
 npm warn npm-reflink NPM_REFLINK_HARDLINKS=0: this node_modules shares files with other folders, such as the npm-reflink store. Giving every file its own copy; this happens once.
 ```
 
-Allow extra time and, without clone support, enough space for full copies. If copying fails, a second warning explains why some files may still be shared. npm proceeds and the next install retries. A clean `npm ci` avoids the conversion.
+Allow extra time and, without clone support, enough space for full copies. If copying fails, a second warning explains why some files may still be shared. The next install retries. A clean `npm ci` avoids the conversion.
 
 Before lifecycle scripts, the hook makes shared files private silently. For uncached dependency scripts during `npm install`, `npm ci` or `npm rebuild`, ordinary users isolate each script's package and its direct dependencies, while `root` (`CAP_DAC_OVERRIDE`) isolates the whole tree. Transitive dependencies and undeclared siblings stay hardlinked for ordinary users unless `NPM_REFLINK_HARDLINKS=0` is set. **Manual `npm run` commands skip this step.**
 

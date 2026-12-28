@@ -9,6 +9,7 @@ function attachOwnFiles(x) {
   const { path, fs } = x;
   const given = new Map();
   const wholeTreePrefixes = new Set();
+  const interruptedTrees = new Set();
   const isolatedScriptDirs = new Set();
   const scriptChains = new Map();
   const ask = async (request, prefix, opts, local = {}) => {
@@ -23,6 +24,9 @@ function attachOwnFiles(x) {
           },
           local,
         );
+    if (!res && request.step !== 'renew') {
+      interruptedTrees.add(prefix);
+    }
     if (!res || !res.ok) {
       throw new Error((res && res.error) || 'the npm-reflink worker stopped');
     }
@@ -119,6 +123,12 @@ function attachOwnFiles(x) {
     const root = path.resolve(prefix);
     if (wholeTreePrefixes.has(root)) {
       return Promise.resolve({ scope: 'whole-tree', isolatedDirs: 0, isolatedFiles: 0 });
+    }
+    if (
+      interruptedTrees.has(root) &&
+      dirs.some((dir) => !path.relative(root, dir).split(path.sep).includes('node_modules'))
+    ) {
+      throw new Error('the npm-reflink worker stopped before whole-tree isolation');
     }
     const candidates = dirs
       .filter((dir) => typeof dir === 'string' && dir.length > 0)

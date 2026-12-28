@@ -563,3 +563,80 @@ fn cap_dac_override_isolates_undeclared_sibling_before_dependency_scripts() {
         0o444
     );
 }
+
+#[test]
+fn workspace_rebuild_prepare_fails_when_worker_unavailable() {
+    if !assert_npm_available() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cache = tmp.path().join("cache");
+    let store_dir = tmp.path().join("store");
+    let proj = tmp.path().join("proj");
+    let ws = proj.join("packages/ws-a");
+    let dep = proj.join("node_modules/shared-dep");
+    for dir in [&home, &cache, &store_dir, &ws, &dep] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let hook = write_isolated_hook(&home);
+    let store_file = store_dir.join("index.js");
+    let dep_file = dep.join("index.js");
+    fs::write(&store_file, ORIGINAL_TOOL).unwrap();
+    fs::set_permissions(&store_file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(&store_file, &dep_file).unwrap();
+
+    write_json_file(
+        &dep.join("package.json"),
+        &serde_json::json!({
+            "name": "shared-dep",
+            "version": "1.0.0",
+        }),
+    );
+    write_json_file(
+        &proj.join("package.json"),
+        &serde_json::json!({
+            "name": "ws-worker-unavailable",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "shared-dep": "1.0.0" },
+        }),
+    );
+    let marker = ws.join("prepared.txt");
+    write_json_file(
+        &ws.join("package.json"),
+        &serde_json::json!({
+            "name": "ws-a",
+            "version": "1.0.0",
+            "scripts": {
+                "prepare": "echo ran > prepared.txt && chmod u+w ../../node_modules/shared-dep/index.js && echo changed >> ../../node_modules/shared-dep/index.js",
+            },
+        }),
+    );
+    std::os::unix::fs::symlink("../packages/ws-a", proj.join("node_modules/ws-a")).unwrap();
+
+    let out = hooked_npm_cmd(&proj, &home, &cache, &store_dir, &hook, true)
+        .env("NPM_REFLINK_BIN", tmp.path().join("missing-npm-reflink"))
+        .arg("rebuild")
+        .output()
+        .unwrap();
+    let stderr = stderr_str(&out);
+    assert!(
+        !out.status.success(),
+        "npm rebuild must fail when worker cannot isolate before workspace prepare: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "workspace prepare script must not run when worker is unavailable: {stderr}"
+    );
+    assert!(
+        stderr.contains("npm-reflink could not make")
+            && stderr.contains("before its scripts: the npm-reflink worker stopped"),
+        "expected isolation failure diagnostic in stderr: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(&store_file).unwrap(), ORIGINAL_TOOL);
+    assert_eq!(fs::symlink_metadata(&dep_file).unwrap().nlink(), 2);
+}
