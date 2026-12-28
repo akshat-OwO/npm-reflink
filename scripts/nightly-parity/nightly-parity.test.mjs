@@ -9,10 +9,13 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { generateCase } from '../generated-parity/generate.mjs';
+import { Registry } from '../generated-parity/registry.mjs';
 import { compareRuns, inconclusive, installPath, normalizeOutput, settle } from './compare.mjs';
 import { readCorpus, shardOf } from './corpus.mjs';
 import { planShards } from './plan.mjs';
 import { mergeState, parseState, renderIssue, renderSummary, updateIssue } from './report.mjs';
+import { compareScenarios, projectStatus } from './run.mjs';
 import { nightlySandbox, Sandbox } from './sandbox.mjs';
 
 const WORK = '/work';
@@ -248,6 +251,29 @@ test('a difference stays open until the same project and npm major match again',
   assert.deepEqual(night([{ ...state[0], commit: 'c'.repeat(40) }]).gone, ['o/a npm 10'], 'project repinned');
 });
 
+test('matching lock errors cannot clear a previous repeat difference', async () => {
+  const previous = result(0, 'different', '11.21.3');
+  previous.scenarios[0].scenario = 'install-repeat';
+  const { state } = mergeState([], [previous], CORPUS, '2026-01-01');
+  const sandbox = {
+    workDir: WORK,
+    remove() {},
+    lowDisk: () => null,
+    installs({ hook }, project, { name }) {
+      const stderr = hook ? '[npm-reflink] hook x\n' : '';
+      return name === 'install-lock'
+        ? [run({ exit: 1, stdout: '', stderr: stderr + 'npm error code ERESOLVE\n' })]
+        : [run({ stderr })];
+    },
+  };
+  const scenarios = await compareScenarios(sandbox, CORPUS[0], {});
+  const status = projectStatus(scenarios);
+  const next = mergeState(state, [{ ...previous, status, scenarios }], CORPUS, '2026-01-02');
+  assert.deepEqual(keys(next), ['o/a 11.21.3']);
+  assert.equal(scenarios.find((s) => s.scenario === 'install-lock').status, 'identical');
+  assert.equal(scenarios.find((s) => s.scenario === 'install-repeat').status, 'skipped');
+});
+
 test('an issue body carries its state and cannot be broken by project text', () => {
   const hostile = 'x --> <!-- nightly-parity-state example --> <!-- @someone ``` | \u001b[31m‮\nsecond';
   const results = [result(0, 'different', '10.9.0', hostile)];
@@ -274,6 +300,29 @@ test('an issue that got too long still knows every open difference', () => {
     state = mergeState(parseState(body), [], corpus, '2026-01-03').state;
     assert.deepEqual(keys({ state }), everything);
   }
+});
+
+test('the second install sees the first tree and reports the missing command again', async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-parity-test-'));
+  const sandbox = nightlySandbox({ workDir, bin: 'npm-reflink' });
+  t.after(() => sandbox.remove('.'));
+  const registry = await new Registry().start();
+  t.after(() => registry.stop());
+  const fixture = generateCase('missing-bin');
+  registry.serve(fixture);
+  fs.mkdirSync(sandbox.source);
+  fs.writeFileSync(path.join(sandbox.source, 'package.json'), JSON.stringify(fixture.files['package.json']));
+  const [first, repeat] = await sandbox.installs({ dir: 'npm' }, { path: '.' }, {
+    name: 'install-lock', repeat: 'install-repeat', suffix: 'npm',
+    args: ['install', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=${registry.url}`],
+    timeoutMs: 30_000,
+  });
+  assert.equal(first.exit, 0, first.stderr);
+  assert.equal(repeat.exit, 0, repeat.stderr);
+  assert.match(first.stdout, /added 1 package/);
+  assert.match(repeat.stdout, /changed 1 package/);
+  assert.match(repeat.tree, /^d node_modules\/\.bin /m);
+  assert.doesNotMatch(repeat.tree, /^l node_modules\/\.bin\/tool /m);
 });
 
 test('nightly parity preserves npm’s default retry count and reports a persistent registry failure', async (t) => {

@@ -133,8 +133,11 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
     assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
     fs::remove_file(nm.join("ms/cli.js")).unwrap();
     settle();
-    assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
+    assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
     std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
+    settle();
+    assert!(!is_tree_up_to_date(tmp.path(), &plan, &manifests));
+    fs::write(nm.join("ms/cli.js"), "").unwrap();
     settle();
     assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
 }
@@ -625,6 +628,7 @@ fn hoisted_hidden_lockfile_uses_the_root_package_json_format() {
     )
     .unwrap();
     fs::create_dir_all(nm.join(".bin")).unwrap();
+    fs::write(nm.join("ms/cli.js"), "").unwrap();
     std::os::unix::fs::symlink("../ms/cli.js", nm.join(".bin/ms")).unwrap();
     let hidden = nm.join(HIDDEN_LOCKFILE_NAME);
     let needs = |m: &ProjectManifests<'_>| hidden_lockfile_needs_format(tmp.path(), &plan, m);

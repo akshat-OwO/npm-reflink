@@ -210,6 +210,11 @@ fn updates_with_private_files_stay_private_and_match_npm() {
             write_project(dir, files);
             if command_missing {
                 fs::remove_file(dir.join("node_modules/tool-a/cli.js")).unwrap();
+                let hidden = fs::metadata(dir.join("node_modules/.package-lock.json")).unwrap();
+                fs::File::open(dir.join("node_modules/tool-a"))
+                    .unwrap()
+                    .set_modified(hidden.modified().unwrap() + Duration::from_secs(60))
+                    .unwrap();
             }
         }
         let args: &[&str] = if label.starts_with("workspace") {

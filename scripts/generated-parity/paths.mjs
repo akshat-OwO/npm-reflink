@@ -8,6 +8,7 @@ export const CI_PATHS = new Map([
   ['g-10', ['done', 'done-after-resolve', 'done', 'noop']],
   ['shadowed-bundle', ['done-after-resolve', 'done', 'done-after-resolve']],
   ['undeclared-bundle', ['fallback', 'fallback']],
+  ['missing-bin', ['done', 'done', 'done']],
   ['scripts-shadowed-bundle', ['fallback-after-resolve', 'done', 'done']],
   ['scripts-foreground', ['done']],
   ['scripts-required', ['done']],

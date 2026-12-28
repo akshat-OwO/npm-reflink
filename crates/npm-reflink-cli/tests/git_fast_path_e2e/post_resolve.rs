@@ -148,11 +148,14 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
         ignore,
     );
     let log = &beside_tool.log;
-    let command = beside_tool.hooked.join("node_modules/git-tool/dist/cli.js");
-    assert_eq!(command.exists(), served(log), "{log}");
+    assert!(served(log), "{log}");
+    let command = beside_tool
+        .vanilla
+        .join("node_modules/git-tool/dist/cli.js");
+    let changed = usize::from(!command.exists());
     assert!(
-        command.exists() || log.contains("status=fallback reason=existing-tree"),
-        "npm reinstalls a package whose command was never built: {log}"
+        log.contains(&format!("in-place update: added=1 changed={changed} ")),
+        "{log}"
     );
 
     let moved = install_both(&f, "moved", &[all], TARBALL, ignore);
@@ -232,12 +235,15 @@ fn an_unchanged_tree_with_git_dependencies_needs_no_git_keys() {
         let twice = [package_json.as_str(); 2];
         let flags = &["--ignore-scripts"];
         let installed = install_both_with(&f, label, &twice, PRIVATE, flags, env);
-        let modules = installed.hooked.join("node_modules");
+        let modules = installed.vanilla.join("node_modules");
         let lacks_command =
             modules.join("git-tool").exists() && !modules.join("git-tool/dist/cli.js").exists();
         let log = &installed.log;
         if lacks_command {
-            assert!(log.contains("reason=existing-tree"), "{label}: {log}");
+            assert!(
+                log.contains("post-resolve fast-path: status=done added=0 changed=1 "),
+                "{label}: {log}"
+            );
         } else {
             assert!(log.contains(noop), "{label}: {log}");
             assert!(!log.contains("hook git keys: "), "{label}: {log}");

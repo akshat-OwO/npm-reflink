@@ -263,7 +263,10 @@ pub(super) fn is_hoisted_tree_up_to_date(
         if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
             continue;
         }
-        if bin.workspace_target.is_some() {
+        if !hidden_pkgs
+            .get(bin.node_path.as_str())
+            .is_some_and(|entry| entry.in_bundle)
+        {
             return false;
         }
         if fs::symlink_metadata(cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg)).is_ok() {

@@ -227,12 +227,10 @@ pub(super) fn is_linked_tree_up_to_date(
         if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
             continue;
         }
-        let target_abs = match (&bin.workspace_target, &bin.store_target) {
-            (Some(ws), _) => cwd.join(ws).join(&bin.target_rel_in_pkg),
-            (None, Some(store_rel)) => cwd.join(store_rel).join(&bin.target_rel_in_pkg),
-            (None, None) => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
+        let Some(ws) = &bin.workspace_target else {
+            return false;
         };
-        if fs::symlink_metadata(&target_abs).is_ok() {
+        if fs::symlink_metadata(cwd.join(ws).join(&bin.target_rel_in_pkg)).is_ok() {
             return false;
         }
     }
