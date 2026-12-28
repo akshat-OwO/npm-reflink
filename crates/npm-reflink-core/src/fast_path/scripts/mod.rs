@@ -11,7 +11,7 @@ use crate::{
     bin_links::PlannedBinLink,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::result::FastPathError,
-    lockfile::Manifest,
+    lockfile::{Manifest, ProjectManifests},
     policy::{Decision, Policy, ScriptPackage, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreEntry},
 };
@@ -359,12 +359,99 @@ pub(crate) fn make_unreviewed_entry(
     }
 }
 
+const FIRST_NPM_MAJOR_IGNORING_PREPARE: u32 = 11;
+
+pub(crate) fn npm_runs_ignored_prepare(policy: &Policy, npm_major: u32) -> bool {
+    npm_prepares_links_anyway(policy.ignore_scripts(), npm_major)
+}
+
+pub(crate) fn npm_prepares_links_anyway(ignore_scripts: bool, npm_major: u32) -> bool {
+    ignore_scripts && npm_major < FIRST_NPM_MAJOR_IGNORING_PREPARE
+}
+
+pub(crate) fn linked_prepare_script(
+    cwd: &Path,
+    link_target: &str,
+    manifests: &ProjectManifests<'_>,
+) -> Option<String> {
+    if let Some(ws) = manifests.workspaces.get(link_target) {
+        return ws
+            .scripts
+            .get("prepare")
+            .filter(|cmd| !cmd.is_empty())
+            .map(|cmd| cmd.clone().into_owned());
+    }
+    let path = cwd.join(link_target).join("package.json");
+    fs::read_to_string(&path).ok().and_then(|raw| {
+        Manifest::parse_with_path(&raw, &path)
+            .ok()?
+            .scripts
+            .get("prepare")
+            .filter(|cmd| !cmd.is_empty())
+            .map(|cmd| cmd.clone().into_owned())
+    })
+}
+
+pub(crate) fn linked_events_for_install(
+    cwd: &Path,
+    link_target: &str,
+    manifests: &ProjectManifests<'_>,
+    policy: &Policy,
+    npm_major: u32,
+) -> Vec<(LifecycleEvent, String)> {
+    if let Some(ws_manifest) = manifests.workspaces.get(link_target) {
+        return workspace_events_for_install(
+            policy,
+            npm_major,
+            ws_manifest
+                .resolve_install_scripts(&cwd.join(link_target), true)
+                .into_iter()
+                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                .collect(),
+        );
+    }
+    if npm_runs_ignored_prepare(policy, npm_major)
+        && let Some(cmd) = linked_prepare_script(cwd, link_target, manifests)
+    {
+        return vec![(LifecycleEvent::Prepare, cmd)];
+    }
+    Vec::new()
+}
+
+pub(crate) fn workspace_events_for_install(
+    policy: &Policy,
+    npm_major: u32,
+    mut events: Vec<(LifecycleEvent, String)>,
+) -> Vec<(LifecycleEvent, String)> {
+    if policy.ignore_scripts() {
+        if npm_runs_ignored_prepare(policy, npm_major) {
+            events.retain(|(event, _)| *event == LifecycleEvent::Prepare);
+        } else {
+            events.clear();
+        }
+    }
+    events
+}
+
+pub(crate) fn decide_workspace_script(
+    policy: &Policy,
+    npm_major: u32,
+    pkg: &ScriptPackage<'_>,
+) -> Decision {
+    if npm_runs_ignored_prepare(policy, npm_major) {
+        return policy.fallback_reason().map_or(Decision::Run, |reason| {
+            Decision::Fallback(reason.to_owned())
+        });
+    }
+    policy.decide(pkg)
+}
+
 pub(crate) fn decide_linked_workspace(
     policy: &Policy,
     npm_major: u32,
     pkg: &ScriptPackage<'_>,
 ) -> Decision {
-    match policy.decide(pkg) {
+    match decide_workspace_script(policy, npm_major, pkg) {
         Decision::Run if npm_major >= 12 && !policy.dangerously_allow_all_scripts() => {
             Decision::Skip(SkipReason::LinkedWorkspace)
         }

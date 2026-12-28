@@ -21,7 +21,7 @@ npm handles the update itself in these cases:
 - Root or workspace lifecycle scripts are enabled, or a new or replaced package has install scripts.
 - A workspace link or bundled dependency changes.
 - The npm version can't support an in-place linked update, as on npm 10.
-- Hardlinks are disabled and npm 10 will run a linked folder's `prepare`, even with `--ignore-scripts`.
+- npm 10 will run a linked folder's `prepare`, even with `--ignore-scripts`.
 
 ### Making files private
 
@@ -31,7 +31,7 @@ The worker counts names for each file within those directories. A higher link co
 
 Before root or workspace scripts, including during `npm rebuild`, the same operation runs silently. The worker replaces each file atomically and restores the package directory's timestamp. Unreadable files don't stop other copies. A full disk does. Scripts still run, the background check inspects the entries and the next install retries unfinished copies.
 
-On npm 10, linked folders can run `prepare` even with `--ignore-scripts`. The hook copies files just before the first such script and extracts new packages privately from the start. See `linksWithPrepare` in `hook/main/extract-hook/own-files.cjs`.
+On npm 10, linked folders can run `prepare` even with `--ignore-scripts`. The Fast-Path runs that script with private files, and on npm's own path the hook copies files just before the first such script and extracts new packages privately from the start. See `linksWithPrepare` in `hook/main/extract-hook/own-files.cjs`.
 
 ## When Arborist resolves again
 

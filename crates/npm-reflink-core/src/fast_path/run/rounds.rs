@@ -241,8 +241,12 @@ pub(super) fn ensure_store_entries(
                 && answer.git_prepare.is_empty()
                 && answer.git_probe.is_empty()
             {
-                answer.early_staging =
-                    prefetch_session::can_stage_early(&opts.cwd, &ctx.plan, &ctx.manifests);
+                answer.early_staging = prefetch_session::can_stage_early(
+                    &opts.cwd,
+                    &ctx.plan,
+                    &ctx.manifests,
+                    ctx.npm_major,
+                );
             }
             let native_round = match native.as_deref_mut() {
                 Some(native) if native.only_offers() => {

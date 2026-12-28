@@ -39,6 +39,7 @@ pub(super) fn commit_publication(
     store: &Store,
     required_nm_roots: &BTreeSet<String>,
     staged_hidden_path: Option<&Path>,
+    all_mutable: bool,
 ) -> Result<ControlFlow<FastPathResult, Published>, FastPathError> {
     let opts = ctx.opts;
     let materializer = ctx.materializer;
@@ -182,7 +183,7 @@ pub(super) fn commit_publication(
             let _ = touch_file_now(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
         }
         let is_fresh = !preserve_dots || published_trees.iter().all(|tree| !tree.existed);
-        if is_fresh && !materializer.hardlinks_enabled() {
+        if is_fresh && all_mutable {
             let published = published_trees
                 .iter()
                 .map(|tree| tree.path.clone())

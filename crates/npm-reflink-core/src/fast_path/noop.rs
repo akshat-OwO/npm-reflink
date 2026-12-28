@@ -20,7 +20,8 @@ use crate::{
         publish::{begin_publication, replace_hidden_lockfile},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
-            LifecycleEvent, NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON,
+            NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON, decide_workspace_script,
+            linked_events_for_install, linked_prepare_script, npm_runs_ignored_prepare,
             plan::queue_linked_workspace_runs,
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
             script_package_for_node, unreviewed_in_tree,
@@ -68,28 +69,25 @@ pub(crate) fn build_noop_or_fallback(
         ));
     }
 
-    if !policy.ignore_scripts() {
+    if !policy.ignore_scripts() || npm_runs_ignored_prepare(policy, npm_major) {
         for node in &plan.nodes {
             match &node.kind {
                 PlannedNodeKind::Link { link_target } => {
                     if plan.is_linked() {
                         continue;
                     }
-                    let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
-                        continue;
-                    };
-                    let events: Vec<(LifecycleEvent, String)> = ws_manifest
-                        .resolve_install_scripts(&opts.cwd.join(link_target), true)
-                        .into_iter()
-                        .filter_map(|(ev, cmd)| {
-                            LifecycleEvent::from_event_name(ev).map(|e| (e, cmd))
-                        })
-                        .collect();
+                    let events = linked_events_for_install(
+                        &opts.cwd,
+                        link_target,
+                        manifests,
+                        policy,
+                        npm_major,
+                    );
                     if events.is_empty() {
                         continue;
                     }
                     let script_pkg = script_package_for_node(node, true);
-                    match policy.decide(&script_pkg) {
+                    match decide_workspace_script(policy, npm_major, &script_pkg) {
                         Decision::Fallback(reason) => {
                             let elapsed = total_start.elapsed();
                             if opts.debug {
@@ -352,6 +350,24 @@ pub(crate) fn project_has_any_scripts(cwd: &Path, manifests: &ProjectManifests<'
             .workspaces
             .iter()
             .any(|(rel, ws)| !ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+}
+
+pub(crate) fn plan_has_linked_prepare(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> bool {
+    plan.nodes.iter().any(|node| {
+        let PlannedNodeKind::Link { link_target } = &node.kind else {
+            return false;
+        };
+        !plan.is_store_link(&node.path)
+            && linked_prepare_script(cwd, link_target, manifests).is_some()
+    }) || plan.linked.as_ref().is_some_and(|linked| {
+        linked.workspaces.iter().any(|(ws_rel, ws_meta)| {
+            !ws_meta.declared_at_root && linked_prepare_script(cwd, ws_rel, manifests).is_some()
+        })
+    })
 }
 
 pub(crate) fn has_existing_tree_to_reconcile(

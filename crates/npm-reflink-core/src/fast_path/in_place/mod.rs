@@ -7,12 +7,17 @@ use std::{
 use crate::{
     eligibility::{NpmRuntime, Plan, PlannedNodeKind},
     fast_path::{
-        in_place::mount::same_mount, materializer::PackageMaterializer,
-        noop::project_has_any_scripts, options::FastPathOptions, preflight::effective_npm_major,
-        publish::set_dir_mode, result::FastPathError,
+        in_place::mount::same_mount,
+        materializer::PackageMaterializer,
+        noop::{plan_has_linked_prepare, project_has_any_scripts},
+        options::FastPathOptions,
+        preflight::effective_npm_major,
+        publish::set_dir_mode,
+        result::FastPathError,
+        scripts::npm_prepares_links_anyway,
     },
     fault,
-    lockfile::{Manifest, ProjectManifests},
+    lockfile::ProjectManifests,
     reconcile::keeps_package_without_its_bin,
     umask::Umask,
 };
@@ -92,9 +97,8 @@ pub(crate) fn plan_in_place(
     if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
         return Err("the project runs lifecycle scripts".to_owned());
     }
-    if !materializer.hardlinks_enabled()
-        && plan.ignore_scripts
-        && npm_prepares_linked_folders_anyway(opts, plan)
+    if npm_prepares_links_anyway(plan.ignore_scripts, effective_npm_major(opts))
+        && plan_has_linked_prepare(&opts.cwd, plan, manifests)
     {
         return Err("this npm runs `prepare` in linked folders with --ignore-scripts".to_owned());
     }
@@ -126,26 +130,6 @@ pub(crate) fn plan_in_place(
         InPlaceDelta::Hoisted(crate::reconcile::plan_reconcile(&opts.cwd, plan)?)
     };
     Ok((delta, lock))
-}
-
-fn npm_prepares_linked_folders_anyway(opts: &FastPathOptions, plan: &Plan) -> bool {
-    effective_npm_major(opts) < 11
-        && plan.nodes.iter().any(|node| {
-            matches!(&node.kind, PlannedNodeKind::Link { link_target }
-                if has_prepare_script(&opts.cwd.join(link_target)))
-        })
-}
-
-fn has_prepare_script(folder: &Path) -> bool {
-    let path = folder.join("package.json");
-    fs::read_to_string(&path).is_ok_and(|raw| {
-        Manifest::parse_with_path(&raw, &path).is_ok_and(|manifest| {
-            manifest
-                .scripts
-                .get("prepare")
-                .is_some_and(|cmd| !cmd.is_empty())
-        })
-    })
 }
 
 pub(crate) fn check_kept_commands(

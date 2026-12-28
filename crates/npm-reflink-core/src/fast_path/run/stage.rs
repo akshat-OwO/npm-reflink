@@ -365,12 +365,12 @@ pub(super) fn stage_and_materialize<'r>(
     let opts = ctx.opts;
     let materializer = ctx.materializer;
     let plan = &ctx.plan;
-    let all_mutable = !plan.ignore_scripts
-        && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
-            || resolved_scripts
-                .script_plan
-                .iter()
-                .any(|script| script.is_workspace));
+    let all_mutable = (!plan.ignore_scripts
+        && root_has_project_scripts(&ctx.manifests.root, &opts.cwd))
+        || resolved_scripts
+            .script_plan
+            .iter()
+            .any(|script| script.is_workspace);
     let mut staging_guard = StagingGuard::new(materializer);
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut staged_early: BTreeSet<String> = BTreeSet::new();
