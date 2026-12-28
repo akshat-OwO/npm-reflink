@@ -92,7 +92,6 @@ function dispatchFastPath(h) {
     runFastPath,
     prefetchArgs,
     runNatively,
-    ui,
     cwd,
     postResolveRun,
     reportReasons,
@@ -172,13 +171,6 @@ function dispatchFastPath(h) {
     return;
   }
   const afterRun = (first) => {
-    if (first.spawnError) {
-      debugLog(`fallback: ${first.spawnError}`);
-      if (ui) {
-        ui.close();
-      }
-      return { outcome: {} };
-    }
     if (first.error) {
       return { outcome: { fallback: first.error } };
     }

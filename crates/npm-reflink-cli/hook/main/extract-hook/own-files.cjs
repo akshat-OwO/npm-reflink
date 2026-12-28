@@ -119,16 +119,14 @@ function attachOwnFiles(x) {
       )
     );
   };
+  x.projectIsolationInterrupted = (root, dir) =>
+    interruptedTrees.has(root) &&
+    !wholeTreePrefixes.has(root) &&
+    !path.relative(root, dir).split(path.sep).includes('node_modules');
   x.isolateForScripts = (prefix, dirs, opts) => {
     const root = path.resolve(prefix);
     if (wholeTreePrefixes.has(root)) {
       return Promise.resolve({ scope: 'whole-tree', isolatedDirs: 0, isolatedFiles: 0 });
-    }
-    if (
-      interruptedTrees.has(root) &&
-      dirs.some((dir) => !path.relative(root, dir).split(path.sep).includes('node_modules'))
-    ) {
-      throw new Error('the npm-reflink worker stopped before whole-tree isolation');
     }
     const candidates = dirs
       .filter((dir) => typeof dir === 'string' && dir.length > 0)

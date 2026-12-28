@@ -565,7 +565,7 @@ fn cap_dac_override_isolates_undeclared_sibling_before_dependency_scripts() {
 }
 
 #[test]
-fn workspace_rebuild_prepare_fails_when_worker_unavailable() {
+fn missing_worker_blocks_project_scripts_only_when_they_run() {
     if !assert_npm_available() {
         return;
     }
@@ -595,16 +595,69 @@ fn workspace_rebuild_prepare_fails_when_worker_unavailable() {
             "version": "1.0.0",
         }),
     );
+    let run = |command: &str| {
+        hooked_npm_cmd(&proj, &home, &cache, &store_dir, &hook, true)
+            .env("NPM_REFLINK_BIN", tmp.path().join("missing-npm-reflink"))
+            .env_remove("NPM_REFLINK_FAST_PATH")
+            .args([command, "--offline"])
+            .output()
+            .unwrap()
+    };
+    let assert_blocked = |out: &std::process::Output, marker: &Path| {
+        let stderr = stderr_str(out);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(
+            !marker.exists(),
+            "unexpected script at {}: {stderr}",
+            marker.display()
+        );
+        assert!(
+            stderr.contains("npm-reflink could not make")
+                && stderr.contains("before its scripts: the npm-reflink worker stopped"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&store_file).unwrap(), ORIGINAL_TOOL);
+        assert_eq!(fs::symlink_metadata(&dep_file).unwrap().nlink(), 2);
+    };
+    let mut root = serde_json::json!({
+        "name": "worker-unavailable",
+        "version": "1.0.0",
+        "private": true,
+        "dependencies": { "shared-dep": "1.0.0" },
+    });
     write_json_file(
-        &proj.join("package.json"),
+        &proj.join("package-lock.json"),
         &serde_json::json!({
-            "name": "ws-worker-unavailable",
-            "version": "1.0.0",
-            "private": true,
-            "workspaces": ["packages/*"],
-            "dependencies": { "shared-dep": "1.0.0" },
+            "lockfileVersion": 3,
+            "packages": {
+                "": root,
+                "node_modules/shared-dep": { "version": "1.0.0" },
+            },
         }),
     );
+    let root_marker = proj.join("prepared.txt");
+    let edit = "echo ran > prepared.txt && chmod u+w node_modules/shared-dep/index.js && echo changed >> node_modules/shared-dep/index.js";
+    root["scripts"] = serde_json::json!({ "dependencies": edit });
+    write_json_file(&proj.join("package.json"), &root);
+    let unchanged = run("install");
+    let log = stderr_str(&unchanged);
+    assert!(unchanged.status.success(), "{log}");
+    assert!(log.contains("extract worker unavailable"), "{log}");
+    assert!(!root_marker.exists(), "{log}");
+
+    root["scripts"] = serde_json::json!({ "prepare": edit });
+    write_json_file(&proj.join("package.json"), &root);
+    assert_blocked(&run("install"), &root_marker);
+
+    root["scripts"] = serde_json::json!({});
+    write_json_file(&proj.join("package.json"), &root);
+    let binding = proj.join("binding.gyp");
+    fs::write(&binding, "{}").unwrap();
+    assert_blocked(&run("install"), &root_marker);
+    fs::remove_file(binding).unwrap();
+
+    root["workspaces"] = serde_json::json!(["packages/*"]);
+    write_json_file(&proj.join("package.json"), &root);
     let marker = ws.join("prepared.txt");
     write_json_file(
         &ws.join("package.json"),
@@ -618,25 +671,5 @@ fn workspace_rebuild_prepare_fails_when_worker_unavailable() {
     );
     std::os::unix::fs::symlink("../packages/ws-a", proj.join("node_modules/ws-a")).unwrap();
 
-    let out = hooked_npm_cmd(&proj, &home, &cache, &store_dir, &hook, true)
-        .env("NPM_REFLINK_BIN", tmp.path().join("missing-npm-reflink"))
-        .arg("rebuild")
-        .output()
-        .unwrap();
-    let stderr = stderr_str(&out);
-    assert!(
-        !out.status.success(),
-        "npm rebuild must fail when worker cannot isolate before workspace prepare: {stderr}"
-    );
-    assert!(
-        !marker.exists(),
-        "workspace prepare script must not run when worker is unavailable: {stderr}"
-    );
-    assert!(
-        stderr.contains("npm-reflink could not make")
-            && stderr.contains("before its scripts: the npm-reflink worker stopped"),
-        "expected isolation failure diagnostic in stderr: {stderr}"
-    );
-    assert_eq!(fs::read_to_string(&store_file).unwrap(), ORIGINAL_TOOL);
-    assert_eq!(fs::symlink_metadata(&dep_file).unwrap().nlink(), 2);
+    assert_blocked(&run("rebuild"), &marker);
 }

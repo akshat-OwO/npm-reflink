@@ -166,7 +166,7 @@ It makes sure that the project's own scripts can't write to a file something els
 
 The hook sends it with hardlinks on, before `Arborist#reify` and before `@npmcli/run-script`, when an install npm finishes or `npm rebuild` runs the project's or a workspace's scripts. With `--ignore-scripts` on npm 10 it sends it before the first `prepare` script of a linked folder. It has 30 minutes, as `give` has. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead.
 
-If the worker reports a copy error, the hook logs it with `NPM_REFLINK_DEBUG=1` and npm continues. If the worker fails to start or stops without replying to `isolate-tree` or an `own-files` check or copy, the hook stops npm before a project or workspace script runs. A failed `renew` only affects the record for the next install.
+If the worker reports a copy error, the hook logs it with `NPM_REFLINK_DEBUG=1` and npm continues. If the worker fails to start or stops without replying to `isolate-tree` or an `own-files` check or copy, the hook stops npm before a project or workspace script runs. The same guard applies when npm takes over after the Fast-Path binary fails to start. Empty lifecycle events still succeed. An implicit `node-gyp rebuild` counts as an install command. A failed `renew` only affects the record for the next install.
 
 ### `own-files`
 

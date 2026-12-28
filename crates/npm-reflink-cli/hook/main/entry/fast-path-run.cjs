@@ -81,7 +81,7 @@ function attachFastPathRun(h) {
       return { error: 'fast-path answer too large (ENOBUFS)' };
     }
     if (res.error) {
-      return { spawnError: `spawn error (${res.error.code || res.error.message})` };
+      return { error: `spawn error (${res.error.code || res.error.message})` };
     }
     if (res.signal) {
       return { error: `terminated by signal ${res.signal}`, signal: res.signal };

@@ -1,3 +1,22 @@
+async function hasLifecycleCommand(rsPath, options) {
+  if (options.cmd) {
+    return true;
+  }
+  const fromRunScript = require('node:module').createRequire(rsPath);
+  const pkg =
+    options.pkg || (await fromRunScript('@npmcli/package-json').normalize(options.path)).content;
+  const scripts = pkg.scripts || {};
+  if (scripts[options.event]) {
+    return true;
+  }
+  return (
+    options.event === 'install' &&
+    !scripts.preinstall &&
+    pkg.gypfile !== false &&
+    fromRunScript('@npmcli/node-gyp').isNodeGypPackage(options.path)
+  );
+}
+
 function patchRunScript(x) {
   const { npmDir, arboristLib, path, npmConfig, isolateTreeOnce, rebuildUnloaded } = x;
   let arboristRunScript = null;
@@ -78,6 +97,12 @@ function patchRunScript(x) {
       }
       if (packageIsolation) {
         try {
+          if (x.projectIsolationInterrupted(packageIsolation.prefix, options.path)) {
+            if (!(await hasLifecycleCommand(rsPath, options))) {
+              return { code: 0, signal: null };
+            }
+            throw new Error('the npm-reflink worker stopped before whole-tree isolation');
+          }
           await x.isolateForScripts(
             packageIsolation.prefix,
             [options.path],
