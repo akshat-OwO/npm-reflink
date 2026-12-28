@@ -147,7 +147,6 @@ function stepsOf({ name, repeat }) {
 async function compareProject(sandbox, project, { evidence, timeoutMs }) {
   await sandbox.remove('project', 'npm', 'npm-again', 'reflink', 'reflink-again', 'tmp', 'logs');
   for (const dir of [sandbox.logs, sandbox.tmp]) fs.mkdirSync(dir);
-  const scenarios = [];
   try {
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -164,6 +163,11 @@ async function compareProject(sandbox, project, { evidence, timeoutMs }) {
     const reason = skipReason(error, sandbox);
     return SCENARIOS.flatMap(stepsOf).map((scenario) => ({ scenario, status: 'skipped', reason }));
   }
+  return compareScenarios(sandbox, project, { evidence, timeoutMs });
+}
+
+export async function compareScenarios(sandbox, project, { evidence, timeoutMs }) {
+  const scenarios = [];
   for (const scenario of SCENARIOS) {
     let name = scenario.name;
     try {
@@ -176,8 +180,7 @@ async function compareProject(sandbox, project, { evidence, timeoutMs }) {
         const a = plain.runs[index];
         const b = reflink.runs[index];
         if (!a || !b) {
-          if (!a && !b && !plain.reason && !reflink.reason) break;
-          throw new Skip(plain.reason ?? reflink.reason ?? `${scenario.name} failed on one side`);
+          throw new Skip(plain.reason ?? reflink.reason ?? `${scenario.name} must succeed on both sides before ${step}`);
         }
         const { result, differences } = await compareStep(sandbox, project, scenario, options, name, a, b);
         if (differences.length > 0) {
@@ -194,7 +197,7 @@ async function compareProject(sandbox, project, { evidence, timeoutMs }) {
 }
 
 /** A project passes only when all its installs were compared and none differs. */
-function projectStatus(scenarios) {
+export function projectStatus(scenarios) {
   for (const status of ['different', 'skipped']) {
     if (scenarios.some((scenario) => scenario.status === status)) return status;
   }
@@ -283,4 +286,4 @@ async function main() {
   return totals.different > 0 || totals.identical === 0 ? 1 : 0;
 }
 
-process.exitCode = await main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main();

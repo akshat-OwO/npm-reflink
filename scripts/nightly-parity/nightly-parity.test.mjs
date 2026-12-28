@@ -15,6 +15,7 @@ import { compareRuns, inconclusive, installPath, normalizeOutput, settle } from 
 import { readCorpus, shardOf } from './corpus.mjs';
 import { planShards } from './plan.mjs';
 import { mergeState, parseState, renderIssue, renderSummary, updateIssue } from './report.mjs';
+import { compareScenarios, projectStatus } from './run.mjs';
 import { nightlySandbox, Sandbox } from './sandbox.mjs';
 
 const WORK = '/work';
@@ -248,6 +249,29 @@ test('a difference stays open until the same project and npm major match again',
   assert.deepEqual(keys(night(old, result(1, 'identical', '13.0.0'))), [], 'major nothing tests any more');
   assert.deepEqual(keys(night(old, result(1, 'identical', '11.0.0'))), ['o/a 12.0.0'], 'latest had no result');
   assert.deepEqual(night([{ ...state[0], commit: 'c'.repeat(40) }]).gone, ['o/a npm 10'], 'project repinned');
+});
+
+test('matching lock errors cannot clear a previous repeat difference', async () => {
+  const previous = result(0, 'different', '11.21.3');
+  previous.scenarios[0].scenario = 'install-repeat';
+  const { state } = mergeState([], [previous], CORPUS, '2026-01-01');
+  const sandbox = {
+    workDir: WORK,
+    remove() {},
+    lowDisk: () => null,
+    installs({ hook }, project, { name }) {
+      const stderr = hook ? '[npm-reflink] hook x\n' : '';
+      return name === 'install-lock'
+        ? [run({ exit: 1, stdout: '', stderr: stderr + 'npm error code ERESOLVE\n' })]
+        : [run({ stderr })];
+    },
+  };
+  const scenarios = await compareScenarios(sandbox, CORPUS[0], {});
+  const status = projectStatus(scenarios);
+  const next = mergeState(state, [{ ...previous, status, scenarios }], CORPUS, '2026-01-02');
+  assert.deepEqual(keys(next), ['o/a 11.21.3']);
+  assert.equal(scenarios.find((s) => s.scenario === 'install-lock').status, 'identical');
+  assert.equal(scenarios.find((s) => s.scenario === 'install-repeat').status, 'skipped');
 });
 
 test('an issue body carries its state and cannot be broken by project text', () => {
