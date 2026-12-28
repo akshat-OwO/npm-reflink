@@ -150,7 +150,7 @@ pub(crate) fn publish_in_place(
                 target: path,
                 kind: SwapHandleKind::DisplacedForRemoval { displaced: aside },
             }),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => created.ensure(&parent, umask)?,
             Err(source) => {
                 return Err(FastPathError::Io {
                     operation: "rename",

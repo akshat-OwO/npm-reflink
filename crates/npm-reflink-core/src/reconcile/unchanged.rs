@@ -176,9 +176,9 @@ pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool
     if !plan.rebuilds(node) {
         return true;
     }
-    plan.bin_path_bins(node)
-        .iter()
-        .all(|(name, target)| bin_exists(cwd, nm_dir, name) || lacks_bin_file(cwd, node, target))
+    plan.bin_path_bins(node).iter().all(|(name, target)| {
+        bin_exists(cwd, nm_dir, name) || (node.in_bundle && lacks_bin_file(cwd, node, target))
+    })
 }
 
 fn bin_exists(cwd: &Path, nm_dir: &str, name: &str) -> bool {

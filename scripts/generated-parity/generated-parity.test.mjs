@@ -14,7 +14,7 @@ import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { RULES } from './known-issues.mjs';
 import { known, WORK } from './known-run.mjs';
 import { describeCase } from './project.mjs';
-import { Registry, tarball } from './registry.mjs';
+import { Registry, routesOf, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
 import { resolverCase } from './resolver-cases.mjs';
 import { failsLike, shrink, signatureOf } from './shrink.mjs';
@@ -115,6 +115,21 @@ test('the shadowed bundle reveals which copy npm installed', () => {
   assert.ok(parent.includes('"license": "MIT"'));
   assert.ok(!contents('leaf', '2.0.0').includes('"license"'));
   assert.ok(!parent.includes('$markBundled'));
+});
+
+test('missing-bin declares a bin target omitted from its registry tarball', () => {
+  const testCase = generateCase('missing-bin');
+  const { documents, tarballs } = routesOf(testCase.packages, 'https://registry.example');
+  const version = JSON.parse(documents.get('/a').full).versions['1.0.0'];
+  assert.deepEqual(version.bin, { tool: 'bin/tool.js' });
+  assert.equal(version.$omitBins, undefined);
+  const bytes = tarballs.get('/a/-/a-1.0.0.tgz');
+  assert.equal(version.dist.integrity, `sha512-${createHash('sha512').update(bytes).digest('base64')}`);
+  const tar = gunzipSync(bytes).toString('latin1');
+  assert.ok(tar.includes('package/package.json') && tar.includes('"tool": "bin/tool.js"'));
+  assert.ok(tar.includes('package/index.js') && !tar.includes('package/bin/tool.js') && !tar.includes('$omitBins'));
+  assert.match(describeCase(testCase), /tarball omits declared bin files/);
+  assert.doesNotMatch(describeCase(testCase), /\$omitBins/);
 });
 
 test('the registry serves what npm checks', async () => {

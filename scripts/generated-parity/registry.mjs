@@ -62,22 +62,24 @@ function gzip(bytes) {
 
 /** Splits a case's package version into its package.json and the parts only the tarball shows. */
 function manifestOf(name, version, definition) {
-  const { $bundled = {}, $markBundled = false, $binMode = 0o755, $stale = false, ...fields } = definition;
+  const { $bundled = {}, $markBundled = false, $binMode = 0o755, $stale = false, $omitBins = false, ...fields } = definition;
   return {
     manifest: { name, version, ...fields },
-    bundled: $bundled, markBundled: $markBundled, binMode: $binMode, stale: $stale,
+    bundled: $bundled, markBundled: $markBundled, binMode: $binMode, stale: $stale, omitBins: $omitBins,
   };
 }
 
 function addFiles(files, folder, packages, name, version, marked = false) {
-  const { manifest, bundled, binMode, markBundled } = manifestOf(name, version, packages[name][version]);
+  const { manifest, bundled, binMode, markBundled, omitBins } = manifestOf(name, version, packages[name][version]);
   if (marked) manifest.license = 'MIT';
   files.push([`${folder}/package.json`, `${JSON.stringify(manifest, null, 2)}\n`, 0o644]);
   files.push([`${folder}/index.js`, `module.exports = '${name}@${version}${marked ? ' bundled' : ''}';\n`, 0o644]);
-  const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin ?? {});
-  for (const bin of new Set(bins)) {
-    const content = `#!/usr/bin/env node\nconsole.log('${name}@${version} ${bin}');\n`;
-    files.push([`${folder}/${bin}`, content, binMode]);
+  if (!omitBins) {
+    const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin ?? {});
+    for (const bin of new Set(bins)) {
+      const content = `#!/usr/bin/env node\nconsole.log('${name}@${version} ${bin}');\n`;
+      files.push([`${folder}/${bin}`, content, binMode]);
+    }
   }
   // `$bundled` is flat: it already lists what the bundled packages need.
   if (folder !== 'package') return;

@@ -8,7 +8,8 @@
 //   publicTarballs  packuments and the lockfile name registry.npmjs.org, not the configured registry
 //   packages        name -> version -> package.json fields. `$bundled` maps the packages inside the
 //                   tarball to their versions, `$binMode` is the mode of its bin files there,
-//                   and `$markBundled` distinguishes bundled index.js files from registry copies
+//                   `$markBundled` distinguishes bundled index.js files from registry copies,
+//                   and `$omitBins` omits declared bin files from the tarball
 //   unpublished     package names available inside tarballs only
 //   files           path -> contents of every package.json in the project
 //   steps           { edits, run, expectedCode? } with an optional error code for plain npm
@@ -432,7 +433,25 @@ function shadowedBundle(seed) {
   };
 }
 
+function missingBin(seed) {
+  const version = '1.0.0';
+  return {
+    seed,
+    npmrc: seed === 'missing-bin-linked' ? { 'install-strategy': 'linked' } : {},
+    packages: {
+      a: { [version]: { bin: { tool: 'bin/tool.js' }, $omitBins: true } },
+    },
+    files: { 'package.json': { name: 'project', version, dependencies: { a: version } } },
+    steps: [
+      { edits: [], run: ['ci'] },
+      { edits: [], run: ['install'] },
+      { edits: [], run: ['install'] },
+    ],
+  };
+}
+
 export function generateCase(seed) {
+  if (seed === 'missing-bin' || seed === 'missing-bin-linked') return missingBin(seed);
   if (seed === 'shadowed-bundle') return shadowedBundle(seed);
   if (seed === 'undeclared-bundle') return undeclaredBundle(seed);
   const random = new Random(seed);

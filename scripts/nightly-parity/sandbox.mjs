@@ -281,15 +281,18 @@ export class Sandbox {
   }
 
   /**
-   * One npm process on a fresh copy of the checkout. Every run uses the same project path, so
+   * Start each sequence on a fresh copy of the checkout. Every run uses the same project path, so
    * paths in npm's output can't differ.
    */
-  async npm(side, project, { args, removeLockfile, timeoutMs, log }) {
+  async installs(side, project, { name, args, removeLockfile, repeat, timeoutMs, suffix }) {
     await this.remove('project');
     await this.tool('cp', ['-RPp', this.source, this.checkout]);
     const cwd = path.join(this.checkout, project.path);
     if (removeLockfile) fs.rmSync(path.join(cwd, 'package-lock.json'));
-    return this.npmIn(side, cwd, { args, timeoutMs, log });
+    const install = (step) => this.npmIn(side, cwd, { args, timeoutMs, log: `${step}.${suffix}` });
+    const first = await install(name);
+    if (!repeat || first.exit !== 0) return [first];
+    return [first, await install(repeat)];
   }
 
   /** One npm process in `cwd`, a folder of the checkout, as earlier installs left it. */

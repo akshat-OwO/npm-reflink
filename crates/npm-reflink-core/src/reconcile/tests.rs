@@ -522,13 +522,13 @@ mod linked {
         });
 
         type Edit = Box<dyn Fn(&mut Plan)>;
-        let unlinked_bundled_bin = |plan: &mut Plan, rebuild_bundle: bool| {
+        let unlinked_bundled_bin = |plan: &mut Plan, rebuild_bundle: bool, target: &str| {
             plan.rebuild_bundle = rebuild_bundle;
             for node in plan.nodes.iter_mut().filter(|node| node.path == BUNDLED) {
-                node.bins = bins(&["bundled"]);
+                node.bins = BTreeMap::from([("bundled".to_owned(), target.to_owned())]);
             }
         };
-        let cases: [(&str, Edit, Result<(), &str>); 8] = [
+        let cases: [(&str, Edit, Result<(), &str>); 9] = [
             ("kept", Box::new(|_| {}), Ok(())),
             (
                 "bundler changes",
@@ -559,12 +559,17 @@ mod linked {
             ),
             (
                 "bundled bin left unlinked by --no-rebuild-bundle",
-                Box::new(move |plan| unlinked_bundled_bin(plan, false)),
+                Box::new(move |plan| unlinked_bundled_bin(plan, false, "cli.js")),
+                Ok(()),
+            ),
+            (
+                "bundled command omitted from the tarball",
+                Box::new(move |plan| unlinked_bundled_bin(plan, true, "absent.js")),
                 Ok(()),
             ),
             (
                 "bundled bin missing with rebuild-bundle",
-                Box::new(move |plan| unlinked_bundled_bin(plan, true)),
+                Box::new(move |plan| unlinked_bundled_bin(plan, true, "cli.js")),
                 Err("bundled dependency \
                      `node_modules/parent/node_modules/bundler/node_modules/bundled` changes"),
             ),

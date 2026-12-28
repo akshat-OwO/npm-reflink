@@ -32,7 +32,7 @@ const FLAGS = ['--ignore-scripts', '--no-audit', '--no-fund'];
 const SCENARIOS = [
   { name: 'ci-cold', args: ['ci', ...FLAGS], cold: true },
   { name: 'ci-warm', args: ['ci', ...FLAGS] },
-  { name: 'install-lock', args: ['install', ...FLAGS] },
+  { name: 'install-lock', args: ['install', ...FLAGS], repeat: 'install-repeat' },
   { name: 'install-no-lock', args: ['install', ...FLAGS], removeLockfile: true },
 ];
 const PLAIN = { dir: 'npm', hook: false };
@@ -63,27 +63,28 @@ async function install(sandbox, project, scenario, side, { again = false, timeou
     // npm reuses metadata for five minutes. A version published between the two sides would look like
     // a difference if plain npm's repeat didn't see it either.
     const revalidate = again && !side.hook;
-    const run = await sandbox.npm({ ...side, dir, debug: !again, revalidate }, project, {
+    const runs = await sandbox.installs({ ...side, dir, debug: !again, revalidate }, project, {
       ...scenario,
       timeoutMs,
-      log: `${scenario.name}.${side.dir}${again ? '-again' : ''}`,
+      suffix: `${side.dir}${again ? '-again' : ''}`,
     });
-    const failure = inconclusive(run, { plain: !side.hook }) ?? sandbox.lowDisk();
-    if (!failure) {
-      // A tree npm was still writing can't serve as the reference, in the first run or the repeat.
-      if (run.exit === 'timeout' && !side.hook) throw new Skip('plain npm timed out');
-      return run;
+    const failures = runs.map((run) => inconclusive(run, { plain: !side.hook }));
+    const failed = failures.findIndex(Boolean);
+    const failure = failed < 0 ? sandbox.lowDisk() : failures[failed];
+    // Keep the first comparison even when its follow-up cannot be compared.
+    if (!side.hook && runs.at(-1).exit === 'timeout') {
+      return { runs: runs.slice(0, -1), reason: 'plain npm timed out' };
     }
+    if (!failure) return { runs };
     if (attempt === TRIES) {
-      throw new Skip(`no result from ${side.hook ? 'npm-reflink' : 'plain npm'}: ${failure}`);
+      const reason = `no result from ${side.hook ? 'npm-reflink' : 'plain npm'}: ${failure}`;
+      return { runs: runs.slice(0, failed), reason };
     }
     await new Promise((resolve) => setTimeout(resolve, attempt * 10_000));
   }
 }
 
-async function compareScenario(sandbox, project, scenario, options) {
-  const plain = await install(sandbox, project, scenario, PLAIN, options);
-  const reflink = await install(sandbox, project, scenario, REFLINK, options);
+async function compareStep(sandbox, project, scenario, options, name, plain, reflink) {
   const taken = installPath(reflink.stderr);
   const { found, hardlinkReadonly } = compareRuns(plain, reflink, sandbox.workDir);
 
@@ -92,8 +93,16 @@ async function compareScenario(sandbox, project, scenario, options) {
   if (found.size > 0) {
     const again = { ...options, again: true };
     const diff = (run) => compareRuns(plain, run, sandbox.workDir).found;
-    const plainRepeat = diff(await install(sandbox, project, scenario, PLAIN, again));
-    const reflinkRepeat = diff(await install(sandbox, project, scenario, REFLINK, again));
+    const replay = async (side) => {
+      const sequence = name === scenario.name ? { ...scenario, repeat: null } : scenario;
+      const { runs, reason } = await install(sandbox, project, sequence, side, again);
+      if (reason || runs.length !== stepsOf(sequence).length) {
+        throw new Skip(reason ?? `${scenario.name} failed before ${name}`);
+      }
+      return diff(runs.at(-1));
+    };
+    const plainRepeat = await replay(PLAIN);
+    const reflinkRepeat = await replay(REFLINK);
     ({ differences, discarded } = settle(found, plainRepeat, reflinkRepeat));
   }
   if (taken.status === 'not-loaded') {
@@ -101,7 +110,7 @@ async function compareScenario(sandbox, project, scenario, options) {
   }
   return {
     result: {
-      scenario: scenario.name,
+      scenario: name,
       status: differences.length > 0 ? 'different' : 'identical',
       exit: plain.exit,
       path: taken,
@@ -118,17 +127,21 @@ async function compareScenario(sandbox, project, scenario, options) {
   };
 }
 
-function saveEvidence(sandbox, dir, scenario, differences) {
+function saveEvidence(sandbox, dir, scenario, differences, setup) {
   fs.mkdirSync(dir, { recursive: true });
   const lines = differences.map(
     ({ kind, text, intermittent }) => `[${kind}]${intermittent ? ' (intermittent)' : ''} ${text}`,
   );
   fs.writeFileSync(path.join(dir, `${scenario}.differences.txt`), `${lines.join('\n')}\n`);
   for (const name of fs.readdirSync(sandbox.logs)) {
-    if (name.startsWith(`${scenario}.`)) {
+    if (name.startsWith(`${scenario}.`) || name.startsWith(`${setup}.`)) {
       fs.copyFileSync(path.join(sandbox.logs, name), path.join(dir, name));
     }
   }
+}
+
+function stepsOf({ name, repeat }) {
+  return repeat ? [name, repeat] : [name];
 }
 
 async function compareProject(sandbox, project, { evidence, timeoutMs }) {
@@ -149,15 +162,32 @@ async function compareProject(sandbox, project, { evidence, timeoutMs }) {
     }
   } catch (error) {
     const reason = skipReason(error, sandbox);
-    return SCENARIOS.map(({ name }) => ({ scenario: name, status: 'skipped', reason }));
+    return SCENARIOS.flatMap(stepsOf).map((scenario) => ({ scenario, status: 'skipped', reason }));
   }
   for (const scenario of SCENARIOS) {
+    let name = scenario.name;
     try {
-      const { result, differences } = await compareScenario(sandbox, project, scenario, { timeoutMs });
-      if (differences.length > 0) saveEvidence(sandbox, evidence, scenario.name, differences);
-      scenarios.push(result);
+      const options = { timeoutMs };
+      const plain = await install(sandbox, project, scenario, PLAIN, options);
+      if (!plain.runs.length) throw new Skip(plain.reason);
+      const reflink = await install(sandbox, project, scenario, REFLINK, options);
+      for (const [index, step] of stepsOf(scenario).entries()) {
+        name = step;
+        const a = plain.runs[index];
+        const b = reflink.runs[index];
+        if (!a || !b) {
+          if (!a && !b && !plain.reason && !reflink.reason) break;
+          throw new Skip(plain.reason ?? reflink.reason ?? `${scenario.name} failed on one side`);
+        }
+        const { result, differences } = await compareStep(sandbox, project, scenario, options, name, a, b);
+        if (differences.length > 0) {
+          saveEvidence(sandbox, evidence, name, differences, scenario.name);
+        }
+        scenarios.push(result);
+        if (result.status === 'different') break;
+      }
     } catch (error) {
-      scenarios.push({ scenario: scenario.name, status: 'skipped', reason: skipReason(error, sandbox) });
+      scenarios.push({ scenario: name, status: 'skipped', reason: skipReason(error, sandbox) });
     }
   }
   return scenarios;
