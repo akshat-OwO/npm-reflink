@@ -36,7 +36,8 @@ pub(super) fn is_surely_unchanged(
             && match (from.file, to.file) {
                 (None, None) => true,
                 (Some(published), Some(installed)) => {
-                    let is_linked_bin = dependency.linked_bins.contains(&rel.join(&to.name));
+                    let path = rel.join(&to.name);
+                    let is_linked_bin = dependency.linked_bins.contains(&path);
                     let expected = FileFacts {
                         mode: if is_linked_bin {
                             umask.exec_mode()
@@ -45,7 +46,13 @@ pub(super) fn is_surely_unchanged(
                         },
                         ..published
                     };
-                    installed == expected && installed.nanos != 0
+                    installed == expected
+                        && installed.nanos != 0
+                        && (!is_linked_bin
+                            || matches!(
+                                unchanged::has_crlf_hashbang(&published_root.join(path)),
+                                Ok(false)
+                            ))
                 }
                 _ => false,
             }

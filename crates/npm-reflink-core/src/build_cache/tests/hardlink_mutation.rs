@@ -211,22 +211,22 @@ fn in_place_mutation_of_hardlinked_dependency_is_rejected_on_save_and_restore() 
 }
 
 #[test]
-fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore() {
-    for (case, linked_bin, rel, clean_mode, mutated_mode) in [
+fn bin_or_permission_change_on_private_dependency_is_rejected_on_save_and_restore() {
+    for (case, linked_bin, rel, mutated_mode) in [
         (
             "private data file chmod 0600",
             false,
             "data.txt",
-            0o644,
-            0o600,
+            Some(0o600),
         ),
         (
             "private linked bin chmod 0700",
             true,
             "bin/tool",
-            0o755,
-            0o700,
+            Some(0o700),
         ),
+        ("linked bin chmod 0744", true, "bin/tool", Some(0o744)),
+        ("linked bin reverted to CRLF", true, "bin/tool", None),
     ] {
         let tmp = TempDir::new().unwrap();
         let store = Store::new(tmp.path().join("store"));
@@ -236,7 +236,7 @@ fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore(
                 fs::create_dir_all(dst.join("bin"))?;
                 fs::write(dst.join("package.json"), r#"{"name":"native"}"#)?;
                 fs::write(dst.join("data.txt"), b"foo")?;
-                fs::write(dst.join("bin/tool"), b"tool")?;
+                fs::write(dst.join("bin/tool"), b"#!/usr/bin/env node\r\n")?;
                 Ok(())
             })
             .unwrap();
@@ -253,7 +253,9 @@ fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore(
         ] {
             fs::set_permissions(dep_dir.join(file), fs::Permissions::from_mode(mode)).unwrap();
         }
-        fs::set_permissions(dep_dir.join(rel), fs::Permissions::from_mode(clean_mode)).unwrap();
+        if linked_bin {
+            fs::write(dep_dir.join(rel), b"#!/usr/bin/env node\n").unwrap();
+        }
 
         let key = inputs().prepare().unwrap();
         let mut linked_bins = BTreeSet::new();
@@ -285,7 +287,12 @@ fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore(
         .unwrap();
         assert_eq!(saved_clean, BuildIngestOutcome::Saved, "{case}");
 
-        fs::set_permissions(dep_dir.join(rel), fs::Permissions::from_mode(mutated_mode)).unwrap();
+        if let Some(mode) = mutated_mode {
+            fs::set_permissions(dep_dir.join(rel), fs::Permissions::from_mode(mode)).unwrap();
+        } else {
+            fs::copy(dep_entry.path().join(rel), dep_dir.join(rel)).unwrap();
+            fs::set_permissions(dep_dir.join(rel), fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let saved_mutated = ingest_built(
             &store,
@@ -303,7 +310,7 @@ fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore(
         .unwrap();
         assert!(
             matches!(saved_mutated, BuildIngestOutcome::Skipped(_)),
-            "{case}: chmod-only private dep change must skip save: {saved_mutated:?}"
+            "{case}: edited private dependency must skip save: {saved_mutated:?}"
         );
 
         let restore_dir = proj.join("node_modules/writer-restore");
@@ -327,7 +334,7 @@ fn permission_only_change_on_private_dependency_is_rejected_on_save_and_restore(
         assert_eq!(
             restored,
             BuildExtractOutcome::DependencyChanged,
-            "{case}: chmod-only private dep change must reject restore"
+            "{case}: edited private dependency must reject restore"
         );
     }
 }

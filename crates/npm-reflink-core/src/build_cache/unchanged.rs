@@ -230,6 +230,12 @@ fn check_folder(
                         dependency.name
                     ));
                 }
+                if is_linked_bin
+                    && from_meta.len() == meta.len()
+                    && has_crlf_hashbang(&from.entry.path()).map_err(cannot_read)?
+                {
+                    return Err(changed());
+                }
                 if shared_file_id(&from_meta).is_some_and(|id| Some(id) == shared_file_id(&meta)) {
                     holds_hardlinks = true;
                     record.verify_file(&path, &meta, &dependency.bundle_path, &changed)?;
@@ -359,11 +365,15 @@ fn same_exact_mtime(published: &fs::Metadata, installed: &fs::Metadata) -> bool 
     published == installed && !is_whole_second
 }
 
-fn is_dos2unix_hashbang(published: &Path, installed: &Path) -> io::Result<bool> {
-    use std::io::Read as _;
+fn crlf_hashbang_pos(prefix: &[u8]) -> Option<usize> {
+    if prefix.len() < 4 || prefix[0] != b'#' || prefix[1] != b'!' {
+        return None;
+    }
+    let nl_pos = prefix.iter().position(|&b| b == b'\n')?;
+    (nl_pos >= 3 && prefix[nl_pos - 1] == b'\r').then_some(nl_pos - 1)
+}
 
-    let mut from = io::BufReader::with_capacity(64 * 1024, fs::File::open(published)?);
-    let mut head = [0u8; HASHBANG_PREFIX_LEN];
+fn read_prefix(mut from: impl io::Read, head: &mut [u8]) -> io::Result<&[u8]> {
     let mut head_len = 0;
     while head_len < head.len() {
         let n = from.read(&mut head[head_len..])?;
@@ -372,29 +382,29 @@ fn is_dos2unix_hashbang(published: &Path, installed: &Path) -> io::Result<bool> 
         }
         head_len += n;
     }
-    let prefix = &head[..head_len];
-    if prefix.len() < 4 || prefix[0] != b'#' || prefix[1] != b'!' {
-        return Ok(false);
-    }
-    let Some(nl_pos) = prefix.iter().position(|&b| b == b'\n') else {
+    Ok(&head[..head_len])
+}
+
+pub(super) fn has_crlf_hashbang(path: &Path) -> io::Result<bool> {
+    let mut head = [0u8; HASHBANG_PREFIX_LEN];
+    Ok(crlf_hashbang_pos(read_prefix(fs::File::open(path)?, &mut head)?).is_some())
+}
+
+fn is_dos2unix_hashbang(published: &Path, installed: &Path) -> io::Result<bool> {
+    let mut from = io::BufReader::with_capacity(64 * 1024, fs::File::open(published)?);
+    let mut head = [0u8; HASHBANG_PREFIX_LEN];
+    let prefix = read_prefix(&mut from, &mut head)?;
+    let Some(cr_pos) = crlf_hashbang_pos(prefix) else {
         return Ok(false);
     };
-    if nl_pos < 3 || prefix[nl_pos - 1] != b'\r' {
-        return Ok(false);
-    }
+    let nl_pos = cr_pos + 1;
     let mut to = io::BufReader::with_capacity(64 * 1024, fs::File::open(installed)?);
     let mut expected = [0u8; HASHBANG_PREFIX_LEN];
-    let expected_len = head_len - 1;
-    let mut got = 0;
-    while got < expected_len {
-        let n = to.read(&mut expected[got..expected_len])?;
-        if n == 0 {
-            return Ok(false);
-        }
-        got += n;
-    }
-    let cr_pos = nl_pos - 1;
-    if expected[..cr_pos] != prefix[..cr_pos] || expected[cr_pos..expected_len] != prefix[nl_pos..]
+    let expected_len = prefix.len() - 1;
+    let expected = read_prefix(&mut to, &mut expected[..expected_len])?;
+    if expected.len() != expected_len
+        || expected[..cr_pos] != prefix[..cr_pos]
+        || expected[cr_pos..] != prefix[nl_pos..]
     {
         return Ok(false);
     }

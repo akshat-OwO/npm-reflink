@@ -91,7 +91,7 @@ fn only_a_folder_on_apfs_with_plain_files_and_folders_is_listed_in_bulk() {
 #[test]
 fn only_a_package_with_the_published_files_is_surely_unchanged() {
     type Edit = fn(&Path);
-    let cases: [(&str, bool, Edit); 12] = [
+    let cases: [(&str, bool, Edit); 13] = [
         ("nothing", true, |_| {}),
         ("file in node_modules", true, |dir| {
             write(&dir.join("node_modules/b/c.js"), "1", 0o644, PUBLISHED_AT);
@@ -107,6 +107,15 @@ fn only_a_package_with_the_published_files_is_surely_unchanged() {
         }),
         ("permission bits", false, |dir| {
             write(&dir.join("lib/deep/a.js"), "1", 0o600, PUBLISHED_AT);
+        }),
+        ("bin reverted to published CRLF", false, |dir| {
+            write(&dir.join("cli.js"), "#!/bin/sh\r\n", 0o755, PUBLISHED_AT);
+            write(
+                &dir.join("../published/cli.js"),
+                "#!/bin/sh\r\n",
+                0o644,
+                PUBLISHED_AT,
+            );
         }),
         ("bin without its execute bit", false, |dir| {
             write(&dir.join("cli.js"), "1", 0o644, PUBLISHED_AT);
