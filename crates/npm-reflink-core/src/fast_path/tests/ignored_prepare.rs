@@ -588,3 +588,133 @@ fn non_workspace_file_link_prepare_follows_npm_10_rules_everywhere() {
         .unwrap();
     assert!(err_11.contains("lock-reached"), "{err_11}");
 }
+
+#[test]
+fn plan_in_place_accepts_root_post_reify_scripts_and_defers_other_project_scripts() {
+    let materializer = RecordingMaterializer::new(true);
+    let cases = [
+        (
+            "root-postinstall",
+            serde_json::json!({ "postinstall": "true" }),
+            false,
+            false,
+            10,
+            true,
+        ),
+        (
+            "root-postinstall-12",
+            serde_json::json!({ "postinstall": "true" }),
+            false,
+            false,
+            12,
+            true,
+        ),
+        (
+            "root-install",
+            serde_json::json!({ "install": "true" }),
+            false,
+            false,
+            11,
+            true,
+        ),
+        (
+            "root-prepare",
+            serde_json::json!({ "prepare": "true" }),
+            false,
+            false,
+            12,
+            true,
+        ),
+        ("root-gyp", serde_json::json!({}), true, false, 12, true),
+        (
+            "root-preinstall-10",
+            serde_json::json!({ "preinstall": "true" }),
+            false,
+            false,
+            10,
+            true,
+        ),
+        (
+            "root-preinstall-11",
+            serde_json::json!({ "preinstall": "true" }),
+            false,
+            false,
+            11,
+            true,
+        ),
+        (
+            "root-preinstall-12",
+            serde_json::json!({ "preinstall": "true" }),
+            false,
+            false,
+            12,
+            false,
+        ),
+        (
+            "root-dependencies",
+            serde_json::json!({ "dependencies": "true" }),
+            false,
+            false,
+            11,
+            false,
+        ),
+        (
+            "root-predependencies",
+            serde_json::json!({ "predependencies": "true" }),
+            false,
+            false,
+            11,
+            false,
+        ),
+        (
+            "root-postdependencies",
+            serde_json::json!({ "postdependencies": "true" }),
+            false,
+            false,
+            11,
+            false,
+        ),
+        (
+            "workspace-postinstall",
+            serde_json::json!({}),
+            false,
+            true,
+            11,
+            false,
+        ),
+    ];
+    for (case, root_scripts, gyp, ws_script, npm_major, accepted) in cases {
+        let tmp = TempDir::new().unwrap();
+        let ws_scripts = if ws_script {
+            serde_json::json!({ "postinstall": "true" })
+        } else {
+            serde_json::json!({})
+        };
+        let (mut plan, mut manifests, _store, _entries) = ws_fixture(&tmp, ws_scripts, false);
+        plan.ignore_scripts = false;
+        let root_manifest = serde_json::json!({
+            "name": "root",
+            "version": "1.0.0",
+            "scripts": root_scripts,
+        });
+        manifests.root = Manifest::parse(&root_manifest.to_string())
+            .unwrap()
+            .into_owned();
+        if gyp {
+            fs::write(tmp.path().join("binding.gyp"), "{}\n").unwrap();
+        }
+        let err = plan_in_place(
+            &opts_for(tmp.path(), npm_major),
+            &plan,
+            &manifests,
+            &materializer,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            err.contains("lock-reached"),
+            accepted,
+            "{case}: unexpected plan_in_place outcome `{err}`"
+        );
+    }
+}

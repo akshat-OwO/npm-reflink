@@ -608,11 +608,17 @@ fn a_new_lockfile_of_a_project_with_own_scripts_is_npms() {
         let out = h.npm(&hooked, true, &["install"]);
 
         let stderr = stderr_str(&out);
-        assert_eq!(
-            stderr.contains("post-resolve fast-path: fallback: the project's own scripts"),
-            label == "root",
-            "{label}: {stderr}"
-        );
+        if label == "root" {
+            assert!(
+                stderr.contains("post-resolve fast-path: status=noop"),
+                "{label}: {stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains("post-resolve fast-path: fallback:"),
+                "{label}: {stderr}"
+            );
+        }
         assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
         let lockfile = |dir: &Path| fs::read_to_string(dir.join("package-lock.json")).unwrap();
         assert!(lockfile(&vanilla).contains("\"integrity\""), "{label}");

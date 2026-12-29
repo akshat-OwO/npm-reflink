@@ -49,7 +49,11 @@ pub(crate) fn publish_in_place(
     total_start: Instant,
 ) -> Result<FastPathResult, FastPathError> {
     let InPlace {
-        full, delta, _lock, ..
+        full,
+        delta,
+        all_mutable,
+        _lock,
+        ..
     } = in_place;
     let delta = match delta {
         InPlaceDelta::Hoisted(delta) => delta,
@@ -57,7 +61,12 @@ pub(crate) fn publish_in_place(
             return publish_linked_in_place(
                 opts,
                 materializer,
-                LinkedInPlace { full, delta, _lock },
+                LinkedInPlace {
+                    full,
+                    delta,
+                    all_mutable,
+                    _lock,
+                },
                 plan,
                 entries,
                 store,
@@ -127,7 +136,7 @@ pub(crate) fn publish_in_place(
         store,
         &staged_nm_roots,
         &BTreeSet::new(),
-        false,
+        all_mutable,
         &BTreeSet::new(),
         materializer,
         None,
@@ -321,6 +330,7 @@ pub(crate) fn publish_in_place(
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
+    result.all_mutable = all_mutable || !materializer.hardlinks_enabled();
     if !parked.is_empty() {
         result.deferred_trash = Some(DeferredTrash {
             store_root: store.root().to_path_buf(),

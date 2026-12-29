@@ -410,7 +410,7 @@ fn install_from_store(
     )?);
 
     if let Some(in_place) = in_place {
-        return stage::publish_in_place_or_fallback(
+        return commit::publish_in_place_or_fallback(
             ctx,
             in_place,
             &resolved_scripts,

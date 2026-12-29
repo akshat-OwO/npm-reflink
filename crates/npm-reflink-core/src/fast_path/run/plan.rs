@@ -23,7 +23,7 @@ use crate::{
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
             plan_has_linked_prepare, project_has_any_scripts, publish_noop,
-            root_has_project_scripts,
+            root_has_project_scripts, root_scripts_need_npm_in_place,
         },
         noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
@@ -371,7 +371,11 @@ pub(super) fn noop_or_in_place(
                 && root_has_project_scripts(&ctx.manifests.root, &opts.cwd))
                 || !res.script_plan.is_empty();
             if res.status == FastPathStatus::Noop {
-                if opts.post_resolve() && runs_scripts {
+                if opts.post_resolve()
+                    && (!res.script_plan.is_empty()
+                        || (!ctx.plan.ignore_scripts
+                            && root_scripts_need_npm_in_place(&ctx.manifests.root, ctx.npm_major)))
+                {
                     return Ok(ControlFlow::Break(
                         ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
                     ));
@@ -441,6 +445,8 @@ pub(super) fn noop_or_in_place(
                             return Ok(ControlFlow::Break(ctx.emit_fallback(SHARED_FILES_REASON)));
                         }
                     }
+                    let all_mutable = !ctx.plan.ignore_scripts
+                        && root_has_project_scripts(&ctx.manifests.root, &opts.cwd);
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
@@ -448,6 +454,7 @@ pub(super) fn noop_or_in_place(
                     in_place = Some(InPlace {
                         full,
                         delta,
+                        all_mutable,
                         checked_trees,
                         _lock: lock,
                     });

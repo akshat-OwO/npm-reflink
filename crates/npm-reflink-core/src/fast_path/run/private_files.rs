@@ -44,9 +44,16 @@ pub(super) fn trees_with_own_files(ctx: &RunCtx<'_>, plan: &Plan) -> Option<BTre
 }
 
 pub(super) fn give_own_files_before_scripts(ctx: &RunCtx<'_>) -> Option<BTreeSet<String>> {
+    give_own_files_before_scripts_for_plan(ctx, &ctx.plan, ProjectLock::Take)
+}
+
+pub(super) fn give_own_files_before_scripts_for_plan(
+    ctx: &RunCtx<'_>,
+    plan: &Plan,
+    lock: ProjectLock,
+) -> Option<BTreeSet<String>> {
     let start = Instant::now();
-    let given =
-        own_files(ctx, collect_top_nm_roots(&ctx.plan)).give_what_can_be_read(ProjectLock::Take);
+    let given = own_files(ctx, collect_top_nm_roots(plan)).give_what_can_be_read(lock);
     if ctx.opts.debug {
         let done = match &given {
             Ok(given) if given.recorded => "recorded".to_owned(),

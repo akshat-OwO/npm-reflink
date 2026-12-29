@@ -47,13 +47,18 @@ async function tryPostResolve(x, r, arb, options) {
     return decline("Hidden Lockfile needs npm's loader");
   }
   const tree = await arb.buildIdealTree({ ...options, complete: false });
+  const rootScripts =
+    tree && tree.package && isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : null;
   if (
     !fresh &&
     hiddenText &&
     !opts.ignoreScripts &&
-    hasRootLifecycleScripts(fs, path, arb.path, ROOT_LIFECYCLE_EVENTS)
+    Number.parseInt(npmVersion, 10) >= 12 &&
+    rootScripts &&
+    typeof rootScripts.preinstall === 'string' &&
+    rootScripts.preinstall.length > 0
   ) {
-    return decline("the project's own scripts");
+    return decline('root preinstall on npm 12+');
   }
   const why_ = (why) => ({ why });
   const prepare = async () => {

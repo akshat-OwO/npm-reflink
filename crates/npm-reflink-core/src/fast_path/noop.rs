@@ -344,12 +344,19 @@ pub(crate) fn root_has_project_scripts(root: &Manifest<'_>, cwd: &Path) -> bool 
     root.has_install_lifecycle_script(cwd) || root.has_dependencies_scripts()
 }
 
+pub(crate) fn workspaces_have_scripts(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
+    manifests
+        .workspaces
+        .iter()
+        .any(|(rel, ws)| !ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+}
+
+pub(crate) fn root_scripts_need_npm_in_place(root: &Manifest<'_>, npm_major: u32) -> bool {
+    root.has_dependencies_scripts() || (npm_major >= 12 && root.has_preinstall_script())
+}
+
 pub(crate) fn project_has_any_scripts(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
-    root_has_project_scripts(&manifests.root, cwd)
-        || manifests
-            .workspaces
-            .iter()
-            .any(|(rel, ws)| !ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+    root_has_project_scripts(&manifests.root, cwd) || workspaces_have_scripts(cwd, manifests)
 }
 
 pub(crate) fn plan_has_linked_prepare(
