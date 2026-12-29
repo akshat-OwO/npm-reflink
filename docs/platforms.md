@@ -41,7 +41,7 @@ The store and the project must be on the same filesystem for clones and hardlink
 
 - A dependency and its direct dependencies get private files when its install scripts actually run (after Build Cache hits), including during `npm rebuild`. Blocked, skipped or Build Cache-restored scripts leave them eligible for hardlinks.
 - When running with `CAP_DAC_OVERRIDE` (such as `root` on Linux), any uncached dependency script isolates the whole tree so writes cannot modify shared Store Entries.
-- Root and workspace lifecycle scripts can edit any dependency, so the whole tree needs private files. This includes workspace scripts that `npm uninstall` runs after an install with `--ignore-scripts`. If the worker fails to start or stops before confirming the files are private, npm-reflink aborts before running those scripts. npm 10 also runs linked folders' `prepare` with `--ignore-scripts`.
+- Lifecycle scripts of the root project, workspaces or linked `file:` folders can edit any dependency, so the whole tree needs private files (including a `file:` folder's own `node_modules`). This includes workspace and `file:` folder scripts that `npm uninstall` runs after an install with `--ignore-scripts`. If the worker fails to start or stops before confirming the files are private, npm-reflink aborts before running those scripts. npm 10 also runs linked folders' `prepare` with `--ignore-scripts`.
 - On Linux, a restrictive umask can require private files.
 - Set `NPM_REFLINK_HARDLINKS=0` to request private files throughout.
 
@@ -141,7 +141,7 @@ If an install stops while making shared files private, run `npm install` before 
 - **New hook or Node version.** The first named or unlocked install compiles the rest of the hook (1–4 ms). On Linux the first fresh unlocked install can also spend 25–45 ms filling npm's [compile cache](https://nodejs.org/api/module.html#module-compile-cache) after Fast-Path-only runs or cache deletion.
 - **After a restart.** A store needs 60 idle seconds to sync. Short-lived machines with persistent disks may repeatedly [rebuild unconfirmed entries](how-it-works.md#store-entries-after-a-power-loss).
 - **Downgrading from npm 11.6.2 or later.** Older npm restores omitted bundles to the lockfile. That can add 50 ms in a small project. A missing dependency in a published bundle may require a second correction.
-- **Project scripts.** Copying shared files before scripts took about 0.6 s for 8,000 files in 385 packages on Linux. This happens once per shared tree, including each fresh `npm ci --ignore-scripts` followed by `npm rebuild`.
+- **Project scripts.** Copying shared files before scripts of the project, a workspace or a `file:` folder took about 0.6 s for 8,000 files in 385 packages on Linux. This happens once per shared tree, including each fresh `npm ci --ignore-scripts` followed by `npm rebuild`.
 - **Changing packages on macOS.** When workspace scripts or root `dependencies` scripts require npm, checks added 9 ms for five packages and 9–21 ms for 386 on an Apple M5 with npm 11. A root `preinstall` script on npm 12 also uses npm.
 
 #### Bundled dependencies with an uncertain source

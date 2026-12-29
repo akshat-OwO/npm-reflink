@@ -672,6 +672,28 @@ fn missing_worker_blocks_project_scripts_only_when_they_run() {
     std::os::unix::fs::symlink("../packages/ws-a", proj.join("node_modules/ws-a")).unwrap();
 
     assert_blocked(&run("rebuild"), &marker);
+
+    fs::remove_file(proj.join("node_modules/ws-a")).unwrap();
+    let lib_dir = proj.join("tools/node_modules/lib");
+    fs::create_dir_all(&lib_dir).unwrap();
+    let lib_marker = lib_dir.join("ran.txt");
+    write_json_file(
+        &lib_dir.join("package.json"),
+        &serde_json::json!({
+            "name": "lib",
+            "version": "1.0.0",
+            "scripts": {
+                "postinstall": "echo ran > ran.txt && chmod u+w ../../../node_modules/shared-dep/index.js && echo changed >> ../../../node_modules/shared-dep/index.js",
+            },
+        }),
+    );
+    std::os::unix::fs::symlink("../tools/node_modules/lib", proj.join("node_modules/lib")).unwrap();
+    root.as_object_mut().unwrap().remove("workspaces");
+    root["dependencies"]["lib"] = serde_json::json!("file:tools/node_modules/lib");
+    root["allowScripts"] = serde_json::json!({ "file:tools/node_modules/lib": true });
+    write_json_file(&proj.join("package.json"), &root);
+
+    assert_blocked(&run("rebuild"), &lib_marker);
 }
 
 #[test]
