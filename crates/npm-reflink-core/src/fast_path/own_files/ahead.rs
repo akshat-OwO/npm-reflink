@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use super::{
-    OwnFiles,
+    KeptOriginal, OwnFiles,
     copies::{KeepsModified, copy_file},
     skipped::Skipped,
     walk::{self, FileState, Folder, SharedFile, Tree},
@@ -47,7 +47,7 @@ pub struct CopiedAhead<'a> {
     whole: BTreeMap<PathBuf, (WholeFolder, PathBuf)>,
     copies: BTreeMap<PathBuf, (FileState, PathBuf)>,
     staging: StagedInTrash<'a>,
-    kept: Mutex<BTreeMap<PathBuf, PathBuf>>,
+    kept: Mutex<Vec<KeptOriginal>>,
     materializer: &'a dyn PackageMaterializer,
 }
 
@@ -123,7 +123,7 @@ impl<'a> CopiedAhead<'a> {
         self.staging.leave_for_deletion()
     }
 
-    pub fn kept_originals(&self) -> BTreeMap<PathBuf, PathBuf> {
+    pub fn kept_originals(&self) -> Vec<KeptOriginal> {
         self.kept
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -204,7 +204,7 @@ impl<'a> CopiedAhead<'a> {
             self.kept
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(folder.path.clone(), kept);
+                .push(kept);
         }
         put_back.is_err()
     }
@@ -230,11 +230,16 @@ impl<'a> StagedInTrash<'a> {
         })
     }
 
-    fn keep(&self, displaced: &Path, from: &Path) -> PathBuf {
-        self.store.keep(displaced, from).unwrap_or_else(|_| {
+    fn keep(&self, displaced: &Path, folder: &Path) -> KeptOriginal {
+        let kept = self.store.keep(displaced, folder);
+        if kept.is_err() {
             self.holds_an_original.store(true, Ordering::Relaxed);
-            displaced.to_path_buf()
-        })
+        }
+        KeptOriginal {
+            folder: folder.to_path_buf(),
+            is_in_trash: kept.is_err(),
+            place: kept.unwrap_or_else(|_| displaced.to_path_buf()),
+        }
     }
 
     fn can_be_deleted(&self) -> bool {

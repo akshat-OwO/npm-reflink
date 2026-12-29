@@ -1,6 +1,7 @@
-#[cfg(not(unix))]
-use std::collections::BTreeMap;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[cfg(unix)]
 use self::skipped::Skipped;
@@ -58,6 +59,13 @@ pub struct Given {
     pub files: usize,
     pub recorded: bool,
     pub trees: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptOriginal {
+    pub folder: PathBuf,
+    pub place: PathBuf,
+    pub is_in_trash: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,13 +247,13 @@ impl<'a> CopiedAhead<'a> {
 
     pub fn leave_for_deletion(self) -> DeferredTrash {
         DeferredTrash {
-            store_root: std::path::PathBuf::new(),
+            store_root: PathBuf::new(),
             entries: Vec::new(),
         }
     }
 
-    pub fn kept_originals(&self) -> BTreeMap<std::path::PathBuf, std::path::PathBuf> {
-        BTreeMap::new()
+    pub fn kept_originals(&self) -> Vec<KeptOriginal> {
+        Vec::new()
     }
 
     pub fn len(&self) -> usize {

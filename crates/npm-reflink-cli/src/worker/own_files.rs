@@ -114,12 +114,18 @@ pub(super) fn isolate_tree(
         Some(ahead) => files.give_copies_made_ahead(ahead),
         None => files.give_before_scripts(),
     };
-    let kept: BTreeMap<String, String> = ahead
+    let kept: Vec<Value> = ahead
         .as_ref()
         .map(CopiedAhead::kept_originals)
         .into_iter()
         .flatten()
-        .map(|(folder, place)| (folder.display().to_string(), place.display().to_string()))
+        .map(|original| {
+            json!({
+                "folder": original.folder.display().to_string(),
+                "path": original.place.display().to_string(),
+                "inTrash": original.is_in_trash,
+            })
+        })
         .collect();
     if let Some(ahead) = ahead {
         delete_in_background(ahead);

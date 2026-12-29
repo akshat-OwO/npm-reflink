@@ -28,10 +28,14 @@ function attachOwnFiles(x) {
     if (!res && request.step !== 'renew') {
       interruptedTrees.add(prefix);
     }
-    for (const [folder, place] of Object.entries((res && res.kept) || {})) {
+    for (const { folder, path: place, inTrash } of (res && res.kept) || []) {
       warnSharedFiles(
         `${folder} changed while npm-reflink replaced its files, and the changed folder` +
-          ` couldn't be put back. It was moved to ${place}`,
+          ` couldn't be put back. It is now ${place}` +
+          (inTrash
+            ? '. This is a temporary folder: copy it elsewhere now, before you run' +
+              ' `npm-reflink gc`, which deletes it once it is an hour old'
+            : ''),
       );
     }
     if (!res || !res.ok) {

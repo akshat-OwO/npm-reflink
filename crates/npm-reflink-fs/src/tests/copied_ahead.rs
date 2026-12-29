@@ -282,37 +282,41 @@ fn an_exchange_that_fails_or_meets_a_change_keeps_every_file_and_shares_none() {
 }
 
 #[test]
-fn a_changed_folder_that_cannot_be_put_back_is_kept_outside_the_trash() {
-    let (project, store) = project_with_prepare("prepare");
-    let folder = project.path("node_modules/whole");
-    project.link("whole", 0o444, "node_modules/whole/index.js");
-    let exchanges = AtomicUsize::new(0);
-    let moves = WatchedCopies::moving(&project, |from| {
-        if exchanges.fetch_add(1, Ordering::SeqCst) == 0 {
-            project.write("node_modules/whole/added.js", "added\n");
-            return Ok(());
+fn a_changed_folder_that_cannot_be_put_back_is_not_deleted() {
+    for is_in_trash in [false, true] {
+        let (project, store) = project_with_prepare("prepare");
+        let folder = project.path("node_modules/whole");
+        project.link("whole", 0o444, "node_modules/whole/index.js");
+        let exchanges = AtomicUsize::new(0);
+        let moves = WatchedCopies::moving(&project, |from| {
+            if exchanges.fetch_add(1, Ordering::SeqCst) == 0 {
+                project.write("node_modules/whole/added.js", "added\n");
+                return Ok(());
+            }
+            fs::set_permissions(from, fs::Permissions::from_mode(0o555))?;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        let ahead = copy_ahead_with(&moves, &project, &store, false)
+            .unwrap()
+            .unwrap();
+        if is_in_trash {
+            fs::write(store.trash_dir().with_file_name("kept"), "").unwrap();
         }
-        fs::set_permissions(from, fs::Permissions::from_mode(0o555))?;
-        Err(io::ErrorKind::PermissionDenied.into())
-    });
-    let ahead = copy_ahead_with(&moves, &project, &store, false)
-        .unwrap()
-        .unwrap();
 
-    OwnFiles::new(&project.cwd, BTreeSet::new(), &moves, Umask::new(0o022))
-        .give_copies_made_ahead(&ahead)
-        .unwrap();
-    let kept = ahead.kept_originals();
-    drop(ahead);
+        OwnFiles::new(&project.cwd, BTreeSet::new(), &moves, Umask::new(0o022))
+            .give_copies_made_ahead(&ahead)
+            .unwrap();
+        let [kept] = ahead.kept_originals().try_into().unwrap();
+        let to_delete = ahead.leave_for_deletion().entries;
 
-    assert_eq!(exchanges.load(Ordering::SeqCst), 2);
-    assert_eq!(kept.keys().collect::<Vec<_>>(), [&folder]);
-    let place = &kept[&folder];
-    assert!(!place.starts_with(store.trash_dir()));
-    assert_eq!(meta(place).mode() & 0o7777, 0o555);
-    let added = fs::read_to_string(place.join("added.js"));
-    assert_eq!(added.unwrap(), "added\n");
-    fs::set_permissions(place, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(meta(&folder.join("index.js")).nlink(), 1);
-    assert_eq!(trash(&store), Vec::<OsString>::new());
+        assert_eq!(exchanges.load(Ordering::SeqCst), 2);
+        assert_eq!((&kept.folder, kept.is_in_trash), (&folder, is_in_trash));
+        assert_eq!(kept.place.starts_with(store.trash_dir()), is_in_trash);
+        assert_eq!(to_delete.is_empty(), is_in_trash);
+        assert_eq!(meta(&kept.place).mode() & 0o7777, 0o555);
+        let added = fs::read_to_string(kept.place.join("added.js"));
+        assert_eq!(added.unwrap(), "added\n");
+        fs::set_permissions(&kept.place, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(meta(&folder.join("index.js")).nlink(), 1);
+    }
 }

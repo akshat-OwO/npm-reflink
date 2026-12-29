@@ -91,9 +91,10 @@ impl Store {
         name.push(format!("-{}", unique_id()));
         let place = kept.join(name);
         ensure_dir_owner_writable(displaced)?;
-        fs::rename(displaced, &place)?;
-        let _ = fs::set_permissions(&place, permissions);
-        Ok(place)
+        let moved = fs::rename(displaced, &place);
+        let now_at = if moved.is_ok() { &place } else { displaced };
+        let _ = fs::set_permissions(now_at, permissions);
+        moved.map(|()| place)
     }
 
     fn create_trash_entry_named(&self, name: &OsStr) -> io::Result<PathBuf> {
