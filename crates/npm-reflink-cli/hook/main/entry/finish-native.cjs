@@ -351,6 +351,7 @@ async function finishNatively(h, f, finishWithNpm) {
   f.writeSummary(where, settled.added, { warnedByNpm: true, funding: settled.funding });
   f.warnUnreviewed(trashed.locations);
   await f.buildsPublished;
+  markCleanFastPathCache();
   process.exitCode = 0;
 }
 

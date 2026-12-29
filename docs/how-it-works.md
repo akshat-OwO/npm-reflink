@@ -320,7 +320,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 
 `build.rs` hashes the bundle. The loader uses `hook-main-<digest>.cjs` and a V8 cache keyed by Node version, platform, architecture and tag. With no other options the tag hashes Node's path. Otherwise it uses V8's version and flags. V8 rejects incompatible caches.
 
-The first install writes the cache at exit. Compiling from scratch costs about 2 ms per npm start. Only the first part loads for ordinary lockfile installs. The [second part](adr/0020-compile-the-hook-in-two-parts.md) compiles from the same text on demand and uses separate `later` and `later-used` caches. `hook.lock` protects updates and cleanup.
+The first install writes the cache at exit. Compiling from scratch costs about 2 ms per npm start. Only the first part loads for ordinary lockfile installs. When a first install falls back to npm or downloads through Node, the first part writes a `partial` cache until a clean Fast-Path install replaces it with the main cache. The [second part](adr/0020-compile-the-hook-in-two-parts.md) compiles from the same text on demand and uses separate `later` and `later-used` caches. `hook.lock` protects updates and cleanup.
 
 The hook mirrors npm's argument-free `enableCompileCache()` call before loading npm modules. Otherwise modules loaded early would miss Node's [compile cache](https://nodejs.org/api/module.html#module-compile-cache). An npm or Node upgrade can make the first run slower.
 

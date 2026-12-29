@@ -400,6 +400,7 @@ async function finishFastPath(h, f, api, served = null) {
   saveLockfile(cwd);
   writeSummary(cwd, added);
   warnUnreviewed();
+  markCleanFastPathCache();
 
   process.exitCode = 0;
 }
