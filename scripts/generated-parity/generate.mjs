@@ -453,6 +453,17 @@ function missingBin(seed) {
 }
 
 export function generateCase(seed) {
+  if (seed === 'no-save') {
+    return {
+      seed, npmrc: {}, publicTarballs: false,
+      packages: { a: { '1.0.0': {} } },
+      files: { [ROOT]: { name: 'project', version: '1.0.0', dependencies: { a: '1.0.0' } } },
+      steps: [
+        { edits: [], run: ['install', '--no-save'] },
+        { edits: [{ remove: 'package-lock.json' }, { remove: 'node_modules' }], run: ['install', '--no-save'] },
+      ],
+    };
+  }
   if (String(seed).startsWith('bundle-')) {
     const project = bundleCase(seed);
     if (project) return project;

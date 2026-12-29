@@ -192,7 +192,10 @@ pub(super) fn evaluate<'r>(
             return Ok(ControlFlow::Break(result));
         }
     };
-    if opts.post_resolve() {
+    if let Some(resolved) = &opts.resolved_lockfile {
+        plan.recomputed
+            .unsaved_root
+            .clone_from(&resolved.unsaved_root);
         plan.engine_warnings.clear();
         plan.config_warnings.clear();
     }

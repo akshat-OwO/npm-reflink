@@ -152,7 +152,7 @@ cargo build --release -p npm-reflink-cli
 node scripts/nightly-parity/run.mjs --npm 10.9.11 --project markedjs/marked
 ```
 
-- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile. After a successful locked install, `install-repeat` runs `npm install` again on the same tree. Every other scenario starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
+- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile and `npm install --no-save` without the lockfile. After a successful locked install, `install-repeat` runs `npm install` again on the same tree. Every other scenario starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
 - **What it compares:** the whole checkout with contents, modes and links, both lockfiles, the exit code, and npm's output without times, cache paths and the hook's debug lines. It ignores the order of neighbouring deprecation warnings and of neighbouring `EBADENGINE` warnings, which plain npm changes from run to run. npm-reflink doesn't update `yarn.lock` ([Other limitations](../platforms.md#other-limitations)), so an unchanged one in the project's folder is no difference when npm-reflink printed its warning about it.
 - **What counts as a difference:** when something differs, both sides run again. A difference plain npm doesn't reproduce itself is discarded. Its repeat asks the registry for fresh metadata, so a version published during the run is discarded too. One the second npm-reflink run doesn't show is reported as intermittent, since a race in the hook is a bug too. The first npm-reflink run sets `NPM_REFLINK_DEBUG` to learn the path, and the second doesn't, so debug output is never reported.
 - **What is skipped:** a project it can't fetch, and an install that still ends in a registry failure, a network failure, a full disk or an npm crash after three tries. Skipped is never counted as passed.
@@ -170,7 +170,7 @@ To add a project, append its repository, full commit SHA, path and traits to `co
 
 ```bash
 cargo build --release -p npm-reflink-cli
-node scripts/generated-parity/run.mjs --ci                              # the ten PR projects
+node scripts/generated-parity/run.mjs --ci                              # the fourteen PR projects
 node scripts/generated-parity/run.mjs --ci --control                    # plain npm on both sides
 node scripts/generated-parity/run.mjs --seed scripts-foreground --seed scripts-required
 node scripts/generated-parity/run.mjs --npm 11 --seed 1797940000-12    # one project from a report
@@ -212,8 +212,9 @@ File an issue only when npm-reflink installs something wrong or missing, fails w
 
 The `release scripts` job runs `--ci` with the existing release binary. [paths.mjs](../../scripts/generated-parity/paths.mjs) pins npm and the expected path of every step, including fallbacks. An explicit `--seed` for one of these projects on the pinned npm uses the same expectations. With `--baseline-bin`, the baseline supplies the expectations instead. A mismatch prints the seed, step number, expected and actual path, and reason.
 
-When changing the generator or npm pin, inspect every changed path against the previous binary before updating the table. The four original seeds cover hoisted and linked installs, workspaces, bundles and aliases. Three more exercise lifecycle scripts. Two check inconsistent bundle metadata and the source of nested files. One covers a missing command file. Three more cover workspace pruning, command removal and repeated root scripts. Together they take 87 npm installs (13 lockfile setups and 37 steps on both sides), plus the same five npm setup and version calls.
+When changing the generator or npm pin, inspect every changed path against the previous binary before updating the table. The four original seeds cover hoisted and linked installs, workspaces, bundles and aliases. Three more exercise lifecycle scripts. Two check inconsistent bundle metadata and the source of nested files. One covers a missing command file. Three more cover workspace pruning, command removal and repeated root scripts. One checks `--no-save` with and without a lockfile. Together they take 92 npm installs (14 lockfile setups and 39 steps on both sides), plus the same five npm setup and version calls.
 
+- `no-save` checks that the Hidden Lockfile keeps the project name and version with an existing lockfile and omits both after deleting the lockfile and installed tree.
 - `bundle-workspace` keeps a workspace's dependency when a skipped optional package bundles a copy of the workspace. Scheduled runs also check redundant devOptional marks, optional peers and obsolete lockfile entries under kept bundles on the affected npm versions.
 - `linked-workspace-bin` removes two commands from a workspace and checks its consumer's bin links. Scheduled seeds starting with `marked-repeat-` also remove workspace commands in linked projects or delete only the lockfile and reinstall twice for omit flags and platform restrictions.
 - `scripts-linked-repeat` compares each root event, including repeated events, after ci and two installs. The last install uses npm's script runner. Scheduled runs check that npm 12 warns about both blocked dependencies on both installs and that neither script runs.

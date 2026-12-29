@@ -197,21 +197,26 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = Map::new();
-    if let Some(name) = plan
-        .recomputed
-        .root_name
-        .as_deref()
-        .or_else(|| source_obj.get("name").and_then(Value::as_str))
-        .or(manifests.root.name.as_deref())
-    {
+    let (name, version) = if let Some(original) = &plan.recomputed.unsaved_root {
+        (original.name.as_deref(), original.version.as_deref())
+    } else {
+        let name = plan
+            .recomputed
+            .root_name
+            .as_deref()
+            .or_else(|| source_obj.get("name").and_then(Value::as_str))
+            .or(manifests.root.name.as_deref());
+        let version = source_obj
+            .get("version")
+            .and_then(Value::as_str)
+            .or(manifests.root.version.as_deref())
+            .filter(|version| !version.is_empty());
+        (name, version)
+    };
+    if let Some(name) = name {
         root.insert("name".to_owned(), Value::String(name.to_owned()));
     }
-    if let Some(version) = source_obj
-        .get("version")
-        .and_then(Value::as_str)
-        .or(manifests.root.version.as_deref())
-        .filter(|version| !version.is_empty())
-    {
+    if let Some(version) = version {
         root.insert("version".to_owned(), Value::String(version.to_owned()));
     }
     root.insert("lockfileVersion".to_owned(), Value::from(3u32));
