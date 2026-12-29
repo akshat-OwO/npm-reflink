@@ -1,7 +1,5 @@
 use std::{fs, io, path::Path};
 
-use npm_reflink_core::fast_path::FileReplacement;
-
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
@@ -156,15 +154,15 @@ pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn file_replacement_in(dir: &Path) -> FileReplacement {
+pub(crate) fn renames_onto_files_slowly_in(dir: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        linux::file_replacement_in(dir)
+        linux::renames_onto_files_slowly_in(dir)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = dir;
-        FileReplacement::default()
+        false
     }
 }
 

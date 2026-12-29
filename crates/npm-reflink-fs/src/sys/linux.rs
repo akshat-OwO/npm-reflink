@@ -1,7 +1,5 @@
 use std::{fs, io, path::Path};
 
-use npm_reflink_core::fast_path::FileReplacement;
-
 pub(crate) fn ficlone(src: &fs::File, dst: &fs::File) -> io::Result<()> {
     rustix::fs::ioctl_ficlone(dst, src).map_err(io::Error::from)
 }
@@ -31,14 +29,9 @@ pub(crate) fn needs_another_copy_call(err: &io::Error) -> bool {
 }
 
 const EXT4_MAGIC: u64 = 0xEF53;
-const BTRFS_MAGIC: u64 = 0x9123_683E;
 
-pub(crate) fn file_replacement_in(dir: &Path) -> FileReplacement {
-    let magic = rustix::fs::statfs(dir).map_or(0, |stat| stat.f_type as u64);
-    FileReplacement {
-        swaps_names: magic == EXT4_MAGIC,
-        one_at_a_time: magic == BTRFS_MAGIC,
-    }
+pub(crate) fn renames_onto_files_slowly_in(dir: &Path) -> bool {
+    rustix::fs::statfs(dir).is_ok_and(|stat| stat.f_type as u64 == EXT4_MAGIC)
 }
 
 pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {

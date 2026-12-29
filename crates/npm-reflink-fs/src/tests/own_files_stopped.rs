@@ -8,7 +8,7 @@ use std::{
 };
 
 use npm_reflink_core::{
-    fast_path::{FileReplacement, Given, OwnFiles, PackageMaterializer, SwapHandle},
+    fast_path::{Given, OwnFiles, PackageMaterializer, SwapHandle},
     store::StoreEntry,
     umask::Umask,
 };
@@ -66,14 +66,9 @@ impl PackageMaterializer for WatchedCopies<'_> {
         self.real().copy_private(src, dst, contents_umask)
     }
 
-    fn replace_file(
-        &self,
-        copy: &Path,
-        target: &Path,
-        replacement: FileReplacement,
-    ) -> io::Result<()> {
+    fn replace_file(&self, copy: &Path, target: &Path, by_exchange: bool) -> io::Result<()> {
         (self.on_move)(copy)?;
-        self.real().replace_file(copy, target, replacement)
+        self.real().replace_file(copy, target, by_exchange)
     }
 
     fn exchange_folders(&self, one: &Path, other: &Path) -> io::Result<()> {

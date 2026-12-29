@@ -53,12 +53,6 @@ pub struct Recovery {
     pub kept: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FileReplacement {
-    pub swaps_names: bool,
-    pub one_at_a_time: bool,
-}
-
 pub trait PackageMaterializer: Send + Sync {
     fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
         let _ = (src_dir, dst_dir, needs_clone);
@@ -82,18 +76,13 @@ pub trait PackageMaterializer: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    fn file_replacement_in(&self, dir: &Path) -> FileReplacement {
+    fn renames_onto_files_slowly_in(&self, dir: &Path) -> bool {
         let _ = dir;
-        FileReplacement::default()
+        false
     }
 
-    fn replace_file(
-        &self,
-        copy: &Path,
-        target: &Path,
-        replacement: FileReplacement,
-    ) -> io::Result<()> {
-        let _ = replacement;
+    fn replace_file(&self, copy: &Path, target: &Path, by_exchange: bool) -> io::Result<()> {
+        let _ = by_exchange;
         std::fs::rename(copy, target)
     }
 

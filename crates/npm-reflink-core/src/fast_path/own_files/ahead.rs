@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use super::{
     OwnFiles,
-    copies::{KeepsModified, copy_file, each_of},
+    copies::{KeepsModified, copy_file},
     skipped::Skipped,
     walk::{self, FileState, Folder, SharedFile, Tree},
     whole::{Split, WholeFolder, split},
@@ -82,10 +82,11 @@ impl<'a> CopiedAhead<'a> {
                 sources.extend(in_folders(loose).into_iter().map(Source::Loose));
             }
         }
-        let replacement = materializer.file_replacement_in(&staging.path);
-        let copied = each_of(&sources, replacement, |index, source| {
-            copying.copy(source, &staging.path.join(index.to_string()))
-        })?;
+        let copied: Vec<Copied> = sources
+            .par_iter()
+            .enumerate()
+            .map(|(index, source)| copying.copy(source, &staging.path.join(index.to_string())))
+            .collect::<Result<_, String>>()?;
         let mut whole = BTreeMap::new();
         let mut copies = BTreeMap::new();
         for (source, copied) in sources.into_iter().zip(copied) {

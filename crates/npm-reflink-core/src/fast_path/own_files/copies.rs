@@ -13,10 +13,7 @@ use super::{
     walk::{SharedFile, Tree},
 };
 use crate::{
-    fast_path::{
-        in_place::create_in_place_staging,
-        materializer::{FileReplacement, PackageMaterializer},
-    },
+    fast_path::{in_place::create_in_place_staging, materializer::PackageMaterializer},
     fault,
     umask::Umask,
 };
@@ -104,29 +101,32 @@ impl Replacing<'_> {
             .map(KeepsModified::of)
             .collect();
         let staging = Staging::create(self.materializer, &tree.node_modules)?;
-        let replacement = self.materializer.file_replacement_in(&tree.node_modules);
+        let by_exchange = self
+            .materializer
+            .renames_onto_files_slowly_in(&tree.node_modules);
         let folders: Vec<&[SharedFile]> = tree
             .files
             .chunk_by(|file, next| file.path.parent() == next.path.parent())
             .collect();
-        let batches: Vec<&[&[SharedFile]]> = folders.chunks(FOLDERS_PER_COPIES_FOLDER).collect();
-        each_of(&batches, replacement, |index, folders| {
-            let batch = staging.path.join(index.to_string());
-            fs::create_dir(&batch)
-                .map_err(|err| format!("`{}` can't be created ({err})", batch.display()))?;
-            for (index, files) in folders.iter().enumerate() {
-                self.in_folder(files, &batch.join(index.to_string()), replacement)?;
-            }
-            Ok(())
-        })?;
-        Ok(())
+        folders
+            .par_chunks(FOLDERS_PER_COPIES_FOLDER)
+            .enumerate()
+            .try_for_each(|(index, folders)| {
+                let batch = staging.path.join(index.to_string());
+                fs::create_dir(&batch)
+                    .map_err(|err| format!("`{}` can't be created ({err})", batch.display()))?;
+                for (index, files) in folders.iter().enumerate() {
+                    self.in_folder(files, &batch.join(index.to_string()), by_exchange)?;
+                }
+                Ok(())
+            })
     }
 
     fn in_folder(
         &self,
         files: &[SharedFile],
         copy: &Path,
-        replacement: FileReplacement,
+        by_exchange: bool,
     ) -> Result<(), String> {
         let _modified = files
             .first()
@@ -136,7 +136,7 @@ impl Replacing<'_> {
             let replace_with = |copy: &Path| {
                 fault::step("shared-file-replaced", || {
                     self.materializer
-                        .replace_file(copy, &file.path, replacement)
+                        .replace_file(copy, &file.path, by_exchange)
                 })
             };
             let copied_ahead = self.ahead.and_then(|ahead| ahead.copy_of(file));
@@ -152,19 +152,6 @@ impl Replacing<'_> {
         }
         Ok(())
     }
-}
-
-pub(super) fn each_of<T: Sync, R: Send>(
-    items: &[T],
-    replacement: FileReplacement,
-    act: impl Fn(usize, &T) -> Result<R, String> + Sync,
-) -> Result<Vec<R>, String> {
-    if replacement.one_at_a_time {
-        let numbered = items.iter().enumerate();
-        return numbered.map(|(index, item)| act(index, item)).collect();
-    }
-    let numbered = items.par_iter().enumerate();
-    numbered.map(|(index, item)| act(index, item)).collect()
 }
 
 pub(super) fn copy_file(

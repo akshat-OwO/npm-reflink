@@ -2,17 +2,13 @@
 
 npm 10 runs the `prepare` script of a workspace or `file:` folder even with `--ignore-scripts`. When npm does such an install on a tree with hardlinks, every shared file needs its own copy before that script starts. The first install paid for all copies while npm waited, which made it slower than plain npm ([#413](https://github.com/akshat-OwO/npm-reflink/issues/413)).
 
-Two costs dominated on Linux:
-
-- **ext4 writes a file to disk when a rename replaces another one** (`auto_da_alloc`). Replacing 8,400 files took 720–1,400 ms, against 255–357 ms without that write.
-- **Btrfs handles concurrent renames worse than one at a time.** Four threads took about 730 ms and one thread about 380 ms.
+On ext4 most of that time went into renames. ext4 writes a file to disk when a rename replaces another one (`auto_da_alloc`). Replacing 8,400 files took 720–1,400 ms, against 255–357 ms without that write.
 
 ## Decision
 
 1. **Exchange names on ext4.** `renameat2(RENAME_EXCHANGE)` swaps the copy and the shared file, then npm-reflink removes the old name. This replaces the file atomically without forcing a write. If the exchange fails, a plain rename follows.
-2. **Use one thread on Btrfs** for copying and replacing.
-3. **Copy while npm loads.** Once npm has read its config, the hook sends `copy-ahead` for an npm 10 `install` or `rebuild` with `--ignore-scripts`. The worker does nothing unless the lockfile links a folder that has a `prepare` script. It changes nothing in the project and takes no project lock.
-4. **Exchange whole folders.** The early copy repeats each folder that holds only shared files, with its modes and modification times. Before `prepare`, `isolate-tree` looks at the tree again and exchanges each folder whose files and folders all have the same inode and change time as before. Other files are replaced one by one. A file is copied again inside the project if it changed, or if its early copy can't be moved, as between two mounts. It then checks the folder it took out, and puts it back if something changed in the meantime. About 470 exchanges stand in for 10,291 renames.
+2. **Copy while npm loads.** Once npm has read its config, the hook sends `copy-ahead` for an npm 10 `install` or `rebuild` with `--ignore-scripts`. The worker does nothing unless the lockfile links a folder that has a `prepare` script. It changes nothing in the project and takes no project lock.
+3. **Exchange whole folders.** The early copy repeats each folder that holds only shared files, with its modes and modification times. Before `prepare`, `isolate-tree` looks at the tree again and exchanges each folder whose files and folders all have the same inode and change time as before. Other files are replaced one by one. A file is copied again inside the project if it changed, or if its early copy can't be moved, as between two mounts. It then checks the folder it took out, and puts it back if something changed in the meantime. About 470 exchanges stand in for 10,291 renames.
 
 The copies live in `<store>/v2/trash/`. After the exchange the old folders are already there, and a detached `reap-trash` deletes them. If npm never needs the copies, the worker deletes them when npm ends. `gc` removes what a killed worker leaves, once it is an hour old. The worker refuses copies older than 30 minutes, so `gc` can't be deleting a folder it is about to exchange.
 
@@ -30,3 +26,4 @@ Copying competes with npm for processor time and disk. The [platform limits](../
 - **Replace files while npm still loads.** Rejected: npm 10 compares folder times with the Hidden Lockfile, and Arborist would read a changing tree.
 - **Copy every tree ahead, whatever its scripts.** Rejected: most installs never need private files.
 - **More threads or a lower priority for the early copy.** On ext4 with 4 cores, neither one, two or eight threads nor a nice value of 15 was consistently faster than four threads.
+- **One thread on Btrfs.** Rejected: a benchmark with only copies and renames was faster with one thread, but `isolate-tree` took about 1.2 s with one thread and 1.0 s with four.

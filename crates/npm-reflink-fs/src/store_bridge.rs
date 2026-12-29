@@ -6,7 +6,7 @@ use std::{
 };
 
 use npm_reflink_core::{
-    fast_path::{FileReplacement, PackageMaterializer, Recovery, SwapHandle},
+    fast_path::{PackageMaterializer, Recovery, SwapHandle},
     store::{Store, StoreEntry, StoreError, TreeCopier},
     umask::Umask,
 };
@@ -92,17 +92,12 @@ impl PackageMaterializer for Materializer {
         Materializer::copy_private(self, src, dst, contents_umask).map_err(FsError::into_io_error)
     }
 
-    fn file_replacement_in(&self, dir: &Path) -> FileReplacement {
-        sys::file_replacement_in(dir)
+    fn renames_onto_files_slowly_in(&self, dir: &Path) -> bool {
+        sys::renames_onto_files_slowly_in(dir)
     }
 
-    fn replace_file(
-        &self,
-        copy: &Path,
-        target: &Path,
-        replacement: FileReplacement,
-    ) -> io::Result<()> {
-        if replacement.swaps_names && sys::exchange_paths(copy, target).is_ok() {
+    fn replace_file(&self, copy: &Path, target: &Path, by_exchange: bool) -> io::Result<()> {
+        if by_exchange && sys::exchange_paths(copy, target).is_ok() {
             return fs::remove_file(copy);
         }
         fs::rename(copy, target)
