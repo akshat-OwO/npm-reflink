@@ -148,3 +148,108 @@ fn a_dependency_on_a_skipped_copy_counts_for_the_installed_package_it_shadows() 
         }
     }
 }
+
+#[test]
+fn omitted_optional_or_peer_dependency_recomputes_bundled_dev_optional_to_dev() {
+    let host = json!({
+        "devOptional": true,
+        "bundleDependencies": ["inner"],
+        "dependencies": {"inner": "1.0.0"},
+    });
+    let cases = [
+        (
+            "--omit=optional",
+            "optionalDependencies",
+            "opt",
+            json!({"optional": true, "dependencies": {"host": "1.0.0"}}),
+        ),
+        (
+            "--omit=peer",
+            "peerDependencies",
+            "p",
+            json!({"peer": true, "optionalDependencies": {"host": "1.0.0"}}),
+        ),
+    ];
+    for (omit, section, omitted_name, omitted_entry) in cases {
+        let root = json!({
+            "name": "project",
+            "dependencies": {"a": "1.0.0"},
+            "devDependencies": {"a": "1.0.0", "host": "1.0.0"},
+            section: {omitted_name: "1.0.0"},
+        });
+        let installed = json!({
+            "node_modules/a": package("a", json!({})),
+            HOST: package("host", host.clone()),
+            INNER: {"version": "1.0.0", "inBundle": true, "devOptional": true},
+        });
+        let packages = with_fields(
+            installed.clone(),
+            json!({
+                "": root,
+                format!("node_modules/{omitted_name}"): package(omitted_name, omitted_entry),
+            }),
+        );
+        for npm in [NPM_10, "11.6.1", "11.21.3", NPM_12] {
+            let dir = TempDir::new().unwrap();
+            write(dir.path(), "package.json", &root);
+            let trees = [packages.clone(), installed.clone()];
+            let (plan, lockfiles) =
+                saved_by_install_with(dir.path(), npm, &["install", omit], trees, None);
+            assert!(!plan.recomputed.forgets_skipped, "npm {npm} {omit}");
+            for (file, lockfile) in lockfiles {
+                assert_eq!(
+                    flags(&lockfile, HOST),
+                    ["devOptional"],
+                    "npm {npm} {omit}, {file}"
+                );
+                assert_eq!(flags(&lockfile, INNER), ["dev"], "npm {npm} {omit}, {file}");
+            }
+        }
+    }
+}
+
+#[test]
+fn omitted_optional_dependency_marks_workspace_bundled_package_as_peer() {
+    let root = json!({"name": "project", "workspaces": ["packages/*"]});
+    let workspace = json!({
+        "name": "w",
+        "version": "1.0.0",
+        "dependencies": {"needs": "1.0.0"},
+        "optionalDependencies": {"opt": "1.0.0"},
+    });
+    let host = json!({"bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"}});
+    let installed = json!({
+        "node_modules/w": {"resolved": "packages/w", "link": true},
+        HOST: package("host", host),
+        INNER: {"version": "1.0.0", "inBundle": true},
+        "node_modules/needs": package("needs", json!({"peerDependencies": {"host": "1.0.0"}})),
+    });
+    let packages = with_fields(
+        installed.clone(),
+        json!({
+            "": root,
+            "packages/w": workspace,
+            "node_modules/opt": package("opt", json!({
+                "optional": true,
+                "dependencies": {"host": "1.0.0"},
+            })),
+        }),
+    );
+    for npm in [NPM_10, "11.21.3", NPM_12] {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "package.json", &root);
+        write(dir.path(), "packages/w/package.json", &workspace);
+        let trees = [packages.clone(), installed.clone()];
+        let (plan, lockfiles) = saved_by_install_with(
+            dir.path(),
+            npm,
+            &["install", "--omit=optional"],
+            trees,
+            None,
+        );
+        assert!(!plan.recomputed.forgets_skipped, "npm {npm}");
+        for (file, lockfile) in lockfiles {
+            assert_eq!(flags(&lockfile, INNER), ["peer"], "npm {npm}, {file}");
+        }
+    }
+}
