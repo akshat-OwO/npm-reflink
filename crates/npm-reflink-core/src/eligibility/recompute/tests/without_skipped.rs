@@ -149,74 +149,6 @@ fn a_dependency_on_a_skipped_copy_counts_for_the_installed_package_it_shadows() 
     }
 }
 
-fn planned_argv(dir: &Path, npm: &str, argv: &[&str]) -> Box<Plan> {
-    let npm_dir = dir.join("npm");
-    write(
-        &npm_dir,
-        "package.json",
-        &json!({"name": "npm", "version": npm}),
-    );
-    let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-    let decision = evaluate_dir_with_integrity_dirs(
-        dir,
-        None,
-        &argv,
-        Platform::new("linux", "x64", Some("glibc")),
-        &BTreeMap::new(),
-        None,
-        Some(&NpmRuntime {
-            node_exec_path: dir.join("node"),
-            npm_dir,
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        &IntegrityDirs::default(),
-    )
-    .decision;
-    match decision {
-        Eligibility::Eligible(plan) => plan,
-        other => panic!("npm {npm} {argv:?}: {other:?}"),
-    }
-}
-
-fn saved_with_omit(
-    dir: &Path,
-    npm: &str,
-    omit: &str,
-    packages: &Value,
-    installed: &Value,
-) -> (Box<Plan>, Vec<(&'static str, Value)>) {
-    let lock = |pkgs: &Value| json!({"name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": pkgs});
-    write(dir, "package-lock.json", &lock(packages));
-    write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
-    let raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
-    let manifests = ProjectManifests::load_from_dir(dir).unwrap();
-    let hidden_raw = fs::read_to_string(dir.join(HIDDEN_LOCKFILE_REL)).unwrap();
-    let hidden = Lockfile::parse(&hidden_raw).unwrap();
-    let mut plan = planned_argv(dir, npm, &["install", omit]);
-    assert!(
-        plan.installed_bundles_differ(hidden.packages.as_ref().unwrap()),
-        "npm {npm} {omit}: expected installed_bundles_differ"
-    );
-    plan.use_installed_bundles(dir, &raw, &manifests, None)
-        .unwrap();
-    plan.write_lockfile_saves(&raw, &manifests.root_format);
-    let formatted_hidden =
-        format_hidden_lockfile_with_mode(&raw, &plan, &manifests, HiddenBinMode::PreserveRaw)
-            .unwrap();
-    let saved = plan
-        .noop_lockfile_save
-        .as_ref()
-        .map_or(raw, |save| save.contents.clone());
-    let lockfiles = vec![
-        ("package-lock.json", serde_json::from_str(&saved).unwrap()),
-        (
-            HIDDEN_LOCKFILE_REL,
-            serde_json::from_str(&formatted_hidden).unwrap(),
-        ),
-    ];
-    (plan, lockfiles)
-}
-
 #[test]
 fn omitted_optional_or_peer_dependency_recomputes_bundled_dev_optional_to_dev() {
     let host = json!({
@@ -241,7 +173,6 @@ fn omitted_optional_or_peer_dependency_recomputes_bundled_dev_optional_to_dev() 
     for (omit, section, omitted_name, omitted_entry) in cases {
         let root = json!({
             "name": "project",
-            "version": "1.0.0",
             "dependencies": {"a": "1.0.0"},
             "devDependencies": {"a": "1.0.0", "host": "1.0.0"},
             section: {omitted_name: "1.0.0"},
@@ -261,7 +192,9 @@ fn omitted_optional_or_peer_dependency_recomputes_bundled_dev_optional_to_dev() 
         for npm in [NPM_10, "11.6.1", "11.21.3", NPM_12] {
             let dir = TempDir::new().unwrap();
             write(dir.path(), "package.json", &root);
-            let (plan, lockfiles) = saved_with_omit(dir.path(), npm, omit, &packages, &installed);
+            let trees = [packages.clone(), installed.clone()];
+            let (plan, lockfiles) =
+                saved_by_install_with(dir.path(), npm, &["install", omit], trees, None);
             assert!(!plan.recomputed.forgets_skipped, "npm {npm} {omit}");
             for (file, lockfile) in lockfiles {
                 assert_eq!(
@@ -277,7 +210,7 @@ fn omitted_optional_or_peer_dependency_recomputes_bundled_dev_optional_to_dev() 
 
 #[test]
 fn omitted_optional_dependency_marks_workspace_bundled_package_as_peer() {
-    let root = json!({"name": "project", "version": "1.0.0", "workspaces": ["packages/*"]});
+    let root = json!({"name": "project", "workspaces": ["packages/*"]});
     let workspace = json!({
         "name": "w",
         "version": "1.0.0",
@@ -306,8 +239,14 @@ fn omitted_optional_dependency_marks_workspace_bundled_package_as_peer() {
         let dir = TempDir::new().unwrap();
         write(dir.path(), "package.json", &root);
         write(dir.path(), "packages/w/package.json", &workspace);
-        let (plan, lockfiles) =
-            saved_with_omit(dir.path(), npm, "--omit=optional", &packages, &installed);
+        let trees = [packages.clone(), installed.clone()];
+        let (plan, lockfiles) = saved_by_install_with(
+            dir.path(),
+            npm,
+            &["install", "--omit=optional"],
+            trees,
+            None,
+        );
         assert!(!plan.recomputed.forgets_skipped, "npm {npm}");
         for (file, lockfile) in lockfiles {
             assert_eq!(flags(&lockfile, INNER), ["peer"], "npm {npm}, {file}");

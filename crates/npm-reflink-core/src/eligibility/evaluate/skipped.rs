@@ -274,19 +274,21 @@ impl ForgottenByHiddenLockfile {
 }
 
 pub(super) fn forgets_in_tree<'a: 'b, 'b>(
+    cmd: InstallCommand,
     config: &NpmConfig,
     inputs: &SkipInputs<'_, 'a>,
     skipped: &BTreeSet<&'a str>,
     omitted: &'b BTreeSet<String>,
     bundled: Option<(&[PlannedNode], &'b BTreeMap<String, SkippedBundler>, bool)>,
 ) -> ForgottenByHiddenLockfile {
-    let Some((_, skipped_bundlers, _)) = bundled else {
+    let Some((_, skipped_bundlers, resolved_by_npm)) = bundled else {
         return ForgottenByHiddenLockfile::default();
     };
     let forgets_inert =
         !(inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages());
     let has_forgotten_inert = forgets_inert && !skipped.is_empty();
-    if !has_forgotten_inert && omitted.is_empty() {
+    let checks_omitted = cmd == InstallCommand::Install && !resolved_by_npm && !omitted.is_empty();
+    if !has_forgotten_inert && !checks_omitted {
         return ForgottenByHiddenLockfile::default();
     }
     let (edges_out, _) = inputs.optional_sets.edges();
@@ -321,8 +323,8 @@ pub(super) fn forgets_in_tree<'a: 'b, 'b>(
         seeds.extend(skipped_bundlers.keys().map(|loc| (loc.as_str(), true)));
         reaches(seeds)
     };
-    let omitted_found = !skipped_found
-        && !omitted.is_empty()
+    let omitted_found = checks_omitted
+        && !skipped_found
         && reaches(omitted.iter().map(|loc| (loc.as_str(), false)).collect());
     ForgottenByHiddenLockfile {
         skipped: skipped_found,
