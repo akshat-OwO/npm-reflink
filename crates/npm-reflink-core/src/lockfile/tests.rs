@@ -37,6 +37,21 @@ fn overrides_keep_javascript_property_order() {
 }
 
 #[test]
+fn renamed_manifest_bins_replace_pending_keys_in_declaration_order() {
+    let manifest = Manifest::parse(
+        r#"{"bin":{"a/run":"first","b/run":"second","run":"unused","a/run":"updated","./keep":null,"keep":"kept"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.normalized_bins(None),
+        BTreeMap::from([
+            ("keep".to_owned(), "kept".to_owned()),
+            ("run".to_owned(), "second".to_owned()),
+        ])
+    );
+}
+
+#[test]
 fn classify_bin_field_covers_normalized_stripped_rewritten_and_unmodeled() {
     let parse_entry = |bin_json: &str| {
         let raw = format!(

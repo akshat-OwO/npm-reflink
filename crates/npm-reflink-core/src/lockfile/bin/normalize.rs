@@ -154,6 +154,38 @@ pub fn classify_bin_field(bin: Option<&BinField<'_>>, pkg_name: Option<&str>) ->
     }
 }
 
+pub(in crate::lockfile) fn normalize_manifest_bins(
+    bin: &BinField<'_>,
+    pkg_name: Option<&str>,
+) -> BTreeMap<String, String> {
+    let BinField::Map(entries) = bin else {
+        return normalize_bin_field(bin, pkg_name);
+    };
+    if entries
+        .iter()
+        .all(|(key, _)| is_already_normalized_bin_key(key))
+    {
+        return normalize_bin_field(bin, pkg_name);
+    }
+    let mut pending: BTreeMap<_, _> = entries
+        .iter()
+        .map(|(key, value)| (key.as_ref(), value.as_deref()))
+        .collect();
+    let mut bins = BTreeMap::new();
+    for (key, _) in entries {
+        let Some(Some(value)) = pending.remove(key.as_ref()) else {
+            continue;
+        };
+        let base = normalize_bin_key(key);
+        let target = normalize_bin_target(value);
+        if !base.is_empty() && !target.is_empty() {
+            pending.remove(base.as_str());
+            bins.insert(base, target);
+        }
+    }
+    bins
+}
+
 pub fn normalize_bin_field(bin: &BinField<'_>, pkg_name: Option<&str>) -> BTreeMap<String, String> {
     let mut clean = BTreeMap::new();
     match bin {
