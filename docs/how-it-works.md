@@ -18,6 +18,7 @@ Node loads this small file at startup. It returns immediately for other programs
 | `install`, `i`, `add` | Same as `ci`. Package names on the command line, as in `npm install lodash`, always fall back to the Extract Hook. |
 | `update`, `up`, `upgrade` | Extract Hook only. |
 | `rebuild`, `rb` | Gives each package private files before npm runs its scripts, if it still holds hardlinks into the Package Store. |
+| `uninstall`, `un`, `unlink`, `remove`, `rm`, `r` | npm removes the package. The hook gives the tree private files before workspace scripts can edit other dependencies. |
 | Anything else | Nothing. |
 
 When you name a package, the hook normally skips the initial binary call. It uses npm's config parser to distinguish `npm install lodash` from `npm install --omit dev`. A change in binary size forces the call so the new release can refresh the hook.

@@ -375,20 +375,27 @@ fn hook_broken_binary_falls_back_cleanly() {
 }
 
 #[test]
-fn hook_routes_rebuild_and_keeps_prefixed_installs_on_npm() {
+fn hook_routes_rebuild_and_uninstall_without_intercepting_prefixed_installs() {
     const SCRIPT: &str = r#"
 const assert = require('node:assert/strict');
 const { parseNpmCommand } = require(process.argv[1]);
 const command = (argv) => {
   const parsed = parseNpmCommand(argv);
-  return parsed && (parsed.rebuildOnly ? 'rebuild-only' : parsed.command);
+  return parsed && parsed.command;
 };
 for (const [argv, expected] of [
-  [['rebuild'], 'rebuild-only'],
-  [['rb', 'scripted-dep'], 'rebuild-only'],
-  [['--prefix', 'app', 'rebuild'], 'rebuild-only'],
-  [['--prefix=app', 'rebuild', 'scripted-dep'], 'rebuild-only'],
-  [['-C', 'app', 'rb'], 'rebuild-only'],
+  [['rebuild'], 'rebuild'],
+  [['rb', 'scripted-dep'], 'rebuild'],
+  [['--prefix', 'app', 'rebuild'], 'rebuild'],
+  [['--prefix=app', 'rebuild', 'scripted-dep'], 'rebuild'],
+  [['-C', 'app', 'rb'], 'rebuild'],
+  ...['uninstall', 'un', 'unlink', 'remove', 'rm', 'r'].map(name => [[name, 'dep'], 'uninstall']),
+  [['--prefix', 'app', 'rm', 'dep'], 'uninstall'],
+  [['rem', 'dep'], 'uninstall'],
+  [['uninst', 'dep'], 'uninstall'],
+  [['re', 'dep'], null],
+  [['run', 'remove'], null],
+  [['install', 'rm'], 'install'],
   [['--prefix', 'app', 'ci'], null],
   [['--prefix', 'app', 'install'], null],
   [['-C', 'app', 'update'], null],
@@ -407,5 +414,26 @@ for (const [argv, expected] of [
         out.status.success(),
         "routing table failed: {}",
         stderr_str(&out)
+    );
+}
+
+#[test]
+fn uninstall_after_options_uses_npms_command_position() {
+    run_with_npm_dir(
+        r#"
+const assert = require('node:assert/strict');
+const [node, bundle, npmDir] = process.argv;
+const { npmParsesUninstall } = require(bundle);
+for (const [args, expected] of [
+  [['-w', 'app', 'remove', 'dep'], true],
+  [['--cache', 'cache', 'uninstall', 'dep'], true],
+  [['--workspace=app', 'rm', 'dep'], true],
+  [['--workspace', 'rm', 'run', 'test'], false],
+  [['--json', 'ls', 'uninstall'], false],
+]) {
+  process.argv = [node, npmDir + '/bin/npm-cli.js', ...args];
+  assert.equal(npmParsesUninstall(npmDir, args), expected, args.join(' '));
+}
+"#,
     );
 }

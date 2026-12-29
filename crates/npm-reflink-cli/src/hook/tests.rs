@@ -318,7 +318,7 @@ const [, loader, main] = process.argv;
 const { parseNpmCommand } = require(main);
 const names = ['access', 'add', 'audit', 'ci', 'clean-install', 'dedupe', 'exec', 'i', 'install',
   'install-ci-test', 'install-test', 'link', 'ls', 'rb', 'rebuild', 'run', 'test', 'udpate',
-  'uninstall', 'up', 'update', 'upgrade', 'version'];
+  'uninstall', 'un', 'uninst', 'unlink', 'unl', 'remove', 'rem', 'rm', 'r', 're', 'up', 'update', 'upgrade', 'version'];
 const script = new vm.Script(fs.readFileSync(loader, 'utf8'));
 for (const name of names) {
   for (const args of [[name], ['--silent', name], [name, '--omit', 'dev']]) {

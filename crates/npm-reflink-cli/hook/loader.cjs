@@ -15,7 +15,17 @@ const HANDLED_COMMANDS = [
   'udpate',
   'rebuild',
   'rb',
+  'r',
+  'rm',
 ];
+
+function handlesCommand(arg) {
+  return (
+    HANDLED_COMMANDS.includes(arg) ||
+    (arg.length >= 2 && ('uninstall'.startsWith(arg) || 'unlink'.startsWith(arg))) ||
+    (arg.length >= 3 && 'remove'.startsWith(arg))
+  );
+}
 
 (function npmReflinkLoader() {
   if (process.env.NPM_REFLINK === '0') {
@@ -38,7 +48,7 @@ const HANDLED_COMMANDS = [
     return;
   }
 
-  if (!process.argv.slice(2).some((arg) => HANDLED_COMMANDS.includes(arg))) {
+  if (!process.argv.slice(2).some(handlesCommand)) {
     return;
   }
 

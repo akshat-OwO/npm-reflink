@@ -673,3 +673,63 @@ fn missing_worker_blocks_project_scripts_only_when_they_run() {
 
     assert_blocked(&run("rebuild"), &marker);
 }
+
+#[test]
+fn uninstall_isolates_shared_files_before_workspace_scripts() {
+    if !assert_npm_available() {
+        return;
+    }
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    let hook = write_isolated_hook(root);
+    let project = root.join("project");
+    let modules = project.join("node_modules");
+    let workspace = project.join("packages/a");
+    fs::create_dir_all(&project).unwrap();
+    let manifest = serde_json::json!({
+        "name": "p", "version": "1.0.0", "workspaces": ["packages/*"],
+        "dependencies": { "keep": "1.0.0", "drop": "1.0.0" }
+    });
+    fs::write(
+        project.join("package.json"),
+        format!("\u{feff}{manifest}\n"),
+    )
+    .unwrap();
+    write_json_file(
+        &workspace.join("package.json"),
+        &serde_json::json!({
+            "name": "a", "version": "1.0.0",
+            "scripts": {
+                "postinstall": "cd ../.. && chmod u+w node_modules/keep/index.js && echo edited >> node_modules/keep/index.js"
+            }
+        }),
+    );
+    for name in ["keep", "drop"] {
+        write_json_file(
+            &modules.join(name).join("package.json"),
+            &serde_json::json!({ "name": name, "version": "1.0.0" }),
+        );
+    }
+    std::os::unix::fs::symlink("../packages/a", modules.join("a")).unwrap();
+    let shared = root.join("shared.js");
+    let installed = modules.join("keep/index.js");
+    fs::write(&shared, "original\n").unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::hard_link(&shared, &installed).unwrap();
+
+    let out = hooked_npm_cmd(
+        root,
+        root,
+        &root.join("cache"),
+        &root.join("store"),
+        &hook,
+        true,
+    )
+    .args(["--prefix", "project", "uninstall", "drop", "--offline"])
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    assert!(!modules.join("drop").exists());
+    assert_eq!(fs::read_to_string(installed).unwrap(), "original\nedited\n");
+    assert_eq!(fs::read_to_string(shared).unwrap(), "original\n");
+}

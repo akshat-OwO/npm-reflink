@@ -81,7 +81,7 @@ function attachExtractClient(x) {
       };
       let rootPkg;
       try {
-        rootPkg = JSON.parse(fs.readFileSync(path.join(prefix, 'package.json'), 'utf8'));
+        rootPkg = readLifecycleManifest(fs, path, prefix);
       } catch {
         return !cfg;
       }
@@ -103,7 +103,7 @@ function attachExtractClient(x) {
           const workspaces = await mapWorkspaces({ cwd: prefix, pkg: rootPkg });
           for (const wsDir of workspaces.values()) {
             try {
-              const wsPkg = JSON.parse(fs.readFileSync(path.join(wsDir, 'package.json'), 'utf8'));
+              const wsPkg = readLifecycleManifest(fs, path, wsDir);
               if (
                 hasInstallScript(wsDir, wsPkg, ['preinstall', 'install', 'postinstall', 'prepare'])
               ) {
