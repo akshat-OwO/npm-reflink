@@ -9,7 +9,7 @@ use crate::{
     fast_path::{
         in_place::mount::same_mount,
         materializer::PackageMaterializer,
-        noop::{plan_has_linked_prepare, project_has_any_scripts},
+        noop::{plan_has_linked_prepare, root_scripts_need_npm_in_place, workspaces_have_scripts},
         options::FastPathOptions,
         preflight::effective_npm_major,
         publish::set_dir_mode,
@@ -29,6 +29,7 @@ pub(super) mod mount;
 pub(crate) struct InPlace {
     pub(crate) full: Box<Plan>,
     pub(crate) delta: InPlaceDelta,
+    pub(crate) all_mutable: bool,
     pub(crate) checked_trees: Option<BTreeSet<String>>,
     pub(crate) _lock: Box<dyn Send>,
 }
@@ -94,10 +95,16 @@ pub(crate) fn plan_in_place(
     manifests: &ProjectManifests<'_>,
     materializer: &dyn PackageMaterializer,
 ) -> Result<(InPlaceDelta, Box<dyn Send>), String> {
-    if !plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests) {
-        return Err("the project runs lifecycle scripts".to_owned());
+    let npm_major = effective_npm_major(opts);
+    if !plan.ignore_scripts {
+        if root_scripts_need_npm_in_place(&manifests.root, npm_major) {
+            return Err("the project runs lifecycle scripts".to_owned());
+        }
+        if workspaces_have_scripts(&opts.cwd, manifests) {
+            return Err("a workspace runs lifecycle scripts".to_owned());
+        }
     }
-    if npm_prepares_links_anyway(plan.ignore_scripts, effective_npm_major(opts))
+    if npm_prepares_links_anyway(plan.ignore_scripts, npm_major)
         && plan_has_linked_prepare(&opts.cwd, plan, manifests)
     {
         return Err("this npm runs `prepare` in linked folders with --ignore-scripts".to_owned());

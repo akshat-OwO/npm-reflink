@@ -226,7 +226,7 @@ fn updates_with_private_files_stay_private_and_match_npm() {
         assert!(!stderr.contains(SWITCHING), "{label}: {stderr}");
         assert_eq!(
             stderr.contains("in-place update: added="),
-            matches!(label, "add" | "remove" | "own-scripts-add")
+            matches!(label, "add" | "remove" | "own-scripts" | "own-scripts-add")
                 || (label == "workspace-add" && ignores_every_script),
             "{label}: {stderr}"
         );
@@ -349,16 +349,21 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
     }
     let h = Harness::new();
     let old = h.project_files("gen-old", OLD);
+    let new = h.project_files("gen-new", &[OLD, &[("added", "^1.0.0")]].concat());
     let other = h.dir("other");
     write_project(&other, &old);
     h.npm(&other, true, &["ci"]);
-    for (label, command) in [("unchanged", "install"), ("rebuild", "rebuild")] {
+    for (label, to, command) in [
+        ("unchanged", &old, "install"),
+        ("added", &new, "install"),
+        ("rebuild", &old, "rebuild"),
+    ] {
         let dir = h.dir(label);
         write_project(&dir, &old);
         h.npm(&dir, true, &["ci"]);
         share_files_with(&other, &dir, true);
         let script = "node edit.js writable";
-        write_project(&dir, &with_script_that_edits(&old, "postinstall", script));
+        write_project(&dir, &with_script_that_edits(to, "postinstall", script));
         let out = h
             .npm_cmd(&dir, true)
             .env("NPM_REFLINK_TEST_FAULT", "shared-file-copied=ENOSPC")

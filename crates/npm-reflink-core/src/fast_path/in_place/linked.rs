@@ -33,6 +33,7 @@ use crate::{
 pub(crate) struct LinkedInPlace {
     pub(crate) full: Box<Plan>,
     pub(crate) delta: crate::reconcile::LinkedReconcile,
+    pub(crate) all_mutable: bool,
     pub(crate) _lock: Box<dyn Send>,
 }
 
@@ -52,7 +53,12 @@ pub(crate) fn publish_linked_in_place(
     mut timings: PhaseTimings,
     total_start: Instant,
 ) -> Result<FastPathResult, FastPathError> {
-    let LinkedInPlace { full, delta, _lock } = in_place;
+    let LinkedInPlace {
+        full,
+        delta,
+        all_mutable,
+        _lock,
+    } = in_place;
     let cwd = &opts.cwd;
     let umask = materializer.umask();
     let io_err = |operation: &'static str, path: &Path| {
@@ -92,7 +98,7 @@ pub(crate) fn publish_linked_in_place(
         store,
         &staged_nm_roots,
         &BTreeSet::new(),
-        false,
+        all_mutable,
         &BTreeSet::new(),
         materializer,
         None,
@@ -277,6 +283,7 @@ pub(crate) fn publish_linked_in_place(
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(&full, manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
+    result.all_mutable = all_mutable || !materializer.hardlinks_enabled();
     if !parked.is_empty() {
         result.deferred_trash = Some(DeferredTrash {
             store_root: store.root().to_path_buf(),

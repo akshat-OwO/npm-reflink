@@ -18,7 +18,7 @@ Adding or replacing a file in a workspace can make the directory newer than the 
 
 npm handles the update itself in these cases:
 
-- Root or workspace lifecycle scripts are enabled, or a new or replaced package has install scripts.
+- Workspace lifecycle scripts, root `dependencies` scripts, or a root `preinstall` script on npm 12 are enabled, or a new or replaced package has install scripts.
 - A workspace link or bundled dependency changes.
 - The npm version can't support an in-place linked update, as on npm 10.
 - npm 10 will run a linked folder's `prepare`, even with `--ignore-scripts`.
@@ -66,7 +66,7 @@ On a fresh install the binary stages available packages while Resolution Prefetc
 npm also finishes the install for:
 
 - Named packages, workspace filters, `--json`, `--long`, `--dry-run` or `--package-lock-only`.
-- Added or replaced packages with install scripts, a root `dependencies` script, or root install or `prepare` scripts over an existing tree.
+- Added or replaced packages with install scripts, workspace install scripts, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
 - Existing linked trees that require npm, or hoisted trees with orphaned `extraneous` entries in the Hidden Lockfile.
 
 For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.

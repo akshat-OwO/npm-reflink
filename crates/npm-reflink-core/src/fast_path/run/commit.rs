@@ -6,12 +6,21 @@ use std::{
     time::Instant,
 };
 
-use super::{RunCtx, private_files::own_files};
+use super::{
+    RunCtx,
+    private_files::{give_own_files_before_scripts_for_plan, own_files},
+    stage::ManifestBins,
+};
 use crate::{
     eligibility::PlannedNodeKind,
     fast_path::{
+        EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         git::build_candidates,
+        in_place::{InPlace, hoisted::publish_in_place},
+        materialize::collect_top_nm_roots,
         materializer::DeferredTrash,
+        options::debug_log,
+        own_files::{ProjectLock, note_entries_in_use},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, revalidate_under_lock},
         publish::{
             begin_publication,
@@ -19,7 +28,7 @@ use crate::{
             transaction::{PublishTransaction, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
-        scripts::ResolvedPlanScripts,
+        scripts::{ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, unreviewed_in_tree},
         store_access::{touch_file_now, touch_store_entries},
     },
     fault,
@@ -27,6 +36,72 @@ use crate::{
     progress,
     store::{Integrity, Store, StoreEntry},
 };
+
+pub(super) fn publish_in_place_or_fallback(
+    ctx: &RunCtx<'_>,
+    in_place: InPlace,
+    resolved_scripts: &ResolvedPlanScripts,
+    manifest_bins: &ManifestBins,
+    entries: BTreeMap<Integrity, StoreEntry>,
+    store: &Store,
+) -> Result<FastPathResult, FastPathError> {
+    if !resolved_scripts.scripts.is_empty()
+        || !resolved_scripts.script_plan.is_empty()
+        || !resolved_scripts.unreviewed_scripts.is_empty()
+        || !manifest_bins.is_empty()
+    {
+        if ctx.opts.debug {
+            debug_log(format_args!(
+                "[npm-reflink] in-place update: a changed package runs scripts or needs its \
+                 registry manifest"
+            ));
+        }
+        return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
+    }
+    let changed: BTreeSet<&str> = ctx.plan.nodes.iter().map(|node| &*node.path).collect();
+    let full = &in_place.full;
+    let kept = full
+        .nodes
+        .iter()
+        .filter(|node| !changed.contains(&*node.path));
+    let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, kept, &ctx.policy);
+    unreviewed.sort_by(|a, b| full.compare_as_npm_lists(&a.location, &b.location));
+    if !unreviewed.is_empty() {
+        if ctx.policy.strict_allow_scripts() {
+            return Ok(ctx.emit_fallback(STRICT_ALLOW_SCRIPTS_REASON));
+        }
+        if ctx.opts.fallback_on_root_scripts && ctx.npm_major >= 12 {
+            return Ok(ctx.emit_fallback(LIFECYCLE_API_UNAVAILABLE_REASON));
+        }
+    }
+    let mut checked_trees = in_place.checked_trees.clone();
+    let planned = collect_top_nm_roots(full);
+    if in_place.all_mutable && ctx.materializer.hardlinks_enabled() {
+        checked_trees = give_own_files_before_scripts_for_plan(ctx, full, ProjectLock::Held);
+        if checked_trees.is_none() {
+            note_entries_in_use(&ctx.opts.cwd, store);
+        }
+    }
+    let mut result = publish_in_place(
+        ctx.opts,
+        ctx.materializer,
+        in_place,
+        &ctx.plan,
+        entries,
+        store,
+        &ctx.lockfile_raw,
+        &ctx.manifests,
+        ctx.timings,
+        ctx.total_start,
+    )?;
+    if result.status == FastPathStatus::Done {
+        result.unreviewed_scripts = unreviewed;
+        if let Some(checked) = checked_trees {
+            own_files(ctx, planned).renew(&checked);
+        }
+    }
+    Ok(result)
+}
 
 pub(super) struct Published {
     published_trees: Vec<PublishedTree>,

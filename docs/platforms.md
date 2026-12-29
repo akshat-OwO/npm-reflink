@@ -142,7 +142,7 @@ If an install stops while making shared files private, run `npm install` before 
 - **After a restart.** A store needs 60 idle seconds to sync. Short-lived machines with persistent disks may repeatedly [rebuild unconfirmed entries](how-it-works.md#store-entries-after-a-power-loss).
 - **Downgrading from npm 11.6.2 or later.** Older npm restores omitted bundles to the lockfile. That can add 50 ms in a small project. A missing dependency in a published bundle may require a second correction.
 - **Project scripts.** Copying shared files before scripts took about 0.6 s for 8,000 files in 385 packages on Linux. This happens once per shared tree, including each fresh `npm ci --ignore-scripts` followed by `npm rebuild`.
-- **Changing packages on macOS.** When project scripts require npm, checks added 9 ms for five packages and 9–21 ms for 386 on an Apple M5 with npm 11.
+- **Changing packages on macOS.** When workspace scripts, root `dependencies` scripts, or a root `preinstall` script on npm 12 require npm, checks added 9 ms for five packages and 9–21 ms for 386 on an Apple M5 with npm 11.
 
 #### Bundled dependencies with an uncertain source
 

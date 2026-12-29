@@ -5,20 +5,17 @@ use std::{
     time::Instant,
 };
 
-use super::{RunCtx, private_files::own_files};
+use super::RunCtx;
 use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON, NO_ROLLBACK_IDENTITY_REASON,
-        POST_RESOLVE_SCRIPTS_REASON,
+        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
         bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
         git::{GitKeyed, resolve_found_git_nodes},
-        in_place::{InPlace, hoisted::publish_in_place},
+        in_place::InPlace,
         manifest_bins::registry_manifest_bins,
-        materialize::{
-            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
-        },
+        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -32,9 +29,8 @@ use crate::{
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{
-            ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, ScriptPlanOutcome,
-            linked_install_scripts, plan::resolve_plan_scripts, read_pkg_install_scripts,
-            unreviewed_in_tree,
+            ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
+            plan::resolve_plan_scripts, read_pkg_install_scripts,
         },
         store_access::collect_unique_integrities,
     },
@@ -206,66 +202,6 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
         ctx.opts.fallback_on_root_scripts,
     )?;
     Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
-}
-
-pub(super) fn publish_in_place_or_fallback(
-    ctx: &RunCtx<'_>,
-    in_place: InPlace,
-    resolved_scripts: &ResolvedPlanScripts,
-    manifest_bins: &ManifestBins,
-    entries: BTreeMap<Integrity, StoreEntry>,
-    store: &Store,
-) -> Result<FastPathResult, FastPathError> {
-    if !resolved_scripts.scripts.is_empty()
-        || !resolved_scripts.script_plan.is_empty()
-        || !resolved_scripts.unreviewed_scripts.is_empty()
-        || !manifest_bins.is_empty()
-    {
-        if ctx.opts.debug {
-            debug_log(format_args!(
-                "[npm-reflink] in-place update: a changed package runs scripts or needs its \
-                 registry manifest"
-            ));
-        }
-        return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
-    }
-    let changed: BTreeSet<&str> = ctx.plan.nodes.iter().map(|node| &*node.path).collect();
-    let full = &in_place.full;
-    let kept = full
-        .nodes
-        .iter()
-        .filter(|node| !changed.contains(&*node.path));
-    let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, kept, &ctx.policy);
-    unreviewed.sort_by(|a, b| full.compare_as_npm_lists(&a.location, &b.location));
-    if !unreviewed.is_empty() {
-        if ctx.policy.strict_allow_scripts() {
-            return Ok(ctx.emit_fallback(STRICT_ALLOW_SCRIPTS_REASON));
-        }
-        if ctx.opts.fallback_on_root_scripts && ctx.npm_major >= 12 {
-            return Ok(ctx.emit_fallback(LIFECYCLE_API_UNAVAILABLE_REASON));
-        }
-    }
-    let checked_trees = in_place.checked_trees.clone();
-    let planned = collect_top_nm_roots(full);
-    let mut result = publish_in_place(
-        ctx.opts,
-        ctx.materializer,
-        in_place,
-        &ctx.plan,
-        entries,
-        store,
-        &ctx.lockfile_raw,
-        &ctx.manifests,
-        ctx.timings,
-        ctx.total_start,
-    )?;
-    if result.status == FastPathStatus::Done {
-        result.unreviewed_scripts = unreviewed;
-        if let Some(checked) = checked_trees {
-            own_files(ctx, planned).renew(&checked);
-        }
-    }
-    Ok(result)
 }
 
 pub(super) fn publish_empty_plan(

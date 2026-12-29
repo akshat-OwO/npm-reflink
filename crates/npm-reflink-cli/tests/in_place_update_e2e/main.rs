@@ -35,4 +35,6 @@ mod publication_gate;
 #[cfg(test)]
 mod registry;
 #[cfg(test)]
+mod root_scripts;
+#[cfg(test)]
 mod updates;
