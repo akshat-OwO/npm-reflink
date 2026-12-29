@@ -410,7 +410,7 @@ impl Plan {
         lockfile_raw: &str,
         format: &crate::json_format::JsonFormat,
     ) -> Result<(), String> {
-        if self.is_resolved_here() {
+        if self.saves_lockfile && self.is_resolved_here() {
             let contents = self.recomputed.rewrite_lockfile(lockfile_raw, format)?;
             self.lockfile_save = Some(Box::new(LockfileSave::of_resolved(contents)));
             self.noop_lockfile_save.clone_from(&self.lockfile_save);

@@ -256,7 +256,7 @@ pub(crate) fn evaluate_resolving_here(
     if !loads_bundles && saves.iter().any(|save| save.is_some()) {
         return Err(left("npm would save the resolved lockfile differently"));
     }
-    if !ci && existing_lockfile != Some(resolved.as_str()) {
+    if plan.saves_lockfile && existing_lockfile != Some(resolved.as_str()) {
         let contents = if loads_bundles {
             String::new()
         } else {
