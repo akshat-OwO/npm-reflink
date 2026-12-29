@@ -7,7 +7,8 @@ static NONE_REPLACED: BTreeSet<&str> = BTreeSet::new();
 
 impl Plan {
     pub(crate) fn installed_bundles_differ(&self, installed: &Packages<'_>) -> bool {
-        self.bundle_flags_differ(installed)
+        self.recomputed.skipped_registry_bundle
+            || self.bundle_flags_differ(installed)
             || self.recomputed.bundle_walk.is_some()
                 && self.bundled_nodes().any(|node| {
                     installed
@@ -75,7 +76,10 @@ impl Plan {
         let replaced = updated_in_place.unwrap_or(&NONE_REPLACED);
         let hidden_raw =
             fs::read_to_string(cwd.join(HIDDEN_LOCKFILE_REL)).map_err(|err| err.to_string())?;
-        if updated_in_place.is_none() && self.keeps_both_lockfiles(&hidden_raw, lockfile_raw) {
+        if !self.recomputed.skipped_registry_bundle
+            && updated_in_place.is_none()
+            && self.keeps_both_lockfiles(&hidden_raw, lockfile_raw)
+        {
             self.recomputed.flags.clear();
             self.recomputed.is_in_hidden_lockfile = true;
             self.save_planned(lockfile_raw);
@@ -85,6 +89,11 @@ impl Plan {
         let lockfile = Lockfile::parse(lockfile_raw).map_err(|err| err.to_string())?;
         let Some(installed) = &hidden.packages else {
             return Ok(());
+        };
+        let edits = if self.saves_lockfile && self.recomputed.skipped_registry_bundle {
+            self.kept_bundle_edits(&lockfile, installed, replaced)
+        } else {
+            None
         };
         let tarballs = self.installed_tarballs(installed, replaced);
         let recorded: BTreeMap<String, DepFlags> = installed
@@ -135,9 +144,114 @@ impl Plan {
         if writes_later && self.recomputed.repeats_lockfile(&lockfile, lockfile_raw) {
             self.save_planned(lockfile_raw);
         }
+        if let Some((removed, unmarked)) = edits {
+            self.write_lockfile_saves(lockfile_raw, &manifests.root_format);
+            self.save_kept_bundle_edits(lockfile_raw, &manifests.root_format, &removed, &unmarked)?;
+        }
         self.recomputed.is_in_hidden_lockfile =
             updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);
         Ok(())
+    }
+
+    fn save_kept_bundle_edits(
+        &mut self,
+        lockfile_raw: &str,
+        format: &JsonFormat,
+        removed: &BTreeSet<&str>,
+        unmarked: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let save = self
+            .noop_lockfile_save
+            .take()
+            .unwrap_or_else(|| Box::new(LockfileSave::of_recomputed()));
+        let base = if save.contents.is_empty() {
+            lockfile_raw
+        } else {
+            &save.contents
+        };
+        let mut json: Value = serde_json::from_str(base).map_err(|err| err.to_string())?;
+        let entries = json
+            .get_mut("packages")
+            .and_then(Value::as_object_mut)
+            .ok_or("missing packages")?;
+        for &loc in removed {
+            entries.remove(loc);
+        }
+        for &loc in unmarked {
+            if let Some(entry) = entries.get_mut(loc).and_then(Value::as_object_mut) {
+                entry.remove("inBundle");
+            }
+        }
+        if json.get("dependencies").is_some() {
+            for &loc in removed {
+                let parent = parent_resolve_dir(loc);
+                if let Some(entry) = legacy_entry(&mut json, parent)
+                    && let Some(deps) = entry.get_mut("dependencies").and_then(Value::as_object_mut)
+                {
+                    deps.remove(location_folder_name(loc));
+                    if deps.is_empty() {
+                        entry.remove("dependencies");
+                    }
+                }
+            }
+            for &loc in unmarked {
+                if let Some(entry) = legacy_entry(&mut json, loc) {
+                    entry.remove("bundled");
+                }
+            }
+        }
+        let contents =
+            stringify_nice(&json, SW_KEY_ORDER, format).map_err(|err| err.to_string())?;
+        self.noop_lockfile_save = save.saving(contents, lockfile_raw).map(Box::new);
+        Ok(())
+    }
+
+    fn kept_bundle_edits<'a>(
+        &self,
+        lockfile: &'a Lockfile<'a>,
+        installed: &Packages<'_>,
+        replaced: &BTreeSet<&str>,
+    ) -> Option<(BTreeSet<&'a str>, BTreeSet<&'a str>)> {
+        let original = lockfile.packages.as_ref()?;
+        let mut removed = BTreeSet::new();
+        let mut skipped = BTreeSet::new();
+        for (loc, entry) in original {
+            let loc = loc.as_ref();
+            if !entry.in_bundle
+                || !entry.has_tarball_fields()
+                || !self.inert.contains(loc)
+                || installed.contains_key(loc)
+            {
+                continue;
+            }
+            let parent = parent_resolve_dir(loc);
+            if installed.get(parent).is_some_and(|parent| parent.in_bundle)
+                && !replaced.contains(parent_resolve_dir(parent))
+            {
+                removed.insert(loc);
+            } else {
+                skipped.insert(loc);
+            }
+        }
+        if removed.is_empty() {
+            return None;
+        }
+        if skipped.is_empty() {
+            return Some((removed, skipped));
+        }
+        let mut packages = original.clone();
+        for loc in &removed {
+            packages.remove(*loc);
+        }
+        let mut previously_bundled =
+            crate::eligibility::counted_as_bundled(original, self.legacy_peer_deps, skipped);
+        let counted = crate::eligibility::counted_as_bundled(
+            &packages,
+            self.legacy_peer_deps,
+            previously_bundled.clone(),
+        );
+        previously_bundled.retain(|loc| !counted.contains(loc));
+        Some((removed, previously_bundled))
     }
 
     fn writes_lockfile_later(&self) -> bool {

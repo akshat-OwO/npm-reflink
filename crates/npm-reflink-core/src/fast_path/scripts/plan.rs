@@ -280,6 +280,25 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
     dep_runs: &mut Vec<NodeScriptInfo<'a>>,
     link_runs: &mut Vec<NodeScriptInfo<'a>>,
 ) -> Option<String> {
+    if !policy.ignore_scripts() && npm_major < 12 {
+        let events: Vec<_> = manifests
+            .root
+            .resolve_install_scripts(cwd, false)
+            .into_iter()
+            .filter_map(|(event, command)| {
+                LifecycleEvent::from_event_name(event).map(|event| (event, command))
+            })
+            .collect();
+        if !events.is_empty() {
+            dep_runs.push(NodeScriptInfo {
+                location: String::new(),
+                node: None,
+                cwd_rel: String::new(),
+                is_workspace: true,
+                events,
+            });
+        }
+    }
     let mut events_by_ws: BTreeMap<&str, Vec<(LifecycleEvent, String)>> = BTreeMap::new();
     for ws_rel in linked.workspaces.keys() {
         let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {

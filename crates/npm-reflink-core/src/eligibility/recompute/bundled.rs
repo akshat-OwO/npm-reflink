@@ -51,7 +51,11 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         fields.bundle_walk = Some(walk);
         let load = |bundles: &BTreeMap<&str, Vec<&str>>| {
             let mut flags = calculated.clone();
-            for (bundler, children) in bundles {
+            let mut peers = Vec::new();
+            let load_peer_last = walk == FlagWalk::Depth
+                && bundles.len() > 1
+                && !self.recalculation.keeps_installed_packages();
+            let mut load_bundle = |bundler: &str, children: &[&str]| {
                 if let Some(bundler) = graph.index_of(bundler) {
                     let children: Vec<usize> = children
                         .iter()
@@ -59,6 +63,20 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                         .collect();
                     graph.calc_loaded(bundler, &children, &mut flags, walk);
                 }
+            };
+            for (&loc, children) in bundles {
+                if load_peer_last
+                    && packages
+                        .get(loc)
+                        .is_some_and(|entry| entry.optional && entry.peer)
+                {
+                    peers.push((loc, children));
+                } else {
+                    load_bundle(loc, children);
+                }
+            }
+            for (loc, children) in peers {
+                load_bundle(loc, children);
             }
             flags
         };

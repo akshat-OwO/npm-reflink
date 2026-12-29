@@ -112,6 +112,21 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         }
     }
 
+    if plan.unpack_skips.lists_unsupported {
+        for loc in &plan.listed_skips {
+            let mut entry = copy_source_entry_preserving_or_normalizing_bin(
+                source_packages,
+                loc,
+                plan.node_constructor_normalizes_bin,
+            )?;
+            if let Some(obj) = entry.as_object_mut() {
+                plan.recomputed.apply(loc, obj);
+                obj.insert("ideallyInert".to_owned(), Value::Bool(true));
+            }
+            packages.insert(loc.clone(), entry);
+        }
+    }
+
     for loc in &plan.missing_from_bundles {
         let mut entry = copy_source_entry_preserving_or_normalizing_bin(
             source_packages,

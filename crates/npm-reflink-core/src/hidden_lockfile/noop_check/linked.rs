@@ -136,6 +136,13 @@ pub(super) fn is_linked_tree_up_to_date(
         if ws_entry.link || ws_entry.version.as_deref() != ws_meta.version.as_deref() {
             return false;
         }
+        if let Some(manifest) = manifests.workspaces.get(ws_rel)
+            && (ws_entry.bin.is_some() || manifest.bin.is_some())
+            && ws_entry.normalized_bins(Some(&ws_meta.name))
+                != manifest.normalized_bins(Some(&ws_meta.name))
+        {
+            return false;
+        }
         let ws_dir = cwd.join(ws_rel);
         let Ok(ws_meta_fs) = fs::symlink_metadata(&ws_dir) else {
             return false;

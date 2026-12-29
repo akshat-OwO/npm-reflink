@@ -788,3 +788,17 @@ test('a case reads as a project a person can rebuild', () => {
     ].join('\n'),
   );
 });
+
+test('repeat seeds change workspace bins or regenerate the lock with the same omit flag', () => {
+  const linked = generateCase('marked-repeat-10');
+  const [edit] = linked.steps[1].edits;
+  assert.ok(linked.files[edit.file].bin);
+  assert.deepEqual(edit.key, ['bin']);
+  assert.equal(edit.value, null);
+  for (const [suffix, omit] of [[16, '--omit=peer'], [63, '--omit=optional']]) {
+    const { steps } = generateCase(`marked-repeat-${suffix}`);
+    assert.deepEqual(steps[1].edits, [{ remove: 'package-lock.json' }]);
+    assert.deepEqual(steps[1].run, ['install', omit]);
+    assert.deepEqual(steps[2], { edits: [], run: steps[1].run });
+  }
+});

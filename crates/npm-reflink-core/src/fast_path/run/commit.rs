@@ -251,13 +251,22 @@ pub(super) fn finish(
                 && !plan.unpack_skips.missing_bundlers.contains(&node.path)
         }
     });
+    let skipped = plan
+        .unpack_skips
+        .lists_unsupported
+        .then_some(&plan.listed_skips);
     let diff = opts.post_resolve().then(|| ResultDiff {
-        added: counted.clone().map(|node| node.path.clone()).collect(),
+        added: counted
+            .clone()
+            .map(|node| &node.path)
+            .chain(skipped.into_iter().flatten())
+            .cloned()
+            .collect(),
         uncounted: plan.unpack_skips.missing_bundlers.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
         ..ResultDiff::default()
     });
-    let added = counted.count();
+    let added = counted.count() + skipped.map_or(0, |entries| entries.len());
     let mut result = FastPathResult::done(
         plan,
         added,

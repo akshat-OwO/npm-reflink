@@ -6,10 +6,13 @@ export const CI_PATHS = new Map([
   ['h-154', ['fallback', 'done', 'noop', 'done-after-resolve', 'done']],
   ['h-2', ['fallback', 'done', 'noop', 'done-after-resolve']],
   ['g-10', ['done', 'done-after-resolve', 'done', 'noop']],
+  ['bundle-workspace', ['done-after-resolve', 'noop']],
   ['shadowed-bundle', ['done-after-resolve', 'done', 'done-after-resolve']],
   ['undeclared-bundle', ['fallback', 'fallback']],
+  ['linked-workspace-bin', ['done', 'done']],
   ['missing-bin', ['done', 'done', 'done']],
   ['scripts-shadowed-bundle', ['fallback-after-resolve', 'done', 'done']],
+  ['scripts-linked-repeat', ['done', 'noop', 'noop']],
   ['scripts-foreground', ['done']],
   ['scripts-required', ['done']],
 ]);
