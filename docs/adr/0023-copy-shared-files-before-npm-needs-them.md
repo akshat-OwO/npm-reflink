@@ -27,3 +27,6 @@ Copying competes with npm for processor time and disk. The [platform limits](../
 - **Copy every tree ahead, whatever its scripts.** Rejected: most installs never need private files.
 - **More threads or a lower priority for the early copy.** On ext4 with 4 cores, neither one, two or eight threads nor a nice value of 15 was consistently faster than four threads.
 - **One thread on Btrfs.** Rejected: a benchmark with only copies and renames was faster with one thread, but `isolate-tree` took about 1.2 s with one thread and 1.0 s with four.
+- **Start copying before npm reads its config.** Rejected: in three of four cases it changed nothing measurable, and the gain for `npm rebuild` on Btrfs (226 ms, 95% interval -8 to 364) could be noise. The hook would also have to guess npm's cache folder and umask.
+- **Delete the old folders after npm ends.** Rejected: no measurable difference on ext4 or Btrfs.
+- **Read and write files under 16 KiB on Btrfs instead of cloning them.** Rejected: about 0.5 s slower.
