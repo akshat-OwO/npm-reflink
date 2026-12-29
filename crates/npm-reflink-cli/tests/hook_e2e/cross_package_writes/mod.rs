@@ -685,13 +685,16 @@ fn uninstall_isolates_shared_files_before_workspace_scripts() {
     let project = root.join("project");
     let modules = project.join("node_modules");
     let workspace = project.join("packages/a");
-    write_json_file(
-        &project.join("package.json"),
-        &serde_json::json!({
-            "name": "p", "version": "1.0.0", "workspaces": ["packages/*"],
-            "dependencies": { "keep": "1.0.0", "drop": "1.0.0" }
-        }),
-    );
+    fs::create_dir_all(&project).unwrap();
+    let manifest = serde_json::json!({
+        "name": "p", "version": "1.0.0", "workspaces": ["packages/*"],
+        "dependencies": { "keep": "1.0.0", "drop": "1.0.0" }
+    });
+    fs::write(
+        project.join("package.json"),
+        format!("\u{feff}{manifest}\n"),
+    )
+    .unwrap();
     write_json_file(
         &workspace.join("package.json"),
         &serde_json::json!({
@@ -715,14 +718,14 @@ fn uninstall_isolates_shared_files_before_workspace_scripts() {
     fs::hard_link(&shared, &installed).unwrap();
 
     let out = hooked_npm_cmd(
-        &project,
+        root,
         root,
         &root.join("cache"),
         &root.join("store"),
         &hook,
         true,
     )
-    .args(["uninstall", "drop", "--offline"])
+    .args(["--prefix", "project", "uninstall", "drop", "--offline"])
     .output()
     .unwrap();
     assert!(out.status.success(), "{}", stderr_str(&out));
