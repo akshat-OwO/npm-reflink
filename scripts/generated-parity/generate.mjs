@@ -461,6 +461,14 @@ export function generateCase(seed) {
       steps: [
         { edits: [], run: ['install', '--no-save'] },
         { edits: [{ remove: 'package-lock.json' }, { remove: 'node_modules' }], run: ['install', '--no-save'] },
+        {
+          edits: [
+            { remove: 'node_modules' },
+            { file: ROOT, key: ['dependencies'], value: null },
+            { file: ROOT, key: ['devDependencies', 'project-local'], value: 'file:.' },
+          ],
+          run: ['install', '--no-save'],
+        },
       ],
     };
   }

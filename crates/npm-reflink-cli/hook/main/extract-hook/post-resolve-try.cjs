@@ -142,28 +142,23 @@ async function tryPostResolve(x, r, arb, options) {
     }
     const saveFormat =
       arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
-    const unsavedRoot = options.save === false && !ci && !linked
-      ? { name: tree.meta.data.name, version: tree.meta.data.version }
-      : null;
+    const unsaved = options.save === false && !ci && !linked ? tree.meta.data : null;
     let lockJson;
     try {
+      if (unsaved) {
+        tree.meta.data = { ...unsaved };
+      }
       lockJson = tree.meta.toString({ format: saveFormat });
     } catch (err) {
       return why_(`lockfile: ${err && err.message}`);
     } finally {
-      if (unsavedRoot) {
-        for (const [key, value] of Object.entries(unsavedRoot)) {
-          if (value === undefined) {
-            delete tree.meta.data[key];
-          } else {
-            tree.meta.data[key] = value;
-          }
-        }
+      if (unsaved) {
+        tree.meta.data = unsaved;
       }
     }
     const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
-    if (unsavedRoot) {
-      facts.unsavedRoot = unsavedRoot;
+    if (unsaved) {
+      facts.unsavedRoot = { name: unsaved.name, version: unsaved.version };
     }
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
