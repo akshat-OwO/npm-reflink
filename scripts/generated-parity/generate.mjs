@@ -16,6 +16,8 @@
 //
 // An edit sets one key of package.json or package-lock.json (`value: null` deletes it), or deletes a path (`remove`).
 
+import { bundleCase } from './bundle-cases.mjs';
+
 const NAMES = [
   'alpha',
   'beta',
@@ -451,6 +453,44 @@ function missingBin(seed) {
 }
 
 export function generateCase(seed) {
+  if (String(seed).startsWith('bundle-')) {
+    const project = bundleCase(seed);
+    if (project) return project;
+  }
+  if (seed === 'skipped-libc') {
+    const version = '1.0.0';
+    const install = (...edits) => ({ edits, run: ['install', '--no-audit', '--no-fund'] });
+    const relock = () => install({ remove: 'package-lock.json' });
+    return {
+      seed, npmrc: {}, npm: [11], versions: ['11.6.1', '11.6.1'],
+      packages: {
+        sass: { [version]: { dependencies: { chokidar: '4.0.0' }, optionalDependencies: { watcher: version } } },
+        nunjucks: { [version]: { peerDependencies: { chokidar: '^3.0.0' }, peerDependenciesMeta: { chokidar: { optional: true } } } },
+        chokidar: { '4.0.0': {}, '3.0.0': {} },
+        watcher: { [version]: { optionalDependencies: { musl: version, gnu: version } } },
+        musl: { [version]: { os: ['linux'], libc: ['musl'] } },
+        gnu: { [version]: { os: ['linux'], libc: ['glibc'] } },
+      },
+      files: { 'package.json': { name: 'project', version, dependencies: { nunjucks: version, sass: version } } },
+      steps: [relock(), install(), relock()],
+    };
+  }
+  if (seed === 'linked-workspace-bin') {
+    const version = '1.0.0';
+    return {
+      seed, npmrc: { 'install-strategy': 'linked' }, npm: [11, 12],
+      packages: { other: { [version]: { bin: { other: 'other.js' }, $binMode: 0o644 } } },
+      files: {
+        'package.json': { name: 'project', version, workspaces: ['packages/*'] },
+        'packages/a/package.json': { name: 'ws-a', version, bin: { alpha: 'bin/alpha.js', beta: 'bin/beta.js' } },
+        'packages/b/package.json': { name: 'ws-b', version, dependencies: { 'ws-a': '*', other: version } },
+      },
+      steps: [
+        { edits: [], run: ['ci'] },
+        { edits: [{ file: 'packages/a/package.json', key: ['bin'], value: null }], run: ['install'] },
+      ],
+    };
+  }
   if (seed === 'missing-bin' || seed === 'missing-bin-linked') return missingBin(seed);
   if (seed === 'shadowed-bundle') return shadowedBundle(seed);
   if (seed === 'undeclared-bundle') return undeclaredBundle(seed);
@@ -472,5 +512,16 @@ export function generateCase(seed) {
   const hasNestedPeer = addNestedPeer(new Random(`${seed}:nested-peer`), files, world.packages);
   const steps = makeSteps(random, files, world);
   if (hasNestedPeer) steps.splice(1, 0, { edits: [], run: ['install', ...steps[0].run.slice(1)] });
+  if (String(seed).startsWith('marked-repeat-')) {
+    const omit = steps[0].run.slice(1);
+    const workspace = Object.keys(files).find((file) => file !== ROOT && files[file].bin);
+    if (workspace && npmrc['install-strategy'] === 'linked') {
+      steps.splice(1, 0, { edits: [{ file: workspace, key: ['bin'], value: null }], run: ['install', ...omit] });
+    } else if (omit.length || world.platformNames.size) {
+      steps.splice(1, 0,
+        { edits: [{ remove: 'package-lock.json' }], run: ['install', ...omit] },
+        { edits: [], run: ['install', ...omit] });
+    }
+  }
   return { seed: String(seed), npmrc, publicTarballs, packages: world.packages, files, steps };
 }

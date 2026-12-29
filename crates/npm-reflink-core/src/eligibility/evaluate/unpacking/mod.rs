@@ -8,6 +8,7 @@ use tree::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnpackSkips {
+    pub(crate) lists_unsupported: bool,
     pub(crate) unsupported: BTreeSet<String>,
     pub(crate) bundled: BTreeSet<String>,
     pub(crate) never_marked: BTreeSet<String>,

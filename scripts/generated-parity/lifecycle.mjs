@@ -30,6 +30,19 @@ export function lifecycleCase(seed) {
   const files = { 'package.json': root };
   const packages = {};
   const run = ['ci', '--no-audit', '--no-fund'];
+  if (seed === 'scripts-linked-repeat' || seed === 'scripts-blocked-repeat') {
+    const linked = seed === 'scripts-linked-repeat';
+    root.dependencies = { first: version, second: version };
+    if (linked) root.scripts = { ...phases, prepare: pass };
+    const dependency = linked ? {} : { scripts: { install: fail } };
+    packages.first = { [version]: dependency };
+    packages.second = { [version]: linked ? {} : { scripts: { postinstall: pass } } };
+    const step = () => ({ edits: [], run: ['install', '--no-audit', '--no-fund'] });
+    return {
+      seed, npm: linked ? [10, 11, 12] : [12], npmrc: linked ? { 'install-strategy': 'linked' } : {},
+      packages, files, steps: linked ? [{ edits: [], run }, step(), { ...step(), npmScripts: true }] : [step(), step()],
+    };
+  }
   if (seed === 'scripts-foreground') {
     root.scripts = { ...phases, prepare: pass };
     root.workspaces = ['packages/*'];
@@ -148,6 +161,8 @@ export function checkLifecycle(seed, plain, other, { requireNative = false, requ
   const required = several || seed === 'scripts-required';
   const failures = several ? ['first:install', 'second:install'] : ['required:install'];
   const replacement = seed === 'scripts-shadowed-bundle';
+  const linked = seed === 'scripts-linked-repeat';
+  const blocked = seed === 'scripts-blocked-repeat';
   const expected = replacement ? ['leaf:install'] : required ? failures : [
     'builder:preinstall', 'builder:install', 'builder:postinstall', 'optional:install',
     'ws:prepare', 'project:preinstall', 'project:install', 'project:postinstall', 'project:prepare',
@@ -157,14 +172,22 @@ export function checkLifecycle(seed, plain, other, { requireNative = false, requ
   const keptOptional = replacement ? /^d node_modules\/outer\/node_modules\/leaf /m.test(plain.tree)
     : /^d node_modules\/optional /m.test(plain.tree);
   const exits = several ? [17, 18] : [required ? 17 : 0];
-  if (!exits.includes(plain.exit) || !isDeepStrictEqual([...events].sort(), expected.sort())
-      || (!required && ((!replacement && !foreground) || keptOptional))) {
+  let complete = isDeepStrictEqual([...events].sort(), expected.sort());
+  if (linked) {
+    complete = [...Object.keys(phases), 'prepare'].every((event) => events.includes(`project:${event}`));
+  }
+  if (blocked) {
+    complete = events.length === 0 && ['first', 'second'].every((name) =>
+      plain.stderr.split('\n').some((line) => line.includes('install-scripts') && line.includes(`${name}@${version}`)));
+  }
+  if (!exits.includes(plain.exit) || !complete
+      || (!required && !linked && !blocked && ((!replacement && !foreground) || keptOptional))) {
     throw new Error(`${seed}: incomplete plain npm lifecycle, exit ${plain.exit}, events ${events.join(', ')}\n${plain.stderr}`);
   }
   if (requireNpm && !other.stderr?.includes('scripts: npm runs them (')) {
     return { kind: 'lifecycle', text: `${seed}: expected npm-backed script runner` };
   }
-  if (requireNative && process.platform !== 'win32') {
+  if (requireNative && !blocked && process.platform !== 'win32') {
     const stderr = other.stderr ?? '';
     const ranNatively = stderr.includes('scripts run natively');
     const fellBack = stderr.includes('npm load:') || stderr.includes('scripts: npm runs them');
