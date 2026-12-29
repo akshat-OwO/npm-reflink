@@ -18,7 +18,7 @@ A folder is copied ahead only if its user and group match the store's. It must h
 
 After a power loss within seconds of the install, a replaced file on ext4 can be empty, like any file a package manager has just written without a sync. Plain npm wouldn't have rewritten these files. Syncing them would bring back the cost this decision removes.
 
-Copying competes with npm for processor time and disk. The [platform limits](../platforms.md#limitations) give the remaining cost.
+Copying competes with npm for processor time and disk, so the first install or `npm rebuild` of such a tree can still take longer than with plain npm. The maintainer accepted this as an exception to the rule against slowdowns, on ext4, Btrfs and XFS, because it happens once per shared tree. The [platform limits](../platforms.md#limitations) give the times.
 
 ## Considered options
 
