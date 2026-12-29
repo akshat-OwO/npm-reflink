@@ -29,6 +29,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) gyp: BTreeSet<String>,
     pub(crate) undepended: BTreeSet<String>,
     pub(crate) root_name: Option<String>,
+    pub(crate) unsaved_root: Option<Arc<crate::hidden_lockfile::UnsavedRoot>>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
     pub(crate) skipped_registry_bundle: bool,

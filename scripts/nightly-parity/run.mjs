@@ -34,6 +34,7 @@ const SCENARIOS = [
   { name: 'ci-warm', args: ['ci', ...FLAGS] },
   { name: 'install-lock', args: ['install', ...FLAGS], repeat: 'install-repeat' },
   { name: 'install-no-lock', args: ['install', ...FLAGS], removeLockfile: true },
+  { name: 'install-no-save', args: ['install', '--no-save', ...FLAGS], removeLockfile: true },
 ];
 const PLAIN = { dir: 'npm', hook: false };
 const REFLINK = { dir: 'reflink', hook: true };
