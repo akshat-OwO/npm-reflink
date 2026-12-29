@@ -1,5 +1,6 @@
 module.exports = {
   parseNpmCommand,
+  npmParsesUninstall,
   encodeConfigValue,
   encodeConfigLayer,
   subtreeDigest,

@@ -69,6 +69,25 @@ const EXTRACT_ONLY_COMMANDS = new Set(['update', 'up', 'upgrade', 'udpate']);
 
 const REBUILD_ONLY_PREFIX_FLAGS = new Set(['--prefix', '-C']);
 
+function isUninstallCommand(arg) {
+  return (
+    arg === 'r' || arg === 'rm' ||
+    (arg.length >= 2 && ('uninstall'.startsWith(arg) || 'unlink'.startsWith(arg))) ||
+    (arg.length >= 3 && 'remove'.startsWith(arg))
+  );
+}
+
+function npmParsesUninstall(npmDir, argv) {
+  if (!argv[0]?.startsWith('-') || !argv.some(isUninstallCommand)) {
+    return false;
+  }
+  const { config } = createNpmConfig(require('node:path'), npmDir, { ...process.env });
+  config.loadDefaults();
+  config.loadCLI();
+  const [command] = config.parsedArgv.remain;
+  return Boolean(command && isUninstallCommand(command));
+}
+
 const ROOT_LIFECYCLE_EVENTS = [
   'preinstall',
   'install',
@@ -299,7 +318,10 @@ function parseNpmCommand(rawArgv) {
   }
 
   if (command === 'rebuild' || command === 'rb') {
-    return { command: 'rebuild', rest, rebuildOnly: true };
+    return { command: 'rebuild', rest };
+  }
+  if (command && isUninstallCommand(command)) {
+    return { command: 'uninstall', rest };
   }
   if (prefixed) {
     return null;
