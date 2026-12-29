@@ -105,8 +105,7 @@ function installExtractHook(
     const promise = (async () => {
       if (
         process.env.NPM_REFLINK_HARDLINKS === '0' ||
-        (fs.existsSync(path.join(resolved, 'node_modules')) &&
-          (await needsMutableForProjectScripts(opts)))
+        (await needsMutableForProjectScripts(opts))
       ) {
         await x.giveOwnFilesOnce(resolved, opts);
       }
