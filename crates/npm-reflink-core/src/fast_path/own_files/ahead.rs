@@ -47,7 +47,7 @@ pub struct CopiedAhead<'a> {
     whole: BTreeMap<PathBuf, (WholeFolder, PathBuf)>,
     copies: BTreeMap<PathBuf, (FileState, PathBuf)>,
     staging: StagedInTrash<'a>,
-    kept: Mutex<Vec<KeptOriginal>>,
+    kept: Mutex<BTreeSet<KeptOriginal>>,
     materializer: &'a dyn PackageMaterializer,
 }
 
@@ -123,7 +123,7 @@ impl<'a> CopiedAhead<'a> {
         self.staging.leave_for_deletion()
     }
 
-    pub fn kept_originals(&self) -> Vec<KeptOriginal> {
+    pub fn kept_originals(&self) -> BTreeSet<KeptOriginal> {
         self.kept
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -204,7 +204,7 @@ impl<'a> CopiedAhead<'a> {
             self.kept
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(kept);
+                .insert(kept);
         }
         put_back.is_err()
     }

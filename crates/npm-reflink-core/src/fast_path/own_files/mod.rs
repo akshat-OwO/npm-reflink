@@ -61,7 +61,7 @@ pub struct Given {
     pub trees: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeptOriginal {
     pub folder: PathBuf,
     pub place: PathBuf,
@@ -252,8 +252,8 @@ impl<'a> CopiedAhead<'a> {
         }
     }
 
-    pub fn kept_originals(&self) -> Vec<KeptOriginal> {
-        Vec::new()
+    pub fn kept_originals(&self) -> BTreeSet<KeptOriginal> {
+        BTreeSet::new()
     }
 
     pub fn len(&self) -> usize {

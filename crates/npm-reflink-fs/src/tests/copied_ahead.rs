@@ -306,7 +306,7 @@ fn a_changed_folder_that_cannot_be_put_back_is_not_deleted() {
         OwnFiles::new(&project.cwd, BTreeSet::new(), &moves, Umask::new(0o022))
             .give_copies_made_ahead(&ahead)
             .unwrap();
-        let [kept] = ahead.kept_originals().try_into().unwrap();
+        let kept = ahead.kept_originals().pop_first().unwrap();
         let to_delete = ahead.leave_for_deletion().entries;
 
         assert_eq!(exchanges.load(Ordering::SeqCst), 2);
