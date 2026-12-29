@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    eligibility::evaluate::{Packages, packages_inside},
+    eligibility::evaluate::{ForgottenByHiddenLockfile, Packages, packages_inside},
     extraneous::is_at_or_below,
     ideal_tree::LazyFlagGraph,
 };
@@ -16,7 +16,7 @@ pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     bundles: Option<InstalledAndSkipped<'g>>,
     calculated: Option<Vec<DepFlags>>,
     recalculation: &'g FlagRecalculation<'g>,
-    forgets_skipped: bool,
+    forgotten: ForgottenByHiddenLockfile,
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
@@ -25,14 +25,14 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         bundles: Option<InstalledAndSkipped<'g>>,
         calculated: Option<Vec<DepFlags>>,
         recalculation: &'g FlagRecalculation<'g>,
-        forgets_skipped: bool,
+        forgotten: ForgottenByHiddenLockfile,
     ) -> Self {
         Self {
             graph,
             bundles,
             calculated,
             recalculation,
-            forgets_skipped,
+            forgotten,
         }
     }
 
@@ -122,8 +122,8 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             && self
                 .recalculation
                 .repeats_installed_tree(graph, nodes, packages, &loaded, fields);
-        fields.forgets_skipped = self.forgets_skipped;
-        if self.forgets_skipped
+        fields.forgets_skipped = self.forgotten.skipped;
+        if self.forgotten.any()
             || resolved_by_npm
             || (bundled_dev_optional && self.recalculation.clears_dev_optional_before_workspaces())
         {

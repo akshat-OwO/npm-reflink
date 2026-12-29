@@ -261,41 +261,73 @@ pub(super) fn skipped_bundlers(
         .collect()
 }
 
-pub(super) fn forgets_skipped(
-    config: &NpmConfig,
-    inputs: &SkipInputs<'_, '_>,
-    skipped: &BTreeSet<&str>,
-    skipped_bundlers: &BTreeMap<String, SkippedBundler>,
-) -> bool {
-    if skipped.is_empty() {
-        return false;
+#[derive(Clone, Copy, Default)]
+pub(in crate::eligibility) struct ForgottenByHiddenLockfile {
+    pub(in crate::eligibility) skipped: bool,
+    pub(in crate::eligibility) omitted: bool,
+}
+
+impl ForgottenByHiddenLockfile {
+    pub(in crate::eligibility) fn any(self) -> bool {
+        self.skipped || self.omitted
     }
-    if inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages() {
-        return false;
+}
+
+pub(super) fn forgets_in_tree<'a: 'b, 'b>(
+    config: &NpmConfig,
+    inputs: &SkipInputs<'_, 'a>,
+    skipped: &BTreeSet<&'a str>,
+    omitted: &'b BTreeSet<String>,
+    bundled: Option<(&[PlannedNode], &'b BTreeMap<String, SkippedBundler>, bool)>,
+) -> ForgottenByHiddenLockfile {
+    let Some((_, skipped_bundlers, _)) = bundled else {
+        return ForgottenByHiddenLockfile::default();
+    };
+    let forgets_inert =
+        !(inputs.optional_sets.rule().skips_while_unpacking() && config.lists_skipped_packages());
+    let has_forgotten_inert = forgets_inert && !skipped.is_empty();
+    if !has_forgotten_inert && omitted.is_empty() {
+        return ForgottenByHiddenLockfile::default();
     }
     let (edges_out, _) = inputs.optional_sets.edges();
+    let is_left_out = |loc: &str| omitted.contains(loc) || (forgets_inert && skipped.contains(loc));
     let is_in_kept_bundle = |loc: &str| {
-        let entry = inputs.packages.get(loc);
-        !skipped.contains(loc) && entry.is_some_and(|entry| entry.in_bundle)
+        !skipped.contains(loc)
+            && !omitted.contains(loc)
+            && inputs
+                .packages
+                .get(loc)
+                .is_some_and(|entry| entry.in_bundle)
     };
-    let bundlers = skipped_bundlers.keys().map(|loc| (loc.as_str(), true));
-    let mut queue: Vec<(&str, bool)> = skipped.iter().map(|loc| (*loc, false)).collect();
-    queue.extend(bundlers);
-    let mut seen: BTreeSet<(&str, bool)> = queue.iter().copied().collect();
-    while let Some((from, is_loaded)) = queue.pop() {
-        let is_skipped = !is_loaded && skipped.contains(from);
-        let shadowed = is_skipped.then(|| next_copy_above(inputs.packages, from));
-        let needed = edges_out.get(from).into_iter().flatten().map(|(to, _)| *to);
-        for to in needed.chain(shadowed.flatten()) {
-            if is_in_kept_bundle(to) || is_loaded && !skipped.contains(to) {
-                return true;
-            }
-            if seen.insert((to, is_loaded)) {
-                queue.push((to, is_loaded));
+    let reaches = |mut queue: Vec<(&'b str, bool)>| {
+        let mut seen: BTreeSet<(&'b str, bool)> = queue.iter().copied().collect();
+        while let Some((from, is_loaded)) = queue.pop() {
+            let is_absent = !is_loaded && is_left_out(from);
+            let shadowed = is_absent.then(|| next_copy_above(inputs.packages, from));
+            let needed = edges_out.get(from).into_iter().flatten().map(|(to, _)| *to);
+            for to in needed.chain(shadowed.flatten()) {
+                if is_in_kept_bundle(to) || is_loaded && !is_left_out(to) {
+                    return true;
+                }
+                if seen.insert((to, is_loaded)) {
+                    queue.push((to, is_loaded));
+                }
             }
         }
+        false
+    };
+    let skipped_found = has_forgotten_inert && {
+        let mut seeds: Vec<(&'b str, bool)> = skipped.iter().map(|loc| (*loc, false)).collect();
+        seeds.extend(skipped_bundlers.keys().map(|loc| (loc.as_str(), true)));
+        reaches(seeds)
+    };
+    let omitted_found = !skipped_found
+        && !omitted.is_empty()
+        && reaches(omitted.iter().map(|loc| (loc.as_str(), false)).collect());
+    ForgottenByHiddenLockfile {
+        skipped: skipped_found,
+        omitted: omitted_found,
     }
-    false
 }
 
 fn next_copy_above<'a>(packages: &'a Packages<'a>, loc: &str) -> Option<&'a str> {
