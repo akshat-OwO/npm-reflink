@@ -62,7 +62,7 @@ fn lockfile(extra: &Value) -> String {
             BUNDLER: {
                 "version": "1.0.0",
                 "resolved": "https://registry.npmjs.org/host/-/host-1.0.0.tgz",
-                "integrity": "sha512-x",
+                "integrity": format!("sha512-{}==", "A".repeat(86)),
                 "dev": true,
                 "dependencies": { "inner": "1.0.0", "@s/scoped": "1.0.0" },
                 "bundleDependencies": ["inner", "@s/scoped"],
@@ -406,5 +406,65 @@ fn a_bundled_package_npm_downloads_again_with_its_own_bundle_falls_back() {
             !falls_back,
             "{label}"
         );
+    }
+}
+
+#[test]
+fn resolved_bundle_saves_preserve_ci_lockfiles_and_expand_installs() {
+    use crate::eligibility::{
+        Eligibility, IntegrityDirs, NpmRuntime, ProjectInputs, evaluate_resolving_here,
+    };
+
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let entry = bundler_entry(&cwd);
+    let dirs = BTreeMap::from([(BUNDLER, entry.as_path())]);
+    let raw = lockfile(&json!({}));
+    let lock: Value = serde_json::from_str(&raw).unwrap();
+    write_pkg(&cwd, "", &lock["packages"][""]);
+    write_pkg(&cwd, "npm", &json!({"name":"npm","version":"11.21.3"}));
+    let runtime = NpmRuntime {
+        node_exec_path: PathBuf::new(),
+        npm_dir: cwd.join("npm"),
+        node_version: None,
+    };
+    fs::write(cwd.join("package-lock.json"), &raw).unwrap();
+    for command in ["ci", "install"] {
+        let result = evaluate_resolving_here(
+            &ProjectInputs {
+                cwd: &cwd,
+                command: Some(command),
+                npm_argv: &["--no-audit".to_owned()],
+                platform: &Platform::new("linux", "x64", None::<String>),
+                env: &BTreeMap::new(),
+                home: Some(&cwd),
+                runtime: Some(&runtime),
+                dirs: &IntegrityDirs::default(),
+                owned: &BTreeSet::new(),
+            },
+            Some(&raw),
+        )
+        .unwrap();
+        let Eligibility::Eligible(mut plan) = result.decision else {
+            panic!("{command}")
+        };
+        assert!(plan.is_resolved_here());
+        let resolved = result.lockfile_raw.unwrap();
+        let out =
+            synthesize_omitted_bundles(&plan, &resolved, &dirs, false, plan.is_resolved_here());
+        let Synthesis::Lockfile { raw: expanded, .. } = out else {
+            panic!("{out:?}")
+        };
+        let child = "node_modules/host/node_modules/inner";
+        assert!(expanded.contains(child));
+        plan.save_with_bundles(&expanded, &Default::default())
+            .unwrap();
+        for save in [plan.lockfile_save, plan.noop_lockfile_save] {
+            if command == "ci" {
+                assert!(save.is_none(), "{save:?}");
+            } else {
+                assert!(save.unwrap().contents.contains(child));
+            }
+        }
     }
 }
