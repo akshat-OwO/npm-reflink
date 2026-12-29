@@ -12,7 +12,10 @@ use super::{
     walk::{Found, SharedFile, Tree},
 };
 use crate::{
-    fast_path::{in_place::create_in_place_staging, materializer::PackageMaterializer},
+    fast_path::{
+        in_place::create_in_place_staging,
+        materializer::{FileReplacement, PackageMaterializer},
+    },
     fault,
     umask::Umask,
 };
@@ -90,23 +93,37 @@ impl Replacing<'_> {
                 .map_err(|err| err.to_string())?,
             materializer: self.materializer,
         };
+        let replacement = self.materializer.file_replacement_in(&tree.node_modules);
         let folders: Vec<&[SharedFile]> = tree
             .files
             .chunk_by(|file, next| file.path.parent() == next.path.parent())
             .collect();
-        folders
-            .par_chunks(FOLDERS_PER_COPIES_FOLDER)
-            .enumerate()
-            .try_for_each(|(index, folders)| {
-                let copies = staging.path.join(index.to_string());
-                Skipped::nothing().copied(&copies, fs::create_dir(&copies))?;
-                folders.iter().enumerate().try_for_each(|(index, files)| {
-                    self.in_folder(files, &copies.join(index.to_string()))
-                })
+        let in_folders = |(index, folders): (usize, &[&[SharedFile]])| {
+            let copies = staging.path.join(index.to_string());
+            Skipped::nothing().copied(&copies, fs::create_dir(&copies))?;
+            folders.iter().enumerate().try_for_each(|(index, files)| {
+                self.in_folder(files, &copies.join(index.to_string()), replacement)
             })
+        };
+        if replacement.one_at_a_time {
+            folders
+                .chunks(FOLDERS_PER_COPIES_FOLDER)
+                .enumerate()
+                .try_for_each(in_folders)
+        } else {
+            folders
+                .par_chunks(FOLDERS_PER_COPIES_FOLDER)
+                .enumerate()
+                .try_for_each(in_folders)
+        }
     }
 
-    fn in_folder(&self, files: &[SharedFile], copy: &Path) -> Result<(), String> {
+    fn in_folder(
+        &self,
+        files: &[SharedFile],
+        copy: &Path,
+        replacement: FileReplacement,
+    ) -> Result<(), String> {
         let _modified = files
             .first()
             .and_then(|file| file.path.parent())
@@ -116,7 +133,12 @@ impl Replacing<'_> {
             let copied = fault::step("shared-file-copied", || {
                 copy_file(file, &copy, self.materializer, self.umask)
             })
-            .and_then(|()| fault::step("shared-file-replaced", || fs::rename(&copy, &file.path)));
+            .and_then(|()| {
+                fault::step("shared-file-replaced", || {
+                    self.materializer
+                        .replace_file(&copy, &file.path, replacement)
+                })
+            });
             self.skipped.copied(&file.path, copied)?;
         }
         Ok(())

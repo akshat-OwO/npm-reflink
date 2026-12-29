@@ -53,6 +53,12 @@ pub struct Recovery {
     pub kept: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileReplacement {
+    pub swaps_names: bool,
+    pub one_at_a_time: bool,
+}
+
 pub trait PackageMaterializer: Send + Sync {
     fn prepare_pair(&self, src_dir: &Path, dst_dir: &Path, needs_clone: bool) {
         let _ = (src_dir, dst_dir, needs_clone);
@@ -74,6 +80,21 @@ pub trait PackageMaterializer: Send + Sync {
     fn copy_private(&self, src: &Path, dst: &Path, contents_umask: Umask) -> io::Result<()> {
         let _ = (src, dst, contents_umask);
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn file_replacement_in(&self, dir: &Path) -> FileReplacement {
+        let _ = dir;
+        FileReplacement::default()
+    }
+
+    fn replace_file(
+        &self,
+        copy: &Path,
+        target: &Path,
+        replacement: FileReplacement,
+    ) -> io::Result<()> {
+        let _ = replacement;
+        std::fs::rename(copy, target)
     }
 
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
