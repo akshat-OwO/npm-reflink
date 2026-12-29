@@ -23,6 +23,8 @@ use updates::*;
 use crate::common::*;
 
 #[cfg(test)]
+mod folder_scripts;
+#[cfg(test)]
 mod foretold;
 #[cfg(test)]
 mod harness;

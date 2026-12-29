@@ -60,6 +60,7 @@ function patchRunScript(x) {
         return { code: 0, signal: null };
       }
       let packageIsolation = null;
+      let linkScript = false;
       try {
         const cfg = npmConfig && npmConfig.config;
         const getCfg = (key) => (cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined);
@@ -88,8 +89,12 @@ function patchRunScript(x) {
             }
             await isolateTreeOnce(prefix, isolationOpts);
           }
-          if (isolationOpts.ignoreScripts && x.isPrepareOfLink(options)) {
-            await x.giveOwnFilesOnce(prefix, isolationOpts);
+          if (x.isScriptOfLink(options, isolationOpts.ignoreScripts)) {
+            linkScript = true;
+            if (!packageIsolation && typeof options.path === 'string') {
+              packageIsolation = { prefix, isolationOpts };
+            }
+            await x.giveOwnFilesToLink(prefix, path.resolve(options.path), isolationOpts);
           }
         }
       } catch (err) {
@@ -97,17 +102,22 @@ function patchRunScript(x) {
       }
       if (packageIsolation) {
         try {
-          if (x.projectIsolationInterrupted(packageIsolation.prefix, options.path)) {
+          if (
+            x.projectIsolationInterrupted(packageIsolation.prefix, options.path) ||
+            (linkScript && x.linkIsolationInterrupted(packageIsolation.prefix, options.path))
+          ) {
             if (!(await hasLifecycleCommand(rsPath, options))) {
               return { code: 0, signal: null };
             }
             throw new Error('the npm-reflink worker stopped before whole-tree isolation');
           }
-          await x.isolateForScripts(
-            packageIsolation.prefix,
-            [options.path],
-            packageIsolation.isolationOpts,
-          );
+          if (!linkScript) {
+            await x.isolateForScripts(
+              packageIsolation.prefix,
+              [options.path],
+              packageIsolation.isolationOpts,
+            );
+          }
         } catch (err) {
           const detail = err && err.message;
           throw new Error(
