@@ -16,7 +16,7 @@ Two costs dominated on Linux:
 
 The copies live in `<store>/v2/trash/`. After the exchange the old folders are already there, and a detached `reap-trash` deletes them. If npm never needs the copies, the worker deletes them when npm ends. `gc` removes what a killed worker leaves, once it is an hour old. The worker refuses copies older than 30 minutes, so `gc` can't be deleting a folder it is about to exchange.
 
-A folder is copied ahead only if the user and group match the store's, it has no setuid, setgid or sticky bit, and it has no extended attribute except our marker. A copy made in the store wouldn't inherit those from the project. macOS doesn't copy ahead, because APFS clones are private already.
+A folder is copied ahead only if its user and group match the store's. It must have no setuid, setgid or sticky bit, and no extended attribute except our marker. A copy made in the store wouldn't inherit those from the project. macOS doesn't copy ahead, because APFS clones are private already.
 
 ## Consequences
 
@@ -29,4 +29,4 @@ Copying competes with npm for processor time and disk. The [platform limits](../
 - **Stage beside `node_modules`.** Rejected: a workspace pattern such as `**` could match a `package.json` in the copies while npm looks for workspaces.
 - **Replace files while npm still loads.** Rejected: npm 10 compares folder times with the Hidden Lockfile, and Arborist would read a changing tree.
 - **Copy every tree ahead, whatever its scripts.** Rejected: most installs never need private files.
-- **More threads or a lower priority for the early copy.** One, two, four and eight threads, and four threads at nice 15, gave no consistent gain on a 4-core machine.
+- **More threads or a lower priority for the early copy.** On ext4 with 4 cores, neither one, two or eight threads nor a nice value of 15 was consistently faster than four threads.
