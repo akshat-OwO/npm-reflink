@@ -100,9 +100,9 @@ impl JsonFormat {
                 depth = next;
             } else {
                 if depth == 1 {
-                    if rest.starts_with(b"\"requires\":") {
+                    if rest.starts_with(b"\"requires\"") {
                         saw_requires = true;
-                    } else if saw_requires && rest.starts_with(b"\"lockfileVersion\":") {
+                    } else if saw_requires && rest.starts_with(b"\"lockfileVersion\"") {
                         return false;
                     }
                 }

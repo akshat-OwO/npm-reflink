@@ -44,4 +44,6 @@ fn lockfile_header_fields_follow_npm_order() {
     let format = JsonFormat::default();
     assert!(format.matches_text("{\n  \"lockfileVersion\": 3,\n  \"requires\": true\n}\n"));
     assert!(!format.matches_text("{\n  \"requires\": true,\n  \"lockfileVersion\": 3\n}\n"));
+    assert!(!format.matches_text("{\n  \"requires\" : true,\n  \"lockfileVersion\": 3\n}\n"));
+    assert!(!format.matches_text("{\n  \"requires\": true,\n  \"lockfileVersion\"\t: 3\n}\n"));
 }
