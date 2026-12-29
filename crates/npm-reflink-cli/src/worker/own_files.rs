@@ -114,10 +114,17 @@ pub(super) fn isolate_tree(
         Some(ahead) => files.give_copies_made_ahead(ahead),
         None => files.give_before_scripts(),
     };
+    let kept: BTreeMap<String, String> = ahead
+        .as_ref()
+        .map(CopiedAhead::kept_originals)
+        .into_iter()
+        .flatten()
+        .map(|(folder, place)| (folder.display().to_string(), place.display().to_string()))
+        .collect();
     if let Some(ahead) = ahead {
         delete_in_background(ahead);
     }
-    match given {
+    let mut answer = match given {
         Ok(given) => json!({
             "id": id,
             "ok": true,
@@ -129,7 +136,13 @@ pub(super) fn isolate_tree(
             note_entries_in_use(&cwd, service.bridge().store());
             error_response(id.clone(), &why)
         }
+    };
+    if !kept.is_empty()
+        && let Some(answer) = answer.as_object_mut()
+    {
+        answer.insert("kept".to_owned(), json!(kept));
     }
+    answer
 }
 
 fn delete_in_background(ahead: CopiedAhead<'_>) {

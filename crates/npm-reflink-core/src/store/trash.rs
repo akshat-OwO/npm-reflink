@@ -1,6 +1,8 @@
 use super::*;
 
 const UNSYNCED_SUFFIX: &str = "-unsynced";
+#[cfg(unix)]
+const KEPT_DIR: &str = "kept";
 
 #[derive(Debug)]
 pub struct TrashBatch {
@@ -76,6 +78,22 @@ impl Store {
         let name = next_trash_entry_name();
         let dir = self.create_trash_entry_named(&name)?;
         Ok((name, dir))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn keep(&self, displaced: &Path, from: &Path) -> io::Result<PathBuf> {
+        let permissions = fs::symlink_metadata(displaced)?.permissions();
+        self.prepare_trash_dir()?;
+        let kept = self.root.join(STORE_VERSION_DIR).join(KEPT_DIR);
+        create_trash_dir(&kept)?;
+        verify_private_trash_dir(&kept)?;
+        let mut name = from.file_name().unwrap_or_default().to_os_string();
+        name.push(format!("-{}", unique_id()));
+        let place = kept.join(name);
+        ensure_dir_owner_writable(displaced)?;
+        fs::rename(displaced, &place)?;
+        let _ = fs::set_permissions(&place, permissions);
+        Ok(place)
     }
 
     fn create_trash_entry_named(&self, name: &OsStr) -> io::Result<PathBuf> {
@@ -190,12 +208,16 @@ fn remove_trash_tree(target: &Path) -> io::Result<()> {
 }
 
 fn next_trash_entry_name() -> OsString {
+    OsString::from(format!("{TRASH_ENTRY_PREFIX}{}", unique_id()))
+}
+
+fn unique_id() -> String {
     let pid = std::process::id();
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    OsString::from(format!("{TRASH_ENTRY_PREFIX}{pid}-{nanos:08x}{seq:08x}"))
+    format!("{pid}-{nanos:08x}{seq:08x}")
 }
 
 fn create_trash_dir(trash_dir: &Path) -> io::Result<()> {

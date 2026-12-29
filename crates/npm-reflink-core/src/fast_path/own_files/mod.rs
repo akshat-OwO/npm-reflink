@@ -1,3 +1,5 @@
+#[cfg(not(unix))]
+use std::collections::BTreeMap;
 use std::{collections::BTreeSet, path::Path};
 
 #[cfg(unix)]
@@ -240,6 +242,10 @@ impl<'a> CopiedAhead<'a> {
             store_root: std::path::PathBuf::new(),
             entries: Vec::new(),
         }
+    }
+
+    pub fn kept_originals(&self) -> BTreeMap<std::path::PathBuf, std::path::PathBuf> {
+        BTreeMap::new()
     }
 
     pub fn len(&self) -> usize {

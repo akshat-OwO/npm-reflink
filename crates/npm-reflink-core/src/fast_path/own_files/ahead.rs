@@ -5,7 +5,10 @@ use std::{
     fs, io,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -44,6 +47,7 @@ pub struct CopiedAhead<'a> {
     whole: BTreeMap<PathBuf, (WholeFolder, PathBuf)>,
     copies: BTreeMap<PathBuf, (FileState, PathBuf)>,
     staging: StagedInTrash<'a>,
+    kept: Mutex<BTreeMap<PathBuf, PathBuf>>,
     materializer: &'a dyn PackageMaterializer,
 }
 
@@ -102,6 +106,7 @@ impl<'a> CopiedAhead<'a> {
             whole,
             copies,
             staging,
+            kept: Mutex::default(),
             materializer,
         }))
     }
@@ -116,6 +121,13 @@ impl<'a> CopiedAhead<'a> {
 
     pub fn leave_for_deletion(self) -> DeferredTrash {
         self.staging.leave_for_deletion()
+    }
+
+    pub fn kept_originals(&self) -> BTreeMap<PathBuf, PathBuf> {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(super) fn is_for(&self, own: &OwnFiles<'_>) -> bool {
@@ -183,11 +195,18 @@ impl<'a> CopiedAhead<'a> {
     }
 
     fn keeps_place(&self, folder: &WholeFolder, displaced: &Path) -> bool {
-        folder.is_unchanged_at(displaced)
-            || self
-                .materializer
-                .exchange_folders(displaced, &folder.path)
-                .is_err()
+        if folder.is_unchanged_at(displaced) {
+            return true;
+        }
+        let put_back = self.materializer.exchange_folders(displaced, &folder.path);
+        if put_back.is_err() {
+            let kept = self.staging.keep(displaced, &folder.path);
+            self.kept
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(folder.path.clone(), kept);
+        }
+        put_back.is_err()
     }
 }
 
@@ -195,6 +214,7 @@ struct StagedInTrash<'a> {
     store: &'a Store,
     name: OsString,
     path: PathBuf,
+    holds_an_original: AtomicBool,
     is_left: bool,
 }
 
@@ -205,22 +225,35 @@ impl<'a> StagedInTrash<'a> {
             store,
             name,
             path,
+            holds_an_original: AtomicBool::new(false),
             is_left: false,
         })
     }
 
+    fn keep(&self, displaced: &Path, from: &Path) -> PathBuf {
+        self.store.keep(displaced, from).unwrap_or_else(|_| {
+            self.holds_an_original.store(true, Ordering::Relaxed);
+            displaced.to_path_buf()
+        })
+    }
+
+    fn can_be_deleted(&self) -> bool {
+        !self.holds_an_original.load(Ordering::Relaxed)
+    }
+
     fn leave_for_deletion(mut self) -> DeferredTrash {
         self.is_left = true;
+        let entries = self.can_be_deleted().then(|| self.name.clone());
         DeferredTrash {
             store_root: self.store.root().to_path_buf(),
-            entries: vec![self.name.clone()],
+            entries: entries.into_iter().collect(),
         }
     }
 }
 
 impl Drop for StagedInTrash<'_> {
     fn drop(&mut self) {
-        if !self.is_left {
+        if !self.is_left && self.can_be_deleted() {
             let _ = self.store.remove_trash_entry(&self.name);
         }
     }

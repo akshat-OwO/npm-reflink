@@ -28,6 +28,12 @@ function attachOwnFiles(x) {
     if (!res && request.step !== 'renew') {
       interruptedTrees.add(prefix);
     }
+    for (const [folder, place] of Object.entries((res && res.kept) || {})) {
+      warnSharedFiles(
+        `${folder} changed while npm-reflink replaced its files, and the changed folder` +
+          ` couldn't be put back. It was moved to ${place}`,
+      );
+    }
     if (!res || !res.ok) {
       throw new Error((res && res.error) || 'the npm-reflink worker stopped');
     }
