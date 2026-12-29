@@ -50,12 +50,12 @@ export function inconclusive(run, { plain = false } = {}) {
   return null;
 }
 
-// Warnings whose order depends on timing. npm prints deprecations while it extracts packages
-// concurrently: npm 10 changed their order in one of eight identical warm installs. It checks engines
-// in the order concurrent reads added the workspaces: npm 10 and 12 printed 10 workspaces in 7 and 8
-// orders in 20 identical installs. Only the order of neighbouring warnings is ignored.
+// npm packs folders and extracts tarballs concurrently. In 12 identical npm 11 ci runs, the
+// gitignore-fallback warning came before the deprecation 11 times and after it once.
+// npm checks engines in the order concurrent reads added the workspaces. Keep each engine
+// warning intact and only sort neighbouring warnings in the same group.
 const UNORDERED = [
-  { line: /^npm warn deprecated(?: |$)/, first: /^/ },
+  { line: /^npm warn (?:deprecated(?: |$)|gitignore-fallback )/, first: /^/ },
   { line: /^npm warn EBADENGINE /, first: /^npm warn EBADENGINE Unsupported engine/ },
 ];
 
@@ -79,7 +79,7 @@ function sortUnordered(lines) {
 }
 
 /** npm's own output lines, without the hook's debug lines and what differs between any two runs. */
-export function normalizeOutput(text, workDir) {
+export function normalizeOutput(text, workDir, stream = 'stderr') {
   const lines = text
     .split('\n')
     .filter((line) => !line.startsWith(HOOK_PREFIX) && !line.startsWith(DEBUG_NOTICE))
@@ -92,7 +92,7 @@ export function normalizeOutput(text, workDir) {
         .replace(/_cacache\/tmp\/[\w.-]+/g, '_cacache/tmp/<tmp>')
         .replace(/ in \d+(?:\.\d+)?(?:ms|s|m|h)$/, ' in <time>'),
     );
-  return sortUnordered(lines);
+  return stream === 'stderr' ? sortUnordered(lines) : lines;
 }
 
 // The hook gave up and left the install to npm: before npm started, or after npm resolved the tree.
@@ -209,7 +209,7 @@ export function compareRuns(a, b, workDir) {
   const add = (kind, key, text) => found.set(`${kind}\0${key}`, { kind, text });
 
   if (a.exit !== b.exit) add('exit', '', `exit ${a.exit} -> ${b.exit}`);
-  const output = (run, stream) => normalizeOutput(run[stream], workDir);
+  const output = (run, stream) => normalizeOutput(run[stream], workDir, stream);
   const stderr = output(b, 'stderr');
   const warning = b.keptYarnLock ? stderr.indexOf(YARN_LOCK_WARNING) : -1;
   if (warning !== -1) stderr.splice(warning, 1);
