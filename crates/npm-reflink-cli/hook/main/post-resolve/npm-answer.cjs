@@ -119,7 +119,7 @@ function expectNpmAnswer(x, root) {
       opts: npmQuestions.opts,
       pacote: x.pacote,
       getFetcher: x.getFetcher,
-      canTellSource: x.clonesTracked && Boolean(x.tarballFallsBack),
+      canTellSource: x.ensureClonesTracked() && Boolean(x.tarballFallsBack),
     };
     return hasPreparedCopies(ctx, npmVersion, x.ensureClient(ctx.opts), commits);
   };

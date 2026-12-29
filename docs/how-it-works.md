@@ -328,7 +328,7 @@ On macOS, writing hundreds of cache files at exit [cost more than it saved](../.
 
 `npm-patches/module-search.cjs` reads each npm folder once and answers `Module._findPath` requests inside npm. Node handles other paths and child processes. The hook skips Windows, missing or patched functions and commands that can replace npm itself.
 
-The same conditions apply to `load-when-used.cjs`. It defers `sigstore` and Arborist's `query-selector-all.js` until needed. The patch requires exact known references in pacote's `lib/registry.js` and Arborist's `lib/node.js`.
+The same conditions apply to `load-when-used.cjs`. It defers `sigstore`, `tar`, `glob`, `socks-proxy-agent`, `http-proxy-agent`, `https-proxy-agent`, `npm-packlist`, `@npmcli/git`, `@npmcli/run-script` and Arborist's `query-selector-all.js` until needed. Each patch requires exact known references in its caller, and for `socks-proxy-agent` the exact protocol list in the target module.
 
 #### Editing the bundle
 
