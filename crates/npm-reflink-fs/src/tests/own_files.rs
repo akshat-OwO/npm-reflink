@@ -97,10 +97,6 @@ impl Project {
         entries
     }
 
-    pub(super) fn dir(&self) -> &Path {
-        self.dir.path()
-    }
-
     pub(super) fn record(&self) -> Option<Vec<u8>> {
         sys::own_files_record(&self.path("node_modules"))
     }

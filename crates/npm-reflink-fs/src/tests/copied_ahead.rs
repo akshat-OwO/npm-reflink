@@ -1,14 +1,22 @@
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
-    fs,
+    fs, io,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime},
 };
 
-use npm_reflink_core::{fast_path::CopiedAhead, store::Store, umask::Umask};
+use npm_reflink_core::{
+    fast_path::{CopiedAhead, OwnFiles, PackageMaterializer},
+    store::Store,
+    umask::Umask,
+};
 
-use super::own_files::{Project, meta};
+use super::{
+    own_files::{Project, meta},
+    own_files_stopped::WatchedCopies,
+};
 use crate::sys;
 
 const ROOT_ENTRIES: [&str; 5] = [
@@ -30,7 +38,7 @@ fn project_with_prepare(prepare: &str) -> (Project, Store) {
         &format!(r#"{{"name":"one","version":"1.0.0","scripts":{{"{prepare}":"true"}}}}"#),
     );
     project.write("plain-folder/file", "");
-    let store = Store::new(project.dir().join("package-store"));
+    let store = Store::new(project.cwd.with_file_name("package-store"));
     (project, store)
 }
 
@@ -39,10 +47,19 @@ fn copy_ahead<'a>(
     store: &'a Store,
     npm_ended: bool,
 ) -> Result<Option<CopiedAhead<'a>>, String> {
+    copy_ahead_with(&project.materializer, project, store, npm_ended)
+}
+
+fn copy_ahead_with<'a>(
+    materializer: &'a dyn PackageMaterializer,
+    project: &Project,
+    store: &'a Store,
+    npm_ended: bool,
+) -> Result<Option<CopiedAhead<'a>>, String> {
     CopiedAhead::copy(
         &project.cwd,
         store,
-        &project.materializer,
+        materializer,
         Umask::new(0o022),
         &AtomicBool::new(npm_ended),
     )
@@ -193,5 +210,73 @@ fn copies_npm_never_asks_for_leave_nothing_behind() {
             let file = project.path("node_modules/plain/index.js");
             assert_eq!(meta(&file).nlink(), 2, "{case}");
         }
+    }
+}
+
+#[test]
+fn an_exchange_that_fails_or_meets_a_change_keeps_every_file_and_shares_none() {
+    let added = "node_modules/whole/added.js";
+    let edited = "node_modules/whole/lib/index.js";
+    let folders = ["node_modules/whole", "node_modules/whole/lib"];
+    for case in [
+        "another mount",
+        "file added",
+        "file edited",
+        "folder closed",
+        "inner folder closed",
+    ] {
+        let (project, store) = project_with_prepare("prepare");
+        project.link("whole", 0o444, "node_modules/whole/index.js");
+        project.link("deeper", 0o644, edited);
+        let shared = project.store_file("deeper", 0o644);
+        let set_mode = |rel: &str, mode| {
+            fs::set_permissions(project.path(rel), fs::Permissions::from_mode(mode))
+        };
+        for folder in folders {
+            set_mode(folder, 0o755).unwrap();
+        }
+        let changes = AtomicBool::new(case != "another mount");
+        let moves = WatchedCopies::moving(&project, |from| {
+            if case == "another mount" && from.starts_with(store.root()) {
+                return Err(io::ErrorKind::CrossesDevices.into());
+            }
+            if changes.swap(false, Ordering::SeqCst) {
+                match case {
+                    "file added" => project.write(added, "added\n"),
+                    "folder closed" => set_mode(folders[0], 0o700)?,
+                    "inner folder closed" => set_mode(folders[1], 0o700)?,
+                    _ => fs::write(project.path(edited), "edited\n")?,
+                }
+            }
+            Ok(())
+        });
+        let ahead = copy_ahead_with(&moves, &project, &store, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ahead.len(), 2, "{case}");
+
+        OwnFiles::new(&project.cwd, BTreeSet::new(), &moves, Umask::new(0o022))
+            .give_copies_made_ahead(&ahead)
+            .unwrap();
+        drop(ahead);
+
+        for rel in ["node_modules/whole/index.js", edited] {
+            assert_eq!(meta(&project.path(rel)).nlink(), 1, "{case}: {rel}");
+        }
+        assert_eq!(project.path(added).exists(), case == "file added");
+        for (folder, closed) in folders
+            .into_iter()
+            .zip(["folder closed", "inner folder closed"])
+        {
+            let mode = if case == closed { 0o700 } else { 0o755 };
+            let now = meta(&project.path(folder)).mode() & 0o7777;
+            assert_eq!(now, mode, "{case}: {folder}");
+        }
+        assert_eq!(
+            fs::read(project.path(edited)).unwrap(),
+            fs::read(&shared).unwrap(),
+            "{case}"
+        );
+        assert_eq!(trash(&store), Vec::<OsString>::new(), "{case}");
     }
 }

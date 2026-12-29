@@ -133,22 +133,21 @@ impl Replacing<'_> {
             .and_then(|file| file.path.parent())
             .map(KeepsModified::of);
         for (index, file) in files.iter().enumerate() {
-            let (copy, copied) = match self.ahead.and_then(|ahead| ahead.copy_of(file)) {
-                Some(copy) => (copy.to_path_buf(), Ok(())),
-                None => {
-                    let copy = copy.with_extension(index.to_string());
-                    let copied = fault::step("shared-file-copied", || {
-                        copy_file(file, &copy, self.materializer, self.umask)
-                    });
-                    (copy, copied)
-                }
-            };
-            let copied = copied.and_then(|()| {
+            let replace_with = |copy: &Path| {
                 fault::step("shared-file-replaced", || {
                     self.materializer
-                        .replace_file(&copy, &file.path, replacement)
+                        .replace_file(copy, &file.path, replacement)
                 })
-            });
+            };
+            let copied_ahead = self.ahead.and_then(|ahead| ahead.copy_of(file));
+            if copied_ahead.is_some_and(|copy| replace_with(copy).is_ok()) {
+                continue;
+            }
+            let copy = copy.with_extension(index.to_string());
+            let copied = fault::step("shared-file-copied", || {
+                copy_file(file, &copy, self.materializer, self.umask)
+            })
+            .and_then(|()| replace_with(&copy));
             self.skipped.copied(&file.path, copied)?;
         }
         Ok(())

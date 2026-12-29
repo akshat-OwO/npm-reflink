@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use super::{
@@ -125,7 +126,7 @@ impl<'a> CopiedAhead<'a> {
     pub(super) fn copy_of(&self, file: &SharedFile) -> Option<&Path> {
         self.copies
             .get(&file.path)
-            .filter(|(state, _)| *state == file.state)
+            .filter(|(state, _)| state.is_of(&file.path))
             .map(|(_, copy)| copy.as_path())
     }
 
@@ -154,25 +155,38 @@ impl<'a> CopiedAhead<'a> {
             .iter()
             .map(|parent| KeepsModified::of(parent))
             .collect();
-        whole
+        let exchanged: Vec<_> = whole
             .into_iter()
-            .filter(|folder| !self.takes_place_of(folder))
-            .flat_map(|folder| folder.files)
+            .map(|folder| {
+                let copy = self.exchange_with_copy(&folder);
+                (folder, copy)
+            })
+            .collect();
+        exchanged
+            .into_par_iter()
+            .filter(|(folder, copy)| !copy.is_some_and(|copy| self.keeps_place(folder, copy)))
+            .flat_map_iter(|(folder, _)| folder.files)
             .collect()
     }
 
-    fn takes_place_of(&self, folder: &WholeFolder) -> bool {
-        let Some((_, copy)) = self
+    fn exchange_with_copy(&self, folder: &WholeFolder) -> Option<&Path> {
+        let (_, copy) = self
             .whole
             .get(&folder.path)
-            .filter(|(copied, _)| copied == folder)
-        else {
-            return false;
-        };
+            .filter(|(copied, _)| copied == folder)?;
         fault::step("shared-folder-exchanged", || {
             self.materializer.exchange_folders(copy, &folder.path)
         })
-        .is_ok()
+        .ok()
+        .map(|()| copy.as_path())
+    }
+
+    fn keeps_place(&self, folder: &WholeFolder, displaced: &Path) -> bool {
+        folder.is_unchanged_at(displaced)
+            || self
+                .materializer
+                .exchange_folders(displaced, &folder.path)
+                .is_err()
     }
 }
 
@@ -245,10 +259,7 @@ impl Copying<'_> {
         {
             return Ok(Copied::default());
         }
-        let place = |path: &Path| match path.strip_prefix(&folder.path) {
-            Ok(inside) if !inside.as_os_str().is_empty() => to.join(inside),
-            _ => to.to_path_buf(),
-        };
+        let place = |path: &Path| folder.place_in(to, path);
         for inside in &folder.parents_first {
             create_dir(&place(&inside.path))?;
         }

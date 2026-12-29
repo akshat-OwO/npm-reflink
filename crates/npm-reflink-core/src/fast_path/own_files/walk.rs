@@ -20,6 +20,10 @@ pub(super) struct FileState {
 }
 
 impl FileState {
+    pub(super) fn is_of(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| *self == Self::of(&meta))
+    }
+
     fn of(meta: &fs::Metadata) -> Self {
         Self {
             id: (meta.dev(), meta.ino()),
@@ -34,7 +38,17 @@ pub(super) struct Folder {
     pub(super) mode: u32,
     pub(super) modified: SystemTime,
     pub(super) entries: usize,
-    state: FileState,
+    pub(super) state: FileState,
+}
+
+impl Folder {
+    pub(super) fn was_only_moved_to(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            self.state.id == FileState::of(&meta).id
+                && meta.modified().ok() == Some(self.modified)
+                && meta.permissions().mode() & 0o7777 == self.mode
+        })
+    }
 }
 
 #[derive(PartialEq, Eq)]

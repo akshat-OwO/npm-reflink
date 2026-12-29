@@ -12,6 +12,28 @@ pub(super) struct WholeFolder {
     pub(super) files: Vec<SharedFile>,
 }
 
+impl WholeFolder {
+    pub(super) fn place_in(&self, folder: &Path, inside: &Path) -> PathBuf {
+        match inside.strip_prefix(&self.path) {
+            Ok(inside) if !inside.as_os_str().is_empty() => folder.join(inside),
+            _ => folder.to_path_buf(),
+        }
+    }
+
+    pub(super) fn is_unchanged_at(&self, folder: &Path) -> bool {
+        self.parents_first.iter().all(|inside| {
+            if inside.path == self.path {
+                inside.was_only_moved_to(folder)
+            } else {
+                inside.state.is_of(&self.place_in(folder, &inside.path))
+            }
+        }) && self
+            .files
+            .iter()
+            .all(|file| file.state.is_of(&self.place_in(folder, &file.path)))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Split {
     pub(super) whole: Vec<WholeFolder>,
