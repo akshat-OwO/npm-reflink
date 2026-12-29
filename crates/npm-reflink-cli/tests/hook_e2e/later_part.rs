@@ -216,6 +216,9 @@ fn the_later_hook_part_keeps_a_code_cache_that_may_be_lost() {
     install(&with_the_later_part);
     fs::set_permissions(folder, writable).unwrap();
 
+    for lost in code_caches(&hook, ".v8cache") {
+        fs::remove_file(lost).unwrap();
+    }
     install(&with_the_later_part);
     assert_eq!(code_caches(&hook, LATER_CACHE).len(), 1);
     assert!(first_part_final_caches(&hook).is_empty());

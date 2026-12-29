@@ -487,6 +487,20 @@ fn damaged_first_part_code_cache_is_replaced_by_partial_cache_on_fallback() {
         serde_json::from_str(&line["[npm-reflink] counters ".len()..]).unwrap();
     assert_eq!(parsed["hook_v8_cache_hit"], 1);
     assert_eq!(parsed["hook_v8_cache_miss"], 0);
+
+    fs::remove_file(&partial_path).unwrap();
+    fs::write(&final_path, "damaged").unwrap();
+    let repair_script = format!(
+        "require('node:fs').writeFileSync({}, 'repaired');\n",
+        serde_json::to_string(&final_path.to_string_lossy()).unwrap()
+    );
+    fs::write(&entry, repair_script).unwrap();
+    run(false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&final_path).unwrap(),
+        "repaired",
+        "fallback exit must not unlink a main cache repaired concurrently"
+    );
 }
 
 #[test]

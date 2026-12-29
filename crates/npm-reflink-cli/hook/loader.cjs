@@ -87,6 +87,7 @@ const HANDLED_COMMANDS = [
     const script = new vm.Script(`(${code}\n)`, { filename: file, cachedData, ...options });
     const isNew = cachedData === undefined || script.cachedDataRejected;
     const isFinal = !isNew && readFrom === caches[0];
+    const rejectedData = isNew && readFrom === caches[0] ? cachedData : null;
     const save = (cache) => {
       if (!cache || (!isNew && cache === readFrom)) {
         return false;
@@ -105,7 +106,15 @@ const HANDLED_COMMANDS = [
       }
     };
     const cachedBytes = cachedData ? cachedData.length : 0;
-    return { value: script.runInThisContext(), save, isNew, isFinal, readFrom, cachedBytes };
+    return {
+      value: script.runInThisContext(),
+      save,
+      isNew,
+      isFinal,
+      readFrom,
+      rejectedData,
+      cachedBytes,
+    };
   };
 
   const partialCache = cacheFile && cacheFile.replace(`${file}.`, `${file}.partial-`);
@@ -146,9 +155,11 @@ const HANDLED_COMMANDS = [
           }
         }
       } else if (main.npmReflinkServed === true) {
-        if (part.save(partialCache) && part.readFrom === cacheFile && part.isNew) {
+        if (part.save(partialCache) && part.rejectedData !== null) {
           try {
-            fs.unlinkSync(cacheFile);
+            if (fs.readFileSync(cacheFile).equals(part.rejectedData)) {
+              fs.unlinkSync(cacheFile);
+            }
           } catch {
           }
         }
