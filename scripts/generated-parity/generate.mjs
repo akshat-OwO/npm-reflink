@@ -503,7 +503,7 @@ export function generateCase(seed) {
         'package.json': { name: 'project', version, workspaces: ['packages/*'] },
         'packages/a/package.json': {
           name: 'ws-a', version,
-          bin: { './alpha': 'bin/alpha.js', alpha: 'bin/unused-alpha.js', beta: 'bin/unused-beta.js', './beta': 'bin/beta.js' },
+          bin: { './alpha': 'bin/alpha.js', alpha: 'bin/unused-alpha.js', beta: 'bin/unused-beta.js', 'beta/.': 'bin/beta.js' },
         },
         'packages/b/package.json': { name: 'ws-b', version, dependencies: { 'ws-a': '*', other: version } },
       },

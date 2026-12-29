@@ -158,29 +158,59 @@ pub(in crate::lockfile) fn normalize_manifest_bins(
     bin: &BinField<'_>,
     pkg_name: Option<&str>,
 ) -> BTreeMap<String, String> {
-    let BinField::Map(entries) = bin else {
-        return normalize_bin_field(bin, pkg_name);
-    };
+    match bin {
+        BinField::Single(target) => normalize_manifest_entries(
+            pkg_name
+                .into_iter()
+                .map(|name| (name, Some(target.as_ref()))),
+        ),
+        BinField::Array(items) => normalize_manifest_entries(items.iter().map(|item| {
+            let key = item
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            (key, Some(item.as_ref()))
+        })),
+        BinField::Map(entries) => normalize_manifest_entries(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_ref(), value.as_deref())),
+        ),
+        BinField::Other => BTreeMap::new(),
+    }
+}
+
+fn manifest_bin_path(path: &str) -> String {
+    posix_join_root(&path.replace(['\\', ':'], "/"))
+}
+
+fn normalize_manifest_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
+) -> BTreeMap<String, String> {
     if entries
-        .iter()
+        .clone()
         .all(|(key, _)| is_already_normalized_bin_key(key))
     {
-        return normalize_bin_field(bin, pkg_name);
+        return entries
+            .filter_map(|(key, value)| {
+                let target = manifest_bin_path(value?);
+                (!target.is_empty()).then(|| (key.to_owned(), target))
+            })
+            .collect();
     }
-    let mut pending: BTreeMap<_, _> = entries
-        .iter()
-        .map(|(key, value)| (key.as_ref(), value.as_deref()))
-        .collect();
+    let mut pending: BTreeMap<_, _> = entries.clone().collect();
     let mut bins = BTreeMap::new();
     for (key, _) in entries {
-        let Some(Some(value)) = pending.remove(key.as_ref()) else {
+        let Some(Some(value)) = pending.remove(key) else {
             continue;
         };
-        let base = normalize_bin_key(key);
-        let target = normalize_bin_target(value);
+        let path = manifest_bin_path(key);
+        let base = path.rsplit('/').next().unwrap_or_default();
+        let target = manifest_bin_path(value);
         if !base.is_empty() && !target.is_empty() {
-            pending.remove(base.as_str());
-            bins.insert(base, target);
+            pending.remove(base);
+            bins.insert(base.to_owned(), target);
         }
     }
     bins
