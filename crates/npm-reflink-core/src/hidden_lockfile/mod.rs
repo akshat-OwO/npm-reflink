@@ -18,7 +18,10 @@ pub(crate) use self::{
     format::format_hidden_lockfile_with_mode,
     noop_check::{HiddenEntries, NoopTree, SkipEntries, noop_tree_state},
     rewrite::keep_listed_skips,
-    stringify::{en_locale_cmp, stringify_nice, stringify_nice_nested, sw_entry_cmp, sw_key_cmp},
+    stringify::{
+        en_locale_cmp, js_array_index, stringify_nice, stringify_nice_nested, sw_entry_cmp,
+        sw_key_cmp,
+    },
 };
 pub use self::{
     format::{format_hidden_lockfile, hidden_lockfile_format, hidden_lockfile_needs_format},
@@ -26,6 +29,12 @@ pub use self::{
     rewrite::{HiddenLockfileRewrite, rewrite_hidden_lockfile_format},
 };
 use crate::eligibility::{Plan, normalizes_bin_on_materialize, rfind_nm_sep};
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct UnsavedRoot {
+    name: Option<String>,
+    version: Option<String>,
+}
 
 pub const HIDDEN_LOCKFILE_REL: &str = "node_modules/.package-lock.json";
 

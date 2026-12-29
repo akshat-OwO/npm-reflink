@@ -67,6 +67,10 @@ test('lifecycle checks reject empty controls and identify changes inside a scrip
     const diff = checkLifecycle(seed, plain, { trace: [{ ...trace[0], ...changed }] });
     assert.ok(diff?.text.includes(field), field);
   }
+  const npmRunner = { ...hooked, stderr: 'scripts: npm runs them (NPM_REFLINK_NATIVE_SCRIPTS=0)' };
+  assert.equal(checkLifecycle(seed, plain, npmRunner, { requireNpm: true }), undefined);
+  assert.match(checkLifecycle(seed, plain, hooked, { requireNpm: true }).text, /expected npm-backed/);
+  assert.match(checkLifecycle(seed, plain, { ...npmRunner, trace: [] }, { requireNpm: true }).text, /missing/);
   if (process.platform !== 'win32') {
     const native = { ...hooked, stderr: '[npm-reflink] hook npm load skipped: 1 of 1 scripts run natively\n' };
     assert.equal(checkLifecycle(seed, plain, native, { requireNative: true }), undefined);
@@ -80,4 +84,23 @@ test('lifecycle checks reject empty controls and identify changes inside a scrip
       assert.match(diff?.text ?? '', /expected native script runner/, label);
     }
   }
+});
+
+test('repeat installs compare duplicate root events and require both blocked warnings', () => {
+  for (const seed of ['scripts-linked-repeat', 'scripts-blocked-repeat']) {
+    const project = lifecycleCase(seed);
+    assert.ok(isLifecycleCase(project));
+    project.steps.at(-1).run.push('--script-shell=sh');
+    assert.equal(isLifecycleCase(project), false);
+  }
+  const trace = ['preinstall', 'install', 'postinstall', 'postinstall', 'prepare']
+    .map((phase) => ({ event: `project:${phase}`, env: {} }));
+  const plain = { exit: 0, trace, stdout: '', stderr: '' };
+  const fewer = { ...plain, trace: trace.filter((_, i) => i !== 3) };
+  assert.match(checkLifecycle('scripts-linked-repeat', plain, fewer).text, /event 4/);
+  const blocked = { ...plain, trace: [], stderr: 'install-scripts first@1.0.0' };
+  assert.throws(() => checkLifecycle('scripts-blocked-repeat', blocked, blocked), /incomplete plain npm/);
+  blocked.stderr += '\ninstall-scripts second@1.0.0';
+  assert.equal(checkLifecycle('scripts-blocked-repeat', blocked, blocked), undefined);
+  assert.equal(checkLifecycle('scripts-blocked-repeat', blocked, plain).kind, 'lifecycle');
 });

@@ -100,6 +100,7 @@ pub enum FastPathStatus {
     Fallback,
     Git,
     GitProbe,
+    FetchBundles,
     Prefetch,
     Interrupted,
 }
@@ -127,10 +128,6 @@ pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
             plan.deprecations.get(entry).cloned()
         })
         .collect()
-}
-
-fn default_color() -> bool {
-    true
 }
 
 fn default_progress() -> bool {
@@ -170,11 +167,15 @@ pub struct FastPathResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overridden_peers: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_warnings: Vec<crate::eligibility::ConfigWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub published_trees: Vec<PublishedTree>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_candidates: Vec<BuildCandidate>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_mutable: bool,
     pub ignore_scripts: bool,
     #[serde(default)]
     pub foreground_scripts: bool,
@@ -182,8 +183,8 @@ pub struct FastPathResult {
     pub quiet: bool,
     #[serde(default = "default_result_loglevel")]
     pub loglevel: String,
-    #[serde(default = "default_color")]
-    pub color: bool,
+    #[serde(default)]
+    pub color: crate::eligibility::Colors,
     #[serde(default = "default_progress")]
     pub progress: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -202,6 +203,10 @@ pub struct FastPathResult {
     pub git_probe: Vec<GitProbeRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_prepare: Vec<GitPrepareRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle_specs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bundle_sources: BTreeMap<String, PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefetch: Vec<PrefetchRequest>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -291,9 +296,11 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
+            overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
+            all_mutable: false,
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -309,6 +316,8 @@ impl FastPathResult {
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
+            bundle_specs: Vec::new(),
+            bundle_sources: BTreeMap::new(),
             prefetch: Vec::new(),
             early_staging: false,
             fetches_natively: false,
@@ -355,9 +364,11 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.clone(),
+            overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
+            all_mutable: false,
             ignore_scripts: plan.ignore_scripts,
             foreground_scripts: plan.foreground_scripts,
             silent: plan.loglevel == "silent",
@@ -373,6 +384,8 @@ impl FastPathResult {
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
+            bundle_specs: Vec::new(),
+            bundle_sources: BTreeMap::new(),
             prefetch: Vec::new(),
             early_staging: false,
             fetches_natively: false,
@@ -413,15 +426,17 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: FundingCount::default(),
             engine_warnings: Vec::new(),
+            overridden_peers: Vec::new(),
             config_warnings: Vec::new(),
             published_trees: Vec::new(),
             build_candidates: Vec::new(),
+            all_mutable: false,
             ignore_scripts: false,
             foreground_scripts: false,
             silent: false,
             quiet: false,
             loglevel: default_result_loglevel(),
-            color: true,
+            color: crate::eligibility::Colors::default(),
             progress: true,
             timing: false,
             progress_report: None,
@@ -431,6 +446,8 @@ impl FastPathResult {
             git_nodes: Vec::new(),
             git_probe: Vec::new(),
             git_prepare: Vec::new(),
+            bundle_specs: Vec::new(),
+            bundle_sources: BTreeMap::new(),
             prefetch: Vec::new(),
             early_staging: false,
             fetches_natively: false,

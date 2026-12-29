@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     bin_links::plan_bin_links,
-    eligibility::{Plan, PlannedNodeKind, node_modules_depth},
+    eligibility::{Plan, PlannedNodeKind},
     fast_path::{
         BUNDLED_MISMATCH_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         bundled::verify::verify_bundled_store_entries,
@@ -13,13 +13,14 @@ use crate::{
         result::FastPathError,
         scripts::{
             LifecycleEvent, NodeScriptInfo, ResolvedPlanScripts, ScriptPlanOutcome,
-            UnreviewedScript, decide_linked_workspace, make_unreviewed_entry,
+            UnreviewedScript, decide_linked_workspace, decide_workspace_script,
+            linked_events_for_install, make_unreviewed_entry, npm_runs_ignored_prepare,
             read_pkg_install_scripts,
             rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
-            script_package_for_node,
+            script_package_for_node, workspace_events_for_install,
         },
     },
-    hidden_lockfile::{en_locale_cmp, join_posix},
+    hidden_lockfile::join_posix,
     policy::{Decision, Policy, ScriptPackage, SkipReason},
     store::{Integrity, Store, StoreEntry},
 };
@@ -147,7 +148,7 @@ pub(crate) fn resolve_plan_scripts(
                 }
             }
             PlannedNodeKind::Bundled { bundler, .. } => {
-                if !plan.rebuild_bundle {
+                if !plan.rebuilds(node) {
                     continue;
                 }
                 let Some(bundler_entry) = entry_by_path.get(bundler.as_str()) else {
@@ -178,6 +179,9 @@ pub(crate) fn resolve_plan_scripts(
                     gyp.insert(node.path.clone());
                 }
                 let script_pkg = script_package_for_node(node, true);
+                if policy.is_unreviewed(&script_pkg) {
+                    unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
+                }
                 match policy.decide(&script_pkg) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
@@ -197,19 +201,13 @@ pub(crate) fn resolve_plan_scripts(
                 if plan.is_linked() {
                     continue;
                 }
-                let Some(ws_manifest) = manifests.workspaces.get(link_target) else {
-                    continue;
-                };
-                let events: Vec<(LifecycleEvent, String)> = ws_manifest
-                    .resolve_install_scripts(&cwd.join(link_target), true)
-                    .into_iter()
-                    .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-                    .collect();
+                let events =
+                    linked_events_for_install(cwd, link_target, manifests, policy, npm_major);
                 if events.is_empty() {
                     continue;
                 }
                 let script_pkg = script_package_for_node(node, true);
-                match policy.decide(&script_pkg) {
+                match decide_workspace_script(policy, npm_major, &script_pkg) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         link_runs.push(NodeScriptInfo {
@@ -255,11 +253,7 @@ pub(crate) fn resolve_plan_scripts(
     let (scripts, script_plan, slots) =
         assemble_rebuild_ordered_scripts(plan, &mut dep_runs, &mut link_runs, &planned_bins);
     let bin_phases = fresh_bin_phases(plan, &dep_runs, &link_runs, slots, &planned_bins);
-    unreviewed_scripts.sort_by(|a, b| {
-        node_modules_depth(&a.location)
-            .cmp(&node_modules_depth(&b.location))
-            .then_with(|| en_locale_cmp(&a.location, &b.location))
-    });
+    unreviewed_scripts.sort_by(|a, b| plan.compare_as_npm_lists(&a.location, &b.location));
 
     Ok(ScriptPlanOutcome::Ready(ResolvedPlanScripts {
         scripts,
@@ -286,16 +280,39 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
     dep_runs: &mut Vec<NodeScriptInfo<'a>>,
     link_runs: &mut Vec<NodeScriptInfo<'a>>,
 ) -> Option<String> {
+    if !policy.ignore_scripts() && npm_major < 12 {
+        let events: Vec<_> = manifests
+            .root
+            .resolve_install_scripts(cwd, false)
+            .into_iter()
+            .filter_map(|(event, command)| {
+                LifecycleEvent::from_event_name(event).map(|event| (event, command))
+            })
+            .collect();
+        if !events.is_empty() {
+            dep_runs.push(NodeScriptInfo {
+                location: String::new(),
+                node: None,
+                cwd_rel: String::new(),
+                is_workspace: true,
+                events,
+            });
+        }
+    }
     let mut events_by_ws: BTreeMap<&str, Vec<(LifecycleEvent, String)>> = BTreeMap::new();
     for ws_rel in linked.workspaces.keys() {
         let Some(ws_manifest) = manifests.workspaces.get(ws_rel) else {
             continue;
         };
-        let events: Vec<(LifecycleEvent, String)> = ws_manifest
-            .resolve_install_scripts(&cwd.join(ws_rel), true)
-            .into_iter()
-            .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-            .collect();
+        let events = workspace_events_for_install(
+            policy,
+            npm_major,
+            ws_manifest
+                .resolve_install_scripts(&cwd.join(ws_rel), true)
+                .into_iter()
+                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+                .collect(),
+        );
         if !events.is_empty() {
             events_by_ws.insert(ws_rel, events);
         }
@@ -309,7 +326,13 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
         let events: Vec<(LifecycleEvent, String)> = events_by_ws
             .get(ws_rel)?
             .iter()
-            .filter(|(event, _)| !store_link || *event != LifecycleEvent::Prepare)
+            .filter(|(event, _)| {
+                (!store_link || *event != LifecycleEvent::Prepare)
+                    && (!policy.ignore_scripts()
+                        || (!store_link
+                            && npm_runs_ignored_prepare(policy, npm_major)
+                            && *event == LifecycleEvent::Prepare))
+            })
             .cloned()
             .collect();
         if events.is_empty() {

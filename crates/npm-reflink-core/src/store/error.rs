@@ -2,6 +2,13 @@ use super::*;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("failed to invalidate saved builds in `{path}`: {source}")]
+    InvalidateBuilds {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("invalid integrity `{integrity}`: {reason}")]
     InvalidIntegrity {
         integrity: String,

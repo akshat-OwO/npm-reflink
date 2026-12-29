@@ -9,13 +9,14 @@ import path from 'node:path';
 import test from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { CaseRunner } from './compare-case.mjs';
-import { editManifest, generateCase } from './generate.mjs';
+import { editManifest, generateCase, SECTIONS } from './generate.mjs';
 import { appliesTo, hasStopped, KNOWN_CASES } from './known-cases.mjs';
 import { RULES } from './known-issues.mjs';
 import { known, WORK } from './known-run.mjs';
 import { describeCase } from './project.mjs';
-import { Registry, tarball } from './registry.mjs';
+import { Registry, routesOf, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
+import { resolverCase } from './resolver-cases.mjs';
 import { failsLike, shrink, signatureOf } from './shrink.mjs';
 import { renderSummary } from './summary.mjs';
 
@@ -55,6 +56,41 @@ test('generated projects have everything the generator promises', () => {
   assert.ok(colliding > 30, `only ${colliding} projects have packages that claim the same bin`);
 });
 
+test('projects for the resolver have what it models: many peers, aliases and bundles, but no overrides or workspaces of the project', () => {
+  const count = { updates: 0, narrowPeers: 0, optionalPeers: 0, wideCases: 0, aliases: 0, takenNames: 0, upperCase: 0, publishedWorkspaces: 0, bundlers: 0, tagsInRanges: 0 };
+  for (let i = 0; i < 200; i += 1) {
+    const testCase = resolverCase(`resolver:${i}`);
+    assert.doesNotMatch(JSON.stringify(testCase), /overrides|npm-shrinkwrap/i, testCase.seed);
+    assert.equal(testCase.files['package.json'].workspaces, undefined, testCase.seed);
+    assert.deepEqual(Object.keys(testCase.files), ['package.json'], testCase.seed);
+    assert.ok(testCase.steps[1].edits.some(({ remove }) => remove === 'package-lock.json'), testCase.seed);
+    count.updates += testCase.steps.filter(({ edits }) => edits.some(({ key }) => key)).length;
+    const manifests = Object.values(testCase.packages).flatMap((versions) => Object.values(versions));
+    const peers = manifests.flatMap((manifest) => Object.values(manifest.peerDependencies ?? {}));
+    count.bundlers += manifests.filter(({ $bundled }) => $bundled).length;
+    count.tagsInRanges += peers.filter((range) => range.endsWith('|| insiders')).length;
+    count.narrowPeers += peers.filter((range) => !['*', '>=0.3.0'].includes(range)).length;
+    count.optionalPeers += manifests.filter((manifest) => manifest.peerDependenciesMeta).length;
+    if (peers.length >= 10) count.wideCases += 1;
+    const aliases = manifests.flatMap((manifest) => SECTIONS.flatMap((section) =>
+      Object.entries(manifest[section] ?? {}).filter(([, range]) => range.startsWith('npm:'))));
+    count.aliases += aliases.length;
+    count.takenNames += aliases.filter(([alias]) => testCase.packages[alias]).length;
+    count.publishedWorkspaces += manifests.filter(({ workspaces }) => workspaces).length;
+    if (testCase.packages.JSONStream) count.upperCase += 1;
+  }
+  assert.ok(count.updates > 200, JSON.stringify(count));
+  assert.ok(count.narrowPeers > 500, JSON.stringify(count));
+  assert.ok(count.optionalPeers > 200, JSON.stringify(count));
+  assert.ok(count.wideCases > 60, JSON.stringify(count));
+  assert.ok(count.aliases > 400, JSON.stringify(count));
+  assert.ok(count.takenNames > 80, JSON.stringify(count));
+  assert.ok(count.upperCase > 15, JSON.stringify(count));
+  assert.ok(count.publishedWorkspaces > 300, JSON.stringify(count));
+  assert.ok(count.bundlers > 50, JSON.stringify(count));
+  assert.ok(count.tagsInRanges > 60, JSON.stringify(count));
+});
+
 test('an edit sets, deletes and creates, and drops a section it empties', () => {
   const manifest = { name: 'a', dependencies: { b: '1' } };
   const cases = [
@@ -66,6 +102,34 @@ test('an edit sets, deletes and creates, and drops a section it empties', () => 
   ];
   for (const [name, edit, expected] of cases) assert.deepEqual(editManifest(manifest, edit), expected, name);
   assert.deepEqual(manifest, { name: 'a', dependencies: { b: '1' } });
+});
+
+test('the shadowed bundle reveals which copy npm installed', () => {
+  const { packages } = generateCase('shadowed-bundle');
+  const contents = (name, version) => gunzipSync(tarball(packages, name, version)).toString('latin1');
+  const parent = contents('outer', '1.0.0');
+  for (const [name, version] of [['inner', '1.0.0'], ['leaf', '2.0.0']]) {
+    assert.ok(parent.includes(`module.exports = '${name}@${version} bundled';`));
+    assert.ok(contents(name, version).includes(`module.exports = '${name}@${version}';`));
+  }
+  assert.ok(parent.includes('"license": "MIT"'));
+  assert.ok(!contents('leaf', '2.0.0').includes('"license"'));
+  assert.ok(!parent.includes('$markBundled'));
+});
+
+test('missing-bin declares a bin target omitted from its registry tarball', () => {
+  const testCase = generateCase('missing-bin');
+  const { documents, tarballs } = routesOf(testCase.packages, 'https://registry.example');
+  const version = JSON.parse(documents.get('/a').full).versions['1.0.0'];
+  assert.deepEqual(version.bin, { tool: 'bin/tool.js' });
+  assert.equal(version.$omitBins, undefined);
+  const bytes = tarballs.get('/a/-/a-1.0.0.tgz');
+  assert.equal(version.dist.integrity, `sha512-${createHash('sha512').update(bytes).digest('base64')}`);
+  const tar = gunzipSync(bytes).toString('latin1');
+  assert.ok(tar.includes('package/package.json') && tar.includes('"tool": "bin/tool.js"'));
+  assert.ok(tar.includes('package/index.js') && !tar.includes('package/bin/tool.js') && !tar.includes('$omitBins'));
+  assert.match(describeCase(testCase), /tarball omits declared bin files/);
+  assert.doesNotMatch(describeCase(testCase), /\$omitBins/);
 });
 
 test('the registry serves what npm checks', async () => {
@@ -87,6 +151,10 @@ test('the registry serves what npm checks', async () => {
     const tar = gunzipSync(bytes).toString('latin1');
     assert.ok(tar.includes('package/node_modules/b/package.json') && !tar.includes('b/node_modules/b'));
     assert.equal((await get('missing')).status, 404);
+    registry.serve({ packages, unpublished: ['b'] });
+    assert.equal((await get('b')).status, 404);
+    assert.equal((await get('b/-/b-1.0.0.tgz')).status, 404);
+    assert.deepEqual(Buffer.from(await (await fetch(dist.tarball)).arrayBuffer()), bytes);
     registry.serve({ packages, publicTarballs: true });
     const mirrored = (await (await get('b')).json()).versions['1.0.0'].dist.tarball;
     assert.equal(mirrored, 'https://registry.npmjs.org/b/-/b-1.0.0.tgz');
@@ -271,8 +339,8 @@ test('a rule for a bundled package leaves the other packages alone', () => {
     stdout: `\nadded ${count} packages in 2s\n`,
     hidden: JSON.stringify({ packages: { 'node_modules/a': packages['node_modules/a'], 'node_modules/a/node_modules/c': { inBundle } } }),
   });
-  assert.deepEqual(known(added(4), added(3), resolved), [['bundled package counted as added'], 0, false]);
-  assert.deepEqual(known(added(4), added(3, true)), [['bundled package counted as added'], 0, true], 'from the lockfile');
+  assert.deepEqual(known(added(4), added(3), resolved), [[], 2, false]);
+  assert.deepEqual(known(added(4), added(3, true)), [[], 3, false], 'from the lockfile');
   assert.deepEqual(known(added(5), added(3), resolved)[0], [], 'more than it bundles');
   const marked = (at, resolvedTo, inBundle) => ({
     hidden: JSON.stringify({ packages: { 'node_modules/a': packages['node_modules/a'], [at]: { resolved: resolvedTo, inBundle } } }),
@@ -545,12 +613,11 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ stderr: tar }, {}, linked)[0], [], 'the install did not fail');
 });
 
-test('adds up the skipped and the bundled packages that npm counts', () => {
+test('a skipped package does not excuse a wrong bundle count', () => {
   const packages = { 'node_modules/a': { bundleDependencies: ['b'] }, 'node_modules/a/node_modules/c': {} };
   const adds = (added, hidden) => ({ packages, stdout: `\nadded ${added} packages in 2s\n`, hidden: JSON.stringify({ packages: hidden }) });
   const skipped = { 'node_modules/s': { ideallyInert: true } };
-  const rules = ['ideallyInert packages', 'bundled package counted as added'];
-  assert.deepEqual(known(adds(5, skipped), adds(3, {})), [rules, 0, true]);
+  assert.deepEqual(known(adds(5, skipped), adds(3, {})), [['ideallyInert packages'], 2, true]);
   assert.ok(known(adds(6, skipped), adds(3, {}))[1] > 0, 'one more than both');
 
   const linked = { status: 'done-after-resolve', testCase: { npmrc: { 'install-strategy': 'linked' } } };
@@ -720,4 +787,18 @@ test('a case reads as a project a person can rebuild', () => {
       '  1. set package.json dependencies > a to ^1.0.0, then delete node_modules, then npm install',
     ].join('\n'),
   );
+});
+
+test('repeat seeds change workspace bins or regenerate the lock with the same omit flag', () => {
+  const linked = generateCase('marked-repeat-10');
+  const [edit] = linked.steps[1].edits;
+  assert.ok(linked.files[edit.file].bin);
+  assert.deepEqual(edit.key, ['bin']);
+  assert.equal(edit.value, null);
+  for (const [suffix, omit] of [[16, '--omit=peer'], [63, '--omit=optional']]) {
+    const { steps } = generateCase(`marked-repeat-${suffix}`);
+    assert.deepEqual(steps[1].edits, [{ remove: 'package-lock.json' }]);
+    assert.deepEqual(steps[1].run, ['install', omit]);
+    assert.deepEqual(steps[2], { edits: [], run: steps[1].run });
+  }
 });

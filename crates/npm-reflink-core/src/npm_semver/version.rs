@@ -70,7 +70,11 @@ impl Version {
             && matches!(self.pre.as_slice(), [Identifier::Numeric(0)])
     }
 
-    pub(super) fn format(&self) -> String {
+    pub(crate) fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+
+    pub(crate) fn format(&self) -> String {
         let mut out = format!("{}.{}.{}", self.major, self.minor, self.patch);
         for (i, id) in self.pre.iter().enumerate() {
             out.push(if i == 0 { '-' } else { '.' });
@@ -86,7 +90,7 @@ impl Version {
         (self.major, self.minor, self.patch) == (other.major, other.minor, other.patch)
     }
 
-    pub(super) fn compare(&self, other: &Self) -> Ordering {
+    pub(crate) fn compare(&self, other: &Self) -> Ordering {
         let main =
             (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
         if main != Ordering::Equal {

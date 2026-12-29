@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::{
-    bundle_synthesis::{Synthesis, synthesize_omitted_bundles},
+    bundle_synthesis::{Synthesis, synthesize_omitted_bundles, without_bundle_marks},
     eligibility::{
         NpmConfig, Plan, PlannedNode, PlannedNodeKind, evaluate_lockfile_raw, node_modules_depth,
     },
@@ -19,6 +19,12 @@ use crate::{
 
 pub(super) mod verify;
 
+pub(crate) enum BundlePlan {
+    Ready,
+    Fetch(Vec<String>),
+    Fallback(String),
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "planning again needs the loaded project inputs and the resolved Store Entries"
@@ -31,9 +37,10 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     config: &NpmConfig,
     manifests: &ProjectManifests<'_>,
     argv: &[&str],
-) -> Result<Option<String>, FastPathError> {
+    cached: impl Fn(&str) -> Option<Integrity>,
+) -> Result<BundlePlan, FastPathError> {
     if plan.is_linked() {
-        return Ok(None);
+        return Ok(BundlePlan::Ready);
     }
     let listed: BTreeSet<&str> = plan
         .nodes
@@ -54,25 +61,26 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         }
     }
     if bundler_dirs.is_empty() {
-        return Ok(None);
+        return Ok(BundlePlan::Ready);
     }
-    let (synthesized, unpacked, missing) = match synthesize_omitted_bundles(
+    let (synthesized, uncounted, unpacked, missing) = match synthesize_omitted_bundles(
         plan,
         lockfile_raw,
         &bundler_dirs,
         manifests.root.overrides.is_some(),
-        opts.post_resolve(),
+        opts.post_resolve() || plan.is_resolved_here(),
     ) {
-        Synthesis::Unchanged => return Ok(None),
-        Synthesis::Fallback(reason) => return Ok(Some(reason)),
+        Synthesis::Unchanged => return Ok(BundlePlan::Ready),
+        Synthesis::Fallback(reason) => return Ok(BundlePlan::Fallback(reason)),
         Synthesis::Lockfile {
             raw,
+            uncounted,
             unpacked,
             missing_from_bundles,
-        } => (raw, unpacked, missing_from_bundles),
+        } => (raw, uncounted, unpacked, missing_from_bundles),
     };
     let skipped = plan.skipped_while_unpacking(config);
-    let replanned = match evaluate_lockfile_raw(
+    let mut replanned = match evaluate_lockfile_raw(
         &opts.cwd,
         "ci",
         argv,
@@ -84,15 +92,51 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         &opts.integrity_dirs(),
         skipped.as_ref(),
         &unpacked,
+        plan.resolved_here
+            .as_ref()
+            .map(|resolved| &resolved.extraneous),
     ) {
         Ok(replanned) => replanned,
         Err(reason) => {
-            return Ok(Some(format!(
+            return Ok(BundlePlan::Fallback(format!(
                 "{BUNDLED_MISMATCH_REASON}: lockfile with the omitted bundled packages is \
                  ineligible: {reason}"
             )));
         }
     };
+    if !uncounted.is_empty() {
+        let mut needed = BTreeSet::new();
+        for node in &mut replanned.nodes {
+            let Some(spec) = uncounted.get(&node.path) else {
+                continue;
+            };
+            let Some(integrity) = opts
+                .resolved_lockfile
+                .as_ref()
+                .and_then(|r| r.bundle_integrities.get(spec))
+                .map(|sri| Integrity::parse(sri))
+                .transpose()?
+                .or_else(|| plan.is_resolved_here().then(|| cached(spec)).flatten())
+            else {
+                needed.insert(spec.clone());
+                continue;
+            };
+            if let PlannedNodeKind::Bundled { bundler } = &node.kind
+                && let Some(source) = bundler_dirs.get(bundler.as_str())
+            {
+                plan.unpack_skips
+                    .bundle_sources
+                    .insert(bundler.clone(), source.to_path_buf());
+            }
+            node.in_bundle = false;
+            plan.unpack_skips
+                .registry_copies
+                .insert(node.path.clone(), integrity);
+        }
+        if !needed.is_empty() {
+            return Ok(BundlePlan::Fetch(needed.into_iter().collect()));
+        }
+    }
     let index: BTreeMap<String, usize> = plan
         .nodes
         .iter()
@@ -101,6 +145,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         .collect();
     let mut bundled: Vec<PlannedNode> = Vec::new();
     plan.recomputed.add_bundled(replanned.recomputed);
+    plan.funding = replanned.funding;
     for node in replanned.nodes {
         if let Some(existing) = index
             .get(&node.path)
@@ -136,8 +181,23 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             .cmp(&node_modules_depth(&b.path))
             .then_with(|| a.path.cmp(&b.path))
     });
-    *lockfile_raw = synthesized;
-    Ok(None)
+    let marked_as_npm_does = if uncounted.is_empty() {
+        Some(synthesized)
+    } else {
+        without_bundle_marks(&synthesized, &uncounted)
+    };
+    let Some(to_save) = marked_as_npm_does else {
+        return Ok(BundlePlan::Fallback(format!(
+            "{BUNDLED_MISMATCH_REASON}: the lockfile can't be marked as npm does"
+        )));
+    };
+    if let Err(why) = plan.save_with_bundles(&to_save, &manifests.root_format) {
+        return Ok(BundlePlan::Fallback(format!(
+            "{BUNDLED_MISMATCH_REASON}: {why}"
+        )));
+    }
+    *lockfile_raw = to_save;
+    Ok(BundlePlan::Ready)
 }
 
 pub(crate) struct DiskBundledPkg {

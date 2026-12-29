@@ -1,14 +1,17 @@
-# Rust Engineering Standards
+# Rust engineering standards
 
-Adapted from production Rust CLI architecture patterns (including `vercel/turborepo`) for `npm-reflink`.
+For documentation changes, run [the prose checker](writing.md). For Rust and hook code, follow the [repository rules](#module-layout-and-the-repo-linter) below.
 
 ## Workspace & Crate Structure
 
-- **Single source of truth for versions and lints:** Declare shared crates in `[workspace.dependencies]` and shared lints in `[workspace.lints]` in the root `Cargo.toml`; inherit both (`workspace = true`) in member crates.
-- **Keep core logic in library crates:** Separate lockfile parsing, store management, and filesystem materialization into pure library crates that unit-test without spawning the CLI or `node`. Keep binary / N-API entrypoints thin.
-- **Pure-Rust TLS:** Default to `rustls` (never `native-tls` / OpenSSL) for any HTTP client so cross-compilation and static builds stay portable.
-- **Release profile:** Use `lto = "thin"`, `codegen-units = 1`, and `strip = true` for fast execution with small binary size.
-- **E2E build profile (`[profile.e2e]`):** Inherits `release` with `lto = false`, `codegen-units = 16`, `debug = 0`, and `strip = false` (`target/e2e/npm-reflink`). Use `--profile e2e` for fast local functional and parity checks without paying thin-LTO link time or bloating per-worktree `target/`; keep `--release` for benchmarks and release-parity timing evidence.
+- Declare shared versions and lints in the root `Cargo.toml`. Member crates inherit them with `workspace = true`.
+- Keep lockfile parsing, store operations and filesystem code in libraries that tests can call without spawning Node or the CLI. Keep entry points small.
+- Use `rustls` for portable HTTP clients. Avoid native TLS and OpenSSL.
+
+| Build | Settings | Use |
+| --- | --- | --- |
+| `--release` | Thin LTO, one codegen unit, stripped binary | Benchmarks and release parity |
+| `--profile e2e` | Inherits release, disables LTO, uses 16 codegen units, no debug info or stripping | Functional checks with `target/e2e/npm-reflink` |
 
 ## Lint & Formatting Baseline
 
@@ -77,9 +80,11 @@ The linter prints `path:line: [L3 no-comments] message`, sorted by path and line
 ## Filesystem, Concurrency & Safety
 
 - **Atomic store publication:** Always unpack or assemble into a sibling temporary directory (`.tmp-<hash>-<pid>`) on the same filesystem, then rename into the final content-addressed path. Handle `AlreadyExists` races gracefully when parallel worktrees populate the same package concurrently.
-- **Keep managed directories writable through `rename(2)`:** macOS <= 15 (Sequoia and earlier) and classic BSD kernels check `VWRITE` on a moved directory during `rename(2)` even when source and destination share the same parent directory, failing with `EACCES` on `0o555` directories (while Linux and macOS 27 relax the check). Always keep `npm-reflink`-managed directories owner-writable (`0o700`/`0o755`) across any `rename(2)` — seal read-only Store Entries to `0o555` only *after* publication, and restore owner write permission (`0o700`) before `gc` retirement renames (restoring the published root mode, `0o555` or `0o755`, if put back). Route all managed directory renames through `npm_reflink_core::fs_ops::rename_managed` (or call `assert_dir_writable_for_rename` before platform-specific rename syscalls) so Unix debug builds catch violations immediately. Do not assert on pre-existing user-owned directories (e.g. a user's `node_modules`).
+- **Keep directories writable through `rename(2)`.** macOS through 15 and classic BSD kernels check `VWRITE` even within one parent. A `0o555` directory can fail with `EACCES`. Linux and macOS 27 relax that check.
+
+  Always keep `npm-reflink`-managed directories owner-writable (`0o700`/`0o755`) across any `rename(2)` — seal read-only Store Entries to `0o555` only *after* publication, and restore owner write permission (`0o700`) before `gc` retirement renames (restoring the published root mode, `0o555` or `0o755`, if put back). Route all managed directory renames through `npm_reflink_core::fs_ops::rename_managed` (or call `assert_dir_writable_for_rename` before platform-specific rename syscalls) so Unix debug builds catch violations immediately. Do not assert on pre-existing user-owned directories (e.g. a user's `node_modules`).
 - **Platform abstraction for CoW / linking:** Route all materialization through a small cross-platform backend trait:
-  - macOS APFS: directory `clonefile(src, dst, 0)` (depth-ordered so parent packages clone before nested `node_modules`). APFS stores publish writable Store Entries in `v2/writable-entries` (npm's modes under umask `0o022`, ADR 0004) so clones through `Materializer::materialize_entry` under that umask skip the `chmod` walk; `v2/entries` stays read-only, raw-path `Materializer::materialize` always walks, writable entries are never hardlinked into `node_modules`, and Ingestion keeps every safety check Materialization relies on (symlink containment, special-file rejection).
+  - On APFS, use `clonefile(src, dst, 0)` in depth order so parents precede nested packages. Under umask `0o022`, `Materializer::materialize_entry` can skip the permission walk for writable entries. Raw-path `Materializer::materialize` always walks. Never hardlink writable entries. Ingestion must reject escaping symlinks and special files. See [ADR 0004](../adr/0004-writable-store-entries-on-cow-stores.md) and [the current paths](../adr/0007-store-entries-keep-tarball-bin-modes.md).
   - Linux Btrfs/XFS: per-file `FICLONE`
   - Windows ReFS / Dev Drive: `FSCTL_DUPLICATE_EXTENTS`
   - Fallback (ext4 / NTFS): per-file hardlink for read-only packages, real copy for packages whose install scripts run in this install, so scripts never mutate shared store files

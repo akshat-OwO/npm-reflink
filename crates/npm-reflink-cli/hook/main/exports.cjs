@@ -1,5 +1,6 @@
 module.exports = {
   parseNpmCommand,
+  npmParsesUninstall,
   encodeConfigValue,
   encodeConfigLayer,
   subtreeDigest,
@@ -33,6 +34,8 @@ module.exports = {
 };
 for (const name of [
   'detachSharedFiles',
+  'detachScriptTargets',
+  'attachOwnFiles',
   'registryExemption',
   'linkedStoreIntegrities',
   'createStoreProbe',

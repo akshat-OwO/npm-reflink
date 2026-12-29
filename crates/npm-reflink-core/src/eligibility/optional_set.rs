@@ -99,7 +99,7 @@ pub(super) fn optional_set<'t>(
     let mut expand: VecDeque<&'t str> = boundary.iter().copied().collect();
     while let Some(from) = expand.pop_front() {
         for &(to, is_optional) in edges_out.get(from).into_iter().flatten() {
-            if counts(from, to, is_optional) && set.insert(to) {
+            if !workspace_paths.contains(to) && counts(from, to, is_optional) && set.insert(to) {
                 expand.push_back(to);
             }
         }

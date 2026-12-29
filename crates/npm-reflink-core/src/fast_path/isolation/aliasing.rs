@@ -51,7 +51,7 @@ fn find_aliased_store_entry_in(dir: &Path, rel: &Path, candidates: &[&Path]) -> 
 
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name();
-        if name == "node_modules" {
+        if rel.as_os_str().is_empty() && name == "node_modules" {
             continue;
         }
         let path = entry.path();
@@ -206,19 +206,24 @@ fn file_needs_isolation(
 }
 
 pub(crate) fn dir_has_shared_inode(dir: &Path) -> bool {
+    dir_has_shared_inode_in(dir, true)
+}
+
+fn dir_has_shared_inode_in(dir: &Path, at_root: bool) -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     entries.flatten().any(|entry| {
-        if entry.file_name() == "node_modules" {
+        if at_root && entry.file_name() == "node_modules" {
             return false;
         }
         let path = entry.path();
         fs::symlink_metadata(&path).is_ok_and(|meta| {
             let ft = meta.file_type();
-            (ft.is_file() && meta.nlink() > 1) || (ft.is_dir() && dir_has_shared_inode(&path))
+            (ft.is_file() && meta.nlink() > 1)
+                || (ft.is_dir() && dir_has_shared_inode_in(&path, false))
         })
     })
 }
@@ -229,12 +234,28 @@ pub(crate) fn dir_needs_isolation(
     has_marker: bool,
     owner_writable_under_umask: bool,
 ) -> bool {
+    dir_needs_isolation_in(
+        dir,
+        store_dirs,
+        has_marker,
+        owner_writable_under_umask,
+        true,
+    )
+}
+
+fn dir_needs_isolation_in(
+    dir: &Path,
+    store_dirs: &[PathBuf],
+    has_marker: bool,
+    owner_writable_under_umask: bool,
+    at_root: bool,
+) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name == "node_modules" {
+        if at_root && name == "node_modules" {
             continue;
         }
         let path = entry.path();
@@ -248,12 +269,26 @@ pub(crate) fn dir_needs_isolation(
                 return true;
             }
         } else if ft.is_dir()
-            && dir_needs_isolation(&path, &child_store, has_marker, owner_writable_under_umask)
+            && dir_needs_isolation_in(
+                &path,
+                &child_store,
+                has_marker,
+                owner_writable_under_umask,
+                false,
+            )
         {
             return true;
         }
     }
     false
+}
+
+#[derive(Clone, Copy)]
+struct IsolationContext<'a> {
+    materializer: &'a dyn PackageMaterializer,
+    contents_umask: Umask,
+    has_marker: bool,
+    owner_writable_under_umask: bool,
 }
 
 pub(crate) fn isolate_hardlinked_files_in_dir(
@@ -263,10 +298,25 @@ pub(crate) fn isolate_hardlinked_files_in_dir(
     contents_umask: Umask,
     has_marker: bool,
     owner_writable_under_umask: bool,
-) -> Result<(), FastPathError> {
+) -> Result<usize, FastPathError> {
+    let ctx = IsolationContext {
+        materializer,
+        contents_umask,
+        has_marker,
+        owner_writable_under_umask,
+    };
+    isolate_hardlinked_files_in_dir_at(dir, store_dirs, ctx, true)
+}
+
+fn isolate_hardlinked_files_in_dir_at(
+    dir: &Path,
+    store_dirs: &[PathBuf],
+    ctx: IsolationContext<'_>,
+    at_root: bool,
+) -> Result<usize, FastPathError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(source) => {
             return Err(FastPathError::Io {
                 operation: "read_dir",
@@ -275,6 +325,7 @@ pub(crate) fn isolate_hardlinked_files_in_dir(
             });
         }
     };
+    let mut isolated = 0usize;
     for entry_res in entries {
         let entry = entry_res.map_err(|source| FastPathError::Io {
             operation: "read_dir",
@@ -282,7 +333,7 @@ pub(crate) fn isolate_hardlinked_files_in_dir(
             source,
         })?;
         let name = entry.file_name();
-        if name == "node_modules" {
+        if at_root && name == "node_modules" {
             continue;
         }
         let path = entry.path();
@@ -300,25 +351,24 @@ pub(crate) fn isolate_hardlinked_files_in_dir(
         let child_store: Vec<PathBuf> = store_dirs.iter().map(|s| s.join(&name)).collect();
         let ft = meta.file_type();
         if ft.is_file() {
-            if file_needs_isolation(&meta, &child_store, has_marker, owner_writable_under_umask) {
-                materializer
-                    .isolate_hardlinked_file(&path, contents_umask)
+            if file_needs_isolation(
+                &meta,
+                &child_store,
+                ctx.has_marker,
+                ctx.owner_writable_under_umask,
+            ) {
+                ctx.materializer
+                    .isolate_hardlinked_file(&path, ctx.contents_umask)
                     .map_err(|source| FastPathError::Io {
                         operation: "isolate_hardlinked_file",
                         path,
                         source,
                     })?;
+                isolated += 1;
             }
         } else if ft.is_dir() {
-            isolate_hardlinked_files_in_dir(
-                &path,
-                &child_store,
-                materializer,
-                contents_umask,
-                has_marker,
-                owner_writable_under_umask,
-            )?;
+            isolated += isolate_hardlinked_files_in_dir_at(&path, &child_store, ctx, false)?;
         }
     }
-    Ok(())
+    Ok(isolated)
 }

@@ -113,11 +113,7 @@ pub(super) fn validate_registry_resolved<'e>(
             });
         }
 
-        let allow_remote_mode = if effective.npm_major.is_some_and(|major| major < 12) {
-            effective.allow_remote.unwrap_or(AllowSourceMode::All)
-        } else {
-            effective.allow_remote.unwrap_or(AllowSourceMode::None)
-        };
+        let allow_remote_mode = effective.allow_remote_mode();
         let is_root = edges_in.is_some_and(|edges| {
             edges
                 .iter()

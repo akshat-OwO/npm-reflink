@@ -39,6 +39,10 @@ mod root_scripts;
 mod script_policy;
 
 #[cfg(test)]
+#[cfg(unix)]
+mod cross_package_writes;
+
+#[cfg(test)]
 mod dependency_scripts;
 
 #[cfg(test)]

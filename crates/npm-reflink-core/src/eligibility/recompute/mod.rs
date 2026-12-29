@@ -29,8 +29,10 @@ pub(crate) struct RecomputedFields {
     pub(crate) gyp: BTreeSet<String>,
     pub(crate) undepended: BTreeSet<String>,
     pub(crate) root_name: Option<String>,
+    pub(crate) unsaved_root: Option<Arc<crate::hidden_lockfile::UnsavedRoot>>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) forgets_skipped: bool,
+    pub(crate) skipped_registry_bundle: bool,
     pub(crate) installed_tree_changes_flags: bool,
     pub(crate) repeats_installed: bool,
     pub(crate) changes_installed_bundles: bool,
@@ -195,6 +197,11 @@ impl RecomputedFields {
         npm_records_libc: &dyn Fn() -> bool,
     ) {
         for (loc, entry) in packages {
+            if entry.dev_optional && (entry.dev || entry.optional) {
+                self.flags
+                    .entry(loc.to_string())
+                    .or_insert_with(|| DepFlags::of_entry(entry).written());
+            }
             if needs_normalizing(entry, npm_records_libc) && is_inside_node_modules(loc) {
                 self.normalized.insert(loc.to_string());
             }

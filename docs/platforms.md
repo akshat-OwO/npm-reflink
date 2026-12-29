@@ -1,5 +1,7 @@
 # Platforms and limitations
 
+Run `npm-reflink doctor` to check this machine. For a specific project, [check why npm takes over](#when-the-fast-path-falls-back-to-npm). If your tools edit dependencies, read about [private files](#materialization-by-filesystem) first.
+
 ## Supported platforms
 
 | OS | Architectures | Release binary |
@@ -12,17 +14,16 @@ Windows and other operating systems are not supported. The npm package and the i
 
 ## npm and Node.js versions
 
-| Tool | Versions |
+| Tool | Supported versions |
 | --- | --- |
-| npm | 10 (10.8.0 or later), 11, and 12. CI runs the end-to-end tests on npm 10, npm 11, and the latest npm. On any other version, older or newer, npm-reflink leaves npm unchanged. |
-| Node.js | 18 or later for the `npm-reflink` npm package. The hook runs on the Node that runs npm. |
+| npm | 10 (10.8.0 or later), 11, and 12. |
+| Node.js | 18 or later for the npm package. The hook uses npm's Node runtime. |
 
-A new npm major can change the tree, the lockfile or which scripts run, so npm-reflink waits until it is tested with that major. New minor and patch versions of a supported major work as before. npm 10 releases before 10.8.0 lack files npm-reflink needs to run install scripts, so npm runs unchanged there too.
+CI tests npm 10, 11 and the latest release. Older npm 10 releases lack lifecycle code the hook needs. New major versions can change the tree, lockfiles or scripts. The hook leaves unsupported versions alone until tested.
 
-- `npm-reflink doctor` warns when your npm is untested or too old. `NPM_REFLINK_DEBUG=1` prints the reason on each install.
-- If your npm is too old, update it, for example with `npm install -g npm@10`.
-- If your npm is newer than the supported ones, a newer npm-reflink may support it. Update npm-reflink, then run `npm-reflink enable`: the old hook leaves npm unchanged, so an install can't replace it with the new one.
-- To try npm-reflink on an unsupported npm anyway, such as a prerelease of a new major, set `NPM_REFLINK_UNTESTED_NPM=1`. The install may then differ from npm's.
+- Run `npm-reflink doctor` or set `NPM_REFLINK_DEBUG=1` to see the reason.
+- For old npm, upgrade with `npm install -g npm@10`. For a newer major, update npm-reflink and run `npm-reflink enable` to replace the inactive hook.
+- To test a prerelease, set `NPM_REFLINK_UNTESTED_NPM=1`. Results may differ from npm.
 
 ## Materialization by filesystem
 
@@ -36,78 +37,122 @@ The store and the project must be on the same filesystem for clones and hardlink
 | Linux, ext4, tmpfs, and others without `FICLONE` | Hardlink | Copy |
 | Store and project on different filesystems | Copy | Copy |
 
-A package needs private files when any of these is true:
+### When packages need private files
 
-- Its install scripts run in this install. With `--ignore-scripts`, or when the Script Policy skips them, the package is hardlinked like any other.
-- The install runs root or workspace lifecycle scripts, such as `patch-package`. When npm 10 does the install, it runs the `prepare` script of a workspace or a linked `file:` folder even with `--ignore-scripts`, and that counts too.
-- On Linux, your umask hides files from group or others.
-- `NPM_REFLINK_HARDLINKS=0` is set.
+- A dependency and its direct dependencies get private files when its install scripts actually run (after Build Cache hits), including during `npm rebuild`. Blocked, skipped or Build Cache-restored scripts leave them eligible for hardlinks.
+- When running with `CAP_DAC_OVERRIDE` (such as `root` on Linux), any uncached dependency script isolates the whole tree so writes cannot modify shared Store Entries.
+- Lifecycle scripts of the root project, workspaces or linked `file:` folders can edit any dependency, so the whole tree needs private files (including a `file:` folder's own `node_modules`). This includes workspace and `file:` folder scripts that `npm uninstall` runs after an install with `--ignore-scripts`. If the worker fails to start or stops before confirming the files are private, npm-reflink aborts before running those scripts. npm 10 also runs linked folders' `prepare` with `--ignore-scripts`.
+- On Linux, a restrictive umask can require private files.
+- Set `NPM_REFLINK_HARDLINKS=0` to request private files throughout.
 
-The first `npm install` after you set `NPM_REFLINK_HARDLINKS=0` gives every file of an existing `node_modules` its own copy, also in packages the install doesn't change. That includes files hardlinked to somewhere other than the Package Store, such as pnpm's store. Their contents stay as they are, and your edits too. It prints this warning first, unless `--silent` or `--loglevel=error` hides npm's warnings:
+### Switching off hardlinks
+
+The first `npm install` copies shared files even in unchanged packages. This includes links to other stores such as pnpm's. Local edits survive. Unless `--silent` or `--loglevel=error` hides warnings, you'll see this message:
 
 ```text
 npm warn npm-reflink NPM_REFLINK_HARDLINKS=0: this node_modules shares files with other folders, such as the npm-reflink store. Giving every file its own copy; this happens once.
 ```
 
-That install can take longer than plain npm, and on a filesystem without clones the copies need as much disk space as the files. If a file can't be copied, for example because the disk is full, a second warning says why and that files may still be shared. npm then installs as usual, and the next install tries again.
+Allow extra time and, without clone support, enough space for full copies. If copying fails, a second warning explains why some files may still be shared. The next install retries. A clean `npm ci` avoids the conversion.
 
-Before the project's own or a workspace's lifecycle scripts run, every file of an existing `node_modules` that is still shared gets its own copy too, without a message. `npm run` doesn't do this, so a script you start by hand can still meet read-only hardlinked files.
-
-Before npm runs a dependency's lifecycle scripts later, during `npm install`, `npm ci` or `npm rebuild`, the hook gives that package private files if it still holds hardlinks into the Package Store.
-
-`npm-reflink doctor` reports whether the current directory and the store support clones.
+Before lifecycle scripts, the hook makes shared files private silently. For uncached dependency scripts during `npm install`, `npm ci` or `npm rebuild`, ordinary users isolate each script's package and its direct dependencies, while `root` (`CAP_DAC_OVERRIDE`) isolates the whole tree. Transitive dependencies and undeclared siblings stay hardlinked for ordinary users unless `NPM_REFLINK_HARDLINKS=0` is set. **Manual `npm run` commands skip this step.**
 
 ## Limitations
 
 ### When the Fast-Path falls back to npm
 
-These send an install to npm's normal path, with the Extract Hook, before `node_modules` changes. The install still works and still reuses the Package Store, but npm does the work.
+Run `npm-reflink plan --all-reasons -- ci` to [diagnose your project](usage.md#find-out-why-an-install-falls-back). npm can still reuse stored packages through the Extract Hook. Sometimes npm only needs to resolve versions before the Fast-Path can finish.
 
-`npm-reflink plan --all-reasons -- ci` lists every reason for your project ([Find out why an install falls back](usage.md#find-out-why-an-install-falls-back)).
+#### Commands and flags
+
+`npm update` and named requests such as `npm install lodash` use npm. For `ci` and `install`, flags outside the following groups also send the command to npm.
+
+| Supported forms | Flags |
+| --- | --- |
+| Both positive and `--no-` forms | `--ignore-scripts`, `--foreground-scripts`, `--legacy-peer-deps`, `--production`, `--offline`, `--prefer-offline`, `--fund`, `--rebuild-bundle` |
+| Negative form only | `--no-audit`, `--no-progress`, `--no-save` |
+| Other options | `--omit`, `--include`, `--loglevel`, `--install-strategy`, `-s`, `--silent`, `-q`, `--quiet` and Script Policy flags such as `--allow-scripts` |
+
+#### Configuration
+
+Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
+
+- The layout is `nested` or `shallow`. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages and dependencies from outside a bundle into it.
+- Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
+- You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
+- You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
+- Legacy peer handling would change the tree, or npm's umask clears execute bits.
+
+#### Lockfiles
+
+A missing, v1 or stale lockfile can require resolution. The [In-Process Resolver](how-it-works.md#in-process-resolver) handles some projects. Missing or incompatible dependencies and changed or unknown [bundled sources](install-details.md#checking-the-source-of-a-bundled-dependency) can require Arborist first.
+
+- **Format changes.** npm handles v3 to v2 conversion and v2 files missing legacy `dependencies`. Commit the corrected file to avoid repeating the work in fresh checkouts. `lockfile-version=1` always sends saving installs to npm. These rewrites don't affect `npm ci` or `--no-save`.
+- **Invalid settings.** A value such as `lockfile-version=4` sends every command to npm for its warning or error, even if another setting overrides it.
+- **Extraneous entries.** npm handles conflicting prune flags except retained bundles. It also handles `ci` with extraneous entries on unknown npm versions, and pruning that requires manifest refreshes or can't save the file.
+
+#### Packages and scripts
 
 | Area | Falls back when |
 | --- | --- |
-| Command | The command is `npm update`. Package names are on the command line, as in `npm install lodash`. |
-| Flags | A flag is outside the supported set. Supported: `--ignore-scripts`, `--foreground-scripts`, `--legacy-peer-deps`, `--production`, `--offline`, `--prefer-offline`, `--fund`, and `--rebuild-bundle`, each with its `--no-` form. `--no-audit`, `--no-progress`, and `--no-save` are supported, but `--audit`, `--progress`, and `--save` fall back. Also supported: `--omit`, `--include`, `--loglevel`, `--install-strategy`, `-s`, `--silent`, `-q`, `--quiet`, and the Script Policy flags, such as `--allow-scripts`. |
-| npm config, from `.npmrc`, `npm_config_*`, or a flag | `install-strategy` is `nested` or `shallow`, or `linked` on an npm without the modern isolated layout (npm 10 and older npm 11) or combined with `legacy-peer-deps=true`, root `bundleDependencies`, `bundleDependencies: true` in a package, or patched packages. It also falls back when a package outside a bundle depends on a bundled package. `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict`, or `json` is `true`. `audit=true` is set in an `.npmrc` file or as `npm_config_audit`. npm's default doesn't count, and npm's order decides: `--no-audit`, or `audit=false` in the project over `audit=true` for the user, stays on the Fast-Path. A `workspace` filter (`-w`), `workspaces=false`, or `bin-links=false` is set. `package-lock=false` is set for `npm install`. `legacy-peer-deps` would change the locked tree. An npm `umask` clears execute bits. |
-| Lockfile | There is no `package-lock.json`, or it is version 1. It is out of sync with `package.json` or the workspaces. It marks an entry `extraneous` that npm would keep, other than a bundled package, or doesn't mark one that npm would prune. It has extraneous entries, npm's version is unknown, and the command is `npm ci`. `npm install` would convert it from version 3 to 2, or it is version 2 without its legacy `dependencies`: npm then saves the corrected file, and later installs take the Fast-Path. Until you commit that file, every fresh checkout goes to npm, including a CI job that runs `npm install`. With `lockfile-version=1`, `npm install` always goes to npm. `npm ci` and `--no-save` stay on the Fast-Path in these three cases. An `.npmrc` or the environment sets `lockfile-version` to a value npm doesn't accept, such as `4`, even if another value overrides it: npm then stops with an error or prints a warning, so `npm install`, `npm ci` and `--no-save` all go to npm. `npm install` would save it without extraneous entries, but npm would also refresh the root or a workspace entry from its `package.json`, or can't write it. A dependency of the root project, a workspace or a linked folder is missing or outside its range. A dependency on a tag, a Git repository or a URL gets a bundled package, and npm-reflink has no saved answer from npm for it or the answer changed. In these two cases npm resolves the tree first, and the Fast-Path still installs it when npm accepts it. |
-| Dependency types | A `file:` dependency, a remote tarball URL, or a link to a folder that isn't a workspace. On npm before 11.6.2, a link inside a package's bundled dependencies to a package that npm skips, for example because it is for another platform. npm adds such a link when the bundle has a version that one of its own packages can't use. A Git dependency not pinned to a full commit, or one `allow-git` blocks. A dependency with its own `npm-shrinkwrap.json`. An entry with no SHA-512 that npm-reflink can't find on this machine. A package's tarball ships a copy of another package without the bundled dependencies that copy lists, and npm downloads the copy again. |
+| Local or remote sources | `file:` packages, remote tarballs, non-workspace links, blocked Git sources or Git refs without a full commit. |
+| Package metadata | A package has its own `npm-shrinkwrap.json` or no recoverable SHA-512. |
+| Bundles | npm must download a bundled copy again because it lacks declared contents. Before 11.6.2, a bundled link can also point to a skipped package after a version conflict. |
 | `package.json` | Root `overrides` npm-reflink can't verify, such as a dist-tag or a Git value. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. |
 | Scripts | On npm 12, the root project has a `preinstall` script. On npm 11.16 and later, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, or a workspace sets `allowScripts`. |
-| Existing install | `npm install` runs over a `node_modules` that needs changes. On npm before 11.6.2, npm resolves the tree over a `node_modules` that has a bundle with a version one of its own packages rejects, and npm doesn't count that package as bundled: npm then downloads or moves packages of the bundle. `npm ci` replaces the tree and doesn't fall back. |
+| Existing install | An [in-place update](install-details.md#updating-an-existing-tree) needs npm. On npm before 11.6.2, npm resolves the tree over a `node_modules` that has a bundle with a version one of its own packages rejects, and npm doesn't count that package as bundled: npm then downloads or moves packages of the bundle. `npm ci` replaces the tree and doesn't fall back. |
 | Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. |
 | Environment variables | `NPM_REFLINK_FAST_PATH=0`. `NPM_REFLINK_PREFETCH=0` with missing packages. `NPM_REFLINK_GIT_CACHE=0` with Git dependencies. |
 
 ### Other limitations
 
+#### Permissions and data
+
+Hardlinks share the store's read-only modes. Direct edits can fail, including commands such as `node node_modules/esbuild/install.js`. Use `npm rebuild <package>` or set `NPM_REFLINK_HARDLINKS=0`. A later check can restore read-only permissions across projects.
+
+Added execute bits persist. For example, after `electron-builder` makes `7za` executable, another project can see `0555` or `0755` where npm would use `0644`.
+
 | Limitation | What to do |
 | --- | --- |
 | npm runs as plain npm when it starts outside a shell that has the hook, such as from an IDE, a service, or CI. | Set `NODE_OPTIONS` there. See [IDEs and CI](usage.md#ides-and-ci). |
-| Hardlinked files keep the Store Entry's read-only modes, not npm's `0644` and `0755`. A tool that edits files in `node_modules` in place can fail. So can a package's install script run outside npm after an install that skipped it, such as `node node_modules/esbuild/install.js`. If you or a script make such a file writable, it can become read-only again after a later install, in this or another project. An execute bit you or a tool adds stays, and later projects get it too: once `electron-builder` has made `7za` from `7zip-bin` executable in one project, it is `0555` or `0755` in the next, where npm gives `0644`. | Set `NPM_REFLINK_HARDLINKS=0`, or run the script with `npm rebuild <package>`. |
-| The first `npm install` with `NPM_REFLINK_HARDLINKS=0` over a `node_modules` that shares files prints a warning npm doesn't print, and copies those files. | Nothing: it happens once. Or run `npm ci`, which builds a new tree without the warning. |
-| An install straight from `package-lock.json` doesn't run npm's audit, so npm's "audited N packages" and "found N vulnerabilities" lines are missing. A Fast-Path Install after npm resolves the tree, such as one without a lockfile, still audits. | Run `npm audit`, or `npm ci --audit`, which hands the install to npm. Set `audit=true` in `.npmrc` to do that on every install. |
-| npm updates a `yarn.lock` next to `package-lock.json` on every install. npm-reflink leaves the file as it is and prints a warning, so its versions can fall behind `package-lock.json`. Without a `package-lock.json`, npm still takes the versions from `yarn.lock`. An install that goes to npm updates it as usual. | Delete `yarn.lock` if you don't use Yarn, or run plain npm without the hook to update it. |
-| With `--prefer-online`, npm-reflink reuses local tarballs even if the registry would now reject the request. | Run plain npm without the hook to check registry access. |
-| With `--timing`, the timing file and stderr cover only the steps npm runs. | Run plain npm without the hook to measure phases the Fast-Path replaces. |
-| A cold install with a lockfile and empty caches still downloads every tarball, so it gains less than a warm one: typically 1.1× to 2× faster than npm on larger projects. | None. The large gains come from the second install on. |
-| When downloading tarballs directly, npm-reflink uses Mozilla's root certificates. If they reject a certificate that Node accepts, npm's pacote downloads instead, after one failed TLS handshake. The next installs from that registry use pacote at once, for 30 days. If Node rejects it too, as with a corporate root CA trusted only by the OS, npm reports the error. With `NODE_EXTRA_CA_CERTS`, `ca`, `cafile`, or `--use-system-ca`, npm-reflink always downloads with pacote. | Set `NPM_REFLINK_NATIVE_FETCH=0` to always download through npm's pacote. |
-| An install that resolves the dependency graph (no lockfile, `npm install <pkg>`, `npm update`) still runs npm's resolver. Resolution Prefetch makes it 1.2× to 4× faster than npm, and a cold one comes close to pnpm. With a warm cache, pnpm and bun stay faster. | Commit `package-lock.json` and use `npm ci` where you can. |
-| When a package depends on another one by a tag such as `latest`, a Git repository or a URL, and only a bundled package satisfies that, an install is slower than in npm-reflink 0.7.0 and before, by 0.1 to 0.2 s when it is repeated and up to 0.5 s the first time. With `NPM_REFLINK_HARDLINKS=0`, a repeated `npm install` takes as long as the first one. It isn't slower than npm, except on macOS when npm has to resolve the tree again, because the tag moved or npm rejects the lockfile: such an install can take about 4 to 6 ms longer than with plain npm. npm checks such a dependency in every install, and earlier versions of npm-reflink skipped that check. For a dependency pinned to a Git commit, a repeated install takes as long as the first one, unless this machine has a prepared copy of that commit, for example because your project installs it too. | None. The check needs the registry or the Git server, as in npm. |
-| After you switch from npm 11.6.2 or later to an older npm, the first `npm install` can be about 50 ms slower than npm in a small project. It happens when npm skips an optional package that needs a package with bundled dependencies, and the newer npm left those out of `package-lock.json`. The older npm adds them again, so npm-reflink lets it resolve the tree. When the published bundle lacks one of its own dependencies, npm corrects the lockfile twice, and the second install is slower too. | None. The installs after that are fast again. Use one npm version for the project to avoid it. |
-| On Linux, the first `npm install` without a lockfile and `node_modules` can take about 25 to 45 ms longer than npm, if all installs before it took the Fast-Path. Those installs don't load npm's installer, so this one fills npm's [compile cache](https://nodejs.org/api/module.html#module-compile-cache). It happens once, and again after that cache is emptied, for example when a restart clears the temp directory. | None. The installs after it are faster than npm again. |
-| The first `npm install <package>` or install without a lockfile takes about 1 to 4 ms longer than the hook's earlier versions did. It happens once after you install or update npm-reflink or Node.js, because the hook then compiles the half that installs with a lockfile don't use. | None. The installs after it are faster than before. |
-| The first install that runs the project's own scripts over a `node_modules` that shares files, such as after you add a `postinstall` or install with `--ignore-scripts`, can take longer than npm. It copies every shared file first, so that a script can't change files other projects use. For 385 packages with 8,000 files on Linux, that added up to about 0.6 s. In a small project it is still faster than npm, and on APFS nothing is shared. | None. It happens once per `node_modules`. A CI job that runs `npm ci --ignore-scripts` and then `npm rebuild` copies each time, but the two together stay faster than npm. |
-| If that install is killed while it copies files, and you delete `package-lock.json` before another install finishes, the new `package-lock.json` can lack `resolved` and `integrity`. | Run `npm install` once before you delete `package-lock.json`, or `npm ci`. |
-| On macOS, adding or removing a package can take longer than npm in a project with its own `preinstall`, `install`, `postinstall` or `prepare` script. npm does this install itself, and npm-reflink's checks around it take a few milliseconds. On an Apple M5 with npm 11, removing one took 9 ms longer in a project with 5 packages, and adding or removing one 9 to 21 ms longer in one with 386. | None. |
-| The first install after a restart, a power loss or a crash can be slower, if packages were added to the store shortly before it. npm-reflink can't tell whether they reached the disk, so it unpacks the ones this install needs again from npm's cache, and downloads those the cache no longer has. The store is synced once no install has used it for 60 seconds, by a background process that nothing waits for. A machine that always stops sooner, such as a short job in a virtual machine with a persistent disk, pays this each time. | None. Otherwise the installs after it are fast again. |
 | A restored built dependency skips what its scripts wrote outside the package, such as the browser Cypress or Puppeteer downloads into `~/.cache`. | Run the package's own install command, or set `NPM_REFLINK_BUILD_CACHE=0`. |
 | The first install that uses a damaged Store Entry installs the damage, where npm would recover. npm-reflink checks the entries once no install has used the store for 5 seconds, so installs before that can get the damage too, and a container that ends sooner isn't checked. Later installs get a sound copy. | Run `npm ci` again in the project the [warning](usage.md#damaged-packages-in-the-store) names. |
 | A store on another filesystem than your projects means copies, not clones or hardlinks. | Set `NPM_REFLINK_DIR` to a folder on the same filesystem as your projects. |
 | `npm-reflink doctor --benchmark` doesn't run on projects with workspaces or `file:` and `link:` dependencies. | None. |
 
+#### Audit, lockfiles and network
+
+| Limitation | What to do |
+| --- | --- |
+| An install straight from `package-lock.json`, or one the [In-Process Resolver](how-it-works.md#in-process-resolver) resolves, doesn't run npm's audit, so npm's "audited N packages" and "found N vulnerabilities" lines are missing. A Fast-Path Install after npm resolves the tree still audits. | Run `npm audit`, or `npm ci --audit`, which hands the install to npm. Set `audit=true` in `.npmrc` to do that on every install. |
+| npm updates a `yarn.lock` next to `package-lock.json` on every install. npm-reflink leaves the file as it is and prints a warning, so its versions can fall behind `package-lock.json`. Without a `package-lock.json`, npm still takes the versions from `yarn.lock`. An install that goes to npm updates it as usual. | Delete `yarn.lock` if you don't use Yarn, or run plain npm without the hook to update it. |
+| With `--prefer-online`, npm-reflink reuses local tarballs even if the registry would now reject the request. | Run plain npm without the hook to check registry access. |
+| With `--timing`, the timing file and stderr cover only the steps npm runs. | Run plain npm without the hook to measure phases the Fast-Path replaces. |
+
+Direct downloads use Mozilla's root certificates. If validation fails, pacote retries with Node's trust settings. For 30 days that registry goes directly to pacote. If Node also rejects the certificate, npm reports the error.
+
+`NODE_EXTRA_CA_CERTS`, `ca`, `cafile`, `--use-system-ca` and `NPM_REFLINK_NATIVE_FETCH=0` select pacote immediately.
+
+If an install stops while making shared files private, run `npm install` before deleting the lockfile, or run `npm ci`. Otherwise the regenerated lockfile can lack `resolved` and `integrity`.
+
+#### When an install can take longer
+
+- **Empty cache.** Every tarball needs downloading. The [benchmark report](../README.md#benchmarks) separates cold installs from repeat installs. Commit lockfiles and use `npm ci` to avoid unnecessary resolution.
+- **New hook or Node version.** The first named or unlocked install compiles the rest of the hook (1–4 ms). On Linux the first fresh unlocked install can also spend 25–45 ms filling npm's [compile cache](https://nodejs.org/api/module.html#module-compile-cache) after Fast-Path-only runs or cache deletion.
+- **After a restart.** A store needs 60 idle seconds to sync. Short-lived machines with persistent disks may repeatedly [rebuild unconfirmed entries](how-it-works.md#store-entries-after-a-power-loss).
+- **Downgrading from npm 11.6.2 or later.** Older npm restores omitted bundles to the lockfile. That can add 50 ms in a small project. A missing dependency in a published bundle may require a second correction.
+- **Project scripts.** Copying shared files before scripts of the project, a workspace or a `file:` folder took about 0.6 s for 8,000 files in 385 packages on Linux. This happens once per shared tree, including each fresh `npm ci --ignore-scripts` followed by `npm rebuild`.
+- **Changing packages on macOS.** When workspace scripts or root `dependencies` scripts require npm, checks added 9 ms for five packages and 9–21 ms for 386 on an Apple M5 with npm 11. A root `preinstall` script on npm 12 also uses npm.
+
+#### Bundled dependencies with an uncertain source
+
+Checking a tag, Git repository or URL that only a bundled copy satisfies needs network access. Compared with 0.7.0 and earlier, which skipped the check, allow up to 0.5 s initially and 0.1–0.2 s on repeats.
+
+With hardlinks disabled, repeat installs can cost as much as the first. The same applies to a pinned Git commit without a prepared copy. On macOS a changed tag or rejected lockfile can add 4–6 ms over plain npm.
+
 ### Small differences from npm
 
-In these cases a detail of the install differs from npm's. They are rare and none has a known harmful effect, so npm-reflink leaves them as they are.
+Use your npm version to find known differences in package counts, warnings, links and lockfiles.
 
 | npm | Difference |
 | --- | --- |
@@ -120,7 +165,7 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | Before 11.6.0 | npm-reflink replaces `${VAR?}` in `.npmrc` with an empty string when `VAR` isn't set, as npm does since 11.6.0. Older npm doesn't know this form and keeps the text, so it can read such a setting differently. |
 | 10 | npm warns that a package is deprecated even when only a skipped optional package needs it, so it isn't installed. npm-reflink doesn't warn about it. |
 | 10 | When your project has a skipped optional package with `bundleDependencies`, `npm install` can leave an empty `node_modules` folder in a package whose dependency moved, if another package had a command of the same name. npm-reflink leaves no such folder. |
-| 11.3.0 to 11.6.1 | npm lists the optional packages it skipped in `node_modules/.package-lock.json`, most of them marked `ideallyInert`, and counts them in "added N packages". npm-reflink does neither when it installs. When npm made `node_modules` and nothing changes, it keeps npm's entries. |
+| 11.3.0 to 11.6.1 | npm lists the optional packages it skipped in `node_modules/.package-lock.json`, most of them marked `ideallyInert`, and counts them in "added N packages". After npm resolves a non-linked install, npm-reflink lists and counts skipped packages when every skip is an unsupported platform package outside a bundle and none is omitted. Other fresh installs can omit these entries and counts. When npm made `node_modules` and nothing changes, it keeps npm's entries. |
 | 11.3.0 to 11.6.1 | When npm made `node_modules`, the next `npm install` can add a package that only a skipped optional package needs, such as one for another platform. It does that when the added package has a command and the skipped one has none. npm-reflink leaves the package out, as `npm ci` does, and npm since 11.6.2. |
 | 11.3.0 to 11.13.0 | When a root `overrides` entry only has rules for the dependencies of a package, such as `{ "a": { "b": "1.0.0" } }`, and a workspace needs another version of `a` than the one at the top of `node_modules`, `npm ci` and `npm install` leave out the workspace's own copy. `package-lock.json` still lists it, but the workspace gets the other version. npm-reflink installs the copy. |
 | 11.5.0 to 11.6.2 | In some projects, a fresh `npm install` with npm drops optional packages for other platforms from `package-lock.json`. npm-reflink keeps them. |
@@ -134,6 +179,7 @@ In these cases a detail of the install differs from npm's. They are rare and non
 | All | When a Git dependency is pinned to a commit and this machine has a prepared copy of it, npm-reflink installs the copy without asking the server. npm fails when the commit was removed or the server is down. GitHub, GitLab and Bitbucket are the exception: npm-reflink still makes the request to them that npm makes. The same goes for a dependency on a commit that only a bundled package satisfies. Without a copy, npm-reflink fails as npm does. |
 | All | During `npm ci`, and `npm install` without a `node_modules` folder, install scripts of your dependencies can already see the finished `node_modules/.package-lock.json`. npm writes it only after they ran. |
 | All | `npm ci` deletes a workspace's `node_modules` folder when nothing belongs in it. npm leaves the empty folder. |
+| All | When `node_modules` contains a non-empty read-only folder (such as mode `0555`), `npm ci` still replaces `node_modules` and makes read-only folders you own writable to remove the old tree. npm fails with `EACCES` and leaves the folder behind. |
 | All | When two packages that another one bundles have a command of the same name, npm makes both files executable. npm-reflink does that only for the one that `.bin` links to. |
 | All | When a dependency's `preinstall` script replaces its command's file with a hardlink to a file of another package, npm makes that shared file executable. If npm-reflink hardlinked the file from the Package Store, only the command becomes executable, as a file of its own. |
 | All | Files in `node_modules` that a script hardlinked to each other become separate files with the same contents, when npm-reflink gives a `node_modules` its own files, before your project's own scripts or with `NPM_REFLINK_HARDLINKS=0`. |

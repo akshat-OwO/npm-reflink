@@ -47,7 +47,13 @@ function hookContext() {
     return;
   }
 
-  const parsed = parseNpmCommand(process.argv.slice(2));
+  const path = require('node:path');
+  const npmDir = path.dirname(path.dirname(realEntry));
+  const argv = process.argv.slice(2);
+  let parsed = parseNpmCommand(argv);
+  if (!parsed && npmParsesUninstall(npmDir, argv)) {
+    parsed = { command: 'uninstall' };
+  }
   if (!parsed) {
     return;
   }
@@ -57,9 +63,6 @@ function hookContext() {
     debugLog(`timeline process=${Math.round(performance.timeOrigin)} hook=${startedAt}`);
     process.once('exit', () => debugLog(`timeline exit=${Date.now()}`));
   }
-  const path = require('node:path');
-
-  const npmDir = path.dirname(path.dirname(realEntry));
   let npmMajor = null;
   let npmVersion = null;
   try {
@@ -114,7 +117,7 @@ function hookContext() {
   module.npmReflinkServed = true;
 
   const bin = resolveBinary(fs, path);
-  if (parsed.rebuildOnly) {
+  if (parsed.command === 'rebuild' || parsed.command === 'uninstall') {
     laterPart().installExtractHook(fs, path, npmDir, bin, npmVersion);
     return;
   }

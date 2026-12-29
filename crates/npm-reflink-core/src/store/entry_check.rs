@@ -111,7 +111,7 @@ impl Store {
             return Ok(());
         };
         let set_aside = pause::without(|| {
-            if !self.set_aside(&entry, identity, &damage, used.project) {
+            if !self.set_aside(&entry, identity, &damage, used.project)? {
                 return Ok(false);
             }
             self.rebuild(integrity, kind, unpack).map(|()| true)
@@ -192,7 +192,7 @@ impl Store {
         &self,
         entries: impl IntoIterator<Item = &'a EntryKey>,
         since: SystemTime,
-    ) {
+    ) -> Result<(), StoreError> {
         let since = since
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -205,38 +205,60 @@ impl Store {
             .iter()
             .any(|logged| logged.at >= since && used.contains(&logged.repair.integrity));
         if used_damage {
-            self.drop_builds_except(None);
+            self.drop_builds_except(None)?;
         }
+        Ok(())
     }
 
-    pub(super) fn drop_builds_except(&self, kept: Option<&Integrity>) {
-        let paths_in = |dir: &Path| {
-            fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-        };
+    pub(super) fn drop_builds_except(&self, kept: Option<EntryKey>) -> Result<(), StoreError> {
+        if matches!(self.retire_saved_builds(kept), Ok(true)) || self.is_being_deleted() {
+            return Ok(());
+        }
+        self.invalidate_builds()
+    }
+
+    pub(super) fn invalidate_builds(&self) -> Result<(), StoreError> {
+        crate::git_cache::GitMemo::new(self.root())
+            .invalidate_builds()
+            .map_err(|source| StoreError::InvalidateBuilds {
+                path: self.root().to_owned(),
+                source,
+            })
+    }
+
+    fn retire_saved_builds(&self, kept: Option<EntryKey>) -> io::Result<bool> {
+        let mut complete = true;
         for kind in [EntryKind::ReadOnly, EntryKind::Writable] {
-            for shard in paths_in(&self.records_dir_of(kind)).filter(|shard| is_real_dir(shard)) {
-                for path in paths_in(&shard) {
-                    let is_record = path
-                        .extension()
-                        .is_some_and(|extension| extension == ENTRY_RECORD_EXTENSION);
+            for shard in sync::folders_in(&self.records_dir_of(kind))? {
+                for file in fs::read_dir(shard)? {
+                    let path = file?.path();
                     if self.is_being_deleted() {
-                        return;
+                        return Ok(false);
                     }
-                    if is_record
-                        && let Some(record) = EntryRecord::read(&path)
-                        && record.provenance == Provenance::Built
-                        && Some(&record.integrity) != kept
-                        && let Some(aside) = self.retire_build(&record.integrity, kind)
+                    if !path
+                        .extension()
+                        .is_some_and(|ext| ext == ENTRY_RECORD_EXTENSION)
                     {
+                        continue;
+                    }
+                    let Some(record) = EntryRecord::read(&path) else {
+                        complete = false;
+                        continue;
+                    };
+                    if record.provenance != Provenance::Built
+                        || Some((kind, record.integrity)) == kept
+                    {
+                        continue;
+                    }
+                    if let Some(aside) = self.retire_build(&record.integrity, kind) {
                         let _ = remove_tree_force(&aside);
+                    } else if self.entry_path_of(&record.integrity, kind).try_exists()? {
+                        complete = false;
                     }
                 }
             }
         }
+        Ok(complete)
     }
 
     pub(crate) fn retire_build(&self, integrity: &Integrity, kind: EntryKind) -> Option<PathBuf> {
@@ -355,9 +377,11 @@ impl Store {
             .map_err(record_err)?;
         self.announce(&(kind, integrity), &staging)?;
         let replaced = pause::without(|| {
-            self.set_aside(entry, identity, &damage, used.project)
-                && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok()
-        });
+            Ok::<_, StoreError>(
+                self.set_aside(entry, identity, &damage, used.project)?
+                    && crate::fs_ops::rename_managed(&staging, &entry.path).is_ok(),
+            )
+        })?;
         if replaced {
             guard.disarm();
             if kind == EntryKind::ReadOnly {

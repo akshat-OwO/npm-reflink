@@ -107,9 +107,7 @@ jobs:
       - name: Check formatting
         run: cargo "+$RUSTFMT_TOOLCHAIN" fmt --check
 
-  # Checks file sizes, the comment ban, SAFETY pairing and the hook layout with the
-  # dependency-free npm-reflink-lint crate. It is cheap, so it runs on every change, including
-  # prose-only pull requests. Report-only until the final rollout turns enforcement on.
+  # Check repository structure and prose even on documentation-only changes.
   repo-lint:
     name: repo-lint
     runs-on: ubuntu-latest
@@ -122,6 +120,8 @@ jobs:
 
       - name: Lint repository structure and comments
         run: cargo repo-lint
+      - name: Check documentation
+        run: cargo repo-lint docs
 
   check:
     name: check (${{ matrix.os }})

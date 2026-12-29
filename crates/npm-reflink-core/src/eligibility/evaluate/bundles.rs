@@ -2,10 +2,7 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnclosingBundler<'a> {
-    Dependency {
-        bundler: &'a str,
-        direct_child: &'a str,
-    },
+    Dependency(&'a str),
     Root,
     RootBundledBundler(&'a str),
     Workspace(&'a str),
@@ -18,7 +15,6 @@ fn resolve_enclosing_bundler<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
 ) -> EnclosingBundler<'a> {
-    let mut child = loc;
     let mut cur = parent_resolve_dir(loc);
     let mut nested_bundler: Option<&'a str> = None;
     while !cur.is_empty() {
@@ -35,14 +31,10 @@ fn resolve_enclosing_bundler<'a>(
             if entry.has_bundle_dependencies() {
                 nested_bundler = Some(key.as_ref());
             }
-            child = key.as_ref();
             cur = parent_resolve_dir(cur);
             continue;
         }
-        return EnclosingBundler::Dependency {
-            bundler: key.as_ref(),
-            direct_child: child,
-        };
+        return EnclosingBundler::Dependency(key.as_ref());
     }
     if let Some(bundler) = nested_bundler {
         return EnclosingBundler::RootBundledBundler(bundler);
@@ -76,7 +68,6 @@ pub(super) fn index_bundles<'a>(
         packages,
         workspace_paths,
         omission,
-        effective,
         ..
     } = *inputs;
     for ws_rel in workspace_paths {
@@ -111,10 +102,7 @@ pub(super) fn index_bundles<'a>(
             continue;
         }
         match resolve_enclosing_bundler(loc_str, packages, workspace_paths) {
-            EnclosingBundler::Dependency {
-                bundler,
-                direct_child,
-            } => {
+            EnclosingBundler::Dependency(bundler) => {
                 let Some(bundler_entry) = packages.get(bundler) else {
                     unsupported_bundled.insert(
                         loc_str,
@@ -137,16 +125,11 @@ pub(super) fn index_bundles<'a>(
                     );
                     continue;
                 }
-                let direct_name = name_from_folder(direct_child).unwrap_or_default();
-                let bundler_tracks_bundle = bundler_entry.has_bundle_dependencies()
-                    || edge_specs(bundler_entry, false, effective.legacy_peer_deps)
-                        .contains_key(direct_name.as_str());
-                if !bundler_tracks_bundle {
+                if !bundler_entry.has_bundle_dependencies() {
                     unsupported_bundled.insert(
                         loc_str,
                         format!(
-                            "enclosing bundler `{bundler}` neither declares `bundleDependencies` \
-                             nor depends on `{direct_name}`"
+                            "enclosing bundler `{bundler}` does not declare `bundleDependencies`"
                         ),
                     );
                     continue;

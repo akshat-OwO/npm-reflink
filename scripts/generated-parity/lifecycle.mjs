@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { generateCase } from './generate.mjs';
 import { Sandbox } from '../nightly-parity/sandbox.mjs';
 
 const version = '1.0.0';
@@ -16,10 +17,32 @@ const phases = { preinstall: pass, install: pass, postinstall: pass };
 export const SEVERAL_FAILURES = 'known-several-failed-install-scripts';
 
 export function lifecycleCase(seed) {
+  if (seed === 'scripts-shadowed-bundle') {
+    const project = generateCase('shadowed-bundle');
+    project.seed = seed;
+    project.files['package.json'].allowScripts = { leaf: true };
+    project.packages.leaf['2.0.0'].scripts = { install: fail };
+    project.steps[2].npmScripts = true;
+    for (const step of project.steps) step.run = ['install', '--no-audit', '--no-rebuild-bundle'];
+    return project;
+  }
   const root = { name: 'project', version, private: true };
   const files = { 'package.json': root };
   const packages = {};
   const run = ['ci', '--no-audit', '--no-fund'];
+  if (seed === 'scripts-linked-repeat' || seed === 'scripts-blocked-repeat') {
+    const linked = seed === 'scripts-linked-repeat';
+    root.dependencies = { first: version, second: version };
+    if (linked) root.scripts = { ...phases, prepare: pass };
+    const dependency = linked ? {} : { scripts: { install: fail } };
+    packages.first = { [version]: dependency };
+    packages.second = { [version]: linked ? {} : { scripts: { postinstall: pass } } };
+    const step = () => ({ edits: [], run: ['install', '--no-audit', '--no-fund'] });
+    return {
+      seed, npm: linked ? [10, 11, 12] : [12], npmrc: linked ? { 'install-strategy': 'linked' } : {},
+      packages, files, steps: linked ? [{ edits: [], run }, step(), { ...step(), npmScripts: true }] : [step(), step()],
+    };
+  }
   if (seed === 'scripts-foreground') {
     root.scripts = { ...phases, prepare: pass };
     root.workspaces = ['packages/*'];
@@ -59,7 +82,7 @@ const shell = `#!/bin/sh
 case "$(pwd -P)" in
   "$PARITY_ROOT"|"$PARITY_ROOT/packages/ws"|"$PARITY_ROOT/node_modules/builder")
     [ "$2" = '${pass}' ] || exit 125 ;;
-  "$PARITY_ROOT/node_modules/optional"|"$PARITY_ROOT/node_modules/required")
+  "$PARITY_ROOT/node_modules/optional"|"$PARITY_ROOT/node_modules/required"|"$PARITY_ROOT/node_modules/outer/node_modules/leaf")
     [ "$2" = '${fail}' ] || exit 125 ;;
   "$PARITY_ROOT/node_modules/first")
     [ "$2" = '${failTogether(17)}' ] || exit 125 ;;
@@ -95,6 +118,7 @@ export class GeneratedSandbox extends Sandbox {
     fs.writeFileSync(script, recorder);
     return {
       ...env,
+      ...(side.npmScripts ? { NPM_REFLINK_NATIVE_SCRIPTS: '0' } : {}),
       PARITY_NODE: process.execPath,
       PARITY_ROOT: this.checkout,
       PARITY_RECORDER: script,
@@ -132,23 +156,38 @@ export class GeneratedSandbox extends Sandbox {
 
 // A disabled script on both sides must never make a project pass. npm versions disagree
 // about when root preinstall runs, so only npm supplies the reference order.
-export function checkLifecycle(seed, plain, other, { requireNative = false } = {}) {
+export function checkLifecycle(seed, plain, other, { requireNative = false, requireNpm = false } = {}) {
   const several = seed === SEVERAL_FAILURES;
   const required = several || seed === 'scripts-required';
   const failures = several ? ['first:install', 'second:install'] : ['required:install'];
-  const expected = required ? failures : [
+  const replacement = seed === 'scripts-shadowed-bundle';
+  const linked = seed === 'scripts-linked-repeat';
+  const blocked = seed === 'scripts-blocked-repeat';
+  const expected = replacement ? ['leaf:install'] : required ? failures : [
     'builder:preinstall', 'builder:install', 'builder:postinstall', 'optional:install',
     'ws:prepare', 'project:preinstall', 'project:install', 'project:postinstall', 'project:prepare',
   ];
   const events = plain.trace.map(({ event }) => event);
   const foreground = plain.stdout.split('\n').includes('builder:install');
-  const keptOptional = /^d node_modules\/optional /m.test(plain.tree);
+  const keptOptional = replacement ? /^d node_modules\/outer\/node_modules\/leaf /m.test(plain.tree)
+    : /^d node_modules\/optional /m.test(plain.tree);
   const exits = several ? [17, 18] : [required ? 17 : 0];
-  if (!exits.includes(plain.exit) || !isDeepStrictEqual([...events].sort(), expected.sort())
-      || (!required && (!foreground || keptOptional))) {
+  let complete = isDeepStrictEqual([...events].sort(), expected.sort());
+  if (linked) {
+    complete = [...Object.keys(phases), 'prepare'].every((event) => events.includes(`project:${event}`));
+  }
+  if (blocked) {
+    complete = events.length === 0 && ['first', 'second'].every((name) =>
+      plain.stderr.split('\n').some((line) => line.includes('install-scripts') && line.includes(`${name}@${version}`)));
+  }
+  if (!exits.includes(plain.exit) || !complete
+      || (!required && !linked && !blocked && ((!replacement && !foreground) || keptOptional))) {
     throw new Error(`${seed}: incomplete plain npm lifecycle, exit ${plain.exit}, events ${events.join(', ')}\n${plain.stderr}`);
   }
-  if (requireNative && process.platform !== 'win32') {
+  if (requireNpm && !other.stderr?.includes('scripts: npm runs them (')) {
+    return { kind: 'lifecycle', text: `${seed}: expected npm-backed script runner` };
+  }
+  if (requireNative && !blocked && process.platform !== 'win32') {
     const stderr = other.stderr ?? '';
     const ranNatively = stderr.includes('scripts run natively');
     const fellBack = stderr.includes('npm load:') || stderr.includes('scripts: npm runs them');

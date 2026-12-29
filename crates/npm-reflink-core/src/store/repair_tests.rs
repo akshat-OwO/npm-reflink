@@ -620,10 +620,16 @@ fn builds_are_dropped_when_an_entry_the_install_used_turns_out_damaged() {
 
         store.ingest_build(&BUILD, fill).unwrap();
         let later = SystemTime::now() + Duration::from_secs(5);
-        store.drop_builds_if_used_entry_was_repaired([&(kind, OTHER)], started);
-        store.drop_builds_if_used_entry_was_repaired([&(kind, INTEGRITY)], later);
+        store
+            .drop_builds_if_used_entry_was_repaired([&(kind, OTHER)], started)
+            .unwrap();
+        store
+            .drop_builds_if_used_entry_was_repaired([&(kind, INTEGRITY)], later)
+            .unwrap();
         assert!(store.lookup(&BUILD).is_some(), "{case}: unrelated installs");
-        store.drop_builds_if_used_entry_was_repaired([&(kind, INTEGRITY)], started);
+        store
+            .drop_builds_if_used_entry_was_repaired([&(kind, INTEGRITY)], started)
+            .unwrap();
         assert!(
             store.lookup(&BUILD).is_none(),
             "{case}: saved by an install that ran while another check repaired the entry"

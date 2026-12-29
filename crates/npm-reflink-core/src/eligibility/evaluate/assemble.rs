@@ -126,6 +126,18 @@ pub(super) fn assemble(
         TopEntryRewrites::default,
     )?;
     if saves_lockfile && !resolved_by_npm {
+        recomputed.skipped_registry_bundle = recomputed.bundle_walk.is_some()
+            && !inert.is_empty()
+            && !config.optional_set_rule().skips_while_unpacking()
+            && inert.iter().any(|loc| {
+                packages.get(*loc).is_some_and(|entry| {
+                    entry.in_bundle
+                        && entry.has_tarball_fields()
+                        && packages
+                            .get(parent_resolve_dir(loc))
+                            .is_some_and(|parent| parent.in_bundle)
+                })
+            });
         recomputed.root_name = rewritten_root_name(lockfile, manifests, cwd);
     }
     let recomputes = saves_lockfile && !resolved_by_npm && !recomputed.is_empty();
@@ -209,6 +221,16 @@ pub(super) fn assemble(
         save_recomputed(&mut saves, &save_inputs(), &recomputed, &effective);
     }
 
+    unpack_skips.lists_unsupported = resolved_by_npm
+        && cmd == InstallCommand::Install
+        && effective.install_strategy != InstallStrategy::Linked
+        && !inert.is_empty()
+        && config.marks_skipped_packages()
+        && inert.iter().all(|loc| {
+            unpack_skips.unsupported.contains(*loc)
+                && !omission.contains(loc)
+                && !unpack_skips.bundled.contains(*loc)
+        });
     let plan = Plan {
         command: cmd,
         lockfile_version,
@@ -263,6 +285,7 @@ pub(super) fn assemble(
         lockfile_save: saves.fresh,
         saves_lockfile: saves_lockfile && !resolved_by_npm && effective.save == Some(true),
         noop_lockfile_save: saves.noop,
+        resolved_here: None,
         has_unnormalized_bins,
         node_constructor_normalizes_bin: cached_node_norm_bin.flatten() == Some(true),
         raw_bin_diff_checks: raw_bin_diff_checks.into_boxed_slice(),

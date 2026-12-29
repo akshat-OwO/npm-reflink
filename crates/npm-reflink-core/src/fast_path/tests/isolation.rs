@@ -54,83 +54,87 @@ fn mountinfo_detects_same_device_bind_mounts_and_escaped_paths() {
 }
 
 #[cfg(unix)]
+struct CopyIsolator {
+    marked: std::sync::Mutex<BTreeSet<PathBuf>>,
+}
+
+#[cfg(unix)]
+impl PackageMaterializer for CopyIsolator {
+    fn materialize_package(
+        &self,
+        _entry: &StoreEntry,
+        _dst: &Path,
+        _mutable: bool,
+        _npm_umask: Umask,
+    ) -> io::Result<()> {
+        unreachable!()
+    }
+    fn isolate_hardlinked_file(&self, path: &Path, contents_umask: Umask) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let meta = fs::symlink_metadata(path)?;
+        let bytes = fs::read(path)?;
+        let tmp = path.with_extension("iso-tmp");
+        fs::write(&tmp, bytes)?;
+        let mode = contents_umask.file_mode(meta.permissions().mode());
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, path)
+    }
+    fn has_hardlink_marker(&self, dir: &Path) -> bool {
+        self.marked.lock().unwrap().contains(dir)
+    }
+    fn clear_hardlink_marker(&self, dir: &Path) {
+        self.marked.lock().unwrap().remove(dir);
+    }
+    fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+        unreachable!()
+    }
+    fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+        unreachable!()
+    }
+    fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+    fn stage_swap(
+        &self,
+        _staging: &Path,
+        _target: &Path,
+        _preserve_dot_entries: bool,
+        _touch_after_preserve: Option<&str>,
+    ) -> io::Result<SwapHandle> {
+        unreachable!()
+    }
+    fn stage_remove(
+        &self,
+        _target: &Path,
+        _preserve_dot_entries: bool,
+    ) -> io::Result<Option<SwapHandle>> {
+        unreachable!()
+    }
+    fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+        unreachable!()
+    }
+    fn rollback_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+        unreachable!()
+    }
+    fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+        unreachable!()
+    }
+    fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+        unreachable!()
+    }
+    fn umask(&self) -> Umask {
+        Umask::new(0o022)
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn a_package_gets_private_files_only_where_it_shares_them_with_the_store() {
     use std::{
         os::unix::fs::{MetadataExt as _, PermissionsExt as _},
         sync::Mutex,
     };
-
-    struct CopyIsolator {
-        marked: Mutex<BTreeSet<PathBuf>>,
-    }
-
-    impl PackageMaterializer for CopyIsolator {
-        fn materialize_package(
-            &self,
-            _entry: &StoreEntry,
-            _dst: &Path,
-            _mutable: bool,
-            _npm_umask: Umask,
-        ) -> io::Result<()> {
-            unreachable!()
-        }
-        fn isolate_hardlinked_file(&self, path: &Path, contents_umask: Umask) -> io::Result<()> {
-            let meta = fs::symlink_metadata(path)?;
-            let bytes = fs::read(path)?;
-            let tmp = path.with_extension("iso-tmp");
-            fs::write(&tmp, bytes)?;
-            let mode = contents_umask.file_mode(meta.permissions().mode());
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-            fs::rename(&tmp, path)
-        }
-        fn has_hardlink_marker(&self, dir: &Path) -> bool {
-            self.marked.lock().unwrap().contains(dir)
-        }
-        fn clear_hardlink_marker(&self, dir: &Path) {
-            self.marked.lock().unwrap().remove(dir);
-        }
-        fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
-            unreachable!()
-        }
-        fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
-            unreachable!()
-        }
-        fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
-            Ok(Box::new(()))
-        }
-        fn stage_swap(
-            &self,
-            _staging: &Path,
-            _target: &Path,
-            _preserve_dot_entries: bool,
-            _touch_after_preserve: Option<&str>,
-        ) -> io::Result<SwapHandle> {
-            unreachable!()
-        }
-        fn stage_remove(
-            &self,
-            _target: &Path,
-            _preserve_dot_entries: bool,
-        ) -> io::Result<Option<SwapHandle>> {
-            unreachable!()
-        }
-        fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
-            unreachable!()
-        }
-        fn rollback_swap(&self, _handle: SwapHandle) -> io::Result<()> {
-            unreachable!()
-        }
-        fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
-            unreachable!()
-        }
-        fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
-            unreachable!()
-        }
-        fn umask(&self) -> Umask {
-            Umask::new(0o022)
-        }
-    }
 
     let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let cwd = tmp.path().join("project");
@@ -407,4 +411,197 @@ fn a_package_gets_private_files_only_where_it_shares_them_with_the_store() {
     assert_eq!(a0_meta.ino(), unrelated_ino);
     assert_eq!(a0_meta.nlink(), 2);
     assert_eq!(fs::read_to_string(&git_memo_file).unwrap(), "git-memo\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn isolation_descends_into_shipped_nested_node_modules_but_not_direct_dependencies() {
+    use std::{
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        sync::Mutex,
+    };
+
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
+    let cwd = tmp.path().join("project");
+    let nm = cwd.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+
+    let store_root = tmp.path().join("store");
+    let store = Store::new(&store_root);
+
+    let nested_dep_store = tmp.path().join("nested-dep-store.js");
+    fs::write(&nested_dep_store, "nested-dep\n").unwrap();
+    fs::set_permissions(&nested_dep_store, fs::Permissions::from_mode(0o444)).unwrap();
+    let nested_dep_ino = fs::symlink_metadata(&nested_dep_store).unwrap().ino();
+
+    let marked_store = tmp.path().join("marked-vendor-store.js");
+    fs::write(&marked_store, "marked-vendor\n").unwrap();
+    fs::set_permissions(&marked_store, fs::Permissions::from_mode(0o444)).unwrap();
+    let marked_store_ino = fs::symlink_metadata(&marked_store).unwrap().ino();
+
+    let marked_pkg = nm.join("marked-pkg");
+    fs::create_dir_all(marked_pkg.join("vendor/node_modules/inner/node_modules/deep")).unwrap();
+    fs::create_dir_all(marked_pkg.join("node_modules/child-dep")).unwrap();
+    fs::hard_link(
+        &marked_store,
+        marked_pkg.join("vendor/node_modules/inner/index.js"),
+    )
+    .unwrap();
+    fs::hard_link(
+        &marked_store,
+        marked_pkg.join("vendor/node_modules/inner/node_modules/deep/index.js"),
+    )
+    .unwrap();
+    fs::hard_link(
+        &nested_dep_store,
+        marked_pkg.join("node_modules/child-dep/index.js"),
+    )
+    .unwrap();
+
+    let evicted_pkg = nm.join("evicted-pkg");
+    fs::create_dir_all(evicted_pkg.join("vendor/node_modules/inner")).unwrap();
+    fs::create_dir_all(evicted_pkg.join("node_modules/child-dep")).unwrap();
+    let evicted_vendor = evicted_pkg.join("vendor/node_modules/inner/index.js");
+    fs::write(&evicted_vendor, "evicted\n").unwrap();
+    fs::set_permissions(&evicted_vendor, fs::Permissions::from_mode(0o444)).unwrap();
+    let evicted_child = evicted_pkg.join("node_modules/child-dep/index.js");
+    fs::write(&evicted_child, "child-evicted\n").unwrap();
+    fs::set_permissions(&evicted_child, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let aliased_integrity = Integrity::from_sha512_bytes([0x42; 64]);
+    let aliased_entry = store.entry_path(&aliased_integrity);
+    fs::create_dir_all(aliased_entry.join("vendor/node_modules/inner")).unwrap();
+    let aliased_store_file = aliased_entry.join("vendor/node_modules/inner/index.js");
+    fs::write(&aliased_store_file, "aliased-vendor\n").unwrap();
+    fs::set_permissions(&aliased_store_file, fs::Permissions::from_mode(0o444)).unwrap();
+    let aliased_store_ino = fs::symlink_metadata(&aliased_store_file).unwrap().ino();
+
+    let unmarked_pkg = nm.join("unmarked-pkg");
+    fs::create_dir_all(unmarked_pkg.join("vendor/node_modules/inner")).unwrap();
+    fs::create_dir_all(unmarked_pkg.join("node_modules/child-dep")).unwrap();
+    fs::write(
+        unmarked_pkg.join("package.json"),
+        r#"{"name":"unmarked-pkg"}"#,
+    )
+    .unwrap();
+    fs::hard_link(
+        &aliased_store_file,
+        unmarked_pkg.join("vendor/node_modules/inner/index.js"),
+    )
+    .unwrap();
+    fs::hard_link(
+        &nested_dep_store,
+        unmarked_pkg.join("node_modules/child-dep/index.js"),
+    )
+    .unwrap();
+
+    let git_integrity = Integrity::from_sha512_bytes([0x43; 64]);
+    crate::integrity_lookup::write_record(
+        &store_root.join(crate::store::STORE_VERSION_DIR).join("git"),
+        "nested-nm-git-key",
+        &git_integrity.to_sri(),
+    )
+    .unwrap();
+    let git_entry = store.entry_path(&git_integrity);
+    fs::create_dir_all(git_entry.join("vendor/node_modules/inner")).unwrap();
+    let git_store_file = git_entry.join("vendor/node_modules/inner/index.js");
+    fs::write(&git_store_file, "git-vendor\n").unwrap();
+    fs::set_permissions(&git_store_file, fs::Permissions::from_mode(0o444)).unwrap();
+    let git_store_ino = fs::symlink_metadata(&git_store_file).unwrap().ino();
+
+    let unmarked_git = nm.join("unmarked-git-vendor");
+    fs::create_dir_all(unmarked_git.join("vendor/node_modules/inner")).unwrap();
+    fs::create_dir_all(unmarked_git.join("node_modules/child-dep")).unwrap();
+    fs::write(
+        unmarked_git.join("package.json"),
+        r#"{"name":"unmarked-git-vendor"}"#,
+    )
+    .unwrap();
+    fs::hard_link(
+        &git_store_file,
+        unmarked_git.join("vendor/node_modules/inner/index.js"),
+    )
+    .unwrap();
+    fs::hard_link(
+        &nested_dep_store,
+        unmarked_git.join("node_modules/child-dep/index.js"),
+    )
+    .unwrap();
+
+    fs::write(
+        cwd.join("package-lock.json"),
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "node_modules/unmarked-pkg": { "integrity": aliased_integrity.to_sri() },
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let isolator = CopyIsolator {
+        marked: Mutex::new(BTreeSet::from([marked_pkg.clone(), evicted_pkg.clone()])),
+    };
+    for name in [
+        "marked-pkg",
+        "evicted-pkg",
+        "unmarked-pkg",
+        "unmarked-git-vendor",
+    ] {
+        assert!(
+            isolate_hardlinked_package_in_cwd(
+                &cwd,
+                &nm.join(name),
+                &store,
+                &isolator,
+                Umask::new(0)
+            )
+            .unwrap(),
+            "{name} should be isolated"
+        );
+    }
+
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    for rel in [
+        "vendor/node_modules/inner/index.js",
+        "vendor/node_modules/inner/node_modules/deep/index.js",
+    ] {
+        let meta = fs::symlink_metadata(marked_pkg.join(rel)).unwrap();
+        assert_eq!(meta.nlink(), 1, "marked-pkg {rel} nlink");
+        assert_ne!(meta.ino(), marked_store_ino, "marked-pkg {rel} inode");
+        assert_eq!(mode(&marked_pkg.join(rel)), 0o644, "marked-pkg {rel} mode");
+    }
+    assert_eq!(mode(&evicted_vendor), 0o644, "evicted-pkg vendor mode");
+    assert_eq!(mode(&evicted_child), 0o444, "evicted-pkg child mode");
+
+    let unmarked_meta =
+        fs::symlink_metadata(unmarked_pkg.join("vendor/node_modules/inner/index.js")).unwrap();
+    assert_eq!(unmarked_meta.nlink(), 1);
+    assert_ne!(unmarked_meta.ino(), aliased_store_ino);
+    assert_eq!(
+        mode(&unmarked_pkg.join("vendor/node_modules/inner/index.js")),
+        0o644
+    );
+
+    let git_meta =
+        fs::symlink_metadata(unmarked_git.join("vendor/node_modules/inner/index.js")).unwrap();
+    assert_eq!(git_meta.nlink(), 1);
+    assert_ne!(git_meta.ino(), git_store_ino);
+    assert_eq!(
+        mode(&unmarked_git.join("vendor/node_modules/inner/index.js")),
+        0o644
+    );
+
+    for pkg in [&marked_pkg, &unmarked_pkg, &unmarked_git] {
+        let child = pkg.join("node_modules/child-dep/index.js");
+        let child_meta = fs::symlink_metadata(&child).unwrap();
+        assert_eq!(
+            child_meta.ino(),
+            nested_dep_ino,
+            "direct child dep untouched"
+        );
+        assert_eq!(mode(&child), 0o444, "direct child dep mode untouched");
+    }
+    assert_eq!(fs::symlink_metadata(&nested_dep_store).unwrap().nlink(), 4);
 }

@@ -423,7 +423,8 @@ export const RULES = [
     // The ones that only a skipped package needs have no `ideallyInert`, and npm warns when they are deprecated.
     known: 'ideallyInert packages',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status, reason }, workDir }) {
+    explains({ found, plain, reflink, path: { status, reason }, workDir, testCase }) {
+      if (testCase?.seed === 'skipped-libc') return [];
       const hidden = lockedPackages(plain, 'node_modules/.package-lock.json');
       const inert = inertPackages(plain);
       const entries = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
@@ -595,28 +596,6 @@ export const RULES = [
       });
       const more = moreAdded(withoutAudit(outputOf(plain, workDir)), outputOf(reflink, workDir));
       return keysOf([...flags, ...(more > 0 && more <= nested.length ? entriesOf(found, 'stdout') : [])]);
-    },
-  },
-  {
-    // A package bundles its own dependent, whose dependency is in the tarball too. npm counts that
-    // one as added. npm-reflink says `inBundle` in the Hidden Lockfile, as `npm ci` does.
-    known: 'bundled package counted as added',
-    explains({ found, plain, reflink, path, workDir }) {
-      if (!['done', 'done-after-resolve'].includes(path.status)) return [];
-      const packages = lockedPackages(plain);
-      // npm can leave a bundled package out of package-lock.json.
-      const installed = lockedPackages(plain, 'node_modules/.package-lock.json');
-      const flags = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
-        return installed[location] && isBundled(installed, location) && text.endsWith(': (absent) -> true');
-      });
-      const npm = outputOf(plain, workDir);
-      const fewer = -moreAdded(path.status === 'done' ? withoutAudit(npm) : npm, outputOf(reflink, workDir));
-      const unmarked = Object.keys(packages).filter((at) => at !== '' && !packages[at].inBundle && isBundled(packages, at));
-      // On npm 11.3.0 to 11.6.1, the count can have the packages it skipped too.
-      const limit = Math.max(flags.length, unmarked.length);
-      if (limit === 0 || fewer <= 0 || fewer > limit + inertPackages(plain).length) return keysOf(flags);
-      return keysOf([...flags, ...entriesOf(found, 'stdout')]);
     },
   },
   {

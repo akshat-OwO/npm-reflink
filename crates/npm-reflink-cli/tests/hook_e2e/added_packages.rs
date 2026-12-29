@@ -20,6 +20,9 @@ for (const [args, packages, asksNpm] of [
   ['i added@1 ../other.tgz', ['added@1', '../other.tgz'], true],
   ['add --save-dev added', ['added'], true],
   ['install -D added', ['added'], true],
+  ['-D install added', ['added'], true],
+  ['--save-dev install added', ['added'], true],
+  ['-E install added', ['added'], true],
   ['install added --omit dev', ['added'], true],
   ['install --omit dev added', ['added'], true],
   ['--loglevel warn install added', ['added'], true],
@@ -114,7 +117,16 @@ fn installing_a_new_package_skips_the_first_run_and_unused_npm_code() {
     );
     assert!(project.join("node_modules/second/package.json").is_file());
     let modules = fs::read_to_string(&modules).unwrap();
-    for unused in ["node_modules/sigstore/", "lib/query-selector-all.js"] {
+    for unused in [
+        "node_modules/sigstore/",
+        "lib/query-selector-all.js",
+        "node_modules/glob/",
+        "node_modules/socks-proxy-agent/",
+        "node_modules/http-proxy-agent/",
+        "node_modules/https-proxy-agent/",
+        "node_modules/npm-packlist/",
+        "node_modules/@npmcli/git/",
+    ] {
         assert!(!modules.contains(unused), "{unused}: {modules}");
     }
 
@@ -140,4 +152,124 @@ fn make_hook_of_another_binary(hook_path: &Path) {
     assert_ne!(old, text);
     fs::write(dir.join("hook-main-old.cjs"), old).unwrap();
     fs::write(hook_path, loader.replace(&name, "hook-main-old.cjs")).unwrap();
+}
+
+#[test]
+fn adding_a_package_through_the_hook_recovers_after_a_killed_install() {
+    if !cfg!(debug_assertions) || !assert_npm_available() {
+        return;
+    }
+    const KILLED: i32 = 86;
+    let (node_path, npm_dir) = detect_active_npm_runtime().expect("active npm runtime");
+    let scratch = TempDir::new().unwrap();
+    let cache = scratch.path().join("cache");
+    let store = scratch.path().join("store");
+    let hook_path = write_isolated_hook(scratch.path());
+    let aside = scratch.path().join("aside");
+    let placed = scratch.path().join("placed");
+    let _registry = create_warm_fixtures_shared_registry(
+        &[
+            (&aside, serde_json::Value::Null),
+            (&placed, serde_json::Value::Null),
+        ],
+        &cache,
+    );
+    for name in ["added", "second"] {
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+        let (tarball, _) = build_tgz(&[("package.json", manifest.as_bytes(), 0o644)]);
+        fs::write(scratch.path().join(format!("{name}.tgz")), tarball).unwrap();
+    }
+
+    for (dir, fault, install_args) in [
+        (
+            &aside,
+            "no-exchange,swap-aside@1",
+            &["install", "../added.tgz"][..],
+        ),
+        (
+            &placed,
+            "no-exchange,swap-placed@1",
+            &["-D", "install", "../added.tgz"][..],
+        ),
+    ] {
+        fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
+        fs::write(dir.join("node_modules/.cache/data"), "kept").unwrap();
+        let killed = fast_path_cli_cmd(
+            dir,
+            &store,
+            &cache,
+            scratch.path(),
+            Some((&node_path, &npm_dir)),
+            &["--command", "install"],
+            true,
+        )
+        .env("HOME", scratch.path())
+        .env("NPM_REFLINK_TEST_FAULT", fault)
+        .output()
+        .unwrap();
+        assert_eq!(killed.status.code(), Some(KILLED), "{fault}");
+        assert!(!project_leftovers(dir).is_empty(), "{fault}");
+        assert!(
+            !dir.join("node_modules/.cache/data").exists(),
+            "{fault}: dot entry should sit in the displaced folder before recovery"
+        );
+
+        let out = hooked_npm_cmd(dir, scratch.path(), &cache, &store, &hook_path, true)
+            .env("HOME", scratch.path())
+            .args(install_args)
+            .output()
+            .unwrap();
+        let stderr = stderr_str(&out);
+        assert!(out.status.success(), "{fault}: {stderr}");
+        assert!(
+            stderr.contains("hook timeline fast-path start="),
+            "{fault}: {stderr}"
+        );
+        assert!(
+            stderr.contains("recovery: removed what an interrupted install left behind"),
+            "{fault}: {stderr}"
+        );
+        assert_eq!(project_leftovers(dir), Vec::<String>::new(), "{fault}");
+        assert_eq!(
+            fs::read_to_string(dir.join("node_modules/.cache/data"))
+                .ok()
+                .as_deref(),
+            Some("kept"),
+            "{fault}"
+        );
+        assert!(dir.join("node_modules/added/package.json").is_file());
+        assert!(dir.join("node_modules/alpha-pkg/package.json").is_file());
+    }
+    let placed_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(placed.join("package.json")).unwrap()).unwrap();
+    assert!(
+        placed_pkg["devDependencies"]["added"].is_string(),
+        "-D before install should save added under devDependencies: {placed_pkg}"
+    );
+
+    let clean = hooked_npm_cmd(&placed, scratch.path(), &cache, &store, &hook_path, true)
+        .env("HOME", scratch.path())
+        .args(["install", "../second.tgz"])
+        .output()
+        .unwrap();
+    let clean_stderr = stderr_str(&clean);
+    assert!(clean.status.success(), "{clean_stderr}");
+    assert!(
+        !clean_stderr.contains("hook timeline fast-path start="),
+        "clean project should skip the first run: {clean_stderr}"
+    );
+    assert!(placed.join("node_modules/second/package.json").is_file());
+}
+
+fn project_leftovers(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".npm-reflink-") {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
 }

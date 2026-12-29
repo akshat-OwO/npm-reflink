@@ -1,8 +1,9 @@
 # Single Rust binary with persistent stdio worker instead of N-API
 
-`hook.cjs` communicates with Rust via a single standalone `npm-reflink` binary—invoked once via `spawnSync` for a Fast-Path Install, and kept alive as a single persistent stdio NDJSON worker process for the duration of an Extract Hook run—rather than compiling and shipping a native N-API (`.node`) addon.
+Ship one Rust binary through Cargo, Homebrew and npm. The original Fast-Path used one `spawnSync` call. The Extract Hook starts one worker per install and exchanges [newline-delimited JSON](../worker-protocol.md) over standard streams.
 
-## Considered Options
+A worker failure lets npm return to `pacote.extract`. Switching Node versions with `nvm` or `vp` doesn't change how the binary loads.
 
-- **Native N-API addon (`napi-rs` `.node`)**: Lower per-call overhead (~0.05 ms vs ~0.1–0.3 ms over stdio), but requires building and distributing ABI/libc-specific native addons alongside the CLI and couples native panics directly to npm's Node.js process.
-- **Single Rust binary + persistent stdio worker (chosen)**: One binary to build, test, and distribute (Cargo / Homebrew / npm), immune to Node/libc `.node` loader mismatches across `nvm`/`vp` switches, and crash-isolated so a worker error degrades cleanly to vanilla `pacote.extract`.
+## Considered options
+
+An N-API addon would reduce each call from about 0.1–0.3 ms to 0.05 ms. It also requires separate `.node` builds for ABI and libc variants. A native crash could take down npm itself.

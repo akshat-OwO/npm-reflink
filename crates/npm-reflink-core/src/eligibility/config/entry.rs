@@ -107,6 +107,9 @@ pub(super) fn apply_config_entry(
         "legacy-peer-deps" => {
             layer.legacy_peer_deps = Some(parse_bool_value(&value, env));
         }
+        "strict-peer-deps" => {
+            layer.strict_peer_deps = Some(parse_bool_value(&value, env));
+        }
         "package-lock" => {
             layer.package_lock = Some(parse_bool_value(&value, env));
         }
@@ -125,6 +128,9 @@ pub(super) fn apply_config_entry(
         }
         "dry-run" => {
             layer.dry_run = Some(parse_bool_value(&value, env));
+        }
+        "usage" => {
+            layer.usage = Some(parse_bool_value(&value, env));
         }
         "force" => {
             layer.force = Some(parse_bool_value(&value, env));

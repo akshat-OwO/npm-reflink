@@ -71,6 +71,7 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
     let stdout = Mutex::new(io::stdout());
     let deferred_packuments: Mutex<BTreeMap<Integrity, (PathBuf, bool)>> =
         Mutex::new(BTreeMap::new());
+    let extracted_integrities: Mutex<BTreeMap<PathBuf, Integrity>> = Mutex::new(BTreeMap::new());
 
     thread::scope(|scope| {
         for _ in 0..threads {
@@ -84,8 +85,14 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
                         break;
                     };
                     let notify = |message: &Value| write_line(&stdout, message);
-                    let response =
-                        handle_line(&service, &line, debug, &notify, &deferred_packuments);
+                    let response = handle_line(
+                        &service,
+                        &line,
+                        debug,
+                        &notify,
+                        &deferred_packuments,
+                        &extracted_integrities,
+                    );
                     let _ = write_line(&stdout, &response);
                 }
             });
@@ -155,6 +162,7 @@ fn handle_line(
     debug: bool,
     notify: &dyn Fn(&Value) -> io::Result<()>,
     deferred_packuments: &Mutex<BTreeMap<Integrity, (PathBuf, bool)>>,
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
 ) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -163,7 +171,14 @@ fn handle_line(
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let started = Instant::now();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        handle_request(service, &request, &id, notify, deferred_packuments)
+        handle_request(
+            service,
+            &request,
+            &id,
+            notify,
+            deferred_packuments,
+            extracted_integrities,
+        )
     }));
     let mut response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
     note_store_checks(service.bridge().store(), &mut response);
@@ -199,16 +214,20 @@ fn handle_request(
     id: &Value,
     notify: &dyn Fn(&Value) -> io::Result<()>,
     deferred_packuments: &Mutex<BTreeMap<Integrity, (PathBuf, bool)>>,
+    extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
 ) -> Value {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
         "ping" => json!({ "id": id, "ok": true }),
         "isolate-tree" => own_files::isolate_tree(service, request, id),
+        "isolate-for-scripts" => {
+            own_files::isolate_for_scripts(service, request, id, extracted_integrities)
+        }
         "own-files" => own_files::own_files(service, request, id),
         "isolate-package" => extract::isolate_package(service, request, id),
-        "extract" => extract::extract(service, request, id),
+        "extract" => extract::extract(service, request, id, extracted_integrities),
         "git-lookup" => git_memo::git_lookup(service, request, id),
-        "git-extract" => git_memo::git_extract(service, request, id),
+        "git-extract" => git_memo::git_extract(service, request, id, extracted_integrities),
         "git-ingest" => git_memo::git_ingest(service, request, id),
         "build-extract" => built_entries::build_extract(service, request, id, notify),
         "build-ingest" => built_entries::build_ingest(service, request, id, notify),

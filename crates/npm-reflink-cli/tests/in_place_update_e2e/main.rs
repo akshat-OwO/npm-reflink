@@ -23,6 +23,8 @@ use updates::*;
 use crate::common::*;
 
 #[cfg(test)]
+mod folder_scripts;
+#[cfg(test)]
 mod foretold;
 #[cfg(test)]
 mod harness;
@@ -34,5 +36,7 @@ mod private_files;
 mod publication_gate;
 #[cfg(test)]
 mod registry;
+#[cfg(test)]
+mod root_scripts;
 #[cfg(test)]
 mod updates;

@@ -181,7 +181,7 @@ proptest! {
         let (items, _) = scan(major, &refs);
         for item in items {
             match item {
-                Item::Option { origin, value } => {
+                Item::Option { origin, value, .. } => {
                     prop_assert!(origin < argv.len());
                     if let Some(tok) = value {
                         prop_assert!(tok.origin < argv.len());

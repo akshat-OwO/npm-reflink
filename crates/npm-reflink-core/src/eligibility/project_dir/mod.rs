@@ -41,6 +41,10 @@ pub struct IntegrityDirs {
 pub struct ExtraneousFlags(BTreeMap<String, DepFlags>);
 
 impl ExtraneousFlags {
+    pub(crate) fn record(&mut self, location: String, flags: DepFlags) {
+        self.0.insert(location, flags);
+    }
+
     fn restore(&self, lockfile: &mut Lockfile<'_>) {
         let Some(packages) = &mut lockfile.packages else {
             return;
@@ -66,6 +70,7 @@ impl IntegrityDirs {
             unpacked: None,
             is_final_tree: self.resolved_by_npm(),
             unchecked_specs: self.confirmed_by_npm,
+            left_open: LeftOpen::default(),
         }
     }
 
@@ -82,17 +87,24 @@ impl IntegrityDirs {
         home: Option<&Path>,
         config: &NpmConfig,
     ) -> LocalLookup {
-        let store_root = self
-            .store_dir
+        let store_root = self.store_root(env, home);
+        let cacache_dir = self.cacache_root(cwd, home, config);
+        LocalLookup::new(store_root.as_deref(), cacache_dir).fetching_misses(self.fetch_misses)
+    }
+
+    fn store_root(&self, env: &BTreeMap<String, String>, home: Option<&Path>) -> Option<PathBuf> {
+        self.store_dir
             .clone()
             .or_else(|| {
                 env.get(crate::store::STORE_DIR_ENV)
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             })
-            .or_else(|| home.map(|h| h.join(crate::store::DEFAULT_STORE_DIR_NAME)));
-        let cacache_dir = self
-            .cacache_dir
+            .or_else(|| home.map(|h| h.join(crate::store::DEFAULT_STORE_DIR_NAME)))
+    }
+
+    fn cacache_root(&self, cwd: &Path, home: Option<&Path>, config: &NpmConfig) -> Option<PathBuf> {
+        self.cacache_dir
             .clone()
             .or_else(|| {
                 config
@@ -104,8 +116,7 @@ impl IntegrityDirs {
                     h.join(crate::cacache::DEFAULT_NPM_CACHE_DIR_NAME)
                         .join(crate::cacache::CACACHE_DIR_NAME)
                 })
-            });
-        LocalLookup::new(store_root.as_deref(), cacache_dir).fetching_misses(self.fetch_misses)
+            })
     }
 }
 
@@ -326,37 +337,6 @@ pub(crate) fn registry_access(
     RegistryAccess::new(&command, config, &cli, effective, env)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the inputs evaluate_dir_skipping reads the command, config and manifests from"
-)]
-pub(crate) fn written_workspaces(
-    cwd: &Path,
-    explicit_command: Option<&str>,
-    raw_npm_argv: &[String],
-    platform: Platform,
-    env: &BTreeMap<String, String>,
-    home: Option<&Path>,
-    runtime: Option<&NpmRuntime>,
-    owned: &BTreeSet<String>,
-) -> Option<Vec<String>> {
-    let runtime = runtime?;
-    let (command, args) = command_and_args(
-        &mut FirstReason,
-        explicit_command,
-        raw_npm_argv,
-        Some(runtime),
-    )
-    .ok()?;
-    let command = InstallCommand::parse(&command)?;
-    let config = NpmConfig::load(cwd, env, home, runtime, platform);
-    if !flags_and_config_supported(command, &args, &config) {
-        return None;
-    }
-    let manifests = ProjectManifests::load_from_dir_skipping(cwd, owned).ok()?;
-    Some(manifests.workspaces.keys().cloned().collect())
-}
-
 fn command_and_args<S: ReasonSink>(
     sink: &mut S,
     explicit_command: Option<&str>,
@@ -393,12 +373,17 @@ pub(crate) fn evaluate_lockfile_raw(
     dirs: &IntegrityDirs,
     skipped_while_unpacking: Option<&BTreeSet<String>>,
     unpacked: &BTreeSet<String>,
+    resolved_here: Option<&ExtraneousFlags>,
 ) -> Result<Plan, IneligibleReason> {
     let mut lockfile =
         Lockfile::parse(lockfile_raw).map_err(|err| IneligibleReason::InvalidLockfile {
             detail: err.to_string(),
         })?;
     dirs.restore_extraneous_flags(&mut lockfile);
+    if let Some(extraneous) = resolved_here {
+        extraneous.restore(&mut lockfile);
+    }
+    let is_final_tree = dirs.resolved_by_npm() || resolved_here.is_some();
     let mut lookup = dirs.lookup(cwd, env, home, config);
     evaluate_inner(
         command,
@@ -418,11 +403,27 @@ pub(crate) fn evaluate_lockfile_raw(
                 .map(KnownSkips::WhileUnpacking)
                 .or(dirs.known_by_npm().skips),
             unpacked: Some(unpacked),
-            is_final_tree: dirs.resolved_by_npm(),
+            is_final_tree,
             unchecked_specs: true,
+            left_open: if resolved_here.is_some() {
+                LeftOpen::Anything
+            } else {
+                LeftOpen::Nothing
+            },
         },
     )
 }
 
 mod load;
 use load::*;
+
+mod recovery;
+pub(crate) use recovery::written_workspaces;
+
+#[cfg(test)]
+mod recovery_tests;
+
+mod resolve_here;
+pub(crate) use resolve_here::{
+    ProjectInputs, cached_bundle_integrity, could_resolve_here, evaluate_resolving_here,
+};

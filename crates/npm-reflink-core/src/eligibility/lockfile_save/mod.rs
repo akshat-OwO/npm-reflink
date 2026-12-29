@@ -182,9 +182,9 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             path: first.clone(),
             detail,
         },
-        LockfileSaveReason::FormatMismatch | LockfileSaveReason::Recomputed => {
-            IneligibleReason::LockfileFormatMismatch { detail }
-        }
+        LockfileSaveReason::FormatMismatch
+        | LockfileSaveReason::Recomputed
+        | LockfileSaveReason::ResolvedHere => IneligibleReason::LockfileFormatMismatch { detail },
     };
     let action_desc = match save_reason {
         LockfileSaveReason::ExtraneousPrune => "saves `package-lock.json` without it",
@@ -198,7 +198,9 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
         LockfileSaveReason::Recomputed if inputs.recomputes => {
             "saves `package-lock.json` with recomputed fields"
         }
-        LockfileSaveReason::Recomputed => "saves `package-lock.json`",
+        LockfileSaveReason::Recomputed | LockfileSaveReason::ResolvedHere => {
+            "saves `package-lock.json`"
+        }
     };
     let rewrite = || -> Option<(String, String)> {
         let raw = inputs.raw?;

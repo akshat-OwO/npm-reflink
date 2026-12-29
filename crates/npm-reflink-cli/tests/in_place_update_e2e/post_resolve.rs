@@ -304,17 +304,10 @@ fn post_resolve_takes_store_install_scripts_from_the_tarball() {
 }
 
 fn assert_same_run(plain: &Output, fast: &Output, vanilla: &Path, hooked: &Path, label: &str) {
-    let scripts_report = |out: &Output| -> Vec<String> {
-        String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter(|line| line.starts_with("npm warn install-scripts"))
-            .map(str::to_owned)
-            .collect()
-    };
     assert_eq!(npm_summary(fast), npm_summary(plain), "{label}: summary");
     assert_eq!(
-        scripts_report(fast),
-        scripts_report(plain),
+        scripts_to_review(fast),
+        scripts_to_review(plain),
         "{label}: install scripts"
     );
     assert_projects_match(vanilla, hooked);
@@ -615,11 +608,17 @@ fn a_new_lockfile_of_a_project_with_own_scripts_is_npms() {
         let out = h.npm(&hooked, true, &["install"]);
 
         let stderr = stderr_str(&out);
-        assert_eq!(
-            stderr.contains("post-resolve fast-path: fallback: the project's own scripts"),
-            label == "root",
-            "{label}: {stderr}"
-        );
+        if label == "root" {
+            assert!(
+                stderr.contains("post-resolve fast-path: status=noop"),
+                "{label}: {stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains("post-resolve fast-path: fallback:"),
+                "{label}: {stderr}"
+            );
+        }
         assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
         let lockfile = |dir: &Path| fs::read_to_string(dir.join("package-lock.json")).unwrap();
         assert!(lockfile(&vanilla).contains("\"integrity\""), "{label}");

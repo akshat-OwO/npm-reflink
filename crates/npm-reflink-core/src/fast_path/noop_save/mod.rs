@@ -48,6 +48,7 @@ pub(super) fn hidden_lockfile_save(
     let text_current = !tree.skip_entries.change()
         && (!plan.has_unnormalized_bins || plan.nodes.is_empty())
         && plan.top_entries.is_empty()
+        && !plan.is_resolved_here()
         && match tree.entries {
             HiddenEntries::Current => plan.recomputed.keeps_hidden_lockfile(post_resolve),
             HiddenEntries::Stale => false,
@@ -55,6 +56,10 @@ pub(super) fn hidden_lockfile_save(
         && !hidden_lockfile_needs_format(cwd, plan, manifests)?;
     if text_current {
         return Ok(unchanged);
+    }
+    let installs_nothing = plan.nodes.is_empty() && missing_dirs(cwd, plan, &tree).is_empty();
+    if installs_nothing && fs::symlink_metadata(cwd.join("node_modules")).is_err() {
+        return Ok(HiddenLockfileSave::Keep);
     }
     let expected = format_hidden_lockfile_with_mode(
         lockfile_raw,

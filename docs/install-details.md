@@ -1,0 +1,206 @@
+# How npm versions affect an install
+
+Use this reference when debugging a difference between npm and the [Fast-Path Install](how-it-works.md#fast-path-install). Arborist is npm's dependency resolver. The Hidden Lockfile is `node_modules/.package-lock.json`.
+
+- [Updating an existing tree](#updating-an-existing-tree)
+- [When Arborist resolves again](#when-arborist-resolves-again)
+- [Bundled packages](#bundled-packages)
+- [Lockfile fields](#lockfile-fields)
+- [Optional packages](#optional-packages)
+- [Scripts](#scripts)
+- [Recovery](#recovery)
+
+## Updating an existing tree
+
+Suppose `git pull` changes one dependency. If the Hidden Lockfile still describes the installed tree, `npm install` replaces that package in place. It keeps unchanged packages, including build output, and reports additions, removals and replacements.
+
+Adding or replacing a file in a workspace can make the directory newer than the Hidden Lockfile. For hoisted installs, npm-reflink then rereads the installed manifests. Names and versions must match the Hidden Lockfile, and `package-lock.json` must describe the same packages.
+
+npm handles the update itself in these cases:
+
+- Workspace lifecycle scripts, root `dependencies` scripts, or a root `preinstall` script on npm 12 are enabled, or a new or replaced package has install scripts.
+- A workspace link or bundled dependency changes.
+- The npm version can't support an in-place linked update, as on npm 10.
+- npm 10 will run a linked folder's `prepare`, even with `--ignore-scripts`.
+
+### Making files private
+
+With `NPM_REFLINK_HARDLINKS=0`, the binary detects sharing and hands control to the hook. The hook warns once and asks the worker to inspect `node_modules` in the root, workspaces and linked folders, including `.store`. Installation resumes through npm or the Fast-Path after resolution. A clean `npm ci` replaces the tree and skips this check.
+
+The worker counts names for each file within those directories. A higher link count means another name exists outside them. The worker copies the installed file so local edits and timestamps survive. An [extended attribute](adr/0017-record-that-a-tree-shares-no-files.md) lets future installs skip the scan.
+
+Before root, workspace or linked `file:` folder scripts, including during `npm rebuild`, the same operation runs silently. The worker replaces each file atomically and restores the package directory's timestamp. Unreadable files don't stop other copies. A full disk does. Scripts still run, the background check inspects the entries and the next install retries unfinished copies. For a `file:` folder, the hook waits until npm starts the first such script and copies the folder's own `node_modules` too, under its own lock and record, while packages extracted in that install get private files from the start (`runsLinkScripts` in `hook/main/extract-hook/own-files.cjs`).
+
+On npm 10, linked folders can run `prepare` even with `--ignore-scripts`. The Fast-Path runs that script with private files, and on npm's own path the hook copies files just before the first such script and extracts new packages privately from the start.
+
+## When Arborist resolves again
+
+npm checks dependencies reachable from the root, including workspaces and linked folders. Missing or out-of-range dependencies can change the whole tree through deduplication. For an ordinary missing required entry, `npm ci` reports `Missing: … from lock file` and exits 1. `npm install` adds the entry. Bundles have [separate rules](#bundled-packages).
+
+| Input | When npm resolves again |
+| --- | --- |
+| Missing optional dependency | From 11.6.2. On older npm, also check whether the parent bundles a missing or incompatible dependency or a peer in its own `node_modules`. Read `build-ideal-tree.js` first and use the version only if unavailable. |
+| Peer | A required peer is missing, incompatible, nested inside its dependent or has a range npm-reflink can't check, such as `^019.0.0-rc.1`. Missing optional peers stay absent. |
+| Tag, Git or URL | Only a bundled copy satisfies the request and it lacks `resolved`. npm must check the source again. |
+
+Arborist may install peers, change other packages, warn or fail with `ERESOLVE` before touching the tree. Both commands can return to the Fast-Path after resolution. `npm ci` still clears the tree and preserves the project lockfile.
+
+### Overrides on npm 10 and 11.0–11.1
+
+These versions apply nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
+
+A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
+
+### Reusing a plan
+
+For `npm install` the binary first plans against the current lockfile. If nothing would change, the hook can reuse that answer after Arborist returns the same lockfile. Both lockfiles and the directories containing packages and command links must still be unchanged.
+
+With hardlinks disabled, the binary runs again to check for sharing. If the installed tree matches but npm needs to save a lockfile again, npm can finish the install itself.
+
+### Installing Arborist's result
+
+Arborist saves `package-lock.json`. When the tree already matches, for example after a compatible workspace range change, the Fast-Path only refreshes the Hidden Lockfile under the project lock.
+
+On a fresh install the binary stages available packages while Resolution Prefetch finishes. It publishes only after every download succeeds. On failure npm takes over and reports the error. This overlap applies to `npm install`. Set `NPM_REFLINK_POST_RESOLVE=0` to leave the install to npm.
+
+npm also finishes the install for:
+
+- Named packages, workspace filters, `--json`, `--long`, `--dry-run` or `--package-lock-only`.
+- Added or replaced packages with install scripts, workspace install scripts, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
+- Existing linked trees that require npm, or hoisted trees with orphaned `extraneous` entries in the Hidden Lockfile.
+
+For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.
+
+## Bundled packages
+
+Arborist learns the full contents of a bundle only after extraction. The Fast-Path reads them from the Store Entry. The hook adds them to Arborist's tree for the lockfile and audit. With `install-strategy=linked`, bundled dependencies stay inside the bundler. They have no separate entries and don't contribute to its store key.
+
+If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
+
+### Packages discovered during extraction
+
+A bundled package can depend on a sibling in the bundler's `node_modules`. npm treats the sibling and its exclusive local dependencies as bundled too. If the tarball lacks one, npm leaves an empty folder, marks it `inBundle` in both lockfiles and excludes it from the count.
+
+The Fast-Path may already have downloaded that package before seeing the bundle. A package with a bundle of its own gets unpacked and installed so npm can inspect it.
+
+A dependency back to the bundler can make npm download other bundled packages again. npm takes over if one declares a missing bundle. Before 11.6.2 it also takes over when resolving an installed bundle whose version a package in this situation rejects. Moving or downloading packages can change bundle membership again.
+
+A tarball can contain a package that npm installs separately. For a copy outside the bundle, the In-Process Resolver can reuse a fresh registry manifest and a matching Store Entry. Otherwise the hook asks npm for the exact registry version. It checks the Package Store and npm cache before downloading the tarball. The Fast-Path replaces the shipped files in the staging directory before publishing `node_modules`. Arborist reads the original manifests from the parent’s Store Entry for the lockfile and audit.
+
+If a tarball replaces a skipped package with another version, the hook removes the skipped entry and its exclusive dependencies before Arborist saves. If npm would remove an installed package, npm handles the install.
+
+### Checking the source of a bundled dependency
+
+When npm keeps the lockfile, the hook records its questions and answer digests in `v2/npm-answers`. On repeat installs, pacote repeats those requests with npm's config. Reuse requires identical answers, project inputs, arguments and config. A moved tag, rejected lockfile or unavailable registry sends resolution back to npm.
+
+`npm ci` checks before starting the binary unless recovery is pending. Pinned Git commits require a prepared copy in the Git Memo. Without one npm resolves again. See [ADR 0016](adr/0016-remember-npms-answers-for-packages-it-cannot-check.md) and `hook/main/post-resolve/npm-answer.cjs`.
+
+Arborist may plan replacements but keep installed copies when their bundler stays. `kept-bundles.cjs` uses npm's `diff.js` to detect this. A leftover package can lose all dependents. Unless `allow-remote` (or `allow-git` for Git) is `all`, npm 12 won't fetch it. The Fast-Path skips optional leftovers and hands required ones to npm.
+
+## Lockfile fields
+
+`npm install` saves changes to `package-lock.json`. For repeat installs with bundles, the binary first compares flags and npm's line format. It generates new text only for differences. npm handles lockfile version conversions and unsupported rewrites.
+
+- npm moves duplicate dependencies to `optionalDependencies`, wraps a funding string in `{"url": …}`, uses the `type` of a license object and drops empty fields.
+- Before 11.11.0 npm omits `libc` even inside bundles.
+- Building a package with `binding.gyp` and no install script sets `hasInstallScript`.
+- The root name comes from `package.json` or, if absent, the directory name.
+
+### Dependency flags
+
+npm walks the tree to set `dev`, `optional`, `devOptional` and `peer`. Before 11.6.3 traversal order matters. For root, workspace and linked manifests, follow `package.json` order instead of the sorted lockfile.
+
+`npm install` always recalculates flags. `npm ci` does so from 11.11.1. Earlier versions do this only when root dependencies differ from the lockfile, for example with a trailing slash in a workspace pattern.
+
+### New and retained bundles
+
+A fresh bundle gets flags from its bundler and lacks `resolved` and `integrity`. Loading it can change unrelated flags even if the tarball contains none of the declared packages. Linked installs save the tree before extraction, so these adjustments don't apply.
+
+A retained bundle gets those fields from the Hidden Lockfile and flags from the installed tree. This applies even when other packages change. Except on 11.3–11.6.1, skipped packages disappear from that tree. Their dependencies stop counting and references can point to a copy higher up.
+
+To avoid reading the tree on repeat installs, the planner checks whether flags differ or skipping packages could change them. It can skip the read if the resulting flags match and both lockfiles have identical entry text.
+
+After resolution a manifest edit can also trigger a read. A newly unused bundled package becomes `extraneous` in both files. On the next install without a lockfile, Arborist omits it during resolution and restores it before installation. The hook follows that sequence.
+
+### Extraneous packages
+
+npm computes flags before pruning, so optional peers can still count. `npm install` removes extraneous entries and saves after dependency scripts. `npm ci` installs them before 11.11.1 and omits them from that release onward.
+
+- Without a lockfile, from 11.6.3 an unused optional peer can survive one install as `extraneous` in both files. The hook sends the omitted flags separately for platform and `--omit` checks. The next `npm install` removes it.
+- An orphan with no parent entry stays in the project lockfile and never installs.
+- A needed bundled package stays even if marked extraneous. Before 11.3.0 a skipped package missing from the Hidden Lockfile could cause that label.
+- Versions 11.5.0–11.6.2 prune packages marked both `peer` and `optional` when recalculating flags. A new resolution can keep one until the next install. Other flags reflect the walk before pruning.
+
+## Optional packages
+
+The running npm's `optional-set.js` determines which dependencies disappear when `os`, `cpu`, `libc` or `engines` rules exclude an optional package. Backlinks to ancestors don't count as independent uses.
+
+| Dependency needed only by skipped packages | First npm release that skips it too |
+| --- | --- |
+| Listed only in a skipped package's `optionalDependencies` | 11.6.2 |
+| Shared by two skipped packages | 11.13.0 |
+
+Arborist sends the skipped set because older lockfiles lack `libc`. Before 11.6.2 it sends just the incompatible packages. npm checks changed or added packages only, so a retained package that just became optional stays. The Fast-Path checks the Hidden Lockfile for that case.
+
+### Older npm and bundles
+
+Before 11.6.2 npm checks bundlers top down, loads their contents, then checks other packages. A bundled replacement bypasses the platform check and removes the old subtree. A sibling treated as bundled also bypasses it. Its folder can stay empty while dependencies elsewhere still install.
+
+The Fast-Path reads a known bundle only when it affects a skipped package. If necessary it fetches the bundle and plans again.
+
+A package incompatible in its own right stays packed. Otherwise npm may unpack a bundle or shrinkwrap before deciding to skip its parent. Even unused contents can then affect flags and the saved lockfile. The hook loads them from the Store Entry into Arborist's tree.
+
+After a downgrade from 11.6.2 or later, `npm install` may resolve again to restore omitted contents. It also drops outer copies replaced by a bundled version if nothing else needs them, along with their exclusive dependencies. `npm ci` doesn't resolve just to rewrite those fields.
+
+### Counts and platform errors
+
+Before 11.3.0 and from 11.6.2, removing a skipped package can remove a link target from npm's count and Hidden Lockfile while leaving it installed. The Fast-Path follows the older rule but lists the target from 11.6.2.
+
+Versions 11.3.0–11.6.1 list skipped packages. A second install over npm's tree can add a package with a command needed only by a skipped package without one. The Fast-Path omits it. See [known differences](platforms.md#small-differences-from-npm).
+
+npm handles incompatible required entries, even under skipped packages, at the root, in workspaces or in omitted `file:` links. npm 10 checks all omitted packages too. A bundled package absent from the lockfile escapes this check because extraction happens later.
+
+Before 11.6.2 npm creates parent directories before skipping packages. Empty scopes or `node_modules` directories can remain. For `--omit` this applies before 11.6.1.
+
+### Explicit omissions
+
+`--omit` drops matching packages and their whole subtree. Dependencies elsewhere stay even if only the omitted package needs them. On a fresh tree npm 11.6.1 installs nested packages except bundles, but leaves them out of the count and Hidden Lockfile. The Fast-Path reads the rule from npm's `diff.js`.
+
+## Scripts
+
+The [native runner](adr/0019-run-lifecycle-scripts-without-npm.md) follows npm's Script Policy, shell, environment and output. Each phase finishes before the next starts.
+
+1. Run dependency `preinstall` scripts.
+2. Refresh `.bin` links. The new tree already has links, but scripts may create commands or replace files that need execute bits. Leave older links alone.
+3. Run `install` and then `postinstall`.
+4. Repeat for workspaces and linked folders, adding `prepare` before linking.
+
+Concurrency is one less than the CPU count, or one with `--foreground-scripts`. Restored builds use no slot. Optional failures remove the package and cancel its remaining scripts. Required failures stop new work, wait for running scripts and roll back. npm reports the first error. The hook lists any others below it.
+
+### Root scripts
+
+After saving both lockfiles and before root install scripts, npm runs `predependencies`, `dependencies` and `postdependencies` if the tree changed. Failure here keeps the new tree and returns the script error.
+
+Some versions count even uninstalled packages as changes on repeated installs:
+
+- packages `--omit` leaves out, before 11.6.1
+- packages skipped on this machine, before 11.3.0
+- workspaces the root project doesn't list as a dependency, with `install-strategy=linked`
+
+## Recovery
+
+A full disk before completion restores the old tree and lets npm report the error. Ctrl-C during downloads leaves the tree untouched. During dependency scripts it rolls back the new tree.
+
+A crash can leave staging directories, old packages or locks. A mixed tree has no trusted Hidden Lockfile. The next install that writes the whole tree cleans up before installation, including `npm install <package>`. Dry runs, global installs, workspace-filtered installs and unreadable configurations leave recovery pending.
+
+`npm install` first restores user dot entries such as `.cache`. If a new one already exists, the old one stays in `node_modules.npm-reflink-kept-*` until `npm ci`.
+
+Recovery lists the project once. It checks `node_modules` if newer than its Hidden Lockfile and nested directories if the lockfile is absent. Only leftovers trigger config and workspace reads. Recovery never follows symlinks outside the project.
+
+Each leftover moves before deletion. Before publishing, an installer verifies its staging tree still belongs to it. If another container mistook a live tree for a leftover, the installer falls back safely.
+
+### Retiring the old tree
+
+Count top-level entries across replaced or removed directories, including changed packages and `.store` entries. For scopes and their direct `node_modules` folders, count contents instead.
+
+Below 16 entries npm-reflink deletes them before exit. Otherwise it moves them together under `<store>/v2/trash/` for a detached process to delete after npm exits. Set `NPM_REFLINK_SYNC_DELETE=1` to finish deletion before exit.

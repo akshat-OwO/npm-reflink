@@ -210,6 +210,11 @@ fn updates_with_private_files_stay_private_and_match_npm() {
             write_project(dir, files);
             if command_missing {
                 fs::remove_file(dir.join("node_modules/tool-a/cli.js")).unwrap();
+                let hidden = fs::metadata(dir.join("node_modules/.package-lock.json")).unwrap();
+                fs::File::open(dir.join("node_modules/tool-a"))
+                    .unwrap()
+                    .set_modified(hidden.modified().unwrap() + Duration::from_secs(60))
+                    .unwrap();
             }
         }
         let args: &[&str] = if label.starts_with("workspace") {
@@ -221,7 +226,7 @@ fn updates_with_private_files_stay_private_and_match_npm() {
         assert!(!stderr.contains(SWITCHING), "{label}: {stderr}");
         assert_eq!(
             stderr.contains("in-place update: added="),
-            matches!(label, "add" | "remove" | "own-scripts-add")
+            matches!(label, "add" | "remove" | "own-scripts" | "own-scripts-add")
                 || (label == "workspace-add" && ignores_every_script),
             "{label}: {stderr}"
         );
@@ -258,7 +263,7 @@ fn with_script_that_edits(files: &Files, event: &str, script: &str) -> Files {
     files
 }
 
-fn script_ran(dir: &Path) -> bool {
+pub(super) fn script_ran(dir: &Path) -> bool {
     fs::read_to_string(dir.join("node_modules/keep/index.js"))
         .unwrap()
         .ends_with("edited\n")
@@ -315,6 +320,7 @@ fn a_projects_own_scripts_edit_no_file_another_project_uses() {
         assert!(!stderr.contains("npm warn"), "{label}: {stderr}");
         let npm_runs_it = label != "rebuild" || npm_major_version() < Some(12);
         assert_eq!(script_ran(&vanilla), npm_runs_it, "{label}: {stderr}");
+        assert_eq!(script_ran(&hooked), npm_runs_it, "{label}: {stderr}");
         if !npm_runs_it {
             continue;
         }
@@ -344,16 +350,21 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
     }
     let h = Harness::new();
     let old = h.project_files("gen-old", OLD);
+    let new = h.project_files("gen-new", &[OLD, &[("added", "^1.0.0")]].concat());
     let other = h.dir("other");
     write_project(&other, &old);
     h.npm(&other, true, &["ci"]);
-    for (label, command) in [("unchanged", "install"), ("rebuild", "rebuild")] {
+    for (label, to, command) in [
+        ("unchanged", &old, "install"),
+        ("added", &new, "install"),
+        ("rebuild", &old, "rebuild"),
+    ] {
         let dir = h.dir(label);
         write_project(&dir, &old);
         h.npm(&dir, true, &["ci"]);
         share_files_with(&other, &dir, true);
         let script = "node edit.js writable";
-        write_project(&dir, &with_script_that_edits(&old, "postinstall", script));
+        write_project(&dir, &with_script_that_edits(to, "postinstall", script));
         let out = h
             .npm_cmd(&dir, true)
             .env("NPM_REFLINK_TEST_FAULT", "shared-file-copied=ENOSPC")
@@ -364,6 +375,13 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
             .unwrap();
         let stderr = stderr_str(&out);
         assert!(out.status.success(), "{label}: {stderr}");
+        if label == "added" {
+            assert!(
+                stderr.contains("[npm-reflink] in-place update: added=1")
+                    && stderr.contains("fast-path status=done"),
+                "{label}: expected Fast-Path in-place update: {stderr}"
+            );
+        }
         assert_eq!(
             stderr.contains("no space left"),
             script_ran(&dir),
@@ -388,116 +406,4 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-}
-
-const KEEP: &str = "node_modules/keep/index.js";
-const EDIT_KEEP: &str = "cd ../.. && echo edited >> node_modules/keep/index.js";
-const UNLOCK_AND_EDIT_KEEP: &str = "cd ../.. && chmod u+w node_modules/keep/index.js && \
-                                    echo edited >> node_modules/keep/index.js";
-
-fn with_prepare(files: &Files, script: &str) -> Files {
-    let mut files = files.clone();
-    let (_, text) = files
-        .iter_mut()
-        .find(|(path, _)| path == "packages/ws/package.json")
-        .unwrap();
-    let mut manifest: Value = serde_json::from_str(text).unwrap();
-    manifest["scripts"] = json!({ "prepare": script });
-    *text = manifest.to_string();
-    files
-}
-
-fn with_file_dependency_for_workspace(files: &Files) -> Files {
-    let mut files = files.clone();
-    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
-    manifest.as_object_mut().unwrap().remove("workspaces");
-    manifest["dependencies"]["ws"] = json!("file:packages/ws");
-    files[0].1 = manifest.to_string();
-    files.retain(|(path, _)| path != "package-lock.json");
-    files
-}
-
-#[test]
-fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() {
-    if !assert_npm_available() {
-        return;
-    }
-    let h = Harness::new();
-    let old = h.workspace_files("gen-old", &[]);
-    let added = h.workspace_files("gen-added", &[("added", "^1.0.0")]);
-    let folder = with_file_dependency_for_workspace(&old);
-    let other = h.dir("other");
-    write_project(&other, &old);
-    h.npm(&other, true, &["ci"]);
-    fs::set_permissions(other.join(KEEP), fs::Permissions::from_mode(0o444)).unwrap();
-    fs::hard_link(other.join(KEEP), h.tmp.path().join("keep.js")).unwrap();
-    let others = snapshot_tree(&other.join("node_modules"));
-    for (label, from, to, script, command, repeated) in [
-        ("fresh", &old, &old, EDIT_KEEP, "ci", false),
-        ("added", &old, &added, UNLOCK_AND_EDIT_KEEP, "install", true),
-        ("folder", &folder, &folder, EDIT_KEEP, "rebuild", false),
-    ] {
-        let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(&format!("{label}-{side}")));
-        let run = |dir: &Path, hook: bool| {
-            let out = h
-                .npm_cmd(dir, hook)
-                .env("npm_config_audit", "true")
-                .args([command, "--ignore-scripts"])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{label}: {}", stderr_str(&out));
-            out
-        };
-        for (dir, hook) in [(&vanilla, false), (&hooked, true)] {
-            write_project(dir, from);
-            h.npm(dir, hook, &["install"]);
-            if hook {
-                fs::remove_file(dir.join(KEEP)).unwrap();
-                fs::hard_link(other.join(KEEP), dir.join(KEEP)).unwrap();
-            }
-            add_build_output(dir);
-            write_project(dir, &with_prepare(to, script));
-        }
-        let plain = run(&vanilla, false);
-        let npm_runs_it = script_ran(&vanilla);
-        let out = run(&hooked, true);
-        let stderr = stderr_str(&out);
-        assert_eq!(
-            snapshot_tree(&other.join("node_modules")),
-            others,
-            "{label}: another project's files changed"
-        );
-        assert_eq!(npm_summary(&out), npm_summary(&plain), "{label}: {stderr}");
-        assert_projects_match(&vanilla, &hooked);
-        if npm_runs_it {
-            assert_eq!(
-                shared_or_read_only(&hooked),
-                Vec::<PathBuf>::new(),
-                "{label}"
-            );
-        } else if command != "ci" {
-            let links = fs::metadata(hooked.join(KEEP)).unwrap().nlink();
-            assert!(links > 1, "{label}: {stderr}");
-        }
-        assert_eq!(
-            stderr.contains(", mutable)"),
-            npm_runs_it && command != "rebuild",
-            "{label}: {stderr}"
-        );
-        assert_eq!(
-            stderr.contains("\"given\":"),
-            npm_runs_it,
-            "{label}: {stderr}"
-        );
-        if repeated && npm_runs_it {
-            run(&vanilla, false);
-            let stderr = stderr_str(&run(&hooked, true));
-            assert!(stderr.contains("\"recorded\":true"), "{label}: {stderr}");
-            assert_projects_match(&vanilla, &hooked);
-        }
-    }
-    let later = h.dir("later");
-    write_project(&later, &old);
-    h.npm(&later, true, &["ci"]);
-    assert_trees_match_npm(&snapshot_tree(&later.join("node_modules")), &others);
 }

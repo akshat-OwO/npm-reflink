@@ -47,13 +47,18 @@ async function tryPostResolve(x, r, arb, options) {
     return decline("Hidden Lockfile needs npm's loader");
   }
   const tree = await arb.buildIdealTree({ ...options, complete: false });
+  const rootScripts =
+    tree && tree.package && isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : null;
   if (
     !fresh &&
     hiddenText &&
     !opts.ignoreScripts &&
-    hasRootLifecycleScripts(fs, path, arb.path, ROOT_LIFECYCLE_EVENTS)
+    Number.parseInt(npmVersion, 10) >= 12 &&
+    rootScripts &&
+    typeof rootScripts.preinstall === 'string' &&
+    rootScripts.preinstall.length > 0
   ) {
-    return decline("the project's own scripts");
+    return decline('root preinstall on npm 12+');
   }
   const why_ = (why) => ({ why });
   const prepare = async () => {
@@ -137,13 +142,29 @@ async function tryPostResolve(x, r, arb, options) {
     }
     const saveFormat =
       arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
+    const unsavedRoot = options.save === false && !ci && !linked
+      ? { name: tree.meta.data.name, version: tree.meta.data.version }
+      : null;
     let lockJson;
     try {
       lockJson = tree.meta.toString({ format: saveFormat });
     } catch (err) {
       return why_(`lockfile: ${err && err.message}`);
+    } finally {
+      if (unsavedRoot) {
+        for (const [key, value] of Object.entries(unsavedRoot)) {
+          if (value === undefined) {
+            delete tree.meta.data[key];
+          } else {
+            tree.meta.data[key] = value;
+          }
+        }
+      }
     }
     const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
+    if (unsavedRoot) {
+      facts.unsavedRoot = unsavedRoot;
+    }
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
       try {
@@ -222,6 +243,15 @@ async function tryPostResolve(x, r, arb, options) {
       git = startGit();
       answer = await run();
     }
+  }
+  if (answer.result && answer.result.status === 'fetch_bundles') {
+    try {
+      facts.bundleIntegrities = await fetchBundleCopies(x, opts, answer.result.bundleSpecs);
+    } catch (err) {
+      return declineAfterAudit(`bundle fetch: ${err && err.message}`);
+    }
+    git = startGit();
+    answer = await run();
   }
   if (answer.unsettled) {
     const err = new Error(

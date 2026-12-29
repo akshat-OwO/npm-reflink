@@ -1,3 +1,40 @@
+function peerWarningsOf(result) {
+  return Array.isArray(result.overriddenPeers) && canLoadLaterPart()
+    ? laterPart().overriddenPeers(result)
+    : [];
+}
+
+function writeDependencyWarnings(h, f, color, log = null) {
+  const { npmDir, parsed } = h;
+  const { reifyWarning, peerWarnings, engineWarnings } = f;
+  const warnReify = () => {
+    if (log) {
+      log.warn(...reifyWarning);
+    } else {
+      writeNpmWarnings(npmDir, [reifyWarning], color);
+    }
+  };
+  if (reifyWarning && parsed.command !== 'ci') {
+    warnReify();
+  }
+  if (log) {
+    for (const args of peerWarnings) {
+      log.warn(...args);
+    }
+    for (const args of engineWarnings) {
+      log.warn('EBADENGINE', ...args);
+    }
+  } else {
+    if (peerWarnings.length > 0) {
+      laterPart().writeOverriddenPeers(npmDir, peerWarnings, color);
+    }
+    writeEngineWarnings(npmDir, engineWarnings, color);
+  }
+  if (reifyWarning && parsed.command === 'ci') {
+    warnReify();
+  }
+}
+
 function startFinish(
   h,
   result,
@@ -35,6 +72,9 @@ function startFinish(
   const changed = typeof result.changed === 'number' && result.changed >= 0 ? result.changed : 0;
   const publishedTrees =
     result.status === 'done' && Array.isArray(result.publishedTrees) ? result.publishedTrees : [];
+  if (publishedTrees.some((tree) => tree.wasNonDirectory && tree.path === 'node_modules')) {
+    f.reifyWarning = ['reify', 'Removing non-directory', path.join(cwd, 'node_modules')];
+  }
   f.rollbackWhere = cwd;
 
   const lockfileSave =
@@ -77,12 +117,13 @@ function startFinish(
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
+  const peerWarnings = peerWarningsOf(result);
   const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
   const writeSummary = (where, count, options = {}) => {
     const {
       silentNow = silent,
-      colorNow = result.color !== false,
+      colorNow = result.color ?? true,
       warnedByNpm = false,
       funding = plannedFunding,
     } = options;
@@ -91,7 +132,7 @@ function startFinish(
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
       writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
-      writeEngineWarnings(npmDir, engineWarnings, colorNow);
+      writeDependencyWarnings(h, f, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
       });
@@ -148,7 +189,7 @@ function startFinish(
       rolledBack
         ? 'node_modules rolled back'
         : 'node_modules may be incomplete; run npm install again',
-      { color: result.color !== false, silent },
+      { color: result.color ?? true, silent },
     );
   const disarmInterrupt =
     scriptPlan.length > 0 && publishedTrees.length > 0
@@ -248,7 +289,7 @@ function startFinish(
 
   const output = {
     silent,
-    color: result.color !== false,
+    color: result.color ?? true,
     loglevel: result.loglevel || 'notice',
   };
   const warnUnreviewed = (trashed = new Set()) => {
@@ -280,6 +321,7 @@ function startFinish(
     }
     writeSummary(buildCache.where, added);
     warnUnreviewed();
+    markCleanFastPathCache();
     process.exitCode = 0;
   };
   Object.assign(f, {
@@ -287,6 +329,7 @@ function startFinish(
     warnUnreviewed,
     configWarnings,
     engineWarnings,
+    peerWarnings,
     gitWarnings,
     packWarnings,
     result,

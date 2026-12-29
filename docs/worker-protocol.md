@@ -1,26 +1,41 @@
 # Worker protocol
 
-`npm-reflink worker` is the Extract Hook's long-lived worker. `hook.cjs` starts it and talks to it in NDJSON. The code lives in `crates/npm-reflink-cli/src/worker/`.
+The Extract Hook starts one `npm-reflink worker` per install. The implementation lives in `crates/npm-reflink-cli/src/worker/`.
+
+| Task | Operations |
+| --- | --- |
+| Check the connection | [ping](#ping) |
+| Read or save a package | [extract](#extract), [ingest](#ingest), [ingest-cached](#ingest-cached), [memo](#memo), [bridge](#bridge) |
+| Reuse prepared Git packages | [git-lookup](#git-lookup), [git-extract](#git-extract), [git-ingest](#git-ingest) |
+| Restore or save builds | [build-extract](#build-extract), [build-ingest](#build-ingest) |
+| Make files private | [isolate-tree](#isolate-tree), [isolate-for-scripts](#isolate-for-scripts), [own-files](#own-files), [isolate-package](#isolate-package) |
+| Read or index registry metadata | [packument-index](#packument-index), [ingest-packument](#ingest-packument) |
 
 ## Transport
 
-- The worker reads one JSON request per line on stdin and writes one JSON response per line on stdout.
-- Responses come in completion order, not request order. Requests run concurrently on a small thread pool: by default the available parallelism, at least 2 and at most 8 (`--threads` overrides it).
-- The worker exits once stdin closes and it has answered every accepted request.
-- stdout carries protocol lines only. Logs go to stderr, and only when `NPM_REFLINK_DEBUG` is set.
-- Each line is written with one write and flushed, so the hook has it even if the worker dies next.
-- `SIGPIPE` stays ignored, so a closed pipe comes back as `BrokenPipe` and the worker can drop staging directories and release Store Locks instead of being killed in the middle of a write. The same holds for `fast-path --git-session`.
+Send one JSON object per line on stdin. The worker writes and flushes each response in a single line on stdout. **Match responses by `id`.** Requests run concurrently and replies arrive in completion order.
 
-Every request carries an `id`, which the response echoes. Any failure answers `{"id":n,"ok":false,"error":"…"}`. A line that is not JSON answers with `"id":null`. A panic while handling a request answers `"error":"worker panicked"`.
+The default thread count follows available parallelism, between two and eight. Override it with `--threads`. Closing stdin lets accepted requests finish before the worker exits.
 
-Any response can also carry these fields:
+Debug logs go to stderr only with `NPM_REFLINK_DEBUG`. Both the worker and `fast-path --git-session` ignore `SIGPIPE`. A closed pipe returns `BrokenPipe` so cleanup can release locks and remove staging directories.
 
-- `"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size","project":"/abs"}]`, on the first response only, lists the damaged Store Entries the Entry Checks after earlier installs set aside. `project` is where the install that used the entry ran. `package` is missing when the entry's `package.json` can't be read. A Fast-Path answer has the same field. The hook prints one warning per entry and project, or a single one for more than three.
-- `"checksEntries":true` says the worker used or added Store Entries. It starts `check-entries` for them after stdin closes, so the hook doesn't kill it when npm exits.
+### Errors and optional fields
 
-`umask` is npm's `umask` config (pacote's `opts.umask`): a non-negative integer that defaults to `0` when absent. Only its permission bits (`& 0o777`) count, because pacote applies it as `mode & ~umask`.
+Failures return `{"id":4,"ok":false,"error":"…"}`. Invalid JSON gives `"id":null`. A panic gives `"error":"worker panicked"`.
 
-Paths (`dest`, `src`, `cwd`, `cachePath`) must be absolute.
+The first response can include earlier repairs. Fast-Path replies use the same field.
+
+```json
+{"repaired":[{"package":"left-pad@1.3.0","integrity":"sha512-…","damage":"`index.js` changed size","project":"/abs"}]}
+```
+
+`project` names the install that used the entry. An unreadable manifest omits `package`. The hook warns per entry and project, combining more than three warnings.
+
+`"checksEntries":true` means the worker used or added entries. The hook leaves it running at npm exit so it can start `check-entries` after stdin closes.
+
+### Paths and permissions
+
+Use absolute paths for `dest`, `src`, `cwd` and `cachePath`. Pass npm's `opts.umask` as a nonnegative integer (default zero). Only `umask & 0o777` matters because pacote applies `mode & ~umask`.
 
 ## Operations
 
@@ -30,7 +45,18 @@ Paths (`dest`, `src`, `cwd`, `cachePath`) must be absolute.
 
 ### `extract`
 
-`{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}` → `{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}` or `{"id":1,"ok":true,"hit":false,"reason":"not-cached"}`.
+Send the package integrity and destination.
+
+```json
+{"id":1,"op":"extract","integrity":"sha512-…","dest":"/abs","mutable":false,"umask":0}
+```
+
+The worker returns a hit or a miss.
+
+```json
+{"id":1,"ok":true,"hit":true,"source":"store","mutable":false}
+{"id":1,"ok":true,"hit":false,"reason":"not-cached"}
+```
 
 - `"manifestBins":["bin/cli.js"]` holds the bin targets of the registry manifest when pacote extracts by manifest. The worker marks those files executable, as pacote does. It must be an array of strings.
 - With `"manifestKey":{"packument":"https://…","version":"1.0.0"}` next to `manifestBins`, the worker also records the bin targets in the Package Store's `v2/manifest-bins` memo. The record is tied to the digest of npm's cached packument, and only when that packument declares the same bin targets for the version.
@@ -95,10 +121,15 @@ It replaces the package folder `dest` with the Built Store Entry for `key`, keep
 - It stages beside `dest`, in `.npm-reflink-stage.npm-reflink-tmp-<pid>-b<id>-<name of dest>`. `hook.cjs` derives the same name to recover `dest` if the worker dies mid-request. If npm dies too, the next install removes the folder. `<id>` keeps only ASCII letters, digits, `-` and `_` of the request id, at most 32 of them.
 - Before it renames anything, it writes `{"id":8,"staged":{"dest":"<dev>:<ino>","staging":"<dev>:<ino>"}}`: the identities of `dest` and of the staging directory. Only then does it write the final response. A rename keeps a directory's identity, so after the swap `dest` has the staging identity. That is how the hook tells this request's restore apart from another install's tree at `dest`.
 - If writing the `staged` line fails, the request fails before it changes `dest`.
-- `dependencies` lists the installed direct dependencies that run no scripts. For a bundled one, `integrity` is the bundler's and `bundlePath` is the folder inside the bundler's tarball. `bins` lists the bin targets that npm links. `kept` is `true` when the dependency isn't in npm's build list, so the install kept its folder from an existing `node_modules` and someone may have edited it. `keptDependencies` lists the kept packages further down the dependency tree the same way, with their location as `name`. If a kept dependency has no Store Entry, or its paths, symlink targets, execute bits or contents differ from it, it answers `"reason":"dependency-changed"` before it changes `dest`. A file with the size and exact mtime of the Store Entry's file counts as having its contents ([ADR 0015](adr/0015-trust-size-and-mtime-of-kept-files.md)). When the entry records a hardlink to a file of one of them, the restored file is linked to that dependency's file again. If the file is missing, or its size or execute bit differs, it answers `"reason":"no-link-target"` before it changes `dest`.
+- `dependencies` lists direct installed dependencies without scripts. Bundled entries use the bundler's `integrity` and their own `bundlePath` inside it. `bins` lists linked targets.
+- `kept: true` means npm retained the folder outside its build list. `keptDependencies` describes retained transitive packages, using their locations as `name`.
+- Before touching `dest`, return `dependency-changed` for a missing retained Store Entry or different paths, symlinks, modes or contents. [Matching size and exact mtime](adr/0015-trust-size-and-mtime-of-kept-files.md) count as a content match.
+- Restore recorded hardlinks to dependency files. A missing target or different size or execute bit returns `no-link-target` before changing `dest`.
 - `linkedBins` lists the package's own bin targets that npm links, relative to `dest`. If the entry holds one of them without the execute bit, it answers `"reason":"command-not-executable"` before it changes `dest`. `key.package.unlinkedBins` names the targets of the package (`:<target>`) and of its direct dependencies (`<name>:<target>`) that npm leaves without the bit, because another package has the command's name.
 - `key` has a version, 3 since v0.7.1. Builds that v0.7.0 or an earlier release saved have version 2, so no request finds them: those releases didn't compare dependencies before a save, and a build may come from an edited one. The package's scripts run once more after the upgrade, and `gc` removes the old entry by last use.
-- An entry under the key for requests without `dependencies` has no such record. A request with `dependencies` also looks there, though since version 3 of the key no save leaves one for it to find. On its first use the worker compares such an entry with the dependencies. If the entry holds a copy of one of their files that the package didn't publish, a hardlink was lost, and the answer is `"reason":"lost-link"`, and an empty note under a third key keeps that answer. Otherwise it is saved again under the new key, with hardlinks to the same files. So each entry is compared once.
+- An entry under the key for requests without `dependencies` has no such record. A request with `dependencies` also looks there, though since version 3 of the key no save leaves one for it to find. On its first use the worker compares such an entry with the dependencies.
+
+  If the entry holds a copy of one of their files that the package didn't publish, a hardlink was lost, and the answer is `"reason":"lost-link"`, and an empty note under a third key keeps that answer. Otherwise it is saved again under the new key, with hardlinks to the same files. So each entry is compared once.
 - On a platform without stable identities, it touches nothing and answers `"reason":"no-identity"`.
 
 ### `build-ingest`
@@ -107,9 +138,19 @@ It replaces the package folder `dest` with the Built Store Entry for `key`, keep
 
 It saves the package folder `src`, after its install scripts ran, as the Built Store Entry for `key`. `nodeModules` is an optional list of strings.
 
-Once it has copied `src` into the store's staging folder, it writes `{"id":9,"projectIsRead":true}`. From then on it needs nothing from the project: it records and publishes the copy. The hook waits for this line before something can change the package: the scripts of workspaces and of the project, the removal of a failed optional dependency, and npm undoing a failed install. It waits for the answer before npm exits, because a container or CI job that ends with npm would kill the worker and lose the build. If the worker dies after the line, a staging folder is left, which `gc` removes. The entry's contents are hashed by its first [Entry Check](adr/0012-check-store-entries-against-a-record.md#why-saving-a-build-doesnt-hash), which the save owes.
+After copying `src` to staging, the worker sends `{"id":9,"projectIsRead":true}`. It can now publish without reading the project again.
 
-With `dependencies` and optional `keptDependencies`, a file of `src` that is the same file (device and inode) as a file of a direct dependency is an empty file in the entry. Its path, the dependency, the path there, the size and the mode go into `node_modules/.npm-reflink-links.json` inside the entry. If the dependency's file has other contents than in its Store Entry, the build is skipped. It is also skipped when a direct dependency or a kept one differs from its Store Entry in paths, sizes, symlink targets or execute bits, and when a `kept` one differs in contents or has no Store Entry. The contents of a dependency the install has just unpacked aren't read, so saving after `npm ci` doesn't read every dependency. The single carriage return npm removes from a Windows shebang line is allowed only on a file listed in `bins` whose remaining bytes still match. The dependency's `bins`, the targets npm links, have to be executable, because npm has made them so before a build is saved. Such an entry has another key than one saved without `dependencies`, so a release that doesn't know the record never finds it.
+The hook waits for that message before workspace or root scripts, optional package removal or rollback. It waits for the final reply before npm exits so CI can't kill the worker mid-save. After a crash, `gc` removes abandoned staging directories. The [first Entry Check](adr/0012-check-store-entries-against-a-record.md#why-saving-a-build-doesnt-hash) hashes the contents.
+
+#### Saving links and validating dependencies
+
+With `dependencies`, a matching device and inode identify a hardlink into a direct dependency. Store an empty placeholder plus a record in `node_modules/.npm-reflink-links.json` containing both paths, dependency, size and mode. A separate key prevents older releases reading these entries.
+
+Skip the save if:
+
+- A linked file differs from its Store Entry, or a direct or retained dependency differs in paths, sizes, symlink targets or modes.
+- A retained dependency lacks a Store Entry or a dependency file has different contents. Files whose size and exact mtime match the Store Entry skip reading contents.
+- A linked `bins` target lacks execute permission. Only listed bins may lose one carriage return in a Windows shebang, and the remaining bytes must match.
 
 `build-*` requests validate `key` before they touch the store. Without a Built Store Entry, `build-extract` writes only the store's key secret, if the store has none. It answers first and creates the secret while the script runs, because that waits for the disk and `build-ingest` needs it next. `build-ingest` checks `src` before it writes, so a skipped request writes nothing.
 
@@ -117,13 +158,15 @@ With `dependencies` and optional `keptDependencies`, a file of `src` that is the
 
 `{"id":13,"op":"isolate-tree","cwd":"/abs","umask":0}` → `{"id":13,"ok":true,"given":2,"recorded":false,"trees":["node_modules"]}`.
 
-It makes sure that the project's own scripts can't write to a file something else uses. It runs `npm_reflink_core::fast_path::OwnFiles::give_before_scripts` on every `node_modules` of the project, the same folders as `own-files`. Under the project lock, each file with a hardlink outside these folders gets its own copy.
+It makes sure that scripts of the project, its workspaces and its `file:` folders can't write to a file something else uses. It runs `npm_reflink_core::fast_path::OwnFiles::give_before_scripts` on every `node_modules` of the project, the same folders as `own-files`. Under the project lock, each file with a hardlink outside these folders gets its own copy.
 
 - `given` counts the copied files. `recorded` is true when the attribute on `node_modules` answered, so it looked at no file. `trees` lists the folders for a later `own-files` `renew`.
 - It skips a file or folder it isn't allowed to read, copies the rest and then answers with an error. After any other failure, such as a full disk, it stops and answers with an error. Each file it had copied by then keeps its copy, and the next request copies only the rest.
 - With an error the scripts may run on shared files, so it queues the project's Store Entries for the next [check](#check-entries).
 
-The hook sends it with hardlinks on, before `Arborist#reify` and before `@npmcli/run-script`, when an install npm finishes or `npm rebuild` runs the project's or a workspace's scripts. With `--ignore-scripts` on npm 10 it sends it before the first `prepare` script of a linked folder. It has 30 minutes, as `give` has. The hook only logs a failure with `NPM_REFLINK_DEBUG=1`, and npm goes on. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead.
+The hook sends it with hardlinks on, before `Arborist#reify` and before `@npmcli/run-script`, when npm runs project or workspace scripts during an install, `npm rebuild` or `npm uninstall`. It sends it before the first script of a `file:` folder (and for the folder's own `node_modules` if present), and with `--ignore-scripts` on npm 10 before the first `prepare` script of any linked folder. It has 30 minutes, as `give` has. With `NPM_REFLINK_HARDLINKS=0` it sends `own-files` instead.
+
+If the worker reports a copy error, the hook logs it with `NPM_REFLINK_DEBUG=1` and npm continues. If the worker fails to start or stops without replying to `isolate-tree` or an `own-files` check or copy, the hook stops npm before a project, workspace or `file:` folder script runs. The same guard applies when npm takes over after the Fast-Path binary fails to start. Empty lifecycle events still succeed. An implicit `node-gyp rebuild` counts as an install command. A failed `renew` only affects the record for the next install.
 
 ### `own-files`
 
@@ -136,6 +179,17 @@ The hook sends `check` and `give` with `NPM_REFLINK_HARDLINKS=0`, where it would
 - `renew`, with the `trees` of the `check`, records the tree again after npm wrote the Hidden Lockfile. It records nothing when the project has a `node_modules` that isn't in `trees`.
 
 The hook prints a warning between `check` and `give`, and another one when either fails.
+
+### `isolate-for-scripts`
+
+`{"id":16,"op":"isolate-for-scripts","cwd":"/abs","dirs":["/abs/node_modules/pkg"],"umask":0}` → `{"id":16,"ok":true,"scope":"direct-dependencies","isolatedFiles":2,"isolatedDirs":1,"trees":[]}`.
+
+It runs `npm_reflink_core::fast_path::isolate_before_dependency_scripts` before dependency lifecycle scripts start, after Build Cache hits have been restored ([ADR 0022](adr/0022-isolate-dependencies-before-scripts.md)).
+
+- With `CAP_DAC_OVERRIDE` (such as `root` on Linux) or `NPM_REFLINK_HARDLINKS=0`, `scope` is `"whole-tree"` and it delegates to `OwnFiles::give_before_scripts`, returning `trees` for later `own-files` `renew`.
+- Without `CAP_DAC_OVERRIDE`, `scope` is `"direct-dependencies"`. It expands `dirs` with each package's installed direct dependencies from `package.json` (`dependencies`, `optionalDependencies`, `peerDependencies`, `peerDependenciesMeta`, following `.store` symlinks), isolates them in one locked batch, and registers remaining hardlinked entries for background `check-entries`.
+- For packages extracted in the same worker session without xattr markers, the worker uses the integrity recorded during `extract` or `git-extract` even before `node_modules/.package-lock.json` exists.
+- The hook treats a failure as fatal and does not start scripts against exposed store files.
 
 ### `isolate-package`
 

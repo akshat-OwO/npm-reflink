@@ -27,7 +27,7 @@ pub(super) struct FileFacts {
     pub(super) size: i64,
     pub(super) seconds: i64,
     pub(super) nanos: i64,
-    pub(super) is_executable: bool,
+    pub(super) mode: u32,
 }
 
 pub(super) fn parse(mut buffer: &[u8], count: usize, entries: &mut Vec<Entry>) -> Option<()> {
@@ -70,7 +70,7 @@ fn parse_entry(mut entry: &[u8]) -> Option<Entry> {
             size: i64::from_ne_bytes(take(fields)?),
             seconds,
             nanos,
-            is_executable: mode & 0o100 != 0,
+            mode: mode & 0o7777,
         }),
         _ => return None,
     };

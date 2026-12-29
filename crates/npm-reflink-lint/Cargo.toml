@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1.13"
 
 [lints]
 workspace = true

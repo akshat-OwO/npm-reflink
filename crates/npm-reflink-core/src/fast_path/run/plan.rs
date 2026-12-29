@@ -1,10 +1,11 @@
 use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
 use super::{
-    LoadedProject, Pass, RunCtx,
+    LoadedProject, Pass, Resolution, RunCtx,
     private_files::{
         entries_scripts_may_change, give_own_files_before_scripts, own_files, trees_with_own_files,
     },
+    resolve_here::resolve_here,
     unchanged::answer_if_unchanged,
 };
 use crate::{
@@ -21,7 +22,8 @@ use crate::{
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
-            project_has_any_scripts, publish_noop, root_has_project_scripts,
+            plan_has_linked_prepare, project_has_any_scripts, publish_noop,
+            root_has_project_scripts, root_scripts_need_npm_in_place,
         },
         noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
@@ -31,6 +33,7 @@ use crate::{
             post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
+        scripts::npm_runs_ignored_prepare,
     },
     hidden_lockfile::{NoopTree, noop_tree_state},
     npm_support::blocked_npm_major,
@@ -94,6 +97,7 @@ pub(super) fn evaluate<'r>(
     materializer: &'r dyn PackageMaterializer,
     early: Option<&EarlyStaging<'_>>,
     pass: Pass,
+    resolution: &mut Resolution,
 ) -> Result<ControlFlow<FastPathResult, RunCtx<'r>>, FastPathError> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -115,7 +119,7 @@ pub(super) fn evaluate<'r>(
     if !opts.post_resolve() && pass == Pass::First {
         recover_interrupted(opts, materializer, &owned);
     }
-    let evaluated = evaluate_dir_skipping(
+    let mut evaluated = evaluate_dir_skipping(
         &opts.cwd,
         opts.command.as_deref(),
         &opts.npm_argv,
@@ -126,6 +130,11 @@ pub(super) fn evaluate<'r>(
         &opts.integrity_dirs(),
         &owned,
     );
+    if pass == Pass::First
+        && let Some(resolved) = resolve_here(opts, &evaluated, &owned, resolution)
+    {
+        evaluated = resolved;
+    }
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
     let resolvable = evaluated.resolvable;
@@ -183,11 +192,17 @@ pub(super) fn evaluate<'r>(
             return Ok(ControlFlow::Break(result));
         }
     };
-    if opts.post_resolve() {
+    if let Some(resolved) = &opts.resolved_lockfile {
+        plan.recomputed
+            .unsaved_root
+            .clone_from(&resolved.unsaved_root);
         plan.engine_warnings.clear();
         plan.config_warnings.clear();
     }
-    progress::configure(plan.progress && plan.loglevel != "silent", plan.color);
+    progress::configure(
+        plan.progress && plan.loglevel != "silent",
+        plan.color.paints_terminals(),
+    );
     if pass == Pass::First {
         progress::done(progress::StepKind::Plan, || {
             let packages = plan
@@ -287,8 +302,9 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     }
     if !opts.post_resolve()
         && ctx.materializer.hardlinks_enabled()
-        && !ctx.plan.ignore_scripts
-        && project_has_any_scripts(&opts.cwd, &ctx.manifests)
+        && ((!ctx.plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &ctx.manifests))
+            || (npm_runs_ignored_prepare(&ctx.policy, ctx.npm_major)
+                && plan_has_linked_prepare(&opts.cwd, &ctx.plan, &ctx.manifests)))
     {
         let _ = give_own_files_before_scripts(ctx);
     }
@@ -354,11 +370,15 @@ pub(super) fn noop_or_in_place(
                     ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
                 ));
             }
-            let runs_scripts = !ctx.plan.ignore_scripts
-                && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
-                    || !res.script_plan.is_empty());
+            let runs_scripts = (!ctx.plan.ignore_scripts
+                && root_has_project_scripts(&ctx.manifests.root, &opts.cwd))
+                || !res.script_plan.is_empty();
             if res.status == FastPathStatus::Noop {
-                if opts.post_resolve() && runs_scripts {
+                if opts.post_resolve()
+                    && (!res.script_plan.is_empty()
+                        || (!ctx.plan.ignore_scripts
+                            && root_scripts_need_npm_in_place(&ctx.manifests.root, ctx.npm_major)))
+                {
                     return Ok(ControlFlow::Break(
                         ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
                     ));
@@ -428,6 +448,8 @@ pub(super) fn noop_or_in_place(
                             return Ok(ControlFlow::Break(ctx.emit_fallback(SHARED_FILES_REASON)));
                         }
                     }
+                    let all_mutable = !ctx.plan.ignore_scripts
+                        && root_has_project_scripts(&ctx.manifests.root, &opts.cwd);
                     ctx.plan
                         .nodes
                         .retain(|node| keep.contains(node.path.as_str()));
@@ -435,6 +457,7 @@ pub(super) fn noop_or_in_place(
                     in_place = Some(InPlace {
                         full,
                         delta,
+                        all_mutable,
                         checked_trees,
                         _lock: lock,
                     });

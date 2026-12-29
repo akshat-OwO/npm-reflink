@@ -136,6 +136,13 @@ pub(super) fn is_linked_tree_up_to_date(
         if ws_entry.link || ws_entry.version.as_deref() != ws_meta.version.as_deref() {
             return false;
         }
+        if let Some(manifest) = manifests.workspaces.get(ws_rel)
+            && (ws_entry.bin.is_some() || manifest.bin.is_some())
+            && ws_entry.normalized_bins(Some(&ws_meta.name))
+                != manifest.normalized_bins(Some(&ws_meta.name))
+        {
+            return false;
+        }
         let ws_dir = cwd.join(ws_rel);
         let Ok(ws_meta_fs) = fs::symlink_metadata(&ws_dir) else {
             return false;
@@ -227,12 +234,10 @@ pub(super) fn is_linked_tree_up_to_date(
         if fs::metadata(cwd.join(&bin.link_rel_path)).is_ok() {
             continue;
         }
-        let target_abs = match (&bin.workspace_target, &bin.store_target) {
-            (Some(ws), _) => cwd.join(ws).join(&bin.target_rel_in_pkg),
-            (None, Some(store_rel)) => cwd.join(store_rel).join(&bin.target_rel_in_pkg),
-            (None, None) => cwd.join(&bin.node_path).join(&bin.target_rel_in_pkg),
+        let Some(ws) = &bin.workspace_target else {
+            return false;
         };
-        if fs::symlink_metadata(&target_abs).is_ok() {
+        if fs::symlink_metadata(cwd.join(ws).join(&bin.target_rel_in_pkg)).is_ok() {
             return false;
         }
     }

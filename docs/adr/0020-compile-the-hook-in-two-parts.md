@@ -1,8 +1,11 @@
 # Compile the hook in two parts
 
-The hook is one file, but Node compiles it in two parts. The first part is what an install from `package-lock.json` runs. The loader compiles it when npm starts. The later part is the code for installs that go through npm's resolver or installer: the Extract Hook, Resolution Prefetch, reading the Packument Index, the Post-Resolve Fast-Path and most patches to npm. The hook compiles it when an install first needs it, from the text the loader already read. Each part has its own V8 code cache.
+Keep one file and give each half its own V8 code cache.
 
-An install with a lockfile never calls about half of the hook. As one part, every such install read the code cache of all of it, and the first install in a home compiled all of it before npm could go on.
+- At startup, compile the part that installs from `package-lock.json`.
+- On demand, compile the Extract Hook, Resolution Prefetch, Packument Index reader, post-resolution install and most npm patches. Reuse the text the loader already read.
+
+Locked installs skip about half the hook. Previously even those installs read the full cache and the first run compiled everything before npm could start.
 
 ## Rules
 
@@ -15,6 +18,15 @@ An install with a lockfile never calls about half of the hook. As one part, ever
 ## The first install in a home
 
 There is no code cache yet, so someone has to compile the later part, and an install that never uses it shouldn't wait for that. The first install therefore compiles it while the binary works. If the project has a lockfile, the hook starts the binary without blocking right away and compiles in the meantime. In every other install the binary starts blocking, and only starts again without blocking if it has something to download ([ADR 0018](0018-download-plain-registry-tarballs-in-rust.md)). An install that ends without such a wait compiles the later part when npm exits.
+
+## The first part's cache waits for a clean Fast-Path
+
+When the first install falls back to npm, downloads packages through Node (`pacote`), or runs npm's lifecycle loader, two things weaken the code cache written at exit: the Fast-Path finish code may never run, and V8 flushes unused bytecode after repeated major garbage collections (`--flush-bytecode`). Every later warm install would otherwise keep using that depleted cache until the next hook or Node update.
+
+The first part therefore uses two cache paths, matching the later part's pattern:
+
+- A clean Fast-Path install that neither loads the later part nor loads npm's lifecycle API writes the main cache (`*.v8cache`) directly.
+- Any other served install writes a provisional `partial-` cache. Later installs read the main cache first and fall back to `partial-`. The first clean Fast-Path install upgrades `partial-` to the main cache at exit and removes `partial-`. After that, installs hit the main cache on the first read and register no exit handler.
 
 ## The later part's cache is written twice
 

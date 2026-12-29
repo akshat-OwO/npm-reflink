@@ -1,11 +1,16 @@
 # Store Entries keep the tarball's bin modes
 
-Plain `npm ci` gives a registry package's files the tarball's execute bits, except for the files the registry manifest's `bin` names, which pacote marks executable while it unpacks (`isPackageBin` in `lib/fetcher.js`). It never adds execute bits to a bin that only the lockfile or the tarball's `package.json` declares. Builds up to v0.3.0 marked every bin the tarball's `package.json` declares executable at Ingestion, so when the registry manifest and the tarball disagree, a hooked install left `0755` where npm leaves `0644` ([#122](https://github.com/akshat-OwO/npm-reflink/issues/122)).
+pacote's `isPackageBin` in `lib/fetcher.js` adds execute bits only for commands in the registry manifest. A lockfile or tarball declaration alone doesn't qualify.
+
+Through v0.3.0, Ingestion made every command in the tarball's `package.json` executable. When manifests disagreed, npm-reflink produced `0755` where npm produced `0644` ([#122](https://github.com/akshat-OwO/npm-reflink/issues/122)).
+
 
 Store Entries now keep the tarball's execute bits for every file. Materialization adds execute bits only to the targets the registry manifest's `bin` names, as pacote does:
 
-- **Fast-Path Install** reads them from the version's manifest in npm's cached packument when present (recording them in `<store>/v2/manifest-bins` with the packument body's SHA-512), and falls back to `<store>/v2/manifest-bins` when npm's cache has no packument (keeping warm Package Stores on the Fast-Path even when npm's `_cacache` is empty), for each node whose lockfile entry has no `resolved`. When npm's index still names a packument whose body is missing, npm refetches it, so the memo stands in only if its record names that same digest. When neither has the manifest, or the cached body is corrupt or unparseable, the install falls back to npm.
-- **Extract Hook** awaits `fetcher.manifest()`, sends the worker the manifest's bin targets (recording them in `v2/manifest-bins`, tied to the cached packument's digest only when that packument declares the same targets), and wraps `bin-links/lib/fix-bin.js` so `chmod` never reaches a read-only Package Store file through a hardlink (even for bins declared only in the registry manifest). A hardlink that is already executable stays as it is, and any other is detached before `chmod` runs.
+- **Fast-Path Install.** For each entry without `resolved`, read bin targets from the cached version manifest. Save them with the packument's SHA-512 in `<store>/v2/manifest-bins`. If npm lacks the packument, try that record so a warm store still works with an empty `_cacache`.
+
+  When npm's index still names a packument whose body is missing, npm refetches it, so the memo stands in only if its record names that same digest. When neither has the manifest, or the cached body is corrupt or unparseable, the install falls back to npm.
+- **Extract Hook.** Await `fetcher.manifest()` and send its bin targets to the worker. Tie the memo to the cached digest only if both sets of targets agree. Wrap `bin-links/lib/fix-bin.js` to protect shared files, including commands only the registry declares. Keep executable hardlinks and detach others before `chmod`.
 
 ## Decisions
 

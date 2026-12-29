@@ -1,4 +1,15 @@
 const BUILD_CONFIG_LAYERS = ['default', 'builtin', 'global', 'user', 'project', 'env', 'cli'];
+const ISOLATE_SCRIPTS_TIMEOUT_MS = 30 * 60_000;
+
+function pendingDepScriptDirs(path, where, scriptPlan, isBuilt) {
+  const dirs = new Set();
+  for (const item of scriptPlan) {
+    if (!item.isWorkspace && !isBuilt(item)) {
+      dirs.add(path.resolve(where, item.cwdRel));
+    }
+  }
+  return [...dirs];
+}
 
 function buildCacheConfig(config, env = process.env) {
   if (!config || !config.loaded || !(config.data instanceof Map)) {
@@ -96,6 +107,9 @@ function createBuildCache({
   return {
     hits,
     where,
+    get dead() {
+      return worker.dead;
+    },
     async serve() {
       const done = new Map();
       const restore = async (entry) => {
@@ -150,6 +164,26 @@ function createBuildCache({
           .filter((entry) => !hits.has(entry.location) && !skip.has(entry.location))
           .map((entry) => requests.save(entry)),
       );
+    },
+    async isolateForScripts(dirs) {
+      const res = await worker.request(
+        { op: 'isolate-for-scripts', cwd: where, dirs, umask },
+        { timeoutMs: ISOLATE_SCRIPTS_TIMEOUT_MS },
+      );
+      if (!res || !res.ok) {
+        throw new Error((res && res.error) || 'the npm-reflink worker stopped');
+      }
+      return res;
+    },
+    async renewOwnFiles(trees) {
+      if (!trees || trees.length === 0) {
+        return;
+      }
+      try {
+        await worker.request({ op: 'own-files', step: 'renew', cwd: where, trees, umask });
+      } catch (err) {
+        debugLog(`own files: not recorded: ${err && err.message}`);
+      }
     },
     published: requests.published,
     report: requests.report,
@@ -317,7 +351,7 @@ function arboristScriptGate(fs, path, arboristLib) {
     return (node, options) =>
       Boolean(options.dangerouslyAllowAllScripts) ||
       Boolean(node.isWorkspace) ||
-      isScriptAllowed(node, options.allowScripts) === true;
+      isScriptAllowed(node.target || node, options.allowScripts) === true;
   }
   if (source.includes('isScriptAllowed(node, this.options.allowScripts) === false')) {
     return (node, options) =>

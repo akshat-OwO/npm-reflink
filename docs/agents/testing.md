@@ -2,52 +2,38 @@
 
 ## Decide what would fail
 
-Before adding a test, name the change a user would notice if the code broke. Search for that behaviour in the core tests, CLI tests and parity fixtures. If an existing case already sets up the same inputs, add the missing assertion there. If it already catches the failure, skip the new test.
+Name the regression a user would see. Search for the behaviour, its fixture and its reason code (`IneligibleReason` or `FALLBACK_REASONS`). Extend an existing case if it has the right inputs. Skip a new test if the regression is already covered.
 
-For a bug, run the smallest reproducer against the broken code. Check that it fails for the expected reason and passes with the fix. For new behaviour, try removing the behaviour locally and confirm the test goes red. Undo the experiment. A test that still passes needs a better assertion.
+For a bug, reproduce the failure before fixing it. For new behaviour, temporarily remove it and check that the test fails for the right reason. Undo the experiment.
 
-- A successful exit alone misses a silent fallback. For a Fast-Path regression, check which path ran **and** compare the installed result with plain npm.
-- A mock that returns the expected tree, a search for a line of source, or a second copy of the implementation in the assertion proves little. Assert an independent result, such as the target of a competing bin link.
-- Check the failure path too when it matters. For a rejected install, compare the exit code, diagnostic and state left on disk. A missing fixture or an early skip must not satisfy the assertion.
-
-Before keeping a negative assertion, check what happens with empty output. For example, verify that help lists public commands as well as hiding internal ones. Exercise JavaScript entry guards with accepted and rejected inputs. Counting occurrences of a condition in the source cannot tell whether it runs.
+- A Fast-Path test must show which path ran and compare the result with plain npm. An exit code alone can hide a fallback.
+- For failures, check the exit code, diagnostic and state left on disk. Missing fixtures and early skips must fail.
+- Pair negative checks with positive evidence. For example, help must list public commands and hide internal ones. Exercise JavaScript entry guards with accepted and rejected inputs.
+- Check an independent outcome such as a competing bin link's target. Avoid assertions on source text, mocks that supply the expected answer and copies of the implementation.
 
 ## Pay for real npm only where it adds evidence
 
-Use a table of core cases for parsing, planning, eligibility and cache keys. Use a temporary directory for filesystem behaviour. Run real npm when its resolver, environment, lifecycle scripts, output or resulting tree determines the answer. Prefer the local registry and the smallest fixture that reproduces it.
+Choose the first layer that can detect the regression. In the PR explain why the cheaper layer would miss it.
 
-Count the processes a change starts, including probes, warm-ups, both sides of a comparison and loops. One new loop over two commands and four formats can cost 16 npm launches per matrix cell. Reuse plain npm results only for identical inputs, including config, paths a script sees, umask and prior state. Keep mutable projects, caches and stores isolated unless sharing is the behaviour under test.
+1. Add a table row in `tests.rs` for parsing, planning, cache keys or eligibility.
+2. Use a temporary directory for filesystem behaviour.
+3. [Load the hook bundle](#test-hook-code) in Node and call a test export.
+4. Use real npm for resolution, environment, scripts, output or the resulting tree. Prefer a local registry and the smallest fixture.
 
-For a new or expanded end-to-end case, report the extra npm launches and why a cheaper check misses the regression. Compare affected tests before and after with the same npm and runner. Use `cargo nextest run --workspace --no-fail-fast` for the CI workload. Record slow cases separately from elapsed time because tests overlap. Never assert a speed threshold in a test.
+Count probes, warm-ups, comparisons and loops. Two commands across four formats with a baseline can add 16 launches per matrix cell. CI already covers npm majors. Never loop over them in a test.
 
-When merging or removing cases, list each old test and its surviving assertions in the PR. Preserve the tree, both lockfiles, bin links, scripts, output and exit status wherever checked. For suite reductions, compare Rust line and branch coverage including the spawned CLI, plus V8 line coverage for the hook. Equal totals can hide a lost case. Inspect differences by file and branch even when CI is green. Run V8 coverage with `NODE_DISABLE_COMPILE_CACHE=1` so cached code cannot distort the report.
+Reuse a baseline only when config, script-visible paths, umask and prior state match. Isolate mutable projects, caches and stores unless the test covers sharing.
+
+### Report the cost
+
+For each new or expanded end-to-end case, report extra npm launches and why they're necessary. Compare before and after on the same npm and runner. Run `cargo nextest run --workspace --no-fail-fast` for the CI workload. Record slow cases separately because tests overlap. Never assert a timing threshold.
 
 ## Keep the suite lean
 
-PR #199 removed a net 39,000 lines of tests across the workspace without losing coverage. `hook_e2e.rs` alone went from 15,858 lines to 4,739. Nothing caps the number of tests. These rules and the 800-line limit per test file keep the bloat from coming back.
-
-- **One regression, one owner.** Before adding a test, `rg` for the behaviour's name, its reason code (an `IneligibleReason` variant or a `FALLBACK_REASONS` key) and its fixture. If a test already sets up the same inputs, add your assertion to that test. Never copy its setup into a new one. Name a test after the behaviour a user sees, not after the function it calls.
-- **Pick the cheapest layer that can fail.** Take the first rung that can observe the regression:
-  1. A table case in the module's `tests.rs`, for parsing, planning, keys and eligibility reasons.
-  2. A temporary-directory test, for filesystem behaviour.
-  3. A Node test that `require`s the hook bundle and calls a test-only export ([Test hook code](#test-hook-code)).
-  4. A real npm e2e test.
-
-  State the rung in the PR, and why the rung above it misses the regression.
-- **Tables, not copies.** Tests that differ only in inputs become one table-driven test. Put a `case` label in every assertion message, so a new case is one row and a failure names its row.
-- **Every real-npm test pays for itself.** Count the npm launches it adds, as above. Extend an existing scenario with one more assertion before you add a scenario. Never loop over npm majors inside a test. CI already runs the matrix.
-- **Split by behaviour before 800 lines.** When a test file nears the limit, split it into a directory test target or a `tests/` directory beside the module ([Where tests live](#where-tests-live)). Don't get under the limit by moving setup into helpers that hide what a test checks. When a topic module passes about 600 lines, look for duplicate setup first.
-- **Shared setup lives in `support.rs` or `tests/common/`.** Search `tests/common/` before writing a helper. A helper returns values. It doesn't assert on behaviour the calling test doesn't name.
-- **Delete as you replace.** A PR that adds a stronger test for a behaviour removes the weaker one in the same PR, and lists the old test and its surviving assertions, as above.
-
-Don't write these:
-
-- An assertion on source text or comments, such as slicing the hook between two comments. The comment ban removes the anchors, and any reorganization breaks the test.
-- A mock that returns the expected answer.
-- A second copy of the implementation used as the oracle.
-- A Fast-Path test that checks only for exit status 0.
-- Several tests that differ only in a flag a table already covers.
-- A unit test for a private one-line helper that its caller's tests already cover.
+- Name tests for visible behaviour. Combine input variants in one table and include a `case` label in assertion messages. Skip private helper tests when the caller already covers them.
+- Check for duplicate setup around 600 lines. [Split by behaviour](#where-tests-live) before 800. Keep setup visible and look in `support.rs` and `tests/common/` before adding helpers. Helpers return values and leave behaviour assertions to callers.
+- Remove superseded tests in the same PR. Map each removed test to surviving assertions for the tree, both lockfiles, links, scripts, output and exit status.
+- For reductions, compare Rust line and branch coverage including the spawned CLI. Compare hook V8 line coverage with `NODE_DISABLE_COMPILE_CACHE=1`. Inspect individual files and branches even when totals match.
 
 Copy this checklist into the description of a PR that adds tests:
 
@@ -109,7 +95,7 @@ A full test run leaves the temp directory as it found it, also when tests fail.
 - **Wait for a worker that outlives npm.** The worker writes Packument Indexes after npm exits, and would create a deleted store again. With `NPM_REFLINK_DEBUG=1` it inherits npm's stderr, so `Command::output()` returns only when it has exited. Without debug, wait for the index files before the test ends.
 - **Give a Node script its own `TMPDIR`.** If the script calls `mkdtemp` in `os.tmpdir()`, start it with `TMPDIR` set to a `TempDir`, so its folders go even when it throws.
 - **npm's compile cache is in `target/`.** npm writes compiled JavaScript to the temp directory unless `NODE_COMPILE_CACHE` is set. `.cargo/config.toml` sets it for `cargo test`, unless you set it yourself.
-- **Real-`$HOME` test sandbox guard.** `.cargo/config.toml` sets `NPM_REFLINK_TEST_SANDBOX=1` for `cargo test`. In debug/test builds (`cfg(debug_assertions)`), `hook`, `admin` (`enable`, `disable`, `gc`, `verify`), `store`, `git_cache` and `packument_index` write paths refuse targets that resolve directly under the OS user's real home (including `~/.npm-reflink`, relocated store symlinks and shell profiles) before touching disk, while allowing temporary `HOME` and store directories (including nested runner temp dirs). Compiled out of release builds (zero overhead).
+- **Protect the real home directory.** Cargo sets `NPM_REFLINK_TEST_SANDBOX=1`. With `cfg(debug_assertions)`, writes in `hook`, `admin`, `store`, `git_cache` and `packument_index` reject targets directly under the OS user's home before touching disk. This covers shell profiles and symlinks back to the real store. Temporary homes and nested runner directories remain available. Release builds omit this guard.
 - **Safe scratch cleanup.** Use `scripts/clean-scratch.sh <path>...` (supports `--dry-run`) to delete scratch folders containing read-only `0555`/`0444` Store Entries. It restores directory write bits without changing modes on hardlinked files or following symlinks, and refuses dangerous paths (`/`, `$HOME`, `$HOME/.npm-reflink`, top-level system dirs, repo root).
 
 - **Keep the `TempDir` alive.** In `Store::new(TempDir::new().unwrap().path())` the folder is deleted at the end of the statement, and the code under test creates it again. Bind the `TempDir` to a variable first.
@@ -166,7 +152,7 @@ cargo build --release -p npm-reflink-cli
 node scripts/nightly-parity/run.mjs --npm 10.9.11 --project markedjs/marked
 ```
 
-- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile. Each install starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
+- **What it runs:** `npm ci` with an empty and with a warm npm cache and Package Store, then `npm install` with and without the lockfile and `npm install --no-save` without the lockfile. After a successful locked install, `install-repeat` runs `npm install` again on the same tree. Every other scenario starts from a fresh checkout at the same path. Every shard uses one npm and moves to the next each day, so three nights cover npm 10, 11 and latest.
 - **What it compares:** the whole checkout with contents, modes and links, both lockfiles, the exit code, and npm's output without times, cache paths and the hook's debug lines. It ignores the order of neighbouring deprecation warnings and of neighbouring `EBADENGINE` warnings, which plain npm changes from run to run. npm-reflink doesn't update `yarn.lock` ([Other limitations](../platforms.md#other-limitations)), so an unchanged one in the project's folder is no difference when npm-reflink printed its warning about it.
 - **What counts as a difference:** when something differs, both sides run again. A difference plain npm doesn't reproduce itself is discarded. Its repeat asks the registry for fresh metadata, so a version published during the run is discarded too. One the second npm-reflink run doesn't show is reported as intermittent, since a race in the hook is a bug too. The first npm-reflink run sets `NPM_REFLINK_DEBUG` to learn the path, and the second doesn't, so debug output is never reported.
 - **What is skipped:** a project it can't fetch, and an install that still ends in a registry failure, a network failure, a full disk or an npm crash after three tries. Skipped is never counted as passed.
@@ -184,7 +170,7 @@ To add a project, append its repository, full commit SHA, path and traits to `co
 
 ```bash
 cargo build --release -p npm-reflink-cli
-node scripts/generated-parity/run.mjs --ci                              # the six PR projects
+node scripts/generated-parity/run.mjs --ci                              # the fourteen PR projects
 node scripts/generated-parity/run.mjs --ci --control                    # plain npm on both sides
 node scripts/generated-parity/run.mjs --seed scripts-foreground --seed scripts-required
 node scripts/generated-parity/run.mjs --npm 11 --seed 1797940000-12    # one project from a report
@@ -194,6 +180,7 @@ node scripts/generated-parity/run.mjs --npm 10 --npm 11 --npm latest --known   #
 node scripts/generated-parity/run.mjs --baseline-bin /path/to/main-bin --cases 30  # differential triage
 node scripts/generated-parity/run.mjs --seed 1797940000-12 --shrink-kind mode      # shrink a specific diff kind
 node scripts/generated-parity/run.mjs --assert-no-hardlinks --cases 30             # verify NPM_REFLINK_HARDLINKS=0
+node scripts/generated-parity/run.mjs --resolver --npm 11.11.0 --npm 11 --npm 12 --cases 60  # In-Process Resolver
 ```
 
 - **The seed is the project.** `generate.mjs` uses only the seed, so a seed gives the same project on every machine until someone changes the generator. `case.json` in the results keeps working after that.
@@ -202,21 +189,46 @@ node scripts/generated-parity/run.mjs --assert-no-hardlinks --cases 30          
 - **The rules are the nightly run's.** `compare.mjs`, `sandbox.mjs` and `compare-trees.cjs` decide what is a difference and what is noise, and stop the run when the harness changes a stored file.
 - **npm 10 repeats more often for nested bundles.** When a tarball bundles a package that has a bundle of its own, npm 10 doesn't always install the same packages. In one such project, a package was there after 3 of 40 plain installs. Before the harness reports a difference in such a project, plain npm runs up to 30 more times, and what differs in any of them is noise.
 - **Failures shrink.** Path failures keep the original steps, and lifecycle projects stay intact so only the exact generated scripts can run. For other failures, the report has a smaller project whose differences are all of kinds the generated one also had. Two bugs in one project can shrink to either one, so run the seed again after a fix. Pass `--shrink-kind <kind>` (repeatable or comma-separated: `tree`, `mode`, `lockfile`, `package-lock`, `hidden-lockfile`, `bin`, `bin-links`, `node_modules`, `project-files`, `exit`, `output`, `stdout`, `stderr`, `hook`, `hardlinks`) to lock the shrinker onto specific difference kind(s) so shrinking never collapses onto an unrelated warning or output difference.
-- **Differential baseline triage.** Pass `--baseline-bin <path>` (for example a release binary built from `main`) to replay differing seeds and seeds with a possible Fast-Path loss. A step that took `done`, `done-after-resolve` or `noop` on the baseline and none of them on head is a `new-regression`, even if the installed results match. Changes between those three paths are fine here. To replay a path regression, set `BASELINE_BIN` to the original baseline binary before running the printed command. For other differences the harness checks plain-npm stability. Each differing seed is classified as `new-regression`, `pre-existing`, `npm-flake`, or `known`, written to `triage.json` alongside `results.json` and summarized in a Markdown table. In differential mode, the script exits non-zero only on `new-regression`, a stopped `--known` case, or zero compared projects.
+- **Differential baseline triage.** Pass `--baseline-bin <path>` (for example a release binary built from `main`) to replay differing seeds and seeds with a possible Fast-Path loss. A step that took `done`, `done-after-resolve` or `noop` on the baseline and none of them on head is a `new-regression`, even if the installed results match. Changes between those three paths are fine here.
+
+  To replay a path regression, set `BASELINE_BIN` to the original baseline binary before running the printed command. For other differences the harness checks plain-npm stability.
+
+  Each differing seed is classified as `new-regression`, `pre-existing`, `npm-flake`, or `known`, written to `triage.json` alongside `results.json` and summarized in a Markdown table. In differential mode, the script exits non-zero only on `new-regression`, a stopped `--known` case, or zero compared projects.
 - **No-hardlinks check.** Pass `--assert-no-hardlinks` to run with `NPM_REFLINK_HARDLINKS=0` and fail if `node_modules` retains hardlinked files (`links > 1`). The check runs only on steps where plain npm exited 0, so npm-rejected installs that leave `node_modules` untouched produce no false positives.
-- **Known differences.** A run fails only on new ones. `known-issues.mjs` has a narrow rule for each known one: an open issue, or a difference listed under "Small differences from npm" in `docs/platforms.md` or too small to list. `known-cases.mjs` has the smallest project that shows it. The nightly run installs those too, and fails when one no longer differs, so the list can't go stale. Cases marked `timing` don't always differ, so they never fail it. The case for several failed install scripts is the only one that runs scripts. It is made and guarded by `lifecycle.mjs`, and both of its scripts wait until the other one has started, so it needs at least three CPUs. A machine with fewer skips it and says so. Delete the rule and the case in the pull request that fixes the difference.
+- **Projects for the resolver.** Few generated projects can use the [In-Process Resolver](../how-it-works.md#in-process-resolver), because most have a bundle, an override or a workspace. `--resolver` leaves these out, adds dense peer graphs with conflicts, optional peers and several versions of a package, aliases, upper-case names and published `workspaces` fields, and installs while every packument is fresh.
+
+  Run it after a change under `resolver/`. In its summary, `npm install` steps with `done` or `noop` never started npm's Arborist, and `done-after-resolve` steps did. On npm 11.11 and later the run fails when an install that needs the resolver never reaches it, because such installs match npm without testing anything.
+- **Known differences.** A run fails only on new ones. `known-issues.mjs` has a narrow rule for each known one: an open issue, or a difference listed under "Small differences from npm" in `docs/platforms.md` or too small to list. `known-cases.mjs` has the smallest project that shows it. The nightly run installs those too, and fails when one no longer differs, so the list can't go stale.
+
+  Cases marked `timing` don't always differ, so they never fail it. The case for several failed install scripts is the only one that runs scripts. It is made and guarded by `lifecycle.mjs`, and both of its scripts wait until the other one has started, so it needs at least three CPUs. A machine with fewer skips it and says so. Delete the rule and the case in the pull request that fixes the difference.
 - **Fast-Path share.** Random seeds without a baseline have no path expectations. The summary shows the share by npm version and step, and says which fallback reasons `docs/platforms.md` covers. If the share drops, the run proves less. A reason the docs don't cover breaks "Warm means Fast-Path" or needs a line there.
 - **Check the harness with `--control`.** It runs plain npm on both sides, skips hook path assertions and still requires lifecycle events. Any difference points to the harness or unstable plain npm behaviour.
 
-A failing night opens or updates one issue. It never closes it: the next night has other seeds, so a clean night doesn't show that a bug is gone. Reproduce each cause by hand and add its rule and case. File an issue only when npm-reflink installs something wrong or missing, fails where npm succeeds, or changes a file people commit. Then close the nightly one.
+A failing night opens or updates one issue. It never closes it: the next night has other seeds, so a clean night doesn't show that a bug is gone. Reproduce each cause by hand and add its rule and case.
+
+File an issue only when npm-reflink installs something wrong or missing, fails where npm succeeds, or changes a file people commit. Then close the nightly one.
 
 ### What the PR checks protect
 
-The `release scripts` job runs `--ci` with the existing release binary. [paths.mjs](../../scripts/generated-parity/paths.mjs) pins npm and the expected path of every step, including fallbacks. An explicit `--seed` for one of these projects on the pinned npm uses the same expectations. With `--baseline-bin`, the baseline supplies the expectations instead. A mismatch prints the seed, step number, expected and actual path, and reason. When changing the generator or npm pin, inspect every changed path against the previous binary before updating the table. The four original seeds cover hoisted and linked installs, workspaces, bundles and aliases. Two more exercise lifecycle scripts. Together they take 44 npm installs (six lockfile setups and 19 steps on both sides), plus the same five npm setup and version calls.
+The `release scripts` job runs `--ci` with the existing release binary. [paths.mjs](../../scripts/generated-parity/paths.mjs) pins npm and the expected path of every step, including fallbacks. An explicit `--seed` for one of these projects on the pinned npm uses the same expectations. With `--baseline-bin`, the baseline supplies the expectations instead. A mismatch prints the seed, step number, expected and actual path, and reason.
 
+When changing the generator or npm pin, inspect every changed path against the previous binary before updating the table. The four original seeds cover hoisted and linked installs, workspaces, bundles and aliases. Three more exercise lifecycle scripts. Two check inconsistent bundle metadata and the source of nested files. One covers a missing command file. Three more cover workspace pruning, command removal and repeated root scripts. One checks `--no-save` with and without a lockfile. Together they take 92 npm installs (14 lockfile setups and 39 steps on both sides), plus the same five npm setup and version calls.
+
+- `no-save` checks that the Hidden Lockfile keeps the project name and version with an existing lockfile and omits both after deleting the lockfile and installed tree.
+- `bundle-workspace` keeps a workspace's dependency when a skipped optional package bundles a copy of the workspace. Scheduled runs also check redundant devOptional marks, optional peers and obsolete lockfile entries under kept bundles on the affected npm versions.
+- `linked-workspace-bin` removes two commands from a workspace and checks its consumer's bin links. Scheduled seeds starting with `marked-repeat-` also remove workspace commands in linked projects or delete only the lockfile and reinstall twice for omit flags and platform restrictions.
+- `scripts-linked-repeat` compares each root event, including repeated events, after ci and two installs. The last install uses npm's script runner. Scheduled runs check that npm 12 warns about both blocked dependencies on both installs and that neither script runs.
+- The scheduled `skipped-libc` case on npm 11.6.1 requires exact skipped entries in the Hidden Lockfile. Otherwise the known difference would stop comparison before a repeat install could leave an extra platform package.
+
+- `missing-bin` declares a command whose file the package omits. After `npm ci`, both unchanged `npm install` runs must reinstall the package and leave an empty `node_modules/.bin`. Scheduled runs check this seed and its linked variant, `missing-bin-linked`, on every npm version.
+- `shadowed-bundle` checks which copy npm installs when a tarball ships an extra package that shadows a skipped optional dependency. The warm reinstall disables audit to exercise the In-Process Resolver. The offline reinstall disables bundle rebuilds and checks that only the replacement gets a bin link. Scheduled seeds start with `marked-` so bundled copies have distinct `index.js` files and license metadata. Older seeds replay with their original contents.
+- `undeclared-bundle` removes the parent's `bundleDependencies` from npm's lockfile and leaves the child's `inBundle` intact. The registry only serves the child inside its parent. Plain `npm ci` must report `E404` with and without `--no-rebuild-bundle`. Scheduled generated runs also check this seed on every npm version.
+- `scripts-shadowed-bundle` runs the replacement’s failing optional install with `--no-rebuild-bundle`. npm handles the cold install under the existing post-resolution script policy. On the pinned npm version, two warm reinstalls run the script first natively and then with `NPM_REFLINK_NATIVE_SCRIPTS=0`. Both must record the install event and match npm’s cleanup and added count.
 - `scripts-foreground` runs dependency and root preinstall, install and postinstall, workspace and root prepare, and an optional install that exits 17. Plain npm must succeed and stream dependency output under `--foreground-scripts`.
-- `scripts-required` runs a required dependency install in the background. Plain npm must exit 17. Both projects compare output, exit, tree and lockfiles as usual. Each step's `lifecycle` in `results.json` also records event order, working directories, quoted arguments, and the script's full sandbox environment. The harness normalizes its work and cache paths and the inherited part of `PATH`. It checks the four hook inputs (`NODE_OPTIONS`, `NPM_REFLINK_DIR`, `NPM_REFLINK_DEBUG`, `NPM_REFLINK_UNTESTED_NPM`) and the hook's recursion guard (`NPM_REFLINK_ACTIVE_DIRS` must name the checkout) separately. Plain npm supplies the event order and the remaining environment keys, values and key order. Key order matters because node-gyp writes npm configuration into `config.gypi` in the order it encounters it. A missing reference event fails the run.
-- Only an exact match for a project generated by [lifecycle.mjs](../../scripts/generated-parity/lifecycle.mjs) enables scripts. The runner rejects modified replays of those two seeds. The generated shell checks the directory and literal command before running the recorder. All packages come from the loopback registry. Lockfile setup, other generated projects and every public nightly checkout keep both `ignore-scripts` and the inert shell.
+- `scripts-required` runs a required dependency install in the background. Plain npm must exit 17. All lifecycle projects compare output, exit, tree and lockfiles as usual. Each step's `lifecycle` in `results.json` also records event order, working directories, quoted arguments, and the script's full sandbox environment. The harness normalizes its work and cache paths and the inherited part of `PATH`.
+
+  It checks the four hook inputs (`NODE_OPTIONS`, `NPM_REFLINK_DIR`, `NPM_REFLINK_DEBUG`, `NPM_REFLINK_UNTESTED_NPM`) and the hook's recursion guard (`NPM_REFLINK_ACTIVE_DIRS` must name the checkout) separately. Plain npm supplies the event order and the remaining environment keys, values and key order. Key order matters because node-gyp writes npm configuration into `config.gypi` in the order it encounters it. A missing reference event fails the run.
+- Only an exact match for a project generated by [lifecycle.mjs](../../scripts/generated-parity/lifecycle.mjs) enables scripts. The runner rejects modified replays of these lifecycle seeds. The generated shell checks the directory and literal command before running the recorder. All packages come from the loopback registry. Lockfile setup, other generated projects and every public nightly checkout keep both `ignore-scripts` and the inert shell.
 - The workspace tests check worker ping replies in `worker_cli` and pin the three Build Cache store addresses for fixed inputs in `saved_builds_keep_their_store_addresses`. Changing a domain or key format invalidates saved builds. Review compatibility before changing those expectations.
 
 ## The nightly run against npm releases

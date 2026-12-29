@@ -17,7 +17,9 @@ const turnOn = (root) => {
   return Module._load !== nodes;
 };
 const isLoaded = (root, folder = 'sigstore/') =>
-  Object.keys(require.cache).some((file) => file.startsWith(`${root}/node_modules/${folder}`));
+  Object.keys(require.cache).some(
+    (file) => file.startsWith(`${root}/node_modules/`) && file.includes(`/node_modules/${folder}`),
+  );
 const asNode = (file, request = 'sigstore') => {
   const ours = Module._load;
   Module._load = nodes;
@@ -52,6 +54,97 @@ const realNpm = async () => {
   assert.deepEqual(Object.keys(waiting), Object.keys(real));
   assert.equal(waiting.verify, real.verify);
   assert.ok('verify' in waiting && !('missing' in waiting));
+};
+
+const PACOTE_DEFERRED = [
+  'sigstore/',
+  'tar/',
+  'glob/',
+  'socks-proxy-agent/',
+  'http-proxy-agent/',
+  'https-proxy-agent/',
+  'npm-packlist/',
+  '@npmcli/git/',
+  '@npmcli/run-script/',
+];
+
+const realPacote = async () => {
+  const root = fs.realpathSync(npmDirAsFound);
+  assert.ok(turnOn(root));
+  const pacote = require(path.join(root, 'node_modules/pacote'));
+  for (const folder of PACOTE_DEFERRED) {
+    assert.ok(!isLoaded(root, folder), `pacote eagerly loaded ${folder}`);
+  }
+
+  const proxyFile = path.join(root, 'node_modules/@npmcli/agent/lib/proxy.js');
+  const proxyMod = require(proxyFile);
+  const Socks = proxyMod.getProxyAgent('socks5://127.0.0.1:1080');
+  assert.ok(!isLoaded(root, 'socks-proxy-agent/'), 'getProxyAgent loaded socks-proxy-agent');
+  const [Http, Https] = proxyMod.getProxyAgent('http://127.0.0.1:8080');
+  assert.ok(!isLoaded(root, 'http-proxy-agent/'), 'getProxyAgent loaded http-proxy-agent');
+  assert.ok(!isLoaded(root, 'https-proxy-agent/'), 'getProxyAgent loaded https-proxy-agent');
+  assert.throws(() => proxyMod.getProxyAgent('ftp://127.0.0.1:21'));
+  assert.ok(!isLoaded(root, 'socks-proxy-agent/'));
+  const socksAgent = new Socks('socks5://127.0.0.1:1080');
+  assert.ok(isLoaded(root, 'socks-proxy-agent/'));
+  const realSocks = asNode(proxyFile, 'socks-proxy-agent').SocksProxyAgent;
+  assert.ok(socksAgent instanceof realSocks);
+  assert.ok(socksAgent instanceof Socks);
+  const httpAgent = new Http('http://127.0.0.1:8080');
+  assert.ok(isLoaded(root, 'http-proxy-agent/'));
+  assert.ok(httpAgent instanceof asNode(proxyFile, 'http-proxy-agent').HttpProxyAgent);
+  const httpsAgent = new Https('http://127.0.0.1:8080');
+  assert.ok(isLoaded(root, 'https-proxy-agent/'));
+  assert.ok(httpsAgent instanceof asNode(proxyFile, 'https-proxy-agent').HttpsProxyAgent);
+
+  const globDir = path.join(work, 'glob-check');
+  write(path.join(globDir, 'a.txt'), 'a');
+  write(path.join(globDir, 'b.txt'), 'b');
+  const cacheGlob = require(path.join(root, 'node_modules/cacache/lib/util/glob.js'));
+  assert.ok(!isLoaded(root, 'glob/'));
+  const found = (await cacheGlob(path.join(globDir, '*.txt'))).sort();
+  assert.ok(isLoaded(root, 'glob/'));
+  assert.deepEqual(found.map((f) => path.basename(f)), ['a.txt', 'b.txt']);
+
+  const pkgDir = path.join(work, 'pack-dir');
+  write(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'pack-dir', version: '1.0.0' }));
+  write(path.join(pkgDir, 'index.js'), 'module.exports = 1;\n');
+  const Arborist = require(path.join(root, 'node_modules/@npmcli/arborist'));
+  assert.ok(!isLoaded(root, 'npm-packlist/'));
+  assert.ok(!isLoaded(root, 'tar/'));
+  const tarball = await pacote.tarball(pkgDir, { Arborist });
+  assert.ok(Buffer.isBuffer(tarball) && tarball.length > 0);
+  assert.ok(isLoaded(root, 'npm-packlist/'));
+  assert.ok(isLoaded(root, 'tar/'));
+  const dest = path.join(work, 'extracted-dir');
+  const tgz = path.join(work, 'pack-dir.tgz');
+  fs.writeFileSync(tgz, tarball);
+  await pacote.extract(tgz, dest);
+  assert.equal(fs.readFileSync(path.join(dest, 'index.js'), 'utf8'), 'module.exports = 1;\n');
+
+  assert.ok(!isLoaded(root, '@npmcli/git/'));
+  const gitErr = await failure(() =>
+    pacote.resolve(`git+file://${path.join(work, 'missing-git-repo')}`),
+  );
+  assert.notEqual(gitErr, null);
+  assert.ok(isLoaded(root, '@npmcli/git/'));
+};
+
+const realMapWorkspaces = async () => {
+  const root = fs.realpathSync(npmDirAsFound);
+  assert.ok(turnOn(root));
+  const mapWorkspaces = require(path.join(root, 'node_modules/@npmcli/map-workspaces'));
+  assert.ok(!isLoaded(root, 'glob/'), 'map-workspaces eagerly loaded glob');
+  const wsRoot = path.join(work, 'ws-root');
+  const pkg = { name: 'ws-root', version: '1.0.0', workspaces: ['packages/*'] };
+  write(path.join(wsRoot, 'package.json'), JSON.stringify(pkg));
+  write(
+    path.join(wsRoot, 'packages/one/package.json'),
+    JSON.stringify({ name: 'one', version: '1.0.0' }),
+  );
+  const found = await mapWorkspaces({ cwd: wsRoot, pkg });
+  assert.ok(isLoaded(root, 'glob/'));
+  assert.deepEqual([...found.keys()], ['one']);
 };
 
 const QUERY_CODE = '@npmcli/arborist/lib/query-selector-all.js';
@@ -182,6 +275,91 @@ const madeUpNpm = async () => {
   assert.match(await failure(() => require(registry)), /MODULE_NOT_FOUND/);
 };
 
+const madeUpSocksAndUnwrap = () => {
+  const proxyFile = path.join(root, 'node_modules/@npmcli/agent/lib/proxy.js');
+  const socksFile = path.join(root, 'node_modules/socks-proxy-agent/dist/index.js');
+  const PROXY_SRC = [
+    "const { SocksProxyAgent } = require('socks-proxy-agent')",
+    'const SOCKS_PROTOCOLS = new Set(SocksProxyAgent.protocols)',
+    'exports.get = (p) => {',
+    '  if (SOCKS_PROTOCOLS.has(p)) {',
+    '    return SocksProxyAgent',
+    '  }',
+    '  return null',
+    '}',
+    '',
+  ].join('\n');
+  const SOCKS_OK = [
+    'class SocksProxyAgent { constructor(u) { this.u = u; } }',
+    'SocksProxyAgent.protocols = [',
+    "    'socks',",
+    "    'socks4',",
+    "    'socks4a',",
+    "    'socks5',",
+    "    'socks5h',",
+    '];',
+    'exports.SocksProxyAgent = SocksProxyAgent;',
+    '',
+  ].join('\n');
+  write(proxyFile, PROXY_SRC);
+  write(
+    path.join(root, 'node_modules/socks-proxy-agent/package.json'),
+    JSON.stringify({ name: 'socks-proxy-agent', main: 'dist/index.js' }),
+  );
+  write(socksFile, SOCKS_OK);
+  turnOn(root);
+  const mod = require(proxyFile);
+  assert.ok(!isLoaded(root, 'socks-proxy-agent/'), 'known protocols list defers');
+  const Ctor = mod.get('socks5');
+  assert.ok(!isLoaded(root, 'socks-proxy-agent/'));
+  const inst = new Ctor('socks5://localhost:1080');
+  assert.ok(isLoaded(root, 'socks-proxy-agent/'));
+  assert.equal(inst.u, 'socks5://localhost:1080');
+
+  write(socksFile, SOCKS_OK.replace("'socks5h',", "'socks5h',\n    'socks6',"));
+  turnOn(root);
+  require(proxyFile);
+  assert.ok(isLoaded(root, 'socks-proxy-agent/'), 'unknown protocol loads eagerly');
+
+  for (const [why, extra] of [
+    ['extra dot protocols mention', "SocksProxyAgent.protocols.push('x');\n"],
+    ['quoted bracket protocols mention', "SocksProxyAgent['protocols'].push('x');\n"],
+    ['double-quoted protocols mention', 'Object.defineProperty(SocksProxyAgent, "protocols", { value: ["x"] });\n'],
+  ]) {
+    write(socksFile, `${SOCKS_OK}${extra}`);
+    turnOn(root);
+    require(proxyFile);
+    assert.ok(isLoaded(root, 'socks-proxy-agent/'), `${why} loads eagerly`);
+  }
+
+  const dirFile = path.join(root, 'node_modules/pacote/lib/dir.js');
+  const rsFile = path.join(root, 'node_modules/@npmcli/run-script/index.js');
+  write(
+    dirFile,
+    [
+      "const runScript = require('@npmcli/run-script')",
+      'exports.run = (opts) => {',
+      '  return runScript({',
+      '    ...opts,',
+      '  })',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  write(rsFile, "module.exports = (opts) => ({ kind: 'original', opts });\n");
+  turnOn(root);
+  const dirMod = require(dirFile);
+  assert.ok(!isLoaded(root, '@npmcli/run-script/'));
+  const orig = require(rsFile);
+  const wrapped = (opts) => ({ kind: 'wrapped', opts });
+  wrapped.npmReflinkOriginalRunScript = orig;
+  require.cache[rsFile].exports = wrapped;
+  assert.deepEqual(dirMod.run({ event: 'prepare' }), {
+    kind: 'original',
+    opts: { event: 'prepare' },
+  });
+};
+
 const staysOff = () => {
   Module._load = nodes;
   delete require.cache[bundle];
@@ -196,10 +374,13 @@ const staysOff = () => {
   assert.ok(!turnOn(root), 'npm may replace its own files');
 };
 
-realNpm()
+realPacote()
+  .then(realNpm)
+  .then(realMapWorkspaces)
   .then(realQueries)
   .then(madeUpQueries)
   .then(madeUpNpm)
+  .then(madeUpSocksAndUnwrap)
   .then(staysOff)
   .finally(() => fs.rmSync(work, { recursive: true }))
   .catch((err) => {

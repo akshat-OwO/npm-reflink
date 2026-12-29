@@ -1,13 +1,24 @@
+async function hasLifecycleCommand(rsPath, options) {
+  if (options.cmd) {
+    return true;
+  }
+  const fromRunScript = require('node:module').createRequire(rsPath);
+  const pkg =
+    options.pkg || (await fromRunScript('@npmcli/package-json').normalize(options.path)).content;
+  const scripts = pkg.scripts || {};
+  if (scripts[options.event]) {
+    return true;
+  }
+  return (
+    options.event === 'install' &&
+    !scripts.preinstall &&
+    pkg.gypfile !== false &&
+    fromRunScript('@npmcli/node-gyp').isNodeGypPackage(options.path)
+  );
+}
+
 function patchRunScript(x) {
-  const {
-    npmDir,
-    arboristLib,
-    path,
-    npmConfig,
-    isolateTreeOnce,
-    isolatePackageOnce,
-    rebuildUnloaded,
-  } = x;
+  const { npmDir, arboristLib, path, npmConfig, isolateTreeOnce, rebuildUnloaded } = x;
   let arboristRunScript = null;
   const rsPaths = new Set();
   try {
@@ -40,7 +51,16 @@ function patchRunScript(x) {
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
       await x.buildsRead;
+      const build = x.activeBuild;
+      const dir =
+        build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
+      const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
+      if (buildEvent && build.hitDirs.has(dir)) {
+        build.ran(dir, options.event);
+        return { code: 0, signal: null };
+      }
       let packageIsolation = null;
+      let linkScript = false;
       try {
         const cfg = npmConfig && npmConfig.config;
         const getCfg = (key) => (cfg && typeof cfg.get === 'function' ? cfg.get(key) : undefined);
@@ -69,8 +89,12 @@ function patchRunScript(x) {
             }
             await isolateTreeOnce(prefix, isolationOpts);
           }
-          if (isolationOpts.ignoreScripts && x.isPrepareOfLink(options)) {
-            await x.giveOwnFilesOnce(prefix, isolationOpts);
+          if (x.isScriptOfLink(options, isolationOpts.ignoreScripts)) {
+            linkScript = true;
+            if (!packageIsolation && typeof options.path === 'string') {
+              packageIsolation = { prefix, isolationOpts };
+            }
+            await x.giveOwnFilesToLink(prefix, path.resolve(options.path), isolationOpts);
           }
         }
       } catch (err) {
@@ -78,25 +102,28 @@ function patchRunScript(x) {
       }
       if (packageIsolation) {
         try {
-          await isolatePackageOnce(
-            packageIsolation.prefix,
-            options.path,
-            packageIsolation.isolationOpts,
-          );
+          if (
+            x.projectIsolationInterrupted(packageIsolation.prefix, options.path) ||
+            (linkScript && x.linkIsolationInterrupted(packageIsolation.prefix, options.path))
+          ) {
+            if (!(await hasLifecycleCommand(rsPath, options))) {
+              return { code: 0, signal: null };
+            }
+            throw new Error('the npm-reflink worker stopped before whole-tree isolation');
+          }
+          if (!linkScript) {
+            await x.isolateForScripts(
+              packageIsolation.prefix,
+              [options.path],
+              packageIsolation.isolationOpts,
+            );
+          }
         } catch (err) {
           const detail = err && err.message;
           throw new Error(
             `npm-reflink could not make ${options.path} private before its scripts: ${detail}`,
           );
         }
-      }
-      const build = x.activeBuild;
-      const dir =
-        build && options && typeof options.path === 'string' ? path.resolve(options.path) : null;
-      const buildEvent = Boolean(dir) && BUILD_SCRIPT_EVENTS.includes(options.event);
-      if (buildEvent && build.hitDirs.has(dir)) {
-        build.ran(dir, options.event);
-        return { code: 0, signal: null };
       }
       if (dir && build.linkDirs.has(dir)) {
         await build.save().catch((err) => debugLog(`build save failed: ${err && err.message}`));
@@ -112,6 +139,7 @@ function patchRunScript(x) {
     };
     Object.assign(wrappedRunScript, originalRunScript);
     wrappedRunScript.npmReflinkRunScriptHook = true;
+    wrappedRunScript.npmReflinkOriginalRunScript = originalRunScript;
     if (require.cache[rsPath]) {
       require.cache[rsPath].exports = wrappedRunScript;
       arboristWrapped = arboristWrapped || rsPath === arboristRunScript;

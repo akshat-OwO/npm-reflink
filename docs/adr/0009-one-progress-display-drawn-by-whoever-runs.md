@@ -1,6 +1,12 @@
 # One progress display, drawn by whichever process is working
 
-On a terminal, an install shows one progress display: a line for each finished step and a live line for the running step. Three processes do the work in turn. The hook runs `npm-reflink fast-path` with `spawnSync`, which blocks Node's event loop, so the hook can't animate anything while the binary plans and builds `node_modules`. Later, npm's own display runs while npm installs or runs scripts. We let each of them draw the display while it is working. The hook passes its stderr to `fast-path` as descriptor 3 (`--progress-fd`). The binary draws its steps there, clears its live line before it exits, and reports its steps in its answer, so the hook keeps them on screen. Once npm loads, the four methods of npm's spinner (`class Progress` in `lib/utils/display.js`) hand their calls to the hook's display. npm's own writes then clear the display first and redraw it afterwards, the same way npm handles its own spinner. The spinner patch follows [ADR 0008](0008-patch-npm-source-only-on-an-exact-text-match.md): it matches the exact text of each method (npm 10.9.3–10.9.11, 11.13.0–11.21.3, 12.0.0–12.2.3) and keeps every line number. On any other text, the hook closes its display before npm loads, and npm draws its bare spinner as before.
+Show one line per completed step and one live line. Each process draws while it owns the work.
+
+1. The hook starts `fast-path` with `spawnSync`. Node's event loop blocks, so the hook passes stderr as descriptor 3 (`--progress-fd`).
+2. The binary draws there, clears its live line and returns the completed steps. The hook keeps those lines visible.
+3. After npm loads, four spinner methods in `lib/utils/display.js` delegate to the hook. npm clears and redraws progress around its own messages.
+
+The [exact-match rule](0008-patch-npm-source-only-on-an-exact-text-match.md) preserves line numbers. Known texts cover npm 10.9.3–10.9.11, 11.13.0–11.21.3 and 12.0.0–12.2.3. Otherwise the hook closes its display before npm loads and npm uses its own spinner.
 
 ## Considered options
 

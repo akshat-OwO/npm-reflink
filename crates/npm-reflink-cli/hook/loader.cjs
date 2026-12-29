@@ -15,7 +15,17 @@ const HANDLED_COMMANDS = [
   'udpate',
   'rebuild',
   'rb',
+  'r',
+  'rm',
 ];
+
+function handlesCommand(arg) {
+  return (
+    HANDLED_COMMANDS.includes(arg) ||
+    (arg.length >= 2 && ('uninstall'.startsWith(arg) || 'unlink'.startsWith(arg))) ||
+    (arg.length >= 3 && 'remove'.startsWith(arg))
+  );
+}
 
 (function npmReflinkLoader() {
   if (process.env.NPM_REFLINK === '0') {
@@ -38,7 +48,7 @@ const HANDLED_COMMANDS = [
     return;
   }
 
-  if (!process.argv.slice(2).some((arg) => HANDLED_COMMANDS.includes(arg))) {
+  if (!process.argv.slice(2).some(handlesCommand)) {
     return;
   }
 
@@ -86,32 +96,45 @@ const HANDLED_COMMANDS = [
     const vm = require('node:vm');
     const script = new vm.Script(`(${code}\n)`, { filename: file, cachedData, ...options });
     const isNew = cachedData === undefined || script.cachedDataRejected;
+    const isFinal = !isNew && readFrom === caches[0];
+    const rejectedData = isNew && readFrom === caches[0] ? cachedData : null;
     const save = (cache) => {
       if (!cache || (!isNew && cache === readFrom)) {
-        return;
+        return false;
       }
       const tmp = `${cache}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
       try {
         fs.writeFileSync(tmp, script.createCachedData());
         fs.renameSync(tmp, cache);
+        return true;
       } catch {
         try {
           fs.unlinkSync(tmp);
         } catch {
         }
+        return false;
       }
     };
     const cachedBytes = cachedData ? cachedData.length : 0;
-    return { value: script.runInThisContext(), save, isNew, cachedBytes };
+    return {
+      value: script.runInThisContext(),
+      save,
+      isNew,
+      isFinal,
+      readFrom,
+      rejectedData,
+      cachedBytes,
+    };
   };
 
+  const partialCache = cacheFile && cacheFile.replace(`${file}.`, `${file}.partial-`);
   const laterAt = source.indexOf(LATER_PART);
   const first = laterAt === -1 ? source : source.slice(0, laterAt);
   let part = null;
   try {
     part = compile(
       `function (exports, require, module, __filename, __dirname) { ${first}\n}`,
-      cacheFile ? [cacheFile] : [],
+      cacheFile ? [cacheFile, partialCache] : [],
     );
   } catch {
   }
@@ -132,10 +155,24 @@ const HANDLED_COMMANDS = [
     ];
   }
   require.cache[file] = main;
-  if (part.isNew) {
+  if (!part.isFinal) {
     process.once('exit', () => {
-      if (main.npmReflinkServed === true) {
-        part.save(cacheFile);
+      if (main.npmReflinkWarmCache === true) {
+        if (part.save(cacheFile) && part.readFrom === partialCache) {
+          try {
+            fs.unlinkSync(partialCache);
+          } catch {
+          }
+        }
+      } else if (main.npmReflinkServed === true) {
+        if (part.save(partialCache) && part.rejectedData !== null) {
+          try {
+            if (fs.readFileSync(cacheFile).equals(part.rejectedData)) {
+              fs.unlinkSync(cacheFile);
+            }
+          } catch {
+          }
+        }
       }
     });
   }

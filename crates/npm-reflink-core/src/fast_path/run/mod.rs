@@ -8,6 +8,7 @@ use std::{
 
 use crate::{
     cacache::{CacacheBridge, UsedEntries},
+    counters::{self, Counter},
     eligibility::{IneligibleReason, InstallCommand, NpmConfig, Plan},
     fast_path::{
         git::GitSession,
@@ -18,6 +19,7 @@ use crate::{
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
         preflight::effective_npm_major,
+        publish::{PublicationOutcome, publication_outcome},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::dependencies::npm_counts_as_changed,
         store_access::{open_cacache_bridge, open_store},
@@ -30,6 +32,7 @@ use crate::{
 mod commit;
 mod plan;
 mod private_files;
+mod resolve_here;
 mod rounds;
 mod stage;
 mod unchanged;
@@ -153,6 +156,13 @@ pub(super) enum Pass {
     WithBundles,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Resolution {
+    HereIfPossible,
+    Here,
+    ByNpm,
+}
+
 pub(crate) fn run_fast_path_inner(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
@@ -161,7 +171,59 @@ pub(crate) fn run_fast_path_inner(
     native: Option<&mut NativeRun<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let mut opened = None;
-    let installed = run_passes(opts, materializer, session, early, native, &mut opened);
+    let mut native = native;
+    let mut resolution = if session.is_none() && (early.is_none() || native.is_some()) {
+        Resolution::HereIfPossible
+    } else {
+        Resolution::ByNpm
+    };
+    let mut installed = run_passes(
+        opts,
+        materializer,
+        session,
+        early,
+        native.as_deref_mut(),
+        &mut opened,
+        &mut resolution,
+    );
+    if resolution == Resolution::Here {
+        let (is_kept, untrusted) = match &mut installed {
+            Ok(result) => {
+                let is_installed =
+                    matches!(result.status, FastPathStatus::Done | FastPathStatus::Noop);
+                if is_installed {
+                    counters::inc(Counter::Stage4Hit);
+                }
+                let is_kept = is_installed
+                    || result.fetches_natively
+                    || result.status == FastPathStatus::Interrupted;
+                (is_kept, result.untrusted.take())
+            }
+            Err(err) => {
+                if opts.debug {
+                    debug_log(format_args!(
+                        "[npm-reflink] the tree resolved here can't be installed: {err}"
+                    ));
+                }
+                (publication_outcome() != PublicationOutcome::Untouched, None)
+            }
+        };
+        if !is_kept {
+            resolution = Resolution::ByNpm;
+            installed = run_passes(
+                opts,
+                materializer,
+                None,
+                None,
+                native,
+                &mut opened,
+                &mut resolution,
+            );
+        }
+        if let Ok(result) = &mut installed {
+            result.untrusted = result.untrusted.take().or(untrusted);
+        }
+    }
     let Some(OpenedStore { store, bridge }) = opened else {
         return installed;
     };
@@ -218,11 +280,18 @@ fn run_passes(
     mut early: Option<&mut EarlyStaging<'_>>,
     mut native: Option<&mut NativeRun<'_>>,
     opened: &mut Option<OpenedStore>,
+    resolution: &mut Resolution,
 ) -> Result<FastPathResult, FastPathError> {
     let mut pass = Pass::First;
     let mut unread_before: BTreeSet<String> = BTreeSet::new();
     loop {
-        let mut ctx = proceed!(plan::evaluate(opts, materializer, early.as_deref(), pass)?);
+        let mut ctx = proceed!(plan::evaluate(
+            opts,
+            materializer,
+            early.as_deref(),
+            pass,
+            resolution
+        )?);
         let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
         let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
         ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
@@ -290,6 +359,7 @@ fn run_passes(
         )?;
         if result.status == FastPathStatus::Done {
             result.pack_warnings = pack_warnings;
+            result.bundle_sources = std::mem::take(&mut ctx.plan.unpack_skips.bundle_sources);
         }
         return Ok(finished(&ctx, result));
     }
@@ -322,7 +392,7 @@ fn install_from_store(
     early: Option<&mut EarlyStaging<'_>>,
 ) -> Result<FastPathResult, FastPathError> {
     let rounds::Ensured {
-        entries,
+        mut entries,
         git_locations,
         store_guard,
         bridge,
@@ -333,14 +403,14 @@ fn install_from_store(
     let (resolved_scripts, manifest_bins) = proceed!(stage::resolve_scripts(
         ctx,
         &mut in_place,
-        &entries,
+        &mut entries,
         store,
         &git_locations,
         bridge.as_ref(),
     )?);
 
     if let Some(in_place) = in_place {
-        return stage::publish_in_place_or_fallback(
+        return commit::publish_in_place_or_fallback(
             ctx,
             in_place,
             &resolved_scripts,
@@ -366,6 +436,7 @@ fn install_from_store(
         mut staging_guard,
         entries,
         staged_hidden_path,
+        all_mutable,
     } = stage::stage_and_materialize(
         ctx,
         early,
@@ -382,6 +453,7 @@ fn install_from_store(
         store,
         required_nm_roots,
         staged_hidden_path.as_deref(),
+        all_mutable,
     )?);
 
     Ok(commit::finish(
@@ -390,5 +462,6 @@ fn install_from_store(
         &entries,
         resolved_scripts,
         published,
+        all_mutable,
     ))
 }

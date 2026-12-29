@@ -39,6 +39,17 @@ pub(crate) fn check_manifest_extensions(
         }
     }
 
+    check_project_extensions(cwd, runtime, config, manifests)
+}
+
+pub(crate) fn check_project_extensions(
+    cwd: &Path,
+    runtime: &NpmRuntime,
+    config: &NpmConfig,
+    manifests: &ProjectManifests<'_>,
+) -> Result<(), IneligibleReason> {
+    let fail = |detail: String| Err(IneligibleReason::ManifestExtension { detail });
+
     if !runtime.reads_manifest_extensions() {
         return Ok(());
     }

@@ -276,7 +276,10 @@ fn start_planned_script<H: LifecycleHost>(
     }
     let project = &runner.job.project;
     let dir = resolve_path(project, &script.cwd_rel);
-    let package = ScriptPackage::installed(&dir);
+    let package = match &script.bundled_manifest_dir {
+        Some(source) => ScriptPackage::of_project(source)?,
+        None => ScriptPackage::installed(&dir),
+    };
     crate::fault::point("run-scripts-before-started");
     runner.tell(&LifecycleNotice::Started {
         script: index,

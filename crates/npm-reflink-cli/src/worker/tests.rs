@@ -12,7 +12,8 @@ use super::{WorkerOptions, open_service};
 
 fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
     let deferred = Mutex::new(BTreeMap::new());
-    super::handle_line(service, line, debug, &|_| Ok(()), &deferred)
+    let extracted = Mutex::new(BTreeMap::new());
+    super::handle_line(service, line, debug, &|_| Ok(()), &deferred, &extracted)
 }
 
 fn append_request_cache_record(cacache: &Path, url: &str, integrity: &str, vary: &str) {
@@ -306,6 +307,7 @@ fn build_extract_aborts_before_swap_on_broken_pipe() {
 
     let req = json!({"id":2,"op":"build-extract","key":key,"umask":0o022,"dest":dest});
     let deferred = Mutex::new(BTreeMap::new());
+    let extracted = Mutex::new(BTreeMap::new());
     let later = open();
     let resp = super::handle_line(
         &later,
@@ -313,6 +315,7 @@ fn build_extract_aborts_before_swap_on_broken_pipe() {
         false,
         &|_| Err(io::Error::from(io::ErrorKind::BrokenPipe)),
         &deferred,
+        &extracted,
     );
     assert_eq!(resp["ok"], false, "{resp}");
     assert_eq!(

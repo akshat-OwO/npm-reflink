@@ -11,7 +11,7 @@ function postResolveInstallsGit(tree, context) {
 }
 
 function postResolveGitSession(x, arb) {
-  const { npmConfig, pacote, getFetcher, tarballFallsBack, clonesTracked, npmVersion } = x;
+  const { npmConfig, pacote, getFetcher, tarballFallsBack, ensureClonesTracked, npmVersion } = x;
   const ctx = {
     captured: npmConfig,
     env: process.env,
@@ -19,7 +19,9 @@ function postResolveGitSession(x, arb) {
     pacote,
     getFetcher,
     fallsBack: tarballFallsBack,
-    canTellSource: clonesTracked && Boolean(tarballFallsBack),
+    get canTellSource() {
+      return ensureClonesTracked() && Boolean(tarballFallsBack);
+    },
   };
   let asked = null;
   const keysFor = (nodes) => {

@@ -99,10 +99,10 @@ export class CaseRunner {
     if (lockfile) fs.writeFileSync(path.join(sandbox.checkout, 'package-lock.json'), lockfile);
     const runs = [];
     const lifecycle = isLifecycleCase(testCase);
-    for (const [index, { edits, run }] of testCase.steps.slice(0, count).entries()) {
+    for (const [index, { edits, run, npmScripts }] of testCase.steps.slice(0, count).entries()) {
       await applyEdits(sandbox.checkout, edits, (name) => sandbox.remove(path.join('project', name)));
       runs.push(
-        await sandbox.npmIn({ ...side, dir, debug: !again, lifecycle }, sandbox.checkout, {
+        await sandbox.npmIn({ ...side, dir, debug: !again, lifecycle, npmScripts }, sandbox.checkout, {
           args: run,
           timeoutMs: this.timeoutMs,
           log: `${index + 1}.${dir}`,
@@ -181,13 +181,16 @@ export class CaseRunner {
       }
       const taken = installPath(reflink[index].stderr);
       const { unknown, known, diverged } = compare(index, reflink[index]);
-      const result = { run: step.run, exit: plain[index].exit, path: taken, known, differences: [], discarded: 0 };
+      const code = /^npm (?:error|ERR!) code (\S+)$/m.exec(plain[index].stderr)?.[1];
+      const result = { run: step.run, exit: plain[index].exit, ...(code && { code }), path: taken, known, differences: [], discarded: 0 };
       const diffKeys = new Map();
       steps.push(result);
       if (isLifecycleCase(testCase)) {
         result.lifecycle = { plain: plain[index].trace, other: reflink[index].trace };
+        const checkRunner = !this.control && !this.isBaseline && FAST_PATHS.includes(taken.status);
         const difference = checkLifecycle(testCase.seed, plain[index], reflink[index], {
-          requireNative: !this.control && !this.isBaseline && FAST_PATHS.includes(taken.status),
+          requireNative: checkRunner && !step.npmScripts,
+          requireNpm: checkRunner && step.npmScripts,
         });
         if (difference) {
           result.differences.push(difference);

@@ -75,6 +75,7 @@ fn hooked_install(
         .env_remove("NPM_REFLINK_NATIVE_FETCH")
         .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
         .env_remove("NPM_REFLINK_PACKUMENT_INDEX")
+        .env("NPM_REFLINK_RESOLVER", "0")
         .env("npm_config_registry", registry.url(""))
         .args(["install", "--no-audit", "--no-fund"])
         .args(extra)

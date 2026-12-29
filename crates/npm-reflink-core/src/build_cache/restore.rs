@@ -97,7 +97,7 @@ pub fn extract_built(
         npm_umask,
     } = *restore;
     let secret = GitMemo::new(store.root())
-        .secret()
+        .build_secret()
         .map_err(io_err("read the key secret of", store.root()))?;
     let Some(secret) = secret else {
         start_creating_secret(store);
@@ -121,7 +121,8 @@ pub fn extract_built(
     let Some(entry) = find() else {
         return Ok(BuildExtractOutcome::NotRecorded);
     };
-    if check_kept_dependencies(store, dependencies, kept_dependencies).is_err() {
+    let umask = materializer.umask().union(npm_umask);
+    if check_kept_dependencies(store, dependencies, kept_dependencies, umask).is_err() {
         return Ok(BuildExtractOutcome::DependencyChanged);
     }
     let entry = if entry.kind() == EntryKind::ReadOnly {

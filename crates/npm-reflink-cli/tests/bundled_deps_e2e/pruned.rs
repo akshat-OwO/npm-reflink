@@ -28,7 +28,7 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
             Published {
                 name: "user",
                 version: "1.0.0",
-                fields: json!({ "optionalDependencies": { "leaf": "~0.3.1" } }),
+                fields: json!({ "optionalDependencies": { "leaf": "~0.3.1" }, "index.js": "registry" }),
                 bundled: &[],
             },
             Published {
@@ -40,7 +40,7 @@ fn packages_npm_drops_below_a_bundled_one_match_npm() {
             Published {
                 name: "leaf",
                 version: "1.2.3",
-                fields: json!({}),
+                fields: json!({ "index.js": "registry" }),
                 bundled: &[],
             },
             Published {
@@ -165,7 +165,7 @@ fn skipped_packages_a_bundle_shadows_match_npm() {
                     "dependencies": { "extra": "1.0.0", "shared": "1.0.0" },
                 }),
             ),
-            package("leaf", "2.0.0", json!({})),
+            package("leaf", "2.0.0", json!({ "index.js": "registry" })),
             package("extra", "1.0.0", json!({})),
             package("shared", "1.0.0", json!({})),
             package(
@@ -626,6 +626,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         }
         let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
             .args(&args)
+            .env("NPM_REFLINK_RESOLVER", "0")
             .output()
             .unwrap();
         assert_ok(&h_out, &case);

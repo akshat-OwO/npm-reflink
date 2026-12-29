@@ -6,12 +6,21 @@ use std::{
     time::Instant,
 };
 
-use super::{RunCtx, private_files::own_files};
+use super::{
+    RunCtx,
+    private_files::{give_own_files_before_scripts_for_plan, own_files},
+    stage::ManifestBins,
+};
 use crate::{
     eligibility::PlannedNodeKind,
     fast_path::{
+        EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         git::build_candidates,
+        in_place::{InPlace, hoisted::publish_in_place},
+        materialize::collect_top_nm_roots,
         materializer::DeferredTrash,
+        options::debug_log,
+        own_files::{ProjectLock, note_entries_in_use},
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, revalidate_under_lock},
         publish::{
             begin_publication,
@@ -19,7 +28,7 @@ use crate::{
             transaction::{PublishTransaction, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
-        scripts::ResolvedPlanScripts,
+        scripts::{ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, unreviewed_in_tree},
         store_access::{touch_file_now, touch_store_entries},
     },
     fault,
@@ -27,6 +36,72 @@ use crate::{
     progress,
     store::{Integrity, Store, StoreEntry},
 };
+
+pub(super) fn publish_in_place_or_fallback(
+    ctx: &RunCtx<'_>,
+    in_place: InPlace,
+    resolved_scripts: &ResolvedPlanScripts,
+    manifest_bins: &ManifestBins,
+    entries: BTreeMap<Integrity, StoreEntry>,
+    store: &Store,
+) -> Result<FastPathResult, FastPathError> {
+    if !resolved_scripts.scripts.is_empty()
+        || !resolved_scripts.script_plan.is_empty()
+        || !resolved_scripts.unreviewed_scripts.is_empty()
+        || !manifest_bins.is_empty()
+    {
+        if ctx.opts.debug {
+            debug_log(format_args!(
+                "[npm-reflink] in-place update: a changed package runs scripts or needs its \
+                 registry manifest"
+            ));
+        }
+        return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
+    }
+    let changed: BTreeSet<&str> = ctx.plan.nodes.iter().map(|node| &*node.path).collect();
+    let full = &in_place.full;
+    let kept = full
+        .nodes
+        .iter()
+        .filter(|node| !changed.contains(&*node.path));
+    let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, kept, &ctx.policy);
+    unreviewed.sort_by(|a, b| full.compare_as_npm_lists(&a.location, &b.location));
+    if !unreviewed.is_empty() {
+        if ctx.policy.strict_allow_scripts() {
+            return Ok(ctx.emit_fallback(STRICT_ALLOW_SCRIPTS_REASON));
+        }
+        if ctx.opts.fallback_on_root_scripts && ctx.npm_major >= 12 {
+            return Ok(ctx.emit_fallback(LIFECYCLE_API_UNAVAILABLE_REASON));
+        }
+    }
+    let mut checked_trees = in_place.checked_trees.clone();
+    let planned = collect_top_nm_roots(full);
+    if in_place.all_mutable && ctx.materializer.hardlinks_enabled() {
+        checked_trees = give_own_files_before_scripts_for_plan(ctx, full, ProjectLock::Held);
+        if checked_trees.is_none() {
+            note_entries_in_use(&ctx.opts.cwd, store);
+        }
+    }
+    let mut result = publish_in_place(
+        ctx.opts,
+        ctx.materializer,
+        in_place,
+        &ctx.plan,
+        entries,
+        store,
+        &ctx.lockfile_raw,
+        &ctx.manifests,
+        ctx.timings,
+        ctx.total_start,
+    )?;
+    if result.status == FastPathStatus::Done {
+        result.unreviewed_scripts = unreviewed;
+        if let Some(checked) = checked_trees {
+            own_files(ctx, planned).renew(&checked);
+        }
+    }
+    Ok(result)
+}
 
 pub(super) struct Published {
     published_trees: Vec<PublishedTree>,
@@ -39,6 +114,7 @@ pub(super) fn commit_publication(
     store: &Store,
     required_nm_roots: &BTreeSet<String>,
     staged_hidden_path: Option<&Path>,
+    all_mutable: bool,
 ) -> Result<ControlFlow<FastPathResult, Published>, FastPathError> {
     let opts = ctx.opts;
     let materializer = ctx.materializer;
@@ -76,17 +152,20 @@ pub(super) fn commit_publication(
         )? {
             return Ok(ControlFlow::Break(res));
         }
-        let tree_existed = |rel: &str| fs::symlink_metadata(opts.cwd.join(rel)).is_ok();
         published_trees = manifests
             .workspaces
             .keys()
             .map(|ws_rel| format!("{ws_rel}/node_modules"))
             .chain(std::iter::once("node_modules".to_owned()))
-            .map(|path| PublishedTree {
-                existed: tree_existed(&path),
-                path,
-                identity: None,
-                lockfile: None,
+            .map(|path| {
+                let previous = fs::symlink_metadata(opts.cwd.join(&path));
+                PublishedTree {
+                    existed: previous.is_ok(),
+                    was_non_directory: previous.is_ok_and(|meta| !meta.is_dir()),
+                    path,
+                    identity: None,
+                    lockfile: None,
+                }
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
@@ -179,7 +258,7 @@ pub(super) fn commit_publication(
             let _ = touch_file_now(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
         }
         let is_fresh = !preserve_dots || published_trees.iter().all(|tree| !tree.existed);
-        if is_fresh && !materializer.hardlinks_enabled() {
+        if is_fresh && all_mutable {
             let published = published_trees
                 .iter()
                 .map(|tree| tree.path.clone())
@@ -206,6 +285,7 @@ pub(super) fn finish(
     entries: &BTreeMap<Integrity, StoreEntry>,
     resolved_scripts: ResolvedPlanScripts,
     published: Published,
+    all_mutable: bool,
 ) -> FastPathResult {
     let opts = ctx.opts;
     let plan = &ctx.plan;
@@ -239,20 +319,29 @@ pub(super) fn finish(
         &opts.cwd,
     );
     let counted = plan.nodes.iter().filter(|node| match node.kind {
-        PlannedNodeKind::Bundled { .. } => false,
+        PlannedNodeKind::Bundled { .. } => !node.installed_from_bundle(),
         PlannedNodeKind::Link { .. } => !plan.is_linked(),
         _ => {
             !plan.unlisted.contains(&node.path)
                 && !plan.unpack_skips.missing_bundlers.contains(&node.path)
         }
     });
+    let skipped = plan
+        .unpack_skips
+        .lists_unsupported
+        .then_some(&plan.listed_skips);
     let diff = opts.post_resolve().then(|| ResultDiff {
-        added: counted.clone().map(|node| node.path.clone()).collect(),
+        added: counted
+            .clone()
+            .map(|node| &node.path)
+            .chain(skipped.into_iter().flatten())
+            .cloned()
+            .collect(),
         uncounted: plan.unpack_skips.missing_bundlers.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
         ..ResultDiff::default()
     });
-    let added = counted.count();
+    let added = counted.count() + skipped.map_or(0, |entries| entries.len());
     let mut result = FastPathResult::done(
         plan,
         added,
@@ -270,6 +359,7 @@ pub(super) fn finish(
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     result.build_candidates = build_candidates;
+    result.all_mutable = all_mutable;
     result.deferred_trash = published.deferred_trash;
     result
 }

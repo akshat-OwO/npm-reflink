@@ -36,7 +36,11 @@ function rootNeedsNpm(h, f, where) {
   }
 }
 
-function nativeScriptJob(h, f, { config, where, built, savesBuilds }) {
+function nativeScriptJob(
+  h,
+  f,
+  { config, where, built, savesBuilds, isolateDirs = [], isolateUmask },
+) {
   const { path, npmDir, npmMajor, lifecycleEvents } = h;
   const { result, scriptPlan, binPhases, runsDependenciesScripts, needsRootLifecycle } = f;
   const foreground = Boolean(config.get('foreground-scripts'));
@@ -68,6 +72,7 @@ function nativeScriptJob(h, f, { config, where, built, savesBuilds }) {
     savesBuilds,
     runsDependenciesScripts,
     rootEvents: needsRootLifecycle ? lifecycleEvents : [],
+    ...(isolateDirs.length > 0 ? { isolateDirs, isolateUmask } : {}),
   };
   return { job, banner };
 }
@@ -79,7 +84,7 @@ function writeWarningsBeforeScripts(h, f) {
     return;
   }
   const write = () => {
-    writeEngineWarnings(npmDir, f.engineWarnings, color);
+    writeDependencyWarnings(h, f, color);
     flushStoreRepairs((message) => {
       writeNpmWarnings(npmDir, [['npm-reflink', message]], color);
     });
@@ -93,6 +98,8 @@ function writeWarningsBeforeScripts(h, f) {
   } else {
     write();
   }
+  f.reifyWarning = null;
+  f.peerWarnings = [];
   f.engineWarnings = [];
   f.packWarnings = [];
   f.result = { ...f.result, deprecations: [] };
@@ -144,17 +151,53 @@ async function finishNatively(h, f, finishWithNpm) {
   const { env, flat, captured } = f.loadedConfig;
   const { config } = captured;
   const where = config.localPrefix || h.cwd;
+  const pendingDirs = pendingDepScriptDirs(path, where, scriptPlan, isBuilt);
+  const needsIsolation = pendingDirs.length > 0 && !f.result.allMutable && !f.scriptsIsolated;
+  const isolateViaWorker = needsIsolation && Boolean(buildCache && !buildCache.dead);
+  let isolatedTrees = null;
   let native;
   try {
     const built = buildCache ? buildCache.hits : [];
     const savesBuilds = Boolean(buildCache);
-    native = nativeScriptJob(h, f, { config, where, built, savesBuilds });
+    const isolateDirs = needsIsolation && !isolateViaWorker ? pendingDirs : [];
+    const isolateUmask = typeof flat.umask === 'number' ? flat.umask : undefined;
+    native = nativeScriptJob(h, f, {
+      config,
+      where,
+      built,
+      savesBuilds,
+      isolateDirs,
+      isolateUmask,
+    });
   } catch (err) {
     useNpm(err.message);
     return;
   }
   const { job, banner } = native;
   f.rollbackWhere = where;
+  if (isolateViaWorker) {
+    try {
+      const iso = await buildCache.isolateForScripts(pendingDirs);
+      f.scriptsIsolated = true;
+      if (iso.scope === 'whole-tree' && Array.isArray(iso.trees)) {
+        isolatedTrees = iso.trees;
+      }
+      if (iso.isolatedDirs > 0 || iso.isolatedFiles > 0) {
+        debugLog(
+          `isolated hardlinked package before its scripts: ${iso.isolatedDirs} dirs` +
+            ` (${iso.scope})`,
+        );
+      }
+    } catch (isoErr) {
+      f.disarmInterrupt();
+      rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+      const message = isoErr && isoErr.message;
+      const err = new Error(`npm-reflink could not isolate packages before scripts: ${message}`);
+      debugLog(`lifecycle script failed: ${err.message}`);
+      await failWithNpm(h, f, err);
+      return;
+    }
+  }
 
   const trashed = { locations: new Set(), uncounted: new Set(), bins: new Set() };
   const steps = { total: pending, done: 0 };
@@ -225,6 +268,9 @@ async function finishNatively(h, f, finishWithNpm) {
       }
       f.disarmInterrupt();
       settled = await settleInstalledTree(h, f, { where, flat, trashed, buildsRead });
+      if (isolatedTrees && buildCache) {
+        await buildCache.renewOwnFiles(isolatedTrees);
+      }
       f.saveLockfile(where);
       if (showsWarnings(f.output.loglevel)) {
         writeNpmWarnings(npmDir, f.lockfileWarnings(where), f.output.color);
@@ -305,6 +351,7 @@ async function finishNatively(h, f, finishWithNpm) {
   f.writeSummary(where, settled.added, { warnedByNpm: true, funding: settled.funding });
   f.warnUnreviewed(trashed.locations);
   await f.buildsPublished;
+  markCleanFastPathCache();
   process.exitCode = 0;
 }
 

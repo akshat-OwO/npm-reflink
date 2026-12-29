@@ -1,8 +1,12 @@
+function readLifecycleManifest(fs, path, dir) {
+  const text = fs.readFileSync(path.join(dir, 'package.json'), 'utf8');
+  return JSON.parse(text.replace(/^\uFEFF/, ''));
+}
+
 function hasRootLifecycleScripts(fs, path, cwd, events) {
   let pkg;
   try {
-    const text = fs.readFileSync(path.join(cwd, 'package.json'), 'utf8');
-    pkg = JSON.parse(text.replace(/^\uFEFF/, ''));
+    pkg = readLifecycleManifest(fs, path, cwd);
   } catch {
     return false;
   }
@@ -89,15 +93,6 @@ function pruneTrashedOptionalDeps(fs, path, where, trashedLocations, trashedBins
     try {
       fs.rmSync(absPath, { recursive: true, force: true });
     } catch {
-    }
-    const parentDir = path.dirname(absPath);
-    if (path.basename(parentDir).startsWith('@')) {
-      try {
-        if (fs.readdirSync(parentDir).length === 0) {
-          fs.rmdirSync(parentDir);
-        }
-      } catch {
-      }
     }
   }
 

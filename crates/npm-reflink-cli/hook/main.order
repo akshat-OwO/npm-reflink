@@ -34,6 +34,7 @@ entry/finish-npm.cjs
 entry/main.cjs
 exports.cjs
 
+ui/overridden-peers.cjs
 git-memo/session-keys.cjs
 fast-path-prefetch/download.cjs
 build-cache/extract-hook-build.cjs

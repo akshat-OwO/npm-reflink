@@ -34,7 +34,7 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
         .nodes
         .iter()
         .filter(|n| {
-            matches!(n.kind, PlannedNodeKind::Bundled { .. })
+            n.installed_from_bundle()
                 || (plan.is_linked() && matches!(n.kind, PlannedNodeKind::Link { .. }))
         })
         .map(|n| n.path.as_str())
@@ -131,6 +131,17 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
         PlannedScript {
             location: info.location.clone(),
             cwd_rel: info.cwd_rel.clone(),
+            bundled_manifest_dir: info.node.and_then(|node| {
+                let PlannedNodeKind::Bundled { bundler } = &node.kind else {
+                    return None;
+                };
+                if node.installed_from_bundle() {
+                    return None;
+                }
+                let source = plan.unpack_skips.bundle_sources.get(bundler)?;
+                let rel = node.path.strip_prefix(bundler)?.strip_prefix('/')?;
+                Some(crate::hidden_lockfile::join_posix(source, rel))
+            }),
             event,
             is_workspace: info.is_workspace,
             links_pass,

@@ -49,6 +49,10 @@ impl<'c> FlagRecalculation<'c> {
         !self.workspace_paths.is_empty() || (self.root_differs)()
     }
 
+    pub(super) fn clears_dev_optional_before_workspaces(&self) -> bool {
+        !self.workspace_paths.is_empty() && self.walk() == FlagWalk::Queue
+    }
+
     pub(in crate::eligibility) fn happens(&self) -> Option<bool> {
         if self.is_final_tree {
             return Some(false);

@@ -51,7 +51,11 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         fields.bundle_walk = Some(walk);
         let load = |bundles: &BTreeMap<&str, Vec<&str>>| {
             let mut flags = calculated.clone();
-            for (bundler, children) in bundles {
+            let mut peers = Vec::new();
+            let load_peer_last = walk == FlagWalk::Depth
+                && bundles.len() > 1
+                && !self.recalculation.keeps_installed_packages();
+            let mut load_bundle = |bundler: &str, children: &[&str]| {
                 if let Some(bundler) = graph.index_of(bundler) {
                     let children: Vec<usize> = children
                         .iter()
@@ -59,6 +63,20 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                         .collect();
                     graph.calc_loaded(bundler, &children, &mut flags, walk);
                 }
+            };
+            for (&loc, children) in bundles {
+                if load_peer_last
+                    && packages
+                        .get(loc)
+                        .is_some_and(|entry| entry.optional && entry.peer)
+                {
+                    peers.push((loc, children));
+                } else {
+                    load_bundle(loc, children);
+                }
+            }
+            for (loc, children) in peers {
+                load_bundle(loc, children);
             }
             flags
         };
@@ -79,8 +97,10 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 has_shrinkwrap(packages, bundler) && loc != bundler && is_at_or_below(loc, bundler)
             })
         };
+        let mut bundled_dev_optional = false;
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
             let is_loaded = loaded.contains(&at);
+            bundled_dev_optional |= is_loaded && flags.written().dev_optional;
             if !is_loaded && !flags.saves_like(before[at]) {
                 fields
                     .changed_by_loading
@@ -103,7 +123,10 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 .recalculation
                 .repeats_installed_tree(graph, nodes, packages, &loaded, fields);
         fields.forgets_skipped = self.forgets_skipped;
-        if self.forgets_skipped || resolved_by_npm {
+        if self.forgets_skipped
+            || resolved_by_npm
+            || (bundled_dev_optional && self.recalculation.clears_dev_optional_before_workspaces())
+        {
             fields.installed_tree_changes_flags = self.recalculation.keeps_installed_packages()
                 && self.recalculation.changes_in_installed_tree(
                     graph,

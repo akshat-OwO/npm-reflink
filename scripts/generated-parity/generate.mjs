@@ -7,11 +7,16 @@
 //   npmrc           the project's npm config
 //   publicTarballs  packuments and the lockfile name registry.npmjs.org, not the configured registry
 //   packages        name -> version -> package.json fields. `$bundled` maps the packages inside the
-//                   tarball to their versions, `$binMode` is the mode of its bin files there
+//                   tarball to their versions, `$binMode` is the mode of its bin files there,
+//                   `$markBundled` distinguishes bundled index.js files from registry copies,
+//                   and `$omitBins` omits declared bin files from the tarball
+//   unpublished     package names available inside tarballs only
 //   files           path -> contents of every package.json in the project
-//   steps           { edits, run }: changes to the project, then npm's arguments
+//   steps           { edits, run, expectedCode? } with an optional error code for plain npm
 //
-// An edit sets one key of a package.json (`value: null` deletes it), or deletes a path (`remove`).
+// An edit sets one key of package.json or package-lock.json (`value: null` deletes it), or deletes a path (`remove`).
+
+import { bundleCase } from './bundle-cases.mjs';
 
 const NAMES = [
   'alpha',
@@ -106,7 +111,7 @@ export class Random {
 }
 
 /** A range that at least one version matches, and the version it was made from. */
-function rangeFor(random, versions) {
+export function rangeFor(random, versions) {
   const version = random.pick(versions);
   // Only a range that names a prerelease matches it.
   if (version === PRERELEASE) return { range: random.pick([version, `^${version}`]), version };
@@ -382,17 +387,152 @@ function addNestedPeer(random, files, packages) {
   return true;
 }
 
+function undeclaredBundle(seed) {
+  const version = '1.0.0';
+  const edits = [{
+    file: 'package-lock.json',
+    key: ['packages', 'node_modules/a', 'bundleDependencies'],
+    value: null,
+  }];
+  return {
+    seed,
+    npmrc: {},
+    packages: {
+      a: { [version]: { dependencies: { b: version }, bundleDependencies: ['b'], $bundled: { b: version } } },
+      b: { [version]: {} },
+    },
+    unpublished: ['b'],
+    files: { 'package.json': { name: 'project', version, dependencies: { a: version } } },
+    steps: [
+      { edits, run: ['ci'], expectedCode: 'E404' },
+      { edits: [], run: ['ci', '--no-rebuild-bundle'], expectedCode: 'E404' },
+    ],
+  };
+}
+
+function shadowedBundle(seed) {
+  const version = '1.0.0';
+  return {
+    seed,
+    npmrc: {},
+    packages: {
+      outer: { [version]: {
+        dependencies: { inner: version },
+        optionalDependencies: { leaf: '^1.0.0' },
+        bundleDependencies: ['inner'],
+        $bundled: { inner: version, leaf: '2.0.0' },
+        $markBundled: true,
+      } },
+      inner: { [version]: { bin: 'inner.js' } },
+      leaf: { [version]: { os: ['npm-reflink-nowhere'] }, '2.0.0': { bin: 'leaf.js' } },
+    },
+    files: { 'package.json': { name: 'project', version, dependencies: { outer: version } } },
+    steps: [
+      { edits: [{ remove: 'package-lock.json' }], run: ['install'] },
+      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--no-audit'] },
+      { edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--offline', '--no-rebuild-bundle'] },
+    ],
+  };
+}
+
+function missingBin(seed) {
+  const version = '1.0.0';
+  return {
+    seed,
+    npmrc: seed === 'missing-bin-linked' ? { 'install-strategy': 'linked' } : {},
+    packages: {
+      a: { [version]: { bin: { tool: 'bin/tool.js' }, $omitBins: true } },
+    },
+    files: { 'package.json': { name: 'project', version, dependencies: { a: version } } },
+    steps: [
+      { edits: [], run: ['ci'] },
+      { edits: [], run: ['install'] },
+      { edits: [], run: ['install'] },
+    ],
+  };
+}
+
 export function generateCase(seed) {
+  if (seed === 'no-save') {
+    return {
+      seed, npmrc: {}, publicTarballs: false,
+      packages: { a: { '1.0.0': {} } },
+      files: { [ROOT]: { name: 'project', version: '1.0.0', dependencies: { a: '1.0.0' } } },
+      steps: [
+        { edits: [], run: ['install', '--no-save'] },
+        { edits: [{ remove: 'package-lock.json' }, { remove: 'node_modules' }], run: ['install', '--no-save'] },
+      ],
+    };
+  }
+  if (String(seed).startsWith('bundle-')) {
+    const project = bundleCase(seed);
+    if (project) return project;
+  }
+  if (seed === 'skipped-libc') {
+    const version = '1.0.0';
+    const install = (...edits) => ({ edits, run: ['install', '--no-audit', '--no-fund'] });
+    const relock = () => install({ remove: 'package-lock.json' });
+    return {
+      seed, npmrc: {}, npm: [11], versions: ['11.6.1', '11.6.1'],
+      packages: {
+        sass: { [version]: { dependencies: { chokidar: '4.0.0' }, optionalDependencies: { watcher: version } } },
+        nunjucks: { [version]: { peerDependencies: { chokidar: '^3.0.0' }, peerDependenciesMeta: { chokidar: { optional: true } } } },
+        chokidar: { '4.0.0': {}, '3.0.0': {} },
+        watcher: { [version]: { optionalDependencies: { musl: version, gnu: version } } },
+        musl: { [version]: { os: ['linux'], libc: ['musl'] } },
+        gnu: { [version]: { os: ['linux'], libc: ['glibc'] } },
+      },
+      files: { 'package.json': { name: 'project', version, dependencies: { nunjucks: version, sass: version } } },
+      steps: [relock(), install(), relock()],
+    };
+  }
+  if (seed === 'linked-workspace-bin') {
+    const version = '1.0.0';
+    return {
+      seed, npmrc: { 'install-strategy': 'linked' }, npm: [11, 12],
+      packages: { other: { [version]: { bin: { other: 'other.js' }, $binMode: 0o644 } } },
+      files: {
+        'package.json': { name: 'project', version, workspaces: ['packages/*'] },
+        'packages/a/package.json': { name: 'ws-a', version, bin: { alpha: 'bin/alpha.js', beta: 'bin/beta.js' } },
+        'packages/b/package.json': { name: 'ws-b', version, dependencies: { 'ws-a': '*', other: version } },
+      },
+      steps: [
+        { edits: [], run: ['ci'] },
+        { edits: [{ file: 'packages/a/package.json', key: ['bin'], value: null }], run: ['install'] },
+      ],
+    };
+  }
+  if (seed === 'missing-bin' || seed === 'missing-bin-linked') return missingBin(seed);
+  if (seed === 'shadowed-bundle') return shadowedBundle(seed);
+  if (seed === 'undeclared-bundle') return undeclaredBundle(seed);
   const random = new Random(seed);
   const npmrc = {};
   if (random.chance(25)) npmrc['install-strategy'] = 'linked';
   if (random.chance(8)) npmrc['legacy-peer-deps'] = 'true';
   const publicTarballs = random.chance(15);
   const world = makePackages(random);
+  if (String(seed).startsWith('marked-')) {
+    for (const versions of Object.values(world.packages)) {
+      for (const definition of Object.values(versions)) {
+        if (definition.$bundled) definition.$markBundled = true;
+      }
+    }
+  }
   const files = makeFiles(random, world);
   // Random numbers of its own, so that a project without the peer stays the same.
   const hasNestedPeer = addNestedPeer(new Random(`${seed}:nested-peer`), files, world.packages);
   const steps = makeSteps(random, files, world);
   if (hasNestedPeer) steps.splice(1, 0, { edits: [], run: ['install', ...steps[0].run.slice(1)] });
+  if (String(seed).startsWith('marked-repeat-')) {
+    const omit = steps[0].run.slice(1);
+    const workspace = Object.keys(files).find((file) => file !== ROOT && files[file].bin);
+    if (workspace && npmrc['install-strategy'] === 'linked') {
+      steps.splice(1, 0, { edits: [{ file: workspace, key: ['bin'], value: null }], run: ['install', ...omit] });
+    } else if (omit.length || world.platformNames.size) {
+      steps.splice(1, 0,
+        { edits: [{ remove: 'package-lock.json' }], run: ['install', ...omit] },
+        { edits: [], run: ['install', ...omit] });
+    }
+  }
   return { seed: String(seed), npmrc, publicTarballs, packages: world.packages, files, steps };
 }

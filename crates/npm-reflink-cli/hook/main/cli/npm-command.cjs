@@ -37,6 +37,24 @@ const KNOWN_PRE_FLAGS = new Set([
   '--no-production',
   '--no-save',
   '--save',
+  '-S',
+  '-D',
+  '--save-dev',
+  '--no-save-dev',
+  '-E',
+  '--save-exact',
+  '--no-save-exact',
+  '-O',
+  '--save-optional',
+  '--no-save-optional',
+  '-P',
+  '--save-prod',
+  '--no-save-prod',
+  '--save-peer',
+  '--no-save-peer',
+  '-B',
+  '--save-bundle',
+  '--no-save-bundle',
   '--no-progress',
   '--progress',
   '--foreground-scripts',
@@ -50,6 +68,25 @@ const KNOWN_PRE_FLAGS = new Set([
 const EXTRACT_ONLY_COMMANDS = new Set(['update', 'up', 'upgrade', 'udpate']);
 
 const REBUILD_ONLY_PREFIX_FLAGS = new Set(['--prefix', '-C']);
+
+function isUninstallCommand(arg) {
+  return (
+    arg === 'r' || arg === 'rm' ||
+    (arg.length >= 2 && ('uninstall'.startsWith(arg) || 'unlink'.startsWith(arg))) ||
+    (arg.length >= 3 && 'remove'.startsWith(arg))
+  );
+}
+
+function npmParsesUninstall(npmDir, argv) {
+  if (!argv[0]?.startsWith('-') || !argv.some(isUninstallCommand)) {
+    return false;
+  }
+  const { config } = createNpmConfig(require('node:path'), npmDir, { ...process.env });
+  config.loadDefaults();
+  config.loadCLI();
+  const [command] = config.parsedArgv.remain;
+  return Boolean(command && isUninstallCommand(command));
+}
 
 const ROOT_LIFECYCLE_EVENTS = [
   'preinstall',
@@ -281,7 +318,10 @@ function parseNpmCommand(rawArgv) {
   }
 
   if (command === 'rebuild' || command === 'rb') {
-    return { command: 'rebuild', rest, rebuildOnly: true };
+    return { command: 'rebuild', rest };
+  }
+  if (command && isUninstallCommand(command)) {
+    return { command: 'uninstall', rest };
   }
   if (prefixed) {
     return null;

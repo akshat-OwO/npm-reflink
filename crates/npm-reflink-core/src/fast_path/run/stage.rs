@@ -5,19 +5,17 @@ use std::{
     time::Instant,
 };
 
-use super::{RunCtx, private_files::own_files};
+use super::RunCtx;
 use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        EXISTING_TREE_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
-        bundled::synthesize_omitted_bundles_into_plan,
+        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
         git::{GitKeyed, resolve_found_git_nodes},
-        in_place::{InPlace, hoisted::publish_in_place},
+        in_place::InPlace,
         manifest_bins::registry_manifest_bins,
-        materialize::{
-            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
-        },
+        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -47,12 +45,13 @@ pub(super) struct Staged<'r> {
     pub(super) staging_guard: StagingGuard<'r>,
     pub(super) entries: BTreeMap<Integrity, StoreEntry>,
     pub(super) staged_hidden_path: Option<PathBuf>,
+    pub(super) all_mutable: bool,
 }
 
 pub(super) fn resolve_scripts(
     ctx: &mut RunCtx<'_>,
     in_place: &mut Option<InPlace>,
-    entries: &BTreeMap<Integrity, StoreEntry>,
+    entries: &mut BTreeMap<Integrity, StoreEntry>,
     store: &Store,
     git_locations: &BTreeSet<String>,
     bridge: Option<&CacacheBridge>,
@@ -77,7 +76,7 @@ pub(super) fn resolve_scripts(
         }
     }
     let argv_refs: Vec<&str> = ctx.argv.iter().map(String::as_str).collect();
-    if let Some(reason) = synthesize_omitted_bundles_into_plan(
+    match synthesize_omitted_bundles_into_plan(
         opts,
         &mut ctx.plan,
         &mut ctx.lockfile_raw,
@@ -85,8 +84,44 @@ pub(super) fn resolve_scripts(
         &ctx.config,
         &ctx.manifests,
         &argv_refs,
+        |spec| {
+            let integrity = crate::eligibility::cached_bundle_integrity(
+                spec,
+                &ctx.config,
+                &argv_refs,
+                store.root(),
+                bridge?.cacache_dir(),
+            )?;
+            store.lookup(&integrity).map(|_| integrity)
+        },
     )? {
-        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+        BundlePlan::Fallback(reason) => return Ok(ControlFlow::Break(ctx.emit_fallback(&reason))),
+        BundlePlan::Fetch(specs) => {
+            if !opts.post_resolve() {
+                let mut request = ctx.emit_fallback("bundle needs registry resolution");
+                request.post_resolve = true;
+                return Ok(ControlFlow::Break(request));
+            }
+            let mut request = FastPathResult::fallback(String::new(), ctx.total_start.elapsed());
+            request.status = FastPathStatus::FetchBundles;
+            request.reason = None;
+            request.bundle_specs = specs;
+            return Ok(ControlFlow::Break(request));
+        }
+        BundlePlan::Ready => {}
+    }
+    for integrity in ctx.plan.unpack_skips.registry_copies.values() {
+        if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(*integrity) {
+            let entry =
+                store
+                    .lookup(integrity)
+                    .ok_or_else(|| FastPathError::MissingStoreEntry {
+                        integrity: integrity.to_sri(),
+                        path: store.entry_path(integrity),
+                    })?;
+            store.note_used([&entry]);
+            slot.insert(entry);
+        }
     }
     let resolved_scripts = match resolve_plan_scripts(
         &opts.cwd,
@@ -167,49 +202,6 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
         ctx.opts.fallback_on_root_scripts,
     )?;
     Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
-}
-
-pub(super) fn publish_in_place_or_fallback(
-    ctx: &RunCtx<'_>,
-    in_place: InPlace,
-    resolved_scripts: &ResolvedPlanScripts,
-    manifest_bins: &ManifestBins,
-    entries: BTreeMap<Integrity, StoreEntry>,
-    store: &Store,
-) -> Result<FastPathResult, FastPathError> {
-    if !resolved_scripts.scripts.is_empty()
-        || !resolved_scripts.script_plan.is_empty()
-        || !resolved_scripts.unreviewed_scripts.is_empty()
-        || !manifest_bins.is_empty()
-    {
-        if ctx.opts.debug {
-            debug_log(format_args!(
-                "[npm-reflink] in-place update: a changed package runs scripts or needs its \
-                 registry manifest"
-            ));
-        }
-        return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
-    }
-    let checked_trees = in_place.checked_trees.clone();
-    let planned = collect_top_nm_roots(&in_place.full);
-    let result = publish_in_place(
-        ctx.opts,
-        ctx.materializer,
-        in_place,
-        &ctx.plan,
-        entries,
-        store,
-        &ctx.lockfile_raw,
-        &ctx.manifests,
-        ctx.timings,
-        ctx.total_start,
-    )?;
-    if result.status == FastPathStatus::Done
-        && let Some(checked) = checked_trees
-    {
-        own_files(ctx, planned).renew(&checked);
-    }
-    Ok(result)
 }
 
 pub(super) fn publish_empty_plan(
@@ -309,12 +301,12 @@ pub(super) fn stage_and_materialize<'r>(
     let opts = ctx.opts;
     let materializer = ctx.materializer;
     let plan = &ctx.plan;
-    let all_mutable = !plan.ignore_scripts
-        && (root_has_project_scripts(&ctx.manifests.root, &opts.cwd)
-            || resolved_scripts
-                .script_plan
-                .iter()
-                .any(|script| script.is_workspace));
+    let all_mutable = (!plan.ignore_scripts
+        && root_has_project_scripts(&ctx.manifests.root, &opts.cwd))
+        || resolved_scripts
+            .script_plan
+            .iter()
+            .any(|script| script.is_workspace);
     let mut staging_guard = StagingGuard::new(materializer);
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut staged_early: BTreeSet<String> = BTreeSet::new();
@@ -434,5 +426,6 @@ pub(super) fn stage_and_materialize<'r>(
         staging_guard,
         entries,
         staged_hidden_path,
+        all_mutable: all_mutable || !materializer.hardlinks_enabled(),
     })
 }

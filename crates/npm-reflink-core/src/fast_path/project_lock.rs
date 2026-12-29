@@ -9,12 +9,14 @@ use crate::{
         materializer::PackageMaterializer,
         noop::{
             NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
-            project_has_any_scripts, publish_noop, root_has_project_scripts,
+            plan_has_linked_prepare, project_has_any_scripts, publish_noop,
+            root_has_project_scripts,
         },
         options::{FastPathOptions, PhaseTimings, debug_log},
         own_files::{OwnFiles, ProjectLock, note_entries_in_use},
         preflight::{can_commit_plan_safely, post_resolve_noop_declines},
         result::{FastPathError, FastPathResult, FastPathStatus},
+        scripts::npm_runs_ignored_prepare,
     },
     hidden_lockfile::noop_tree_state,
     policy::Policy,
@@ -141,9 +143,8 @@ pub(crate) fn revalidate_under_lock(
             )));
         }
         let need_isolate = !materializer.hardlinks_enabled()
-            || (!plan.ignore_scripts
-                && (root_has_project_scripts(&manifests.root, &opts.cwd)
-                    || !res.script_plan.is_empty()));
+            || (!plan.ignore_scripts && root_has_project_scripts(&manifests.root, &opts.cwd))
+            || !res.script_plan.is_empty();
         if res.status == FastPathStatus::Noop {
             if opts.post_resolve() && need_isolate {
                 let elapsed = total_start.elapsed();
@@ -199,7 +200,9 @@ pub(crate) fn revalidate_under_lock(
         if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots) {
             if !opts.post_resolve()
                 && (!materializer.hardlinks_enabled()
-                    || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests)))
+                    || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
+                    || (npm_runs_ignored_prepare(policy, npm_major)
+                        && plan_has_linked_prepare(&opts.cwd, plan, manifests)))
             {
                 let _ = own_files().give_what_can_be_read(ProjectLock::Held);
             }

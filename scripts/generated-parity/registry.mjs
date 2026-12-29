@@ -10,6 +10,8 @@ import http from 'node:http';
 const PUBLIC_REGISTRY = 'https://registry.npmjs.org';
 // What the registry leaves out of a packument when npm asks for the abbreviated one.
 const FULL_ONLY = ['description', 'scripts'];
+// As registry.npmjs.org.
+const CACHE_CONTROL = 'public, max-age=300';
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall'];
 
 function octal(value, width) {
@@ -60,23 +62,31 @@ function gzip(bytes) {
 
 /** Splits a case's package version into its package.json and the parts only the tarball shows. */
 function manifestOf(name, version, definition) {
-  const { $bundled = {}, $binMode = 0o755, ...fields } = definition;
-  return { manifest: { name, version, ...fields }, bundled: $bundled, binMode: $binMode };
+  const { $bundled = {}, $markBundled = false, $binMode = 0o755, $stale = false, $omitBins = false, ...fields } = definition;
+  return {
+    manifest: { name, version, ...fields },
+    bundled: $bundled, markBundled: $markBundled, binMode: $binMode, stale: $stale, omitBins: $omitBins,
+  };
 }
 
-function addFiles(files, folder, packages, name, version) {
-  const { manifest, bundled, binMode } = manifestOf(name, version, packages[name][version]);
+function addFiles(files, folder, packages, name, version, marked = false) {
+  const { manifest, bundled, binMode, markBundled, omitBins } = manifestOf(name, version, packages[name][version]);
+  if (marked) manifest.license = 'MIT';
   files.push([`${folder}/package.json`, `${JSON.stringify(manifest, null, 2)}\n`, 0o644]);
-  files.push([`${folder}/index.js`, `module.exports = '${name}@${version}';\n`, 0o644]);
-  const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin ?? {});
-  for (const bin of new Set(bins)) {
-    const content = `#!/usr/bin/env node\nconsole.log('${name}@${version} ${bin}');\n`;
-    files.push([`${folder}/${bin}`, content, binMode]);
+  files.push([`${folder}/index.js`, `module.exports = '${name}@${version}${marked ? ' bundled' : ''}';\n`, 0o644]);
+  if (!omitBins) {
+    const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin ?? {});
+    for (const bin of new Set(bins)) {
+      const content = `#!/usr/bin/env node\nconsole.log('${name}@${version} ${bin}');\n`;
+      files.push([`${folder}/${bin}`, content, binMode]);
+    }
   }
   // `$bundled` is flat: it already lists what the bundled packages need.
   if (folder !== 'package') return;
   for (const [child, childVersion] of Object.entries(bundled)) {
-    if (packages[child]?.[childVersion]) addFiles(files, `${folder}/node_modules/${child}`, packages, child, childVersion);
+    if (packages[child]?.[childVersion]) {
+      addFiles(files, `${folder}/node_modules/${child}`, packages, child, childVersion, markBundled);
+    }
   }
 }
 
@@ -124,7 +134,7 @@ function packument(packages, name, { full, base, tarballs }) {
   const latest = all.filter((version) => !version.includes('-')).at(-1) ?? all.at(-1);
   const document = { name, 'dist-tags': { latest }, versions };
   if (full) {
-    const times = all.map((version, i) => [version, `2020-01-${10 + i}T00:00:00.000Z`]);
+    const times = all.map((version, i) => [version, new Date(Date.UTC(2020, 0, 10 + i)).toISOString()]);
     document.time = { created: times[0][1], modified: times.at(-1)[1], ...Object.fromEntries(times) };
   } else {
     document.modified = '2020-02-01T00:00:00.000Z';
@@ -133,12 +143,14 @@ function packument(packages, name, { full, base, tarballs }) {
 }
 
 /** The responses for a case's packages, by request path. `base` is where its tarballs are. */
-export function routesOf(packages, base) {
+export function routesOf(packages, base, unpublished = []) {
   const documents = new Map();
   const tarballs = new Map();
   for (const name of Object.keys(packages)) {
-    if (Object.keys(packages[name]).length === 0) continue;
+    if (unpublished.includes(name) || Object.keys(packages[name]).length === 0) continue;
     documents.set(`/${name}`, {
+      // npm asks the registry about such a packument in every install.
+      stale: Object.entries(packages[name]).some(([version, definition]) => manifestOf(name, version, definition).stale),
       full: packument(packages, name, { full: true, base, tarballs }),
       abbreviated: packument(packages, name, { full: false, base, tarballs }),
     });
@@ -148,6 +160,7 @@ export function routesOf(packages, base) {
 
 export class Registry {
   #routes = routesOf({}, '');
+  #cacheControl = CACHE_CONTROL;
   #server = http.createServer((request, response) => this.#answer(request, response));
 
   async start() {
@@ -157,8 +170,9 @@ export class Registry {
     return this;
   }
 
-  serve({ packages, publicTarballs }) {
-    this.#routes = routesOf(packages, publicTarballs ? PUBLIC_REGISTRY : this.url.replace(/\/$/, ''));
+  serve({ packages, publicTarballs, unpublished, cacheControl = CACHE_CONTROL }) {
+    this.#cacheControl = cacheControl;
+    this.#routes = routesOf(packages, publicTarballs ? PUBLIC_REGISTRY : this.url.replace(/\/$/, ''), unpublished);
   }
 
   stop() {
@@ -184,7 +198,7 @@ export class Registry {
     const abbreviated = (request.headers.accept ?? '').includes('application/vnd.npm.install-v1+json');
     const body = abbreviated ? document.abbreviated : document.full;
     const etag = `"${createHash('sha1').update(body).digest('hex')}"`;
-    const headers = { etag, 'cache-control': 'public, max-age=300', vary: 'accept' };
+    const headers = { etag, 'cache-control': document.stale ? 'public, max-age=0' : this.#cacheControl, vary: 'accept' };
     if (request.headers['if-none-match'] === etag) return send(304, 'application/json', Buffer.alloc(0), headers);
     const type = abbreviated ? 'application/vnd.npm.install-v1+json' : 'application/json';
     return send(200, type, body, headers);

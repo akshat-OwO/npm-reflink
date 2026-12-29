@@ -110,7 +110,7 @@ fn a_hook_file_that_differs_in_any_way_is_written_again() {
 
 #[test]
 fn writing_the_hook_keeps_the_code_caches_of_both_its_parts() {
-    const KINDS: [&str; 3] = ["", "later-", "later-used-"];
+    const KINDS: [&str; 4] = ["", "partial-", "later-", "later-used-"];
     let home = TempDir::new().unwrap();
     let bin = Path::new("/opt/npm-reflink");
     let hook = ensure_hook_file(home.path(), Some(bin)).unwrap();
@@ -318,7 +318,7 @@ const [, loader, main] = process.argv;
 const { parseNpmCommand } = require(main);
 const names = ['access', 'add', 'audit', 'ci', 'clean-install', 'dedupe', 'exec', 'i', 'install',
   'install-ci-test', 'install-test', 'link', 'ls', 'rb', 'rebuild', 'run', 'test', 'udpate',
-  'uninstall', 'up', 'update', 'upgrade', 'version'];
+  'uninstall', 'un', 'uninst', 'unlink', 'unl', 'remove', 'rem', 'rm', 'r', 're', 'up', 'update', 'upgrade', 'version'];
 const script = new vm.Script(fs.readFileSync(loader, 'utf8'));
 for (const name of names) {
   for (const args of [[name], ['--silent', name], [name, '--omit', 'dev']]) {
@@ -419,6 +419,88 @@ fn loader_emits_hook_counters_only_when_enabled() {
     assert_eq!(parsed["hook_compiled"], 1);
     assert_eq!(parsed["hook_v8_cache_hit"], 1);
     assert_eq!(parsed["hook_v8_cache_miss"], 0);
+}
+
+#[test]
+fn damaged_first_part_code_cache_is_replaced_by_partial_cache_on_fallback() {
+    let scratch = TempDir::new().unwrap();
+    let hook = ensure_hook_file(scratch.path(), None).unwrap();
+    let npm = scratch.path().join("npm");
+    fs::create_dir_all(npm.join("bin")).unwrap();
+    fs::write(npm.join("bin/npm-cli.js"), "").unwrap();
+    fs::write(
+        npm.join("package.json"),
+        r#"{"name":"npm","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let entry = npm.join("bin/npm-cli.js");
+    let require = format!("--require \"{}\"", hook.display()).replace('\\', "\\\\");
+    let run = |counters: bool| -> Option<String> {
+        let mut cmd = Command::new("node");
+        cmd.args([entry.to_str().unwrap(), "ci"])
+            .env_remove("NPM_REFLINK")
+            .env_remove("NPM_REFLINK_DEBUG")
+            .env_remove("NPM_REFLINK_COUNTERS")
+            .env("NODE_OPTIONS", &require);
+        if counters {
+            cmd.env("NPM_REFLINK_COUNTERS", "1");
+        }
+        let out = cmd.output().ok()?;
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    if run(false).is_none() {
+        assert!(std::env::var_os("CI").is_none(), "Node is required in CI");
+        return;
+    }
+    let dir = hook.parent().unwrap();
+    let partial = dir_names(dir)
+        .into_iter()
+        .find(|name| {
+            let s = name.to_string_lossy();
+            s.contains(".partial-") && s.ends_with(".v8cache")
+        })
+        .expect("fallback start must write a partial cache");
+    let final_name = partial.to_string_lossy().replacen(".partial-", ".", 1);
+    let partial_path = dir.join(&partial);
+    let final_path = dir.join(&final_name);
+    fs::remove_file(&partial_path).unwrap();
+    fs::write(&final_path, "damaged").unwrap();
+
+    run(false).unwrap();
+    assert!(
+        !final_path.exists(),
+        "rejected final cache should be removed"
+    );
+    assert!(partial_path.is_file(), "partial cache should be rewritten");
+
+    let stderr = run(true).unwrap();
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("[npm-reflink] counters "))
+        .unwrap_or_else(|| panic!("expected counter line, got: {stderr}"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&line["[npm-reflink] counters ".len()..]).unwrap();
+    assert_eq!(parsed["hook_v8_cache_hit"], 1);
+    assert_eq!(parsed["hook_v8_cache_miss"], 0);
+
+    fs::remove_file(&partial_path).unwrap();
+    fs::write(&final_path, "damaged").unwrap();
+    let repair_script = format!(
+        "require('node:fs').writeFileSync({}, 'repaired');\n",
+        serde_json::to_string(&final_path.to_string_lossy()).unwrap()
+    );
+    fs::write(&entry, repair_script).unwrap();
+    run(false).unwrap();
+    assert_eq!(
+        fs::read_to_string(&final_path).unwrap(),
+        "repaired",
+        "fallback exit must not unlink a main cache repaired concurrently"
+    );
 }
 
 #[test]
