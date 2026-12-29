@@ -345,3 +345,59 @@ fn packages_missing_after_resolving_here_are_downloaded_natively() {
     assert!(!refused.join("node_modules").exists());
     assert!(!refused.join("package-lock.json").exists());
 }
+
+#[test]
+fn warm_ci_rejects_a_missing_transitive_package_before_removing_modules() {
+    let f = Fixture::new();
+    let store = f.store("main");
+    let cache = f.cache("hook");
+    let deps = json!({"alpha": "1.0.0"});
+    let warm = f.project("warm", deps.clone());
+    assert_ok(&f.hooked(&warm, &cache, &store, INSTALL), "warm");
+    wait_for_packument_indexes(&store, 3);
+    let mut lock: Value =
+        serde_json::from_slice(&fs::read(warm.join("package-lock.json")).unwrap()).unwrap();
+    lock["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/beta")
+        .unwrap();
+    let stale = serde_json::to_vec_pretty(&lock).unwrap();
+    let plain = f.project("plain", deps.clone());
+    let hooked = f.project("hooked", deps);
+    for dir in [&plain, &hooked] {
+        fs::write(dir.join("package-lock.json"), &stale).unwrap();
+        fs::create_dir(dir.join("node_modules")).unwrap();
+        fs::write(dir.join("node_modules/keep"), "original").unwrap();
+    }
+    let args = &["ci", "--no-audit", "--no-fund"];
+    let expected = f.vanilla(&plain, &f.cache("plain"), args);
+    let actual = f
+        .hooked_cmd(&hooked, &cache, &store, args)
+        .env_remove("NPM_REFLINK_RESOLVER")
+        .output()
+        .unwrap();
+    let stderr = stderr_str(&actual);
+    assert!(
+        stderr_str(&expected).contains("Missing: beta@"),
+        "{}",
+        stderr_str(&expected)
+    );
+    assert!(!expected.status.success());
+    assert_eq!(actual.status, expected.status, "{stderr}");
+    if !npm_is_before([11, 11, 0]) {
+        assert!(
+            stderr.contains("a resolved version missing from the lockfile"),
+            "{stderr}"
+        );
+    }
+    assert!(
+        stderr.contains("EUSAGE") && stderr.contains("Missing: beta@1.1.0"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(hooked.join("package-lock.json")).unwrap(), stale);
+    assert_eq!(
+        fs::read(hooked.join("node_modules/keep")).unwrap(),
+        b"original"
+    );
+}

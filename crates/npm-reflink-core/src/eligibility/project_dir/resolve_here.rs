@@ -196,6 +196,29 @@ pub(crate) fn evaluate_resolving_here(
     }
     let mut lockfile =
         Lockfile::parse(&resolved).map_err(|_| left("the result can't be parsed"))?;
+    let ci = InstallCommand::parse(&command) == Some(InstallCommand::Ci);
+    if ci {
+        let original = existing_lockfile
+            .and_then(|text| Lockfile::parse(text).ok())
+            .and_then(|lock| lock.packages)
+            .ok_or(left("ci requires a lockfile inventory"))?;
+        let ideal = lockfile
+            .packages
+            .as_ref()
+            .ok_or(left("the resolved inventory is missing"))?;
+        for (location, package) in ideal {
+            if !location.is_empty()
+                && !original
+                    .get(location)
+                    .is_some_and(|locked| locked.version == package.version)
+            {
+                return Err(LeftToArborist::Package {
+                    name: location.to_string(),
+                    what: "a resolved version missing from the lockfile at this location",
+                });
+            }
+        }
+    }
     extraneous.restore(&mut lockfile);
     lockfile.package_order = locations_in_npms_order
         .iter()
@@ -233,7 +256,7 @@ pub(crate) fn evaluate_resolving_here(
     if !loads_bundles && saves.iter().any(|save| save.is_some()) {
         return Err(left("npm would save the resolved lockfile differently"));
     }
-    if existing_lockfile != Some(resolved.as_str()) {
+    if !ci && existing_lockfile != Some(resolved.as_str()) {
         let contents = if loads_bundles {
             String::new()
         } else {
