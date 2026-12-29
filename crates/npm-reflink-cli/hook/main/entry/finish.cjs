@@ -321,6 +321,7 @@ function startFinish(
     }
     writeSummary(buildCache.where, added);
     warnUnreviewed();
+    markCleanFastPathCache();
     process.exitCode = 0;
   };
   Object.assign(f, {

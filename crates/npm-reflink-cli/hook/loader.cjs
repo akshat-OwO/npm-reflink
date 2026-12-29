@@ -86,32 +86,36 @@ const HANDLED_COMMANDS = [
     const vm = require('node:vm');
     const script = new vm.Script(`(${code}\n)`, { filename: file, cachedData, ...options });
     const isNew = cachedData === undefined || script.cachedDataRejected;
+    const isFinal = !isNew && readFrom === caches[0];
     const save = (cache) => {
       if (!cache || (!isNew && cache === readFrom)) {
-        return;
+        return false;
       }
       const tmp = `${cache}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
       try {
         fs.writeFileSync(tmp, script.createCachedData());
         fs.renameSync(tmp, cache);
+        return true;
       } catch {
         try {
           fs.unlinkSync(tmp);
         } catch {
         }
+        return false;
       }
     };
     const cachedBytes = cachedData ? cachedData.length : 0;
-    return { value: script.runInThisContext(), save, isNew, cachedBytes };
+    return { value: script.runInThisContext(), save, isNew, isFinal, readFrom, cachedBytes };
   };
 
+  const partialCache = cacheFile && cacheFile.replace(`${file}.`, `${file}.partial-`);
   const laterAt = source.indexOf(LATER_PART);
   const first = laterAt === -1 ? source : source.slice(0, laterAt);
   let part = null;
   try {
     part = compile(
       `function (exports, require, module, __filename, __dirname) { ${first}\n}`,
-      cacheFile ? [cacheFile] : [],
+      cacheFile ? [cacheFile, partialCache] : [],
     );
   } catch {
   }
@@ -132,10 +136,22 @@ const HANDLED_COMMANDS = [
     ];
   }
   require.cache[file] = main;
-  if (part.isNew) {
+  if (!part.isFinal) {
     process.once('exit', () => {
-      if (main.npmReflinkServed === true) {
-        part.save(cacheFile);
+      if (main.npmReflinkWarmCache === true) {
+        if (part.save(cacheFile) && part.readFrom === partialCache) {
+          try {
+            fs.unlinkSync(partialCache);
+          } catch {
+          }
+        }
+      } else if (main.npmReflinkServed === true) {
+        if (part.save(partialCache) && part.readFrom === cacheFile && part.isNew) {
+          try {
+            fs.unlinkSync(cacheFile);
+          } catch {
+          }
+        }
       }
     });
   }

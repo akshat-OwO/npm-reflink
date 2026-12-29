@@ -37,6 +37,12 @@ function isFirstStartOfHook() {
   return Boolean(module.npmReflinkLater && module.npmReflinkLater.isFirstStart);
 }
 
+function markCleanFastPathCache() {
+  if (!loadedLaterPart) {
+    module.npmReflinkWarmCache = true;
+  }
+}
+
 function prepareLaterPartWhileWaiting() {
   if (!isFirstStartOfHook()) {
     return;

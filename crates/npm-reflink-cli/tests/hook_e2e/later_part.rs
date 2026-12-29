@@ -4,6 +4,7 @@ use super::*;
 
 const LATER_PART: &str = "\nfunction npmReflinkLaterPart(";
 const LATER_CACHE: &str = ".later-used-";
+const PARTIAL_CACHE: &str = ".partial-";
 
 fn cut_off_in_the_later_part(hook: &Path) {
     let main = fs::read_dir(hook.parent().unwrap())
@@ -151,6 +152,16 @@ fn code_caches(hook: &Path, name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn first_part_final_caches(hook: &Path) -> Vec<PathBuf> {
+    code_caches(hook, ".v8cache")
+        .into_iter()
+        .filter(|path| {
+            let file = path.file_name().unwrap().to_string_lossy();
+            !file.contains(".later-") && !file.contains(PARTIAL_CACHE)
+        })
+        .collect()
+}
+
 #[test]
 fn the_later_hook_part_keeps_a_code_cache_that_may_be_lost() {
     if !assert_npm_available() {
@@ -176,6 +187,8 @@ fn the_later_hook_part_keeps_a_code_cache_that_may_be_lost() {
 
     install(&without_the_later_part);
     assert_eq!(code_caches(&hook, ".later-").len(), 1);
+    assert_eq!(first_part_final_caches(&hook).len(), 1);
+    assert!(code_caches(&hook, PARTIAL_CACHE).is_empty());
 
     install(&with_the_later_part);
     let kept = code_caches(&hook, LATER_CACHE);
@@ -205,4 +218,77 @@ fn the_later_hook_part_keeps_a_code_cache_that_may_be_lost() {
 
     install(&with_the_later_part);
     assert_eq!(code_caches(&hook, LATER_CACHE).len(), 1);
+    assert!(first_part_final_caches(&hook).is_empty());
+    let partial = code_caches(&hook, PARTIAL_CACHE);
+    let [partial] = partial.as_slice() else {
+        panic!("one partial cache after fallback: {partial:?}");
+    };
+    let partial_mtime = fs::metadata(partial).unwrap().modified().unwrap();
+
+    install(&with_the_later_part);
+    assert!(first_part_final_caches(&hook).is_empty());
+    assert_eq!(
+        fs::metadata(partial).unwrap().modified().unwrap(),
+        partial_mtime,
+        "a second fallback must not rewrite the partial cache"
+    );
+
+    install(&without_the_later_part);
+    assert!(
+        code_caches(&hook, PARTIAL_CACHE).is_empty(),
+        "clean Fast-Path must remove the partial cache after upgrading"
+    );
+    let upgraded = first_part_final_caches(&hook);
+    assert_eq!(upgraded.len(), 1);
+    let upgraded_mtime = fs::metadata(&upgraded[0]).unwrap().modified().unwrap();
+
+    let hit = hooked_npm_cmd(&project, scratch.path(), &cache, &store, &hook, false)
+        .env("NPM_REFLINK_COUNTERS", "1")
+        .args(without_the_later_part)
+        .output()
+        .unwrap();
+    assert_ok(&hit, "warm ci after upgrade");
+    let stderr = stderr_str(&hit);
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("[npm-reflink] counters ") && line.contains("\"hook\""))
+        .unwrap_or_else(|| panic!("expected hook counters, got: {stderr}"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&line["[npm-reflink] counters ".len()..]).unwrap();
+    assert_eq!(parsed["hook_v8_cache_hit"], 1);
+    assert_eq!(parsed["hook_v8_cache_miss"], 0);
+    assert_eq!(
+        fs::metadata(&upgraded[0]).unwrap().modified().unwrap(),
+        upgraded_mtime,
+        "upgraded cache must not be rewritten"
+    );
+
+    for lost in code_caches(&hook, ".v8cache") {
+        fs::remove_file(lost).unwrap();
+    }
+    let cold_cache = scratch.path().join("cold-cache");
+    let cold_store = scratch.path().join("cold-store");
+    let fetched = hooked_npm_cmd(
+        &project,
+        scratch.path(),
+        &cold_cache,
+        &cold_store,
+        &hook,
+        false,
+    )
+    .env("NPM_REFLINK_NATIVE_FETCH", "0")
+    .args(without_the_later_part)
+    .output()
+    .unwrap();
+    assert_ok(&fetched, "cold pacote ci");
+    assert_eq!(code_caches(&hook, LATER_CACHE).len(), 1);
+    assert!(
+        first_part_final_caches(&hook).is_empty(),
+        "pacote download must write only the partial first-part cache"
+    );
+    assert_eq!(code_caches(&hook, PARTIAL_CACHE).len(), 1);
+
+    install(&without_the_later_part);
+    assert!(code_caches(&hook, PARTIAL_CACHE).is_empty());
+    assert_eq!(first_part_final_caches(&hook).len(), 1);
 }

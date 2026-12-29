@@ -18,7 +18,7 @@ const MAIN_TEMPLATE_DIGEST: &str = env!("HOOK_BUNDLE_DIGEST");
 const HOOK_FILENAME: &str = "hook.cjs";
 const MAIN_PREFIX: &str = "hook-main-";
 const CACHE_SUFFIX: &str = ".v8cache";
-const LATER_CACHE_PREFIXES: [&str; 2] = ["later-used-", "later-"];
+const CACHE_PREFIXES: [&str; 3] = ["later-used-", "later-", "partial-"];
 const CACHE_TAG_LEN: usize = 8;
 const LOCK_FILENAME: &str = "hook.lock";
 const MAIN_DIGEST_LEN: usize = 16;
@@ -198,7 +198,7 @@ fn is_code_cache_of(name: &str, current: &str) -> bool {
     else {
         return false;
     };
-    let key = LATER_CACHE_PREFIXES
+    let key = CACHE_PREFIXES
         .iter()
         .find_map(|prefix| key.strip_prefix(prefix))
         .unwrap_or(key);
