@@ -154,6 +154,76 @@ pub fn classify_bin_field(bin: Option<&BinField<'_>>, pkg_name: Option<&str>) ->
     }
 }
 
+pub(in crate::lockfile) fn normalize_manifest_bins(
+    bin: &BinField<'_>,
+    pkg_name: Option<&str>,
+) -> BTreeMap<String, String> {
+    match bin {
+        BinField::Single(target) => normalize_manifest_entries(
+            pkg_name
+                .into_iter()
+                .map(|name| (name, Some(target.as_ref()))),
+        ),
+        BinField::Array(items) => normalize_manifest_entries(items.iter().map(|item| {
+            let key = item
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            (key, Some(item.as_ref()))
+        })),
+        BinField::Map(entries) => normalize_manifest_entries(
+            entries
+                .iter()
+                .map(|(key, value)| (key.as_ref(), value.as_deref())),
+        ),
+        BinField::Other => BTreeMap::new(),
+    }
+}
+
+fn manifest_bin_path(path: &str) -> String {
+    posix_join_root(&path.replace(['\\', ':'], "/"))
+}
+
+fn manifest_bin_target(value: &str) -> String {
+    let mut target = manifest_bin_path(value);
+    if !target.is_empty() && value.ends_with(['/', '\\', ':']) {
+        target.push('/');
+    }
+    target
+}
+
+fn normalize_manifest_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
+) -> BTreeMap<String, String> {
+    if entries
+        .clone()
+        .all(|(key, _)| is_already_normalized_bin_key(key))
+    {
+        return entries
+            .filter_map(|(key, value)| {
+                let target = manifest_bin_target(value?);
+                (!target.is_empty()).then(|| (key.to_owned(), target))
+            })
+            .collect();
+    }
+    let mut pending: BTreeMap<_, _> = entries.clone().collect();
+    let mut bins = BTreeMap::new();
+    for (key, _) in entries {
+        let Some(Some(value)) = pending.remove(key) else {
+            continue;
+        };
+        let path = manifest_bin_path(key);
+        let base = path.rsplit('/').next().unwrap_or_default();
+        let target = manifest_bin_target(value);
+        if !base.is_empty() && !target.is_empty() {
+            pending.remove(base);
+            bins.insert(base.to_owned(), target);
+        }
+    }
+    bins
+}
+
 pub fn normalize_bin_field(bin: &BinField<'_>, pkg_name: Option<&str>) -> BTreeMap<String, String> {
     let mut clean = BTreeMap::new();
     match bin {

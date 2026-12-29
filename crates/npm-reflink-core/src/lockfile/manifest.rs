@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BinField, BundleDependencies, DependencyMap, EnginesField, FundingField, LockfileError,
-    OrderedJson, PeerDependencyMeta, StringOrList, WorkspacesField, borrowed, normalize_bin_field,
-    workspaces::discover_workspace_dirs,
+    OrderedJson, PeerDependencyMeta, StringOrList, WorkspacesField, bin::normalize_manifest_bins,
+    borrowed, workspaces::discover_workspace_dirs,
 };
 use crate::json_format::JsonFormat;
 
@@ -120,9 +120,19 @@ impl<'a> Manifest<'a> {
             None => BTreeMap::new(),
             Some(bin) => {
                 let pkg_name = self.name.as_deref().or(fallback_pkg_name);
-                normalize_bin_field(bin, pkg_name)
+                normalize_manifest_bins(bin, pkg_name)
             }
         }
+    }
+
+    pub(crate) fn bin_link_targets(&self, name: &str) -> BTreeMap<String, String> {
+        let mut bins = self.normalized_bins(Some(name));
+        for target in bins.values_mut() {
+            if target.ends_with('/') {
+                target.pop();
+            }
+        }
+        bins
     }
 
     pub fn parse_with_path(

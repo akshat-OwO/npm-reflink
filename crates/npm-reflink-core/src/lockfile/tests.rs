@@ -37,6 +37,53 @@ fn overrides_keep_javascript_property_order() {
 }
 
 #[test]
+fn renamed_manifest_bins_replace_pending_keys_in_declaration_order() {
+    let manifest = Manifest::parse(
+        r#"{"bin":{
+            "a/run":"first","b/run":"second","run":"unused","a/run":"updated",
+            "./keep":null,"keep":"kept",
+            "./alpha":"first.js","alpha/.":"second.js","alpha":"second.js",
+            "./beta":"bin:first.js","beta":"unused.js",
+            "gamma/nested/..":"bin:third.js"
+        }}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.normalized_bins(None),
+        BTreeMap::from([
+            ("alpha".to_owned(), "second.js".to_owned()),
+            ("beta".to_owned(), "bin/first.js".to_owned()),
+            ("gamma".to_owned(), "bin/third.js".to_owned()),
+            ("keep".to_owned(), "kept".to_owned()),
+            ("run".to_owned(), "second".to_owned()),
+        ])
+    );
+}
+
+#[test]
+fn manifest_bin_targets_use_npm_path_separators() {
+    for (bin, expected) in [
+        (r#""bin:run""#, "bin/run"),
+        (r#"["bin:run"]"#, "bin/run"),
+        (r#"{"run":"bin:run"}"#, "bin/run"),
+        (r#"{"./run":"bin/run:","run":"unused"}"#, "bin/run/"),
+        (r#"{"run/":"bin/run//"}"#, "bin/run/"),
+        (r#""bin/run\\""#, "bin/run/"),
+        (r#"["bin/run/"]"#, "bin/run/"),
+        (r#"{"run":"bin/run/."}"#, "bin/run"),
+        (r#"{"./run":"bin/../","run":"kept"}"#, "kept"),
+    ] {
+        let raw = format!(r#"{{"name":"run","bin":{bin}}}"#);
+        let manifest = Manifest::parse(&raw).unwrap();
+        assert_eq!(
+            manifest.normalized_bins(None),
+            BTreeMap::from([("run".to_owned(), expected.to_owned())]),
+            "{bin}"
+        );
+    }
+}
+
+#[test]
 fn classify_bin_field_covers_normalized_stripped_rewritten_and_unmodeled() {
     let parse_entry = |bin_json: &str| {
         let raw = format!(
