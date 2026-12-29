@@ -129,6 +129,7 @@ function patchRunScript(x) {
     };
     Object.assign(wrappedRunScript, originalRunScript);
     wrappedRunScript.npmReflinkRunScriptHook = true;
+    wrappedRunScript.npmReflinkOriginalRunScript = originalRunScript;
     if (require.cache[rsPath]) {
       require.cache[rsPath].exports = wrappedRunScript;
       arboristWrapped = arboristWrapped || rsPath === arboristRunScript;

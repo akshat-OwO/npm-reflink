@@ -61,7 +61,13 @@ function installExtractHook(
   const resolveLookups = new Map();
   const gitCacheEnabled = process.env.NPM_REFLINK_GIT_CACHE !== '0';
   const clonedSpecs = new WeakSet();
-  const clonesTracked = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
+  let clonesTrackedState = null;
+  const ensureClonesTracked = () => {
+    if (clonesTrackedState === null) {
+      clonesTrackedState = gitCacheEnabled && trackGitClones(path, pacotePath, clonedSpecs);
+    }
+    return clonesTrackedState;
+  };
   const tarballFallsBack = gitCacheEnabled ? gitTarballFallbackRule(fs, path, pacotePath) : null;
   const npmConfig = captureNpmConfig(path, npmDir);
   const npmQuestions =
@@ -147,7 +153,7 @@ function installExtractHook(
     pendingResolutions,
     getFetcher,
     packumentIndex,
-    clonesTracked,
+    ensureClonesTracked,
     tarballFallsBack,
     probedSources,
     recordStoreDest,

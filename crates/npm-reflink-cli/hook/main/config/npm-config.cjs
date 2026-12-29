@@ -311,6 +311,8 @@ async function loadNpmConfig({ path, npmDir, npmVersion, command }) {
 
 async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
   readNpmCompileCache(npmDir);
+  laterPart().findNpmModulesFaster(npmDir);
+  laterPart().loadRareModulesWhenUsed(npmDir);
   laterPart().installPackumentIndexHook(fs, path, npmDir);
   laterPart().installResolutionWrappers(path, npmDir);
   const pacotePath = require.resolve('pacote', { paths: [npmDir] });
@@ -329,13 +331,19 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
     ...flat,
     cache: flat.cache || path.join(require('node:os').homedir(), '.npm/_cacache'),
   };
-  let clonesTrackable = false;
-  try {
-    const git = require(require.resolve('@npmcli/git', { paths: [path.dirname(pacotePath)] }));
-    clonesTrackable = Boolean(git) && typeof git.clone === 'function';
-  } catch {
-  }
   const fallsBack = gitTarballFallbackRule(fs, path, pacotePath);
+  let clonesTrackable = null;
+  const canTrackClones = () => {
+    if (clonesTrackable === null) {
+      clonesTrackable = false;
+      try {
+        const git = require(require.resolve('@npmcli/git', { paths: [path.dirname(pacotePath)] }));
+        clonesTrackable = Boolean(git) && typeof git.clone === 'function';
+      } catch {
+      }
+    }
+    return clonesTrackable;
+  };
   let preparing = null;
   return {
     command,
@@ -347,7 +355,9 @@ async function loadNpmContext({ fs, path, npmDir, npmVersion, command }) {
     pacote,
     getFetcher,
     fallsBack,
-    canTellSource: clonesTrackable && Boolean(fallsBack),
+    get canTellSource() {
+      return Boolean(fallsBack) && canTrackClones();
+    },
     gitPreparation() {
       if (!preparing) {
         const Arborist = require(require.resolve('@npmcli/arborist', { paths: [npmDir] }));

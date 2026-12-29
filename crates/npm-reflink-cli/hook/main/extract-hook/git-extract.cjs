@@ -2,7 +2,7 @@ function attachGitExtract(x) {
   const {
     getFetcher,
     pacote,
-    clonesTracked,
+    ensureClonesTracked,
     tarballFallsBack,
     npmConfig,
     stats,
@@ -21,7 +21,7 @@ function attachGitExtract(x) {
       pacote,
       fetcher,
       process.env,
-      clonesTracked && Boolean(tarballFallsBack),
+      ensureClonesTracked() && Boolean(tarballFallsBack),
     );
     const config = cacheable ? gitChildConfig(npmConfig, fetcher, process.env) : null;
     if (!config) {

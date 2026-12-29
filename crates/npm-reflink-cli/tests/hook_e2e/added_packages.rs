@@ -117,7 +117,16 @@ fn installing_a_new_package_skips_the_first_run_and_unused_npm_code() {
     );
     assert!(project.join("node_modules/second/package.json").is_file());
     let modules = fs::read_to_string(&modules).unwrap();
-    for unused in ["node_modules/sigstore/", "lib/query-selector-all.js"] {
+    for unused in [
+        "node_modules/sigstore/",
+        "lib/query-selector-all.js",
+        "node_modules/glob/",
+        "node_modules/socks-proxy-agent/",
+        "node_modules/http-proxy-agent/",
+        "node_modules/https-proxy-agent/",
+        "node_modules/npm-packlist/",
+        "node_modules/@npmcli/git/",
+    ] {
         assert!(!modules.contains(unused), "{unused}: {modules}");
     }
 
