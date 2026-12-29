@@ -176,6 +176,68 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
 }
 
 #[test]
+fn an_early_copy_that_fails_leaves_prepare_with_private_files_or_unstarted() {
+    let runs_prepare_anyway = npm_major_version().is_some_and(|major| major < 11);
+    if !assert_npm_available() || !runs_prepare_anyway || !shares_files_on_linux() {
+        return;
+    }
+    let h = Harness::new();
+    let old = h.workspace_files("gen-old", &[]);
+    let other = h.dir("other");
+    write_project(&other, &old);
+    h.npm(&other, true, &["ci"]);
+    let others = snapshot_tree(&other.join("node_modules"));
+    for (label, fault, runs_prepare) in [
+        ("disk-full", "shared-file-copied-ahead@1=ENOSPC", true),
+        ("worker-killed", "shared-folder-exchanged@1", false),
+    ] {
+        let dir = h.dir(label);
+        write_project(&dir, &old);
+        h.npm(&dir, true, &["ci"]);
+        for file in fs::read_dir(other.join("node_modules/keep")).unwrap() {
+            let file = file.unwrap();
+            let ours = dir.join("node_modules/keep").join(file.file_name());
+            fs::remove_file(&ours).unwrap();
+            fs::hard_link(file.path(), ours).unwrap();
+        }
+        write_project(
+            &dir,
+            &with_folder_script(&old, "prepare", UNLOCK_AND_EDIT_KEEP),
+        );
+        let rebuild = |fault: &str| {
+            h.npm_cmd(&dir, true)
+                .env("NPM_REFLINK_TEST_FAULT", fault)
+                .args(["rebuild", "--ignore-scripts"])
+                .output()
+                .unwrap()
+        };
+        let edits = || {
+            let text = fs::read_to_string(dir.join(KEEP)).unwrap();
+            text.matches("edited\n").count()
+        };
+
+        let out = rebuild(fault);
+        let stderr = stderr_str(&out);
+        assert!(stderr.contains("worker pid="), "{label}: {stderr}");
+        assert_eq!(out.status.success(), runs_prepare, "{label}: {stderr}");
+        assert_eq!(edits(), usize::from(runs_prepare), "{label}: {stderr}");
+
+        let stderr = stderr_str(&rebuild(""));
+        assert_eq!(edits(), usize::from(runs_prepare) + 1, "{label}: {stderr}");
+        assert_eq!(
+            shared_or_read_only(&dir),
+            Vec::<PathBuf>::new(),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            snapshot_tree(&other.join("node_modules")),
+            others,
+            "{label}: another project's files changed"
+        );
+    }
+}
+
+#[test]
 fn a_file_folders_scripts_edit_no_file_another_project_uses() {
     if !assert_npm_available() {
         return;

@@ -8,7 +8,7 @@ The Extract Hook starts one `npm-reflink worker` per install. The implementation
 | Read or save a package | [extract](#extract), [ingest](#ingest), [ingest-cached](#ingest-cached), [memo](#memo), [bridge](#bridge) |
 | Reuse prepared Git packages | [git-lookup](#git-lookup), [git-extract](#git-extract), [git-ingest](#git-ingest) |
 | Restore or save builds | [build-extract](#build-extract), [build-ingest](#build-ingest) |
-| Make files private | [isolate-tree](#isolate-tree), [isolate-for-scripts](#isolate-for-scripts), [own-files](#own-files), [isolate-package](#isolate-package) |
+| Make files private | [copy-ahead](#copy-ahead), [isolate-tree](#isolate-tree), [isolate-for-scripts](#isolate-for-scripts), [own-files](#own-files), [isolate-package](#isolate-package) |
 | Read or index registry metadata | [packument-index](#packument-index), [ingest-packument](#ingest-packument) |
 
 ## Transport
@@ -153,6 +153,16 @@ Skip the save if:
 - A linked `bins` target lacks execute permission. Only listed bins may lose one carriage return in a Windows shebang, and the remaining bytes must match.
 
 `build-*` requests validate `key` before they touch the store. Without a Built Store Entry, `build-extract` writes only the store's key secret, if the store has none. It answers first and creates the secret while the script runs, because that waits for the disk and `build-ingest` needs it next. `build-ingest` checks `src` before it writes, so a skipped request writes nothing.
+
+### `copy-ahead`
+
+`{"id":17,"op":"copy-ahead","cwd":"/abs","umask":0}` → `{"id":17,"ok":true,"copied":10291}`.
+
+It copies the files `isolate-tree` would copy, but leaves the project as it is ([ADR 0023](adr/0023-copy-shared-files-before-npm-needs-them.md)). The copies go to a new folder in `v2/trash`. `copied` is 0 when no linked folder has a `prepare` script, when the tree shares no file, or on macOS.
+
+The next `isolate-tree` waits for a running copy and uses the copies made for the same `cwd` and `umask`. It then starts `reap-trash` for the replaced files, or deletes them before it answers with `NPM_REFLINK_SYNC_DELETE=1`. Closing stdin stops a running copy, and the worker deletes copies nobody used before it exits.
+
+The hook sends it in the background once npm 10 has read its config, for `npm install` and `npm rebuild` with `--ignore-scripts` when `package.json` has `workspaces`, a `file:` or a `link:` dependency. An error only means that `isolate-tree` copies the files itself.
 
 ### `isolate-tree`
 
