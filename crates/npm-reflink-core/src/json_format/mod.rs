@@ -58,6 +58,7 @@ impl JsonFormat {
             .filter(|&b| matches!(b, b' ' | b'\t') && indent.iter().all(|&c| c == b));
         let mut pos = 1 + nl.len();
         let mut depth: usize = 1;
+        let mut saw_requires = false;
         let mut saw_body_line = false;
         while pos < bytes.len() {
             let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[pos..]) else {
@@ -98,6 +99,13 @@ impl JsonFormat {
                 };
                 depth = next;
             } else {
+                if depth == 1 {
+                    if rest.starts_with(b"\"requires\"") {
+                        saw_requires = true;
+                    } else if saw_requires && rest.starts_with(b"\"lockfileVersion\"") {
+                        return false;
+                    }
+                }
                 saw_body_line = true;
             }
             if level != depth {

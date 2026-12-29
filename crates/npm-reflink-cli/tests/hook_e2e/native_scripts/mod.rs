@@ -329,10 +329,11 @@ fn native_scripts_see_what_npm_gives_them() {
     lab.assert_native_parity(&["--foreground-scripts"], &quiet);
     lab.assert_native_parity(&["--foreground-scripts", "--loglevel=warn"], &paths);
     lab.assert_native_parity(&[], &[("npm_config_script_shell", "/bin/bash")]);
-    lab.assert_native_parity(
-        &["--omit=dev"],
-        &[("npm_config_node_gyp", "/custom/node-gyp.js")],
-    );
+    let mut gyp = vec![("npm_config_node_gyp", "/custom/node-gyp.js")];
+    if npm_is_before([11, 2, 0]) {
+        gyp.push(("npm_config_nodedir", "/opt/node"));
+    }
+    lab.assert_native_parity(&["--omit=dev"], &gyp);
 }
 
 #[test]
@@ -473,7 +474,7 @@ fn npm_runs_the_scripts_when_the_native_runner_does_not_cover_the_install() {
             "NPM_REFLINK_NATIVE_SCRIPTS=0",
         ),
     ];
-    if npm_major_version().is_some_and(|major| major >= 11) {
+    if !npm_is_before([11, 2, 0]) {
         cases.push((
             &[],
             &[("npm_config_nodedir", "/opt/node")],
