@@ -108,6 +108,14 @@ impl PackageMaterializer for Materializer {
         fs::rename(copy, target)
     }
 
+    fn exchange_folders(&self, one: &Path, other: &Path) -> io::Result<()> {
+        sys::exchange_paths(one, other)
+    }
+
+    fn has_only_our_attributes(&self, dir: &Path) -> bool {
+        sys::has_only_our_attributes(dir)
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         sys::has_hardlink_marker(dir)
     }

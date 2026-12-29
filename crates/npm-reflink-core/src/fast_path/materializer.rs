@@ -97,6 +97,16 @@ pub trait PackageMaterializer: Send + Sync {
         std::fs::rename(copy, target)
     }
 
+    fn exchange_folders(&self, one: &Path, other: &Path) -> io::Result<()> {
+        let _ = (one, other);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn has_only_our_attributes(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         let _ = dir;
         false

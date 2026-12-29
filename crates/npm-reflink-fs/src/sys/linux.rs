@@ -98,6 +98,14 @@ pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     rustix::fs::lgetxattr_query(dir, HARDLINK_MARKER_XATTR).is_ok()
 }
 
+pub(crate) fn has_only_our_attributes(dir: &Path) -> bool {
+    let mut names = [0_u8; HARDLINK_MARKER_XATTR.len() + 1];
+    let Ok(len) = rustix::fs::llistxattr(dir, &mut names) else {
+        return false;
+    };
+    len == 0 || names.strip_suffix(b"\0") == Some(HARDLINK_MARKER_XATTR.as_bytes())
+}
+
 pub(crate) fn clear_hardlink_marker(dir: &Path) {
     let _ = rustix::fs::lremovexattr(dir, HARDLINK_MARKER_XATTR);
 }

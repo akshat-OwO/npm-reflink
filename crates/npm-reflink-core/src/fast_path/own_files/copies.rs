@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use super::{
     ahead::CopiedAhead,
     skipped::Skipped,
-    walk::{Found, SharedFile, Tree},
+    walk::{SharedFile, Tree},
 };
 use crate::{
     fast_path::{
@@ -23,8 +23,8 @@ use crate::{
 
 const FOLDERS_PER_COPIES_FOLDER: usize = 16;
 
-pub(super) struct Staging<'a> {
-    pub(super) path: PathBuf,
+struct Staging<'a> {
+    path: PathBuf,
     materializer: &'a dyn PackageMaterializer,
 }
 
@@ -37,17 +37,6 @@ impl<'a> Staging<'a> {
             .map(|path| Self { path, materializer })
             .map_err(|err| err.to_string())
     }
-
-    pub(super) fn create_beside(
-        materializer: &'a dyn PackageMaterializer,
-        node_modules: &Path,
-    ) -> Result<Self, String> {
-        let _modified = node_modules.parent().map(KeepsModified::of);
-        materializer
-            .create_staging(node_modules)
-            .map(|path| Self { path, materializer })
-            .map_err(|err| err.to_string())
-    }
 }
 
 impl Drop for Staging<'_> {
@@ -57,13 +46,13 @@ impl Drop for Staging<'_> {
     }
 }
 
-struct KeepsModified<'a> {
+pub(super) struct KeepsModified<'a> {
     folder: &'a Path,
     modified: Option<SystemTime>,
 }
 
 impl<'a> KeepsModified<'a> {
-    fn of(folder: &'a Path) -> Self {
+    pub(super) fn of(folder: &'a Path) -> Self {
         let modified = fs::symlink_metadata(folder).and_then(|meta| meta.modified());
         Self {
             folder,
@@ -81,7 +70,7 @@ impl Drop for KeepsModified<'_> {
 }
 
 pub(super) fn replace_with_copies(
-    found: &Found,
+    trees: &[Tree],
     materializer: &dyn PackageMaterializer,
     umask: Umask,
     skipped: &Skipped,
@@ -93,8 +82,7 @@ pub(super) fn replace_with_copies(
         skipped,
         ahead,
     };
-    found
-        .trees
+    trees
         .iter()
         .filter(|tree| !tree.files.is_empty())
         .try_for_each(|tree| replacing.in_tree(tree))
@@ -117,9 +105,19 @@ impl Replacing<'_> {
             .collect();
         let staging = Staging::create(self.materializer, &tree.node_modules)?;
         let replacement = self.materializer.file_replacement_in(&tree.node_modules);
-        copy_in_batches(&tree.files, &staging.path, replacement, |files, copy| {
-            self.in_folder(files, copy, replacement)
-                .map(|()| Vec::<()>::new())
+        let folders: Vec<&[SharedFile]> = tree
+            .files
+            .chunk_by(|file, next| file.path.parent() == next.path.parent())
+            .collect();
+        let batches: Vec<&[&[SharedFile]]> = folders.chunks(FOLDERS_PER_COPIES_FOLDER).collect();
+        each_of(&batches, replacement, |index, folders| {
+            let batch = staging.path.join(index.to_string());
+            fs::create_dir(&batch)
+                .map_err(|err| format!("`{}` can't be created ({err})", batch.display()))?;
+            for (index, files) in folders.iter().enumerate() {
+                self.in_folder(files, &batch.join(index.to_string()), replacement)?;
+            }
+            Ok(())
         })?;
         Ok(())
     }
@@ -157,39 +155,17 @@ impl Replacing<'_> {
     }
 }
 
-pub(super) fn copy_in_batches<T: Send>(
-    files: &[SharedFile],
-    copies: &Path,
+pub(super) fn each_of<T: Sync, R: Send>(
+    items: &[T],
     replacement: FileReplacement,
-    in_folder: impl Fn(&[SharedFile], &Path) -> Result<Vec<T>, String> + Sync,
-) -> Result<Vec<T>, String> {
-    let folders: Vec<&[SharedFile]> = files
-        .chunk_by(|file, next| file.path.parent() == next.path.parent())
-        .collect();
-    let in_batch = |(index, folders): (usize, &[&[SharedFile]])| {
-        let batch = copies.join(index.to_string());
-        fs::create_dir(&batch)
-            .map_err(|err| format!("`{}` can't be created ({err})", batch.display()))?;
-        let mut done = Vec::new();
-        for (index, files) in folders.iter().enumerate() {
-            done.append(&mut in_folder(files, &batch.join(index.to_string()))?);
-        }
-        Ok(done)
-    };
-    let batches: Result<Vec<Vec<T>>, String> = if replacement.one_at_a_time {
-        folders
-            .chunks(FOLDERS_PER_COPIES_FOLDER)
-            .enumerate()
-            .map(in_batch)
-            .collect()
-    } else {
-        folders
-            .par_chunks(FOLDERS_PER_COPIES_FOLDER)
-            .enumerate()
-            .map(in_batch)
-            .collect()
-    };
-    Ok(batches?.into_iter().flatten().collect())
+    act: impl Fn(usize, &T) -> Result<R, String> + Sync,
+) -> Result<Vec<R>, String> {
+    if replacement.one_at_a_time {
+        let numbered = items.iter().enumerate();
+        return numbered.map(|(index, item)| act(index, item)).collect();
+    }
+    let numbered = items.par_iter().enumerate();
+    numbered.map(|(index, item)| act(index, item)).collect()
 }
 
 pub(super) fn copy_file(

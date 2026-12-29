@@ -16,6 +16,7 @@ use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
 
 use super::request::{absolute_path, error_response, parse_npm_umask};
+use crate::trash::{is_sync_delete_enabled, spawn_or_reap_trash};
 
 #[derive(Default)]
 pub(super) struct Ahead<'a> {
@@ -40,7 +41,13 @@ impl<'a> Ahead<'a> {
         };
         let mut copied = self.copied.lock().unwrap_or_else(PoisonError::into_inner);
         *copied = None;
-        match CopiedAhead::copy(&cwd, service.materializer(), npm_umask, &self.npm_ended) {
+        match CopiedAhead::copy(
+            &cwd,
+            service.bridge().store(),
+            service.materializer(),
+            npm_umask,
+            &self.npm_ended,
+        ) {
             Ok(ahead) => {
                 let files = ahead.as_ref().map_or(0, CopiedAhead::len);
                 *copied = ahead;
@@ -107,6 +114,9 @@ pub(super) fn isolate_tree(
         Some(ahead) => files.give_copies_made_ahead(ahead),
         None => files.give_before_scripts(),
     };
+    if let Some(ahead) = ahead {
+        delete_in_background(ahead);
+    }
     match given {
         Ok(given) => json!({
             "id": id,
@@ -119,6 +129,12 @@ pub(super) fn isolate_tree(
             note_entries_in_use(&cwd, service.bridge().store());
             error_response(id.clone(), &why)
         }
+    }
+}
+
+fn delete_in_background(ahead: CopiedAhead<'_>) {
+    if !is_sync_delete_enabled() {
+        spawn_or_reap_trash(&ahead.leave_for_deletion());
     }
 }
 

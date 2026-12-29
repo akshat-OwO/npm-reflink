@@ -28,8 +28,15 @@ pub(crate) fn run_reap_trash_cmd(args: ReapTrashArgs) -> ExitCode {
 }
 
 pub(crate) fn is_sync_delete_enabled_in(env: &BTreeMap<String, String>) -> bool {
-    env.get(SYNC_DELETE_ENV)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    env.get(SYNC_DELETE_ENV).is_some_and(|value| is_on(value))
+}
+
+pub(crate) fn is_sync_delete_enabled() -> bool {
+    std::env::var(SYNC_DELETE_ENV).is_ok_and(|value| is_on(&value))
+}
+
+fn is_on(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
 }
 
 pub(crate) fn spawn_or_reap_trash(trash: &DeferredTrash) {

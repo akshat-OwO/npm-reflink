@@ -32,6 +32,11 @@ fn with_file_dependency_for_workspace(files: &Files, allow_scripts: bool) -> Fil
     files
 }
 
+fn shares_files_on_linux() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("NPM_REFLINK_HARDLINKS").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
 struct FolderScript<'a> {
     label: &'a str,
     from: &'a Files,
@@ -41,6 +46,7 @@ struct FolderScript<'a> {
     command: &'a str,
     audit: bool,
     extracts_private: bool,
+    copies_ahead: bool,
     repeated: bool,
 }
 
@@ -109,6 +115,12 @@ fn assert_folder_scripts_edit_only_their_project(h: &Harness, old: &Files, cases
             npm_runs_it,
             "{label}: {stderr}"
         );
+        let copied_ahead = stderr.contains("\"copied\":") && !stderr.contains("\"copied\":0,");
+        assert_eq!(
+            copied_ahead,
+            npm_runs_it && case.copies_ahead && shares_files_on_linux(),
+            "{label}: {stderr}"
+        );
         if case.repeated && npm_runs_it {
             run(&vanilla, false);
             let stderr = stderr_str(&run(&hooked, true));
@@ -157,6 +169,7 @@ fn a_prepare_npm_runs_with_ignored_scripts_edits_no_file_another_project_uses() 
         command,
         audit: true,
         extracts_private: label != "folder",
+        copies_ahead: label != "fresh",
         repeated: label == "added",
     });
     assert_folder_scripts_edit_only_their_project(&h, &old, &cases);
@@ -199,6 +212,7 @@ fn a_file_folders_scripts_edit_no_file_another_project_uses() {
         command,
         audit: false,
         extracts_private: label == "fresh",
+        copies_ahead: false,
         repeated: label == "unchanged",
     });
     assert_folder_scripts_edit_only_their_project(&h, &old, &cases);
@@ -288,8 +302,7 @@ fn a_linked_folder_prepare_runs_on_the_fast_path_with_private_files_on_npm_10() 
         out
     };
     let npm_runs_prepare = npm_major_version().is_some_and(|major| major < 11);
-    let hardlinks_expected = cfg!(target_os = "linux")
-        && std::env::var_os("NPM_REFLINK_HARDLINKS").as_deref() != Some(std::ffi::OsStr::new("0"));
+    let hardlinks_expected = shares_files_on_linux();
 
     for dir in [&vanilla, &hooked] {
         write_project(dir, &with_folder_script(&old, "prepare", EDIT_KEEP));

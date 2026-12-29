@@ -2,6 +2,8 @@ use std::{collections::BTreeSet, path::Path};
 
 #[cfg(unix)]
 use self::skipped::Skipped;
+#[cfg(not(unix))]
+use crate::fast_path::DeferredTrash;
 #[cfg(unix)]
 use crate::{
     fast_path::isolation::aliasing::{LOCKFILES, digests_in},
@@ -21,6 +23,8 @@ mod record;
 mod skipped;
 #[cfg(unix)]
 mod walk;
+#[cfg(unix)]
+mod whole;
 
 #[cfg(unix)]
 pub use self::ahead::CopiedAhead;
@@ -139,9 +143,16 @@ impl<'a> OwnFiles<'a> {
             ProjectLock::Held => None,
         };
         let before = record::state(self.cwd, &self.trees);
-        let found = walk::walk(self, skipped)?;
+        let mut found = match ahead {
+            Some(_) => walk::walk_noting_folders(self, skipped)?,
+            None => walk::walk(self, skipped)?,
+        };
         if found.has_leftovers() {
-            copies::replace_with_copies(&found, self.materializer, self.umask, skipped, ahead)?;
+            if let Some(ahead) = ahead {
+                found.trees = ahead.take_places(found.trees);
+            }
+            let trees = &found.trees;
+            copies::replace_with_copies(trees, self.materializer, self.umask, skipped, ahead)?;
         }
         for package in &found.marked {
             if !skipped.is_inside(package) {
@@ -215,12 +226,20 @@ pub struct CopiedAhead<'a>(std::marker::PhantomData<&'a ()>);
 impl<'a> CopiedAhead<'a> {
     pub fn copy(
         cwd: &Path,
+        store: &'a Store,
         materializer: &'a dyn PackageMaterializer,
         npm_umask: Umask,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<Self>, String> {
-        let _ = (cwd, materializer, npm_umask, stop);
+        let _ = (cwd, store, materializer, npm_umask, stop);
         Ok(None)
+    }
+
+    pub fn leave_for_deletion(self) -> DeferredTrash {
+        DeferredTrash {
+            store_root: std::path::PathBuf::new(),
+            entries: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {

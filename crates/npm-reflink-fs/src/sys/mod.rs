@@ -292,6 +292,18 @@ pub(crate) fn write_own_files_record(node_modules: &Path, record: &[u8]) {
     fallback::write_own_files_record(node_modules, record);
 }
 
+pub(crate) fn has_only_our_attributes(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::has_only_our_attributes(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 pub(crate) fn clear_hardlink_marker(dir: &Path) {
     #[cfg(target_os = "macos")]
     macos::clear_hardlink_marker(dir);

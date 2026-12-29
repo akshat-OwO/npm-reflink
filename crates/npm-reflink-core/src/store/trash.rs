@@ -72,10 +72,20 @@ impl Store {
         }
     }
 
-    fn open_trash_batch_named(&self, name: OsString) -> io::Result<TrashBatch> {
-        let trash_dir = self.prepare_trash_dir()?;
-        let dir = trash_dir.join(&name);
+    pub(crate) fn create_trash_entry(&self) -> io::Result<(OsString, PathBuf)> {
+        let name = next_trash_entry_name();
+        let dir = self.create_trash_entry_named(&name)?;
+        Ok((name, dir))
+    }
+
+    fn create_trash_entry_named(&self, name: &OsStr) -> io::Result<PathBuf> {
+        let dir = self.prepare_trash_dir()?.join(name);
         create_private_dir(&dir)?;
+        Ok(dir)
+    }
+
+    fn open_trash_batch_named(&self, name: OsString) -> io::Result<TrashBatch> {
+        let dir = self.create_trash_entry_named(&name)?;
         Ok(TrashBatch {
             name,
             dir,
