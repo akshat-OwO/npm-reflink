@@ -302,7 +302,7 @@ function createWorkerClient({ spawn, fs, path, bin, cacheDir }) {
       if (!background) {
         foregroundPending += 1;
       }
-      if (msg.op === 'packument-index') {
+      if (msg.op === 'packument-index' || msg.op === 'copy-ahead') {
         hasDeferredWork = true;
       }
       setRef(hasForegroundPending());

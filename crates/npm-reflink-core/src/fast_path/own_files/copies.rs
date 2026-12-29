@@ -8,6 +8,7 @@ use std::{
 use rayon::prelude::*;
 
 use super::{
+    ahead::CopiedAhead,
     skipped::Skipped,
     walk::{Found, SharedFile, Tree},
 };
@@ -22,13 +23,36 @@ use crate::{
 
 const FOLDERS_PER_COPIES_FOLDER: usize = 16;
 
-struct Staging<'a> {
-    path: PathBuf,
+pub(super) struct Staging<'a> {
+    pub(super) path: PathBuf,
     materializer: &'a dyn PackageMaterializer,
+}
+
+impl<'a> Staging<'a> {
+    fn create(
+        materializer: &'a dyn PackageMaterializer,
+        node_modules: &Path,
+    ) -> Result<Self, String> {
+        create_in_place_staging(materializer, node_modules)
+            .map(|path| Self { path, materializer })
+            .map_err(|err| err.to_string())
+    }
+
+    pub(super) fn create_beside(
+        materializer: &'a dyn PackageMaterializer,
+        node_modules: &Path,
+    ) -> Result<Self, String> {
+        let _modified = node_modules.parent().map(KeepsModified::of);
+        materializer
+            .create_staging(node_modules)
+            .map(|path| Self { path, materializer })
+            .map_err(|err| err.to_string())
+    }
 }
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
+        let _modified = self.path.parent().map(KeepsModified::of);
         let _ = self.materializer.abort_staging(&self.path);
     }
 }
@@ -61,11 +85,13 @@ pub(super) fn replace_with_copies(
     materializer: &dyn PackageMaterializer,
     umask: Umask,
     skipped: &Skipped,
+    ahead: Option<&CopiedAhead<'_>>,
 ) -> Result<(), String> {
     let replacing = Replacing {
         materializer,
         umask,
         skipped,
+        ahead,
     };
     found
         .trees
@@ -78,6 +104,7 @@ struct Replacing<'a> {
     materializer: &'a dyn PackageMaterializer,
     umask: Umask,
     skipped: &'a Skipped,
+    ahead: Option<&'a CopiedAhead<'a>>,
 }
 
 impl Replacing<'_> {
@@ -88,34 +115,13 @@ impl Replacing<'_> {
             .take(2)
             .map(KeepsModified::of)
             .collect();
-        let staging = Staging {
-            path: create_in_place_staging(self.materializer, &tree.node_modules)
-                .map_err(|err| err.to_string())?,
-            materializer: self.materializer,
-        };
+        let staging = Staging::create(self.materializer, &tree.node_modules)?;
         let replacement = self.materializer.file_replacement_in(&tree.node_modules);
-        let folders: Vec<&[SharedFile]> = tree
-            .files
-            .chunk_by(|file, next| file.path.parent() == next.path.parent())
-            .collect();
-        let in_folders = |(index, folders): (usize, &[&[SharedFile]])| {
-            let copies = staging.path.join(index.to_string());
-            Skipped::nothing().copied(&copies, fs::create_dir(&copies))?;
-            folders.iter().enumerate().try_for_each(|(index, files)| {
-                self.in_folder(files, &copies.join(index.to_string()), replacement)
-            })
-        };
-        if replacement.one_at_a_time {
-            folders
-                .chunks(FOLDERS_PER_COPIES_FOLDER)
-                .enumerate()
-                .try_for_each(in_folders)
-        } else {
-            folders
-                .par_chunks(FOLDERS_PER_COPIES_FOLDER)
-                .enumerate()
-                .try_for_each(in_folders)
-        }
+        copy_in_batches(&tree.files, &staging.path, replacement, |files, copy| {
+            self.in_folder(files, copy, replacement)
+                .map(|()| Vec::<()>::new())
+        })?;
+        Ok(())
     }
 
     fn in_folder(
@@ -129,11 +135,17 @@ impl Replacing<'_> {
             .and_then(|file| file.path.parent())
             .map(KeepsModified::of);
         for (index, file) in files.iter().enumerate() {
-            let copy = copy.with_extension(index.to_string());
-            let copied = fault::step("shared-file-copied", || {
-                copy_file(file, &copy, self.materializer, self.umask)
-            })
-            .and_then(|()| {
+            let (copy, copied) = match self.ahead.and_then(|ahead| ahead.copy_of(file)) {
+                Some(copy) => (copy.to_path_buf(), Ok(())),
+                None => {
+                    let copy = copy.with_extension(index.to_string());
+                    let copied = fault::step("shared-file-copied", || {
+                        copy_file(file, &copy, self.materializer, self.umask)
+                    });
+                    (copy, copied)
+                }
+            };
+            let copied = copied.and_then(|()| {
                 fault::step("shared-file-replaced", || {
                     self.materializer
                         .replace_file(&copy, &file.path, replacement)
@@ -145,7 +157,42 @@ impl Replacing<'_> {
     }
 }
 
-fn copy_file(
+pub(super) fn copy_in_batches<T: Send>(
+    files: &[SharedFile],
+    copies: &Path,
+    replacement: FileReplacement,
+    in_folder: impl Fn(&[SharedFile], &Path) -> Result<Vec<T>, String> + Sync,
+) -> Result<Vec<T>, String> {
+    let folders: Vec<&[SharedFile]> = files
+        .chunk_by(|file, next| file.path.parent() == next.path.parent())
+        .collect();
+    let in_batch = |(index, folders): (usize, &[&[SharedFile]])| {
+        let batch = copies.join(index.to_string());
+        fs::create_dir(&batch)
+            .map_err(|err| format!("`{}` can't be created ({err})", batch.display()))?;
+        let mut done = Vec::new();
+        for (index, files) in folders.iter().enumerate() {
+            done.append(&mut in_folder(files, &batch.join(index.to_string()))?);
+        }
+        Ok(done)
+    };
+    let batches: Result<Vec<Vec<T>>, String> = if replacement.one_at_a_time {
+        folders
+            .chunks(FOLDERS_PER_COPIES_FOLDER)
+            .enumerate()
+            .map(in_batch)
+            .collect()
+    } else {
+        folders
+            .par_chunks(FOLDERS_PER_COPIES_FOLDER)
+            .enumerate()
+            .map(in_batch)
+            .collect()
+    };
+    Ok(batches?.into_iter().flatten().collect())
+}
+
+pub(super) fn copy_file(
     file: &SharedFile,
     copy: &Path,
     materializer: &dyn PackageMaterializer,

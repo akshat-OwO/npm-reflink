@@ -1,18 +1,62 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use npm_reflink_core::{
     extract::ExtractService,
-    fast_path::{OwnFiles, isolate_before_dependency_scripts, note_entries_in_use},
+    fast_path::{CopiedAhead, OwnFiles, isolate_before_dependency_scripts, note_entries_in_use},
     store::Integrity,
 };
 use npm_reflink_fs::Materializer;
 use serde_json::{Value, json};
 
 use super::request::{absolute_path, error_response, parse_npm_umask};
+
+#[derive(Default)]
+pub(super) struct Ahead<'a> {
+    npm_ended: AtomicBool,
+    copied: Mutex<Option<CopiedAhead<'a>>>,
+}
+
+impl<'a> Ahead<'a> {
+    pub(super) fn stop(&self) {
+        self.npm_ended.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn copy(
+        &self,
+        service: &'a ExtractService<Materializer>,
+        request: &Value,
+        id: &Value,
+    ) -> Value {
+        let (cwd, npm_umask) = match (absolute_path(request, "cwd"), parse_npm_umask(request)) {
+            (Ok(cwd), Ok(npm_umask)) => (cwd, npm_umask),
+            (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
+        };
+        let mut copied = self.copied.lock().unwrap_or_else(PoisonError::into_inner);
+        *copied = None;
+        match CopiedAhead::copy(&cwd, service.materializer(), npm_umask, &self.npm_ended) {
+            Ok(ahead) => {
+                let files = ahead.as_ref().map_or(0, CopiedAhead::len);
+                *copied = ahead;
+                json!({ "id": id, "ok": true, "copied": files })
+            }
+            Err(why) => error_response(id.clone(), &why),
+        }
+    }
+
+    fn take(&self) -> Option<CopiedAhead<'a>> {
+        self.copied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
 
 pub(super) fn own_files(
     service: &ExtractService<Materializer>,
@@ -51,13 +95,19 @@ pub(super) fn isolate_tree(
     service: &ExtractService<Materializer>,
     request: &Value,
     id: &Value,
+    ahead: &Ahead<'_>,
 ) -> Value {
     let (cwd, npm_umask) = match (absolute_path(request, "cwd"), parse_npm_umask(request)) {
         (Ok(cwd), Ok(npm_umask)) => (cwd, npm_umask),
         (Err(msg), _) | (_, Err(msg)) => return error_response(id.clone(), &msg),
     };
+    let ahead = ahead.take();
     let files = OwnFiles::new(&cwd, BTreeSet::new(), service.materializer(), npm_umask);
-    match files.give_before_scripts() {
+    let given = match &ahead {
+        Some(ahead) => files.give_copies_made_ahead(ahead),
+        None => files.give_before_scripts(),
+    };
+    match given {
         Ok(given) => json!({
             "id": id,
             "ok": true,

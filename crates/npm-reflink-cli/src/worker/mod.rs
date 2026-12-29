@@ -72,6 +72,7 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
     let deferred_packuments: Mutex<BTreeMap<Integrity, (PathBuf, bool)>> =
         Mutex::new(BTreeMap::new());
     let extracted_integrities: Mutex<BTreeMap<PathBuf, Integrity>> = Mutex::new(BTreeMap::new());
+    let ahead = own_files::Ahead::default();
 
     thread::scope(|scope| {
         for _ in 0..threads {
@@ -92,6 +93,7 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
                         &notify,
                         &deferred_packuments,
                         &extracted_integrities,
+                        &ahead,
                     );
                     let _ = write_line(&stdout, &response);
                 }
@@ -112,8 +114,10 @@ pub(crate) fn run(opts: WorkerOptions) -> ExitCode {
                 break;
             }
         }
+        ahead.stop();
         drop(tx);
     });
+    drop(ahead);
 
     let deferred = deferred_packuments
         .into_inner()
@@ -156,13 +160,14 @@ fn write_line(stdout: &Mutex<io::Stdout>, message: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn handle_line(
-    service: &ExtractService<Materializer>,
+fn handle_line<'a>(
+    service: &'a ExtractService<Materializer>,
     line: &str,
     debug: bool,
     notify: &dyn Fn(&Value) -> io::Result<()>,
     deferred_packuments: &Mutex<BTreeMap<Integrity, (PathBuf, bool)>>,
     extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
+    ahead: &own_files::Ahead<'a>,
 ) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -178,6 +183,7 @@ fn handle_line(
             notify,
             deferred_packuments,
             extracted_integrities,
+            ahead,
         )
     }));
     let mut response = outcome.unwrap_or_else(|_| error_response(id.clone(), "worker panicked"));
@@ -208,18 +214,20 @@ fn note_store_checks(store: &Store, response: &mut Value) {
     }
 }
 
-fn handle_request(
-    service: &ExtractService<Materializer>,
+fn handle_request<'a>(
+    service: &'a ExtractService<Materializer>,
     request: &Value,
     id: &Value,
     notify: &dyn Fn(&Value) -> io::Result<()>,
     deferred_packuments: &Mutex<BTreeMap<Integrity, (PathBuf, bool)>>,
     extracted_integrities: &Mutex<BTreeMap<PathBuf, Integrity>>,
+    ahead: &own_files::Ahead<'a>,
 ) -> Value {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
     match op {
         "ping" => json!({ "id": id, "ok": true }),
-        "isolate-tree" => own_files::isolate_tree(service, request, id),
+        "isolate-tree" => own_files::isolate_tree(service, request, id, ahead),
+        "copy-ahead" => ahead.copy(service, request, id),
         "isolate-for-scripts" => {
             own_files::isolate_for_scripts(service, request, id, extracted_integrities)
         }

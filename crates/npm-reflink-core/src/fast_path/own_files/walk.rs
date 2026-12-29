@@ -12,11 +12,17 @@ use crate::fast_path::{isolation::is_store_readonly_file_mode, materializer::Pac
 
 type FileId = (u64, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileState {
+    id: FileId,
+    changed: (i64, i64),
+}
+
 pub(super) struct SharedFile {
     pub(super) path: PathBuf,
     pub(super) mode: u32,
     pub(super) has_store_mode: bool,
-    id: FileId,
+    pub(super) state: FileState,
     links: u64,
     marked: bool,
 }
@@ -58,7 +64,7 @@ pub(super) fn walk(own: &OwnFiles<'_>, skipped: &Skipped) -> Result<Found, Strin
         let mut linked = walk.tree(&node_modules)?;
         marked.append(&mut linked.marked);
         for file in &linked.files {
-            *links_inside.entry(file.id).or_default() += 1;
+            *links_inside.entry(file.state.id).or_default() += 1;
         }
         trees.push(Tree {
             node_modules,
@@ -69,7 +75,7 @@ pub(super) fn walk(own: &OwnFiles<'_>, skipped: &Skipped) -> Result<Found, Strin
     let mut shared = 0;
     for tree in &mut trees {
         tree.files.retain(|file| {
-            let is_shared = links_inside.get(&file.id) != Some(&file.links);
+            let is_shared = links_inside.get(&file.state.id) != Some(&file.links);
             shared += usize::from(is_shared);
             is_shared || file.marked && file.has_store_mode
         });
@@ -158,7 +164,10 @@ impl Walk<'_> {
                         path: entry.path(),
                         mode,
                         has_store_mode,
-                        id: (meta.dev(), meta.ino()),
+                        state: FileState {
+                            id: (meta.dev(), meta.ino()),
+                            changed: (meta.ctime(), meta.ctime_nsec()),
+                        },
                         links: meta.nlink(),
                         marked,
                     });
