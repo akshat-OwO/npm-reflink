@@ -164,7 +164,7 @@ function binOwner(text) {
   return target ? path.posix.join(path.posix.dirname(at), target) : String(at);
 }
 
-const outputOf = ({ stdout }, workDir) => normalizeOutput(stdout, workDir).join('\n');
+const outputOf = ({ stdout }, workDir) => normalizeOutput(stdout, workDir, 'stdout').join('\n');
 
 /** npm's output as the Fast-Path prints it, without the audit. */
 const withoutAudit = (text) =>

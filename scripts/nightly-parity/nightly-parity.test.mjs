@@ -114,7 +114,25 @@ test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
   ]);
 });
 
-test('ignores the order of deprecations and engine warnings only', () => {
+test('compares adjacent npm extraction warnings by text and count on stderr', () => {
+  const deprecated = 'npm warn deprecated old@1.0.0: unsupported';
+  const fallback = 'npm warn gitignore-fallback No .npmignore file found, using .gitignore for file exclusion. Consider creating a .npmignore file to explicitly control published files.';
+  const warnings = (...lines) => run({ stderr: lines.join('\n') });
+  const mixed = warnings(fallback, deprecated, fallback);
+  assert.deepEqual(kinds(mixed, warnings(deprecated, fallback, fallback)), []);
+  assert.deepEqual(kinds(mixed, warnings(deprecated, fallback)), [`stderr: - ${fallback}`]);
+  assert.deepEqual(kinds(warnings(fallback), warnings(fallback + '!')), [
+    `stderr: - ${fallback}`, `stderr: + ${fallback}!`,
+  ]);
+  for (const boundary of ['npm warn ERESOLVE conflict', 'npm error failed', 'script output']) {
+    const moved = kinds(warnings(fallback, boundary, deprecated), warnings(deprecated, boundary, fallback));
+    assert.match(moved.join(), /^stderr: same lines, other order/, boundary);
+  }
+  const stdout = (...lines) => run({ stdout: lines.join('\n') });
+  assert.match(kinds(stdout(fallback, deprecated), stdout(deprecated, fallback)).join(), /^stdout: same lines, other order/);
+});
+
+test('ignores the order of neighbouring deprecations and engine warning blocks', () => {
   const lines = (...names) => run({ stderr: names.map((name) => `npm warn ${name}\n`).join('') });
   assert.deepEqual(kinds(lines('deprecated a', 'deprecated b'), lines('deprecated b', 'deprecated a')), []);
   // The lines of one message, one of them empty.
