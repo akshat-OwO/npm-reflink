@@ -11,8 +11,9 @@ use crate::{
     fast_path::{
         in_place::{
             CreatedDirs, IN_PLACE_OLD_MARKER, IN_PLACE_STAGE, IN_PLACE_TMP_MARKER,
-            create_in_place_staging, in_place_temp,
+            create_in_place_staging, in_place_temp, unwritable_project_fallback,
         },
+        is_unwritable_project_error,
         materialize::{materialize_plan_nodes, resolve_planned_in_staged},
         materializer::{DeferredTrash, PackageMaterializer, SwapHandle, SwapHandleKind},
         options::{FastPathOptions, PhaseTimings, debug_log},
@@ -84,7 +85,13 @@ pub(crate) fn publish_linked_in_place(
     let t_mat = Instant::now();
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
-        let staged = create_in_place_staging(materializer, &cwd.join("node_modules"))?;
+        let staged = match create_in_place_staging(materializer, &cwd.join("node_modules")) {
+            Ok(staged) => staged,
+            Err(FastPathError::Io { ref source, .. }) if is_unwritable_project_error(source) => {
+                return Ok(unwritable_project_fallback(opts, &timings, total_start));
+            }
+            Err(err) => return Err(err),
+        };
         staging_guard.track_root(
             "root:node_modules".to_owned(),
             StagedRoot::new(staged.clone()),

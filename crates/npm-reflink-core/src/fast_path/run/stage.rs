@@ -10,10 +10,11 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
         bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::InPlace,
+        is_unwritable_project_error,
         manifest_bins::registry_manifest_bins,
         materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
@@ -297,7 +298,7 @@ pub(super) fn stage_and_materialize<'r>(
     required_nm_roots: &BTreeSet<String>,
     resolved_scripts: &ResolvedPlanScripts,
     manifest_bins: &ManifestBins,
-) -> Result<Staged<'r>, FastPathError> {
+) -> Result<ControlFlow<FastPathResult, Staged<'r>>, FastPathError> {
     let opts = ctx.opts;
     let materializer = ctx.materializer;
     let plan = &ctx.plan;
@@ -333,14 +334,21 @@ pub(super) fn stage_and_materialize<'r>(
             continue;
         }
         let target_nm = opts.cwd.join(nm_rel);
-        let staged =
-            materializer
-                .create_staging(&target_nm)
-                .map_err(|source| FastPathError::Io {
+        let staged = match materializer.create_staging(&target_nm) {
+            Ok(staged) => staged,
+            Err(source) if is_unwritable_project_error(&source) => {
+                return Ok(ControlFlow::Break(
+                    ctx.emit_fallback(UNWRITABLE_PROJECT_REASON),
+                ));
+            }
+            Err(source) => {
+                return Err(FastPathError::Io {
                     operation: "create_staging",
                     path: target_nm,
                     source,
-                })?;
+                });
+            }
+        };
         staging_guard.track_root(nm_rel.clone(), StagedRoot::new(staged.clone()));
         staged_nm_roots.insert(nm_rel.clone(), staged);
     }
@@ -422,10 +430,10 @@ pub(super) fn stage_and_materialize<'r>(
             ms(hidden_elapsed.saturating_sub(detail.hidden_format)),
         ));
     }
-    Ok(Staged {
+    Ok(ControlFlow::Continue(Staged {
         staging_guard,
         entries,
         staged_hidden_path,
         all_mutable: all_mutable || !materializer.hardlinks_enabled(),
-    })
+    }))
 }

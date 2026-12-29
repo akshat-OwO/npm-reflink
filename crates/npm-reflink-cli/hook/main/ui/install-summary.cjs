@@ -136,6 +136,7 @@ const FALLBACK_REASONS = {
   'lifecycle-api-unavailable': "this npm can't run dependency scripts for npm-reflink",
   'no-rollback-identity': "dependency scripts can't be rolled back on this platform",
   'unsafe-commit': "node_modules can't be replaced atomically here",
+  'unwritable-project': "the project folder isn't writable",
   'strict-allow-scripts': 'strict-allow-scripts is on',
   'git-miss': 'a Git dependency is not in the store yet',
   'git-cache-disabled': 'NPM_REFLINK_GIT_CACHE=0',

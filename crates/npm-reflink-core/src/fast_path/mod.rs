@@ -69,6 +69,15 @@ pub const EXISTING_TREE_REASON: &str = "existing-tree";
 
 pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
 
+pub const UNWRITABLE_PROJECT_REASON: &str = "unwritable-project";
+
+pub(crate) fn is_unwritable_project_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 pub const ROOT_PREINSTALL_REASON: &str = "root-preinstall";
 
 pub const ROOT_LIFECYCLE_SCRIPT_REASON: &str = "root-lifecycle-script";

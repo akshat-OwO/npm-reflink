@@ -201,3 +201,463 @@ fn dependency_free_install_needs_no_writable_store() {
     assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
     assert!(!store_dir.path().join("store.lock").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn read_only_project_falls_back_without_internal_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = fake_npm("11.11.0");
+    let fake_node = fake_install.path().join("bin/node");
+    let fake_npm_dir = fake_install.path().join("lib/node_modules/npm");
+    let fake_rt = Some((fake_node.as_path(), fake_npm_dir.as_path()));
+
+    let (lp_tgz, lp_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"1.3.0","license":"MIT"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = () => '1.3.0';\n", 0o644),
+    ]);
+    write_cacache_blob(cache_dir.path(), &lp_int, &lp_tgz);
+
+    let project = TempDir::new().unwrap();
+    write_json_file(
+        &project.path().join("package.json"),
+        &serde_json::json!({
+            "name": "ro-project",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "left-pad": "1.3.0" }
+        }),
+    );
+    write_json_file(
+        &project.path().join("package-lock.json"),
+        &serde_json::json!({
+            "name": "ro-project",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "ro-project",
+                    "version": "1.0.0",
+                    "dependencies": { "left-pad": "1.3.0" }
+                },
+                "node_modules/left-pad": {
+                    "version": "1.3.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                    "integrity": lp_int.to_sri()
+                }
+            }
+        }),
+    );
+
+    let warm = run_fast_path(
+        &test_fast_path_opts(
+            project.path(),
+            scratch.path(),
+            fake_install.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            &["ci", "--no-audit"],
+        ),
+        &Materializer::new(),
+    )
+    .unwrap();
+    assert_eq!(warm.status, FastPathStatus::Done, "{:?}", warm.reason);
+    npm_reflink_testing::remove_tree(&project.path().join("node_modules")).unwrap();
+
+    let empty_project = TempDir::new().unwrap();
+    write_json_file(
+        &empty_project.path().join("package.json"),
+        &serde_json::json!({ "name": "ro-empty", "version": "1.0.0", "private": true }),
+    );
+    write_json_file(
+        &empty_project.path().join("package-lock.json"),
+        &serde_json::json!({
+            "name": "ro-empty",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": { "": { "name": "ro-empty", "version": "1.0.0" } }
+        }),
+    );
+
+    let cases: &[(&str, &Path, &[&str])] = &[
+        (
+            "install with warm store",
+            project.path(),
+            &["--command", "install", "--", "--no-audit"],
+        ),
+        (
+            "ci with warm store",
+            project.path(),
+            &["--command", "ci", "--", "--no-audit"],
+        ),
+        (
+            "empty plan",
+            empty_project.path(),
+            &["--command", "ci", "--", "--no-audit"],
+        ),
+    ];
+
+    for (label, dir, args) in cases {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let out = run_fast_path_cli(
+            dir,
+            store_dir.path(),
+            cache_dir.path(),
+            scratch.path(),
+            fake_rt,
+            args,
+            true,
+        );
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label}: {stderr}");
+        let json = parse_single_json_stdout(&out);
+        assert_eq!(json["status"], "fallback", "{label}: {json}");
+        assert_eq!(
+            json["reason"],
+            npm_reflink_core::fast_path::UNWRITABLE_PROJECT_REASON,
+            "{label}: {json}"
+        );
+        assert!(
+            stderr
+                .contains("[npm-reflink] fast-path status=fallback reason=\"unwritable-project\""),
+            "{label}: {stderr}"
+        );
+        assert!(!stderr.contains("internal error"), "{label}: {stderr}");
+        assert!(!dir.join("node_modules").exists(), "{label}");
+        assert!(staged_siblings(dir).is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn unwritable_staging_and_lock_errors_fall_back_and_clean_up() {
+    use npm_reflink_core::fast_path::{FastPathError, UNWRITABLE_PROJECT_REASON};
+
+    enum Fault {
+        Staging {
+            match_suffix: String,
+            kind: io::ErrorKind,
+        },
+        Lock(io::ErrorKind),
+    }
+
+    struct Inject {
+        inner: Materializer,
+        fault: Fault,
+    }
+
+    impl Hooks for Inject {
+        fn inner(&self) -> &Materializer {
+            &self.inner
+        }
+
+        fn create_staging(&self, target: &Path) -> io::Result<PathBuf> {
+            if let Fault::Staging { match_suffix, kind } = &self.fault
+                && target.ends_with(match_suffix)
+            {
+                return Err(io::Error::new(*kind, "injected staging error"));
+            }
+            self.inner.create_staging(target)
+        }
+
+        fn acquire_project_lock(&self, root_target: &Path) -> io::Result<Box<dyn Send>> {
+            if let Fault::Lock(kind) = self.fault {
+                return Err(io::Error::new(kind, "injected lock error"));
+            }
+            self.inner.acquire_project_lock(root_target)
+        }
+    }
+
+    let scratch = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let fake_install = fake_npm("11.11.0");
+    let (lp1_tgz, lp1_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = '1.3.0';\n", 0o644),
+    ]);
+    let (lp2_tgz, lp2_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"left-pad","version":"2.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = '2.0.0';\n", 0o644),
+    ]);
+    write_cacache_blob(cache_dir.path(), &lp1_int, &lp1_tgz);
+    write_cacache_blob(cache_dir.path(), &lp2_int, &lp2_tgz);
+
+    let project = TempDir::new().unwrap();
+    fs::create_dir_all(project.path().join("packages/pkg-a")).unwrap();
+    write_json_file(
+        &project.path().join("package.json"),
+        &serde_json::json!({
+            "name": "ws-ro",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "left-pad": "1.3.0" }
+        }),
+    );
+    write_json_file(
+        &project.path().join("packages/pkg-a/package.json"),
+        &serde_json::json!({
+            "name": "@demo/pkg-a",
+            "version": "1.0.0",
+            "dependencies": { "left-pad": "2.0.0" }
+        }),
+    );
+    write_json_file(
+        &project.path().join("package-lock.json"),
+        &serde_json::json!({
+            "name": "ws-ro",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "ws-ro",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"],
+                    "dependencies": { "left-pad": "1.3.0" }
+                },
+                "packages/pkg-a": {
+                    "name": "@demo/pkg-a",
+                    "version": "1.0.0",
+                    "dependencies": { "left-pad": "2.0.0" }
+                },
+                "node_modules/@demo/pkg-a": {
+                    "resolved": "packages/pkg-a",
+                    "link": true
+                },
+                "node_modules/left-pad": {
+                    "version": "1.3.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                    "integrity": lp1_int.to_sri()
+                },
+                "packages/pkg-a/node_modules/left-pad": {
+                    "version": "2.0.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz",
+                    "integrity": lp2_int.to_sri()
+                }
+            }
+        }),
+    );
+
+    let opts = test_fast_path_opts(
+        project.path(),
+        scratch.path(),
+        fake_install.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        &["ci", "--no-audit"],
+    );
+
+    let cases = [
+        (
+            "root staging permission denied",
+            Fault::Staging {
+                match_suffix: "node_modules".to_owned(),
+                kind: io::ErrorKind::PermissionDenied,
+            },
+            true,
+        ),
+        (
+            "root staging read-only fs",
+            Fault::Staging {
+                match_suffix: "node_modules".to_owned(),
+                kind: io::ErrorKind::ReadOnlyFilesystem,
+            },
+            true,
+        ),
+        (
+            "workspace staging permission denied cleans root staging",
+            Fault::Staging {
+                match_suffix: "packages/pkg-a/node_modules".to_owned(),
+                kind: io::ErrorKind::PermissionDenied,
+            },
+            true,
+        ),
+        (
+            "project lock permission denied cleans staging",
+            Fault::Lock(io::ErrorKind::PermissionDenied),
+            true,
+        ),
+        (
+            "project lock read-only fs cleans staging",
+            Fault::Lock(io::ErrorKind::ReadOnlyFilesystem),
+            true,
+        ),
+        (
+            "unexpected staging error still returns internal error",
+            Fault::Staging {
+                match_suffix: "node_modules".to_owned(),
+                kind: io::ErrorKind::Other,
+            },
+            false,
+        ),
+        (
+            "unexpected lock error still returns internal error",
+            Fault::Lock(io::ErrorKind::Other),
+            false,
+        ),
+    ];
+
+    for (label, fault, expect_fallback) in cases {
+        let materializer = Hooked(Inject {
+            inner: Materializer::new(),
+            fault,
+        });
+        let outcome = run_fast_path(&opts, &materializer);
+        if expect_fallback {
+            let res = outcome.unwrap_or_else(|err| panic!("{label}: unexpected err: {err}"));
+            assert_eq!(res.status, FastPathStatus::Fallback, "{label}");
+            assert_eq!(
+                res.reason.as_deref(),
+                Some(UNWRITABLE_PROJECT_REASON),
+                "{label}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, Err(FastPathError::Io { .. })),
+                "{label}: expected FastPathError::Io, got {outcome:?}"
+            );
+        }
+        assert!(
+            staged_siblings(project.path()).is_empty(),
+            "{label}: root staging leaked"
+        );
+        assert!(
+            staged_siblings(&project.path().join("packages/pkg-a")).is_empty(),
+            "{label}: workspace staging leaked"
+        );
+    }
+
+    let in_place_project = TempDir::new().unwrap();
+    write_json_file(
+        &in_place_project.path().join("package.json"),
+        &serde_json::json!({
+            "name": "in-place-ro",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "left-pad": "1.3.0" }
+        }),
+    );
+    write_json_file(
+        &in_place_project.path().join("package-lock.json"),
+        &serde_json::json!({
+            "name": "in-place-ro",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "in-place-ro",
+                    "version": "1.0.0",
+                    "dependencies": { "left-pad": "1.3.0" }
+                },
+                "node_modules/left-pad": {
+                    "version": "1.3.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                    "integrity": lp1_int.to_sri()
+                }
+            }
+        }),
+    );
+    let initial = run_fast_path(
+        &test_fast_path_opts(
+            in_place_project.path(),
+            scratch.path(),
+            fake_install.path(),
+            store_dir.path(),
+            cache_dir.path(),
+            &["ci", "--no-audit"],
+        ),
+        &Materializer::new(),
+    )
+    .unwrap();
+    assert_eq!(initial.status, FastPathStatus::Done);
+
+    write_json_file(
+        &in_place_project.path().join("package.json"),
+        &serde_json::json!({
+            "name": "in-place-ro",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "left-pad": "2.0.0" }
+        }),
+    );
+    write_json_file(
+        &in_place_project.path().join("package-lock.json"),
+        &serde_json::json!({
+            "name": "in-place-ro",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "in-place-ro",
+                    "version": "1.0.0",
+                    "dependencies": { "left-pad": "2.0.0" }
+                },
+                "node_modules/left-pad": {
+                    "version": "2.0.0",
+                    "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz",
+                    "integrity": lp2_int.to_sri()
+                }
+            }
+        }),
+    );
+    let in_place_opts = test_fast_path_opts(
+        in_place_project.path(),
+        scratch.path(),
+        fake_install.path(),
+        store_dir.path(),
+        cache_dir.path(),
+        &["install", "--no-audit"],
+    );
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::ReadOnlyFilesystem,
+    ] {
+        let materializer = Hooked(Inject {
+            inner: Materializer::new(),
+            fault: Fault::Staging {
+                match_suffix: "node_modules".to_owned(),
+                kind,
+            },
+        });
+        let res = run_fast_path(&in_place_opts, &materializer).unwrap();
+        assert_eq!(res.status, FastPathStatus::Fallback, "in-place {kind:?}");
+        assert_eq!(
+            res.reason.as_deref(),
+            Some(UNWRITABLE_PROJECT_REASON),
+            "in-place {kind:?}"
+        );
+        let live_pkg = fs::read_to_string(
+            in_place_project
+                .path()
+                .join("node_modules/left-pad/package.json"),
+        )
+        .unwrap();
+        assert!(
+            live_pkg.contains("1.3.0"),
+            "live tree unchanged: {live_pkg}"
+        );
+        assert!(staged_siblings(in_place_project.path()).is_empty());
+    }
+}

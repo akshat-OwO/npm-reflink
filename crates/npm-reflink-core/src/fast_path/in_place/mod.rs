@@ -2,18 +2,20 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use crate::{
     eligibility::{NpmRuntime, Plan, PlannedNodeKind},
     fast_path::{
+        UNWRITABLE_PROJECT_REASON,
         in_place::mount::same_mount,
         materializer::PackageMaterializer,
         noop::{plan_has_linked_prepare, root_scripts_need_npm_in_place, workspaces_have_scripts},
-        options::FastPathOptions,
+        options::{FastPathOptions, PhaseTimings},
         preflight::effective_npm_major,
         publish::set_dir_mode,
-        result::FastPathError,
+        result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::npm_prepares_links_anyway,
     },
     fault,
@@ -87,6 +89,22 @@ pub(crate) fn create_in_place_staging(
     }
     let _ = materializer.abort_staging(&staged);
     create(&live_nm.join(IN_PLACE_STAGE))
+}
+
+pub(super) fn unwritable_project_fallback(
+    opts: &FastPathOptions,
+    timings: &PhaseTimings,
+    total_start: Instant,
+) -> FastPathResult {
+    let elapsed = total_start.elapsed();
+    if opts.debug {
+        timings.emit_debug(
+            FastPathStatus::Fallback,
+            Some(UNWRITABLE_PROJECT_REASON),
+            elapsed,
+        );
+    }
+    FastPathResult::fallback(UNWRITABLE_PROJECT_REASON, elapsed)
 }
 
 pub(crate) fn plan_in_place(
