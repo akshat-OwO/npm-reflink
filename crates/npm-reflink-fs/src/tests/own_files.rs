@@ -49,7 +49,7 @@ impl Project {
         self.cwd.join(rel)
     }
 
-    fn write(&self, rel: &str, contents: &str) {
+    pub(super) fn write(&self, rel: &str, contents: &str) {
         let path = self.path(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
@@ -75,7 +75,7 @@ impl Project {
         fs::hard_link(self.store_file(name, mode), path).unwrap();
     }
 
-    fn own_files(&self) -> OwnFiles<'_> {
+    pub(super) fn own_files(&self) -> OwnFiles<'_> {
         OwnFiles::new(
             &self.cwd,
             BTreeSet::new(),

@@ -31,7 +31,7 @@ The worker counts names for each file within those directories. A higher link co
 
 Before root, workspace or linked `file:` folder scripts, including during `npm rebuild`, the same operation runs silently. The worker replaces each file atomically and restores the package directory's timestamp. Unreadable files don't stop other copies. A full disk does. Scripts still run, the background check inspects the entries and the next install retries unfinished copies. For a `file:` folder, the hook waits until npm starts the first such script and copies the folder's own `node_modules` too, under its own lock and record, while packages extracted in that install get private files from the start (`runsLinkScripts` in `hook/main/extract-hook/own-files.cjs`).
 
-On npm 10, linked folders can run `prepare` even with `--ignore-scripts`. The Fast-Path runs that script with private files, and on npm's own path the hook copies files just before the first such script and extracts new packages privately from the start.
+On npm 10, linked folders can run `prepare` even with `--ignore-scripts`. The Fast-Path runs that script with private files, and on npm's own path new packages are private from the start. For files already in the tree, the worker [copies them while npm loads](adr/0023-copy-shared-files-before-npm-needs-them.md) and puts the copies in place just before the first such script.
 
 ## When Arborist resolves again
 

@@ -13,7 +13,15 @@ use super::{WorkerOptions, open_service};
 fn handle_line(service: &ExtractService<Materializer>, line: &str, debug: bool) -> Value {
     let deferred = Mutex::new(BTreeMap::new());
     let extracted = Mutex::new(BTreeMap::new());
-    super::handle_line(service, line, debug, &|_| Ok(()), &deferred, &extracted)
+    super::handle_line(
+        service,
+        line,
+        debug,
+        &|_| Ok(()),
+        &deferred,
+        &extracted,
+        &super::own_files::Ahead::default(),
+    )
 }
 
 fn append_request_cache_record(cacache: &Path, url: &str, integrity: &str, vary: &str) {
@@ -316,6 +324,7 @@ fn build_extract_aborts_before_swap_on_broken_pipe() {
         &|_| Err(io::Error::from(io::ErrorKind::BrokenPipe)),
         &deferred,
         &extracted,
+        &super::own_files::Ahead::default(),
     );
     assert_eq!(resp["ok"], false, "{resp}");
     assert_eq!(

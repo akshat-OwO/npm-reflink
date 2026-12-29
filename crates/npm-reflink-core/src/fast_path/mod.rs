@@ -40,7 +40,7 @@ pub use native_fetch::{
     NativeFetch, run_fast_path_offering_native_fetch, run_fast_path_with_native_fetch,
 };
 pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
-pub use own_files::{Checked, Given, OwnFiles, note_entries_in_use};
+pub use own_files::{Checked, CopiedAhead, Given, KeptOriginal, OwnFiles, note_entries_in_use};
 pub use prefetch::PrefetchRequest;
 pub use prefetch_session::{
     PREFETCH_SESSION_REASON, PrefetchEvent, PrefetchSession, run_fast_path_with_prefetch_session,

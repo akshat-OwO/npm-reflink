@@ -49,13 +49,17 @@ function captureNpmConfig(path, npmDir) {
     ) {
       return null;
     }
-    const captured = { config: null, parseField, envReplace };
+    const captured = { config: null, parseField, envReplace, onLoad: null };
     const original = Config.prototype.load;
     Config.prototype.load = function npmReflinkConfigLoad(...args) {
       if (!captured.config) {
         captured.config = this;
       }
-      return original.apply(this, args);
+      const loading = original.apply(this, args);
+      if (captured.onLoad && loading && typeof loading.then === 'function') {
+        loading.then(captured.onLoad, () => {});
+      }
+      return loading;
     };
     return captured;
   } catch (err) {

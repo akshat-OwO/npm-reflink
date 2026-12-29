@@ -8,8 +8,9 @@ use std::{
 use rayon::prelude::*;
 
 use super::{
+    ahead::CopiedAhead,
     skipped::Skipped,
-    walk::{Found, SharedFile, Tree},
+    walk::{SharedFile, Tree},
 };
 use crate::{
     fast_path::{in_place::create_in_place_staging, materializer::PackageMaterializer},
@@ -24,19 +25,31 @@ struct Staging<'a> {
     materializer: &'a dyn PackageMaterializer,
 }
 
+impl<'a> Staging<'a> {
+    fn create(
+        materializer: &'a dyn PackageMaterializer,
+        node_modules: &Path,
+    ) -> Result<Self, String> {
+        create_in_place_staging(materializer, node_modules)
+            .map(|path| Self { path, materializer })
+            .map_err(|err| err.to_string())
+    }
+}
+
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
+        let _modified = self.path.parent().map(KeepsModified::of);
         let _ = self.materializer.abort_staging(&self.path);
     }
 }
 
-struct KeepsModified<'a> {
+pub(super) struct KeepsModified<'a> {
     folder: &'a Path,
     modified: Option<SystemTime>,
 }
 
 impl<'a> KeepsModified<'a> {
-    fn of(folder: &'a Path) -> Self {
+    pub(super) fn of(folder: &'a Path) -> Self {
         let modified = fs::symlink_metadata(folder).and_then(|meta| meta.modified());
         Self {
             folder,
@@ -54,18 +67,19 @@ impl Drop for KeepsModified<'_> {
 }
 
 pub(super) fn replace_with_copies(
-    found: &Found,
+    trees: &[Tree],
     materializer: &dyn PackageMaterializer,
     umask: Umask,
     skipped: &Skipped,
+    ahead: Option<&CopiedAhead<'_>>,
 ) -> Result<(), String> {
     let replacing = Replacing {
         materializer,
         umask,
         skipped,
+        ahead,
     };
-    found
-        .trees
+    trees
         .iter()
         .filter(|tree| !tree.files.is_empty())
         .try_for_each(|tree| replacing.in_tree(tree))
@@ -75,6 +89,7 @@ struct Replacing<'a> {
     materializer: &'a dyn PackageMaterializer,
     umask: Umask,
     skipped: &'a Skipped,
+    ahead: Option<&'a CopiedAhead<'a>>,
 }
 
 impl Replacing<'_> {
@@ -85,11 +100,10 @@ impl Replacing<'_> {
             .take(2)
             .map(KeepsModified::of)
             .collect();
-        let staging = Staging {
-            path: create_in_place_staging(self.materializer, &tree.node_modules)
-                .map_err(|err| err.to_string())?,
-            materializer: self.materializer,
-        };
+        let staging = Staging::create(self.materializer, &tree.node_modules)?;
+        let by_exchange = self
+            .materializer
+            .renames_onto_files_slowly_in(&tree.node_modules);
         let folders: Vec<&[SharedFile]> = tree
             .files
             .chunk_by(|file, next| file.path.parent() == next.path.parent())
@@ -98,32 +112,49 @@ impl Replacing<'_> {
             .par_chunks(FOLDERS_PER_COPIES_FOLDER)
             .enumerate()
             .try_for_each(|(index, folders)| {
-                let copies = staging.path.join(index.to_string());
-                Skipped::nothing().copied(&copies, fs::create_dir(&copies))?;
-                folders.iter().enumerate().try_for_each(|(index, files)| {
-                    self.in_folder(files, &copies.join(index.to_string()))
-                })
+                let batch = staging.path.join(index.to_string());
+                fs::create_dir(&batch)
+                    .map_err(|err| format!("`{}` can't be created ({err})", batch.display()))?;
+                for (index, files) in folders.iter().enumerate() {
+                    self.in_folder(files, &batch.join(index.to_string()), by_exchange)?;
+                }
+                Ok(())
             })
     }
 
-    fn in_folder(&self, files: &[SharedFile], copy: &Path) -> Result<(), String> {
+    fn in_folder(
+        &self,
+        files: &[SharedFile],
+        copy: &Path,
+        by_exchange: bool,
+    ) -> Result<(), String> {
         let _modified = files
             .first()
             .and_then(|file| file.path.parent())
             .map(KeepsModified::of);
         for (index, file) in files.iter().enumerate() {
+            let replace_with = |copy: &Path| {
+                fault::step("shared-file-replaced", || {
+                    self.materializer
+                        .replace_file(copy, &file.path, by_exchange)
+                })
+            };
+            let copied_ahead = self.ahead.and_then(|ahead| ahead.copy_of(file));
+            if copied_ahead.is_some_and(|copy| replace_with(copy).is_ok()) {
+                continue;
+            }
             let copy = copy.with_extension(index.to_string());
             let copied = fault::step("shared-file-copied", || {
                 copy_file(file, &copy, self.materializer, self.umask)
             })
-            .and_then(|()| fault::step("shared-file-replaced", || fs::rename(&copy, &file.path)));
+            .and_then(|()| replace_with(&copy));
             self.skipped.copied(&file.path, copied)?;
         }
         Ok(())
     }
 }
 
-fn copy_file(
+pub(super) fn copy_file(
     file: &SharedFile,
     copy: &Path,
     materializer: &dyn PackageMaterializer,

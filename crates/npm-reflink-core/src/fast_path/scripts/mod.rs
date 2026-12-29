@@ -381,7 +381,15 @@ pub(crate) fn linked_prepare_script(
             .filter(|cmd| !cmd.is_empty())
             .map(|cmd| cmd.clone().into_owned());
     }
-    let path = cwd.join(link_target).join("package.json");
+    folder_prepare_script(cwd, link_target)
+}
+
+pub(crate) fn folder_has_prepare(cwd: &Path, folder: &str) -> bool {
+    folder_prepare_script(cwd, folder).is_some()
+}
+
+fn folder_prepare_script(cwd: &Path, folder: &str) -> Option<String> {
+    let path = cwd.join(folder).join("package.json");
     fs::read_to_string(&path).ok().and_then(|raw| {
         Manifest::parse_with_path(&raw, &path)
             .ok()?

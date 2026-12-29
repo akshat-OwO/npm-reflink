@@ -162,6 +162,7 @@ function installExtractHook(
   });
   attachExtractClient(x);
   attachOwnFiles(x);
+  copyFilesAheadOfPrepare(x);
   const { needsMutableForProjectScripts, ensureClient } = x;
   x.runScriptHooked = patchRunScript(x);
   patchBinLinksFixBin(x);

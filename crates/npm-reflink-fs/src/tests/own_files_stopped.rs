@@ -15,12 +15,14 @@ use npm_reflink_core::{
 
 use super::own_files::{Project, meta};
 
+type OnMove<'a> = dyn Fn(&Path) -> io::Result<()> + Send + Sync + 'a;
 type OnCopy<'a> = dyn Fn(usize, &Path, &Path) -> io::Result<()> + Send + Sync + 'a;
 
-struct WatchedCopies<'a> {
+pub(super) struct WatchedCopies<'a> {
     project: &'a Project,
     copies: AtomicUsize,
     on_copy: Box<OnCopy<'a>>,
+    on_move: Box<OnMove<'a>>,
 }
 
 impl<'a> WatchedCopies<'a> {
@@ -32,6 +34,18 @@ impl<'a> WatchedCopies<'a> {
             project,
             copies: AtomicUsize::new(0),
             on_copy: Box::new(on_copy),
+            on_move: Box::new(|_| Ok(())),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn moving(
+        project: &'a Project,
+        on_move: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'a,
+    ) -> Self {
+        Self {
+            on_move: Box::new(on_move),
+            ..Self::new(project, |_, _, _| Ok(()))
         }
     }
 
@@ -50,6 +64,20 @@ impl PackageMaterializer for WatchedCopies<'_> {
         let copy = self.copies.fetch_add(1, Ordering::SeqCst) + 1;
         (self.on_copy)(copy, src, dst)?;
         self.real().copy_private(src, dst, contents_umask)
+    }
+
+    fn replace_file(&self, copy: &Path, target: &Path, by_exchange: bool) -> io::Result<()> {
+        (self.on_move)(copy)?;
+        self.real().replace_file(copy, target, by_exchange)
+    }
+
+    fn exchange_folders(&self, one: &Path, other: &Path) -> io::Result<()> {
+        (self.on_move)(one)?;
+        self.real().exchange_folders(one, other)
+    }
+
+    fn has_only_our_attributes(&self, dir: &Path) -> bool {
+        self.real().has_only_our_attributes(dir)
     }
 
     fn has_hardlink_marker(&self, dir: &Path) -> bool {

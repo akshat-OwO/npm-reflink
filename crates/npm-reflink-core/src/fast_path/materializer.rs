@@ -76,6 +76,26 @@ pub trait PackageMaterializer: Send + Sync {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    fn renames_onto_files_slowly_in(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
+
+    fn replace_file(&self, copy: &Path, target: &Path, by_exchange: bool) -> io::Result<()> {
+        let _ = by_exchange;
+        std::fs::rename(copy, target)
+    }
+
+    fn exchange_folders(&self, one: &Path, other: &Path) -> io::Result<()> {
+        let _ = (one, other);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn has_only_our_attributes(&self, dir: &Path) -> bool {
+        let _ = dir;
+        false
+    }
+
     fn has_hardlink_marker(&self, dir: &Path) -> bool {
         let _ = dir;
         false

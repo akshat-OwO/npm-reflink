@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod copied_ahead;
 mod fs_matrix;
 mod materialize;
 #[cfg(unix)]

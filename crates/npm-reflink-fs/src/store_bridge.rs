@@ -1,8 +1,6 @@
-#[cfg(target_os = "macos")]
-use std::fs;
 use std::{
     collections::BTreeSet,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -92,6 +90,25 @@ impl PackageMaterializer for Materializer {
 
     fn copy_private(&self, src: &Path, dst: &Path, contents_umask: Umask) -> io::Result<()> {
         Materializer::copy_private(self, src, dst, contents_umask).map_err(FsError::into_io_error)
+    }
+
+    fn renames_onto_files_slowly_in(&self, dir: &Path) -> bool {
+        sys::renames_onto_files_slowly_in(dir)
+    }
+
+    fn replace_file(&self, copy: &Path, target: &Path, by_exchange: bool) -> io::Result<()> {
+        if by_exchange && sys::exchange_paths(copy, target).is_ok() {
+            return fs::remove_file(copy);
+        }
+        fs::rename(copy, target)
+    }
+
+    fn exchange_folders(&self, one: &Path, other: &Path) -> io::Result<()> {
+        sys::exchange_paths(one, other)
+    }
+
+    fn has_only_our_attributes(&self, dir: &Path) -> bool {
+        sys::has_only_our_attributes(dir)
     }
 
     fn has_hardlink_marker(&self, dir: &Path) -> bool {

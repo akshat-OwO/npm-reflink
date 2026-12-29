@@ -154,6 +154,18 @@ pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
+pub(crate) fn renames_onto_files_slowly_in(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::renames_onto_files_slowly_in(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 pub(crate) fn is_exchange_unsupported_error(err: &io::Error) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -276,6 +288,18 @@ pub(crate) fn write_own_files_record(node_modules: &Path, record: &[u8]) {
     linux::write_own_files_record(node_modules, record);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fallback::write_own_files_record(node_modules, record);
+}
+
+pub(crate) fn has_only_our_attributes(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux::has_only_our_attributes(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
 }
 
 pub(crate) fn clear_hardlink_marker(dir: &Path) {

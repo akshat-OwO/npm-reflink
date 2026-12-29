@@ -28,6 +28,12 @@ pub(crate) fn needs_another_copy_call(err: &io::Error) -> bool {
     )
 }
 
+const EXT4_MAGIC: u64 = 0xEF53;
+
+pub(crate) fn renames_onto_files_slowly_in(dir: &Path) -> bool {
+    rustix::fs::statfs(dir).is_ok_and(|stat| stat.f_type as u64 == EXT4_MAGIC)
+}
+
 pub(crate) fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
     rustix::fs::renameat_with(
         rustix::fs::CWD,
@@ -83,6 +89,14 @@ pub(crate) fn set_hardlink_marker(dir: &Path) {
 
 pub(crate) fn has_hardlink_marker(dir: &Path) -> bool {
     rustix::fs::lgetxattr_query(dir, HARDLINK_MARKER_XATTR).is_ok()
+}
+
+pub(crate) fn has_only_our_attributes(dir: &Path) -> bool {
+    let mut names = [0_u8; HARDLINK_MARKER_XATTR.len() + 1];
+    let Ok(len) = rustix::fs::llistxattr(dir, &mut names) else {
+        return false;
+    };
+    len == 0 || names.strip_suffix(b"\0") == Some(HARDLINK_MARKER_XATTR.as_bytes())
 }
 
 pub(crate) fn clear_hardlink_marker(dir: &Path) {
