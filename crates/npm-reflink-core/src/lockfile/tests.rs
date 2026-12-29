@@ -62,12 +62,22 @@ fn renamed_manifest_bins_replace_pending_keys_in_declaration_order() {
 
 #[test]
 fn manifest_bin_targets_use_npm_path_separators() {
-    for bin in [r#""bin:run""#, r#"["bin:run"]"#, r#"{"run":"bin:run"}"#] {
+    for (bin, expected) in [
+        (r#""bin:run""#, "bin/run"),
+        (r#"["bin:run"]"#, "bin/run"),
+        (r#"{"run":"bin:run"}"#, "bin/run"),
+        (r#"{"./run":"bin/run:","run":"unused"}"#, "bin/run/"),
+        (r#"{"run/":"bin/run//"}"#, "bin/run/"),
+        (r#""bin/run\\""#, "bin/run/"),
+        (r#"["bin/run/"]"#, "bin/run/"),
+        (r#"{"run":"bin/run/."}"#, "bin/run"),
+        (r#"{"./run":"bin/../","run":"kept"}"#, "kept"),
+    ] {
         let raw = format!(r#"{{"name":"run","bin":{bin}}}"#);
         let manifest = Manifest::parse(&raw).unwrap();
         assert_eq!(
             manifest.normalized_bins(None),
-            BTreeMap::from([("run".to_owned(), "bin/run".to_owned())]),
+            BTreeMap::from([("run".to_owned(), expected.to_owned())]),
             "{bin}"
         );
     }

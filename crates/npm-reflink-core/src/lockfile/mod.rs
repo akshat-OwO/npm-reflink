@@ -300,6 +300,13 @@ impl<'a> LockfilePackage<'a> {
         }
     }
 
+    pub(crate) fn workspace_bins(&self, name: &str) -> BTreeMap<String, String> {
+        self.bin
+            .as_ref()
+            .map(|bin| bin::normalize_manifest_bins(bin, Some(name)))
+            .unwrap_or_default()
+    }
+
     pub fn classify_bin(&self, fallback_pkg_name: Option<&str>) -> BinNormalization {
         let pkg_name = self.name.as_deref().or(fallback_pkg_name);
         classify_bin_field(self.bin.as_ref(), pkg_name)

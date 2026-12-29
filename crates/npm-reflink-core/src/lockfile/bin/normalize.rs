@@ -185,6 +185,14 @@ fn manifest_bin_path(path: &str) -> String {
     posix_join_root(&path.replace(['\\', ':'], "/"))
 }
 
+fn manifest_bin_target(value: &str) -> String {
+    let mut target = manifest_bin_path(value);
+    if !target.is_empty() && value.ends_with(['/', '\\', ':']) {
+        target.push('/');
+    }
+    target
+}
+
 fn normalize_manifest_entries<'a>(
     entries: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
 ) -> BTreeMap<String, String> {
@@ -194,7 +202,7 @@ fn normalize_manifest_entries<'a>(
     {
         return entries
             .filter_map(|(key, value)| {
-                let target = manifest_bin_path(value?);
+                let target = manifest_bin_target(value?);
                 (!target.is_empty()).then(|| (key.to_owned(), target))
             })
             .collect();
@@ -207,7 +215,7 @@ fn normalize_manifest_entries<'a>(
         };
         let path = manifest_bin_path(key);
         let base = path.rsplit('/').next().unwrap_or_default();
-        let target = manifest_bin_path(value);
+        let target = manifest_bin_target(value);
         if !base.is_empty() && !target.is_empty() {
             pending.remove(base);
             bins.insert(base.to_owned(), target);

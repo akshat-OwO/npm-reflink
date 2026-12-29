@@ -124,7 +124,7 @@ impl IsolatedGraph<'_> {
             let ws_bins = manifests
                 .workspaces
                 .get(&ws_rel)
-                .map(|m| m.normalized_bins(Some(&ws_name)))
+                .map(|m| m.bin_link_targets(&ws_name))
                 .unwrap_or_default();
 
             if declared_at_root {
@@ -288,7 +288,7 @@ impl EdgeBuilder<'_> {
                 .manifests
                 .workspaces
                 .get(&dep.logical_loc)
-                .map(|m| m.normalized_bins(Some(&dep.package_name)))
+                .map(|m| m.bin_link_targets(&dep.package_name))
                 .unwrap_or_default();
             (dep.logical_loc.clone(), ws_bins, dep.version.clone())
         };

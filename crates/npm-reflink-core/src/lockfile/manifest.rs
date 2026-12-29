@@ -125,6 +125,16 @@ impl<'a> Manifest<'a> {
         }
     }
 
+    pub(crate) fn bin_link_targets(&self, name: &str) -> BTreeMap<String, String> {
+        let mut bins = self.normalized_bins(Some(name));
+        for target in bins.values_mut() {
+            if target.ends_with('/') {
+                target.pop();
+            }
+        }
+        bins
+    }
+
     pub fn parse_with_path(
         input: &'a str,
         path: impl Into<PathBuf>,
