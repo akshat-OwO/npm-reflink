@@ -733,3 +733,44 @@ fn en_locale_cmp_matches_intl_collator_en_for_package_names() {
         Ordering::Less
     );
 }
+
+#[test]
+fn nested_raw_value_token_in_lockfile_returns_parse_error() {
+    let mut nested = "1".to_owned();
+    for _ in 0..400 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    let lock_raw = format!(
+        r#"{{"name":"crafted-demo","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{"":{{"name":"crafted-demo","version":"1.0.0","dependencies":{{"pkg":"1.0.0"}}}},"node_modules/pkg":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz","integrity":"sha512-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==","funding":{nested}}}}}}}"#
+    );
+    let lock = Lockfile::parse(&lock_raw).unwrap();
+    let manifests = ProjectManifests {
+        raw_text: BTreeMap::new(),
+        root_format: JsonFormat::default(),
+        root: crate::lockfile::Manifest::parse(
+            r#"{"name":"crafted-demo","version":"1.0.0","dependencies":{"pkg":"1.0.0"}}"#,
+        )
+        .unwrap()
+        .into_owned(),
+        workspaces: BTreeMap::new(),
+    };
+    let cfg = crate::eligibility::NpmConfig::new(crate::eligibility::Platform::new(
+        "linux",
+        "x64",
+        None::<String>,
+    ));
+    let crate::eligibility::Eligibility::Eligible(plan) =
+        crate::eligibility::Eligibility::evaluate("ci", &[], &cfg, &lock, &manifests)
+    else {
+        panic!("expected eligible");
+    };
+
+    let err = format_hidden_lockfile(&lock_raw, &plan, &manifests).unwrap_err();
+    assert!(
+        matches!(err, HiddenLockfileError::ParseSource { .. }),
+        "expected ParseSource error, got {err:?}"
+    );
+}
