@@ -1,4 +1,17 @@
+use npm_reflink_core::fast_path::PackageMaterializer as _;
+
 use super::*;
+
+fn supports_own_files_xattr(dir: &Path) -> bool {
+    let probe = dir.join("xattr-probe");
+    fs::create_dir_all(&probe).unwrap();
+    let materializer = npm_reflink_fs::Materializer::new();
+    let record = b"probe";
+    materializer.write_own_files_record(&probe, record);
+    let supported = materializer.own_files_record(&probe).as_deref() == Some(record);
+    let _ = fs::remove_dir(&probe);
+    supported
+}
 
 const EDIT_KEPT_AND_ADDED: &str = r#"
 const fs = require('fs');
@@ -33,6 +46,7 @@ fn root_scripts_update_in_place_on_direct_and_post_resolve_paths() {
         return;
     }
     let h = Harness::new();
+    let xattr_supported = supports_own_files_xattr(h.tmp.path());
     let old = h.project_files("rs-old", OLD);
     let new = h.project_files("rs-new", &[OLD, &[("added", "^1.0.0")]].concat());
     let other = h.dir("rs-other");
@@ -138,9 +152,14 @@ fn root_scripts_update_in_place_on_direct_and_post_resolve_paths() {
             && stderr.contains("fast-path status=done");
         assert_eq!(did_in_place, expect_in_place, "{label} remove:\n{stderr}");
         if expect_in_place {
+            let expected = if xattr_supported {
+                "own files: recorded"
+            } else {
+                "own files: copied 0 files"
+            };
             assert!(
-                stderr.contains("own files: recorded"),
-                "{label} remove must reuse recorded private tree:\n{stderr}"
+                stderr.contains(expected),
+                "{label} remove must keep tree private ({expected}):\n{stderr}"
             );
         }
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label} remove");

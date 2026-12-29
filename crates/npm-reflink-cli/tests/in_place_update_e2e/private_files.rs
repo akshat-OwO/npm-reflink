@@ -374,6 +374,13 @@ fn files_a_full_disk_leaves_shared_are_checked_after_the_scripts() {
             .unwrap();
         let stderr = stderr_str(&out);
         assert!(out.status.success(), "{label}: {stderr}");
+        if label == "added" {
+            assert!(
+                stderr.contains("[npm-reflink] in-place update: added=1")
+                    && stderr.contains("fast-path status=done"),
+                "{label}: expected Fast-Path in-place update: {stderr}"
+            );
+        }
         assert_eq!(
             stderr.contains("no space left"),
             script_ran(&dir),
