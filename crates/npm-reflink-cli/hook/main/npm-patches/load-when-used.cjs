@@ -120,6 +120,7 @@ const LOADED_WHEN_USED = [
     target: {
       name: 'protocols',
       uses: [SOCKS_PROTOCOLS_SOURCE],
+      checkStrings: true,
     },
     standIn: namedClassWhenUsed('SocksProxyAgent', { protocols: SOCKS_PROTOCOLS }),
   },
@@ -288,12 +289,13 @@ function maskJsSource(source) {
   return { noComments, codeOnly };
 }
 
-function hasOnlyKnownUses(masked, { name, uses }) {
+function hasOnlyKnownUses(masked, { name, uses, checkStrings = false }) {
   if (masked === null) {
     return false;
   }
   const { noComments } = masked;
   let remaining = masked.codeOnly;
+  let remainingText = checkStrings ? noComments : null;
   const ident = new RegExp(`\\b${name}\\b`);
   for (const use of uses) {
     const variants = Array.isArray(use) ? use : [typeof use === 'string' ? use : use.text];
@@ -311,8 +313,12 @@ function hasOnlyKnownUses(masked, { name, uses }) {
         ) {
           return false;
         }
-        remaining =
-          remaining.slice(0, at) + ' '.repeat(text.length) + remaining.slice(at + text.length);
+        const blank = ' '.repeat(text.length);
+        remaining = remaining.slice(0, at) + blank + remaining.slice(at + text.length);
+        if (remainingText !== null) {
+          remainingText =
+            remainingText.slice(0, at) + blank + remainingText.slice(at + text.length);
+        }
         matched += 1;
       }
     }
@@ -320,7 +326,7 @@ function hasOnlyKnownUses(masked, { name, uses }) {
       return false;
     }
   }
-  return !ident.test(remaining);
+  return !ident.test(remaining) && (remainingText === null || !ident.test(remainingText));
 }
 
 function unwrapRunScript(mod) {

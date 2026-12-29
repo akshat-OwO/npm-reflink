@@ -321,10 +321,16 @@ const madeUpSocksAndUnwrap = () => {
   require(proxyFile);
   assert.ok(isLoaded(root, 'socks-proxy-agent/'), 'unknown protocol loads eagerly');
 
-  write(socksFile, `${SOCKS_OK}SocksProxyAgent.protocols.push('x');\n`);
-  turnOn(root);
-  require(proxyFile);
-  assert.ok(isLoaded(root, 'socks-proxy-agent/'), 'extra protocols mention loads eagerly');
+  for (const [why, extra] of [
+    ['extra dot protocols mention', "SocksProxyAgent.protocols.push('x');\n"],
+    ['quoted bracket protocols mention', "SocksProxyAgent['protocols'].push('x');\n"],
+    ['double-quoted protocols mention', 'Object.defineProperty(SocksProxyAgent, "protocols", { value: ["x"] });\n'],
+  ]) {
+    write(socksFile, `${SOCKS_OK}${extra}`);
+    turnOn(root);
+    require(proxyFile);
+    assert.ok(isLoaded(root, 'socks-proxy-agent/'), `${why} loads eagerly`);
+  }
 
   const dirFile = path.join(root, 'node_modules/pacote/lib/dir.js');
   const rsFile = path.join(root, 'node_modules/@npmcli/run-script/index.js');
