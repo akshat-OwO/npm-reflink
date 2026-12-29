@@ -268,3 +268,38 @@ fn root_scripts_in_place_defers_dependencies_workspaces_and_npm12_preinstall() {
         );
     }
 }
+
+#[test]
+fn root_postinstall_isolates_workspace_files_without_root_node_modules() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let files = h.workspace_files_with("gen", &[("shared", "1")], &[("shared", "2")]);
+    let target = "packages/ws/node_modules/shared/index.js";
+    let script = format!("chmod u+w {target} && echo edited >> {target}");
+    let scripted = with_root_script(&files, "postinstall", &script);
+    let [vanilla, hooked] = ["vanilla", "hooked"].map(|name| h.dir(name));
+    for dir in [&vanilla, &hooked] {
+        write_project(dir, &files);
+        h.npm(dir, false, &["ci"]);
+        fs::remove_dir_all(dir.join("node_modules")).unwrap();
+        write_project(dir, &scripted);
+    }
+    let shared = h.tmp.path().join("shared.js");
+    fs::hard_link(hooked.join(target), &shared).unwrap();
+    let original = fs::read_to_string(&shared).unwrap();
+
+    let args = ["install", "--audit"];
+    let plain = h.npm(&vanilla, false, &args);
+    let out = h.npm(&hooked, true, &args);
+    let stderr = stderr_str(&out);
+    assert!(stderr.contains("status=fallback"), "{stderr}");
+    assert_eq!(fs::read_to_string(&shared).unwrap(), original, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(vanilla.join(target)).unwrap(),
+        format!("{original}edited\n")
+    );
+    assert_eq!(npm_summary(&out), npm_summary(&plain), "{stderr}");
+    assert_projects_match(&vanilla, &hooked);
+}

@@ -320,6 +320,7 @@ fn a_projects_own_scripts_edit_no_file_another_project_uses() {
         assert!(!stderr.contains("npm warn"), "{label}: {stderr}");
         let npm_runs_it = label != "rebuild" || npm_major_version() < Some(12);
         assert_eq!(script_ran(&vanilla), npm_runs_it, "{label}: {stderr}");
+        assert_eq!(script_ran(&hooked), npm_runs_it, "{label}: {stderr}");
         if !npm_runs_it {
             continue;
         }
