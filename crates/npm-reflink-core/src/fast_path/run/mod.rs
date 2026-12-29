@@ -11,6 +11,7 @@ use crate::{
     counters::{self, Counter},
     eligibility::{IneligibleReason, InstallCommand, NpmConfig, Plan},
     fast_path::{
+        UNWRITABLE_PROJECT_REASON,
         git::GitSession,
         in_place::InPlace,
         materializer::PackageMaterializer,
@@ -194,7 +195,16 @@ pub(crate) fn run_fast_path_inner(
                 if is_installed {
                     counters::inc(Counter::Stage4Hit);
                 }
+                let is_unwritable = result.status == FastPathStatus::Fallback
+                    && result.reason.as_deref() == Some(UNWRITABLE_PROJECT_REASON);
+                if is_unwritable && opts.debug {
+                    debug_log(format_args!(
+                        "[npm-reflink] the tree resolved here can't be installed: \
+                         {UNWRITABLE_PROJECT_REASON}"
+                    ));
+                }
                 let is_kept = is_installed
+                    || is_unwritable
                     || result.fetches_natively
                     || result.status == FastPathStatus::Interrupted;
                 (is_kept, result.untrusted.take())
@@ -437,7 +447,7 @@ fn install_from_store(
         entries,
         staged_hidden_path,
         all_mutable,
-    } = stage::stage_and_materialize(
+    } = proceed!(stage::stage_and_materialize(
         ctx,
         early,
         entries,
@@ -445,7 +455,7 @@ fn install_from_store(
         required_nm_roots,
         &resolved_scripts,
         &manifest_bins,
-    )?;
+    )?);
 
     let published = proceed!(commit::commit_publication(
         ctx,

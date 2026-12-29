@@ -119,14 +119,29 @@ fn a_project_that_cannot_be_written_fails_as_vanilla_does() {
     wait_for_packument_indexes(&store, 3);
 
     let vanilla = f.project("v-project", dependencies.clone());
-    let hooked = f.project("h-project", dependencies);
-    for project in [&vanilla, &hooked] {
+    let hooked = f.project("h-project", dependencies.clone());
+    let vanilla_locked = f.project("v-locked", dependencies.clone());
+    let hooked_locked = f.project("h-locked", dependencies);
+    for project in [&vanilla_locked, &hooked_locked] {
+        fs::copy(
+            warm.join("package-lock.json"),
+            project.join("package-lock.json"),
+        )
+        .unwrap();
+    }
+    for project in [&vanilla, &hooked, &vanilla_locked, &hooked_locked] {
         fs::set_permissions(project, fs::Permissions::from_mode(0o555)).unwrap();
     }
     let plain = f.vanilla(&vanilla, &caches[0], INSTALL);
     let mut install = f.hooked_cmd(&hooked, &caches[1], &store, INSTALL);
     let ours = install.env_remove("NPM_REFLINK_RESOLVER").output().unwrap();
-    for project in [&vanilla, &hooked] {
+    let plain_locked = f.vanilla(&vanilla_locked, &caches[0], INSTALL);
+    let mut locked_install = f.hooked_cmd(&hooked_locked, &caches[1], &store, INSTALL);
+    let ours_locked = locked_install
+        .env_remove("NPM_REFLINK_RESOLVER")
+        .output()
+        .unwrap();
+    for project in [&vanilla, &hooked, &vanilla_locked, &hooked_locked] {
         fs::set_permissions(project, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!project.join("node_modules").exists());
     }
@@ -141,6 +156,23 @@ fn a_project_that_cannot_be_written_fails_as_vanilla_does() {
         "{stderr}"
     );
     assert!(!before_npm.contains("internal error"), "{stderr}");
+
+    let locked_stderr = stderr_str(&ours_locked);
+    assert!(
+        locked_stderr.contains("npm error code EACCES"),
+        "{locked_stderr}"
+    );
+    assert_eq!(
+        ours_locked.status.code(),
+        plain_locked.status.code(),
+        "{locked_stderr}"
+    );
+    let (before_locked_npm, _) = locked_stderr.split_once("hook fallback:").unwrap();
+    assert!(
+        before_locked_npm.contains("reason=\"unwritable-project\""),
+        "{locked_stderr}"
+    );
+    assert!(!locked_stderr.contains("internal error"), "{locked_stderr}");
 }
 
 #[test]

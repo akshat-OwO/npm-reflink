@@ -4,7 +4,7 @@ use crate::{
     eligibility::{InstallCommand, Plan},
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_SCRIPTS_REASON,
-        UNSAFE_COMMIT_REASON,
+        UNSAFE_COMMIT_REASON, UNWRITABLE_PROJECT_REASON, is_unwritable_project_error,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -56,18 +56,20 @@ pub(crate) fn acquire_project_lock_or_fallback(
 ) -> Result<LockOutcome, FastPathError> {
     match materializer.acquire_project_lock(root_nm_abs) {
         Ok(guard) => Ok(LockOutcome::Acquired(guard)),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+        Err(err)
+            if err.kind() == io::ErrorKind::Unsupported || is_unwritable_project_error(&err) =>
+        {
+            let reason = if is_unwritable_project_error(&err) {
+                UNWRITABLE_PROJECT_REASON
+            } else {
+                UNSAFE_COMMIT_REASON
+            };
             let elapsed = total_start.elapsed();
             if debug {
-                timings.emit_debug(
-                    FastPathStatus::Fallback,
-                    Some(UNSAFE_COMMIT_REASON),
-                    elapsed,
-                );
+                timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);
             }
             Ok(LockOutcome::Fallback(Box::new(FastPathResult::fallback(
-                UNSAFE_COMMIT_REASON,
-                elapsed,
+                reason, elapsed,
             ))))
         }
         Err(source) => Err(FastPathError::Io {
