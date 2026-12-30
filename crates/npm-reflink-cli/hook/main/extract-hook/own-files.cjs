@@ -99,28 +99,27 @@ function attachOwnFiles(x) {
     }
   };
   const linksByTree = new WeakMap();
-  const linksOf = (tree) => {
+  const linksOf = (tree, diff) => {
     if (!tree || !tree.inventory) {
       return [];
     }
-    if (!linksByTree.has(tree)) {
-      const links = [...tree.inventory.values()].filter(
-        (node) =>
-          node &&
-          node.isLink &&
-          !node.isStoreLink &&
-          node.target &&
-          typeof node.target.path === 'string',
-      );
-      linksByTree.set(tree, links);
+    const cached = linksByTree.get(tree);
+    if (cached && cached.diff === diff) {
+      return cached.links;
     }
-    return linksByTree.get(tree);
+    const links = [...tree.inventory.values()].filter(
+      (node) => node && node.isLink && !node.isStoreLink,
+    );
+    linksByTree.set(tree, { diff, links });
+    return links;
   };
+  const hasTarget = (link) => typeof link.target?.path === 'string';
   const runsScripts = (arb, link, ignoreScripts) => {
     const options = arb.options || {};
     const { filterSet } = arb.diff || {};
     const omit = new Set(Array.isArray(options.omit) ? options.omit : []);
     if (
+      !hasTarget(link) ||
       (filterSet && filterSet.size > 0 && !filterSet.has(link)) ||
       link.inert ||
       (omit.size > 0 && typeof link.shouldOmit === 'function' && link.shouldOmit(omit))
@@ -160,7 +159,9 @@ function attachOwnFiles(x) {
     }
     const key = ignoreScripts ? 'ignored' : 'normal';
     if (cached[key] === undefined) {
-      cached[key] = linksOf(arb.idealTree).some((link) => runsScripts(arb, link, ignoreScripts));
+      cached[key] = linksOf(arb.idealTree, arb.diff).some((link) =>
+        runsScripts(arb, link, ignoreScripts),
+      );
     }
     return cached[key];
   };
@@ -171,11 +172,12 @@ function attachOwnFiles(x) {
     ) {
       return false;
     }
-    const { idealTree } = x.activeArborist || {};
+    const { idealTree, diff } = x.activeArborist || {};
     const { actualTree } = x.loadedArborist || {};
     const resolvedFolder = path.resolve(folder);
-    return linksOf(idealTree || actualTree).some(
+    return linksOf(idealTree || actualTree, diff).some(
       (link) =>
+        hasTarget(link) &&
         (ignoreScripts || !link.isWorkspace) &&
         path.resolve(link.target.path) === resolvedFolder,
     );
