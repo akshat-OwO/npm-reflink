@@ -39,6 +39,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
+    pub(crate) bundle_licenses: crate::reconcile::BundleLicenses,
     pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
 }
 
@@ -132,7 +133,7 @@ impl RecomputedFields {
     }
 
     pub(crate) fn keeps_hidden_lockfile(&self, post_resolve: bool) -> bool {
-        (post_resolve && !self.changes_installed_bundles)
+        (post_resolve && !self.changes_installed_bundles && self.bundle_licenses.is_empty())
             || self.is_empty()
             || self.is_in_hidden_lockfile
     }
@@ -150,6 +151,7 @@ impl RecomputedFields {
             && self.read_from_disk.is_empty()
             && self.gyp.is_empty()
             && self.undepended.is_empty()
+            && self.bundle_licenses.is_empty()
             && self.installed_tarballs.is_empty()
             && self
                 .flags
@@ -179,6 +181,7 @@ impl RecomputedFields {
             .chain(&self.read_from_disk)
             .chain(&self.gyp)
             .chain(&self.undepended)
+            .chain(self.bundle_licenses.keys())
             .chain(self.installed_tarballs.keys())
             .map(String::as_str)
     }
@@ -188,6 +191,7 @@ impl RecomputedFields {
             || self.normalized.contains(loc)
             || self.read_from_disk.contains(loc)
             || self.gyp.contains(loc)
+            || self.bundle_licenses.contains_key(loc)
             || self.installed_tarballs.contains_key(loc)
     }
 
@@ -214,6 +218,15 @@ impl RecomputedFields {
             normalize_entry(entry, self.drops_libc);
         }
         self.apply_tarball_fields(loc, entry);
+        if let Some(license) = self.bundle_licenses.get(loc) {
+            match license {
+                Some(value) => entry.insert(
+                    "license".to_owned(),
+                    license_type(value).unwrap_or(value).clone(),
+                ),
+                None => entry.remove("license"),
+            };
+        }
         if self.gyp.contains(loc) {
             entry.insert("hasInstallScript".to_owned(), Value::Bool(true));
         }

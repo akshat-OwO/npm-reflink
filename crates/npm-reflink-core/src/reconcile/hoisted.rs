@@ -6,8 +6,7 @@ use std::{
 
 use super::{
     TreeTrust, bins_in_place, check_plan_supported, installed_packages, is_unchanged,
-    is_unchanged_left_out, npm_rereads_the_same_tree, read_hidden_lockfile, touches_bundle,
-    tree_trust,
+    is_unchanged_left_out, read_hidden_lockfile, reread_installed_tree, touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -88,6 +87,13 @@ fn has_ancestor_in(loc: &str, set: &BTreeSet<&str>) -> bool {
 }
 
 pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
+    plan_reconcile_with_licenses(cwd, plan).map(|(delta, _)| delta)
+}
+
+pub(crate) fn plan_reconcile_with_licenses(
+    cwd: &Path,
+    plan: &Plan,
+) -> Result<(Reconcile, super::BundleLicenses), String> {
     check_plan_supported(plan)?;
     if plan.is_linked() {
         return Err("install-strategy=linked updates through `plan_linked_reconcile`".to_owned());
@@ -250,10 +256,14 @@ pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
         return Err("nothing to change, but the tree isn't up to date".to_owned());
     }
     match tree_trust(cwd, old, deadline) {
-        TreeTrust::Trusted => Ok(delta),
-        TreeTrust::NewerLinkedFolder if npm_rereads_the_same_tree(cwd, old, plan) => Ok(delta),
+        TreeTrust::Trusted => Ok((delta, BTreeMap::new())),
         TreeTrust::NewerLinkedFolder => {
-            Err("a workspace folder is newer than the Hidden Lockfile, and an installed package differs from it".to_owned())
+            let licenses = reread_installed_tree(cwd, old, plan).ok_or_else(|| {
+                "a workspace folder is newer than the Hidden Lockfile, and an installed package \
+                 differs from it"
+                    .to_owned()
+            })?;
+            Ok((delta, licenses))
         }
         TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
     }

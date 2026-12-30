@@ -105,7 +105,8 @@ pub(crate) fn revalidate_under_lock(
         .as_ref()
         .is_some_and(|tree| tree.installed_bundles_differ)
         .then(|| plan.clone());
-    if let Some(plan) = &mut with_installed_bundles {
+    if let (Some(plan), Some(tree)) = (&mut with_installed_bundles, &noop_tree) {
+        plan.use_reread_licenses(&tree.bundle_licenses, None);
         plan.use_installed_bundles(&opts.cwd, lockfile_raw, manifests, None)
             .map_err(FastPathError::InstalledBundles)?;
     }

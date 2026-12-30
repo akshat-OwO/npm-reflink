@@ -33,6 +33,7 @@ pub(crate) enum HiddenEntries {
 pub(crate) struct NoopTree {
     pub(crate) entries: HiddenEntries,
     pub(crate) installed_bundles_differ: bool,
+    pub(crate) bundle_licenses: crate::reconcile::BundleLicenses,
     pub(crate) skip_entries: SkipEntries,
     pub(crate) counted_as_added: usize,
     pub(crate) counted_as_changed: usize,
@@ -58,6 +59,7 @@ pub(crate) fn noop_tree_state(
     let mut tree = NoopTree {
         entries: HiddenEntries::Current,
         installed_bundles_differ: false,
+        bundle_licenses: Default::default(),
         skip_entries: SkipEntries::NotListed,
         counted_as_added: 0,
         counted_as_changed: 0,

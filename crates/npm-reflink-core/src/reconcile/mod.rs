@@ -12,14 +12,15 @@ use self::{
     },
     unchanged::{bins_in_place, check_plan_supported, is_unchanged, touches_bundle},
 };
-pub use self::{
-    hoisted::{Reconcile, plan_reconcile},
-    linked::{LinkedReconcile, plan_linked_reconcile, stale_bins},
-};
 pub(crate) use self::{
-    reread::npm_rereads_the_same_tree,
+    hoisted::plan_reconcile_with_licenses,
+    reread::{BundleLicenses, reread_installed_tree},
     unchanged::{
         is_same_left_out, is_unchanged_left_out, keeps_package_without_its_bin,
         left_out_links_exist, unchanged_in_tree,
     },
+};
+pub use self::{
+    hoisted::{Reconcile, plan_reconcile},
+    linked::{LinkedReconcile, plan_linked_reconcile, stale_bins},
 };

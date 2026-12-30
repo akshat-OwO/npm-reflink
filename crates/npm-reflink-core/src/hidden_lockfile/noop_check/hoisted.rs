@@ -11,7 +11,7 @@ use crate::{
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
-    reconcile::npm_rereads_the_same_tree,
+    reconcile::reread_installed_tree,
 };
 
 pub(super) fn is_hoisted_tree_up_to_date(
@@ -302,11 +302,14 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
-    if (newer_workspace || listed_skips.npm_rereads_the_tree())
-        && !npm_rereads_the_same_tree(cwd, hidden_pkgs, plan)
-    {
-        return false;
-    }
+    let bundle_licenses = if newer_workspace || listed_skips.npm_rereads_the_tree() {
+        let Some(licenses) = reread_installed_tree(cwd, hidden_pkgs, plan) else {
+            return false;
+        };
+        licenses
+    } else {
+        BTreeMap::new()
+    };
     let Some(skip_entries) = listed_skips.after_install(plan, newer_workspace) else {
         return false;
     };
@@ -315,7 +318,9 @@ pub(super) fn is_hoisted_tree_up_to_date(
 
     *tree = NoopTree {
         entries: HiddenEntries::new(&hidden, plan, stale_entries),
-        installed_bundles_differ: plan.installed_bundles_differ(hidden_pkgs),
+        installed_bundles_differ: !bundle_licenses.is_empty()
+            || plan.installed_bundles_differ(hidden_pkgs),
+        bundle_licenses,
         skip_entries,
         counted_as_added,
         counted_as_changed,

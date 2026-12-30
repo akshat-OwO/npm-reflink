@@ -66,6 +66,24 @@ impl Plan {
             && self.bundled_nodes_except(replaced).next().is_some()
     }
 
+    pub(crate) fn use_reread_licenses(
+        &mut self,
+        licenses: &crate::reconcile::BundleLicenses,
+        replaced: Option<&BTreeSet<&str>>,
+    ) {
+        if licenses.is_empty() {
+            return;
+        }
+        self.recomputed.bundle_licenses = self
+            .bundled_nodes_except(replaced.unwrap_or(&NONE_REPLACED))
+            .filter_map(|node| {
+                licenses
+                    .get(&node.path)
+                    .map(|value| (node.path.clone(), value.clone()))
+            })
+            .collect();
+    }
+
     pub(crate) fn use_installed_bundles(
         &mut self,
         cwd: &Path,
@@ -119,6 +137,7 @@ impl Plan {
             let installed = RecomputedFields {
                 flags: flags.clone(),
                 installed_tarballs: tarballs.clone(),
+                bundle_licenses: self.recomputed.bundle_licenses.clone(),
                 ..RecomputedFields::default()
             };
             let save = self.noop_lockfile_save.take();
