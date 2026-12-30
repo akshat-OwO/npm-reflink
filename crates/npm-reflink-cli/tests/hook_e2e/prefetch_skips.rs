@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { attachPrefetchTarballs, createStoreProbe } = require(process.argv[1]);
+const { attachPrefetchTarballs, createStoreProbe, installPacoteExtract } = require(process.argv[1]);
 
 const sri = (name) => `sha512-${crypto.createHash('sha512').update(name).digest('base64')}`;
 const hexOf = (name) => crypto.createHash('sha512').update(name).digest('hex');
@@ -47,7 +47,7 @@ const emptyStore = path.join(scratch, 'empty-store');
 const store = path.join(scratch, 'store');
 storeEntry(store, 'packages', 'c@1.0.0');
 
-const queued = async (label, { strategy, hidden, storeRoot }) => {
+const queued = async (label, { strategy, hidden, storeRoot, hiddenOnly }) => {
   const root = path.join(scratch, label);
   write(path.join(root, 'package-lock.json'), { lockfileVersion: 3, packages: lockPackages });
   if (hidden) {
@@ -71,7 +71,15 @@ const queued = async (label, { strategy, hidden, storeRoot }) => {
     ctx: { inflight: new Map(), ensureClient: () => assert.fail(`${label}: worker contacted`) },
   };
   attachPrefetchTarballs(p);
-  await p.queueLockedTarballs({ packages: lockPackages, hidden: false });
+  if (hiddenOnly) {
+    await p.queueLockedTarballs({ packages: hidden, hidden: true });
+    for (const [name, direct] of [['direct', true], ['transitive', false]]) {
+      const { resolved, integrity } = locked(name);
+      p.considerTarball({ flags: 15, mani: { name, dist: { tarball: resolved, integrity } } }, direct);
+    }
+  } else {
+    await p.queueLockedTarballs({ packages: lockPackages, hidden: false });
+  }
   return { queued: p.queue.map((job) => job.name).sort(), stored: p.tally.stored };
 };
 
@@ -93,6 +101,43 @@ const countingFs = () => {
   ];
   for (const [label, input, names, stored] of lockedCases) {
     assert.deepEqual(await queued(label, input), { queued: names, stored }, label);
+  }
+
+  const bundle = { ...locked('a'), bundleDependencies: ['b'] };
+  const bundled = { 'node_modules/a': bundle };
+  const storedBundle = { 'node_modules/.store/a@1-k/node_modules/a': bundle };
+  for (const [strategy, hidden, names] of [
+    ['linked', bundled, ['direct']],
+    ['linked', storedBundle, ['direct', 'transitive']],
+    ['linked', hoistedHidden, ['direct', 'transitive']],
+    ['hoisted', bundled, ['direct', 'transitive']],
+  ]) {
+    const result = await queued('hidden-only', { strategy, hidden, hiddenOnly: true, storeRoot: emptyStore });
+    assert.deepEqual(result.queued, names, strategy);
+  }
+
+  for (const platform of [path.posix, path.win32]) {
+    const root = platform.resolve('project');
+    const link = platform.join('node_modules', '@scope', 'parent');
+    const children = new Map([[link, { isStoreLink: true }]]);
+    const pacote = {};
+    installPacoteExtract({
+      path: platform, pacote, stats: { bypass: 0 },
+      activeArborist: { idealTree: { path: root, children } },
+      originalExtract: (spec, dest) => dest,
+      getFetcher: () => { throw new Error('hook selected'); },
+    });
+    const extract = (dest, installStrategy = 'linked') =>
+      pacote.extract('child', dest, { installStrategy, integrity: sri('child') });
+    const child = platform.join(root, link, 'node_modules', 'child');
+    assert.equal(extract(child), child);
+    assert.throws(() => extract(child, 'hoisted'), /hook selected/);
+    for (const loc of [link, link + '-other', 'node_modules/.store/key']) {
+      const dest = loc === link ? platform.join(root, loc) : platform.join(root, loc, 'node_modules/child');
+      assert.throws(() => extract(dest), /hook selected/);
+    }
+    children.clear();
+    assert.throws(() => extract(child), /hook selected/);
   }
 
   const probeAt = (root, label, expect) => {

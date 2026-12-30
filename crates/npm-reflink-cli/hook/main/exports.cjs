@@ -40,6 +40,7 @@ for (const name of [
   'linkedStoreIntegrities',
   'createStoreProbe',
   'attachPrefetchTarballs',
+  'installPacoteExtract',
   'planExtractHookBuild',
   'patchIsolatedReifierSource',
   'GETKEY_TEXTS',
