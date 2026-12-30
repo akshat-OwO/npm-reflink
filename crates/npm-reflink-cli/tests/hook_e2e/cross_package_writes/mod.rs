@@ -755,3 +755,45 @@ fn uninstall_isolates_shared_files_before_workspace_scripts() {
     assert_eq!(fs::read_to_string(installed).unwrap(), "original\nedited\n");
     assert_eq!(fs::read_to_string(shared).unwrap(), "original\n");
 }
+
+#[test]
+fn link_script_isolation_follows_bundle_replacements() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { attachOwnFiles } = require(process.argv[1]);
+const link = (name) => ({
+  isLink: true,
+  target: { path: path.resolve(name), package: { scripts: { prepare: 'build' } } },
+});
+const old = link('old');
+const inventory = new Map([['dependency', old]]);
+const arb = { options: {}, diff: {}, idealTree: { inventory } };
+const x = { path, npmVersion: '10.9.11', activeArborist: arb };
+attachOwnFiles(x);
+const prepares = (name) => x.isScriptOfLink({ event: 'prepare', path: name }, true);
+assert.equal(x.runsLinkScripts(true), true);
+assert.equal(prepares('old'), true);
+
+old.target = null;
+assert.equal(prepares('old'), false);
+assert.equal(x.runsLinkScripts(false), false);
+inventory.delete('dependency');
+arb.diff = {};
+assert.equal(x.runsLinkScripts(true), false);
+assert.equal(prepares('old'), false);
+
+inventory.set('dependency', link('new'));
+arb.diff = {};
+assert.equal(x.runsLinkScripts(true), true);
+assert.equal(prepares('new'), true);
+assert.equal(prepares('old'), false);
+"#;
+    let out = Command::new("node")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .expect("run node");
+    assert!(out.status.success(), "{}", stderr_str(&out));
+}
