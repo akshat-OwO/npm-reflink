@@ -379,6 +379,8 @@ impl Plan {
             manifests,
             workspace_paths: &workspace_paths,
             legacy_peer_deps,
+            key_orders: (!self.recomputed.key_orders.is_empty())
+                .then_some(&self.recomputed.key_orders),
         };
         let names_in_order = |loc, entry| edge_names.of(loc, entry);
         let mut graph = FlagGraph::new(&packages, &edges, &workspace_paths, &names_in_order);
@@ -395,8 +397,13 @@ impl Plan {
         {
             return (installed, BTreeMap::new());
         }
-        let walked =
-            self.walked_from_skipped_bundlers(&installed, current.clone(), &edge_names, walk);
+        let walked = self.walked_from_skipped_bundlers(
+            &installed,
+            current.clone(),
+            &lockfile.package_order,
+            &edge_names,
+            walk,
+        );
         (installed, walked)
     }
 
@@ -404,6 +411,7 @@ impl Plan {
         &self,
         installed: &BTreeMap<String, DepFlags>,
         mut packages: Packages<'_>,
+        package_order: &[Cow<'_, str>],
         edge_names: &EdgeNames<'_>,
         walk: FlagWalk,
     ) -> BTreeMap<String, DepFlags> {
@@ -426,7 +434,15 @@ impl Plan {
         let before = graph.recorded(walk);
         let mut flags = before.clone();
         let skipped = &self.unpack_skips.skipped_after_unpacking;
-        graph.calc_skipped_bundlers(skipped.keys(), &mut flags, walk);
+        walk_skipped_bundlers(
+            &graph,
+            &packages,
+            skipped,
+            &self.recomputed.bundle_order,
+            package_order,
+            &mut flags,
+            walk,
+        );
         packages
             .keys()
             .filter(|loc| is_inside_node_modules(loc))

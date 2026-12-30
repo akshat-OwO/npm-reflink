@@ -204,6 +204,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         manifests,
         workspace_paths: &workspace_paths,
         legacy_peer_deps: effective.legacy_peer_deps,
+        key_orders,
     };
     let names_in_order = |loc, entry| edge_names.of(loc, entry);
     let built_flag_graph = std::cell::OnceCell::new();
@@ -405,13 +406,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         && (!skipped_bundles.is_empty() || context.bundles.has_bundlers(packages));
     let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles, resolved_by_npm));
     let forgets = forgets_in_tree(cmd, config, &skip_inputs, &inert, &omitted, bundled);
-    let mut recomputed = RecomputedFields::new(
-        recorded_packages,
-        recomputed_flags,
-        LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgets),
-        config,
-    )
-    .without(&optional_peers);
+    let loaded = LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgets)
+        .with_order(known, &lockfile.package_order, key_orders);
+    let mut recomputed = RecomputedFields::new(recorded_packages, recomputed_flags, loaded, config)
+        .without(&optional_peers);
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }

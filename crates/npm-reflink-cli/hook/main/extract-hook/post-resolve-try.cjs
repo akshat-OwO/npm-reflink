@@ -156,7 +156,23 @@ async function tryPostResolve(x, r, arb, options) {
         tree.meta.data = unsaved;
       }
     }
-    const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
+    const hasBundlers =
+      bundlers.unloaded.length > 0 || bundlers.loaded.length > 0 || bundlers.fromBundles.length > 0;
+    const [major, minor, patch] = String(npmVersion || '')
+      .split('.')
+      .map((part) => Number.parseInt(part, 10));
+    const depthWalk =
+      Number.isFinite(major) &&
+      (major < 11 || (major === 11 && (minor < 6 || (minor === 6 && patch < 3))));
+    const facts = postResolveTreeFacts(tree, {
+      linked,
+      includeDepOrder: !linked && hasBundlers && depthWalk,
+      actualTree: arb.actualTree,
+      installed: fresh ? null : installed,
+      arboristLib,
+      options: opts,
+      path,
+    });
     if (unsaved) {
       facts.unsavedRoot = { name: unsaved.name, version: unsaved.version };
     }
@@ -300,33 +316,34 @@ async function tryPostResolve(x, r, arb, options) {
     );
   const calcDepFlags = (...args) =>
     require(path.join(arboristLib, 'calc-dep-flags.js'))(...args);
-  const readBundles = (loaded) =>
-    postResolveReadBundles({
-      bundlers: loaded,
-      nodes: tree.inventory.values(),
-      result,
-      installed,
-      isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
-      calcDepFlags,
-    });
+  const isOnDisk = (node) => fs.existsSync(path.join(node.path, 'package.json'));
   const placed = postResolvePlaced(result);
   const isPlaced = (bundler) => placed.has(postResolveLocation(bundler));
-  const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
+  const orderIndex = Array.isArray(facts.bundleOrder)
+    ? new Map(facts.bundleOrder.map((location, index) => [location, index]))
+    : null;
+  const keptRead = postResolveReadBundles({
+    bundlers: bundlers.loaded.filter((bundler) => !isPlaced(bundler)),
+    result,
+    installed,
+  });
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
-  const skippedLoaded = await postResolveLoadSkippedBundles({
+  const bundlesApplied = await postResolveApplyBundles({
     fs,
     arb,
     tree,
+    bundlers,
     skipped: skippedBundlers,
+    result,
+    orderIndex,
+    isOnDisk,
     calcDepFlags,
   });
-  const placedRead = readBundles(bundlers.loaded.filter(isPlaced));
-  let bundlesLoaded = 0;
-  if (bundlers.unloaded.length > 0) {
-    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
-  }
   const shadowsChanged = postResolveDropShadowed(bundlers, skippedBundlers, result);
-  if (AuditReport && (bundlers.unloaded.length > 0 || skippedLoaded || shadowsChanged)) {
+  if (
+    AuditReport &&
+    (bundlers.unloaded.length > 0 || bundlesApplied.skippedChanged || shadowsChanged)
+  ) {
     audit = AuditReport.load(tree, { ...arb.options });
   }
   const treeChanged =
@@ -334,11 +351,10 @@ async function tryPostResolve(x, r, arb, options) {
     gypMarked ||
     bundlesPruned ||
     manifestsReplaced ||
-    skippedLoaded ||
     shadowsChanged ||
     keptRead ||
-    placedRead ||
-    bundlesLoaded > 0;
+    bundlesApplied.changed ||
+    bundlesApplied.unloadedCount > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]

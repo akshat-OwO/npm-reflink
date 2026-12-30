@@ -1,3 +1,102 @@
+function postResolveBundledNodes(bundler) {
+  const nodes = [];
+  const pending = [bundler];
+  while (pending.length > 0) {
+    for (const child of pending.pop().children.values()) {
+      if (child.inBundle) {
+        nodes.push(child);
+        pending.push(child);
+      }
+    }
+  }
+  return nodes;
+}
+
+function installedChildrenByParent(installed) {
+  const byParent = new Map();
+  if (!isPlainJsonObject(installed)) {
+    return byParent;
+  }
+  const push = (map, key, loc) => {
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(loc);
+  };
+  const wsChildren = new Map();
+  for (const raw of Object.keys(installed)) {
+    const loc = raw.replace(/\\/g, '/');
+    if (!loc) {
+      continue;
+    }
+    const sep = loc.lastIndexOf('/node_modules/');
+    if (sep !== -1) {
+      const parent = loc.slice(0, sep);
+      if (parent.startsWith('node_modules/') || parent.includes('/node_modules/')) {
+        push(byParent, parent, loc);
+      } else {
+        push(wsChildren, parent, loc);
+      }
+    } else if (loc.startsWith('node_modules/')) {
+      push(byParent, '', loc);
+    }
+  }
+  for (const list of wsChildren.values()) {
+    for (const loc of list) {
+      push(byParent, '', loc);
+    }
+  }
+  return byParent;
+}
+
+function postResolveBundleOrder(tree, actual, installed = null) {
+  const allKids = (node) => {
+    const kids = new Map();
+    if (!node) {
+      return kids;
+    }
+    const target = node.isRoot && node.isLink ? node.target : node;
+    for (const n of [target, ...(target.fsChildren || [])]) {
+      if (!n || !n.children) {
+        continue;
+      }
+      for (const kid of n.children.values()) {
+        kids.set(postResolveLocation(kid), kid);
+      }
+    }
+    return kids;
+  };
+  const installedByParent = actual ? null : installedChildrenByParent(installed);
+  const order = [];
+  const stack = [[actual || null, tree]];
+  while (stack.length > 0) {
+    const [act, ideal] = stack.pop();
+    if (ideal && !ideal.isProjectRoot) {
+      const bundled = ideal.package && ideal.package.bundleDependencies;
+      if (bundled && bundled.length) {
+        order.push(postResolveLocation(ideal));
+      }
+    }
+    const actualKids = act ? allKids(act) : null;
+    const idealKids = allKids(ideal);
+    const actualKeys = actualKids
+      ? actualKids.keys()
+      : installedByParent
+        ? installedByParent.get(ideal ? postResolveLocation(ideal) : '') || []
+        : [];
+    const paths = new Set([...actualKeys, ...idealKids.keys()]);
+    for (const loc of paths) {
+      const nextIdeal = idealKids.get(loc);
+      if (nextIdeal) {
+        stack.push([actualKids ? actualKids.get(loc) || null : null, nextIdeal]);
+      }
+    }
+  }
+  return order;
+}
+
 function postResolveIsNew(node) {
   return Boolean(node.package && node.package._from);
 }

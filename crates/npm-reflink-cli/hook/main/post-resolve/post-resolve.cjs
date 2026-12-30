@@ -132,56 +132,24 @@ function postResolveRecorded(node) {
   return JSON.stringify([node.resolved || null, node.integrity || null, postResolveFlagBits(node)]);
 }
 
-function postResolveReadBundles({ bundlers, nodes, result, installed, isOnDisk, calcDepFlags }) {
-  const placed = postResolvePlaced(result);
-  const walksAgain = bundlers.some((bundler) => placed.has(postResolveLocation(bundler)));
-  const reachable = walksAgain ? [...nodes] : [];
-  const flagsBefore = reachable.map(postResolveFlagBits);
+function postResolveReadBundles({ bundlers, result, installed }) {
   const computed = (result && result.bundleFlags) || {};
   let changed = false;
   for (const bundler of bundlers) {
     const children = postResolveBundledNodes(bundler);
     const before = children.map(postResolveRecorded);
-    if (placed.has(postResolveLocation(bundler))) {
-      const unpacked = children.filter(
-        (node) => !placed.has(postResolveLocation(node)) && isOnDisk(node),
-      );
-      for (const node of unpacked) {
-        node.resolved = null;
-        node.integrity = null;
-        for (const flag of POST_RESOLVE_FLAGS) {
-          node[flag] = true;
-        }
+    for (const node of children) {
+      const entry = installed[postResolveLocation(node)];
+      if (!entry) {
+        continue;
       }
-      calcDepFlags(bundler, false);
-    } else {
-      for (const node of children) {
-        const entry = installed[postResolveLocation(node)];
-        if (!entry) {
-          continue;
-        }
-        node.resolved = entry.resolved || null;
-        node.integrity = entry.integrity || null;
-        postResolveSetFlags(node, computed[postResolveLocation(node)] || entry);
-      }
+      node.resolved = entry.resolved || null;
+      node.integrity = entry.integrity || null;
+      postResolveSetFlags(node, computed[postResolveLocation(node)] || entry);
     }
     changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);
   }
-  return changed || reachable.some((node, i) => postResolveFlagBits(node) !== flagsBefore[i]);
-}
-
-function postResolveBundledNodes(bundler) {
-  const nodes = [];
-  const pending = [bundler];
-  while (pending.length > 0) {
-    for (const child of pending.pop().children.values()) {
-      if (child.inBundle) {
-        nodes.push(child);
-        pending.push(child);
-      }
-    }
-  }
-  return nodes;
+  return changed;
 }
 
 function postResolveLocation(node) {
@@ -209,21 +177,6 @@ function postResolveMarkGyp(result, tree) {
   return changed;
 }
 
-async function postResolveLoadBundles(arb, tree, bundlers, result) {
-  const placed = postResolvePlaced(result);
-  let loaded = 0;
-  for (const node of bundlers) {
-    if (node.root !== tree || !placed.has(postResolveLocation(node))) {
-      continue;
-    }
-    const source = result.bundleSources?.[postResolveLocation(node)];
-    const dir = source && realStoreEntry(require('node:fs'), { storeEntry: source });
-    await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
-    loaded += 1;
-  }
-  return loaded;
-}
-
 function postResolveLinkBins(tree) {
   const bins = {};
   for (const node of tree.inventory.values()) {
@@ -239,7 +192,10 @@ function postResolveLinkBins(tree) {
   return bins;
 }
 
-function postResolveTreeFacts(tree, { linked = false, ...context }) {
+function postResolveTreeFacts(
+  tree,
+  { linked = false, includeDepOrder = false, actualTree = null, installed = null, ...context },
+) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
     : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
@@ -247,11 +203,14 @@ function postResolveTreeFacts(tree, { linked = false, ...context }) {
   if (Object.keys(extraneous).length > 0) {
     skips.extraneous = extraneous;
   }
-  if (!linked) {
-    const linkBins = postResolveLinkBins(tree);
-    return Object.keys(linkBins).length > 0 ? { ...skips, linkBins } : skips;
+  const linkBins = !linked ? postResolveLinkBins(tree) : {};
+  const facts = linked ? { manifestIntegrity: {}, ...skips } : { ...skips };
+  if (Object.keys(linkBins).length > 0) {
+    facts.linkBins = linkBins;
   }
-  const manifestIntegrity = {};
+  if (!linked && !includeDepOrder) {
+    return facts;
+  }
   const depOrder = {};
   const flaggedInstallScript = [];
   const compareKeys = lockfileKeyCompare(tree);
@@ -260,25 +219,25 @@ function postResolveTreeFacts(tree, { linked = false, ...context }) {
       continue;
     }
     const location = node.location.replace(/\\/g, '/');
-    const integrity = !node.isLink && node.package && node.package._integrity;
-    if (typeof integrity === 'string' && integrity) {
-      manifestIntegrity[location] = integrity;
-    }
     const order = !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
     if (order) {
       depOrder[location] = order;
     }
-    if (!node.isLink && !node.isWorkspace && node.package && node.package.hasInstallScript) {
+    if (!linked || node.isLink) {
+      continue;
+    }
+    const pkg = node.package;
+    if (pkg && typeof pkg._integrity === 'string' && pkg._integrity) {
+      facts.manifestIntegrity[location] = pkg._integrity;
+    }
+    if (!node.isWorkspace && pkg && pkg.hasInstallScript) {
       flaggedInstallScript.push(location);
     }
   }
-  const facts = { manifestIntegrity, ...skips };
-  if (Object.keys(depOrder).length > 0) {
-    facts.depOrder = depOrder;
-  }
-  if (flaggedInstallScript.length > 0) {
-    facts.flaggedInstallScript = flaggedInstallScript;
-  }
+  if (Object.keys(depOrder).length > 0) facts.depOrder = depOrder;
+  const bundleOrder = includeDepOrder ? postResolveBundleOrder(tree, actualTree, installed) : [];
+  if (bundleOrder.length > 0) facts.bundleOrder = bundleOrder;
+  if (flaggedInstallScript.length > 0) facts.flaggedInstallScript = flaggedInstallScript;
   return facts;
 }
 

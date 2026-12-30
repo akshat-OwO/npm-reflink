@@ -5,7 +5,9 @@ fn reading_a_bundle_reports_a_change_only_when_npm_writes_one() {
     const SCRIPT: &str = r#"
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { postResolveDiff, postResolveReadBundles } = require(process.argv[1]);
+const { postResolveApplyBundles, postResolveDiff, postResolveReadBundles } = require(
+  process.argv[1],
+);
 const arborist = path.dirname(
   require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] }),
 );
@@ -22,8 +24,11 @@ for (let bits = 0; bits < 2 ** FLAGS.length; bits++) {
   const flags = Object.fromEntries(FLAGS.map((flag, i) => [flag, Boolean(bits & (1 << i))]));
   states.push(flags, { ...flags, ...tarball });
 }
-const outside = { children: new Map(), edgesOut: new Map() };
-const read = (before, { installed = {}, placed = [], skipped, isOnDisk = true, bundleFlags, calcDepFlags }) => {
+const outside = { location: 'node_modules/outside', children: new Map(), edgesOut: new Map() };
+const read = async (
+  before,
+  { installed = {}, placed = [], skipped, isOnDisk = true, bundleFlags, calcDepFlags },
+) => {
   const inner = {
     ...{ resolved: null, integrity: null, ...before },
     location: LOCATION,
@@ -38,20 +43,40 @@ const read = (before, { installed = {}, placed = [], skipped, isOnDisk = true, b
   };
   const bundler = {
     location: 'node_modules/bundler',
+    depth: 1,
     children: new Map([['inner', inner]]),
     edgesOut: new Map(),
   };
+  const tree = {
+    inventory: new Map([
+      [bundler.location, bundler],
+      [inner.location, inner],
+      [outside.location, outside],
+    ]),
+  };
+  bundler.root = tree;
+  inner.root = tree;
   const written = () => JSON.stringify(Shrinkwrap.metaFromNode(inner, '/p'));
   const was = written();
   const result = { diff: { added: placed, changed: [] }, skipped, bundleFlags };
-  const reported = postResolveReadBundles({
-    bundlers: [bundler],
-    nodes: [bundler, inner, outside],
-    result,
-    installed,
-    isOnDisk: () => isOnDisk,
-    calcDepFlags,
-  });
+  const reported = placed.length > 0
+    ? (
+        await postResolveApplyBundles({
+          fs: require('node:fs'),
+          arb: { options: {} },
+          tree,
+          bundlers: { loaded: [bundler], unloaded: [] },
+          skipped: {},
+          result,
+          isOnDisk: () => isOnDisk,
+          calcDepFlags,
+        })
+      ).changed
+    : postResolveReadBundles({
+        bundlers: [bundler],
+        result,
+        installed,
+      });
   if (skipped) {
     const inventory = new Map([[bundler.location, bundler]]);
     const { children } = postResolveDiff(result, { inventory });
@@ -60,51 +85,53 @@ const read = (before, { installed = {}, placed = [], skipped, isOnDisk = true, b
   return { reported, differs: written() !== was, inner };
 };
 
-let kept = 0;
-for (const before of states) {
-  for (const after of states) {
-    const what = `${JSON.stringify(before)} -> ${JSON.stringify(after)}`;
-    const installed = { [LOCATION]: after };
-    const unchanged = read(before, { installed });
-    assert.equal(unchanged.reported, unchanged.differs, `installed ${what}`);
-    kept += unchanged.reported ? 0 : 1;
-    const { resolved, integrity, ...flags } = after;
-    const computed = read(before, { installed, bundleFlags: { [LOCATION]: flags } });
-    assert.equal(computed.reported, computed.differs, `computed ${what}`);
-    const placed = read(before, {
-      placed: ['node_modules/bundler'],
-      calcDepFlags: (bundler) => Object.assign(bundler.children.get('inner'), flags),
-    });
-    assert.equal(placed.reported, placed.differs, `placed ${what}`);
+(async () => {
+  let kept = 0;
+  for (const before of states) {
+    for (const after of states) {
+      const what = `${JSON.stringify(before)} -> ${JSON.stringify(after)}`;
+      const installed = { [LOCATION]: after };
+      const unchanged = await read(before, { installed });
+      assert.equal(unchanged.reported, unchanged.differs, `installed ${what}`);
+      kept += unchanged.reported ? 0 : 1;
+      const { resolved, integrity, ...flags } = after;
+      const computed = await read(before, { installed, bundleFlags: { [LOCATION]: flags } });
+      assert.equal(computed.reported, computed.differs, `computed ${what}`);
+      const placed = await read(before, {
+        placed: ['node_modules/bundler'],
+        calcDepFlags: (bundler) => Object.assign(bundler.children.get('inner'), flags),
+      });
+      assert.equal(placed.reported, placed.differs, `placed ${what}`);
+    }
   }
-}
-assert.ok(kept > states.length, 'states that differ only in what npm leaves out');
+  assert.ok(kept > states.length, 'states that differ only in what npm leaves out');
 
-const skipped = { dev: true, optional: true };
-const { reported, inner } = read(skipped, { installed: { [LOCATION]: skipped } });
-assert.deepEqual([reported, inner.devOptional], [false, true]);
+  const skipped = { dev: true, optional: true };
+  const { reported, inner } = await read(skipped, { installed: { [LOCATION]: skipped } });
+  assert.deepEqual([reported, inner.devOptional], [false, true]);
 
-const marksPeer = read({}, {
-  placed: ['node_modules/bundler'],
-  isOnDisk: false,
-  calcDepFlags: () => { outside.peer = true; },
-});
-assert.equal(marksPeer.reported, true, 'npm marks a package that only the bundle needs as a peer');
+  const marksPeer = await read({}, {
+    placed: ['node_modules/bundler'],
+    isOnDisk: false,
+    calcDepFlags: () => { outside.peer = true; },
+  });
+  assert.equal(marksPeer.reported, true, 'npm marks a package that only the bundle needs as a peer');
 
-const [bundler, { resolved }] = ['node_modules/bundler', tarball];
-const locked = { ...tarball, optional: true, devOptional: true };
-for (const [what, options, expected] of [
-  ['counted but skipped bundler', { placed: [bundler], skipped: [bundler] }, [false, resolved, true]],
-  ['skipped for this platform', { placed: [bundler], isOnDisk: false }, [false, resolved, true]],
-  ['downloaded on its own', { placed: [bundler, LOCATION] }, [false, resolved, true]],
-  ['in the tarball', { placed: [bundler] }, [true, null, false]],
-]) {
-  const calcDepFlags = () => {};
-  const { reported, inner } = read(locked, { ...options, calcDepFlags });
-  const kept = [inner.resolved, !inner.extraneous];
-  assert.deepEqual([reported, ...kept], expected, what);
-  assert.equal(inner.integrity, inner.resolved && tarball.integrity, what);
-}
+  const [bundler, { resolved }] = ['node_modules/bundler', tarball];
+  const locked = { ...tarball, optional: true, devOptional: true };
+  for (const [what, options, expected] of [
+    ['counted but skipped bundler', { placed: [bundler], skipped: [bundler] }, [false, resolved, true]],
+    ['skipped for this platform', { placed: [bundler], isOnDisk: false }, [false, resolved, true]],
+    ['downloaded on its own', { placed: [bundler, LOCATION] }, [false, resolved, true]],
+    ['in the tarball', { placed: [bundler] }, [true, null, false]],
+  ]) {
+    const calcDepFlags = () => {};
+    const { reported, inner } = await read(locked, { ...options, calcDepFlags });
+    const kept = [inner.resolved, !inner.extraneous];
+    assert.deepEqual([reported, ...kept], expected, what);
+    assert.equal(inner.integrity, inner.resolved && tarball.integrity, what);
+  }
+})().catch((err) => { console.error(err); process.exitCode = 1; });
 "#;
 
     run_with_npm_dir(SCRIPT);
@@ -191,6 +218,33 @@ delete root.inert;
   const bundles = { loaded: [ideal.bundler], unloaded: [] };
   assert.equal(postResolveKeepInstalledBundles(bundles, { tree: root, installed }), true);
   assert.deepEqual(unsupported(), [at('extra')]);
+
+  ideal.bundler.package.dependencies = { z: '1.0.0', a: '1.0.0' };
+  const second = new Node({
+    parent: root, name: 'a-b',
+    pkg: { name: 'a-b', version: '1.0.0', bundleDependencies: ['x'] },
+  });
+  const first = new Node({
+    parent: root, name: 'a_b',
+    pkg: { name: 'a_b', version: '1.0.0', bundleDependencies: ['x'] },
+  });
+  assert.equal(postResolveTreeFacts(root, context).depOrder, undefined);
+  assert.equal(postResolveTreeFacts(root, context).bundleOrder, undefined);
+  const withOrder = postResolveTreeFacts(root, { ...context, includeDepOrder: true });
+  assert.deepEqual(
+    withOrder.depOrder,
+    { [ideal.bundler.location]: { dependencies: ['z', 'a'] } },
+  );
+  assert.deepEqual(
+    withOrder.bundleOrder,
+    [first.location, second.location, ideal.bundler.location],
+  );
+  const prevRoot = new Node({ path: root.path, pkg: { name: 'root', version: '1.0.0' } });
+  new Node({ parent: prevRoot, name: 'a_b', pkg: { name: 'a_b', version: '1.0.0' } });
+  assert.deepEqual(
+    postResolveTreeFacts(root, { ...context, includeDepOrder: true, actualTree: prevRoot }).bundleOrder,
+    [second.location, ideal.bundler.location, first.location],
+  );
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 "#;
 
@@ -298,6 +352,233 @@ for (const [what, downloads, options, expected] of [
 ]) {
   assert.deepEqual(postResolveAwaitedFirst(downloads, options), expected, what);
 }
+"#;
+
+    run_with_npm_dir(SCRIPT);
+}
+
+#[test]
+fn post_resolve_bundle_order_uses_installed_state_and_schedules_across_categories() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { postResolveApplyBundles, tryPostResolve } = require(process.argv[1]);
+const arborist = path.dirname(require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] }));
+const arboristLib = path.join(arborist, 'lib');
+const Node = require(path.join(arboristLib, 'node.js'));
+const Shrinkwrap = require(path.join(arboristLib, 'shrinkwrap.js'));
+
+function makeSpawn(reply, captured) {
+  return () => {
+    const child = new EventEmitter();
+    const chunks = [];
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stdin.on('data', (chunk) => chunks.push(String(chunk)));
+    child.stdin.on('end', () => {
+      const raw = chunks.join('');
+      const sep = raw.indexOf('\0');
+      captured.push(JSON.parse(raw.slice(sep + 1)));
+      child.stdout.end(`${JSON.stringify(reply)}\n`);
+      child.emit('close', 0, null);
+    });
+    child.kill = () => {};
+    return child;
+  };
+}
+
+async function makeProjectTree(dir) {
+  const root = new Node({
+    path: dir,
+    pkg: { name: 'proj', version: '1.0.0', dependencies: { alpha: '1.0.0', zeta: '2.0.0', target: '1.0.0' } },
+  });
+  const meta = await Shrinkwrap.load({ path: dir });
+  meta.filename = path.join(dir, 'package-lock.json');
+  meta.save = async () => {};
+  root.meta = meta;
+  const alpha = new Node({
+    parent: root, name: 'alpha', integrity: 'sha512-AAAA',
+    pkg: { name: 'alpha', version: '1.0.0', bundleDependencies: ['inner'], dependencies: { inner: '1.0.0' } },
+  });
+  new Node({
+    parent: alpha, name: 'inner', inBundle: true,
+    pkg: { name: 'inner', version: '1.0.0', peerDependencies: { target: '1.0.0' }, peerDependenciesMeta: { target: { optional: true } } },
+  });
+  const zeta = new Node({
+    parent: root, name: 'zeta', integrity: 'sha512-ZZZZ',
+    pkg: { name: 'zeta', version: '2.0.0', bundleDependencies: ['inner'], dependencies: { inner: '1.0.0' } },
+  });
+  new Node({ parent: root, name: 'target', pkg: { name: 'target', version: '1.0.0' } });
+  return { root, alpha, zeta };
+}
+
+(async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'post-resolve-order-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'node_modules', '.package-lock.json'),
+      JSON.stringify({
+        name: 'proj', lockfileVersion: 3,
+        packages: {
+          'node_modules/zeta': { version: '1.0.0', integrity: 'sha512-OLD' },
+        },
+      }),
+    );
+
+    const runTry = async (command) => {
+      process.env.npm_command = command;
+      const { root } = await makeProjectTree(dir);
+      const captured = [];
+      const loaded = [];
+      class FakeArborist {
+        constructor(opts) { this.options = opts; }
+        async loadActual({ root: node }) { loaded.push(node.location); }
+      }
+      const arb = Object.assign(new FakeArborist({ audit: false, binLinks: false, save: false }), {
+        path: dir,
+        actualTree: null,
+        buildIdealTree: async () => root,
+      });
+      const reply = {
+        status: 'done',
+        diff: { added: ['node_modules/alpha'], changed: ['node_modules/zeta'], uncounted: [], removed: [] },
+      };
+      const x = {
+        fs, path, npmDir: process.argv[2], npmVersion: '11.6.1', arboristLib,
+        resolveDownloading: new Set(), resolveLookups: new Map(), resolveInflight: new Map(),
+        resolvePrefetched: new Set(), postResolve: { args: [] }, bin: 'stub',
+        spawn: makeSpawn(reply, captured),
+      };
+      const res = await tryPostResolve(x, { readReifySource: () => '' }, arb, { save: false });
+      assert.equal(res, root);
+      return { facts: captured[0], loaded };
+    };
+
+    const updated = await runTry('install');
+    assert.deepEqual(updated.facts.bundleOrder, ['node_modules/alpha', 'node_modules/zeta']);
+    assert.deepEqual(updated.loaded, ['node_modules/zeta']);
+
+    const freshCi = await runTry('ci');
+    assert.deepEqual(freshCi.facts.bundleOrder, ['node_modules/zeta', 'node_modules/alpha']);
+
+    const { root, alpha, zeta } = await makeProjectTree(dir);
+    const deepHost = new Node({ parent: root, name: 'holder', pkg: { name: 'holder', version: '1.0.0' } });
+    const shrunk = new Node({
+      parent: deepHost, name: 'shrunk', hasShrinkwrap: true,
+      pkg: { name: 'shrunk', version: '1.0.0', _hasShrinkwrap: true },
+    });
+    shrunk.hasShrinkwrap = true;
+    const skippedBundle = new Node({
+      parent: deepHost, name: 'deep',
+      pkg: { name: 'deep', version: '1.0.0', bundleDependencies: ['leaf'] },
+    });
+    const storeDir = path.join(dir, 'store-shrunk');
+    fs.mkdirSync(storeDir, { recursive: true });
+    const steps = [];
+    class SpyArborist {
+      constructor(opts) { this.options = opts; }
+      async loadVirtual({ root: node }) { steps.push(`shrinkwrap:${node.location}`); }
+      async loadActual({ root: node }) { steps.push(`unloaded:${node.location}`); }
+    }
+    const orderIndex = new Map([
+      [zeta.location, 0],
+      [alpha.location, 1],
+      [skippedBundle.location, 2],
+      [shrunk.location, 3],
+    ]);
+    await postResolveApplyBundles({
+      fs,
+      arb: { constructor: SpyArborist, options: {} },
+      tree: root,
+      bundlers: { loaded: [alpha], unloaded: [zeta] },
+      skipped: {
+        [shrunk.location]: { unpacks: true, storeEntry: storeDir },
+        [skippedBundle.location]: { unpacks: false },
+      },
+      result: { diff: { added: [alpha.location, zeta.location], changed: [], uncounted: [], removed: [] } },
+      orderIndex,
+      isOnDisk: () => false,
+      calcDepFlags: (node) => { steps.push(`calc:${node.location}`); },
+    });
+    assert.deepEqual(steps, [
+      `shrinkwrap:${shrunk.location}`,
+      `unloaded:${zeta.location}`,
+      `calc:${alpha.location}`,
+      `calc:${skippedBundle.location}`,
+    ]);
+    const idleTree = {
+      inventory: {
+        get() { return null; },
+        values() { throw new Error('should not scan inventory when there is no bundle work'); },
+      },
+    };
+    assert.deepEqual(
+      await postResolveApplyBundles({
+        fs,
+        arb: { constructor: SpyArborist, options: {} },
+        tree: idleTree,
+        bundlers: { loaded: [], unloaded: [] },
+        skipped: {},
+        result: { diff: { added: [], changed: [], uncounted: [], removed: [] } },
+        orderIndex: null,
+        isOnDisk: () => false,
+        calcDepFlags: () => {},
+      }),
+      { changed: false, skippedChanged: false, unloadedCount: 0 },
+    );
+
+    const shadowRoot = new Node({
+      path: dir,
+      pkg: { name: 'proj', version: '1.0.0', dependencies: { asks: '1.0.0', other: '1.0.0' }, optionalDependencies: { host: '1.0.0', deep: '1.0.0' } },
+    });
+    new Node({
+      parent: shadowRoot, name: 'asks',
+      pkg: { name: 'asks', version: '1.0.0', peerDependencies: { target: '1.0.0' }, peerDependenciesMeta: { target: { optional: true } } },
+    });
+    const shadowTarget = new Node({ parent: shadowRoot, name: 'target', peer: true, pkg: { name: 'target', version: '1.0.0' } });
+    shadowTarget.peer = true;
+    const shadowOther = new Node({ parent: shadowRoot, name: 'other', pkg: { name: 'other', version: '1.0.0' } });
+    const shadowHost = new Node({
+      parent: shadowRoot, name: 'host', optional: true,
+      pkg: { name: 'host', version: '1.0.0', bundleDependencies: ['target'], dependencies: { target: '1.0.0', other: '1.0.0' } },
+    });
+    const shadowDeep = new Node({
+      parent: shadowRoot, name: 'deep', optional: true,
+      pkg: { name: 'deep', version: '1.0.0', bundleDependencies: ['inner'], dependencies: { host: '1.0.0' } },
+    });
+    const seenEdges = [];
+    await postResolveApplyBundles({
+      fs,
+      arb: { constructor: SpyArborist, options: {} },
+      tree: shadowRoot,
+      bundlers: { loaded: [], unloaded: [] },
+      skipped: {
+        [shadowHost.location]: { unpacks: true },
+        [shadowDeep.location]: { unpacks: false },
+      },
+      result: { diff: { added: [], changed: [], uncounted: [], removed: [] } },
+      orderIndex: new Map([[shadowHost.location, 0], [shadowDeep.location, 1]]),
+      isOnDisk: () => false,
+      calcDepFlags: (node) => {
+        seenEdges.push([node.location, [...shadowHost.edgesOut.keys()].sort()]);
+        assert.equal(shadowHost.edgesOut.get('other').to, shadowOther);
+        assert.equal(shadowHost.edgesOut.has('target'), false);
+      },
+    });
+    assert.deepEqual(seenEdges, [
+      [shadowHost.location, ['other']],
+      [shadowDeep.location, ['other']],
+    ]);
+    assert.equal(shadowHost.edgesOut.get('target').to, shadowTarget);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+})().catch((err) => { console.error(err); process.exitCode = 1; });
 "#;
 
     run_with_npm_dir(SCRIPT);

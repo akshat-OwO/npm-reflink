@@ -56,6 +56,10 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         })
     }
 
+    pub(crate) fn remove_edges(&mut self, from: usize, hidden: &[String]) {
+        self.raw_edges.to_mut()[from].retain(|edge| !hidden.iter().any(|name| name == edge.name));
+    }
+
     fn first_present(&self, node: usize, is_absent: &[bool]) -> Option<usize> {
         let mut found = node;
         while is_absent[found] {

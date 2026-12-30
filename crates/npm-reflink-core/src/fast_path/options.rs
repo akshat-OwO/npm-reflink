@@ -45,6 +45,7 @@ pub struct ResolvedLockfile {
     pub skipped: Option<Arc<BTreeSet<String>>>,
     pub unsupported: Option<Arc<BTreeSet<String>>>,
     pub dep_order: Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>,
+    pub bundle_order: Arc<Vec<String>>,
     pub link_bins: Arc<BTreeMap<String, BTreeMap<String, String>>>,
     pub extraneous: Arc<ExtraneousFlags>,
 }
@@ -65,6 +66,8 @@ struct ResolvedTreeFacts<'a> {
     unsupported: Option<BTreeSet<String>>,
     #[serde(default)]
     dep_order: BTreeMap<String, crate::linked::ManifestKeyOrder>,
+    #[serde(default)]
+    bundle_order: Vec<String>,
     #[serde(default, borrow)]
     link_bins: BTreeMap<String, BinField<'a>>,
     #[serde(default)]
@@ -98,6 +101,7 @@ impl ResolvedLockfile {
             skipped: facts.skipped.map(Arc::new),
             unsupported: facts.unsupported.map(Arc::new),
             dep_order: Arc::new(facts.dep_order),
+            bundle_order: Arc::new(facts.bundle_order),
             link_bins: Arc::new(link_bins),
             extraneous: Arc::new(facts.extraneous),
         })
@@ -116,6 +120,11 @@ impl FastPathOptions {
                 .as_ref()
                 .filter(|r| !r.dep_order.is_empty())
                 .map(|r| Arc::clone(&r.dep_order)),
+            resolved_bundle_order: self
+                .resolved_lockfile
+                .as_ref()
+                .filter(|r| !r.bundle_order.is_empty())
+                .map(|r| Arc::clone(&r.bundle_order)),
             resolved_skips: self
                 .resolved_lockfile
                 .as_ref()

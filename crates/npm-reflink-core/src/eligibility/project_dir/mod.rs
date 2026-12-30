@@ -29,6 +29,7 @@ pub struct IntegrityDirs {
     pub fetch_misses: bool,
     pub resolved_lockfile: Option<Arc<str>>,
     pub resolved_key_orders: Option<Arc<BTreeMap<String, crate::linked::ManifestKeyOrder>>>,
+    pub resolved_bundle_order: Option<Arc<Vec<String>>>,
     pub resolved_skips: Option<Arc<BTreeSet<String>>>,
     pub resolved_unsupported: Option<Arc<BTreeSet<String>>>,
     pub resolved_link_bins: Option<Arc<BTreeMap<String, BTreeMap<String, String>>>>,
@@ -68,6 +69,7 @@ impl IntegrityDirs {
         KnownPackages {
             skips: skipped.or_else(|| unsupported.map(KnownSkips::Unsupported)),
             unpacked: None,
+            bundle_order: self.resolved_bundle_order.as_deref().map(Vec::as_slice),
             is_final_tree: self.resolved_by_npm(),
             unchecked_specs: self.confirmed_by_npm,
             left_open: LeftOpen::default(),
@@ -403,6 +405,7 @@ pub(crate) fn evaluate_lockfile_raw(
                 .map(KnownSkips::WhileUnpacking)
                 .or(dirs.known_by_npm().skips),
             unpacked: Some(unpacked),
+            bundle_order: dirs.resolved_bundle_order.as_deref().map(Vec::as_slice),
             is_final_tree,
             unchecked_specs: true,
             left_open: if resolved_here.is_some() {

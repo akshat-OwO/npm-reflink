@@ -59,6 +59,8 @@ for (const name of [
   'postResolveKeepInstalledBundles',
   'postResolveNormalizeBins',
   'postResolveReadBundles',
+  'postResolveApplyBundles',
+  'tryPostResolve',
   'postResolveRejectedInBundle',
   'postResolveAwaitedFirst',
   'postResolveFetchedBundled',
