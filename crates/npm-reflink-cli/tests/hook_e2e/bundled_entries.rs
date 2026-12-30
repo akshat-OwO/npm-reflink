@@ -5,7 +5,7 @@ fn reading_a_bundle_reports_a_change_only_when_npm_writes_one() {
     const SCRIPT: &str = r#"
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { postResolveReadBundles } = require(process.argv[1]);
+const { postResolveDiff, postResolveReadBundles } = require(process.argv[1]);
 const arborist = path.dirname(
   require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] }),
 );
@@ -23,7 +23,7 @@ for (let bits = 0; bits < 2 ** FLAGS.length; bits++) {
   states.push(flags, { ...flags, ...tarball });
 }
 const outside = { children: new Map(), edgesOut: new Map() };
-const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlags, calcDepFlags }) => {
+const read = (before, { installed = {}, placed = [], skipped, isOnDisk = true, bundleFlags, calcDepFlags }) => {
   const inner = {
     ...{ resolved: null, integrity: null, ...before },
     location: LOCATION,
@@ -43,14 +43,20 @@ const read = (before, { installed = {}, placed = [], isOnDisk = true, bundleFlag
   };
   const written = () => JSON.stringify(Shrinkwrap.metaFromNode(inner, '/p'));
   const was = written();
+  const result = { diff: { added: placed, changed: [] }, skipped, bundleFlags };
   const reported = postResolveReadBundles({
     bundlers: [bundler],
     nodes: [bundler, inner, outside],
-    result: { diff: { added: placed, changed: [] }, bundleFlags },
+    result,
     installed,
     isOnDisk: () => isOnDisk,
     calcDepFlags,
   });
+  if (skipped) {
+    const inventory = new Map([[bundler.location, bundler]]);
+    const { children } = postResolveDiff(result, { inventory });
+    assert.deepEqual(children.map(({ action, ideal }) => [action, ideal.location]), [['ADD', bundler.location]]);
+  }
   return { reported, differs: written() !== was, inner };
 };
 
@@ -88,6 +94,7 @@ assert.equal(marksPeer.reported, true, 'npm marks a package that only the bundle
 const [bundler, { resolved }] = ['node_modules/bundler', tarball];
 const locked = { ...tarball, optional: true, devOptional: true };
 for (const [what, options, expected] of [
+  ['counted but skipped bundler', { placed: [bundler], skipped: [bundler] }, [false, resolved, true]],
   ['skipped for this platform', { placed: [bundler], isOnDisk: false }, [false, resolved, true]],
   ['downloaded on its own', { placed: [bundler, LOCATION] }, [false, resolved, true]],
   ['in the tarball', { placed: [bundler] }, [true, null, false]],
