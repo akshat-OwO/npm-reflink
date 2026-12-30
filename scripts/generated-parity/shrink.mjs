@@ -69,12 +69,22 @@ export function classOf({ kind, text }) {
     return `${kind} ${field}`;
   }
   if (['stdout', 'stderr'].includes(kind)) {
+    const sign = /^([+-]) /.exec(text)?.[1];
+    if (sign) {
+      const body = text.slice(2);
+      if (/^npm (?:error|ERR!) (?:Usage:| {2}|Options:|aliases:|Run "npm help|See:|More info)/.test(body)) {
+        return `${kind} ${sign} npm usage`;
+      }
+      if (/^npm (?:error|ERR!) A complete log of this run can be found in:/.test(body)) {
+        return `${kind} ${sign} npm log`;
+      }
+    }
     const words = text
       .replace(/"[^"]*"|'[^']*'|\S*[@/]\S*/g, '...')
       .replace(/\d+/g, 'N')
       .replace(/\b(package|vulnerabilit)(?:s|y|ies)?\b/g, '$1')
       .replace(/\b(?:is|are)\b/, 'is');
-    return `${kind} ${words.split(' ').slice(0, 6).join(' ')}`.trim();
+    return `${kind} ${words.split(' ').slice(0, 6).join(' ')}`.trim().slice(0, 120);
   }
   if (kind === 'exit') return text;
   return `${kind} ${text.slice(0, 3).trim()}${text.includes(': mode ') ? ' mode' : ''}`;

@@ -43,6 +43,45 @@ struct FundingNode<'a> {
 }
 
 impl<'a> FundingTree<'a> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "funding calculation combines the lockfile graph, omission state, and skip rules"
+    )]
+    pub(super) fn evaluate(
+        packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+        workspace_paths: &'a BTreeSet<String>,
+        manifests: &'a ProjectManifests<'a>,
+        raw_edges: &'a [Vec<RawEdge<'a>>],
+        effective: &EffectiveConfig,
+        resolved_by_npm: bool,
+        inert: &BTreeSet<&str>,
+        omitted: &BTreeSet<String>,
+        omission: &Omission<'_>,
+        config: &NpmConfig,
+    ) -> (FundingCount, Option<FundingCount>) {
+        if !effective.fund || effective.loglevel == "silent" || resolved_by_npm {
+            return (FundingCount::default(), None);
+        }
+        let omit_counts = effective.install_strategy == InstallStrategy::Linked;
+        let tree = Self {
+            packages,
+            workspace_paths,
+            manifests,
+            raw_edges,
+            legacy_peer_deps: effective.legacy_peer_deps,
+        };
+        let base = tree.count(|location| {
+            inert.contains(location) || (!omit_counts && omitted.contains(location))
+        });
+        let with_listed_skips = (config.marks_skipped_packages() && !inert.is_empty()).then(|| {
+            tree.count(|location| {
+                (inert.contains(location) && omission.contains(location))
+                    || (!omit_counts && omitted.contains(location))
+            })
+        });
+        (base, with_listed_skips)
+    }
+
     pub(super) fn count(&self, is_absent: impl Fn(&str) -> bool) -> FundingCount {
         let nodes: Vec<FundingNode<'a>> = self
             .packages

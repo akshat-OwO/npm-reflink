@@ -153,6 +153,7 @@ mod linked {
             unpack_skips: Default::default(),
             deprecations: BTreeMap::new(),
             funding: crate::eligibility::FundingCount::default(),
+            funding_with_listed_skips: None,
             engine_warnings: Vec::new(),
             config_warnings: Vec::new(),
             lockfile_save: None,

@@ -159,3 +159,158 @@ fn extraneous_packages_of_a_resolved_tree_are_installed_with_the_flags_npm_gave_
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn in_place_reconcile_counts_new_listed_skips_and_keeps_existing_ideally_inert() {
+    const KEPT: &str = "node_modules/kept";
+    const ADDED: &str = "node_modules/added";
+    const OLD_SKIP: &str = "node_modules/old-skip";
+    const NEW_SKIP: &str = "node_modules/new-skip";
+    let tmp = TempDir::new().unwrap();
+    let root = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "dependencies": { "kept": "1.0.0", "added": "1.0.0" },
+        "optionalDependencies": { "old-skip": "1.0.0", "new-skip": "1.0.0" },
+    });
+    write_json(&tmp.path().join("package.json"), &root);
+    let kept = reg_entry("kept", "1.0.0");
+    let added = reg_entry("added", "1.0.0");
+    let old_skip = reg_entry_extra(
+        "old-skip",
+        "1.0.0",
+        json!({ "optional": true, "os": ["darwin"] }),
+    );
+    let new_skip = reg_entry_extra(
+        "new-skip",
+        "1.0.0",
+        json!({ "optional": true, "os": ["darwin"] }),
+    );
+    let lock = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": root,
+            KEPT: kept,
+            ADDED: added,
+            OLD_SKIP: old_skip,
+            NEW_SKIP: new_skip,
+        },
+    });
+    fs::create_dir_all(tmp.path().join(KEPT)).unwrap();
+    write_json(
+        &tmp.path().join(KEPT).join("package.json"),
+        &json!({ "name": "kept", "version": "1.0.0" }),
+    );
+    let mut old_skip_hidden = old_skip.clone();
+    old_skip_hidden["ideallyInert"] = json!(true);
+    let hidden = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            KEPT: kept,
+            OLD_SKIP: old_skip_hidden,
+        },
+    });
+    write_json(&tmp.path().join("node_modules/.package-lock.json"), &hidden);
+
+    let (_npm, runtime) = npm_runtime_with_version("11.6.1");
+    let dirs = IntegrityDirs {
+        resolved_lockfile: Some(
+            format!("{}\n", serde_json::to_string_pretty(&lock).unwrap()).into(),
+        ),
+        ..IntegrityDirs::default()
+    };
+    let decision = evaluate_dir_with_integrity_dirs(
+        tmp.path(),
+        None,
+        &owned_args(&["install"]),
+        linux_glibc(),
+        &empty_env(),
+        None,
+        Some(&runtime),
+        &dirs,
+    )
+    .decision;
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible plan, got {decision:?}");
+    };
+    let delta = npm_reflink_core::reconcile::plan_reconcile(tmp.path(), &plan).unwrap();
+    assert_eq!(delta.added, BTreeSet::from([ADDED.to_owned()]));
+    assert_eq!(
+        delta.added_listed_skips,
+        BTreeSet::from([NEW_SKIP.to_owned()])
+    );
+    assert!(delta.removed.is_empty(), "{delta:?}");
+    assert!(delta.changed.is_empty(), "{delta:?}");
+}
+
+#[test]
+fn funding_with_listed_skips_tracks_funded_inert_entries_for_npm_11_6() {
+    let tmp = TempDir::new().unwrap();
+    let root = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "dependencies": { "kept": "1.0.0" },
+        "optionalDependencies": { "skipped": "1.0.0" },
+    });
+    let lock = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": root,
+            "node_modules/kept": reg_entry_extra(
+                "kept",
+                "1.0.0",
+                json!({ "funding": { "url": "https://example.com/a" } }),
+            ),
+            "node_modules/skipped": reg_entry_extra(
+                "skipped",
+                "1.0.0",
+                json!({
+                    "optional": true,
+                    "os": ["darwin"],
+                    "funding": { "url": "https://example.com/b" },
+                }),
+            ),
+        },
+    });
+    write_json(&tmp.path().join("package.json"), &root);
+    write_json(&tmp.path().join("package-lock.json"), &lock);
+
+    for (npm, argv, expected_base, expected_listed) in [
+        ("11.6.1", &["install"][..], 1, Some(2)),
+        ("11.6.1", &["install", "--omit=optional"][..], 1, None),
+        ("11.6.2", &["install"][..], 1, None),
+        ("10.9.11", &["install"][..], 1, None),
+    ] {
+        let (_npm, runtime) = npm_runtime_with_version(npm);
+        let decision = evaluate_dir_with_integrity_dirs(
+            tmp.path(),
+            None,
+            &owned_args(argv),
+            linux_glibc(),
+            &empty_env(),
+            None,
+            Some(&runtime),
+            &IntegrityDirs::default(),
+        )
+        .decision;
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("npm {npm} {argv:?}: {decision:?}");
+        };
+        assert_eq!(plan.funding.count, expected_base, "npm {npm} {argv:?}");
+        assert_eq!(
+            plan.funding_with_listed_skips.as_ref().map(|f| f.count),
+            expected_listed,
+            "npm {npm} {argv:?}"
+        );
+    }
+}

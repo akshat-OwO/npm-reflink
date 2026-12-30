@@ -317,6 +317,7 @@ pub(crate) fn publish_in_place(
         .iter()
         .filter(|loc| !full.unlisted.contains(*loc))
         .count()
+        + delta.added_listed_skips.len()
         + plan.unpack_skips.registry_copies.len();
     let mut result =
         FastPathResult::done(&full, added, elapsed, Vec::new(), Vec::new(), Vec::new());
@@ -328,6 +329,7 @@ pub(crate) fn publish_in_place(
             added: delta
                 .added
                 .iter()
+                .chain(&delta.added_listed_skips)
                 .chain(plan.unpack_skips.registry_copies.keys())
                 .cloned()
                 .collect(),

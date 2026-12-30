@@ -55,7 +55,7 @@ export function inconclusive(run, { plain = false } = {}) {
 // npm checks engines in the order concurrent reads added the workspaces. Keep each engine
 // warning intact and only sort neighbouring warnings in the same group.
 const UNORDERED = [
-  { line: /^npm warn (?:deprecated(?: |$)|gitignore-fallback )/, first: /^/ },
+  { line: /^npm warn (?:deprecated(?: |$)|gitignore-fallback |tar )/, first: /^/ },
   { line: /^npm warn EBADENGINE /, first: /^npm warn EBADENGINE Unsupported engine/ },
 ];
 

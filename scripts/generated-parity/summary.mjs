@@ -28,6 +28,32 @@ export const nameOf = (known) => (typeof known === 'number' ? `#${known}` : know
 
 const LINES = 12;
 
+const HIGH_PRIORITY_KINDS = new Set(['exit', 'hook', 'hardlinks', 'lifecycle']);
+const ERROR_LINE = /(?:^|[ +-])(?:npm (?:error|ERR!) code |\b(?:TypeError|ReferenceError|SyntaxError|RangeError|Error):|at \S+ \(|npm-reflink fast-path internal error:)/;
+const MEDIUM_KINDS = new Set(['stderr', 'stdout']);
+const LOW_KINDS = new Set(['package-lock', 'project-files', 'bin-links']);
+
+function differencePriority({ kind, text }) {
+  if (HIGH_PRIORITY_KINDS.has(kind)) return 0;
+  if (kind === 'stderr' && ERROR_LINE.test(text)) return 1;
+  if (MEDIUM_KINDS.has(kind)) return 2;
+  if (LOW_KINDS.has(kind)) return 3;
+  return 4;
+}
+
+/** Places high-signal failure lines ahead of repetitive tree and lockfile diffs, preserving relative order. */
+export function prioritizeDifferences(differences) {
+  return differences
+    .map((difference, index) => ({ difference, index, rank: differencePriority(difference) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(({ difference }) => difference);
+}
+
+function formatPath(taken) {
+  if (!taken) return 'missing';
+  return `${taken.status}${taken.reason ? `: ${taken.reason}` : ''}`;
+}
+
 export function replay({ seed, npm, assertNoHardlinks, triage }) {
   const args = [`node scripts/generated-parity/run.mjs --npm ${npm} --seed ${seed}`];
   if (assertNoHardlinks) args.push('--assert-no-hardlinks');
@@ -49,14 +75,20 @@ export function failures(results) {
           'Check that it is gone, then delete its rule in known-issues.mjs, its case in known-cases.mjs and any row in docs/platforms.md.',
         ].join('\n');
       }
-      const { path: taken, differences, differenceCount, step, description } = failure;
-      const lines = differences.slice(0, LINES).map(({ kind, text, intermittent }) => {
-        return `  [${kind}]${intermittent ? ' (intermittent)' : ''} ${text.split('\n').join('\n    ')}`;
-      });
+      const { path: taken, differences, differenceCount, step, description, original } = failure;
+      const lines = prioritizeDifferences(differences)
+        .slice(0, LINES)
+        .map(({ kind, text, intermittent }) => {
+          return `  [${kind}]${intermittent ? ' (intermittent)' : ''} ${text.split('\n').join('\n    ')}`;
+        });
       if (differenceCount > lines.length) lines.push(`  ... and ${differenceCount - lines.length} more`);
       const prefix = triage?.verdict ? `[${triage.verdict}] ` : '';
+      const originalLine = original
+        ? `original: step ${original.step} (${formatPath(original.path)})${original.signature?.length ? ` [${original.signature.join('; ')}]` : ''}`
+        : null;
       return [
-        `${prefix}seed ${seed}, npm ${npm}: step ${step} differs (${taken.status}${taken.reason ? `: ${taken.reason}` : ''})`,
+        `${prefix}seed ${seed}, npm ${npm}: step ${step} differs (${formatPath(taken)})`,
+        ...(originalLine ? [originalLine] : []),
         ...(triage?.detail ? [`triage: ${triage.detail}`] : []),
         `reproduce: ${replay(entry)}`,
         description,

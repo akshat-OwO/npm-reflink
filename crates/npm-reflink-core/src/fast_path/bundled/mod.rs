@@ -146,6 +146,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     let mut bundled: Vec<PlannedNode> = Vec::new();
     plan.recomputed.add_bundled(replanned.recomputed);
     plan.funding = replanned.funding;
+    plan.funding_with_listed_skips = replanned.funding_with_listed_skips;
     for node in replanned.nodes {
         if let Some(existing) = index
             .get(&node.path)

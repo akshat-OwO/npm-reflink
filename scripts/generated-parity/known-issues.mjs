@@ -143,11 +143,16 @@ function emptyFolders(found, { tree }) {
   );
 }
 
-/** Packages that npm 11.3.0 to 11.6.1 skipped, but lists in the Hidden Lockfile: `ideallyInert` ones and what is below them. */
+/** Packages that npm 11.3.0 to 11.6.1 skipped, but lists in the Hidden Lockfile: `ideallyInert` ones, what is below them, and what only they need. */
 function inertPackages(run) {
   const hidden = lockedPackages(run, 'node_modules/.package-lock.json');
   const marked = Object.keys(hidden).filter((at) => hidden[at].ideallyInert);
-  return Object.keys(hidden).filter((at) => !isInstalled(run, at) && marked.some((parent) => at === parent || at.startsWith(`${parent}/node_modules/`)));
+  const reached = withDependencies(hidden, marked);
+  return Object.keys(hidden).filter(
+    (at) =>
+      !isInstalled(run, at) &&
+      (reached.has(at) || marked.some((parent) => at.startsWith(`${parent}/node_modules/`))),
+  );
 }
 
 const omitted = (run, type) => run.includes(`--omit=${type}`);
@@ -279,7 +284,7 @@ export const RULES = [
     // another version of that package than the root has, npm leaves out the workspace's own copy.
     known: 'workspace copy of an overridden package',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status }, npmVersion, run, history, workDir, testCase }) {
+    explains({ found, plain, reflink, path: { status, reason }, npmVersion, run, history, workDir, testCase }) {
       if (order(npmVersion, '11.3.0') < 0 || order(npmVersion, '11.14.0') >= 0) return [];
       const packages = lockedPackages(plain);
       const fitsRoot = (range, name) => !/^(?:npm:|latest$)/.test(range) && fits(range, packages[`node_modules/${name}`].version);
@@ -305,8 +310,16 @@ export const RULES = [
       if (files.length === 0) return [];
       const restored = Object.keys(packages).filter(belongs).length;
       const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
-      const [before, after] = [['done', 'noop'].includes(status) ? withoutAudit(npm) : npm, ours].map(summaryCounts);
-      const explained = sameCounts(before, after, 'removed', 'changed') && ['added', 'audited'].every((count) => growsBy(before[count], after[count], restored));
+      const [before, after] = [['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const addedMore =
+        sameCounts(before, after, 'removed', 'changed') &&
+        ['added', 'audited'].every((count) => growsBy(before[count], after[count], restored));
+      const removedLess =
+        status === 'noop' &&
+        sameCounts(before, after, 'added', 'changed') &&
+        growsBy(after.removed, before.removed, restored) &&
+        growsBy(before.audited, after.audited, restored);
+      const explained = addedMore || removedLess;
       return keysOf([...files, ...(explained ? entriesOf(found, 'stdout') : [])]);
     },
   },
@@ -435,8 +448,8 @@ export const RULES = [
       const warnings = inert.map((at) => `- npm warn deprecated ${hidden[at].name ?? packageName(at)}@${hidden[at].version}: `);
       const stderr = entriesOf(found, 'stderr').filter(([, { text }]) => warnings.some((warning) => text.startsWith(warning)));
       const [npm, ours] = [plain, reflink].map((run) => outputOf(run, workDir));
-      // npm asks for their funding too. It audits what package-lock.json has, which is for other rules.
-      const funded = inert.some((at) => hidden[at].funding);
+      // npm asks for their funding too, and for any installed package reached only through them.
+      const funded = [...withDependencies(hidden, inert)].some((at) => hidden[at]?.funding);
       const relocked = entriesOf(found, 'package-lock').length > 0;
       const summary = (text) =>
         text

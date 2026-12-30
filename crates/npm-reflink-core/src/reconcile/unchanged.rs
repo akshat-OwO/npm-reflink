@@ -34,7 +34,7 @@ pub(super) fn touches_bundle(node: &PlannedNode) -> bool {
 }
 
 pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> bool {
-    if entry.in_bundle != node.in_bundle {
+    if entry.in_bundle != node.in_bundle || entry.ideally_inert {
         return false;
     }
     match &node.kind {

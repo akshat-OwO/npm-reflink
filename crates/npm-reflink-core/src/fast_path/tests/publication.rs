@@ -91,6 +91,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         unpack_skips: Default::default(),
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
+        funding_with_listed_skips: None,
         engine_warnings: Vec::new(),
         config_warnings: Vec::new(),
         lockfile_save: None,
@@ -552,5 +553,186 @@ fn relink_bins_in_guards_resolved_target_of_workspace_symlink_bin() {
             .filter(|e| e.file_name().to_string_lossy().contains(".npm-reflink-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+#[test]
+fn publish_noop_switches_funding_only_when_listed_skips_stay_in_hidden_lockfile() {
+    let dir = npm_reflink_testing::TempDir::new().unwrap();
+    let cwd = dir.path();
+    let lock = r#"{"name":"root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"root","version":"1.0.0"}}}"#;
+    let hidden =
+        r#"{"name":"root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{}}"#;
+    fs::create_dir_all(cwd.join("node_modules")).unwrap();
+    fs::write(
+        cwd.join("package.json"),
+        r#"{"name":"root","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(cwd.join("node_modules/.package-lock.json"), hidden).unwrap();
+    let manifests = crate::lockfile::ProjectManifests::load_from_dir(cwd).unwrap();
+    let opts = crate::fast_path::FastPathOptions {
+        cwd: cwd.to_path_buf(),
+        npm_major: Some(11),
+        npm_argv: vec!["install".to_owned()],
+        command: Some("install".to_owned()),
+        platform: Platform::new("linux", "x64", Some("glibc")),
+        env: BTreeMap::new(),
+        home: None,
+        store_dir: None,
+        cacache_dir: None,
+        runtime: None,
+        resolved_lockfile: None,
+        confirmed_by_npm: false,
+        debug: false,
+        fallback_on_root_scripts: false,
+        git: None,
+        defer_delete: false,
+        prefetch: false,
+    };
+    let mut plan = Plan {
+        command: InstallCommand::Install,
+        lockfile_version: 3,
+        install_strategy: crate::eligibility::InstallStrategy::Hoisted,
+        ignore_scripts: true,
+        rebuild_bundle: true,
+        foreground_scripts: false,
+        strict_allow_scripts: false,
+        dangerously_allow_all_scripts: false,
+        color: crate::eligibility::Colors::default(),
+        loglevel: "notice".to_owned(),
+        progress: false,
+        timing: false,
+        script_shell: None,
+        npm_umask: 0,
+        legacy_peer_deps: false,
+        omit: BTreeSet::new(),
+        platform: Platform::new("linux", "x64", Some("glibc")),
+        nodes: Vec::new(),
+        linked: None,
+        prefetch: BTreeMap::new(),
+        registry_manifests: BTreeMap::new(),
+        integrity_fetches: BTreeMap::new(),
+        omitted: Default::default(),
+        unlisted: Default::default(),
+        skipped_parent_dirs: Default::default(),
+        missing_from_bundles: Default::default(),
+        skipped_bundlers: Default::default(),
+        left_out_in_tree: Default::default(),
+        inert: Default::default(),
+        listed_skips: Default::default(),
+        marks_bundled_skips: false,
+        unpack_skips: Default::default(),
+        deprecations: BTreeMap::new(),
+        funding: crate::eligibility::FundingCount {
+            count: 1,
+            unchecked: Vec::new(),
+        },
+        funding_with_listed_skips: Some(crate::eligibility::FundingCount {
+            count: 2,
+            unchecked: Vec::new(),
+        }),
+        engine_warnings: Vec::new(),
+        config_warnings: Vec::new(),
+        lockfile_save: None,
+        noop_lockfile_save: None,
+        resolved_here: None,
+        has_unnormalized_bins: false,
+        node_constructor_normalizes_bin: false,
+        raw_bin_diff_checks: Box::default(),
+        orphaned_extraneous: Vec::new(),
+        materialize_bin_edits: BTreeMap::new(),
+        link_target_bins: BTreeSet::new(),
+        workspace_link_bins: BTreeMap::new(),
+        saves_lockfile: false,
+        recomputed: Default::default(),
+        top_entries: BTreeMap::new(),
+        workspace_entry_text: Default::default(),
+    };
+    plan.listed_skips.insert("node_modules/skipped".to_owned());
+
+    struct NoopMaterializer;
+    impl PackageMaterializer for NoopMaterializer {
+        fn materialize_package(
+            &self,
+            _entry: &StoreEntry,
+            _dst: &Path,
+            _mutable: bool,
+            _npm_umask: Umask,
+        ) -> io::Result<()> {
+            unreachable!()
+        }
+        fn copy_for_ingestion(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn create_staging(&self, _target: &Path) -> io::Result<PathBuf> {
+            unreachable!()
+        }
+        fn acquire_project_lock(&self, _root_target: &Path) -> io::Result<Box<dyn Send>> {
+            unreachable!()
+        }
+        fn stage_swap(
+            &self,
+            _staging: &Path,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+            _touch_after_preserve: Option<&str>,
+        ) -> io::Result<SwapHandle> {
+            unreachable!()
+        }
+        fn stage_remove(
+            &self,
+            _target: &Path,
+            _preserve_dot_entries: bool,
+        ) -> io::Result<Option<SwapHandle>> {
+            unreachable!()
+        }
+        fn commit_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+            unreachable!()
+        }
+        fn rollback_swap(&self, _handle: SwapHandle) -> io::Result<()> {
+            unreachable!()
+        }
+        fn abort_staging(&self, _staging: &Path) -> io::Result<()> {
+            unreachable!()
+        }
+        fn sweep_stale_siblings(&self, _target: &Path) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn umask(&self) -> Umask {
+            Umask::new(0o022)
+        }
+    }
+
+    for (skip_entries, expected) in [
+        (crate::hidden_lockfile::SkipEntries::NotListed, 1),
+        (crate::hidden_lockfile::SkipEntries::Kept, 2),
+        (crate::hidden_lockfile::SkipEntries::AddsBundled, 2),
+    ] {
+        let tree = crate::hidden_lockfile::NoopTree {
+            entries: crate::hidden_lockfile::HiddenEntries::Current,
+            reread_at: None,
+            bundle_licenses: BTreeMap::new(),
+            installed_bundles_differ: false,
+            counted_as_added: 0,
+            counted_as_changed: 0,
+            skip_entries,
+            bin_dirs: BTreeSet::new(),
+        };
+        let mut res =
+            FastPathResult::noop(&plan, Duration::ZERO, Vec::new(), Vec::new(), Vec::new());
+        let ok = crate::fast_path::noop::publish_noop(
+            &opts,
+            lock,
+            &plan,
+            &manifests,
+            &NoopMaterializer,
+            tree,
+            crate::fast_path::noop::NoopLock::NotNeeded,
+            &mut res,
+        )
+        .unwrap();
+        assert!(ok, "{skip_entries:?}");
+        assert_eq!(res.funding.count, expected, "{skip_entries:?}");
     }
 }
