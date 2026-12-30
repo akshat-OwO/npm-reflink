@@ -37,6 +37,7 @@ async function postResolvePutBackBundled(arb, tree, { arboristLib, path, install
     actual,
     ideal: tree,
   });
+  unsupportedByTree.delete(tree);
   const refused = [...tree.inventory.values()].filter((node) =>
     npmRefusesToFetch(node, { installed, options }),
   );
