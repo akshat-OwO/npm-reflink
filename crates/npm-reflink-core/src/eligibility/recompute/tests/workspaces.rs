@@ -43,11 +43,25 @@ fn a_newer_workspace_refreshes_bundled_licenses_in_both_lockfiles() {
 
     use crate::hidden_lockfile::noop_tree_state;
 
-    for (newer, add, license, expected) in [
-        (false, false, None, json!("MIT")),
-        (true, false, None, Value::Null),
-        (true, false, Some(json!({"type":"ISC"})), json!("ISC")),
-        (true, true, Some(json!("Apache-2.0")), json!("Apache-2.0")),
+    for (newer, add, hidden_license, license, expected) in [
+        (false, false, Some("MIT"), None, json!("MIT")),
+        (true, false, Some("MIT"), None, Value::Null),
+        (true, false, None, None, Value::Null),
+        (true, true, None, None, Value::Null),
+        (
+            true,
+            false,
+            Some("MIT"),
+            Some(json!({"type":"ISC"})),
+            json!("ISC"),
+        ),
+        (
+            true,
+            true,
+            Some("MIT"),
+            Some(json!("Apache-2.0")),
+            json!("Apache-2.0"),
+        ),
     ] {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
@@ -55,14 +69,18 @@ fn a_newer_workspace_refreshes_bundled_licenses_in_both_lockfiles() {
             json!({"name":"project","workspaces":["packages/*"],"dependencies":{"host":"1.0.0"}});
         let workspace = json!({"name":"w","version":"1.0.0"});
         let host = json!({"bundleDependencies":["inner"],"dependencies":{"inner":"1.0.0"}});
-        let installed = json!({
+        let mut installed = json!({
             "node_modules/w":{"resolved":"packages/w","link":true},
             "packages/w":workspace,
             HOST:package("host", host.clone()),
-            INNER:{"version":"1.0.0","inBundle":true,"license":"MIT"},
+            INNER:{"version":"1.0.0","inBundle":true},
         });
         let lock = |packages| json!({"name":"project","lockfileVersion":3,"requires":true,"packages":packages});
         let mut packages = installed.clone();
+        packages[INNER]["license"] = json!("MIT");
+        if let Some(value) = hidden_license {
+            installed[INNER]["license"] = json!(value);
+        }
         if add {
             root["dependencies"]["extra"] = json!("1.0.0");
             packages["node_modules/extra"] = package("extra", json!({}));
@@ -87,7 +105,7 @@ fn a_newer_workspace_refreshes_bundled_licenses_in_both_lockfiles() {
             inner["license"] = value;
         }
         write(dir, &format!("{INNER}/package.json"), &inner);
-        write(dir, HIDDEN_LOCKFILE_REL, &lock(installed.clone()));
+        write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
         let mut plan = planned(dir, NPM_12, "install");
         let written = SystemTime::now() + Duration::from_secs(2);
         for (file, time) in [
@@ -138,7 +156,7 @@ fn a_newer_workspace_refreshes_bundled_licenses_in_both_lockfiles() {
             assert_eq!(
                 entry.get("license"),
                 (!expected.is_null()).then_some(&expected),
-                "newer={newer}, add={add}"
+                "newer={newer}, add={add}, hidden_license={hidden_license:?}"
             );
         }
     }

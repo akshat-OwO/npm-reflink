@@ -112,7 +112,7 @@ fn read_matching_packages(
             {
                 return None;
             }
-            if entry.in_bundle && (entry.license.is_some() || installed.license.is_some()) {
+            if entry.in_bundle {
                 let license = installed
                     .license
                     .map(|raw| serde_json::from_str(raw.get()))
