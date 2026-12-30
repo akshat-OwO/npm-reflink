@@ -37,6 +37,12 @@ export function lifecycleCase(seed) {
     const dependency = linked ? {} : { scripts: { install: fail } };
     packages.first = { [version]: dependency };
     packages.second = { [version]: linked ? {} : { scripts: { postinstall: pass } } };
+    if (!linked) {
+      root.dependencies['gyp-install'] = version;
+      root.dependencies['gyp-postinstall'] = version;
+      packages['gyp-install'] = { [version]: { $bindingGyp: true, scripts: { install: fail } } };
+      packages['gyp-postinstall'] = { [version]: { $bindingGyp: true, scripts: { postinstall: pass } } };
+    }
     const step = () => ({ edits: [], run: ['install', '--no-audit', '--no-fund'] });
     return {
       seed, npm: linked ? [10, 11, 12] : [12], npmrc: linked ? { 'install-strategy': 'linked' } : {},
@@ -177,7 +183,7 @@ export function checkLifecycle(seed, plain, other, { requireNative = false, requ
     complete = [...Object.keys(phases), 'prepare'].every((event) => events.includes(`project:${event}`));
   }
   if (blocked) {
-    complete = events.length === 0 && ['first', 'second'].every((name) =>
+    complete = events.length === 0 && ['first', 'second', 'gyp-install', 'gyp-postinstall'].every((name) =>
       plain.stderr.split('\n').some((line) => line.includes('install-scripts') && line.includes(`${name}@${version}`)));
   }
   if (!exits.includes(plain.exit) || !complete
