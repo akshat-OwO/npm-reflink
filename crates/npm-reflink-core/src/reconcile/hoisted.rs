@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
+    ops::Bound,
     path::Path,
 };
 
 use super::{
     TreeTrust, bins_in_place, check_plan_supported, installed_packages, is_same_left_out,
-    is_unchanged, is_unchanged_left_out, read_hidden_lockfile, reread_installed_tree,
-    touches_bundle, tree_trust,
+    is_unchanged, is_unchanged_left_out, left_out_links_exist, read_hidden_lockfile,
+    reread_installed_tree, touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -22,6 +23,8 @@ pub struct Reconcile {
     pub added: BTreeSet<String>,
     pub added_listed_skips: BTreeSet<String>,
     pub changed: BTreeSet<String>,
+    pub changed_listed_skips: BTreeSet<String>,
+    pub skip_bin_dirs: BTreeSet<String>,
     pub removed: BTreeSet<String>,
     pub retired_bins: BTreeSet<String>,
     pub relinked: BTreeSet<String>,
@@ -138,13 +141,25 @@ pub(crate) fn plan_reconcile_with_licenses(
         if plan.unpack_skips.lists_unsupported
             && entry.ideally_inert
             && plan.listed_skips.contains(loc)
-            && plan
-                .left_out_in_tree
-                .get(loc)
-                .is_some_and(|locked| is_same_left_out(entry, locked))
+            && let Some(locked) = plan.left_out_in_tree.get(loc)
+            && is_same_left_out(entry, locked)
             && fs::symlink_metadata(cwd.join(loc))
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
+            if !plan.unpack_skips.bundled.contains(loc) && !left_out_links_exist(cwd, loc, locked) {
+                let Some((nm_dir, _)) = split_nm_dir_and_entry(loc) else {
+                    return Err(format!(
+                        "ideallyInert entry `{loc}` has no node_modules parent"
+                    ));
+                };
+                if has_skips_inside(plan, loc) || !cwd.join(nm_dir).is_dir() {
+                    return Err(format!(
+                        "ideallyInert entry `{loc}` changes more than its bin dir"
+                    ));
+                }
+                delta.changed_listed_skips.insert(loc.to_owned());
+                delta.skip_bin_dirs.insert(format!("{nm_dir}/.bin"));
+            }
             continue;
         }
         if !loc.split('/').any(|seg| seg == "node_modules") {
@@ -280,6 +295,7 @@ pub(crate) fn plan_reconcile_with_licenses(
     if delta.added.is_empty()
         && delta.added_listed_skips.is_empty()
         && delta.changed.is_empty()
+        && delta.changed_listed_skips.is_empty()
         && delta.removed.is_empty()
     {
         return Err("nothing to change, but the tree isn't up to date".to_owned());
@@ -296,6 +312,14 @@ pub(crate) fn plan_reconcile_with_licenses(
         }
         TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
     }
+}
+
+fn has_skips_inside(plan: &Plan, loc: &str) -> bool {
+    let folder = format!("{loc}/node_modules/");
+    plan.listed_skips
+        .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|inside| inside.starts_with(folder.as_str()))
 }
 
 fn loses_bin(plan: &Plan, node: &PlannedNode, retired_bins: &BTreeSet<String>) -> bool {

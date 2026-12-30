@@ -642,9 +642,18 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.equal(known({ ...nested, ...warns('2.0.0') }, listed('b'))[1], 1, 'npm installed that version');
   assert.equal(known(nested, listed())[1], 1, 'b is not below a skipped package');
 
-  const hoisted = (installedHoisted, countDelta = 2) => {
+  const hoisted = (installedHoisted, countDelta = 2, rootNeedsHoisted = false) => {
     const entries = {
       'node_modules/a': { version: '1.0.0', ideallyInert: true, dependencies: { h: '1.0.0' } },
+      'node_modules/h': { version: '1.0.0', funding: 'https://example.com/h' },
+      'node_modules/kept': { version: '1.0.0' },
+    };
+    const packages = {
+      '': {
+        dependencies: { kept: '1.0.0', ...(rootNeedsHoisted ? { h: '1.0.0' } : {}) },
+        optionalDependencies: { a: '1.0.0' },
+      },
+      'node_modules/a': { version: '1.0.0', optional: true, dependencies: { h: '1.0.0' } },
       'node_modules/h': { version: '1.0.0', funding: 'https://example.com/h' },
       'node_modules/kept': { version: '1.0.0' },
     };
@@ -659,12 +668,13 @@ test('skips what older npm writes about packages it skipped', () => {
     const plainOut = `${prints(`added ${1 + countDelta} packages`).stdout}\n1 package is looking for funding\n  run \`npm fund\` for details\n`;
     const reflinkOut = prints('added 1 package').stdout;
     return known(
-      { hidden: plainHidden, tree, stdout: plainOut },
-      { hidden: reflinkHidden, tree, stdout: reflinkOut },
+      { packages, hidden: plainHidden, tree, stdout: plainOut },
+      { packages, hidden: reflinkHidden, tree, stdout: reflinkOut },
     );
   };
   assert.deepEqual(hoisted(false, 2).slice(0, 2), [['ideallyInert packages'], 0], 'hoisted dep only needed by inert');
-  assert.deepEqual(hoisted(true, 1).slice(0, 2), [['ideallyInert packages'], 0], 'installed dep reached only through inert funding');
+  assert.deepEqual(hoisted(true, 1, false).slice(0, 2), [['ideallyInert packages'], 0], 'installed dep reached only through inert funding');
+  assert.ok(hoisted(true, 1, true)[1] > 0, 'shared funding required by root must not be suppressed');
   assert.ok(hoisted(true, 2)[1] > 0, 'installed hoisted dep is not counted as inert added');
 
   const failed = (stderr) => ({ exit: 1, stderr: `${stderr}npm error code ENOENT\n` });
@@ -910,24 +920,45 @@ test('failures prioritize exit and error lines ahead of tree diffs and show orig
   assert.match(diffLines.at(-1), /\.\.\. and 6 more/);
 });
 
-test('verbose npm usage boilerplate collapses into compact signatures', () => {
+test('verbose npm usage boilerplate collapses into compact signatures without merging unrelated indented errors', () => {
   const usageDiffs = [
     { kind: 'stderr', text: '+ npm error code EUSAGE' },
-    { kind: 'stderr', text: '+ npm error Usage: npm install [<package-spec> ...]' },
-    { kind: 'stderr', text: '+ npm error   npm install (with no args, in package dir)' },
-    { kind: 'stderr', text: '+ npm error   npm install [<@scope>/]<pkg>' },
+    { kind: 'stderr', text: '+ npm error Usage:' },
+    { kind: 'stderr', text: '+ npm error npm ci' },
     { kind: 'stderr', text: '+ npm error Options:' },
-    { kind: 'stderr', text: '+ npm error aliases: add, i, in, ins, inst, insta, instal, isnt, isnta, isntal, isntall' },
-    { kind: 'stderr', text: '+ npm error Run "npm help install" for more info' },
+    { kind: 'stderr', text: '+ npm error [--install-strategy <hoisted|nested|shallow|linked>] [--legacy-bundling]' },
+    { kind: 'stderr', text: '+ npm error [--global-style] [--omit <dev|optional|peer> [--omit <dev|optional|peer> ...]]' },
+    { kind: 'stderr', text: '+ npm error [-w|--workspace <workspace-name> [-w|--workspace <workspace-name> ...]]' },
+    { kind: 'stderr', text: '+ npm error   --global-style' },
+    { kind: 'stderr', text: '+ npm error     Only install direct dependencies in the top level `node_modules`' },
+    { kind: 'stderr', text: '+ npm error aliases: clean-install, ic, install-clean, isntall-clean' },
+    { kind: 'stderr', text: '+ npm error Run "npm help ci" for more info' },
     { kind: 'stderr', text: '+ npm error A complete log of this run can be found in: <cache>/_logs/<time>-debug-0.log' },
   ];
   assert.equal(classOf(usageDiffs[0]), 'stderr + npm error code EUSAGE');
+  assert.equal(classOf(usageDiffs[2]), 'stderr + npm usage');
+  assert.equal(classOf(usageDiffs[5]), 'stderr + npm usage');
+  assert.equal(classOf(usageDiffs[6]), 'stderr + npm usage');
   const sig = signatureOf({
-    steps: [{ run: ['install'], path: { status: 'fallback' }, differences: usageDiffs }],
+    steps: [{ run: ['ci'], path: { status: 'fallback' }, differences: usageDiffs }],
   });
   assert.deepEqual(sig, [
-    'install fallback: stderr + npm error code EUSAGE',
-    'install fallback: stderr + npm log',
-    'install fallback: stderr + npm usage',
+    'ci fallback: stderr + npm error code EUSAGE',
+    'ci fallback: stderr + npm log',
+    'ci fallback: stderr + npm usage',
+  ]);
+
+  const indentedErrors = [
+    { kind: 'stderr', text: '+ npm error code ERESOLVE' },
+    { kind: 'stderr', text: '+ npm error   Found: react@18.0.0' },
+    { kind: 'stderr', text: '+ npm error   Could not resolve dependency:' },
+  ];
+  const errSig = signatureOf({
+    steps: [{ run: ['install'], path: { status: 'fallback' }, differences: indentedErrors }],
+  });
+  assert.deepEqual(errSig, [
+    'install fallback: stderr + npm error   Could',
+    'install fallback: stderr + npm error   Found:',
+    'install fallback: stderr + npm error code ERESOLVE',
   ]);
 });

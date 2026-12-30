@@ -246,8 +246,81 @@ fn in_place_reconcile_counts_new_listed_skips_and_keeps_existing_ideally_inert()
         delta.added_listed_skips,
         BTreeSet::from([NEW_SKIP.to_owned()])
     );
+    assert!(delta.changed_listed_skips.is_empty(), "{delta:?}");
+    assert!(delta.skip_bin_dirs.is_empty(), "{delta:?}");
     assert!(delta.removed.is_empty(), "{delta:?}");
     assert!(delta.changed.is_empty(), "{delta:?}");
+
+    let old_skip_with_bin = reg_entry_extra(
+        "old-skip",
+        "1.0.0",
+        json!({ "optional": true, "os": ["darwin"], "bin": { "skip-tool": "cli.js" } }),
+    );
+    let mut lock_with_bin = lock.clone();
+    lock_with_bin["packages"][OLD_SKIP] = old_skip_with_bin.clone();
+    let mut hidden_with_bin = hidden.clone();
+    let mut old_skip_hidden_bin = old_skip_with_bin;
+    old_skip_hidden_bin["ideallyInert"] = json!(true);
+    hidden_with_bin["packages"][OLD_SKIP] = old_skip_hidden_bin;
+    write_json(
+        &tmp.path().join("node_modules/.package-lock.json"),
+        &hidden_with_bin,
+    );
+    let dirs_with_bin = IntegrityDirs {
+        resolved_lockfile: Some(
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&lock_with_bin).unwrap()
+            )
+            .into(),
+        ),
+        ..IntegrityDirs::default()
+    };
+    let Eligibility::Eligible(plan_with_bin) = evaluate_dir_with_integrity_dirs(
+        tmp.path(),
+        None,
+        &owned_args(&["install"]),
+        linux_glibc(),
+        &empty_env(),
+        None,
+        Some(&runtime),
+        &dirs_with_bin,
+    )
+    .decision
+    else {
+        panic!("expected eligible plan");
+    };
+    let missing_bin =
+        npm_reflink_core::reconcile::plan_reconcile(tmp.path(), &plan_with_bin).unwrap();
+    assert_eq!(missing_bin.added, BTreeSet::from([ADDED.to_owned()]));
+    assert_eq!(
+        missing_bin.added_listed_skips,
+        BTreeSet::from([NEW_SKIP.to_owned()])
+    );
+    assert_eq!(
+        missing_bin.changed_listed_skips,
+        BTreeSet::from([OLD_SKIP.to_owned()])
+    );
+    assert_eq!(
+        missing_bin.skip_bin_dirs,
+        BTreeSet::from(["node_modules/.bin".to_owned()])
+    );
+    assert!(missing_bin.changed.is_empty(), "{missing_bin:?}");
+    assert!(missing_bin.removed.is_empty(), "{missing_bin:?}");
+
+    fs::create_dir_all(tmp.path().join("node_modules/.bin")).unwrap();
+    fs::write(tmp.path().join("node_modules/.bin/skip-tool"), "").unwrap();
+    write_json(
+        &tmp.path().join("node_modules/.package-lock.json"),
+        &hidden_with_bin,
+    );
+    let present_bin =
+        npm_reflink_core::reconcile::plan_reconcile(tmp.path(), &plan_with_bin).unwrap();
+    assert!(
+        present_bin.changed_listed_skips.is_empty(),
+        "{present_bin:?}"
+    );
+    assert!(present_bin.skip_bin_dirs.is_empty(), "{present_bin:?}");
 }
 
 #[test]

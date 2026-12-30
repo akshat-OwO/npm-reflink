@@ -436,7 +436,7 @@ export const RULES = [
     // The ones that only a skipped package needs have no `ideallyInert`, and npm warns when they are deprecated.
     known: 'ideallyInert packages',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status, reason }, workDir, testCase }) {
+    explains({ found, plain, reflink, path: { status, reason }, run, workDir, testCase }) {
       if (testCase?.seed === 'skipped-libc') return [];
       const hidden = lockedPackages(plain, 'node_modules/.package-lock.json');
       const inert = inertPackages(plain);
@@ -449,7 +449,13 @@ export const RULES = [
       const stderr = entriesOf(found, 'stderr').filter(([, { text }]) => warnings.some((warning) => text.startsWith(warning)));
       const [npm, ours] = [plain, reflink].map((run) => outputOf(run, workDir));
       // npm asks for their funding too, and for any installed package reached only through them.
-      const funded = [...withDependencies(hidden, inert)].some((at) => hidden[at]?.funding);
+      const packages = lockedPackages(plain);
+      const projects = Object.keys(packages).filter((at) => !at.includes('node_modules/'));
+      const omittedInRun = Object.keys(packages).filter((at) => at && isOmitted(packages[at], run));
+      const neededWithoutInert = withDependencies(packages, projects, [...inert, ...omittedInRun]);
+      const funded = [...withDependencies(hidden, inert)].some(
+        (at) => hidden[at]?.funding && (inert.includes(at) || !neededWithoutInert.has(at)),
+      );
       const relocked = entriesOf(found, 'package-lock').length > 0;
       const summary = (text) =>
         text

@@ -59,8 +59,14 @@ export function matchesShrinkKinds({ kind, text }, shrinkKinds = []) {
   });
 }
 
+const NPM_USAGE_HEADER = /^([+-]) npm (?:error|ERR!) (?:Usage:|Options:)/;
+const NPM_USAGE_LINE =
+  /^npm (?:error|ERR!) (?:Usage:|Options:|aliases:|Run ["`]npm help |\[-[-\w]|npm (?:ci|install)(?: |$))/;
+const NPM_USAGE_INDENTED = /^npm (?:error|ERR!) {2}/;
+const NPM_LOG_LINE = /^npm (?:error|ERR!) A complete log of this run can be found in:/;
+
 /** What kind of difference this is, without the names and numbers of one project. */
-export function classOf({ kind, text }) {
+export function classOf({ kind, text }, { inUsage = false } = {}) {
   if (['hidden-lockfile', 'package-lock'].includes(kind) && text.includes(' -> ') && !/^[-+] /.test(text)) {
     const field = /\["([^"]+)"\]: /.exec(text)?.[1] ?? 'formatting';
     if (field.includes('node_modules') || field.includes('packages/')) {
@@ -72,10 +78,10 @@ export function classOf({ kind, text }) {
     const sign = /^([+-]) /.exec(text)?.[1];
     if (sign) {
       const body = text.slice(2);
-      if (/^npm (?:error|ERR!) (?:Usage:| {2}|Options:|aliases:|Run "npm help|See:|More info)/.test(body)) {
+      if (NPM_USAGE_LINE.test(body) || (inUsage && NPM_USAGE_INDENTED.test(body))) {
         return `${kind} ${sign} npm usage`;
       }
-      if (/^npm (?:error|ERR!) A complete log of this run can be found in:/.test(body)) {
+      if (NPM_LOG_LINE.test(body)) {
         return `${kind} ${sign} npm log`;
       }
     }
@@ -96,7 +102,21 @@ export function signatureOf({ steps }, { shrinkKinds = [] } = {}) {
   const matching = shrinkKinds.length > 0
     ? differences.filter((difference) => matchesShrinkKinds(difference, shrinkKinds))
     : differences;
-  return [...new Set(matching.map((difference) => `${run[0]} ${path.status}: ${classOf(difference)}`))].sort();
+  const usageSigns = new Set();
+  for (const { kind, text } of matching) {
+    if (kind !== 'stderr') continue;
+    const match = NPM_USAGE_HEADER.exec(text);
+    if (match) usageSigns.add(match[1]);
+  }
+  return [
+    ...new Set(
+      matching.map((difference) => {
+        const sign = difference.kind === 'stderr' ? /^([+-]) /.exec(difference.text)?.[1] : null;
+        const inUsage = Boolean(sign && usageSigns.has(sign));
+        return `${run[0]} ${path.status}: ${classOf(difference, { inUsage })}`;
+      }),
+    ),
+  ].sort();
 }
 
 /**
