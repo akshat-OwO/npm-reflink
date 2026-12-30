@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { attachPrefetchTarballs, createStoreProbe, installPacoteExtract } = require(process.argv[1]);
+const { attachPrefetchTarballs, attachPrefetchWalk, createStoreProbe, installPacoteExtract } = require(process.argv[1]);
 
 const sri = (name) => `sha512-${crypto.createHash('sha512').update(name).digest('base64')}`;
 const hexOf = (name) => crypto.createHash('sha512').update(name).digest('hex');
@@ -60,26 +60,31 @@ const queued = async (label, { strategy, hidden, storeRoot, hiddenOnly }) => {
     deps: { npa: { resolve: () => ({ registry: true }) }, pickRegistry: () => 'https://registry.example/' },
     opts: strategy ? { installStrategy: strategy } : {},
     tally: { queued: 0, stored: 0 },
-    updateAll: false,
+    local: { versions: 0 },
+    registrySpec: (name) => ({ name }),
+    packumentFor: ({ name }) => {
+      const { version, resolved, integrity } = locked(name);
+      return { name, version, dist: { tarball: resolved, integrity } };
+    },
+    pick: (manifest) => manifest,
     ci: false,
     fs,
     path,
     root,
-    installable: () => true,
-    updateNames: new Set(),
     idleTarballs: 0,
     ctx: { inflight: new Map(), ensureClient: () => assert.fail(`${label}: worker contacted`) },
   };
+  attachPrefetchWalk(p);
   attachPrefetchTarballs(p);
   if (hiddenOnly) {
+    p.locked = hidden;
     await p.queueLockedTarballs({ packages: hidden, hidden: true });
-    for (const [name, direct] of [['direct', true], ['transitive', false]]) {
-      const { resolved, integrity } = locked(name);
-      p.considerTarball({ flags: 15, mani: { name, dist: { tarball: resolved, integrity } } }, direct);
-    }
-  } else {
-    await p.queueLockedTarballs({ packages: lockPackages, hidden: false });
+    await p.resolveEdge('shared', '*', 15, null);
+    const transitive = p.queue.map((job) => job.name);
+    await p.resolveEdge('shared', '*', 15, '');
+    return { transitive, direct: p.queue.map((job) => job.name) };
   }
+  await p.queueLockedTarballs({ packages: lockPackages, hidden: false });
   return { queued: p.queue.map((job) => job.name).sort(), stored: p.tally.stored };
 };
 
@@ -106,14 +111,14 @@ const countingFs = () => {
   const bundle = { ...locked('a'), bundleDependencies: ['b'] };
   const bundled = { 'node_modules/a': bundle };
   const storedBundle = { 'node_modules/.store/a@1-k/node_modules/a': bundle };
-  for (const [strategy, hidden, names] of [
-    ['linked', bundled, ['direct']],
-    ['linked', storedBundle, ['direct', 'transitive']],
-    ['linked', hoistedHidden, ['direct', 'transitive']],
-    ['hoisted', bundled, ['direct', 'transitive']],
+  for (const [strategy, hidden, transitive] of [
+    ['linked', bundled, []],
+    ['linked', storedBundle, ['shared']],
+    ['linked', hoistedHidden, ['shared']],
+    ['hoisted', bundled, ['shared']],
   ]) {
     const result = await queued('hidden-only', { strategy, hidden, hiddenOnly: true, storeRoot: emptyStore });
-    assert.deepEqual(result.queued, names, strategy);
+    assert.deepEqual(result, { transitive, direct: ['shared'] }, strategy);
   }
 
   for (const platform of [path.posix, path.win32]) {
