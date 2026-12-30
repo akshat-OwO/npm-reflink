@@ -56,6 +56,20 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         })
     }
 
+    pub(crate) fn without_edges(&self, from: usize, hidden: &[String]) -> Self {
+        let mut raw_edges = self.raw_edges.to_vec();
+        raw_edges[from].retain(|edge| !hidden.iter().any(|name| name == edge.name));
+        Self {
+            locs: self.locs.clone(),
+            entries: self.entries.clone(),
+            parents: self.parents.clone(),
+            raw_edges: Cow::Owned(raw_edges),
+            root: self.root,
+            root_edges: self.root_edges.clone(),
+            names_in_order: self.names_in_order,
+        }
+    }
+
     fn first_present(&self, node: usize, is_absent: &[bool]) -> Option<usize> {
         let mut found = node;
         while is_absent[found] {

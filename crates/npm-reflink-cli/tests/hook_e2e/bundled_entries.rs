@@ -191,6 +191,13 @@ delete root.inert;
   const bundles = { loaded: [ideal.bundler], unloaded: [] };
   assert.equal(postResolveKeepInstalledBundles(bundles, { tree: root, installed }), true);
   assert.deepEqual(unsupported(), [at('extra')]);
+
+  ideal.bundler.package.dependencies = { z: '1.0.0', a: '1.0.0' };
+  assert.equal(postResolveTreeFacts(root, context).depOrder, undefined);
+  assert.deepEqual(
+    postResolveTreeFacts(root, { ...context, includeDepOrder: true }).depOrder,
+    { [ideal.bundler.location]: { dependencies: ['z', 'a'] } },
+  );
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 "#;
 

@@ -134,3 +134,255 @@ fn npm_keeps_the_tarball_fields_of_a_package_the_skipped_bundle_does_not_ship() 
         );
     }
 }
+
+#[test]
+fn bundles_load_by_depth_and_reverse_name_on_npm_11_6_1() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({
+        "name": "project",
+        "dependencies": {"alpha": "1.0.0", "zeta": "1.0.0", "target": "1.0.0"},
+    });
+    let same_depth = json!({
+        "": root,
+        "node_modules/alpha": entry("alpha", json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0", "target": "1.0.0"},
+        })),
+        "node_modules/alpha/node_modules/inner": {"version": "1.0.0", "inBundle": true},
+        "node_modules/zeta": entry("zeta", json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        })),
+        "node_modules/zeta/node_modules/inner": {
+            "version": "1.0.0", "inBundle": true,
+            "peerDependencies": {"target": "1.0.0"},
+            "peerDependenciesMeta": {"target": {"optional": true}},
+        },
+        "node_modules/target": entry("target", json!({})),
+    });
+    write(dir, "package.json", &root);
+    write(
+        dir,
+        "package-lock.json",
+        &json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": same_depth}),
+    );
+    let plan = planned(dir, "11.6.1", "ci");
+    assert_eq!(plan.recomputed.flags.get("node_modules/target"), None);
+
+    let root = json!({"name": "project", "dependencies": {"alpha": "1.0.0", "zeta": "1.0.0"}});
+    let by_depth = json!({
+        "": root,
+        "node_modules/alpha": entry("alpha", json!({"dependencies": {"deep": "1.0.0"}})),
+        "node_modules/alpha/node_modules/deep": entry("deep", json!({
+            "bundleDependencies": ["leaf"], "dependencies": {"leaf": "1.0.0"},
+        })),
+        "node_modules/alpha/node_modules/deep/node_modules/leaf": {"version": "1.0.0", "inBundle": true},
+        "node_modules/zeta": entry("zeta", json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        })),
+        "node_modules/zeta/node_modules/inner": {
+            "version": "1.0.0", "inBundle": true,
+            "peerDependencies": {"alpha": "1.0.0"},
+        },
+    });
+    write(dir, "package.json", &root);
+    write(
+        dir,
+        "package-lock.json",
+        &json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": by_depth}),
+    );
+    let plan = planned(dir, "11.6.1", "ci");
+    assert_eq!(plan.recomputed.flags.get("node_modules/alpha"), None);
+}
+
+#[test]
+fn unpacked_skipped_bundler_suppresses_its_unlisted_bundled_edges() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({"name": "project", "dependencies": {"target": "1.0.0"}});
+    let optional = |name: &str, fields| with_flags(entry(name, fields), &["optional"]);
+    let packages = json!({
+        "": root,
+        "node_modules/target": entry("target", json!({
+            "peer": true,
+            "dependencies": {"holder": "1.0.0"},
+            "optionalDependencies": {"unfit": "1.0.0"},
+        })),
+        "node_modules/unfit": optional("unfit", json!({
+            "cpu": ["arm64"], "bundleDependencies": ["missing"],
+            "dependencies": {"target": "1.0.0"},
+        })),
+        "node_modules/holder": entry("holder", json!({"optionalDependencies": {"win": "1.0.0"}})),
+        "node_modules/win": optional("win", json!({
+            "os": ["win32"], "optionalDependencies": {"mid": "1.0.0"},
+        })),
+        "node_modules/win/node_modules/mid": optional("mid", json!({
+            "dependencies": {"target": "1.0.0", "peerer": "1.0.0"},
+        })),
+        "node_modules/win/node_modules/peerer": optional("peerer", json!({
+            "optionalDependencies": {"deep": "1.0.0"},
+            "peerDependencies": {"target": "1.0.0"},
+            "peerDependenciesMeta": {"target": {"optional": true}},
+        })),
+        "node_modules/win/node_modules/peerer/node_modules/deep": optional("deep", json!({
+            "os": ["linux"], "bundleDependencies": ["target"],
+            "dependencies": {"target": "1.0.0"},
+        })),
+    });
+    write(dir, "package.json", &root);
+    write(
+        dir,
+        "package-lock.json",
+        &json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages}),
+    );
+    let plan = planned(dir, "11.6.1", "ci");
+    assert_eq!(
+        plan.recomputed
+            .flags
+            .get("node_modules/target")
+            .map(|f| f.peer),
+        Some(false)
+    );
+}
+
+#[test]
+fn deeper_newly_unpacked_bundles_stay_absent_at_shallower_depths() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({
+        "name": "project",
+        "dependencies": {"alias": "1.0.0", "holder": "1.0.0"},
+        "optionalDependencies": {"target": "1.0.0"},
+    });
+    let packages = json!({
+        "": root,
+        "node_modules/target": entry("target", json!({"optional": true, "peer": true})),
+        "node_modules/alias": entry("alias", json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        })),
+        "node_modules/alias/node_modules/inner": {
+            "version": "1.0.0", "inBundle": true,
+            "peerDependencies": {"target": "1.0.0", "holder": "1.0.0"},
+            "peerDependenciesMeta": {"target": {"optional": true}},
+        },
+        "node_modules/holder": entry("holder", json!({"dependencies": {"mid": "1.0.0"}})),
+        "node_modules/holder/node_modules/mid": entry("mid", json!({
+            "bundleDependencies": ["target"], "dependencies": {"target": "1.0.0"},
+        })),
+        "node_modules/holder/node_modules/mid/node_modules/target": {
+            "version": "1.0.0", "inBundle": true,
+        },
+    });
+    let lock =
+        json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages})
+            .to_string();
+    write(dir, "package.json", &root);
+    write(
+        dir,
+        "package-lock.json",
+        &serde_json::from_str(&lock).unwrap(),
+    );
+    let npm_dir = dir.join("npm");
+    write(
+        &npm_dir,
+        "package.json",
+        &json!({"name": "npm", "version": "11.6.1"}),
+    );
+    let config = NpmConfig::load(
+        dir,
+        &BTreeMap::new(),
+        None,
+        &NpmRuntime {
+            node_exec_path: dir.join("node"),
+            npm_dir,
+            node_version: Some("v22.0.0".to_owned()),
+        },
+        Platform::new("linux", "x64", Some("glibc")),
+    );
+    let manifests = ProjectManifests::load_from_dir(dir).unwrap();
+    let unpacked: BTreeSet<String> = [
+        "node_modules/alias/node_modules/inner".to_owned(),
+        "node_modules/holder/node_modules/mid/node_modules/target".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let eval = |unpacked: &BTreeSet<String>| {
+        evaluate_lockfile_raw(
+            dir,
+            "ci",
+            &[],
+            &config,
+            &manifests,
+            &lock,
+            &BTreeMap::new(),
+            None,
+            &IntegrityDirs::default(),
+            None,
+            unpacked,
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        eval(&BTreeSet::new())
+            .recomputed
+            .flags
+            .get("node_modules/target"),
+        None
+    );
+    let plan = eval(&unpacked);
+    assert_eq!(
+        plan.recomputed
+            .flags
+            .get("node_modules/target")
+            .map(|f| f.peer),
+        Some(false)
+    );
+}
+
+#[test]
+fn depth_walk_respects_resolved_key_order_on_npm_11_6_1() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({"name": "project", "dependencies": {"host": "1.0.0"}});
+    let packages = json!({
+        "": root,
+        HOST: entry("host", json!({
+            "bundleDependencies": ["a_dep", "z_peer_back"],
+            "dependencies": {"a_dep": "1.0.0", "z_peer_back": "1.0.0"},
+        })),
+        "node_modules/host/node_modules/a_dep": {"version": "1.0.0", "inBundle": true},
+        "node_modules/host/node_modules/z_peer_back": {
+            "version": "1.0.0", "inBundle": true,
+            "peerDependencies": {"host": "1.0.0"},
+        },
+    });
+    let lock =
+        json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages})
+            .to_string();
+    write(dir, "package.json", &root);
+    write(
+        dir,
+        "package-lock.json",
+        &serde_json::from_str(&lock).unwrap(),
+    );
+    let sorted = planned(dir, "11.6.1", "ci");
+    assert_eq!(sorted.recomputed.flags.get(HOST), None);
+
+    let mut orders = BTreeMap::new();
+    orders.insert(
+        HOST.to_owned(),
+        crate::linked::ManifestKeyOrder {
+            dependencies: vec!["z_peer_back".to_owned(), "a_dep".to_owned()],
+            ..Default::default()
+        },
+    );
+    let dirs = IntegrityDirs {
+        resolved_key_orders: Some(Arc::new(orders)),
+        ..IntegrityDirs::default()
+    };
+    let ordered = planned_with(dir, "11.6.1", "ci", &dirs);
+    assert_eq!(
+        ordered.recomputed.flags.get(HOST).map(|f| f.peer),
+        Some(true)
+    );
+}

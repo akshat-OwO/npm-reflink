@@ -379,6 +379,7 @@ impl Plan {
             manifests,
             workspace_paths: &workspace_paths,
             legacy_peer_deps,
+            key_orders: None,
         };
         let names_in_order = |loc, entry| edge_names.of(loc, entry);
         let mut graph = FlagGraph::new(&packages, &edges, &workspace_paths, &names_in_order);

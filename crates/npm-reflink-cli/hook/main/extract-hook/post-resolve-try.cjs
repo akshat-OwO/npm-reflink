@@ -156,7 +156,21 @@ async function tryPostResolve(x, r, arb, options) {
         tree.meta.data = unsaved;
       }
     }
-    const facts = postResolveTreeFacts(tree, { linked, arboristLib, options: opts, path });
+    const hasBundlers =
+      bundlers.unloaded.length > 0 || bundlers.loaded.length > 0 || bundlers.fromBundles.length > 0;
+    const [major, minor, patch] = String(npmVersion || '')
+      .split('.')
+      .map((part) => Number.parseInt(part, 10));
+    const depthWalk =
+      Number.isFinite(major) &&
+      (major < 11 || (major === 11 && (minor < 6 || (minor === 6 && patch < 3))));
+    const facts = postResolveTreeFacts(tree, {
+      linked,
+      includeDepOrder: !linked && hasBundlers && depthWalk,
+      arboristLib,
+      options: opts,
+      path,
+    });
     if (unsaved) {
       facts.unsavedRoot = { name: unsaved.name, version: unsaved.version };
     }

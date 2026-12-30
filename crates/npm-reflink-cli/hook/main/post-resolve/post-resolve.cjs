@@ -239,7 +239,7 @@ function postResolveLinkBins(tree) {
   return bins;
 }
 
-function postResolveTreeFacts(tree, { linked = false, ...context }) {
+function postResolveTreeFacts(tree, { linked = false, includeDepOrder = false, ...context }) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
     : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
@@ -247,11 +247,14 @@ function postResolveTreeFacts(tree, { linked = false, ...context }) {
   if (Object.keys(extraneous).length > 0) {
     skips.extraneous = extraneous;
   }
-  if (!linked) {
-    const linkBins = postResolveLinkBins(tree);
-    return Object.keys(linkBins).length > 0 ? { ...skips, linkBins } : skips;
+  const linkBins = !linked ? postResolveLinkBins(tree) : {};
+  const facts = linked ? { manifestIntegrity: {}, ...skips } : { ...skips };
+  if (Object.keys(linkBins).length > 0) {
+    facts.linkBins = linkBins;
   }
-  const manifestIntegrity = {};
+  if (!linked && !includeDepOrder) {
+    return facts;
+  }
   const depOrder = {};
   const flaggedInstallScript = [];
   const compareKeys = lockfileKeyCompare(tree);
@@ -260,25 +263,23 @@ function postResolveTreeFacts(tree, { linked = false, ...context }) {
       continue;
     }
     const location = node.location.replace(/\\/g, '/');
-    const integrity = !node.isLink && node.package && node.package._integrity;
-    if (typeof integrity === 'string' && integrity) {
-      manifestIntegrity[location] = integrity;
-    }
     const order = !node.isLink && !node.isWorkspace && postResolveDepOrder(node, compareKeys);
     if (order) {
       depOrder[location] = order;
     }
-    if (!node.isLink && !node.isWorkspace && node.package && node.package.hasInstallScript) {
+    if (!linked || node.isLink) {
+      continue;
+    }
+    const pkg = node.package;
+    if (pkg && typeof pkg._integrity === 'string' && pkg._integrity) {
+      facts.manifestIntegrity[location] = pkg._integrity;
+    }
+    if (!node.isWorkspace && pkg && pkg.hasInstallScript) {
       flaggedInstallScript.push(location);
     }
   }
-  const facts = { manifestIntegrity, ...skips };
-  if (Object.keys(depOrder).length > 0) {
-    facts.depOrder = depOrder;
-  }
-  if (flaggedInstallScript.length > 0) {
-    facts.flaggedInstallScript = flaggedInstallScript;
-  }
+  if (Object.keys(depOrder).length > 0) facts.depOrder = depOrder;
+  if (flaggedInstallScript.length > 0) facts.flaggedInstallScript = flaggedInstallScript;
   return facts;
 }
 
