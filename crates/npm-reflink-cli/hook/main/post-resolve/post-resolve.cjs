@@ -191,7 +191,9 @@ function postResolveLocation(node) {
 function postResolvePlaced(result) {
   const lists = result && isPlainJsonObject(result.diff) ? result.diff : {};
   const keys = ['added', 'uncounted', 'changed'];
-  return new Set(keys.flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])));
+  const placed = new Set(keys.flatMap((key) => (Array.isArray(lists[key]) ? lists[key] : [])));
+  result?.skipped?.forEach((location) => placed.delete(location));
+  return placed;
 }
 
 function postResolveMarkGyp(result, tree) {
