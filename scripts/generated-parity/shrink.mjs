@@ -96,27 +96,28 @@ export function classOf({ kind, text }, { inUsage = false } = {}) {
   return `${kind} ${text.slice(0, 3).trim()}${text.includes(': mode ') ? ' mode' : ''}`;
 }
 
-/** The classes of a failing step's differences. Cases that share them likely share their cause. */
-export function signatureOf({ steps }, { shrinkKinds = [] } = {}) {
-  const { run, path, differences } = steps.at(-1);
-  const matching = shrinkKinds.length > 0
-    ? differences.filter((difference) => matchesShrinkKinds(difference, shrinkKinds))
-    : differences;
+/** Returns a classifier bound to the full step's differences so usage headers stay in context. */
+export function classifyDifferences(differences) {
   const usageSigns = new Set();
-  for (const { kind, text } of matching) {
+  for (const { kind, text } of differences) {
     if (kind !== 'stderr') continue;
     const match = NPM_USAGE_HEADER.exec(text);
     if (match) usageSigns.add(match[1]);
   }
-  return [
-    ...new Set(
-      matching.map((difference) => {
-        const sign = difference.kind === 'stderr' ? /^([+-]) /.exec(difference.text)?.[1] : null;
-        const inUsage = Boolean(sign && usageSigns.has(sign));
-        return `${run[0]} ${path.status}: ${classOf(difference, { inUsage })}`;
-      }),
-    ),
-  ].sort();
+  return (difference) => {
+    const sign = difference.kind === 'stderr' ? /^([+-]) /.exec(difference.text)?.[1] : null;
+    return classOf(difference, { inUsage: Boolean(sign && usageSigns.has(sign)) });
+  };
+}
+
+/** The classes of a failing step's differences. Cases that share them likely share their cause. */
+export function signatureOf({ steps }, { shrinkKinds = [] } = {}) {
+  const { run, path, differences } = steps.at(-1);
+  const classify = classifyDifferences(differences);
+  const matching = shrinkKinds.length > 0
+    ? differences.filter((difference) => matchesShrinkKinds(difference, shrinkKinds))
+    : differences;
+  return [...new Set(matching.map((difference) => `${run[0]} ${path.status}: ${classify(difference)}`))].sort();
 }
 
 /**
