@@ -63,9 +63,6 @@ async function postResolveApplyBundles({
   const rank = (node) => (orderIndex ? (orderIndex.get(postResolveLocation(node)) ?? Infinity) : 0);
   const byOrder = (a, b) => a.node.depth - b.node.depth || rank(a.node) - rank(b.node);
   const placed = postResolvePlaced(result);
-  const before = new Map(
-    [...tree.inventory.values()].map((node) => [node, postResolveRecorded(node)]),
-  );
   const shrinkwraps = [];
   const tasks = [];
   const seen = new Set();
@@ -98,6 +95,12 @@ async function postResolveApplyBundles({
       tasks.push({ kind: 'unloaded', node });
     }
   }
+  if (shrinkwraps.length === 0 && tasks.length === 0) {
+    return { changed: false, skippedChanged: false, unloadedCount: 0 };
+  }
+  const before = new Map(
+    [...tree.inventory.values()].map((node) => [node, postResolveRecorded(node)]),
+  );
   shrinkwraps.sort(byOrder);
   tasks.sort(byOrder);
   let ranSkipped = false;

@@ -484,6 +484,26 @@ async function makeProjectTree(dir) {
       `calc:${alpha.location}`,
       `calc:${skippedBundle.location}`,
     ]);
+    const idleTree = {
+      inventory: {
+        get() { return null; },
+        values() { throw new Error('should not scan inventory when there is no bundle work'); },
+      },
+    };
+    assert.deepEqual(
+      await postResolveApplyBundles({
+        fs,
+        arb: { constructor: SpyArborist, options: {} },
+        tree: idleTree,
+        bundlers: { loaded: [], unloaded: [] },
+        skipped: {},
+        result: { diff: { added: [], changed: [], uncounted: [], removed: [] } },
+        orderIndex: null,
+        isOnDisk: () => false,
+        calcDepFlags: () => {},
+      }),
+      { changed: false, skippedChanged: false, unloadedCount: 0 },
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
