@@ -62,15 +62,21 @@ function gzip(bytes) {
 
 /** Splits a case's package version into its package.json and the parts only the tarball shows. */
 function manifestOf(name, version, definition) {
-  const { $bundled = {}, $markBundled = false, $binMode = 0o755, $stale = false, $omitBins = false, ...fields } = definition;
+  const {
+    $bindingGyp = false, $bundled = {}, $markBundled = false,
+    $binMode = 0o755, $stale = false, $omitBins = false, ...fields
+  } = definition;
   return {
     manifest: { name, version, ...fields },
-    bundled: $bundled, markBundled: $markBundled, binMode: $binMode, stale: $stale, omitBins: $omitBins,
+    bindingGyp: $bindingGyp, bundled: $bundled, markBundled: $markBundled,
+    binMode: $binMode, stale: $stale, omitBins: $omitBins,
   };
 }
 
 function addFiles(files, folder, packages, name, version, marked = false) {
-  const { manifest, bundled, binMode, markBundled, omitBins } = manifestOf(name, version, packages[name][version]);
+  const { manifest, bindingGyp, bundled, binMode, markBundled, omitBins } =
+    manifestOf(name, version, packages[name][version]);
+  if (bindingGyp) files.push([`${folder}/binding.gyp`, '{}\n', 0o644]);
   if (marked) manifest.license = 'MIT';
   files.push([`${folder}/package.json`, `${JSON.stringify(manifest, null, 2)}\n`, 0o644]);
   files.push([`${folder}/index.js`, `module.exports = '${name}@${version}${marked ? ' bundled' : ''}';\n`, 0o644]);

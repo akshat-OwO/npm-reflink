@@ -310,23 +310,26 @@ pub(crate) fn unreviewed_in_tree<'n>(
             continue;
         }
         let dir = cwd.join(&node.path);
-        if !node.mutable && !dir.join("binding.gyp").is_file() {
+        let has_binding_gyp = dir.join("binding.gyp").is_file();
+        if !node.mutable && !has_binding_gyp {
             continue;
         }
-        let mut events = read_pkg_install_scripts(&dir, node.mutable && is_git);
+        let package = script_package_for_node(node, true);
+        if !policy.is_unreviewed(&package) {
+            continue;
+        }
+        let mut events = if has_binding_gyp {
+            vec![(LifecycleEvent::Install, "node-gyp rebuild".to_owned())]
+        } else {
+            read_pkg_install_scripts(&dir, is_git)
+        };
         if events.is_empty() {
-            if !node.mutable {
-                continue;
-            }
             events.push((
                 LifecycleEvent::Install,
                 "(install scripts present)".to_owned(),
             ));
         }
-        let package = script_package_for_node(node, true);
-        if policy.is_unreviewed(&package) {
-            unreviewed.push(make_unreviewed_entry(&package, &events));
-        }
+        unreviewed.push(make_unreviewed_entry(&package, &events));
     }
     unreviewed
 }
