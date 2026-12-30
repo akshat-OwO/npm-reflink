@@ -170,6 +170,7 @@ To add a project, append its repository, full commit SHA, path and traits to `co
 
 ```bash
 cargo build --release -p npm-reflink-cli
+node scripts/generated-parity/run.mjs --history --no-shrink             # replay the first 12 reports of #287
 node scripts/generated-parity/run.mjs --ci                              # the fourteen PR projects
 node scripts/generated-parity/run.mjs --ci --control                    # plain npm on both sides
 node scripts/generated-parity/run.mjs --seed scripts-foreground --seed scripts-required
@@ -183,6 +184,7 @@ node scripts/generated-parity/run.mjs --assert-no-hardlinks --cases 30          
 node scripts/generated-parity/run.mjs --resolver --npm 11.11.0 --npm 11 --npm 12 --cases 60  # In-Process Resolver
 ```
 
+- **Replay [#287](https://github.com/akshat-OwO/npm-reflink/issues/287).** `--history` runs all 89 original failing projects from the December 22–29 reports, each on the exact npm release that found it. Select a subset with repeated `--seed`, for example `--history --seed marked-repeat-52526957398.1-81`. A skip fails this run. Use `--no-shrink` for a first pass and inspect `results.json` for known differences. This is an on-demand investigation, outside the PR and nightly suites.
 - **The seed is the project.** `generate.mjs` uses only the seed, so a seed gives the same project on every machine until someone changes the generator. `case.json` in the results keeps working after that.
 - **No network.** Each job has its own registry on a loopback port, and requests to any other host go to a proxy that doesn't exist.
 - **Steps.** Plain npm writes the first lockfile. Then come `npm ci` with an empty cache and Package Store, and edits followed by `npm install` or `npm ci` on the same checkout. The comparison stops at the first step that differs, because the projects are no longer the same after it.
