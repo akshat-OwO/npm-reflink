@@ -49,49 +49,111 @@ function realStoreEntry(fs, { storeEntry }) {
   }
 }
 
-async function postResolveLoadSkippedBundles({
+async function postResolveApplyBundles({
   fs,
   arb,
   tree,
+  bundlers,
   skipped,
-  calcDepFlags,
+  result,
   orderIndex = null,
+  isOnDisk,
+  calcDepFlags,
 }) {
   const rank = (node) => (orderIndex ? (orderIndex.get(postResolveLocation(node)) ?? Infinity) : 0);
-  const reached = Object.entries(skipped)
-    .map(([location, bundle]) => ({ node: tree.inventory.get(location), bundle }))
-    .filter(({ node }) => node)
-    .sort(
-      (a, b) =>
-        Number(b.node.hasShrinkwrap) - Number(a.node.hasShrinkwrap) ||
-        a.node.depth - b.node.depth ||
-        rank(a.node) - rank(b.node),
-    );
-  if (reached.length === 0) {
-    return false;
-  }
+  const byOrder = (a, b) => a.node.depth - b.node.depth || rank(a.node) - rank(b.node);
+  const placed = postResolvePlaced(result);
   const before = new Map(
     [...tree.inventory.values()].map((node) => [node, postResolveRecorded(node)]),
   );
-  for (const { node, bundle } of reached) {
+  const shrinkwraps = [];
+  const tasks = [];
+  const seen = new Set();
+  for (const [location, bundle] of Object.entries(skipped || {})) {
+    const node = tree.inventory.get(location);
+    if (!node) {
+      continue;
+    }
     const storeEntry = realStoreEntry(fs, bundle);
-    if (!storeEntry) {
+    const hasBundleDeps = Boolean(
+      node.package && node.package.bundleDependencies && node.package.bundleDependencies.length > 0,
+    );
+    if (node.hasShrinkwrap) {
+      shrinkwraps.push({ node, bundle, storeEntry, hasBundleDeps });
+    }
+    if (hasBundleDeps || (!node.hasShrinkwrap && !storeEntry)) {
+      seen.add(node);
+      tasks.push({ kind: 'skipped', node, bundle, storeEntry });
+    }
+  }
+  for (const node of (bundlers && bundlers.loaded) || []) {
+    if (!seen.has(node) && placed.has(postResolveLocation(node))) {
+      seen.add(node);
+      tasks.push({ kind: 'loaded', node });
+    }
+  }
+  for (const node of (bundlers && bundlers.unloaded) || []) {
+    if (!seen.has(node) && placed.has(postResolveLocation(node))) {
+      seen.add(node);
+      tasks.push({ kind: 'unloaded', node });
+    }
+  }
+  shrinkwraps.sort(byOrder);
+  tasks.sort(byOrder);
+  let ranSkipped = false;
+  let unloadedCount = 0;
+  for (const { node, bundle, storeEntry, hasBundleDeps } of shrinkwraps) {
+    if (node.root !== tree) {
+      continue;
+    }
+    if (storeEntry) {
+      await postResolveLoadShrinkwrap(arb, node, storeEntry);
+      ranSkipped = true;
+    } else if (!hasBundleDeps) {
       if (bundle.unpacks) {
         postResolveResetContents(node);
       }
       calcDepFlags(node, false);
+      ranSkipped = true;
+    }
+  }
+  for (const task of tasks) {
+    const { node } = task;
+    if (node.root !== tree) {
       continue;
     }
-    if (node.hasShrinkwrap) {
-      await postResolveLoadShrinkwrap(arb, node, storeEntry);
-    }
-    if (node.package.bundleDependencies && node.package.bundleDependencies.length > 0) {
-      await postResolveLoadBundle(arb, node, storeEntry);
+    if (task.kind === 'skipped') {
+      if (task.storeEntry) {
+        await postResolveLoadBundle(arb, node, task.storeEntry);
+      } else {
+        if (task.bundle.unpacks) {
+          postResolveResetContents(node);
+        }
+        calcDepFlags(node, false);
+      }
+      ranSkipped = true;
+    } else if (task.kind === 'loaded') {
+      const unpacked = postResolveBundledNodes(node).filter(
+        (child) => !placed.has(postResolveLocation(child)) && isOnDisk(child),
+      );
+      for (const child of unpacked) {
+        child.resolved = null;
+        child.integrity = null;
+        for (const flag of POST_RESOLVE_FLAGS) {
+          child[flag] = true;
+        }
+      }
+      calcDepFlags(node, false);
+    } else {
+      const source = result.bundleSources?.[postResolveLocation(node)];
+      const dir = source && realStoreEntry(fs, { storeEntry: source });
+      await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
+      unloadedCount += 1;
     }
   }
   const after = [...tree.inventory.values()];
-  return (
+  const changed =
     after.length !== before.size ||
-    after.some((node) => before.get(node) !== postResolveRecorded(node))
-  );
+    after.some((node) => before.get(node) !== postResolveRecorded(node));
+  return { changed, skippedChanged: ranSkipped && changed, unloadedCount };
 }

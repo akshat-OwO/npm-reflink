@@ -195,21 +195,6 @@ function postResolveMarkGyp(result, tree) {
   return changed;
 }
 
-async function postResolveLoadBundles(arb, tree, bundlers, result) {
-  const placed = postResolvePlaced(result);
-  let loaded = 0;
-  for (const node of bundlers) {
-    if (node.root !== tree || !placed.has(postResolveLocation(node))) {
-      continue;
-    }
-    const source = result.bundleSources?.[postResolveLocation(node)];
-    const dir = source && realStoreEntry(require('node:fs'), { storeEntry: source });
-    await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
-    loaded += 1;
-  }
-  return loaded;
-}
-
 function postResolveLinkBins(tree) {
   const bins = {};
   for (const node of tree.inventory.values()) {
@@ -227,7 +212,7 @@ function postResolveLinkBins(tree) {
 
 function postResolveTreeFacts(
   tree,
-  { linked = false, includeDepOrder = false, actualTree = null, ...context },
+  { linked = false, includeDepOrder = false, actualTree = null, installed = null, ...context },
 ) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
@@ -268,7 +253,7 @@ function postResolveTreeFacts(
     }
   }
   if (Object.keys(depOrder).length > 0) facts.depOrder = depOrder;
-  const bundleOrder = includeDepOrder ? postResolveBundleOrder(tree, actualTree) : [];
+  const bundleOrder = includeDepOrder ? postResolveBundleOrder(tree, actualTree, installed) : [];
   if (bundleOrder.length > 0) facts.bundleOrder = bundleOrder;
   if (flaggedInstallScript.length > 0) facts.flaggedInstallScript = flaggedInstallScript;
   return facts;

@@ -168,6 +168,7 @@ async function tryPostResolve(x, r, arb, options) {
       linked,
       includeDepOrder: !linked && hasBundlers && depthWalk,
       actualTree: arb.actualTree,
+      installed: fresh ? null : installed,
       arboristLib,
       options: opts,
       path,
@@ -315,51 +316,37 @@ async function tryPostResolve(x, r, arb, options) {
     );
   const calcDepFlags = (...args) =>
     require(path.join(arboristLib, 'calc-dep-flags.js'))(...args);
-  const readBundles = (loaded) =>
-    postResolveReadBundles({
-      bundlers: loaded,
-      nodes: tree.inventory.values(),
-      result,
-      installed,
-      isOnDisk: (node) => fs.existsSync(path.join(node.path, 'package.json')),
-      calcDepFlags,
-    });
+  const isOnDisk = (node) => fs.existsSync(path.join(node.path, 'package.json'));
   const placed = postResolvePlaced(result);
   const isPlaced = (bundler) => placed.has(postResolveLocation(bundler));
   const orderIndex = Array.isArray(facts.bundleOrder)
     ? new Map(facts.bundleOrder.map((location, index) => [location, index]))
     : null;
-  const orderBundlers = (list) =>
-    orderIndex
-      ? [...list].sort(
-          (a, b) =>
-            a.depth - b.depth ||
-            (orderIndex.get(postResolveLocation(a)) ?? Infinity) -
-              (orderIndex.get(postResolveLocation(b)) ?? Infinity),
-        )
-      : list;
-  const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
+  const keptRead = postResolveReadBundles({
+    bundlers: bundlers.loaded.filter((bundler) => !isPlaced(bundler)),
+    nodes: tree.inventory.values(),
+    result,
+    installed,
+    isOnDisk,
+    calcDepFlags,
+  });
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
-  const skippedLoaded = await postResolveLoadSkippedBundles({
+  const bundlesApplied = await postResolveApplyBundles({
     fs,
     arb,
     tree,
+    bundlers,
     skipped: skippedBundlers,
-    calcDepFlags,
+    result,
     orderIndex,
+    isOnDisk,
+    calcDepFlags,
   });
-  const placedRead = readBundles(orderBundlers(bundlers.loaded.filter(isPlaced)));
-  let bundlesLoaded = 0;
-  if (bundlers.unloaded.length > 0) {
-    bundlesLoaded = await postResolveLoadBundles(
-      arb,
-      tree,
-      orderBundlers(bundlers.unloaded),
-      result,
-    );
-  }
   const shadowsChanged = postResolveDropShadowed(bundlers, skippedBundlers, result);
-  if (AuditReport && (bundlers.unloaded.length > 0 || skippedLoaded || shadowsChanged)) {
+  if (
+    AuditReport &&
+    (bundlers.unloaded.length > 0 || bundlesApplied.skippedChanged || shadowsChanged)
+  ) {
     audit = AuditReport.load(tree, { ...arb.options });
   }
   const treeChanged =
@@ -367,11 +354,10 @@ async function tryPostResolve(x, r, arb, options) {
     gypMarked ||
     bundlesPruned ||
     manifestsReplaced ||
-    skippedLoaded ||
     shadowsChanged ||
     keptRead ||
-    placedRead ||
-    bundlesLoaded > 0;
+    bundlesApplied.changed ||
+    bundlesApplied.unloadedCount > 0;
   const usePackageLock =
     typeof arb[Symbol.for('usePackageLock')] === 'boolean'
       ? arb[Symbol.for('usePackageLock')]

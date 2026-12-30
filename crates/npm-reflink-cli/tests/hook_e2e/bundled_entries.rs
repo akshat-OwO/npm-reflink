@@ -329,3 +329,166 @@ for (const [what, downloads, options, expected] of [
 
     run_with_npm_dir(SCRIPT);
 }
+
+#[test]
+fn post_resolve_bundle_order_uses_installed_state_and_schedules_across_categories() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { postResolveApplyBundles, tryPostResolve } = require(process.argv[1]);
+const arborist = path.dirname(require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] }));
+const arboristLib = path.join(arborist, 'lib');
+const Node = require(path.join(arboristLib, 'node.js'));
+const Shrinkwrap = require(path.join(arboristLib, 'shrinkwrap.js'));
+
+function makeSpawn(reply, captured) {
+  return () => {
+    const child = new EventEmitter();
+    const chunks = [];
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stdin.on('data', (chunk) => chunks.push(String(chunk)));
+    child.stdin.on('end', () => {
+      const raw = chunks.join('');
+      const sep = raw.indexOf('\0');
+      captured.push(JSON.parse(raw.slice(sep + 1)));
+      child.stdout.end(`${JSON.stringify(reply)}\n`);
+      child.emit('close', 0, null);
+    });
+    child.kill = () => {};
+    return child;
+  };
+}
+
+async function makeProjectTree(dir) {
+  const root = new Node({
+    path: dir,
+    pkg: { name: 'proj', version: '1.0.0', dependencies: { alpha: '1.0.0', zeta: '2.0.0', target: '1.0.0' } },
+  });
+  const meta = await Shrinkwrap.load({ path: dir });
+  meta.filename = path.join(dir, 'package-lock.json');
+  meta.save = async () => {};
+  root.meta = meta;
+  const alpha = new Node({
+    parent: root, name: 'alpha', integrity: 'sha512-AAAA',
+    pkg: { name: 'alpha', version: '1.0.0', bundleDependencies: ['inner'], dependencies: { inner: '1.0.0' } },
+  });
+  new Node({
+    parent: alpha, name: 'inner', inBundle: true,
+    pkg: { name: 'inner', version: '1.0.0', peerDependencies: { target: '1.0.0' }, peerDependenciesMeta: { target: { optional: true } } },
+  });
+  const zeta = new Node({
+    parent: root, name: 'zeta', integrity: 'sha512-ZZZZ',
+    pkg: { name: 'zeta', version: '2.0.0', bundleDependencies: ['inner'], dependencies: { inner: '1.0.0' } },
+  });
+  new Node({ parent: root, name: 'target', pkg: { name: 'target', version: '1.0.0' } });
+  return { root, alpha, zeta };
+}
+
+(async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'post-resolve-order-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'node_modules', '.package-lock.json'),
+      JSON.stringify({
+        name: 'proj', lockfileVersion: 3,
+        packages: {
+          'node_modules/zeta': { version: '1.0.0', integrity: 'sha512-OLD' },
+        },
+      }),
+    );
+
+    const runTry = async (command) => {
+      process.env.npm_command = command;
+      const { root } = await makeProjectTree(dir);
+      const captured = [];
+      const loaded = [];
+      class FakeArborist {
+        constructor(opts) { this.options = opts; }
+        async loadActual({ root: node }) { loaded.push(node.location); }
+      }
+      const arb = Object.assign(new FakeArborist({ audit: false, binLinks: false, save: false }), {
+        path: dir,
+        actualTree: null,
+        buildIdealTree: async () => root,
+      });
+      const reply = {
+        status: 'done',
+        diff: { added: ['node_modules/alpha'], changed: ['node_modules/zeta'], uncounted: [], removed: [] },
+      };
+      const x = {
+        fs, path, npmDir: process.argv[2], npmVersion: '11.6.1', arboristLib,
+        resolveDownloading: new Set(), resolveLookups: new Map(), resolveInflight: new Map(),
+        resolvePrefetched: new Set(), postResolve: { args: [] }, bin: 'stub',
+        spawn: makeSpawn(reply, captured),
+      };
+      const res = await tryPostResolve(x, { readReifySource: () => '' }, arb, { save: false });
+      assert.equal(res, root);
+      return { facts: captured[0], loaded };
+    };
+
+    const updated = await runTry('install');
+    assert.deepEqual(updated.facts.bundleOrder, ['node_modules/alpha', 'node_modules/zeta']);
+    assert.deepEqual(updated.loaded, ['node_modules/zeta']);
+
+    const freshCi = await runTry('ci');
+    assert.deepEqual(freshCi.facts.bundleOrder, ['node_modules/zeta', 'node_modules/alpha']);
+
+    const { root, alpha, zeta } = await makeProjectTree(dir);
+    const deepHost = new Node({ parent: root, name: 'holder', pkg: { name: 'holder', version: '1.0.0' } });
+    const shrunk = new Node({
+      parent: deepHost, name: 'shrunk', hasShrinkwrap: true,
+      pkg: { name: 'shrunk', version: '1.0.0', _hasShrinkwrap: true },
+    });
+    shrunk.hasShrinkwrap = true;
+    const skippedBundle = new Node({
+      parent: deepHost, name: 'deep',
+      pkg: { name: 'deep', version: '1.0.0', bundleDependencies: ['leaf'] },
+    });
+    const storeDir = path.join(dir, 'store-shrunk');
+    fs.mkdirSync(storeDir, { recursive: true });
+    const steps = [];
+    class SpyArborist {
+      constructor(opts) { this.options = opts; }
+      async loadVirtual({ root: node }) { steps.push(`shrinkwrap:${node.location}`); }
+      async loadActual({ root: node }) { steps.push(`unloaded:${node.location}`); }
+    }
+    const orderIndex = new Map([
+      [zeta.location, 0],
+      [alpha.location, 1],
+      [skippedBundle.location, 2],
+      [shrunk.location, 3],
+    ]);
+    await postResolveApplyBundles({
+      fs,
+      arb: { constructor: SpyArborist, options: {} },
+      tree: root,
+      bundlers: { loaded: [alpha], unloaded: [zeta] },
+      skipped: {
+        [shrunk.location]: { unpacks: true, storeEntry: storeDir },
+        [skippedBundle.location]: { unpacks: false },
+      },
+      result: { diff: { added: [alpha.location, zeta.location], changed: [], uncounted: [], removed: [] } },
+      orderIndex,
+      isOnDisk: () => false,
+      calcDepFlags: (node) => { steps.push(`calc:${node.location}`); },
+    });
+    assert.deepEqual(steps, [
+      `shrinkwrap:${shrunk.location}`,
+      `unloaded:${zeta.location}`,
+      `calc:${alpha.location}`,
+      `calc:${skippedBundle.location}`,
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+"#;
+
+    run_with_npm_dir(SCRIPT);
+}
