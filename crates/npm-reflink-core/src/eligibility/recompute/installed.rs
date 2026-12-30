@@ -125,13 +125,13 @@ impl Plan {
         } else {
             Default::default()
         };
-        self.recomputed.changes_installed_bundles = bundled
-            .iter()
-            .any(|(loc, flags)| recorded.get(loc).is_none_or(|old| !flags.saves_like(*old)));
         let mut flags = std::mem::take(&mut self.recomputed.changed_by_loading);
         flags.extend(bundled);
         self.recomputed.installed_bundles = flags.clone();
         flags.extend(walked);
+        self.recomputed.changes_installed_bundles = flags
+            .iter()
+            .any(|(loc, flags)| recorded.get(loc).is_none_or(|old| !flags.saves_like(*old)));
         let writes_later = self.writes_lockfile_later();
         if self.saves_lockfile && !writes_later {
             let installed = RecomputedFields {

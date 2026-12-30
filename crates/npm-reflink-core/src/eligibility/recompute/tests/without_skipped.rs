@@ -253,3 +253,54 @@ fn omitted_optional_dependency_marks_workspace_bundled_package_as_peer() {
         }
     }
 }
+
+#[test]
+fn a_kept_bundle_saves_the_peer_flag_npm_resolved_for_its_host() {
+    let root = json!({"name": "project", "dependencies": {"host": "1.0.0"}});
+    let host = entry(
+        "host",
+        json!({
+            "bundleDependencies": ["inner"], "dependencies": {"inner": "1.0.0"},
+        }),
+    );
+    for peer in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let dir = dir.path();
+        let mut inner = json!({"version": "1.0.0", "inBundle": true});
+        if !peer {
+            inner["peerDependencies"] = json!({"host": "1.0.0"});
+        }
+        let mut packages = json!({"": root, HOST: host, INNER: inner});
+        let mut installed = json!({HOST: host, INNER: inner});
+        if peer {
+            packages[HOST]["peer"] = json!(true);
+        } else {
+            installed[HOST]["peer"] = json!(true);
+        }
+        let lock = |packages| json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
+        let raw = lock(packages).to_string();
+        write(dir, "package.json", &root);
+        write(dir, HIDDEN_LOCKFILE_REL, &lock(installed));
+        let manifests = ProjectManifests::load_from_dir(dir).unwrap();
+        let resolved = IntegrityDirs {
+            resolved_lockfile: Some(raw.clone().into()),
+            ..IntegrityDirs::default()
+        };
+        let mut plan = planned_with(dir, "11.6.1", "install", &resolved);
+        assert!(
+            plan.recomputed.changed_by_loading.contains_key(HOST),
+            "peer={peer}"
+        );
+        plan.use_installed_bundles(dir, &raw, &manifests, None)
+            .unwrap();
+        assert!(!plan.recomputed.keeps_hidden_lockfile(true), "peer={peer}");
+        let saved =
+            format_hidden_lockfile_with_mode(&raw, &plan, &manifests, HiddenBinMode::PreserveRaw)
+                .unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            saved["packages"][HOST].get("peer"),
+            peer.then_some(&json!(true))
+        );
+    }
+}
