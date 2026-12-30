@@ -157,6 +157,41 @@ const { version, dependencies, ...others } = Shrinkwrap.metaFromNode(tree.fetche
 assert.deepEqual([version, dependencies], [packed.version, packed.dependencies]);
 assert.deepEqual(['integrity', 'deprecated', 'name'].filter((key) => key in others), []);
 assert.equal(tree.fetched.edgesOut.get('kept').to, tree.kept);
+
+const {
+  postResolveTreeFacts, postResolvePutBackBundled, postResolveKeepInstalledBundles,
+} = require(process.argv[1]);
+const ideal = load();
+const actual = load();
+const root = ideal.bundler.root;
+delete root.inert;
+(async () => {
+  const context = { path, arboristLib: path.join(arborist, 'lib'), installed: {}, options: {} };
+  ideal.bundler.integrity = actual.bundler.integrity = 'sha512-AAAA';
+  const nested = new Node({
+    parent: ideal.fetched, name: 'shared', optional: true,
+    pkg: { name: 'shared', version: '1.0.0', os: ['never'] },
+  });
+  const shared = new Node({
+    parent: root, name: 'shared', optional: true,
+    pkg: { name: 'shared', version: '1.0.0' },
+  });
+  const unsupported = () => postResolveTreeFacts(root, context).unsupported;
+  assert.deepEqual(unsupported(), [at('fetched') + '/node_modules/shared']);
+  const arb = { loadActual: async () => actual.bundler.root };
+  assert.equal(await postResolvePutBackBundled(arb, root, context), null);
+  assert.notEqual(nested.root, root);
+  assert.equal(root.inventory.get('node_modules/shared'), shared);
+  assert.deepEqual(unsupported(), []);
+
+  const installed = {
+    [ideal.bundler.location]: { integrity: ideal.bundler.integrity },
+    [at('extra')]: { version: '1.0.0', optional: true, extraneous: true, inBundle: true, os: ['never'] },
+  };
+  const bundles = { loaded: [ideal.bundler], unloaded: [] };
+  assert.equal(postResolveKeepInstalledBundles(bundles, { tree: root, installed }), true);
+  assert.deepEqual(unsupported(), [at('extra')]);
+})().catch((err) => { console.error(err); process.exitCode = 1; });
 "#;
 
     run_with_npm_dir(SCRIPT);

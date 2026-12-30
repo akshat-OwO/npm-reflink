@@ -55,6 +55,8 @@ for (const name of [
   'postResolveGrant',
   'runPostResolve',
   'postResolveTreeFacts',
+  'postResolvePutBackBundled',
+  'postResolveKeepInstalledBundles',
   'postResolveNormalizeBins',
   'postResolveReadBundles',
   'postResolveRejectedInBundle',

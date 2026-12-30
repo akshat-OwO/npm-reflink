@@ -65,6 +65,9 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
       kept = true;
     }
   }
+  if (kept) {
+    unsupportedByTree.delete(tree);
+  }
   return kept;
 }
 
