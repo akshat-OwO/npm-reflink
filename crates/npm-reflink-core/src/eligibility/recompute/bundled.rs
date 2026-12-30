@@ -26,6 +26,7 @@ pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     unpacked: Option<&'g BTreeSet<String>>,
     bundle_order: Option<&'g [String]>,
     package_order: &'g [Cow<'a, str>],
+    key_orders: Option<&'g BTreeMap<String, crate::linked::ManifestKeyOrder>>,
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
@@ -45,18 +46,20 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             unpacked: None,
             bundle_order: None,
             package_order: &[],
+            key_orders: None,
         }
     }
 
     pub(in crate::eligibility) fn with_order(
         mut self,
-        unpacked: Option<&'g BTreeSet<String>>,
-        bundle_order: Option<&'g [String]>,
+        known: crate::eligibility::evaluate::KnownPackages<'g>,
         package_order: &'g [Cow<'a, str>],
+        key_orders: Option<&'g BTreeMap<String, crate::linked::ManifestKeyOrder>>,
     ) -> Self {
-        self.unpacked = unpacked;
-        self.bundle_order = bundle_order;
+        self.unpacked = known.unpacked;
+        self.bundle_order = known.bundle_order;
         self.package_order = package_order;
+        self.key_orders = key_orders;
         self
     }
 
@@ -73,6 +76,12 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         let walk = self.recalculation.walk();
         let calculated = self.calculated.unwrap_or_else(|| graph.recorded(walk));
         fields.bundle_walk = Some(walk);
+        if let Some(order) = self.bundle_order {
+            fields.bundle_order = order.to_vec();
+        }
+        if let Some(orders) = self.key_orders {
+            fields.key_orders = orders.clone();
+        }
         let diff_ranks: BTreeMap<&str, usize> = self
             .bundle_order
             .into_iter()
@@ -228,10 +237,59 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                     nodes,
                     packages,
                     skipped_bundlers,
+                    self.package_order,
                     fields,
                 );
         }
     }
+}
+
+pub(super) fn walk_skipped_bundlers<'g, 'a: 'g>(
+    graph: &FlagGraph<'g, 'a>,
+    packages: &Packages<'_>,
+    skipped_bundlers: &BTreeMap<String, SkippedBundler>,
+    bundle_order: &[String],
+    package_order: &[Cow<'_, str>],
+    flags: &mut [DepFlags],
+    walk: FlagWalk,
+) {
+    let (bundles, hidden_edges) = skipped_bundles_of(skipped_bundlers, packages);
+    let diff_ranks: BTreeMap<&str, usize> = bundle_order
+        .iter()
+        .enumerate()
+        .map(|(i, loc)| (loc.as_str(), i))
+        .collect();
+    let lock_ranks: BTreeMap<&str, usize> = package_order
+        .iter()
+        .enumerate()
+        .map(|(i, loc)| (loc.as_ref(), i))
+        .collect();
+    let mut ordered: Vec<(&str, &[&str])> = bundles
+        .iter()
+        .map(|(&loc, children)| (loc, children.as_slice()))
+        .collect();
+    ordered.sort_by(|&(a, _), &(b, _)| compare_bundle_order(a, b, &diff_ranks, &lock_ranks));
+    let mut persistent: Option<FlagGraph<'g, 'a>> = None;
+    let mut indices = Vec::with_capacity(ordered.len());
+    for (bundler, children) in ordered {
+        let Some(bundler_idx) = graph.index_of(bundler) else {
+            continue;
+        };
+        let children: Vec<usize> = children
+            .iter()
+            .filter_map(|loc| graph.index_of(loc))
+            .collect();
+        indices.push(bundler_idx);
+        if let Some(hidden) = hidden_edges.get(bundler) {
+            persistent
+                .get_or_insert_with(|| graph.clone())
+                .remove_edges(bundler_idx, hidden);
+        }
+        let active = persistent.as_ref().unwrap_or(graph);
+        active.calc_loaded(bundler_idx, &children, flags, walk);
+    }
+    let active = persistent.as_ref().unwrap_or(graph);
+    active.keep_needed_shadows(&indices, flags);
 }
 
 fn nm_ancestors(loc: &str) -> Vec<&str> {

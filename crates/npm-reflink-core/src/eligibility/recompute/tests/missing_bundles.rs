@@ -512,3 +512,130 @@ fn bundles_load_in_reverse_lockfile_and_diff_order_on_npm_11_6_1() {
         Some(true)
     );
 }
+
+#[test]
+fn repeat_install_with_kept_bundle_replays_skipped_bundlers_in_order_and_hides_unlisted_edges() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({
+        "name": "project",
+        "dependencies": {"kept": "1.0.0", "asks": "1.0.0", "target": "1.0.0"},
+        "optionalDependencies": {"unfit": "1.0.0"},
+    });
+    let optional = |name: &str, fields| with_flags(entry(name, fields), &["optional"]);
+    let packages = json!({
+        "": root,
+        "node_modules/kept": entry("kept", json!({
+            "bundleDependencies": ["inner"],
+            "dependencies": {"inner": "1.0.0"},
+        })),
+        "node_modules/kept/node_modules/inner": {"version": "1.0.0", "inBundle": true},
+        "node_modules/asks": entry("asks", json!({
+            "peerDependencies": {"shadowed": "1.0.0"},
+            "peerDependenciesMeta": {"shadowed": {"optional": true}},
+        })),
+        "node_modules/shadowed": entry("shadowed", json!({"peer": true})),
+        "node_modules/target": entry("target", json!({})),
+        "node_modules/unfit": optional("unfit", json!({
+            "os": ["win32"],
+            "dependencies": {"alpha": "1.0.0", "zeta": "1.0.0", "host": "1.0.0"},
+        })),
+        "node_modules/alpha": optional("alpha", json!({
+            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+            "bundleDependencies": ["inner"],
+            "dependencies": {"inner": "1.0.0", "target": "1.0.0"},
+        })),
+        "node_modules/alpha/node_modules/inner": {
+            "version": "1.0.0", "inBundle": true, "optional": true,
+        },
+        "node_modules/zeta": optional("zeta", json!({
+            "integrity": "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA==",
+            "bundleDependencies": ["inner"],
+            "dependencies": {"inner": "1.0.0"},
+        })),
+        "node_modules/zeta/node_modules/inner": {
+            "version": "1.0.0", "inBundle": true, "optional": true,
+            "peerDependencies": {"target": "1.0.0"},
+            "peerDependenciesMeta": {"target": {"optional": true}},
+        },
+        "node_modules/host": optional("host", json!({
+            "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA==",
+            "bundleDependencies": ["shadowed"],
+            "dependencies": {"shadowed": "1.0.0"},
+        })),
+    });
+    let mut installed = packages.clone();
+    for missing in [
+        "",
+        "node_modules/unfit",
+        "node_modules/alpha",
+        "node_modules/alpha/node_modules/inner",
+        "node_modules/zeta",
+        "node_modules/zeta/node_modules/inner",
+        "node_modules/host",
+    ] {
+        installed.as_object_mut().unwrap().remove(missing);
+    }
+    let store = Store::new(dir.join("store"));
+    for (loc, bundled, manifest) in [
+        (
+            "node_modules/alpha",
+            "node_modules/inner/package.json",
+            json!({"name": "inner", "version": "1.0.0"}),
+        ),
+        (
+            "node_modules/zeta",
+            "node_modules/inner/package.json",
+            json!({
+                "name": "inner", "version": "1.0.0",
+                "peerDependencies": {"target": "1.0.0"},
+                "peerDependenciesMeta": {"target": {"optional": true}},
+            }),
+        ),
+        (
+            "node_modules/host",
+            "node_modules/shadowed/package.json",
+            json!({"name": "shadowed", "version": "1.0.0"}),
+        ),
+    ] {
+        let integrity: Integrity = packages[loc]["integrity"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        write(&store.entry_path(&integrity), bundled, &manifest);
+    }
+    let lock = json!({
+        "name": "project", "lockfileVersion": 3, "requires": true, "packages": packages,
+    });
+    let hidden = json!({
+        "name": "project", "lockfileVersion": 3, "packages": installed,
+    });
+    write(dir, "package.json", &root);
+    write(dir, "package-lock.json", &lock);
+    write(dir, "node_modules/.package-lock.json", &hidden);
+    let lock_raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    let manifests = ProjectManifests::load_from_dir(dir).unwrap();
+    let dirs = IntegrityDirs {
+        store_dir: Some(store.root().to_owned()),
+        resolved_lockfile: Some(lock_raw.clone().into()),
+        resolved_bundle_order: Some(Arc::new(vec![
+            "node_modules/alpha".to_owned(),
+            "node_modules/zeta".to_owned(),
+            "node_modules/host".to_owned(),
+            "node_modules/kept".to_owned(),
+        ])),
+        ..IntegrityDirs::default()
+    };
+    let mut plan = planned_with(dir, "11.6.1", "install", &dirs);
+    plan.use_installed_bundles(dir, &lock_raw, &manifests, None)
+        .unwrap();
+    assert_eq!(
+        plan.recomputed
+            .flags
+            .get("node_modules/target")
+            .map(|f| f.peer),
+        Some(true)
+    );
+    assert_eq!(plan.recomputed.flags.get("node_modules/shadowed"), None);
+}

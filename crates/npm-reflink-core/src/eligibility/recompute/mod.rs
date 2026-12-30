@@ -31,6 +31,8 @@ pub(crate) struct RecomputedFields {
     pub(crate) root_name: Option<String>,
     pub(crate) unsaved_root: Option<Arc<crate::hidden_lockfile::UnsavedRoot>>,
     pub(crate) bundle_walk: Option<FlagWalk>,
+    pub(crate) bundle_order: Vec<String>,
+    pub(crate) key_orders: BTreeMap<String, crate::linked::ManifestKeyOrder>,
     pub(crate) forgets_skipped: bool,
     pub(crate) skipped_registry_bundle: bool,
     pub(crate) installed_tree_changes_flags: bool,

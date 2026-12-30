@@ -132,42 +132,24 @@ function postResolveRecorded(node) {
   return JSON.stringify([node.resolved || null, node.integrity || null, postResolveFlagBits(node)]);
 }
 
-function postResolveReadBundles({ bundlers, nodes, result, installed, isOnDisk, calcDepFlags }) {
-  const placed = postResolvePlaced(result);
-  const walksAgain = bundlers.some((bundler) => placed.has(postResolveLocation(bundler)));
-  const reachable = walksAgain ? [...nodes] : [];
-  const flagsBefore = reachable.map(postResolveFlagBits);
+function postResolveReadBundles({ bundlers, result, installed }) {
   const computed = (result && result.bundleFlags) || {};
   let changed = false;
   for (const bundler of bundlers) {
     const children = postResolveBundledNodes(bundler);
     const before = children.map(postResolveRecorded);
-    if (placed.has(postResolveLocation(bundler))) {
-      const unpacked = children.filter(
-        (node) => !placed.has(postResolveLocation(node)) && isOnDisk(node),
-      );
-      for (const node of unpacked) {
-        node.resolved = null;
-        node.integrity = null;
-        for (const flag of POST_RESOLVE_FLAGS) {
-          node[flag] = true;
-        }
+    for (const node of children) {
+      const entry = installed[postResolveLocation(node)];
+      if (!entry) {
+        continue;
       }
-      calcDepFlags(bundler, false);
-    } else {
-      for (const node of children) {
-        const entry = installed[postResolveLocation(node)];
-        if (!entry) {
-          continue;
-        }
-        node.resolved = entry.resolved || null;
-        node.integrity = entry.integrity || null;
-        postResolveSetFlags(node, computed[postResolveLocation(node)] || entry);
-      }
+      node.resolved = entry.resolved || null;
+      node.integrity = entry.integrity || null;
+      postResolveSetFlags(node, computed[postResolveLocation(node)] || entry);
     }
     changed ||= children.some((node, i) => postResolveRecorded(node) !== before[i]);
   }
-  return changed || reachable.some((node, i) => postResolveFlagBits(node) !== flagsBefore[i]);
+  return changed;
 }
 
 function postResolveLocation(node) {

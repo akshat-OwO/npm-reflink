@@ -40,6 +40,28 @@ function postResolveResetContents(node) {
   }
 }
 
+function unlistedBundledEdges(node) {
+  const pkg = node && node.package;
+  const bd = pkg && pkg.bundleDependencies;
+  const names = Array.isArray(bd)
+    ? bd
+    : bd === true && isPlainJsonObject(pkg.dependencies)
+      ? Object.keys(pkg.dependencies)
+      : [];
+  const prefix = `${postResolveLocation(node)}/node_modules/`;
+  const hidden = [];
+  for (const name of names) {
+    if (typeof name !== 'string' || !node.edgesOut) {
+      continue;
+    }
+    const edge = node.edgesOut.get(name);
+    if (edge && edge.to && !postResolveLocation(edge.to).startsWith(prefix)) {
+      hidden.push([name, edge]);
+    }
+  }
+  return hidden;
+}
+
 function realStoreEntry(fs, { storeEntry }) {
   try {
     return storeEntry ? fs.realpathSync(storeEntry) : null;
@@ -105,53 +127,66 @@ async function postResolveApplyBundles({
   tasks.sort(byOrder);
   let ranSkipped = false;
   let unloadedCount = 0;
-  for (const { node, bundle, storeEntry, hasBundleDeps } of shrinkwraps) {
-    if (node.root !== tree) {
-      continue;
-    }
-    if (storeEntry) {
-      await postResolveLoadShrinkwrap(arb, node, storeEntry);
-      ranSkipped = true;
-    } else if (!hasBundleDeps) {
-      if (bundle.unpacks) {
-        postResolveResetContents(node);
+  const hiddenEdges = [];
+  try {
+    for (const { node, bundle, storeEntry, hasBundleDeps } of shrinkwraps) {
+      if (node.root !== tree) {
+        continue;
       }
-      calcDepFlags(node, false);
-      ranSkipped = true;
-    }
-  }
-  for (const task of tasks) {
-    const { node } = task;
-    if (node.root !== tree) {
-      continue;
-    }
-    if (task.kind === 'skipped') {
-      if (task.storeEntry) {
-        await postResolveLoadBundle(arb, node, task.storeEntry);
-      } else {
-        if (task.bundle.unpacks) {
+      if (storeEntry) {
+        await postResolveLoadShrinkwrap(arb, node, storeEntry);
+        ranSkipped = true;
+      } else if (!hasBundleDeps) {
+        if (bundle.unpacks) {
           postResolveResetContents(node);
         }
         calcDepFlags(node, false);
+        ranSkipped = true;
       }
-      ranSkipped = true;
-    } else if (task.kind === 'loaded') {
-      const unpacked = postResolveBundledNodes(node).filter(
-        (child) => !placed.has(postResolveLocation(child)) && isOnDisk(child),
-      );
-      for (const child of unpacked) {
-        child.resolved = null;
-        child.integrity = null;
-        for (const flag of POST_RESOLVE_FLAGS) {
-          child[flag] = true;
+    }
+    for (const task of tasks) {
+      const { node } = task;
+      if (node.root !== tree) {
+        continue;
+      }
+      if (task.kind === 'skipped') {
+        if (task.storeEntry) {
+          await postResolveLoadBundle(arb, node, task.storeEntry);
+        } else {
+          if (task.bundle.unpacks) {
+            postResolveResetContents(node);
+            for (const [name, edge] of unlistedBundledEdges(node)) {
+              node.edgesOut.delete(name);
+              hiddenEdges.push([node, name, edge]);
+            }
+          }
+          calcDepFlags(node, false);
         }
+        ranSkipped = true;
+      } else if (task.kind === 'loaded') {
+        const unpacked = postResolveBundledNodes(node).filter(
+          (child) => !placed.has(postResolveLocation(child)) && isOnDisk(child),
+        );
+        for (const child of unpacked) {
+          child.resolved = null;
+          child.integrity = null;
+          for (const flag of POST_RESOLVE_FLAGS) {
+            child[flag] = true;
+          }
+        }
+        calcDepFlags(node, false);
+      } else {
+        const source = result.bundleSources?.[postResolveLocation(node)];
+        const dir = source && realStoreEntry(fs, { storeEntry: source });
+        await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
+        unloadedCount += 1;
       }
-      calcDepFlags(node, false);
-    } else {
-      const source = result.bundleSources?.[postResolveLocation(node)];
-      const dir = source && realStoreEntry(fs, { storeEntry: source });
-      await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
-      unloadedCount += 1;
+    }
+  } finally {
+    for (const [node, name, edge] of hiddenEdges) {
+      if (!node.edgesOut.has(name)) {
+        node.edgesOut.set(name, edge);
+      }
     }
   }
   const after = [...tree.inventory.values()];

@@ -283,24 +283,6 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         self.unset_from(bundler, flags, walk);
     }
 
-    pub(crate) fn calc_skipped_bundlers<'s>(
-        &self,
-        skipped: impl Iterator<Item = &'s String>,
-        flags: &mut [DepFlags],
-        walk: FlagWalk,
-    ) {
-        let mut bundlers: Vec<&String> = skipped.collect();
-        bundlers.sort_by_key(|loc| crate::eligibility::node_modules_depth(loc));
-        let bundlers: Vec<usize> = bundlers
-            .into_iter()
-            .filter_map(|loc| self.index_of(loc))
-            .collect();
-        for &bundler in &bundlers {
-            self.calc_loaded(bundler, &[], flags, walk);
-        }
-        self.keep_needed_shadows(&bundlers, flags);
-    }
-
     fn unset_from(&self, start: usize, flags: &mut [DepFlags], walk: FlagWalk) {
         match walk {
             FlagWalk::Queue => self.unset_by_queue(start, flags),

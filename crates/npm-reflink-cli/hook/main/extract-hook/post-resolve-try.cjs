@@ -324,11 +324,8 @@ async function tryPostResolve(x, r, arb, options) {
     : null;
   const keptRead = postResolveReadBundles({
     bundlers: bundlers.loaded.filter((bundler) => !isPlaced(bundler)),
-    nodes: tree.inventory.values(),
     result,
     installed,
-    isOnDisk,
-    calcDepFlags,
   });
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
   const bundlesApplied = await postResolveApplyBundles({
