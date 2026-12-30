@@ -1,3 +1,57 @@
+function postResolveBundledNodes(bundler) {
+  const nodes = [];
+  const pending = [bundler];
+  while (pending.length > 0) {
+    for (const child of pending.pop().children.values()) {
+      if (child.inBundle) {
+        nodes.push(child);
+        pending.push(child);
+      }
+    }
+  }
+  return nodes;
+}
+
+function postResolveBundleOrder(tree, actual) {
+  const allKids = (node) => {
+    const kids = new Map();
+    if (!node) {
+      return kids;
+    }
+    const target = node.isRoot && node.isLink ? node.target : node;
+    for (const n of [target, ...(target.fsChildren || [])]) {
+      if (!n || !n.children) {
+        continue;
+      }
+      for (const kid of n.children.values()) {
+        kids.set(kid.path || kid.location, kid);
+      }
+    }
+    return kids;
+  };
+  const order = [];
+  const stack = [[actual || null, tree]];
+  while (stack.length > 0) {
+    const [act, ideal] = stack.pop();
+    if (ideal && !ideal.isProjectRoot) {
+      const bundled = ideal.package && ideal.package.bundleDependencies;
+      if (bundled && bundled.length) {
+        order.push(postResolveLocation(ideal));
+      }
+    }
+    const actualKids = allKids(act);
+    const idealKids = allKids(ideal);
+    const paths = new Set([...actualKids.keys(), ...idealKids.keys()]);
+    for (const p of paths) {
+      const nextIdeal = idealKids.get(p);
+      if (nextIdeal) {
+        stack.push([actualKids.get(p) || null, nextIdeal]);
+      }
+    }
+  }
+  return order;
+}
+
 function postResolveIsNew(node) {
   return Boolean(node.package && node.package._from);
 }

@@ -193,10 +193,30 @@ delete root.inert;
   assert.deepEqual(unsupported(), [at('extra')]);
 
   ideal.bundler.package.dependencies = { z: '1.0.0', a: '1.0.0' };
+  const second = new Node({
+    parent: root, name: 'a-b',
+    pkg: { name: 'a-b', version: '1.0.0', bundleDependencies: ['x'] },
+  });
+  const first = new Node({
+    parent: root, name: 'a_b',
+    pkg: { name: 'a_b', version: '1.0.0', bundleDependencies: ['x'] },
+  });
   assert.equal(postResolveTreeFacts(root, context).depOrder, undefined);
+  assert.equal(postResolveTreeFacts(root, context).bundleOrder, undefined);
+  const withOrder = postResolveTreeFacts(root, { ...context, includeDepOrder: true });
   assert.deepEqual(
-    postResolveTreeFacts(root, { ...context, includeDepOrder: true }).depOrder,
+    withOrder.depOrder,
     { [ideal.bundler.location]: { dependencies: ['z', 'a'] } },
+  );
+  assert.deepEqual(
+    withOrder.bundleOrder,
+    [first.location, second.location, ideal.bundler.location],
+  );
+  const prevRoot = new Node({ path: root.path, pkg: { name: 'root', version: '1.0.0' } });
+  new Node({ parent: prevRoot, name: 'a_b', pkg: { name: 'a_b', version: '1.0.0' } });
+  assert.deepEqual(
+    postResolveTreeFacts(root, { ...context, includeDepOrder: true, actualTree: prevRoot }).bundleOrder,
+    [second.location, ideal.bundler.location, first.location],
   );
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 "#;

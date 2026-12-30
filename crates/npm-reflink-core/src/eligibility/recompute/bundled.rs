@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use super::*;
 use crate::{
     eligibility::{
@@ -5,7 +7,8 @@ use crate::{
         node_modules_depth,
     },
     extraneous::is_at_or_below,
-    ideal_tree::LazyFlagGraph,
+    hidden_lockfile::en_locale_cmp,
+    ideal_tree::{FlagGraph, LazyFlagGraph},
 };
 
 type InstalledAndSkipped<'g> = (
@@ -21,6 +24,8 @@ pub(in crate::eligibility) struct LoadedBundles<'g, 'a> {
     recalculation: &'g FlagRecalculation<'g>,
     forgotten: ForgottenByHiddenLockfile,
     unpacked: Option<&'g BTreeSet<String>>,
+    bundle_order: Option<&'g [String]>,
+    package_order: &'g [Cow<'a, str>],
 }
 
 impl<'g, 'a> LoadedBundles<'g, 'a> {
@@ -38,14 +43,20 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             recalculation,
             forgotten,
             unpacked: None,
+            bundle_order: None,
+            package_order: &[],
         }
     }
 
-    pub(in crate::eligibility) fn with_unpacked(
+    pub(in crate::eligibility) fn with_order(
         mut self,
         unpacked: Option<&'g BTreeSet<String>>,
+        bundle_order: Option<&'g [String]>,
+        package_order: &'g [Cow<'a, str>],
     ) -> Self {
         self.unpacked = unpacked;
+        self.bundle_order = bundle_order;
+        self.package_order = package_order;
         self
     }
 
@@ -62,17 +73,27 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         let walk = self.recalculation.walk();
         let calculated = self.calculated.unwrap_or_else(|| graph.recorded(walk));
         fields.bundle_walk = Some(walk);
+        let diff_ranks: BTreeMap<&str, usize> = self
+            .bundle_order
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, loc)| (loc.as_str(), i))
+            .collect();
+        let lock_ranks: BTreeMap<&str, usize> = self
+            .package_order
+            .iter()
+            .enumerate()
+            .map(|(i, loc)| (loc.as_ref(), i))
+            .collect();
         let load = |bundles: &BTreeMap<&str, Vec<&str>>| {
             let mut flags = calculated.clone();
             let mut ordered: Vec<(&str, &[&str])> = bundles
                 .iter()
                 .map(|(&loc, children)| (loc, children.as_slice()))
                 .collect();
-            ordered.sort_by(|&(a, _), &(b, _)| {
-                node_modules_depth(a)
-                    .cmp(&node_modules_depth(b))
-                    .then_with(|| b.cmp(a))
-            });
+            ordered
+                .sort_by(|&(a, _), &(b, _)| compare_bundle_order(a, b, &diff_ranks, &lock_ranks));
             let mut peers = Vec::new();
             let load_peer_last = walk == FlagWalk::Depth
                 && ordered.len() > 1
@@ -91,23 +112,24 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                     })
                 })
                 .collect();
-            let graph_at_depth = |depth: usize| {
-                let mut absent = vec![false; packages.len()];
-                let mut any = false;
-                for (bundler_depth, children) in &unpacked_depths {
-                    if *bundler_depth > depth {
-                        for &loc in children {
-                            if let Some(at) = graph.index_of(loc) {
-                                absent[at] = true;
-                                any = true;
+            let graph_at_depth =
+                |base: &FlagGraph<'g, 'a>, depth: usize| -> Option<FlagGraph<'g, 'a>> {
+                    let mut absent = vec![false; packages.len()];
+                    let mut any = false;
+                    for (bundler_depth, children) in &unpacked_depths {
+                        if *bundler_depth > depth {
+                            for &loc in children {
+                                if let Some(at) = base.index_of(loc) {
+                                    absent[at] = true;
+                                    any = true;
+                                }
                             }
                         }
                     }
-                }
-                any.then(|| graph.without(&absent)).flatten()
-            };
-            let mut cached_depth: Option<(usize, Option<crate::ideal_tree::FlagGraph<'_, '_>>)> =
-                None;
+                    any.then(|| base.without(&absent)).flatten()
+                };
+            let mut persistent: Option<FlagGraph<'_, '_>> = None;
+            let mut cached_depth: Option<(usize, Option<FlagGraph<'_, '_>>)> = None;
             let mut load_bundle = |bundler: &str, children: &[&str]| {
                 let Some(bundler_idx) = graph.index_of(bundler) else {
                     return;
@@ -117,23 +139,25 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                     .filter_map(|loc| graph.index_of(loc))
                     .collect();
                 let depth = node_modules_depth(bundler);
+                if let Some(hidden) = hidden_edges.get(bundler) {
+                    persistent
+                        .get_or_insert_with(|| graph.clone())
+                        .remove_edges(bundler_idx, hidden);
+                    if let Some((cached, Some(custom))) = &mut cached_depth
+                        && *cached == depth
+                    {
+                        custom.remove_edges(bundler_idx, hidden);
+                    }
+                }
+                let base = persistent.as_ref().unwrap_or(graph);
                 if cached_depth.as_ref().is_none_or(|(d, _)| *d != depth) {
-                    cached_depth = Some((depth, graph_at_depth(depth)));
+                    cached_depth = Some((depth, graph_at_depth(base, depth)));
                 }
                 let active = cached_depth
                     .as_ref()
                     .and_then(|(_, custom)| custom.as_ref())
-                    .unwrap_or(graph);
-                if let Some(hidden) = hidden_edges.get(bundler) {
-                    active.without_edges(bundler_idx, hidden).calc_loaded(
-                        bundler_idx,
-                        &children,
-                        &mut flags,
-                        walk,
-                    );
-                } else {
-                    active.calc_loaded(bundler_idx, &children, &mut flags, walk);
-                }
+                    .unwrap_or(base);
+                active.calc_loaded(bundler_idx, &children, &mut flags, walk);
             };
             for (loc, children) in ordered {
                 if load_peer_last
@@ -208,6 +232,61 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
                 );
         }
     }
+}
+
+fn nm_ancestors(loc: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = loc[offset..].find("node_modules/") {
+        let start = offset + pos + "node_modules/".len();
+        let end = match loc[start..].find("/node_modules/") {
+            Some(next) => start + next,
+            None => loc.len(),
+        };
+        out.push(&loc[..end]);
+        offset = end;
+    }
+    if out.is_empty() {
+        out.push(loc);
+    }
+    out
+}
+
+fn segment_name(ancestor: &str) -> &str {
+    ancestor
+        .rsplit_once("node_modules/")
+        .map_or(ancestor, |(_, name)| name)
+}
+
+fn compare_bundle_order(
+    a: &str,
+    b: &str,
+    diff_ranks: &BTreeMap<&str, usize>,
+    lock_ranks: &BTreeMap<&str, usize>,
+) -> Ordering {
+    node_modules_depth(a)
+        .cmp(&node_modules_depth(b))
+        .then_with(|| match (diff_ranks.get(a), diff_ranks.get(b)) {
+            (Some(ra), Some(rb)) => ra.cmp(rb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .then_with(|| {
+            for (anc_a, anc_b) in nm_ancestors(a).into_iter().zip(nm_ancestors(b)) {
+                if anc_a == anc_b {
+                    continue;
+                }
+                let ord = match (lock_ranks.get(anc_a), lock_ranks.get(anc_b)) {
+                    (Some(ra), Some(rb)) => rb.cmp(ra),
+                    _ => en_locale_cmp(segment_name(anc_b), segment_name(anc_a)),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            en_locale_cmp(b, a)
+        })
 }
 
 fn has_shrinkwrap(packages: &Packages<'_>, bundler: &str) -> bool {

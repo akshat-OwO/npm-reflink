@@ -386,3 +386,129 @@ fn depth_walk_respects_resolved_key_order_on_npm_11_6_1() {
         Some(true)
     );
 }
+
+#[test]
+fn earlier_skipped_bundler_keeps_its_unlisted_edge_hidden_for_deeper_walks() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({
+        "name": "project",
+        "dependencies": {"asks": "1.0.0"},
+        "optionalDependencies": {"unfit": "1.0.0"},
+    });
+    let optional = |name: &str, fields| with_flags(entry(name, fields), &["optional"]);
+    let packages = json!({
+        "": root,
+        "node_modules/asks": entry("asks", json!({
+            "peerDependencies": {"target": "1.0.0"},
+            "peerDependenciesMeta": {"target": {"optional": true}},
+        })),
+        "node_modules/target": entry("target", json!({"peer": true})),
+        "node_modules/unfit": optional("unfit", json!({
+            "os": ["win32"],
+            "dependencies": {"host": "1.0.0", "mid": "1.0.0"},
+        })),
+        "node_modules/host": optional("host", json!({
+            "bundleDependencies": ["target"],
+            "dependencies": {"target": "1.0.0"},
+        })),
+        "node_modules/mid": optional("mid", json!({
+            "dependencies": {"deep": "1.0.0"},
+        })),
+        "node_modules/mid/node_modules/deep": optional("deep", json!({
+            "bundleDependencies": ["inner"],
+            "dependencies": {"inner": "1.0.0", "host": "1.0.0"},
+        })),
+        "node_modules/mid/node_modules/deep/node_modules/inner": {
+            "version": "1.0.0", "inBundle": true, "optional": true,
+        },
+    });
+    let store = Store::new(dir.join("store"));
+    let integrity: Integrity = packages["node_modules/host"]["integrity"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    write(
+        &store.entry_path(&integrity),
+        "node_modules/target/package.json",
+        &json!({"name": "target", "version": "1.0.0"}),
+    );
+    write(dir, "package.json", &root);
+    write(
+        dir,
+        "package-lock.json",
+        &json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages}),
+    );
+    let dirs = IntegrityDirs {
+        store_dir: Some(store.root().to_owned()),
+        ..IntegrityDirs::default()
+    };
+    let plan = planned_with(dir, "11.6.1", "ci", &dirs);
+    assert_eq!(plan.recomputed.flags.get("node_modules/target"), None);
+}
+
+#[test]
+fn bundles_load_in_reverse_lockfile_and_diff_order_on_npm_11_6_1() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({
+        "name": "project",
+        "dependencies": {"a_b": "1.0.0", "a-b": "1.0.0", "target": "1.0.0"},
+    });
+    let a_underscore = entry(
+        "a_b",
+        json!({
+            "bundleDependencies": ["inner"],
+            "dependencies": {"inner": "1.0.0", "target": "1.0.0"},
+        }),
+    );
+    let a_dash = entry(
+        "a-b",
+        json!({
+            "bundleDependencies": ["inner"],
+            "dependencies": {"inner": "1.0.0"},
+        }),
+    );
+    let inner_plain = json!({"version": "1.0.0", "inBundle": true});
+    let inner_peer = json!({
+        "version": "1.0.0", "inBundle": true,
+        "peerDependencies": {"target": "1.0.0"},
+        "peerDependenciesMeta": {"target": {"optional": true}},
+    });
+    let target = entry("target", json!({}));
+    let lock = format!(
+        "{{\"name\":\"project\",\"lockfileVersion\":3,\"requires\":true,\"packages\":{{\
+        \"\":{root},\
+        \"node_modules/a_b\":{a_underscore},\
+        \"node_modules/a_b/node_modules/inner\":{inner_plain},\
+        \"node_modules/a-b\":{a_dash},\
+        \"node_modules/a-b/node_modules/inner\":{inner_peer},\
+        \"node_modules/target\":{target}\
+        }}}}"
+    );
+    write(dir, "package.json", &root);
+    fs::write(dir.join("package-lock.json"), &lock).unwrap();
+    let lockfile_order = planned(dir, "11.6.1", "ci");
+    assert_eq!(
+        lockfile_order.recomputed.flags.get("node_modules/target"),
+        None
+    );
+
+    let dirs = IntegrityDirs {
+        resolved_bundle_order: Some(Arc::new(vec![
+            "node_modules/a_b".to_owned(),
+            "node_modules/a-b".to_owned(),
+        ])),
+        ..IntegrityDirs::default()
+    };
+    let diff_order = planned_with(dir, "11.6.1", "ci", &dirs);
+    assert_eq!(
+        diff_order
+            .recomputed
+            .flags
+            .get("node_modules/target")
+            .map(|f| f.peer),
+        Some(true)
+    );
+}

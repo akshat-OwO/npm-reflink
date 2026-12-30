@@ -49,13 +49,23 @@ function realStoreEntry(fs, { storeEntry }) {
   }
 }
 
-async function postResolveLoadSkippedBundles({ fs, arb, tree, skipped, calcDepFlags }) {
+async function postResolveLoadSkippedBundles({
+  fs,
+  arb,
+  tree,
+  skipped,
+  calcDepFlags,
+  orderIndex = null,
+}) {
+  const rank = (node) => (orderIndex ? (orderIndex.get(postResolveLocation(node)) ?? Infinity) : 0);
   const reached = Object.entries(skipped)
     .map(([location, bundle]) => ({ node: tree.inventory.get(location), bundle }))
     .filter(({ node }) => node)
     .sort(
       (a, b) =>
-        Number(b.node.hasShrinkwrap) - Number(a.node.hasShrinkwrap) || a.node.depth - b.node.depth,
+        Number(b.node.hasShrinkwrap) - Number(a.node.hasShrinkwrap) ||
+        a.node.depth - b.node.depth ||
+        rank(a.node) - rank(b.node),
     );
   if (reached.length === 0) {
     return false;

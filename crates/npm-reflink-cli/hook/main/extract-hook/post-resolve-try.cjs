@@ -167,6 +167,7 @@ async function tryPostResolve(x, r, arb, options) {
     const facts = postResolveTreeFacts(tree, {
       linked,
       includeDepOrder: !linked && hasBundlers && depthWalk,
+      actualTree: arb.actualTree,
       arboristLib,
       options: opts,
       path,
@@ -325,6 +326,18 @@ async function tryPostResolve(x, r, arb, options) {
     });
   const placed = postResolvePlaced(result);
   const isPlaced = (bundler) => placed.has(postResolveLocation(bundler));
+  const orderIndex = Array.isArray(facts.bundleOrder)
+    ? new Map(facts.bundleOrder.map((location, index) => [location, index]))
+    : null;
+  const orderBundlers = (list) =>
+    orderIndex
+      ? [...list].sort(
+          (a, b) =>
+            a.depth - b.depth ||
+            (orderIndex.get(postResolveLocation(a)) ?? Infinity) -
+              (orderIndex.get(postResolveLocation(b)) ?? Infinity),
+        )
+      : list;
   const keptRead = readBundles(bundlers.loaded.filter((bundler) => !isPlaced(bundler)));
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
   const skippedLoaded = await postResolveLoadSkippedBundles({
@@ -333,11 +346,17 @@ async function tryPostResolve(x, r, arb, options) {
     tree,
     skipped: skippedBundlers,
     calcDepFlags,
+    orderIndex,
   });
-  const placedRead = readBundles(bundlers.loaded.filter(isPlaced));
+  const placedRead = readBundles(orderBundlers(bundlers.loaded.filter(isPlaced)));
   let bundlesLoaded = 0;
   if (bundlers.unloaded.length > 0) {
-    bundlesLoaded = await postResolveLoadBundles(arb, tree, bundlers.unloaded, result);
+    bundlesLoaded = await postResolveLoadBundles(
+      arb,
+      tree,
+      orderBundlers(bundlers.unloaded),
+      result,
+    );
   }
   const shadowsChanged = postResolveDropShadowed(bundlers, skippedBundlers, result);
   if (AuditReport && (bundlers.unloaded.length > 0 || skippedLoaded || shadowsChanged)) {

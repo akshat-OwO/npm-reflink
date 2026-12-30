@@ -122,6 +122,7 @@ pub(crate) type EdgeNames<'g> = dyn Fn(&'g str, &'g LockfilePackage<'g>) -> Vec<
 
 pub(crate) type LazyFlagGraph<'g, 'a> = dyn Fn() -> &'g FlagGraph<'g, 'a> + 'g;
 
+#[derive(Clone)]
 pub(crate) struct FlagGraph<'g, 'a> {
     pub(super) locs: Vec<&'a str>,
     pub(super) entries: Vec<&'a LockfilePackage<'a>>,

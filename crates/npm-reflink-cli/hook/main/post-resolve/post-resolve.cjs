@@ -170,20 +170,6 @@ function postResolveReadBundles({ bundlers, nodes, result, installed, isOnDisk, 
   return changed || reachable.some((node, i) => postResolveFlagBits(node) !== flagsBefore[i]);
 }
 
-function postResolveBundledNodes(bundler) {
-  const nodes = [];
-  const pending = [bundler];
-  while (pending.length > 0) {
-    for (const child of pending.pop().children.values()) {
-      if (child.inBundle) {
-        nodes.push(child);
-        pending.push(child);
-      }
-    }
-  }
-  return nodes;
-}
-
 function postResolveLocation(node) {
   return node.location.replace(/\\/g, '/');
 }
@@ -239,7 +225,10 @@ function postResolveLinkBins(tree) {
   return bins;
 }
 
-function postResolveTreeFacts(tree, { linked = false, includeDepOrder = false, ...context }) {
+function postResolveTreeFacts(
+  tree,
+  { linked = false, includeDepOrder = false, actualTree = null, ...context },
+) {
   const skips = npmMarksSkipped(tree)
     ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
     : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
@@ -279,6 +268,8 @@ function postResolveTreeFacts(tree, { linked = false, includeDepOrder = false, .
     }
   }
   if (Object.keys(depOrder).length > 0) facts.depOrder = depOrder;
+  const bundleOrder = includeDepOrder ? postResolveBundleOrder(tree, actualTree) : [];
+  if (bundleOrder.length > 0) facts.bundleOrder = bundleOrder;
   if (flaggedInstallScript.length > 0) facts.flaggedInstallScript = flaggedInstallScript;
   return facts;
 }
