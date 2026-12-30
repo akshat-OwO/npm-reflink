@@ -16,10 +16,19 @@ type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 
 const SAVED_LOCKFILES: [&str; 2] = ["npm-shrinkwrap.json", "package-lock.json"];
 
-pub(crate) fn npm_rereads_the_same_tree(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {
-    only_linked_folders_outside_node_modules(hidden)
-        && saved_lockfiles_describe_kept_packages(cwd, hidden, plan)
-        && installed_packages_match(cwd, hidden, plan)
+pub(crate) type BundleLicenses = BTreeMap<String, Option<serde_json::Value>>;
+
+pub(crate) fn reread_installed_tree(
+    cwd: &Path,
+    hidden: &Packages<'_>,
+    plan: &Plan,
+) -> Option<BundleLicenses> {
+    if !only_linked_folders_outside_node_modules(hidden)
+        || !saved_lockfiles_describe_kept_packages(cwd, hidden, plan)
+    {
+        return None;
+    }
+    read_matching_packages(cwd, hidden, plan)
 }
 
 fn only_linked_folders_outside_node_modules(hidden: &Packages<'_>) -> bool {
@@ -74,9 +83,15 @@ struct Installed<'a> {
     name: Option<Cow<'a, str>>,
     #[serde(borrow)]
     version: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    license: Option<&'a serde_json::value::RawValue>,
 }
 
-fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {
+fn read_matching_packages(
+    cwd: &Path,
+    hidden: &Packages<'_>,
+    plan: &Plan,
+) -> Option<BundleLicenses> {
     hidden
         .par_iter()
         .filter(|(loc, entry)| {
@@ -87,17 +102,30 @@ fn installed_packages_match(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> b
                     !cwd.join(loc.as_ref()).exists()
                 })
         })
-        .all(|(loc, entry)| {
+        .try_fold(BundleLicenses::new, |mut licenses, (loc, entry)| {
             counters::inc(Counter::KeptPkgCheck);
-            let Ok(raw) = fs::read_to_string(cwd.join(loc.as_ref()).join("package.json")) else {
-                return false;
-            };
-            let Ok(installed) = serde_json::from_str::<Installed<'_>>(&raw) else {
-                return false;
-            };
+            let raw = fs::read_to_string(cwd.join(loc.as_ref()).join("package.json")).ok()?;
+            let installed = serde_json::from_str::<Installed<'_>>(&raw).ok()?;
             let folder = split_nm_dir_and_entry(loc).map(|(_, name)| name);
-            installed.name.as_deref() == entry.name.as_deref().or(folder)
-                && same_version(installed.version.as_deref(), entry.version.as_deref())
+            if installed.name.as_deref() != entry.name.as_deref().or(folder)
+                || !same_version(installed.version.as_deref(), entry.version.as_deref())
+            {
+                return None;
+            }
+            if entry.in_bundle {
+                let license = installed
+                    .license
+                    .map(|raw| serde_json::from_str(raw.get()))
+                    .transpose()
+                    .ok()?
+                    .filter(crate::fast_path::is_truthy_meta_value);
+                licenses.insert(loc.to_string(), license);
+            }
+            Some(licenses)
+        })
+        .try_reduce(BundleLicenses::new, |mut left, mut right| {
+            left.append(&mut right);
+            Some(left)
         })
 }
 

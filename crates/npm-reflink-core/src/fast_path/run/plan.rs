@@ -17,7 +17,7 @@ use crate::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
         POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, SHARED_FILES_REASON,
         UNSAFE_COMMIT_REASON,
-        in_place::{InPlace, check_kept_commands, plan_in_place},
+        in_place::{InPlace, PlannedUpdate, check_kept_commands, plan_in_place},
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -341,10 +341,11 @@ pub(super) fn noop_or_in_place(
         let t_noop = Instant::now();
         tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
-        if tree_state
+        if let Some(tree) = tree_state
             .as_ref()
-            .is_some_and(|tree| tree.installed_bundles_differ)
+            .filter(|tree| tree.installed_bundles_differ)
         {
+            ctx.plan.use_reread_licenses(&tree.bundle_licenses, None);
             ctx.plan
                 .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests, None)
                 .map_err(FastPathError::InstalledBundles)?;
@@ -425,10 +426,15 @@ pub(super) fn noop_or_in_place(
         }
         if has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, required_nm_roots) {
             match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
-                Ok((delta, lock)) => {
+                Ok(PlannedUpdate {
+                    delta,
+                    licenses,
+                    lock,
+                }) => {
                     let mut full = ctx.plan.clone();
                     let keep = delta.staged();
                     if delta.keeps_bundles(&full, &keep) {
+                        full.use_reread_licenses(&licenses, Some(&keep));
                         full.use_installed_bundles(
                             &opts.cwd,
                             &ctx.lockfile_raw,

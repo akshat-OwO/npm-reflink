@@ -107,12 +107,18 @@ pub(super) fn unwritable_project_fallback(
     FastPathResult::fallback(UNWRITABLE_PROJECT_REASON, elapsed)
 }
 
+pub(crate) struct PlannedUpdate {
+    pub(crate) delta: InPlaceDelta,
+    pub(crate) licenses: crate::reconcile::BundleLicenses,
+    pub(crate) lock: Box<dyn Send>,
+}
+
 pub(crate) fn plan_in_place(
     opts: &FastPathOptions,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
     materializer: &dyn PackageMaterializer,
-) -> Result<(InPlaceDelta, Box<dyn Send>), String> {
+) -> Result<PlannedUpdate, String> {
     let npm_major = effective_npm_major(opts);
     if !plan.ignore_scripts {
         if root_scripts_need_npm_in_place(&manifests.root, npm_major) {
@@ -149,12 +155,20 @@ pub(crate) fn plan_in_place(
     let lock = materializer
         .acquire_project_lock(&opts.cwd.join("node_modules"))
         .map_err(|err| format!("the project lock is unavailable ({err})"))?;
-    let delta = if plan.is_linked() {
-        InPlaceDelta::Linked(crate::reconcile::plan_linked_reconcile(&opts.cwd, plan)?)
+    let (delta, licenses) = if plan.is_linked() {
+        (
+            InPlaceDelta::Linked(crate::reconcile::plan_linked_reconcile(&opts.cwd, plan)?),
+            Default::default(),
+        )
     } else {
-        InPlaceDelta::Hoisted(crate::reconcile::plan_reconcile(&opts.cwd, plan)?)
+        let (delta, licenses) = crate::reconcile::plan_reconcile_with_licenses(&opts.cwd, plan)?;
+        (InPlaceDelta::Hoisted(delta), licenses)
     };
-    Ok((delta, lock))
+    Ok(PlannedUpdate {
+        delta,
+        licenses,
+        lock,
+    })
 }
 
 pub(crate) fn check_kept_commands(
