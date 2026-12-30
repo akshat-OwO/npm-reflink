@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Sandbox } from '../nightly-parity/sandbox.mjs';
 import { CaseRunner } from './compare-case.mjs';
-import { generateCase } from './generate.mjs';
+import { historicalCase, historicalProjects } from './history.mjs';
 import { GeneratedSandbox, isLifecycleCase, lifecycleCase } from './lifecycle.mjs';
 import { CI_NPM, CI_PATHS, pathDifferences, resolverSkips } from './paths.mjs';
 import { describeCase } from './project.mjs';
@@ -23,6 +23,9 @@ const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 
 
 const HELP = `Usage: node scripts/generated-parity/run.mjs [options]
 
+  --history              Replay the failures from #287 with their original npm versions.
+                         A skipped project fails the run.
+                         Use --seed to select individual failures.
   --ci                   Run the fixed CI projects on npm ${CI_NPM} with exact install paths.
   --seed <seed>          Only the project of this seed. Repeatable.
   --case <file>          Only the project in this file, such as the case.json of a failure.
@@ -59,10 +62,11 @@ const SHRINK_MINUTES = 6;
 function options() {
   const { values } = parseArgs({
     options: {
+      history: { type: 'boolean' },
       ci: { type: 'boolean' },
       seed: { type: 'string', multiple: true, default: [] },
       case: { type: 'string' },
-      base: { type: 'string', default: String(Math.floor(Date.now() / 1000)) },
+      base: { type: 'string' },
       cases: { type: 'string' },
       minutes: { type: 'string' },
       npm: { type: 'string', multiple: true, default: [] },
@@ -82,6 +86,16 @@ function options() {
     },
   });
   if (values.help) return values;
+  if (values.history) {
+    const customCases = ['case', 'base', 'cases', 'minutes'].some((key) => values[key] !== undefined);
+    if (customCases || values.ci || values.known || values.resolver || values.npm.length || values['npm-bin'].length) {
+      throw new Error('--history sets its own projects and npm versions');
+    }
+    values.projects = historicalProjects(values.seed);
+    values.seed = [...values.projects.keys()];
+    values.npm = [...new Set(values.projects.values())];
+  }
+  values.base ??= String(Math.floor(Date.now() / 1000));
   if (values.ci) {
     const customNpm = values.npm.length || values['npm-bin'].length;
     if (customNpm || values.seed.length || values.case || values.known || values.cases || values.minutes) {
@@ -114,7 +128,7 @@ function options() {
 const caseOf = (seed) =>
   KNOWN_CASES.find((testCase) => testCase.seed === seed) ??
   lifecycleCase(seed) ??
-  (seed.startsWith(RESOLVER_SEED) ? resolverCase(seed) : generateCase(seed));
+  (seed.startsWith(RESOLVER_SEED) ? resolverCase(seed) : historicalCase(seed));
 
 /** The cases to run, in order. Endless with --minutes and no --cases. */
 function* cases({ seed: seeds, case: file, known, resolver, base, cases: limit, minutes }) {
@@ -189,6 +203,9 @@ async function main() {
     const npms = await installNpms(setup, values);
     console.log(`npm ${npms.map(({ version }) => version).join(', ')}, node ${process.version}, ${process.platform} ${process.arch}`);
     if (values.ci && npms[0].version !== CI_NPM) throw new Error(`--ci requires npm ${CI_NPM}`);
+    if (values.history && npms.some(({ version }, index) => version !== values.npm[index])) {
+      throw new Error('--history requires the recorded npm versions');
+    }
     const queue = cases(values);
     let index = 0;
     const work = async (id) => {
@@ -214,9 +231,10 @@ async function main() {
           console.log(`${testCase.seed}: not run, it needs ${testCase.cpus} CPUs`);
           continue;
         }
-        // A chosen project runs on every npm, a known one on those that have it. The others take turns.
+        // History pins each project to one npm. Explicit seeds otherwise run on every npm.
         let chosen = npms;
-        if (testCase.npm) chosen = npms.filter(({ version }) => appliesTo(testCase, version));
+        if (values.history) chosen = npms.filter(({ version }) => version === values.projects.get(testCase.seed));
+        else if (testCase.npm) chosen = npms.filter(({ version }) => appliesTo(testCase, version));
         else if (!values.seed.includes(testCase.seed) && !values.case) chosen = [npms[index++ % npms.length]];
         for (const npm of chosen) {
           sandbox.useNpm(npm.binDir);
@@ -389,6 +407,10 @@ async function main() {
   const summary = renderSummary(results, { differential: isDifferential });
   fs.writeFileSync(path.join(out, 'summary.md'), summary);
   console.log(`\n${summary}`);
+  if (values.history && (results.length !== values.seed.length || results.some(({ status }) => status === 'skipped'))) {
+    console.error('Incomplete history replay: every selected project must be compared');
+    return 1;
+  }
   return exitCodeFor(results, { differential: isDifferential });
 }
 
