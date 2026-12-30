@@ -1,3 +1,20 @@
+function belowStoreLink(tree, dest, path) {
+  if (!tree?.children?.get || typeof dest !== 'string' || !path.isAbsolute(dest)) {
+    return false;
+  }
+  const location = path.relative(tree.path, dest);
+  if (location.startsWith('..' + path.sep) || path.isAbsolute(location)) {
+    return false;
+  }
+  const nested = path.sep + 'node_modules' + path.sep;
+  for (let at = location.indexOf(nested); at >= 0; at = location.indexOf(nested, at + 1)) {
+    if (tree.children.get(location.slice(0, at))?.isStoreLink) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function installPacoteExtract(x) {
   const {
     gitCacheEnabled,
@@ -30,6 +47,13 @@ function installPacoteExtract(x) {
       }
       debugLog(`git prepare already failed, not repeated: ${dest}`);
       return Promise.reject(err);
+    }
+    if (
+      opts?.installStrategy === 'linked' &&
+      belowStoreLink(x.activeArborist?.idealTree, dest, path)
+    ) {
+      stats.bypass += 1;
+      return originalExtract.apply(this, arguments);
     }
     if (
       gitCacheEnabled &&

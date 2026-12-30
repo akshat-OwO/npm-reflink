@@ -93,6 +93,7 @@ function attachPrefetchWalk(p) {
     if (mani) {
       visit(
         mani,
+        location !== null,
         name !== mani.name && !p.sameRegistry(name, mani.name)
           ? flags | DEP_CROSS_REGISTRY
           : flags,
@@ -112,7 +113,7 @@ function attachPrefetchWalk(p) {
     }
   }
 
-  function visit(mani, flags) {
+  function visit(mani, directEdge, flags) {
     const id = `${mani.name}@${mani.version}`;
     let node = versions.get(id);
     if (!installable(mani)) {
@@ -121,6 +122,9 @@ function attachPrefetchWalk(p) {
     if (node) {
       const merged = node.flags | flags;
       if (merged === node.flags) {
+        if (directEdge && !node.tarball) {
+          p.considerTarball(node, true);
+        }
         return;
       }
       node.flags = merged;
@@ -130,7 +134,7 @@ function attachPrefetchWalk(p) {
       local.versions += 1;
     }
     walk(mani, node.flags & ~DEP_CROSS_REGISTRY, null, false);
-    p.considerTarball(node);
+    p.considerTarball(node, directEdge);
   }
 
   function walk(mani, flags, location, isRoot) {

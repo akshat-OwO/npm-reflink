@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { attachPrefetchTarballs, createStoreProbe } = require(process.argv[1]);
+const { attachPrefetchTarballs, attachPrefetchWalk, createStoreProbe, installPacoteExtract } = require(process.argv[1]);
 
 const sri = (name) => `sha512-${crypto.createHash('sha512').update(name).digest('base64')}`;
 const hexOf = (name) => crypto.createHash('sha512').update(name).digest('hex');
@@ -47,7 +47,7 @@ const emptyStore = path.join(scratch, 'empty-store');
 const store = path.join(scratch, 'store');
 storeEntry(store, 'packages', 'c@1.0.0');
 
-const queued = async (label, { strategy, hidden, storeRoot }) => {
+const queued = async (label, { strategy, hidden, storeRoot, hiddenOnly }) => {
   const root = path.join(scratch, label);
   write(path.join(root, 'package-lock.json'), { lockfileVersion: 3, packages: lockPackages });
   if (hidden) {
@@ -60,17 +60,30 @@ const queued = async (label, { strategy, hidden, storeRoot }) => {
     deps: { npa: { resolve: () => ({ registry: true }) }, pickRegistry: () => 'https://registry.example/' },
     opts: strategy ? { installStrategy: strategy } : {},
     tally: { queued: 0, stored: 0 },
-    updateAll: false,
+    local: { versions: 0 },
+    registrySpec: (name) => ({ name }),
+    packumentFor: ({ name }) => {
+      const { version, resolved, integrity } = locked(name);
+      return { name, version, dist: { tarball: resolved, integrity } };
+    },
+    pick: (manifest) => manifest,
     ci: false,
     fs,
     path,
     root,
-    installable: () => true,
-    updateNames: new Set(),
     idleTarballs: 0,
     ctx: { inflight: new Map(), ensureClient: () => assert.fail(`${label}: worker contacted`) },
   };
+  attachPrefetchWalk(p);
   attachPrefetchTarballs(p);
+  if (hiddenOnly) {
+    p.locked = hidden;
+    await p.queueLockedTarballs({ packages: hidden, hidden: true });
+    await p.resolveEdge('shared', '*', 15, null);
+    const transitive = p.queue.map((job) => job.name);
+    await p.resolveEdge('shared', '*', 15, '');
+    return { transitive, direct: p.queue.map((job) => job.name) };
+  }
   await p.queueLockedTarballs({ packages: lockPackages, hidden: false });
   return { queued: p.queue.map((job) => job.name).sort(), stored: p.tally.stored };
 };
@@ -93,6 +106,43 @@ const countingFs = () => {
   ];
   for (const [label, input, names, stored] of lockedCases) {
     assert.deepEqual(await queued(label, input), { queued: names, stored }, label);
+  }
+
+  const bundle = { ...locked('a'), bundleDependencies: ['b'] };
+  const bundled = { 'node_modules/a': bundle };
+  const storedBundle = { 'node_modules/.store/a@1-k/node_modules/a': bundle };
+  for (const [strategy, hidden, transitive] of [
+    ['linked', bundled, []],
+    ['linked', storedBundle, ['shared']],
+    ['linked', hoistedHidden, ['shared']],
+    ['hoisted', bundled, ['shared']],
+  ]) {
+    const result = await queued('hidden-only', { strategy, hidden, hiddenOnly: true, storeRoot: emptyStore });
+    assert.deepEqual(result, { transitive, direct: ['shared'] }, strategy);
+  }
+
+  for (const platform of [path.posix, path.win32]) {
+    const root = platform.resolve('project');
+    const link = platform.join('node_modules', '@scope', 'parent');
+    const children = new Map([[link, { isStoreLink: true }]]);
+    const pacote = {};
+    installPacoteExtract({
+      path: platform, pacote, stats: { bypass: 0 },
+      activeArborist: { idealTree: { path: root, children } },
+      originalExtract: (spec, dest) => dest,
+      getFetcher: () => { throw new Error('hook selected'); },
+    });
+    const extract = (dest, installStrategy = 'linked') =>
+      pacote.extract('child', dest, { installStrategy, integrity: sri('child') });
+    const child = platform.join(root, link, 'node_modules', 'child');
+    assert.equal(extract(child), child);
+    assert.throws(() => extract(child, 'hoisted'), /hook selected/);
+    for (const loc of [link, link + '-other', 'node_modules/.store/key']) {
+      const dest = loc === link ? platform.join(root, loc) : platform.join(root, loc, 'node_modules/child');
+      assert.throws(() => extract(dest), /hook selected/);
+    }
+    children.clear();
+    assert.throws(() => extract(child), /hook selected/);
   }
 
   const probeAt = (root, label, expect) => {

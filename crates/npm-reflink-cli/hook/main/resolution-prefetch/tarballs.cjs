@@ -20,9 +20,21 @@ function attachPrefetchTarballs(p) {
   const queue = [];
   const running = new Map();
 
-  function considerTarball(node) {
+  let linkedHidden = null;
+  let hasBundles;
+
+  function considerTarball(node, directEdge) {
     if (!tarballs || p.settled || node.tarball) {
       return;
+    }
+    if (!directEdge && linkedHidden) {
+      hasBundles ??= Object.keys(linkedHidden).some(
+        (key) =>
+          !key.startsWith('node_modules/.store/') && linkedHidden[key]?.bundleDependencies?.length,
+      );
+      if (hasBundles) {
+        return;
+      }
     }
     const { flags, mani } = node;
     if (
@@ -85,6 +97,9 @@ function attachPrefetchTarballs(p) {
   }
 
   async function queueLockedTarballs(lock) {
+    if (lock?.hidden && opts.installStrategy === 'linked') {
+      linkedHidden = lock.packages;
+    }
     if (!tarballs || updateAll || !lock || lock.hidden) {
       return;
     }
