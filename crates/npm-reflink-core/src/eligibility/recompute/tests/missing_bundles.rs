@@ -543,20 +543,20 @@ fn repeat_install_with_kept_bundle_replays_skipped_bundlers_in_order_and_hides_u
         "node_modules/alpha": optional("alpha", json!({
             "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
             "bundleDependencies": ["inner"],
-            "dependencies": {"inner": "1.0.0", "target": "1.0.0"},
+            "dependencies": {"inner": "1.0.0"},
         })),
         "node_modules/alpha/node_modules/inner": {
             "version": "1.0.0", "inBundle": true, "optional": true,
+            "peerDependencies": {"target": "1.0.0"},
+            "peerDependenciesMeta": {"target": {"optional": true}},
         },
         "node_modules/zeta": optional("zeta", json!({
             "integrity": "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA==",
             "bundleDependencies": ["inner"],
-            "dependencies": {"inner": "1.0.0"},
+            "dependencies": {"inner": "1.0.0", "target": "1.0.0"},
         })),
         "node_modules/zeta/node_modules/inner": {
             "version": "1.0.0", "inBundle": true, "optional": true,
-            "peerDependencies": {"target": "1.0.0"},
-            "peerDependenciesMeta": {"target": {"optional": true}},
         },
         "node_modules/host": optional("host", json!({
             "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA==",
@@ -581,16 +581,16 @@ fn repeat_install_with_kept_bundle_replays_skipped_bundlers_in_order_and_hides_u
         (
             "node_modules/alpha",
             "node_modules/inner/package.json",
-            json!({"name": "inner", "version": "1.0.0"}),
-        ),
-        (
-            "node_modules/zeta",
-            "node_modules/inner/package.json",
             json!({
                 "name": "inner", "version": "1.0.0",
                 "peerDependencies": {"target": "1.0.0"},
                 "peerDependenciesMeta": {"target": {"optional": true}},
             }),
+        ),
+        (
+            "node_modules/zeta",
+            "node_modules/inner/package.json",
+            json!({"name": "inner", "version": "1.0.0"}),
         ),
         (
             "node_modules/host",
@@ -616,26 +616,108 @@ fn repeat_install_with_kept_bundle_replays_skipped_bundlers_in_order_and_hides_u
     write(dir, "node_modules/.package-lock.json", &hidden);
     let lock_raw = fs::read_to_string(dir.join("package-lock.json")).unwrap();
     let manifests = ProjectManifests::load_from_dir(dir).unwrap();
-    let dirs = IntegrityDirs {
-        store_dir: Some(store.root().to_owned()),
-        resolved_lockfile: Some(lock_raw.clone().into()),
-        resolved_bundle_order: Some(Arc::new(vec![
-            "node_modules/alpha".to_owned(),
-            "node_modules/zeta".to_owned(),
-            "node_modules/host".to_owned(),
-            "node_modules/kept".to_owned(),
-        ])),
-        ..IntegrityDirs::default()
+    let replay_with_order = |npm: &str,
+                             force_replay: bool,
+                             start_peer: Option<bool>,
+                             order: &[&str]| {
+        let dirs = IntegrityDirs {
+            store_dir: Some(store.root().to_owned()),
+            resolved_lockfile: Some(lock_raw.clone().into()),
+            resolved_bundle_order: Some(Arc::new(order.iter().map(|s| (*s).to_owned()).collect())),
+            ..IntegrityDirs::default()
+        };
+        let mut plan = planned_with(dir, npm, "install", &dirs);
+        if force_replay {
+            plan.recomputed.forgets_skipped = true;
+        }
+        plan.recomputed.changed_by_loading.clear();
+        match start_peer {
+            Some(peer) => {
+                plan.recomputed.flags.insert(
+                    "node_modules/target".to_owned(),
+                    crate::ideal_tree::DepFlags {
+                        dev: false,
+                        optional: false,
+                        dev_optional: false,
+                        peer,
+                        extraneous: false,
+                    },
+                );
+            }
+            None => {
+                plan.recomputed.flags.remove("node_modules/target");
+            }
+        }
+        plan.use_installed_bundles(dir, &lock_raw, &manifests, Some(&BTreeSet::new()))
+            .unwrap();
+        plan
     };
-    let mut plan = planned_with(dir, "11.6.1", "install", &dirs);
-    plan.use_installed_bundles(dir, &lock_raw, &manifests, None)
-        .unwrap();
+
+    let npm10 = replay_with_order(
+        NPM_10,
+        false,
+        None,
+        &[
+            "node_modules/zeta",
+            "node_modules/alpha",
+            "node_modules/host",
+            "node_modules/kept",
+        ],
+    );
+    assert!(npm10.recomputed.forgets_skipped);
+    assert_eq!(npm10.recomputed.flags.get("node_modules/shadowed"), None);
+
+    let zeta_then_alpha = replay_with_order(
+        "11.6.1",
+        true,
+        None,
+        &[
+            "node_modules/zeta",
+            "node_modules/alpha",
+            "node_modules/host",
+            "node_modules/kept",
+        ],
+    );
     assert_eq!(
-        plan.recomputed
+        zeta_then_alpha
+            .recomputed
             .flags
             .get("node_modules/target")
             .map(|f| f.peer),
         Some(true)
     );
-    assert_eq!(plan.recomputed.flags.get("node_modules/shadowed"), None);
+    assert_eq!(
+        zeta_then_alpha
+            .recomputed
+            .flags
+            .get("node_modules/shadowed"),
+        None
+    );
+
+    let alpha_then_zeta = replay_with_order(
+        "11.6.1",
+        true,
+        Some(true),
+        &[
+            "node_modules/alpha",
+            "node_modules/zeta",
+            "node_modules/host",
+            "node_modules/kept",
+        ],
+    );
+    assert_eq!(
+        alpha_then_zeta
+            .recomputed
+            .flags
+            .get("node_modules/target")
+            .map(|f| f.peer),
+        Some(false)
+    );
+    assert_eq!(
+        alpha_then_zeta
+            .recomputed
+            .flags
+            .get("node_modules/shadowed"),
+        None
+    );
 }
