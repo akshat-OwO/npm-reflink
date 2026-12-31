@@ -56,9 +56,11 @@ pub(super) fn changes_what_replaced_packages_need(
     legacy_peer_deps: bool,
 ) -> Option<String> {
     for loc in replaced {
-        let shipped = augmented.get(*loc)?;
+        let (Some(listed), Some(shipped)) = (locked.get(*loc), augmented.get(*loc)) else {
+            return Some(format!("bundled package `{loc}` has no lockfile entry"));
+        };
         let shipped_edges = edges_out(shipped, false, legacy_peer_deps);
-        for (name, edge) in edges_out(locked.get(*loc)?, false, legacy_peer_deps) {
+        for (name, edge) in edges_out(listed, false, legacy_peer_deps) {
             let Some(to) = resolve_raw_dep_location(locked, loc, name) else {
                 continue;
             };

@@ -443,6 +443,7 @@ fn folder_commands_entry(tmp: &Path, folder: &str, bin: &Value, file: &str) -> P
     );
     let file = entry.join(deep).join(file);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file.with_file_name("__proto__"), "").unwrap();
     fs::write(file, "").unwrap();
     entry
 }

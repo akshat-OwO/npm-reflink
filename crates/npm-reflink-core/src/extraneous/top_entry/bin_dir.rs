@@ -86,6 +86,14 @@ pub(super) fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
     Some(out)
 }
 
+fn insert_command(bins: &mut Map<String, Value>, name: String, target: String) -> Option<()> {
+    let kept_by_a_plain_js_object = name != "__proto__";
+    if kept_by_a_plain_js_object && bins.insert(name, Value::String(target)).is_some() {
+        return None;
+    }
+    Some(())
+}
+
 pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
     let mut bins = Map::new();
     let mut pending = vec![bin_path.to_owned()];
@@ -105,8 +113,8 @@ pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, 
             };
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file() && bins.insert(name, Value::String(path)).is_some() {
-                return None;
+            } else if kind.is_file() {
+                insert_command(&mut bins, name, path)?;
             }
         }
     }
@@ -140,9 +148,7 @@ pub(super) fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, 
             } else {
                 format!("{bin_path}/{path}")
             };
-            if bins.insert(name, Value::String(target)).is_some() {
-                return None;
-            }
+            insert_command(&mut bins, name, target)?;
         }
     }
     Some(bins)

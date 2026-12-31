@@ -502,6 +502,7 @@ pub(super) enum Step {
     RepeatWithWrongFlag,
     RepeatWithMovedField,
     Ci,
+    CiFromLockfile(fn(&mut Value)),
     Add(&'static str),
     Override(&'static str, &'static str),
     Remove(&'static str),
@@ -550,7 +551,7 @@ pub(super) fn assert_installs_match_npm(
             pkg["dependencies"].as_object_mut().unwrap().remove(*name);
         }
         let (command, fast_path) = match step {
-            Step::Ci => ("ci", "[npm-reflink] fast-path"),
+            Step::Ci | Step::CiFromLockfile(_) => ("ci", "[npm-reflink] fast-path"),
             Step::ReinstallAsLocked
             | Step::Repeat
             | Step::RepeatWithWrongFlag
@@ -605,7 +606,10 @@ pub(super) fn assert_installs_match_npm(
         }
         if matches!(
             step,
-            Step::LockWithNpm | Step::LockWithoutContentsOf(_) | Step::LockWithNpmThenOmitDev
+            Step::LockWithNpm
+                | Step::LockWithoutContentsOf(_)
+                | Step::LockWithNpmThenOmitDev
+                | Step::CiFromLockfile(_)
         ) {
             let seed = make_project(&work.path().join("seed"), &registry, &pkg);
             let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
@@ -616,6 +620,11 @@ pub(super) fn assert_installs_match_npm(
             let mut lockfile = fs::read(seed.join("package-lock.json")).unwrap();
             if let Step::LockWithoutContentsOf(package) = step {
                 lockfile = lockfile_without_contents_of(package, &lockfile, &case);
+            }
+            if let Step::CiFromLockfile(edit) = step {
+                let mut edited: Value = serde_json::from_slice(&lockfile).unwrap();
+                edit(&mut edited["packages"]);
+                lockfile = serde_json::to_vec_pretty(&edited).unwrap();
             }
             for project in [&vanilla, &hooked] {
                 fs::write(project.join("package-lock.json"), &lockfile).unwrap();

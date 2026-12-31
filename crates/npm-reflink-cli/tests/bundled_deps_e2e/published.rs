@@ -3,6 +3,7 @@ use super::*;
 pub(super) const SHRINKWRAP: &str = "npm-shrinkwrap.json";
 pub(super) const INDEX_JS: &str = "index.js";
 pub(super) const TOOL_JS: &str = "tools/tool.js";
+const TOOL_NPM_IGNORES: &str = "tools/__proto__";
 
 pub(super) struct Published {
     pub(super) name: &'static str,
@@ -37,10 +38,12 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
                 manifest_bytes(inner),
             ));
             if let Some(tool) = inner.fields.get(TOOL_JS) {
-                files.push((
-                    format!("node_modules/{}/{TOOL_JS}", inner.name),
-                    tool.as_str().unwrap().as_bytes().to_vec(),
-                ));
+                for path in [TOOL_JS, TOOL_NPM_IGNORES] {
+                    files.push((
+                        format!("node_modules/{}/{path}", inner.name),
+                        tool.as_str().unwrap().as_bytes().to_vec(),
+                    ));
+                }
             }
         }
         if let Some(shrinkwrap) = package.fields.get(SHRINKWRAP) {

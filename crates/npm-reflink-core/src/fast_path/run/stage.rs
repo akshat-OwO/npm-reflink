@@ -147,14 +147,18 @@ pub(super) fn resolve_scripts(
         )?;
         let reason = match outcome {
             ScriptPlanOutcome::Ready(resolved) => break resolved,
+            ScriptPlanOutcome::BundleMismatch(reason) => {
+                let format = &ctx.manifests.root_format;
+                if in_place.is_none()
+                    && leave_out_unshipped(&mut ctx.plan, &ctx.lockfile_raw, entries, format)?
+                {
+                    continue;
+                }
+                reason
+            }
             ScriptPlanOutcome::Fallback(reason) => reason,
         };
-        let format = &ctx.manifests.root_format;
-        if in_place.is_some()
-            || !leave_out_unshipped(&mut ctx.plan, &ctx.lockfile_raw, entries, format)?
-        {
-            return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
-        }
+        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
     };
     if !resolved_scripts.gyp.is_empty() {
         let gyp = &resolved_scripts.gyp;
