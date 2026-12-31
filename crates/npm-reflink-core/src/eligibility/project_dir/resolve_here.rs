@@ -281,6 +281,7 @@ pub(crate) fn evaluate_resolving_here(
         argv,
         integrity_lookup: lookup.stats,
         resolvable: false,
+        if_resolved: None,
         if_resolved_unchanged: None,
         installs_if_confirmed: false,
         unresolvable_because: None,

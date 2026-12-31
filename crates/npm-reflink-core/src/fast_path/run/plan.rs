@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
 use super::{
     LoadedProject, Pass, Resolution, RunCtx,
+    foreseen_scripts::scripts_rule_out_resolving,
     private_files::{
         entries_scripts_may_change, give_own_files_before_scripts, own_files, trees_with_own_files,
     },
@@ -137,7 +138,7 @@ pub(super) fn evaluate<'r>(
     }
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
-    let resolvable = evaluated.resolvable;
+    let resolvable = evaluated.resolvable && !scripts_rule_out_resolving(opts, &evaluated);
     let rules_out_linked = evaluated.rules_out_linked;
     let installs_if_confirmed = evaluated.installs_if_confirmed;
     if opts.debug

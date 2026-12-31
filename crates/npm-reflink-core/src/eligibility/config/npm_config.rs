@@ -132,6 +132,21 @@ impl NpmConfig {
         (!trimmed.is_empty()).then_some(trimmed)
     }
 
+    pub(crate) fn override_runtime(
+        &self,
+        overrides_workspaces: bool,
+    ) -> crate::overrides::OverrideRuntime {
+        crate::overrides::OverrideRuntime {
+            conflict_mode: self.override_conflict_mode,
+            matches_raw_spec: self.override_matches_raw_spec,
+            workspace_mode: if overrides_workspaces {
+                self.workspace_override_mode()
+            } else {
+                crate::overrides::WorkspaceOverrideMode::Conservative
+            },
+        }
+    }
+
     pub(crate) fn workspace_override_mode(&self) -> crate::overrides::WorkspaceOverrideMode {
         if let Some(explicit) = self.workspace_override_mode {
             return explicit;

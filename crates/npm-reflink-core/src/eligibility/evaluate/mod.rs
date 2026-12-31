@@ -135,22 +135,14 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         _ => false,
     };
 
-    let workspace_mode = if manifests.root.overrides.is_some() && !workspace_paths.is_empty() {
-        config.workspace_override_mode()
-    } else {
-        crate::overrides::WorkspaceOverrideMode::Conservative
-    };
+    let forwards_overrides = manifests.root.overrides.is_some() && !workspace_paths.is_empty();
     let verified = crate::overrides::verify_root_overrides(
         packages,
         &lockfile.package_order,
         &manifests.root,
         &workspace_paths,
         effective.legacy_peer_deps,
-        crate::overrides::OverrideRuntime {
-            conflict_mode: config.override_conflict_mode,
-            matches_raw_spec: config.override_matches_raw_spec,
-            workspace_mode,
-        },
+        config.override_runtime(forwards_overrides),
         resolved_by_npm,
     );
     let mut overrides = match verified {

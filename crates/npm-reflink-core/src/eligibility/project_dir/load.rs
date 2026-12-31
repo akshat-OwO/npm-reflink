@@ -24,6 +24,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         argv: Vec::new(),
         integrity_lookup: LookupStats::default(),
         resolvable: false,
+        if_resolved: None,
         if_resolved_unchanged: None,
         installs_if_confirmed: false,
         unresolvable_because: None,
@@ -271,11 +272,13 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                     | IneligibleReason::DependencyFlags { .. }
             )
         );
+    let mut if_resolved = None;
     if resolved.is_none()
         && let Eligibility::Ineligible(reason) = &decision
         && reason.leaves_overrides_to_npm()
     {
-        resolvable = evaluate_as_resolved(&mut lookup, false).is_some();
+        if_resolved = evaluate_as_resolved(&mut lookup, false);
+        resolvable = if_resolved.is_some();
     }
     let mut installs_if_confirmed = false;
     if resolved.is_none()
@@ -324,6 +327,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         argv,
         integrity_lookup: lookup.stats,
         resolvable,
+        if_resolved,
         if_resolved_unchanged,
         installs_if_confirmed,
         unresolvable_because,
