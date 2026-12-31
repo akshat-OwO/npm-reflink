@@ -57,3 +57,5 @@ mod recomputed_fields;
 mod scale;
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod unneeded_entries;

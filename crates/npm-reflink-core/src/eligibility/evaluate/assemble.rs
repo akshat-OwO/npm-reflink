@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_path::Deprecation;
+use crate::{extraneous::has_lines_as_by_npm, fast_path::Deprecation};
 
 pub(super) struct Assembly<'a> {
     pub(super) cmd: InstallCommand,
@@ -111,8 +111,11 @@ pub(super) fn assemble(
     pruned_set.retain(|loc| !unpack_skips.reads_back(loc));
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
-    let needs_format =
-        saves_lockfile && lockfile_raw.is_some_and(|raw| !manifests.root_format.matches_text(raw));
+    let needs_format = saves_lockfile
+        && lockfile_raw.is_some_and(|raw| {
+            !manifests.root_format.matches_text(raw)
+                || (has_extraneous_prune && !has_lines_as_by_npm(raw))
+        });
     let TopEntryRewrites {
         rewritten: mut top_entries,
         unmodeled,
