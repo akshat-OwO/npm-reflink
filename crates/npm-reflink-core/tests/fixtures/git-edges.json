@@ -1,5 +1,5 @@
 {
-  "comment": "Git edges and the node they reach. `npm`: arborist's dep-valid.js takes the edge as valid (npm 10.9.9, 11.21.3 and 12.2.3 agree). `fastPath`: npm-reflink reads both as the same repository. fastPath must imply npm.",
+  "comment": "Git edges and the node they reach. `npm`: arborist's dep-valid.js takes the edge to a node at version 1.0.0 as valid on npm 10.9.9, 11.21.3 and 12.2.3 (npm 10 alone also accepts 41 to 63 hex digits). `fastPath`: npm-reflink reads both as the same repository. fastPath must imply npm.",
   "cases": [
     { "spec": "github:o/r", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
     { "spec": "o/r", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
@@ -49,6 +49,25 @@
     { "spec": "github:o/..", "resolved": "git+ssh://git@github.com/o/...git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": false },
     { "spec": "git+https://gitlab.com/g/sub/../r.git", "resolved": "git+ssh://git@gitlab.com/g/sub/../r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": false },
     { "spec": "github:o/r..", "resolved": "git+ssh://git@github.com/o/r...git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
-    { "spec": "github:o/.r", "resolved": "git+ssh://git@github.com/o/.r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true }
+    { "spec": "github:o/.r", "resolved": "git+ssh://git@github.com/o/.r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
+    { "spec": "github:o/r#semver:^2", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#semver%3A%5E2", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#%6dain", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": false },
+    { "spec": "o/r#0123456789abcdef0123456789abcdef012345670", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "o/r#0123456789abcdef0123456789abcdef012345670123456789abcdef0123456", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#f123456789abcdeff123456789abcdeff1234567::path:x", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#path:x::f123456789abcdeff123456789abcdeff1234567", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#path:x::f123456789abcdeff123456789abcdeff1234567", "resolved": "git+ssh://git@github.com/o/r.git#path:x::0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#path:x::0123456789abcdef0123456789abcdef01234567", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#0123456789abcdef0123456789abcdef01234567", "resolved": "git+ssh://git@github.com/o/r.git#path:x::0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#path:x::0123456789abcdef0123456789abcdef01234567", "resolved": "git+ssh://git@github.com/o/r.git#path:x::0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
+    { "spec": "github:o/r#path:x", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
+    { "spec": "github:o/r#path:x::main", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true },
+    { "spec": "github:o/r#path:x::semver:^2", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#semver:^2::path:x", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#main::v1", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "github:o/r#other:x", "resolved": "git+ssh://git@github.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": false },
+    { "spec": "git+https://git.example.com/o/r.git#path:x::semver:^2", "resolved": "git+https://git.example.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": false, "fastPath": false },
+    { "spec": "git+https://git.example.com/o/r.git#path:x::main", "resolved": "git+https://git.example.com/o/r.git#0123456789abcdef0123456789abcdef01234567", "npm": true, "fastPath": true }
   ]
 }

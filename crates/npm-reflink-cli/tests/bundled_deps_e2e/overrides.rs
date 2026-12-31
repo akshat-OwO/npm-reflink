@@ -68,6 +68,10 @@ fn git_and_folder_overrides_install_what_npm_locked() {
         json!({ "host": "1.0.0", "part": "file:stubs/part" }),
         json!({ "part": "$part" }),
     );
+    let only_overridden = app(
+        json!({ "host": "1.0.0" }),
+        json!({ "part": "file:stubs/part" }),
+    );
     for (pkg, resolved) in [(from_git, "git+file://"), (from_folder, "stubs/part")] {
         let both = SideBySide::new(&published, &pkg);
         both.write_npmrc("allow-git=all\n");
@@ -77,6 +81,13 @@ fn git_and_folder_overrides_install_what_npm_locked() {
         let saved = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
         assert!(saved.contains(&format!("\"resolved\": \"{resolved}")));
         both.install(&["ci"], DIRECT);
+        if resolved == "stubs/part" {
+            let mut lock: Value = serde_json::from_str(&saved).unwrap();
+            lock["packages"][""]["dependencies"] = json!({ "host": "1.0.0" });
+            both.write("package-lock.json", &lock.to_string());
+            both.write("package.json", &only_overridden.to_string());
+            both.install(&["ci"], DIRECT);
+        }
     }
 }
 

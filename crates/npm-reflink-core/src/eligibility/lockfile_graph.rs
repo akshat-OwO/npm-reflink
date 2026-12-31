@@ -7,6 +7,7 @@ pub(crate) struct LockfileGraph<'a> {
     pub(super) edges_in: EdgeMap<'a>,
     pub(super) ending_at_inner_links: Option<Box<(EdgeMap<'a>, EdgeMap<'a>)>>,
     pub(super) incoming_specs: BTreeMap<&'a str, Vec<&'a str>>,
+    pub(super) folders_from_overrides: BTreeSet<&'a str>,
     pub(crate) raw_edges: Vec<Vec<RawEdge<'a>>>,
     pub(crate) missing: Vec<MissingDependency<'a>>,
 }
@@ -93,6 +94,7 @@ pub(crate) fn build_lockfile_graph<'a>(
         edges_out: by_location(&locs, outs),
         edges_in: by_location(&locs, ins),
         incoming_specs: by_location(&locs, specs),
+        folders_from_overrides: BTreeSet::new(),
         raw_edges,
         missing,
     }
@@ -120,6 +122,9 @@ impl<'a> LockfileGraph<'a> {
             ) else {
                 continue;
             };
+            if is_directory {
+                self.folders_from_overrides.insert(target);
+            }
             for ((dependent, _), spec) in dependents.iter().zip(specs) {
                 if *dependent == edge.from && *spec == edge.raw_spec {
                     *spec = if is_directory { "*" } else { &edge.value };

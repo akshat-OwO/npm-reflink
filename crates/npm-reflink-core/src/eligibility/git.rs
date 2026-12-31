@@ -56,35 +56,43 @@ fn validate_git_entry(
         });
     }
     for &spec in incoming_specs.into_iter().flatten() {
-        check_git_edge(spec, resolved, commit)
+        check_git_edge(spec, resolved)
             .map_err(|why| reject(format!("incoming dependency spec `{spec}` {why}")))?;
     }
     Ok(())
 }
 
 pub(crate) fn names_git_repository(spec: &str) -> bool {
-    git_spec_committish(spec).is_some_and(|committish| !committish.contains(':'))
+    git_spec_committish(spec).is_some_and(|committish| !committish.contains([':', '%']))
         && git_repository(spec) != GitRepository::Unknown
 }
 
 pub(crate) fn git_entry_matches(spec: &str, resolved: &str) -> bool {
-    is_git_resolved(resolved)
-        && resolved
-            .rsplit_once('#')
-            .is_some_and(|(_, commit)| check_git_edge(spec, resolved, commit).is_ok())
+    is_git_resolved(resolved) && resolved.contains('#') && check_git_edge(spec, resolved).is_ok()
 }
 
-pub(super) fn check_git_edge(spec: &str, resolved: &str, commit: &str) -> Result<(), &'static str> {
+pub(super) fn check_git_edge(spec: &str, resolved: &str) -> Result<(), &'static str> {
     let committish = git_spec_committish(spec).ok_or("is not a Git spec")?;
-    if committish.starts_with("semver:") {
-        return Err("is a Git semver range");
+    if committish.contains('%') {
+        return Err("has an encoded Git fragment");
     }
+    let mut named_ref = None;
+    for part in committish.split("::") {
+        match part.split_once(':') {
+            Some(("semver", _)) => return Err("is a Git semver range"),
+            Some(("path", _)) => {}
+            Some(_) => return Err("has a Git fragment npm warns about"),
+            None if named_ref.is_some() => return Err("names more than one Git ref"),
+            None => named_ref = Some(part),
+        }
+    }
+    let named_ref = named_ref.unwrap_or_default();
     if !same_git_repository(spec, resolved) {
         return Err("may name another repository");
     }
     let names_commit =
-        matches!(committish.len(), 40 | 64) && committish.bytes().all(|b| b.is_ascii_hexdigit());
-    if names_commit && committish != commit {
+        matches!(named_ref.len(), 40..=64) && named_ref.bytes().all(|b| b.is_ascii_hexdigit());
+    if names_commit && git_spec_committish(resolved) != Some(committish) {
         return Err("names another commit");
     }
     Ok(())

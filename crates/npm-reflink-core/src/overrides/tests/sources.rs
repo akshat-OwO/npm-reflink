@@ -61,7 +61,12 @@ fn a_git_override_matches_the_repository_and_commit_npm_locked() {
         );
     }
     let other_commit = format!("github:user/c#{}", COMMIT.replace('0', "f"));
-    for value in ["github:other/c", other_commit.as_str()] {
+    let longer_commit = format!("{same_commit}0");
+    for value in [
+        "github:other/c",
+        other_commit.as_str(),
+        longer_commit.as_str(),
+    ] {
         assert_unsupported(
             sources(&git_tree(), json!({ "c": value })).map(|_| ()),
             "can't be matched to locked `node_modules/c`",
@@ -117,6 +122,17 @@ fn source_overrides_npm_may_apply_to_some_versions_only_stay_unsupported() {
         sources(&git_tree(), json!({ "c@^1": "github:user/c" })).map(|_| ()),
         "value `github:user/c`",
     );
+    let in_folder = format!("github:user/c#path:x::{}", COMMIT.replace('0', "f"));
+    for value in [
+        "github:user/c#semver%3A%5E2",
+        "github:user/c#path:x::semver:^2",
+        in_folder.as_str(),
+    ] {
+        assert_unsupported(
+            sources(&git_tree(), json!({ "c": value })).map(|_| ()),
+            &format!("value `{value}`"),
+        );
+    }
     let mut raw_git = git_tree();
     raw_git["node_modules/a"]["dependencies"] = json!({ "c": "github:user/c#main" });
     assert_unsupported(

@@ -203,7 +203,7 @@ fn validate_non_workspace_link<'e>(
     else {
         return Err(reject());
     };
-    let mut has_dir_edge = false;
+    let mut has_dir_edge = graph.folders_from_overrides.contains(target);
     for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
         if let Some(dir_rel) = parse_dir_spec_path(spec) {
             if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {

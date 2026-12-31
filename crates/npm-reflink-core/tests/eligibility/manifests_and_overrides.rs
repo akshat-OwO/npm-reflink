@@ -288,6 +288,37 @@ fn early_npm11_preserves_structural_override_fallback() {
 }
 
 #[test]
+fn a_folder_only_an_override_names_is_linked() {
+    let tmp = TempDir::new().unwrap();
+    let part = json!({"name": "part", "version": "1.0.0"});
+    write_json(&tmp.path().join("stubs/part/package.json"), &part);
+    let root = json!({"name": "app", "version": "1.0.0", "dependencies": {"host": "1.0.0"}});
+    let packages = json!({
+        "": root,
+        "node_modules/host": reg_entry_extra("host", "1.0.0", json!({"dependencies": {"part": "^1.0.0"}})),
+        "node_modules/part": {"resolved": "stubs/part", "link": true},
+        "stubs/part": {"version": "1.0.0"},
+    });
+    write_json(
+        &tmp.path().join("package-lock.json"),
+        &json!({"name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": packages}),
+    );
+    let is_eligible = |folder: &str, env: &[(&str, &str)]| {
+        let mut manifest = root.clone();
+        manifest["overrides"] = json!({"part": folder});
+        write_json(&tmp.path().join("package.json"), &manifest);
+        let runtime = npm_runtime_with_version("11.21.3").1;
+        eval_dir_rt(tmp.path(), &["ci"], darwin(), &env_map(env), Some(&runtime)).is_eligible()
+    };
+    assert!(is_eligible("file:stubs/part", &[]));
+    assert!(!is_eligible("file:stubs/other", &[]));
+    for mode in ["root", "none"] {
+        let env = [("npm_config_allow_directory", mode)];
+        assert!(!is_eligible("file:stubs/part", &env), "{mode}");
+    }
+}
+
+#[test]
 fn unsupported_workspace_glob_syntax_falls_back() {
     for pattern in [
         "packages/@(pkg-a|pkg-b)",
