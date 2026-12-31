@@ -73,14 +73,16 @@ pub(crate) fn git_entry_matches(spec: &str, resolved: &str) -> bool {
 
 pub(super) fn check_git_edge(spec: &str, resolved: &str) -> Result<(), &'static str> {
     let committish = git_spec_committish(spec).ok_or("is not a Git spec")?;
-    if committish.contains('%') {
+    if committish.contains(|c: char| c == '%' || c.is_ascii_control()) {
         return Err("has an encoded Git fragment");
     }
     let mut named_ref = None;
+    let mut names_folder = false;
     for part in committish.split("::") {
         match part.split_once(':') {
             Some(("semver", _)) => return Err("is a Git semver range"),
-            Some(("path", _)) => {}
+            Some(("path", _)) if names_folder => return Err("names more than one folder"),
+            Some(("path", _)) => names_folder = true,
             Some(_) => return Err("has a Git fragment npm warns about"),
             None if named_ref.is_some() => return Err("names more than one Git ref"),
             None => named_ref = Some(part),
