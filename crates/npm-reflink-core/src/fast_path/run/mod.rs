@@ -303,7 +303,7 @@ fn run_passes(
             pass,
             resolution
         )?);
-        let required_nm_roots = proceed!(plan::preflight(&mut ctx));
+        let required_nm_roots = proceed!(plan::preflight(&mut ctx, asked.has_session()));
         let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
         ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
         if !ctx.reads_bundles

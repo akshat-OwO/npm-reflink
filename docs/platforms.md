@@ -101,7 +101,7 @@ A missing, v1 or stale lockfile can require resolution. If only the root name or
 | `package.json` | Root `overrides` npm-reflink can't verify, such as a dist-tag or a Git value. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. A `devEngines` entry that npm rejects, or one that checks the OS version. With `onFail` set to `warn`, npm-reflink prints npm's warning and installs. |
 | Scripts | On npm 12, the root project has a `preinstall` script. On npm 11.16 and later, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, or a workspace sets `allowScripts`. |
 | Existing install | An [in-place update](install-details.md#updating-an-existing-tree) needs npm. On npm before 11.6.2, npm resolves the tree over a `node_modules` that has a bundle with a version one of its own packages rejects, and npm doesn't count that package as bundled: npm then downloads or moves packages of the bundle. `npm ci` replaces the tree and doesn't fall back. |
-| Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. |
+| Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. After npm resolves, packages still to download in a fresh install of workspaces with active install scripts. |
 | Environment variables | `NPM_REFLINK_FAST_PATH=0`. `NPM_REFLINK_PREFETCH=0` with missing packages. `NPM_REFLINK_GIT_CACHE=0` with Git dependencies. |
 
 ### Other limitations

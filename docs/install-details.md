@@ -62,12 +62,15 @@ With hardlinks disabled, the binary runs again to check for sharing. If the inst
 
 Arborist saves `package-lock.json`. When the tree already matches, for example after a compatible workspace range change, the Fast-Path only refreshes the Hidden Lockfile under the project lock.
 
-On a fresh install the binary stages available packages while Resolution Prefetch finishes. It publishes only after every download succeeds. On failure npm takes over and reports the error. This overlap applies to `npm install`. Set `NPM_REFLINK_POST_RESOLVE=0` to leave the install to npm.
+On a fresh install the binary stages available packages while Resolution Prefetch finishes. It publishes only after every download succeeds. On failure npm takes over and reports the error. Set `NPM_REFLINK_POST_RESOLVE=0` to leave the install to npm.
+
+Resolution Prefetch can miss packages Arborist then picks. The binary lists them before it stages anything, and the hook starts downloading them through npm's pacote. A fresh install stages meanwhile. An existing tree stays as it is until they are stored. If the install still goes to npm, npm waits for the downloads under way instead of requesting those packages again.
 
 npm also finishes the install for:
 
 - Named packages, workspace filters, `--json`, `--long`, `--dry-run` or `--package-lock-only`.
 - Added or replaced packages with install scripts, workspace install scripts, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
+- Packages still to download in a fresh install of workspaces with active install scripts. The binary can't stage those early, and npm unpacks while it downloads.
 - Existing linked trees that require npm, or hoisted trees with orphaned `extraneous` entries in the Hidden Lockfile.
 
 For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.

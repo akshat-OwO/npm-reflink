@@ -4,7 +4,10 @@ use std::{
     time::Instant,
 };
 
-use super::{Pass, RunCtx, stage::runs_scripts_whatever_the_probe_finds};
+use super::{
+    Pass, RunCtx,
+    stage::{runs_scripts_whatever_the_probe_finds, will_run_scripts},
+};
 use crate::{
     cacache::{CacacheBridge, sha1_content_path},
     eligibility::PlannedNodeKind,
@@ -58,6 +61,10 @@ impl<'s> Rounds<'s> {
             fetched: BTreeSet::new(),
             without_sha512: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn has_session(&self) -> bool {
+        self.session.is_some()
     }
 }
 
@@ -208,6 +215,11 @@ pub(super) fn ensure_store_entries(
                 break (integrities, Vec::new());
             }
             GitResolution::NoGit => {
+                if opts.post_resolve() && will_run_scripts(ctx, store) {
+                    return Ok(ControlFlow::Break(
+                        ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
+                    ));
+                }
                 prefetch_answer(&ctx.plan, elapsed, requests, Vec::new(), Vec::new())
             }
             GitResolution::Keyed(keyed)

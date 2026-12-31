@@ -1,4 +1,6 @@
 const heldPackuments = new Map();
+const packumentRequests = new Map();
+const wantedVersions = new Map();
 
 function onlyVersions(packument, wanted) {
   const listed = packument && packument.versions;
@@ -17,7 +19,8 @@ function serveHeldPackuments(RegistryFetcher) {
   const packument = function npmReflinkHeldPackument() {
     const held = heldPackuments.get(this.packumentUrl);
     const { type, fetchSpec } = this.spec;
-    return held && type === 'version' && held.wanted.has(fetchSpec)
+    const same = held && held.fullMetadata === Boolean(this.fullMetadata);
+    return same && type === 'version' && held.wanted.has(fetchSpec)
       ? Promise.resolve(held.packument)
       : ask.apply(this, arguments);
   };
@@ -32,6 +35,38 @@ function ingestPackumentsWith(worker) {
   }
 }
 
+function expectPackuments(ctx, worker, requests) {
+  const byVersion = requests.filter((req) => req.packument);
+  if (byVersion.length === 0) {
+    return;
+  }
+  ingestPackumentsWith(worker);
+  serveHeldPackuments(ctx.pacote.RegistryFetcher);
+  for (const req of byVersion) {
+    const wanted = wantedVersions.get(req.packument) || new Set();
+    wantedVersions.set(req.packument, wanted.add(req.spec.slice(req.name.length + 1)));
+  }
+}
+
+async function holdPackument(ctx, req) {
+  const retry = { ...ctx.opts.retry, retries: 0 };
+  const fetcher = ctx.getFetcher(req.spec, { ...ctx.opts, retry });
+  const fullMetadata = Boolean(fetcher.fullMetadata);
+  const wanted = new Set(wantedVersions.get(req.packument));
+  const packument = onlyVersions(await fetcher.packument(), wanted);
+  heldPackuments.set(fetcher.packumentUrl, { packument, wanted, fullMetadata });
+}
+
+async function askOncePerPackument(ctx, req) {
+  if (!req.packument) {
+    return;
+  }
+  if (!packumentRequests.has(req.packument)) {
+    packumentRequests.set(req.packument, holdPackument(ctx, req));
+  }
+  await packumentRequests.get(req.packument);
+}
+
 function attachPrefetch(h) {
   const { spawn, fs, path, bin, probedSources, ui, listenForInterrupt } = h;
   const prefetchWorker = (ctx) =>
@@ -42,37 +77,6 @@ function attachPrefetch(h) {
       bin,
       cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
     });
-
-  const packumentRequests = new Map();
-  const wantedVersions = new Map();
-  const expectPackuments = (ctx, worker, requests) => {
-    const byVersion = requests.filter((req) => req.packument);
-    if (byVersion.length === 0) {
-      return;
-    }
-    ingestPackumentsWith(worker);
-    serveHeldPackuments(ctx.pacote.RegistryFetcher);
-    for (const req of byVersion) {
-      const wanted = wantedVersions.get(req.packument) || new Set();
-      wantedVersions.set(req.packument, wanted.add(req.spec.slice(req.name.length + 1)));
-    }
-  };
-  const holdPackument = async (ctx, req) => {
-    const retry = { ...ctx.opts.retry, retries: 0 };
-    const fetcher = ctx.getFetcher(req.spec, { ...ctx.opts, retry });
-    const wanted = new Set(wantedVersions.get(req.packument));
-    const packument = onlyVersions(await fetcher.packument(), wanted);
-    heldPackuments.set(fetcher.packumentUrl, { packument, wanted });
-  };
-  const askOncePerPackument = async (ctx, req) => {
-    if (!req.packument) {
-      return;
-    }
-    if (!packumentRequests.has(req.packument)) {
-      packumentRequests.set(req.packument, holdPackument(ctx, req));
-    }
-    await packumentRequests.get(req.packument);
-  };
 
   const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
     const spec = req.spec || `${req.name}@${req.resolved}`;
@@ -273,7 +277,6 @@ function attachPrefetch(h) {
   Object.assign(h, {
     prefetchInGitSession,
     prefetchWorker,
-    expectPackuments,
     fetchIntoStore,
   });
 }

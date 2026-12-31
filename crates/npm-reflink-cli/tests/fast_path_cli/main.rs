@@ -3,12 +3,16 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
 use npm_reflink_core::{
     eligibility::{NpmRuntime, Platform},
-    fast_path::{FastPathOptions, FastPathStatus, PackageMaterializer, SwapHandle, run_fast_path},
+    fast_path::{
+        FastPathOptions, FastPathStatus, PackageMaterializer, ResolvedLockfile, SwapHandle,
+        run_fast_path,
+    },
     store::{Integrity, Store, StoreEntry},
     umask::Umask,
 };

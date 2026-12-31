@@ -244,7 +244,10 @@ pub(super) fn evaluate<'r>(
     Ok(ControlFlow::Continue(ctx))
 }
 
-pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTreeSet<String>> {
+pub(super) fn preflight(
+    ctx: &mut RunCtx<'_>,
+    has_session: bool,
+) -> ControlFlow<FastPathResult, BTreeSet<String>> {
     let opts = ctx.opts;
     if opts.post_resolve() && ctx.plan.noop_lockfile_save.is_some() {
         return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON));
@@ -280,7 +283,7 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
     let required_nm_roots = collect_top_nm_roots(&ctx.plan);
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
-        && (opts.post_resolve()
+        && ((opts.post_resolve() && has_session)
             || (ctx.plan.command == InstallCommand::Install
                 && has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, &required_nm_roots)))
     {
