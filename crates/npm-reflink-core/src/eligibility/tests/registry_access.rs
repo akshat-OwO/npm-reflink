@@ -110,6 +110,85 @@ fn sends_the_credentials_npm_would() {
 }
 
 #[test]
+fn keeps_credentials_on_the_host_they_are_for() {
+    let mirror = "https://mirror.test/react/download/react-19.0.0.tgz";
+    let both = "//registry.npmjs.org/:_authToken=npmjs\n//mirror.test/:_authToken=mirror";
+    for (case, npmrc, url, expected) in [
+        (
+            "the registry's token",
+            "//registry.npmjs.org/:_authToken=npmjs",
+            mirror,
+            None,
+        ),
+        (
+            "the token of a registry at a path",
+            "registry=https://npm.corp.test/repo/\n//npm.corp.test/repo/:_authToken=corp",
+            mirror,
+            None,
+        ),
+        (
+            "the token of a registry at another path of the same host",
+            "registry=https://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "https://mirror.test/repo-b/react/-/react-19.0.0.tgz",
+            Some("Bearer repo-a"),
+        ),
+        (
+            "the token of a registry over https, at its port over http",
+            "registry=https://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "http://mirror.test:443/repo-b/react/-/react-19.0.0.tgz",
+            None,
+        ),
+        (
+            "the token of a registry over http, at its port over https",
+            "registry=http://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "https://mirror.test:80/repo-b/react/-/react-19.0.0.tgz",
+            None,
+        ),
+        (
+            "the token of a registry over https, at the default port over http",
+            "registry=https://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "http://mirror.test/repo-b/react/-/react-19.0.0.tgz",
+            Some("Bearer repo-a"),
+        ),
+        (
+            "the token of the same host at another port",
+            "registry=https://mirror.test:8443/\n//mirror.test:8443/:_authToken=port",
+            mirror,
+            None,
+        ),
+        (
+            "the token of a host it is a suffix of",
+            "//my.mirror.test/:_authToken=sub\n//mirror.test.evil/:_authToken=evil",
+            mirror,
+            None,
+        ),
+        ("one token each", both, mirror, Some("Bearer mirror")),
+        ("one token each", both, REACT, Some("Bearer npmjs")),
+        (
+            "the mirror's token after npm moves the URL",
+            "registry=https://npm.corp.test/\nreplace-registry-host=always\n\
+             //mirror.test/:_authToken=mirror",
+            mirror,
+            None,
+        ),
+        (
+            "the registry's token after npm moves the URL",
+            "registry=https://npm.corp.test/\nreplace-registry-host=always\n\
+             //npm.corp.test/:_authToken=corp\n//mirror.test/:_authToken=mirror",
+            mirror,
+            Some("Bearer corp"),
+        ),
+    ] {
+        let access = access(npmrc, &[], &[]).unwrap_or_else(|why| panic!("{case}: {why}"));
+        assert_eq!(
+            header(&access, "react", url, "authorization").as_deref(),
+            expected,
+            "{case}: {url}"
+        );
+    }
+}
+
+#[test]
 fn leaves_settings_it_cannot_follow_to_npm() {
     let proxy = ("HTTPS_PROXY", "http://proxy.test:3128");
     let long = "\n//registry.npmjs.org/:";

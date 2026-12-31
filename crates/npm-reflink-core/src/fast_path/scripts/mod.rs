@@ -12,7 +12,7 @@ use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::result::FastPathError,
     lockfile::Manifest,
-    policy::{Decision, Policy, ScriptPackage, SkipReason, trusted_display_identity},
+    policy::{Decision, EdgeName, Policy, ScriptPackage, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreEntry},
 };
 
@@ -225,10 +225,12 @@ fn unpacked_has_install_script(scripts: Option<&serde_json::Value>) -> bool {
         })
 }
 
-pub(crate) fn script_package_for_node(
-    node: &PlannedNode,
-    has_install_script: bool,
-) -> ScriptPackage<'_> {
+pub(crate) fn edge_name(plan: &Plan, path: &str) -> EdgeName {
+    let location = plan.source_lockfile_path(path);
+    plan.edge_names.get(location).copied().unwrap_or_default()
+}
+
+pub(crate) fn script_package_for_node<'n>(plan: &Plan, node: &'n PlannedNode) -> ScriptPackage<'n> {
     let (resolved, is_workspace) = match &node.kind {
         PlannedNodeKind::Package { resolved, .. } => (resolved.as_deref(), false),
         PlannedNodeKind::Git { resolved, .. } => (Some(resolved.as_str()), false),
@@ -242,7 +244,8 @@ pub(crate) fn script_package_for_node(
         resolved,
         is_workspace,
         in_bundle: node.in_bundle,
-        has_install_script,
+        has_install_script: true,
+        edge_name: edge_name(plan, &node.path),
     }
 }
 
@@ -307,6 +310,7 @@ pub(crate) const STRICT_ALLOW_SCRIPTS_REASON: &str = "strict-allow-scripts";
 
 pub(crate) fn unreviewed_in_tree<'n>(
     cwd: &Path,
+    plan: &Plan,
     nodes: impl IntoIterator<Item = &'n PlannedNode>,
     policy: &Policy,
 ) -> Vec<UnreviewedScript> {
@@ -324,7 +328,7 @@ pub(crate) fn unreviewed_in_tree<'n>(
         if !node.mutable && !has_binding_gyp {
             continue;
         }
-        let package = script_package_for_node(node, true);
+        let package = script_package_for_node(plan, node);
         if !policy.is_unreviewed(&package) {
             continue;
         }

@@ -5,10 +5,10 @@ use crate::{
     fast_path::scripts::{
         LifecycleEvent, UnreviewedScript, decide_linked_workspace, decide_workspace_script,
         make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
-        script_package_for_node, workspace_events_for_install,
+        workspace_events_for_install,
     },
     lockfile::{Manifest, ProjectManifests},
-    policy::{Decision, Policy, ScriptPackage},
+    policy::{Decision, EdgeName, Policy, ScriptPackage},
 };
 
 fn linked_project_manifest<'p, 'm>(
@@ -122,12 +122,25 @@ pub(crate) fn unreviewed_folders(
         .collect()
 }
 
+fn link_package(node: &PlannedNode) -> ScriptPackage<'_> {
+    ScriptPackage {
+        path: &node.path,
+        name: &node.name,
+        version: node.version.as_deref(),
+        resolved: None,
+        is_workspace: true,
+        in_bundle: node.in_bundle,
+        has_install_script: true,
+        edge_name: EdgeName::NotRegistry,
+    }
+}
+
 fn unnamed_folder<'n>(node: &'n PlannedNode, folder: &'n str) -> ScriptPackage<'n> {
     ScriptPackage {
         path: folder,
         name: "",
         is_workspace: false,
-        ..script_package_for_node(node, true)
+        ..link_package(node)
     }
 }
 
@@ -138,7 +151,7 @@ pub(crate) fn decide_link_script(
     link_target: &str,
     manifests: &ProjectManifests<'_>,
 ) -> Decision {
-    let pkg = &script_package_for_node(node, true);
+    let pkg = &link_package(node);
     if is_project_root(link_target) {
         decide_linked_workspace(policy, npm_major, pkg)
     } else if linked_project_manifest(manifests, link_target).is_none()

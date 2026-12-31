@@ -194,7 +194,7 @@ impl RegistryAccess {
         let parsed = ParsedHttpUrl::parse(url)?;
         let base = self.registry_key(&parsed).or_else(|| {
             let registry = ParsedHttpUrl::parse(configured_registry(name, &self.effective))?;
-            (registry.host == parsed.host && registry.port == parsed.port)
+            (registry.host_with_port() == parsed.host_with_port())
                 .then(|| self.registry_key(&registry))?
         })?;
         let setting = |suffix: &str| self.credentials.get(&format!("{base}:{suffix}"));
@@ -211,13 +211,7 @@ impl RegistryAccess {
     }
 
     fn registry_key(&self, url: &ParsedHttpUrl) -> Option<String> {
-        let default_port = if url.scheme == "https" { 443 } else { 80 };
-        let port = if url.port == default_port {
-            String::new()
-        } else {
-            format!(":{}", url.port)
-        };
-        let mut key = format!("//{}{port}{}", url.host, url.path);
+        let mut key = format!("//{}{}", url.host_with_port(), url.path);
         while key.len() > 2 {
             let has = |suffix: &str| self.credentials.contains_key(&format!("{key}:{suffix}"));
             if has("_authToken") || has("_auth") || (has("username") && has("_password")) {
@@ -257,7 +251,7 @@ fn decode_password(encoded: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn has_userinfo(url: &str) -> bool {
+pub(super) fn has_userinfo(url: &str) -> bool {
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };

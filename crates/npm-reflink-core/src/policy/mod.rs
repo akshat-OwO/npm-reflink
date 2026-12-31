@@ -38,6 +38,15 @@ pub struct ScriptPackage<'a> {
     pub is_workspace: bool,
     pub in_bundle: bool,
     pub has_install_script: bool,
+    pub edge_name: EdgeName,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EdgeName {
+    #[default]
+    Folder,
+    Alias,
+    NotRegistry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,8 +4,8 @@ export const CI_NPM = '11.21.3';
 export const CI_PATHS = new Map([
   ['no-save', ['done', 'done-after-resolve', 'done-after-resolve']],
   ['g-58', ['done', 'noop', 'fallback-after-resolve', 'fallback-after-resolve']],
-  ['h-154', ['fallback', 'done', 'noop', 'done-after-resolve', 'done']],
-  ['h-2', ['fallback', 'done', 'noop', 'done-after-resolve']],
+  ['h-154', ['done', 'done', 'noop', 'done-after-resolve', 'done']],
+  ['h-2', ['done', 'done', 'noop', 'done-after-resolve']],
   ['g-10', ['done', 'done-after-resolve', 'done', 'noop']],
   ['bundle-workspace', ['done-after-resolve', 'noop']],
   ['shadowed-bundle', ['done-after-resolve', 'done', 'done-after-resolve']],

@@ -54,7 +54,8 @@ fn tarball_fetch_urls_follow_replace_registry_host_like_npm() {
     let fetch = |resolved: &str, registry: &str, rrh: &str, major: u32| {
         npm_tarball_fetch_url(resolved, registry, rrh, Some(major))
     };
-    let all_majors: [(&str, &str, &str, Option<&str>); 13] = [
+    const SIGNED: &str = "http://old.example.com:8080/pkg/download/pkg-1.0.0.tgz?cache=0&sync=1";
+    let all_majors: [(&str, &str, &str, Option<&str>); 19] = [
         (NPMJS, "https://registry.npmjs.org/", "npmjs", Some(NPMJS)),
         (NPMJS, MIRROR, "npmjs", Some(MIRROR_PKG)),
         (NPMJS, MIRROR, "never", Some(NPMJS)),
@@ -82,6 +83,17 @@ fn tarball_fetch_urls_follow_replace_registry_host_like_npm() {
         (
             "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz?x=1",
             "https://registry.npmjs.org/",
+            "npmjs",
+            None,
+        ),
+        (SIGNED, MIRROR, "npmjs", Some(SIGNED)),
+        (SIGNED, MIRROR, "never", Some(SIGNED)),
+        (SIGNED, MIRROR, "always", None),
+        (SIGNED, MIRROR, "old.example.com", None),
+        (SIGNED, MIRROR, "old.example.com:8080", None),
+        (
+            "http://old.example.com/pkg-1.0.0.tgz?name='pkg'",
+            MIRROR,
             "npmjs",
             None,
         ),
