@@ -404,6 +404,42 @@ fn git_dependency_preparation_follows_npm() {
 }
 
 #[test]
+fn a_github_rule_in_allow_scripts_decides_as_npm_does() {
+    if skip() || !active_npm_has_script_policy() {
+        return;
+    }
+    let allowed = npm_major_version().unwrap_or(0) >= 12;
+    let f = Fixture::with_hosted_script();
+    let mut manifest: serde_json::Value = serde_json::from_str(&f.package_json).unwrap();
+    let spec = manifest["dependencies"]["hosted"].as_str().unwrap();
+    let (repository, commit) = spec.split_once('#').unwrap();
+    let rule = format!("{repository}#{}", &commit[..12]);
+    manifest["allowScripts"] = serde_json::json!({ rule: allowed });
+    let manifest = serde_json::to_string_pretty(&manifest).unwrap();
+
+    let vanilla = f.project("vanilla", true);
+    fs::write(vanilla.join("package.json"), &manifest).unwrap();
+    f.vanilla(&vanilla, &["install"]);
+    fs::remove_dir_all(vanilla.join("node_modules")).unwrap();
+    let vanilla_out = f.vanilla(&vanilla, &["ci"]);
+    assert_eq!(
+        vanilla.join("node_modules/hosted/ran.txt").exists(),
+        allowed
+    );
+
+    let hooked = f.project("hooked", true);
+    fs::write(hooked.join("package.json"), &manifest).unwrap();
+    f.copy_lockfile(&vanilla, &hooked);
+    f.hooked(&hooked, PRIVATE, &[]);
+    wait_for_git_records(&f.store, 2);
+    let out = f.hooked(&hooked, OFFLINE, &[]);
+    let log = stderr_str(&out);
+    assert_eq!(count(&log, "fast-path status=done "), 1, "{log}");
+    assert_eq!(npm_warnings(&out), npm_warnings(&vanilla_out), "{log}");
+    assert_project_matches(&vanilla, &hooked);
+}
+
+#[test]
 fn git_projects_fetch_registry_entries_without_a_sha512() {
     if skip() {
         return;

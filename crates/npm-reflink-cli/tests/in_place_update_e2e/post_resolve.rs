@@ -26,7 +26,7 @@ fn check_resolve_in(h: &Harness, strategy: Strategy, label: &str, from: &Files, 
         fs::write(dir.join("yarn.lock"), STALE_YARN_LOCK).unwrap();
         let ci = h.npm(dir, is_hooked, &["ci"]);
         let kept = is_hooked
-            && (strategy == Strategy::Hoisted || active_npm_supports_modern_linked_layout());
+            && (strategy != Strategy::Linked || active_npm_supports_modern_linked_layout());
         assert_yarn_lock_warning(&format!("{label}: ci"), dir, &ci, kept);
         add_build_output(dir);
         write_project(dir, to);
@@ -106,9 +106,18 @@ fn post_resolve_update_matches_npm() {
     for (strategy, label) in [
         (Strategy::Hoisted, "resolve"),
         (Strategy::Linked, "resolve-linked"),
+        (Strategy::Shallow, "resolve-shallow"),
     ] {
         check_resolve_in(&h, strategy, &format!("{label}-old-to-new"), &old, &new);
     }
+    let lock = |label: &str| {
+        fs::read_to_string(
+            h.dir(&format!("{label}-old-to-new-vanilla"))
+                .join("package-lock.json"),
+        )
+        .unwrap()
+    };
+    assert_ne!(lock("resolve-shallow"), lock("resolve"));
 }
 
 fn assert_timing(dir: &Path, out: &Output) {
@@ -161,7 +170,7 @@ fn post_resolve_without_lockfile_matches_npm() {
     unlocked.push(("yarn.lock".to_owned(), STALE_YARN_LOCK.to_owned()));
     for strategy in [Strategy::Hoisted, Strategy::Linked] {
         let label = match strategy {
-            Strategy::Hoisted => "nolock",
+            Strategy::Hoisted | Strategy::Shallow => "nolock",
             Strategy::Linked => "nolock-linked",
         };
         let vanilla = h.dir_for(&format!("{label}-vanilla"), strategy);

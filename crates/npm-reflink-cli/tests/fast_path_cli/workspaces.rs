@@ -303,7 +303,10 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     assert!(inst_out.status.success());
     let inst_res = parse_single_json_stdout(&inst_out);
     assert_eq!(inst_res["status"], "fallback");
-    assert_eq!(inst_res["reason"], "existing-tree");
+    assert_eq!(
+        inst_res["reason"],
+        "existing-tree: nothing to change, but the tree isn't up to date"
+    );
     assert_eq!(inst_res["added"], 0);
     assert_eq!(inst_res["scripts"], serde_json::json!([]));
     assert!(project.path().join("node_modules/extra-pkg").exists());
@@ -336,7 +339,10 @@ fn workspace_monorepo_fast_path_links_bins_noop_extra_entries_and_npm_parity() {
     assert!(repair_out.status.success());
     let repair_res = parse_single_json_stdout(&repair_out);
     assert_eq!(repair_res["status"], "fallback");
-    assert_eq!(repair_res["reason"], "existing-tree");
+    assert_eq!(
+        repair_res["reason"],
+        "existing-tree: node_modules doesn't match its Hidden Lockfile"
+    );
     assert!(
         !project
             .path()

@@ -451,7 +451,10 @@ fn install_revalidates_tree_published_while_staging() {
         "the first run must not replace a tree published after its pre-staging checks"
     );
     if result.status == FastPathStatus::Fallback {
-        assert_eq!(result.reason.as_deref(), Some("existing-tree"));
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("existing-tree: node_modules isn't the tree this install was planned for")
+        );
     } else {
         assert_eq!(result.status, FastPathStatus::Noop);
     }

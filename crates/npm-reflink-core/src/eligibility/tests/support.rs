@@ -9,7 +9,7 @@ pub(super) fn flatten_config(
     cli: &ConfigLayer,
     cmd: InstallCommand,
 ) -> Result<EffectiveConfig, IneligibleReason> {
-    flatten_config_in(&mut FirstReason, config, cli, cmd)
+    flatten_config_in(&mut FirstReason, config, cli, cmd, false)
 }
 
 impl IniDecoded {

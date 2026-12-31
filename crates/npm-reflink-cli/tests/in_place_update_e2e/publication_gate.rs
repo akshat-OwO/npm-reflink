@@ -32,7 +32,7 @@ fn in_place_update_rolls_back_when_the_hidden_lockfile_fails() {
             continue;
         }
         let label = match strategy {
-            Strategy::Hoisted => "rollback",
+            Strategy::Hoisted | Strategy::Shallow => "rollback",
             Strategy::Linked => "rollback-linked",
         };
         let dir = h.dir_for(label, strategy);
@@ -67,7 +67,7 @@ fn in_place_update_rolls_back_when_the_hidden_lockfile_fails() {
         h.npm(&vanilla, false, &["install"]);
         add_build_output(&dir);
         let step = match strategy {
-            Strategy::Hoisted => "no-exchange,swap-aside@2",
+            Strategy::Hoisted | Strategy::Shallow => "no-exchange,swap-aside@2",
             Strategy::Linked => "bin-linked@3",
         };
         let killed = fast_path_install(&h, &dir, step);
