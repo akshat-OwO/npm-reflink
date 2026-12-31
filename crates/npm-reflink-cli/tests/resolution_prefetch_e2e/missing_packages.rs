@@ -281,3 +281,55 @@ fn an_installed_tree_downloads_only_what_npm_downloads_with_a_cold_store() {
         assert_project_parity(&vanilla, &hooked, &[], name);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_git_dependency_is_prepared_while_the_other_packages_are_still_downloading() {
+    if !assert_npm_available() || !git_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let tool = bare_git_dependency(
+        &fx.scratch.path().join("repos"),
+        "git-tool",
+        &[
+            (
+                "package.json",
+                r#"{"name":"git-tool","version":"1.0.0","files":["built.js"],"scripts":{"prepare":"node build.js"}}"#,
+            ),
+            ("build.js", "require('fs').writeFileSync('built.js', '');\n"),
+        ],
+    );
+    let dependency = json!({ "git-tool": tool });
+    let project = |label: &str| {
+        let project = fx.project_with(label, "dependencies", &dependency);
+        if npm_major_version().unwrap_or(0) >= 12 {
+            let npmrc = project.join(".npmrc");
+            let registry = fs::read_to_string(&npmrc).unwrap();
+            fs::write(npmrc, registry + "allow-git=all\n").unwrap();
+        }
+        project
+    };
+    let vanilla = project("vanilla");
+    fx.vanilla(&vanilla, &INSTALL);
+    fx.take_requests();
+
+    let hooked = project("hooked");
+    let (wrapper, release) = fx.held_stream_ingest();
+    let prepared = "git prepared clone node_modules/git-tool";
+    let out = output_releasing(
+        fx.hooked_cmd(&hooked, &fx.cache("hooked"), &INSTALL)
+            .env("NPM_REFLINK_BIN", &wrapper),
+        120,
+        Some((prepared, &release)),
+    );
+    assert_ok(&out, "hooked npm install");
+    let err = stderr_str(&out);
+    assert!(release.exists(), "{err}");
+    assert!(err.contains(DONE), "{err}");
+    assert_eq!(extract_counts(&err), (0, 0, 0), "{err}");
+    for (path, n) in counts(&fx.take_requests()) {
+        assert_eq!(n, 1, "{path}: {err}");
+    }
+    assert_project_parity(&vanilla, &hooked, &[], "a Git dependency");
+}

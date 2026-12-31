@@ -23,8 +23,8 @@ pub(super) fn assert_project_matches(vanilla: &Path, actual: &Path) {
         "node_modules/.package-lock.json",
     ] {
         assert_eq!(
-            fs::read_to_string(actual.join(file)).unwrap(),
-            fs::read_to_string(vanilla.join(file)).unwrap(),
+            fs::read_to_string(actual.join(file)).ok(),
+            fs::read_to_string(vanilla.join(file)).ok(),
             "{file} differs from vanilla npm in `{}`",
             actual.display()
         );

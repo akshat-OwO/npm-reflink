@@ -1,18 +1,19 @@
 use super::*;
 
-const TARBALL: Net = Net {
+pub(super) const TARBALL: Net = Net {
     tarball: true,
     git: true,
 };
 
-struct Installed {
-    vanilla: PathBuf,
-    hooked: PathBuf,
-    log: String,
-    prepared: usize,
+pub(super) struct Installed {
+    pub(super) vanilla: PathBuf,
+    pub(super) hooked: PathBuf,
+    pub(super) log: String,
+    pub(super) npm_prepared: usize,
+    pub(super) prepared: usize,
 }
 
-fn install_both(
+pub(super) fn install_both(
     f: &Fixture,
     label: &str,
     package_jsons: &[&str],
@@ -22,7 +23,7 @@ fn install_both(
     install_both_with(f, label, package_jsons, net, flags, &[])
 }
 
-fn install_both_with(
+pub(super) fn install_both_with(
     f: &Fixture,
     label: &str,
     package_jsons: &[&str],
@@ -36,6 +37,7 @@ fn install_both_with(
     let mut last = None;
     for text in package_jsons {
         fs::write(vanilla.join("package.json"), text).unwrap();
+        let start = f.prepare_runs();
         let plain = f.vanilla_net_cmd(&vanilla, &args, net).output().unwrap();
         assert_ok(&plain, label);
         fs::write(hooked.join("package.json"), text).unwrap();
@@ -53,13 +55,14 @@ fn install_both_with(
             "{label}: {log}"
         );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {log}");
-        last = Some((log, f.prepare_runs() - before));
+        last = Some((log, before - start, f.prepare_runs() - before));
     }
-    let (log, prepared) = last.unwrap();
+    let (log, npm_prepared, prepared) = last.unwrap();
     Installed {
         vanilla,
         hooked,
         log,
+        npm_prepared,
         prepared,
     }
 }
@@ -71,7 +74,7 @@ fn sorted_warnings(out: &Output) -> Vec<String> {
 }
 
 #[test]
-fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
+fn installs_npm_resolves_first_take_the_fast_path() {
     if skip() {
         return;
     }
@@ -82,12 +85,15 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
 
     let first = install_both(&f, "first", &[all], PRIVATE, ignore);
     let log = &first.log;
+    assert!(served(log), "{log}");
     assert!(
-        log.contains("post-resolve fast-path: fallback: status=fallback reason=git-miss"),
+        log.contains("post-resolve fast-path: 1 packages, 2 Git prepared, 0 probed in ")
+            || log.contains("post-resolve fast-path: 0 packages, 2 Git prepared, 0 probed in "),
         "{log}"
     );
-    assert_eq!(count(log, "hook git miss (not-recorded)"), 2, "{log}");
-    wait_for_git_records(&f.store, 2);
+    assert_eq!(count(log, "hook git miss"), 0, "{log}");
+    assert_eq!(first.prepared, first.npm_prepared, "{log}");
+    assert_eq!(git_record_count(&f.store), 2, "{log}");
 
     let assert_warm = |label: &str, flags: &[&str]| {
         let warm = install_both(&f, label, &[all], PRIVATE, flags);
@@ -160,17 +166,19 @@ fn installs_npm_resolves_first_take_the_fast_path_once_recorded() {
 
     let moved = install_both(&f, "moved", &[all], TARBALL, ignore);
     let log = &moved.log;
+    assert!(served(log), "{log}");
     assert!(
-        log.contains("post-resolve fast-path: fallback: git-miss: no record of the tarball"),
+        log.contains("git prepared tarball node_modules/hosted"),
         "{log}"
     );
+    assert_eq!(moved.prepared, 0, "{log}");
+    records += 1;
+    assert_eq!(git_record_count(&f.store), records, "{log}");
     for project in [&moved.vanilla, &moved.hooked] {
         assert!(!project.join("node_modules/hosted/extra.txt").exists());
     }
 
     if npm_major_version().unwrap_or(0) < 12 {
-        records += 1;
-        wait_for_git_records(&f.store, records);
         records = record("scripts-first", &[], PRIVATE, records + 2);
         records = record("scripts-tarball", &[], TARBALL, records + 1);
         assert_eq!(git_record_count(&f.store), records);

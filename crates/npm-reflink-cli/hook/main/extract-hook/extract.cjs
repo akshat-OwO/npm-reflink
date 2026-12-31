@@ -37,17 +37,11 @@ function installPacoteExtract(x) {
     packumentIndex,
   } = x;
   const extract = function npmReflinkExtract(spec, dest, opts) {
-    const failures =
-      opts && typeof opts === 'object' && typeof opts.resolved === 'string'
-        ? failedGitPreparations.get(opts.resolved)
-        : null;
-    if (failures && failures.length > 0) {
-      const err = failures.shift();
-      if (failures.length === 0) {
-        failedGitPreparations.delete(opts.resolved);
-      }
+    const resolved = opts && typeof opts === 'object' ? opts.resolved : null;
+    const failure = takeGitPreparation(failedGitPreparations, resolved);
+    if (failure) {
       debugLog(`git prepare already failed, not repeated: ${dest}`);
-      return Promise.reject(err);
+      return Promise.reject(failure);
     }
     const storeLink =
       opts?.installStrategy === 'linked'
@@ -60,6 +54,18 @@ function installPacoteExtract(x) {
         return pending.then(() => originalExtract.apply(this, arguments));
       }
       return originalExtract.apply(this, arguments);
+    }
+    const unrecorded = takeGitPreparation(unrecordedGitPreparations, resolved);
+    if (unrecorded) {
+      debugLog(`git prepare already ran, not repeated: ${dest}`);
+      const prepared = getFetcher(spec, opts);
+      Object.assign(prepared, { integrity: unrecorded.integrity, preferOnline: false });
+      return prepared.extract(dest).then((result) => {
+        for (const args of unrecorded.warnings) {
+          process.emit('log', 'warn', ...args);
+        }
+        return result;
+      });
     }
     if (
       gitCacheEnabled &&

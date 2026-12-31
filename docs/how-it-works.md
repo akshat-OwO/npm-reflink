@@ -199,7 +199,9 @@ A Git Memo hit skips Git and `prepare`. It replays npm 11+ `gitignore-fallback` 
 - The key covers the commit, whether npm used the host's tarball or a clone, the npm and Node versions, the platform, `NODE_ENV`, `ignore-scripts`, and the config the inner `npm install` resolves.
 - For GitHub, GitLab, and Bitbucket, a hit still makes one tarball request, to learn which source npm would use.
 
-If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. A miss lets npm prepare the package and populate the memo. If scripts already require npm, the hook hands over before requesting a tarball.
+If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. On a miss it prepares the package with npm's own code while other packages download, as in ADR 0005. If install scripts require npm, the hook hands over before it prepares or requests anything.
+
+npm passes options such as `--no-save` to scripts as `npm_config_*` variables. `prepare` can read them, so installs with other options have their own records.
 
 Set `NPM_REFLINK_GIT_CACHE=0` to let npm prepare every Git dependency on every install. [ADR 0005](adr/0005-prepare-git-dependencies-before-npm-loads.md) explains how the Fast-Path prepares Git dependencies before npm loads.
 

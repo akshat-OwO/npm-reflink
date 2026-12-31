@@ -115,9 +115,6 @@ async function tryPostResolve(x, r, arb, options) {
     const downloadOf = (node) => resolveInflight.get(pickSha512(node.integrity));
     const downloads = [...tree.inventory.values()].filter(downloading);
     const installsGit = postResolveInstallsGit(tree, platform);
-    if (fresh && downloads.length > 0 && installsGit) {
-      return why_(`Git dependencies and still downloading ${downloads.length} packages`);
-    }
     const awaited = fresh ? postResolveAwaitedFirst(downloads, arb.options) : downloads;
     if (awaited.length > 0) {
       debugLog(`post-resolve fast-path: waiting for ${awaited.length} downloads`);

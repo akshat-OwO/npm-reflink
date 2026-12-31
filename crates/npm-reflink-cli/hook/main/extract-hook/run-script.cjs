@@ -50,6 +50,9 @@ function patchRunScript(x) {
       continue;
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
+      if (preparesAheadOfNpm()) {
+        return originalRunScript.call(this, options);
+      }
       await x.buildsRead;
       const build = x.activeBuild;
       const dir =

@@ -29,7 +29,7 @@ function postResolveGitSession(x, arb) {
     if (answer.fallback) {
       return answer;
     }
-    asked = answer;
+    asked = { ...answer, nodes: new Map(nodes.map((node) => [node.location, node])) };
     for (const [location, { fetcher }] of asked.fetchers) {
       const node = asked.keys.nodes[location];
       if (node.hosted && x.probedSources.has(fetcher.resolved)) {
@@ -38,19 +38,59 @@ function postResolveGitSession(x, arb) {
     }
     return { keys: asked.keys };
   };
+  const listed = (list) => (Array.isArray(list) ? list : []);
+  const fetchMissing = async (answer, downloads) => {
+    const requests = listed(answer.prefetch);
+    const probes = listed(answer.gitProbe);
+    const prepares = listed(answer.gitPrepare).map((req) => asked && asked.nodes.get(req.location));
+    if (prepares.includes(undefined) || (!asked && prepares.length + probes.length > 0)) {
+      return { fallback: 'status=prefetch with unknown Git dependencies' };
+    }
+    const failed = downloads.start(requests);
+    if (failed) {
+      return { fallback: failed };
+    }
+    const startedAt = Date.now();
+    const memo = {
+      ...asked,
+      preparation: { getFetcher, Arborist: arb.constructor, clonedSpecs: x.clonedSpecs },
+      opts: arb.options,
+      worker: x.ensureClient(arb.options),
+      probedSources: x.probedSources,
+    };
+    const outcomes = await Promise.all([
+      downloads.stored(requests),
+      probes.length > 0
+        ? probeGitSources(x, ctx, { probes, ...asked, allowMissing: true }).then(
+            (probed) => probed.fallback,
+          )
+        : null,
+      ...prepares.map((node) => prepareIntoGitMemo(memo, node).catch((err) => err.message)),
+    ]);
+    debugLog(
+      `post-resolve fast-path: ${requests.length} packages, ${prepares.length} Git prepared,` +
+        ` ${probes.length} probed in ${Date.now() - startedAt}ms`,
+    );
+    const why = outcomes.find(Boolean);
+    return why ? { fallback: why } : { keys: asked ? asked.keys : { nodes: {} } };
+  };
   return {
     asks(answer) {
-      return Boolean(answer) && (answer.status === 'git' || answer.status === 'git_probe');
+      return Boolean(answer) && ['git', 'git_probe', 'prefetch'].includes(answer.status);
     },
-    async reply(answer) {
+    async reply(answer, downloads) {
       if (answer.status === 'git') {
-        return keysFor(Array.isArray(answer.gitNodes) ? answer.gitNodes : []);
+        return keysFor(listed(answer.gitNodes));
       }
-      const probes = Array.isArray(answer.gitProbe) ? answer.gitProbe : [];
+      if (answer.status === 'prefetch') {
+        return fetchMissing(answer, downloads);
+      }
+      const probes = listed(answer.gitProbe);
       if (!asked || probes.length === 0) {
         return { fallback: 'status=git_probe without Git dependencies' };
       }
-      const probed = await probeGitSources(x, ctx, { probes, ...asked });
+      const allowMissing = Boolean(downloads && downloads.allowed);
+      const probed = await probeGitSources(x, ctx, { probes, ...asked, allowMissing });
       return probed.fallback ? probed : { keys: asked.keys };
     },
     warnings() {
