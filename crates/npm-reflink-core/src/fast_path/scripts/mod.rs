@@ -225,10 +225,7 @@ fn unpacked_has_install_script(scripts: Option<&serde_json::Value>) -> bool {
         })
 }
 
-pub(crate) fn edge_name(plan: &Plan, path: &str, resolved: Option<&str>) -> EdgeName {
-    if resolved.is_some_and(|url| !url.starts_with("http")) {
-        return EdgeName::NotRegistry;
-    }
+pub(crate) fn edge_name(plan: &Plan, path: &str) -> EdgeName {
     let location = plan.source_lockfile_path(path);
     plan.edge_names.get(location).copied().unwrap_or_default()
 }
@@ -248,7 +245,7 @@ pub(crate) fn script_package_for_node<'n>(plan: &Plan, node: &'n PlannedNode) ->
         is_workspace,
         in_bundle: node.in_bundle,
         has_install_script: true,
-        edge_name: edge_name(plan, &node.path, resolved),
+        edge_name: edge_name(plan, &node.path),
     }
 }
 

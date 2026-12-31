@@ -183,6 +183,14 @@ impl IneligibleReason {
         )
     }
 
+    pub(crate) fn leaves_warning_to_npm(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedConfigOption { key, .. }
+                if key == "global-style" || key == "legacy-bundling"
+        )
+    }
+
     pub fn lockfile_path(&self) -> Option<&str> {
         match self {
             Self::InvalidLocation { path, .. }

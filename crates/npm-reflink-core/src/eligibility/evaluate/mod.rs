@@ -77,7 +77,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         config.npm_major,
     )?;
 
-    let effective = flatten_config_in(sink, config, &cli_layer, cmd)?;
+    let effective = flatten_config_in(sink, config, &cli_layer, cmd, resolved_by_npm)?;
 
     let lockfile_version = match lockfile.lockfile_version {
         Some(v @ (2 | 3)) => v,

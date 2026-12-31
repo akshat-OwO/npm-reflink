@@ -6,7 +6,7 @@ use crate::{
     eligibility::{Eligibility, NpmConfig, Plan, Platform},
     fast_path::scripts::script_package_for_node,
     lockfile::{Lockfile, Manifest, ProjectManifests},
-    policy::{Decision, ScriptPolicy, SkipReason},
+    policy::{Decision, ScriptPolicy, SkipReason, trusted_display_identity},
 };
 
 const NPMRC: &str = "registry=https://npm.corp.test/repo/
@@ -115,6 +115,13 @@ const ROWS: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "foo",
+        "https://files.test/foo/-/foo-1.0.0.tgz",
+        "https://files.test/foo/-/foo-1.0.0.tgz",
+        "foo@1.0.0",
+        "neither",
+    ),
+    (
+        "foo",
         "npm:bar@1.0.0",
         "https://npm.corp.test/repo/bar/-/bar-1.0.0.tgz",
         "bar@1.0.0",
@@ -213,4 +220,57 @@ fn a_script_found_late_in_an_unnamed_alias_goes_to_npm() {
         decide(&plan, 12, r#"{"bar":true}"#),
         Decision::Fallback(_)
     ));
+}
+
+const SHOWN: &[(&str, &str, &str, &str)] = &[
+    (
+        "foo",
+        "1.0.0",
+        "https://npm.corp.test/repo/foo/-/foo-1.0.0.tgz",
+        "foo@1.0.0",
+    ),
+    (
+        "foo",
+        "1.0.0",
+        "https://npm.corp.test/repo/foo/download/foo-2.0.0.tgz",
+        "foo@1.0.0",
+    ),
+    (
+        "@corp/ui",
+        "1.0.0",
+        "https://npm.pkg.github.com/download/@corp/ui/2.0.0/0123abcd",
+        "@corp/ui@1.0.0",
+    ),
+    (
+        "foo",
+        "https://files.test/foo.tgz",
+        "https://files.test/foo.tgz",
+        "foo@1.0.0",
+    ),
+    (
+        "foo",
+        "https://files.test/bar/-/bar-2.0.0.tgz",
+        "https://files.test/bar/-/bar-2.0.0.tgz",
+        "bar@2.0.0",
+    ),
+    (
+        "foo",
+        "npm:bar@1.0.0",
+        "https://npm.corp.test/repo/bar/-/bar-1.0.0.tgz",
+        "bar@1.0.0",
+    ),
+];
+
+#[test]
+fn unreviewed_scripts_are_listed_under_the_names_npm_shows() {
+    for &(name, spec, resolved, shown) in SHOWN {
+        let plan = planned("12.2.3", name, spec, resolved);
+        let (listed, version) =
+            trusted_display_identity(&script_package_for_node(&plan, &plan.nodes[0]));
+        assert_eq!(
+            format!("{listed}@{}", version.unwrap()),
+            shown,
+            "{name}@{spec} from {resolved}"
+        );
+    }
 }

@@ -10,7 +10,7 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        BUNDLED_MISMATCH_REASON, EXISTING_TREE_REASON, NO_ROLLBACK_IDENTITY_REASON,
+        BUNDLED_MISMATCH_REASON, INCOMPLETE_FOLDER_REASON, NO_ROLLBACK_IDENTITY_REASON,
         POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
         bundled::{
             BundlePlan, synthesize_omitted_bundles_into_plan, unshipped::leave_out_unshipped,
@@ -182,7 +182,9 @@ pub(super) fn resolve_scripts(
             .linked_folders(&collect_top_nm_roots(&ctx.plan))
             .lack_planned_entries()
     {
-        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
+        return Ok(ControlFlow::Break(
+            ctx.emit_fallback(INCOMPLETE_FOLDER_REASON),
+        ));
     }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(

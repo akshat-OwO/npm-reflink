@@ -1,4 +1,5 @@
 use super::*;
+use crate::eligibility::github_repository;
 
 impl ScriptPolicy {
     pub fn resolve(
@@ -154,6 +155,12 @@ impl Policy {
             return Decision::Fallback("aliased-package-name".to_owned());
         }
 
+        if self.has_github_rules()
+            && git_source(pkg).is_some_and(|resolved| github_repository(resolved).is_err())
+        {
+            return Decision::Fallback("unsupported-allow-scripts-spec".to_owned());
+        }
+
         let verdict = self.match_allow_scripts(pkg);
         if self.npm_major == 11 {
             match verdict {
@@ -196,27 +203,45 @@ impl Policy {
         self.match_allow_scripts(pkg).is_none()
     }
 
+    fn has_github_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| matches!(rule.matcher, AllowMatcher::GitHub { .. }))
+    }
+
     fn match_allow_scripts(&self, pkg: &ScriptPackage<'_>) -> Option<bool> {
-        if pkg.in_bundle || pkg.edge_name == EdgeName::NotRegistry || self.rules.is_empty() {
+        if pkg.in_bundle || self.rules.is_empty() {
             return None;
         }
 
-        let trusted = trusted_registry_identity(pkg)?;
+        let trusted = trusted_registry_identity(pkg);
+        let git = git_source(pkg);
         let mut any_allow = false;
         let mut any_deny = false;
 
         for rule in &self.rules {
             let matched = match &rule.matcher {
-                AllowMatcher::NameOnly(name) => trusted.name == *name,
+                AllowMatcher::NameOnly(name) => trusted
+                    .as_ref()
+                    .is_some_and(|trusted| trusted.name == *name),
                 AllowMatcher::ExactVersions { name, versions } => {
-                    if trusted.name != *name {
-                        false
-                    } else if let Some(ver) = &trusted.version {
-                        versions.contains(ver)
-                    } else {
-                        !rule.allowed
-                    }
+                    trusted.as_ref().is_some_and(|trusted| {
+                        trusted.name == *name
+                            && match &trusted.version {
+                                Some(version) => versions.contains(version),
+                                None => !rule.allowed,
+                            }
+                    })
                 }
+                AllowMatcher::GitHub {
+                    repository,
+                    commit_prefix,
+                } => git.is_some_and(|resolved| {
+                    let commit = locked_commit(resolved).unwrap_or("");
+                    commit.starts_with(commit_prefix.as_str())
+                        && github_repository(resolved)
+                            .is_ok_and(|named| named.as_ref() == Some(repository))
+                }),
             };
             if matched {
                 if rule.allowed {
@@ -235,4 +260,13 @@ impl Policy {
             None
         }
     }
+}
+
+fn git_source<'a>(pkg: &ScriptPackage<'a>) -> Option<&'a str> {
+    pkg.resolved.filter(|resolved| resolved.starts_with("git"))
+}
+
+fn locked_commit(resolved: &str) -> Option<&str> {
+    let (_, committish) = resolved.split_once('#')?;
+    committish.split("::").find(|part| !part.contains(':'))
 }

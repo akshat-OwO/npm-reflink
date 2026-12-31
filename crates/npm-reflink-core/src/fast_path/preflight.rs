@@ -74,7 +74,7 @@ fn check_strict_allow_scripts_all(
             is_workspace: false,
             in_bundle: entry.in_bundle,
             has_install_script: true,
-            edge_name: edge_name(plan, &entry.path, entry.resolved.as_deref()),
+            edge_name: edge_name(plan, &entry.path),
         }))
         .collect();
     packages.sort_by(|a, b| {

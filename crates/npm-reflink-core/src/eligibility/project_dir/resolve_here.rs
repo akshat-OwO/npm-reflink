@@ -374,6 +374,7 @@ fn modeled_config(
         config,
         &cli_layer,
         InstallCommand::Install,
+        false,
     )
     .map_err(|_| left("npm's config isn't modeled"))?;
     let is_modeled = !sets_unmodeled

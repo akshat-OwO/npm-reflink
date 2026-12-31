@@ -122,7 +122,6 @@ fn cli_commands_and_safe_flag_allowlist() {
     for (flag, strategy) in [
         ("--install-strategy=linked", "linked"),
         ("--install-strategy=nested", "nested"),
-        ("--install-strategy=shallow", "shallow"),
     ] {
         assert_eq!(
             Eligibility::evaluate("ci", &[flag], &cfg, &lock, &manifests),
@@ -131,6 +130,16 @@ fn cli_commands_and_safe_flag_allowlist() {
             })
         );
     }
+    assert!(
+        Eligibility::evaluate(
+            "ci",
+            &["--install-strategy=shallow"],
+            &cfg,
+            &lock,
+            &manifests
+        )
+        .is_eligible()
+    );
     let linked_cfg = cfg.clone().with_modern_linked_layout(true);
     let Eligibility::Eligible(lp) = Eligibility::evaluate(
         "ci",
@@ -235,21 +244,22 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
         ("workspaces = false", "workspaces"),
         ("workspace[] = @demo/pkg-a", "workspace"),
         ("bin-links = false", "bin-links"),
+        ("legacy-bundling = true", "legacy-bundling"),
+        ("legacy-bundling = false", "legacy-bundling"),
+        ("global-style = true", "global-style"),
+        ("global-style = false", "global-style"),
+        (
+            "install-strategy = shallow\nglobal-style = false",
+            "global-style",
+        ),
+        (
+            "install-strategy = shallow\nlegacy-bundling = false",
+            "legacy-bundling",
+        ),
     ] {
         assert_unsupported_config(
             &Eligibility::evaluate("ci", &[], &cfg_rc(rc), &lock, &manifests),
             key,
-        );
-    }
-    for (rc, strat) in [
-        ("legacy-bundling = true", "nested"),
-        ("global-style = true", "shallow"),
-    ] {
-        assert_eq!(
-            Eligibility::evaluate("ci", &[], &cfg_rc(rc), &lock, &manifests),
-            Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
-                strategy: strat.to_owned()
-            })
         );
     }
 

@@ -3,8 +3,9 @@ use std::{collections::BTreeSet, io, path::Path, time::Instant};
 use crate::{
     eligibility::{InstallCommand, Plan},
     fast_path::{
-        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_SCRIPTS_REASON,
-        UNSAFE_COMMIT_REASON, UNWRITABLE_PROJECT_REASON, is_unwritable_project_error,
+        HIDDEN_LOCKFILE_FORMAT_REASON, KEPT_FOLDER_FILES_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        UNPLANNED_TREE_REASON, UNSAFE_COMMIT_REASON, UNWRITABLE_PROJECT_REASON,
+        is_unwritable_project_error,
         linked_folders::LinkedFolders,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
@@ -212,13 +213,13 @@ pub(crate) fn revalidate_under_lock(
         {
             let _ = own_files().give_what_can_be_read(ProjectLock::Held);
         }
-        EXISTING_TREE_REASON
+        UNPLANNED_TREE_REASON
     } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
         UNSAFE_COMMIT_REASON
     } else if LinkedFolders::with_trees(&opts.cwd, plan, manifests, required_nm_roots)
         .hold_what_npm_keeps(umask)
     {
-        EXISTING_TREE_REASON
+        KEPT_FOLDER_FILES_REASON
     } else {
         return Ok(None);
     };

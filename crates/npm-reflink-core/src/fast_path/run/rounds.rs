@@ -82,7 +82,7 @@ fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
                 is_workspace: false,
                 in_bundle: false,
                 has_install_script: true,
-                edge_name: edge_name(&ctx.plan, path, resolved),
+                edge_name: edge_name(&ctx.plan, path),
             }) == Decision::Run
     });
     unknown_integrity_runs

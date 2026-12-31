@@ -1,6 +1,11 @@
 use super::*;
 
 pub fn trusted_registry_identity(pkg: &ScriptPackage<'_>) -> Option<TrustedIdentity> {
+    if pkg.edge_name == EdgeName::NotRegistry
+        || pkg.resolved.is_some_and(|url| !url.starts_with("http"))
+    {
+        return None;
+    }
     if let Some((name, version)) = pkg.resolved.and_then(version_from_tgz) {
         return Some(TrustedIdentity {
             name,
@@ -14,16 +19,16 @@ pub fn trusted_registry_identity(pkg: &ScriptPackage<'_>) -> Option<TrustedIdent
 }
 
 pub fn trusted_display_identity(pkg: &ScriptPackage<'_>) -> (String, Option<String>) {
-    let trusted = trusted_registry_identity(pkg);
-    let name = trusted
-        .as_ref()
-        .map(|t| t.name.clone())
-        .or_else(|| (!pkg.name.is_empty()).then(|| pkg.name.to_owned()))
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let version = trusted
-        .and_then(|t| t.version)
-        .or_else(|| pkg.version.filter(|v| !v.is_empty()).map(str::to_owned));
-    (name, version)
+    if let Some((name, version)) = pkg.resolved.and_then(version_from_tgz) {
+        return (name, Some(version));
+    }
+    let name = if pkg.name.is_empty() {
+        "<unknown>"
+    } else {
+        pkg.name
+    };
+    let version = pkg.version.filter(|version| !version.is_empty());
+    (name.to_owned(), version.map(str::to_owned))
 }
 
 pub fn version_from_tgz(tgz_url: &str) -> Option<(String, String)> {
