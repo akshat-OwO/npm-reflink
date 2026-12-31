@@ -201,6 +201,14 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
         .unwrap()
         .remove("dev");
     assert_eq!(entries_with(&stale.to_string()), HiddenEntries::Stale);
+    for (field, old) in [("name", json!("old")), ("version", json!("0.9.0"))] {
+        for old in [old, json!(null)] {
+            let mut stale: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+            stale[field] = old;
+            let entries = entries_with(&stale.to_string());
+            assert_eq!(entries, HiddenEntries::Stale, "{field} {}", stale[field]);
+        }
+    }
 }
 
 #[cfg(unix)]

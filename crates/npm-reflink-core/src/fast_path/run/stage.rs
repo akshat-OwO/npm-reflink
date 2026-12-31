@@ -393,7 +393,7 @@ pub(super) fn stage_and_materialize<'r>(
         .map(String::as_str)
         .collect();
     let mut staged_bins = plan_bin_links(plan)?;
-    staged_bins.retain(|bin| !resolved_scripts.links_after_its_own_scripts(bin));
+    staged_bins.retain(|bin| !resolved_scripts.links_after_scripts(bin));
     stage_bin_links(
         &opts.cwd,
         staged_bins,

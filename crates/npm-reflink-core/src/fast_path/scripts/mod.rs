@@ -257,7 +257,7 @@ pub(crate) struct ResolvedPlanScripts {
 }
 
 impl ResolvedPlanScripts {
-    pub(crate) fn links_after_its_own_scripts(&self, bin: &PlannedBinLink) -> bool {
+    pub(crate) fn links_after_scripts(&self, bin: &PlannedBinLink) -> bool {
         bin.leads_to_the_project()
             && self
                 .bin_phases

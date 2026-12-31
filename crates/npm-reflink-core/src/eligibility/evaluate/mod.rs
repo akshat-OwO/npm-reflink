@@ -116,7 +116,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     }
 
     let workspace_paths = sink.check(
-        check_manifests_in_sync(packages, root_lock, manifests),
+        check_manifests_in_sync(cmd, packages, root_lock, manifests),
         || fallback_workspace_paths(packages, root_lock, manifests),
     )?;
 

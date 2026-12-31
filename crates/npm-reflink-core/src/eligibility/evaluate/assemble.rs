@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_path::Deprecation;
+use crate::{fast_path::Deprecation, hidden_lockfile::RootHeader};
 
 pub(super) struct Assembly<'a> {
     pub(super) cmd: InstallCommand,
@@ -127,6 +127,10 @@ pub(super) fn assemble(
         ),
         TopEntryRewrites::default,
     )?;
+    recomputed.locked_root = RootHeader {
+        name: lockfile.name.as_deref().map(str::to_owned),
+        version: lockfile.version.as_deref().map(str::to_owned),
+    };
     if saves_lockfile && !resolved_by_npm {
         recomputed.skipped_registry_bundle = recomputed.bundle_walk.is_some()
             && !inert.is_empty()

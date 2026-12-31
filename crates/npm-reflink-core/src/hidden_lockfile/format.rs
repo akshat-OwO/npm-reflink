@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{Plan, PlannedNodeKind, is_project_root},
+    eligibility::{InstallCommand, Plan, PlannedNodeKind, is_project_root},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, SW_KEY_ORDER, stringify_nice,
     },
@@ -199,33 +199,44 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = root_flags(source_obj);
-    let (name, version) = if let Some(original) = &plan.recomputed.unsaved_root {
-        (original.name.as_deref(), original.version.as_deref())
+    if plan.command == InstallCommand::Ci {
+        for key in ["name", "version"] {
+            if let Some(value) = source_obj.get(key) {
+                root.insert(key.to_owned(), value.clone());
+            }
+        }
     } else {
-        let name = plan
-            .recomputed
-            .root_name
-            .as_deref()
-            .or_else(|| source_obj.get("name").and_then(Value::as_str))
-            .or(manifests.root.name.as_deref());
-        let version = source_obj
-            .get("version")
-            .and_then(Value::as_str)
-            .or(manifests.root.version.as_deref())
-            .filter(|version| !version.is_empty());
-        (name, version)
-    };
-    if let Some(name) = name {
-        root.insert("name".to_owned(), Value::String(name.to_owned()));
-    }
-    if let Some(version) = version {
-        root.insert("version".to_owned(), Value::String(version.to_owned()));
+        let text = |key: &str| source_obj.get(key).and_then(Value::as_str);
+        let (name, version) = saved_root((text("name"), text("version")), plan, manifests);
+        for (key, value) in [("name", name), ("version", version)] {
+            if let Some(value) = value {
+                root.insert(key.to_owned(), Value::String(value.to_owned()));
+            }
+        }
     }
     root.insert("lockfileVersion".to_owned(), Value::from(3u32));
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
     stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
+}
+
+type RootNameAndVersion<'t> = (Option<&'t str>, Option<&'t str>);
+
+pub(super) fn saved_root<'t>(
+    (locked_name, locked_version): RootNameAndVersion<'t>,
+    plan: &'t Plan,
+    manifests: &'t ProjectManifests<'_>,
+) -> RootNameAndVersion<'t> {
+    if let Some(original) = &plan.recomputed.unsaved_root {
+        return (original.name.as_deref(), original.version.as_deref());
+    }
+    let name = plan.recomputed.root_name.as_deref();
+    let version = locked_version.or(manifests.root.version.as_deref());
+    (
+        name.or(locked_name).or(manifests.root.name.as_deref()),
+        version.filter(|version| !version.is_empty()),
+    )
 }
 
 fn root_flags(source: &Map<String, Value>) -> Map<String, Value> {

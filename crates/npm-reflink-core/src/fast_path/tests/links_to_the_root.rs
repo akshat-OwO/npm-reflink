@@ -1,15 +1,22 @@
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use npm_reflink_testing::TempDir;
 use serde_json::json;
 
 use super::ignored_prepare::{linked_fixture, opts_for};
 use crate::{
+    bin_links::plan_bin_links,
     eligibility::{NpmConfig, Platform},
     fast_path::{
         noop::build_noop_or_fallback,
         options::PhaseTimings,
-        scripts::{LifecycleEvent, links::link_to_the_root_runs_scripts},
+        scripts::{
+            LifecycleEvent, ScriptPlanOutcome, links::link_to_the_root_runs_scripts,
+            plan::resolve_plan_scripts,
+        },
     },
     lockfile::Manifest,
     policy::ScriptPolicy,
@@ -63,5 +70,41 @@ fn the_scripts_of_a_link_to_the_root_run_as_often_as_with_npm() {
             !expected.is_empty() && !plan.ignore_scripts,
             "{case}: an in-place update leaves them to npm"
         );
+    }
+}
+
+#[test]
+fn commands_of_the_project_are_linked_after_every_script_that_can_create_them() {
+    for other_script in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let (mut plan, mut manifests, store, entries) =
+            linked_fixture(&tmp, "", "self", json!({}), false, other_script);
+        plan.nodes[0].bins = BTreeMap::from([("self".to_owned(), "cli.js".to_owned())]);
+        let root = json!({"name": "self", "version": "1.0.0", "bin": "cli.js"}).to_string();
+        manifests.root = Manifest::parse(&root).unwrap().into_owned();
+        let config = NpmConfig::new(Platform::new("linux", "x64", Some("glibc")));
+        let policy = ScriptPolicy::resolve(11, &manifests.root, &config, &[]);
+        let lockfile = r#"{"lockfileVersion":3,"packages":{}}"#;
+        let ScriptPlanOutcome::Ready(resolved) = resolve_plan_scripts(
+            tmp.path(),
+            &plan,
+            lockfile,
+            &BTreeSet::new(),
+            &manifests,
+            &entries,
+            &store,
+            &policy,
+            11,
+            &|| true,
+            false,
+        )
+        .unwrap() else {
+            panic!("expected scripts to be planned");
+        };
+        let bins = plan_bin_links(&plan).unwrap();
+        let [bin] = bins.as_slice() else {
+            panic!("{bins:?}");
+        };
+        assert_eq!(resolved.links_after_scripts(bin), other_script);
     }
 }
