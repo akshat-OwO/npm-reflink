@@ -141,7 +141,7 @@ proptest! {
         prop_assert!(first_invalid, "expected InvalidConfig for {invalid_raw}, got {first:?}");
 
         let mut all = AllReasons::default();
-        let eff = flatten_config_in(&mut all, &cfg, &ConfigLayer::default(), InstallCommand::Ci)
+        let eff = flatten_config_in(&mut all, &cfg, &ConfigLayer::default(), InstallCommand::Ci, false)
             .expect("AllReasons collects instead of stopping");
         prop_assert_eq!(eff.install_strategy, InstallStrategy::Hoisted);
         let collected_invalid = all.reasons.iter().any(|r| matches!(

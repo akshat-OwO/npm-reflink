@@ -31,16 +31,28 @@ pub(super) const OFFLINE: Net = Net {
     git: false,
 };
 
+const HOSTED_MANIFEST: &str = "{\"name\":\"hosted\",\"version\":\"1.0.0\"}\n";
+const HOSTED_MANIFEST_WITH_SCRIPT: &str = r#"{
+  "name": "hosted",
+  "version": "1.0.0",
+  "scripts": { "postinstall": "node post.js" }
+}
+"#;
+
 impl Fixture {
     pub(super) fn new() -> Self {
-        Self::start(None)
+        Self::start(None, HOSTED_MANIFEST)
     }
 
     pub(super) fn with_deprecated_package() -> Self {
-        Self::start(Some("use another package"))
+        Self::start(Some("use another package"), HOSTED_MANIFEST)
     }
 
-    fn start(deprecated: Option<&str>) -> Self {
+    pub(super) fn with_hosted_script() -> Self {
+        Self::start(None, HOSTED_MANIFEST_WITH_SCRIPT)
+    }
+
+    fn start(deprecated: Option<&str>, hosted_manifest: &str) -> Self {
         let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let registry = start_registry(deprecated);
         let hook = write_isolated_hook(&tmp.path().join("home"));
@@ -88,9 +100,10 @@ impl Fixture {
             &repos,
             "hosted",
             &[
+                ("package.json", hosted_manifest),
                 (
-                    "package.json",
-                    "{\"name\":\"hosted\",\"version\":\"1.0.0\"}\n",
+                    "post.js",
+                    "if (process.cwd().includes('node_modules')) require('fs').writeFileSync('ran.txt', '');\n",
                 ),
                 ("index.js", "module.exports = 'hosted';\n"),
                 ("extra.txt", "only in a clone\n"),

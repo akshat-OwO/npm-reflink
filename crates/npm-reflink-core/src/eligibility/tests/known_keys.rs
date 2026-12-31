@@ -34,7 +34,13 @@ some-unknown-key=2\n\
             cfg.npm_major,
         )
         .unwrap_or_default();
-        flatten_config_in(&mut AllReasons::default(), &cfg, &cli, InstallCommand::Ci)
+        flatten_config_in(
+            &mut AllReasons::default(),
+            &cfg,
+            &cli,
+            InstallCommand::Ci,
+            false,
+        )
     };
     let warn_msg = |source: &str, key: &str, env_future: bool, hint: bool| {
         let body = if env_future && source == "env" {
@@ -138,6 +144,7 @@ some-unknown-key=2\n\
             &strict_cfg,
             &ConfigLayer::default(),
             InstallCommand::Ci,
+            false,
         ),
         Err(IneligibleReason::UnsupportedConfigOption { ref key, .. }) if key == "strict-npmrc"
     ));
@@ -155,6 +162,7 @@ some-unknown-key=2\n\
             &strict_env_only,
             &ConfigLayer::default(),
             InstallCommand::Ci,
+            false,
         )
         .unwrap()
         .config_warnings

@@ -77,11 +77,12 @@ Run `npm-reflink plan --all-reasons -- ci` to [diagnose your project](usage.md#f
 
 Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 
-- The layout is `nested` or `shallow`. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages, workspaces without a name and dependencies from outside a bundle into it.
+- The layout is `nested`, which `legacy-bundling=true` also selects. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages, workspaces without a name and dependencies from outside a bundle into it.
+- `global-style` or `legacy-bundling` is set, even to `false`. npm loads its config and prints its deprecation warning first. The Fast-Path can then still install the packages, unless the layout is `nested`.
 - Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
-- Legacy peer handling would change the tree, or npm's umask clears execute bits.
+- Legacy peer handling would change the tree or the `dev`, `optional` and `peer` flags in the lockfile, or npm's umask clears execute bits.
 
 #### Lockfiles
 
@@ -99,8 +100,8 @@ A missing, v1 or stale lockfile can require resolution. `npm ci` can use the Fas
 | Package metadata | A package has its own `npm-shrinkwrap.json` or an entry without a SHA-512 that npm-reflink [can't look up or fetch](how-it-works.md#lockfile-entries-without-a-sha-512). |
 | Bundles | npm must download a bundled copy again because it lacks declared contents. A bundled copy replaces a package the lockfile lists separately, and another package needs the listed one or one of its dependencies. A bundled `directories.bin` folder in which npm versions find different commands. Before 11.6.2, a bundled link can also point to a skipped package after a version conflict. |
 | `package.json` | Root `overrides` that conflict with a direct dependency, or a Git or folder override npm-reflink can't match to the locked package. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. A `devEngines` entry that npm rejects, or one that checks the OS version. With `onFail` set to `warn`, npm-reflink prints npm's warning and installs. |
-| Scripts | On npm 12, the root project has a `preinstall` script. On npm 11.16 and later, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, or a workspace sets `allowScripts`. |
-| Existing install | An [in-place update](install-details.md#updating-an-existing-tree) needs npm. On npm before 11.6.2, npm resolves the tree over a `node_modules` that has a bundle with a version one of its own packages rejects, and npm doesn't count that package as bundled: npm then downloads or moves packages of the bundle. `npm ci` replaces the tree and doesn't fall back. |
+| Scripts | On npm 12, the root project has a `preinstall` script. On npm 11.16 and later, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, a workspace sets `allowScripts`, or an `allowScripts` key names a Git repository, folder or tarball. Keys like `github:owner/repo` or `github:owner/repo#<commit>` don't fall back. |
+| Existing install | An [in-place update](install-details.md#updating-an-existing-tree) needs npm. The text after `existing-tree:` says why. On npm before 11.6.2, npm resolves the tree over a `node_modules` that has a bundle with a version one of its own packages rejects, and npm doesn't count that package as bundled: npm then downloads or moves packages of the bundle. `npm ci` replaces the tree and doesn't fall back. |
 | Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. After npm resolves, packages still to download in a fresh install of workspaces or linked folders with active install scripts. |
 | Environment variables | `NPM_REFLINK_FAST_PATH=0`. `NPM_REFLINK_PREFETCH=0` with missing packages. `NPM_REFLINK_GIT_CACHE=0` with Git dependencies. |
 

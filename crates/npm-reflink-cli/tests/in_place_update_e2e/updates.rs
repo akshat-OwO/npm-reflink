@@ -29,7 +29,7 @@ pub(super) enum Expect {
 }
 
 pub(super) fn expect(strategy: Strategy) -> Expect {
-    if strategy == Strategy::Hoisted || active_npm_supports_linked_in_place() {
+    if strategy != Strategy::Linked || active_npm_supports_linked_in_place() {
         Expect::InPlace
     } else {
         Expect::Npm

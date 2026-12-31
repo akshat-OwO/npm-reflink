@@ -275,10 +275,12 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
     let mut if_resolved = None;
     if resolved.is_none()
         && let Eligibility::Ineligible(reason) = &decision
-        && reason.leaves_overrides_to_npm()
+        && (reason.leaves_overrides_to_npm() || reason.leaves_warning_to_npm())
     {
         if_resolved = evaluate_as_resolved(&mut lookup, false);
-        resolvable = if_resolved.is_some();
+        resolvable = if_resolved.is_some()
+            || (reason.leaves_warning_to_npm()
+                && install_flags_and_config_supported(&command, &args, &config));
     }
     let mut installs_if_confirmed = false;
     if resolved.is_none()

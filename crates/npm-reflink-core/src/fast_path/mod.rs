@@ -68,6 +68,18 @@ pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";
 pub const CACHE_MISS_REASON: &str = "cache-miss";
 
 pub const EXISTING_TREE_REASON: &str = "existing-tree";
+pub(crate) const KEPT_FOLDER_FILES_REASON: &str =
+    "existing-tree: a linked folder's node_modules holds files npm keeps";
+pub(crate) const INCOMPLETE_FOLDER_REASON: &str =
+    "existing-tree: a linked folder's node_modules lacks packages its scripts can use";
+pub(crate) const UNPLANNED_TREE_REASON: &str =
+    "existing-tree: node_modules isn't the tree this install was planned for";
+pub(crate) const MISSING_BIN_REASON: &str =
+    "existing-tree: npm reinstalls a kept package whose bin file is missing";
+
+pub(crate) fn existing_tree_reason(why: &str) -> String {
+    format!("{EXISTING_TREE_REASON}: {why}")
+}
 
 pub const UNSAFE_COMMIT_REASON: &str = "unsafe-commit";
 

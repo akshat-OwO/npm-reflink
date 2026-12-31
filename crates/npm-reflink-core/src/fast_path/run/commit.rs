@@ -14,7 +14,7 @@ use super::{
 use crate::{
     eligibility::PlannedNodeKind,
     fast_path::{
-        EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
+        LIFECYCLE_API_UNAVAILABLE_REASON, existing_tree_reason,
         git::build_candidates,
         in_place::{InPlace, hoisted::publish_in_place},
         linked_folders::{is_tree_of_linked_folder, nested_trees},
@@ -51,13 +51,11 @@ pub(super) fn publish_in_place_or_fallback(
         || !resolved_scripts.unreviewed_scripts.is_empty()
         || !manifest_bins.is_empty()
     {
+        let why = "a changed package runs scripts or needs its registry manifest";
         if ctx.opts.debug {
-            debug_log(format_args!(
-                "[npm-reflink] in-place update: a changed package runs scripts or needs its \
-                 registry manifest"
-            ));
+            debug_log(format_args!("[npm-reflink] in-place update: {why}"));
         }
-        return Ok(ctx.emit_fallback(EXISTING_TREE_REASON));
+        return Ok(ctx.emit_fallback(&existing_tree_reason(why)));
     }
     let changed: BTreeSet<&str> = ctx.plan.nodes.iter().map(|node| &*node.path).collect();
     let full = &in_place.full;

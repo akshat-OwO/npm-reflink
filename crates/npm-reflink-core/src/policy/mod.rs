@@ -72,6 +72,10 @@ enum AllowMatcher {
         name: String,
         versions: BTreeSet<String>,
     },
+    GitHub {
+        repository: (String, String),
+        commit_prefix: String,
+    },
 }
 
 #[cfg(test)]

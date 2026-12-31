@@ -53,6 +53,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     config: &NpmConfig,
     cli: &ConfigLayer,
     cmd: InstallCommand,
+    resolved_by_npm: bool,
 ) -> Result<EffectiveConfig, IneligibleReason> {
     let layers: [(ConfigSource, &ConfigLayer); 6] = [
         (ConfigSource::Builtin, &config.builtin),
@@ -73,6 +74,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     }
 
     let mut install_strategy = InstallStrategy::Hoisted;
+    let mut deprecated_layouts = BTreeMap::new();
     for (source, layer) in &layers {
         if let Some(val) = &layer.install_strategy {
             install_strategy = sink.check(
@@ -80,21 +82,38 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
                 || install_strategy,
             )?;
         }
-        if let Some(val) = &layer.legacy_bundling
-            && sink.check(unwrap_config_value("legacy-bundling", *source, val), || {
-                false
-            })?
-        {
-            install_strategy = InstallStrategy::Nested;
+        for (key, val, strategy) in [
+            (
+                "global-style",
+                &layer.global_style,
+                InstallStrategy::Shallow,
+            ),
+            (
+                "legacy-bundling",
+                &layer.legacy_bundling,
+                InstallStrategy::Nested,
+            ),
+        ] {
+            let Some(val) = val else { continue };
+            let is_on = sink.check(unwrap_config_value(key, *source, val), || false)?;
+            deprecated_layouts.insert(key, is_on);
+            if is_on {
+                install_strategy = strategy;
+            }
         }
-        if let Some(val) = &layer.global_style
-            && sink.check(unwrap_config_value("global-style", *source, val), || false)?
-        {
-            install_strategy = InstallStrategy::Shallow;
+    }
+    if !resolved_by_npm {
+        for (key, is_on) in deprecated_layouts {
+            sink.report(IneligibleReason::UnsupportedConfigOption {
+                key: key.to_owned(),
+                value: is_on.to_string(),
+                detail: "npm warns that this setting is deprecated".to_owned(),
+                path: None,
+            })?;
         }
     }
     match install_strategy {
-        InstallStrategy::Hoisted => {}
+        InstallStrategy::Hoisted | InstallStrategy::Shallow => {}
         InstallStrategy::Linked => {
             if !config.supports_modern_linked_layout() {
                 sink.report(IneligibleReason::UnsupportedInstallStrategy {
@@ -102,7 +121,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
                 })?;
             }
         }
-        InstallStrategy::Nested | InstallStrategy::Shallow => {
+        InstallStrategy::Nested => {
             sink.report(IneligibleReason::UnsupportedInstallStrategy {
                 strategy: install_strategy.as_str().to_owned(),
             })?;
