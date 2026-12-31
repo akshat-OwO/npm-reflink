@@ -804,14 +804,14 @@ export const RULES = [
       if (!history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
       const packages = lockedPackages(plain);
       const hidden = lockedPackages(plain, 'node_modules/.package-lock.json');
-      const bundledNames = new Set(
-        Object.values(testCase.packages ?? {}).flatMap((versions) =>
-          Object.values(versions).flatMap(({ bundleDependencies, $bundled }) => [
-            ...(Array.isArray(bundleDependencies) ? bundleDependencies : []),
-            ...Object.keys($bundled ?? {}),
-          ]),
-        ),
+      const bundlerVersions = Object.values(testCase.packages ?? {}).flatMap((versions) =>
+        Object.values(versions).filter(({ bundleDependencies, $bundled }) => bundleDependencies || $bundled),
       );
+      const bundledIn = ({ bundleDependencies, $bundled }) => new Set([
+        ...(Array.isArray(bundleDependencies) ? bundleDependencies : []),
+        ...Object.keys($bundled ?? {}),
+      ]);
+      const bundledNames = new Set(bundlerVersions.flatMap((manifest) => [...bundledIn(manifest)]));
       const linkDiffs = entriesOf(found, 'node_modules').filter(([, { text }]) => {
         const [, at, target] = /^\+ l (node_modules\/(?:@[^/]+\/)?[^/]+) -> ((?:\.\.\/)?\.store\/\S+)$/.exec(text) ?? [];
         if (!at || !packages[at]) return false;
@@ -819,17 +819,32 @@ export const RULES = [
         return bundledNames.has(packageName(at)) && isInstalled(plain, storeLoc);
       });
       if (linkDiffs.length === 0) return [];
+      const restoredNames = new Set(linkDiffs.map(([, { path: at }]) => packageName(at)));
+      const associatedBundled = new Set(
+        bundlerVersions
+          .map(bundledIn)
+          .filter((names) => [...restoredNames].some((name) => names.has(name)))
+          .flatMap((names) => [...names]),
+      );
       const hiddenDiffs = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
-        const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+        const location = /^\["packages"\]\["(node_modules\/(?:@[^/]+\/)?[^/]+)"\]$/.exec(at)?.[1];
         return Boolean(location && hidden[location]?.inBundle && text.endsWith(' -> (absent)')) &&
+          associatedBundled.has(packageName(location)) &&
           !isInstalled(plain, location) && !isInstalled(reflink, location);
       });
-      const funded = linkDiffs.some(([, { path: at }]) => Boolean(packages[at]?.funding));
-      const stripFunding = (text) =>
-        funded ? text.replace(/\n\n\d+ packages? (?:is|are) looking for funding\n[^\n]*/, '') : text;
-      const [npm, ours] = [plain, reflink].map((side) => stripFunding(outputOf(side, workDir)));
-      const [before, after] = [['done', 'noop'].includes(status) && !reason ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const fundedRestored = linkDiffs.filter(([, { path: at }]) => Boolean(packages[at]?.funding)).length;
+      const FUNDING = /\n\n(\d+) packages? (?:is|are) looking for funding\n[^\n]*/;
+      const fundingOf = (text) => ({
+        count: Number(FUNDING.exec(text)?.[1] ?? 0),
+        rest: text.replace(FUNDING, ''),
+      });
+      const [npmFunding, ourFunding] = [plain, reflink].map((side) => fundingOf(outputOf(side, workDir)));
+      const [before, after] = [
+        ['done', 'noop'].includes(status) && !reason ? withoutAudit(npmFunding.rest) : npmFunding.rest,
+        ourFunding.rest,
+      ].map(summaryCounts);
       const explained =
+        growsBy(npmFunding.count, ourFunding.count, fundedRestored) &&
         sameCounts(before, after, 'added', 'removed', 'changed') &&
         growsBy(before.audited, after.audited, linkDiffs.length);
       return keysOf([...linkDiffs, ...hiddenDiffs, ...(explained ? entriesOf(found, 'stdout') : [])]);
@@ -890,15 +905,27 @@ export const RULES = [
         }
       }
       if (storeLinks.size === 0) return [];
+      const missingByStore = new Map();
+      for (const [storeRoot, linkLoc] of storeLinks) {
+        const lockPrefix = `${linkLoc}/node_modules/`;
+        const missing = new Set(
+          Object.keys(packages)
+            .filter((at) => at.startsWith(lockPrefix) && !at.slice(lockPrefix.length).includes('/node_modules/'))
+            .map((at) => at.slice(lockPrefix.length))
+            .filter((pkg) => !isInstalled(plain, `${storeRoot}/node_modules/${pkg}`) && isInstalled(reflink, `${storeRoot}/node_modules/${pkg}`)),
+        );
+        if (missing.size > 0) missingByStore.set(storeRoot, missing);
+      }
+      if (missingByStore.size === 0) return [];
       const underLink = (file) => {
-        for (const [storeRoot, linkLoc] of storeLinks) {
+        for (const [storeRoot, missing] of missingByStore) {
           const prefix = `${storeRoot}/node_modules/`;
           if (file === `${storeRoot}/node_modules` || file === `${storeRoot}/node_modules/.bin`) return true;
           if (!file.startsWith(prefix)) continue;
           const rest = file.slice(prefix.length);
           const pkg = /^(?:@[^/]+\/[^/]+|[^/]+)/.exec(rest)?.[0];
-          if (pkg && packages[`${linkLoc}/node_modules/${pkg}`]) return true;
-          if (/^@[^/]+$/.test(rest) && Object.keys(packages).some((at) => at.startsWith(`${linkLoc}/node_modules/${rest}/`))) return true;
+          if (pkg && missing.has(pkg)) return true;
+          if (/^@[^/]+$/.test(rest) && [...missing].some((name) => name.startsWith(`${rest}/`))) return true;
         }
         return false;
       };

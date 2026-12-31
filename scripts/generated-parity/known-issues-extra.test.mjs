@@ -107,6 +107,49 @@ test('skips linked dropped link when a removed bundler also bundled the package'
   assert.deepEqual(known(plain, reflink, opts), [['removed bundler drops a required link with linked'], 0, true]);
   assert.deepEqual(known(plain, reflink, { ...opts, npmMajor: 10 })[0], [], 'npm 10');
   assert.deepEqual(known(plain, reflink, { ...opts, testCase: { ...testCase, packages: {} } })[0], [], 'not bundled by any package');
+  const unrelatedHidden = {
+    ...plain,
+    hidden: JSON.stringify({
+      packages: {
+        'node_modules/nu': packages['node_modules/nu'],
+        'node_modules/other/node_modules/unrelated': { version: '1.0.0', inBundle: true },
+        'node_modules/unrelated': { version: '1.0.0', inBundle: true },
+      },
+    }),
+  };
+  assert.equal(
+    known(unrelatedHidden, reflink, opts)[1],
+    2,
+    'unrelated absent inBundle entries in hidden lockfile stay unexplained',
+  );
+  const badFundingPlain = {
+    ...plain,
+    stdout: '\nup to date, audited 2 packages in 1s\n\n2 packages are looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n',
+  };
+  const badFundingReflink = {
+    ...reflink,
+    stdout: '\nup to date, audited 3 packages in 1s\n\n99 packages are looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n',
+  };
+  assert.ok(
+    known(badFundingPlain, badFundingReflink, opts)[1] > 0,
+    'funding count jump larger than restored funded links stays unexplained',
+  );
+  const smallerFundingReflink = {
+    ...reflink,
+    stdout: '\nup to date, audited 3 packages in 1s\n\n1 package is looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n',
+  };
+  assert.ok(
+    known(badFundingPlain, smallerFundingReflink, opts)[1] > 0,
+    'funding count drop stays unexplained',
+  );
+  const validFundingReflink = {
+    ...reflink,
+    stdout: '\nup to date, audited 3 packages in 1s\n\n3 packages are looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n',
+  };
+  assert.deepEqual(
+    known(badFundingPlain, validFundingReflink, opts),
+    [['removed bundler drops a required link with linked'], 0, true],
+  );
 });
 
 test('skips npm 10 ENOENT crash loading a skipped optional bundle', () => {
@@ -183,5 +226,11 @@ test('skips nested package kept under a linked store link when plain npm races i
     known({ packages, tree: link }, { packages, tree: `${link}${extra}${file(`${storeRoot}/node_modules/other`)}` }, opts)[1],
     1,
     'unlisted package under store link stays unexplained',
+  );
+  const stray = `f ${storeRoot}/node_modules/@two/beta/stray.js 0644 1 ${HASH} links=1\n`;
+  assert.deepEqual(
+    known({ packages, tree: link + extra }, { packages, tree: link + extra + stray }, opts)[0],
+    [],
+    'extra file in an already-installed nested package is not accepted as a lost extraction',
   );
 });
