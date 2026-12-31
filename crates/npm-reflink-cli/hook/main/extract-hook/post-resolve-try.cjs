@@ -142,7 +142,7 @@ async function tryPostResolve(x, r, arb, options) {
     }
     const saveFormat =
       arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
-    const unsaved = options.save === false && !ci && !linked ? tree.meta.data : null;
+    const unsaved = (options.save === false || ci) && !linked ? tree.meta.data : null;
     let lockJson;
     try {
       if (unsaved) {

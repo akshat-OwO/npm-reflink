@@ -97,8 +97,11 @@ fn overrides_npm_has_to_check_install_after_npm_resolves() {
     let pkg = |overrides: Value| app(json!({ "left": "1.0.0", "right": "1.0.0" }), overrides);
     let conflicting = json!({ "left": { "part": "1.0.0" }, "right": { "part": "1.1.0" } });
     for overrides in [json!({ "part": "latest" }), conflicting] {
-        let both = SideBySide::new(&published, &pkg(overrides));
+        let mut pkg = pkg(overrides);
+        let both = SideBySide::new(&published, &pkg);
         both.install(&["install"], "");
+        pkg["version"] = json!("2.0.0");
+        both.write("package.json", &pkg.to_string());
         both.install(&["ci"], AFTER_RESOLVING);
     }
 
