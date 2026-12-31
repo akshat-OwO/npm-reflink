@@ -319,6 +319,25 @@ fn an_outside_folder_keeps_the_name_npm_saves() {
                 "`{at}` {name:?} saved as {saved:?}, npm {npm}: {decision:?}"
             );
         }
+        for file in ["package.json", "package-lock.json"] {
+            let raw = fs::read_to_string(cwd.join(file)).unwrap();
+            let raw = raw.replace("\"dependencies\"", "\"devDependencies\"");
+            fs::write(cwd.join(file), raw).unwrap();
+        }
+        let lockfile = cwd.join("package-lock.json");
+        for loc in [&format!("../{at}"), "node_modules/lib"] {
+            let mut entry = j(&fs::read_to_string(&lockfile).unwrap())["packages"][loc].take();
+            entry["dev"] = json!(true);
+            set_lock_entry(&lockfile, loc, entry);
+        }
+        for npm in ["10.9.11", "11.21.3", "12.2.3"] {
+            let decision = eval_with_npm(&cwd, npm, &["ci", "--omit=dev"]);
+            assert_eq!(
+                decision.is_eligible(),
+                eligible,
+                "omitted `{at}` {name:?} saved as {saved:?}, npm {npm}: {decision:?}"
+            );
+        }
     }
 }
 

@@ -94,6 +94,9 @@ pub(super) fn check_omitted_link_target_sync(
     let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
         return Err(reject(UNREADABLE_FOLDER));
     };
+    if is_outside_the_project(target) {
+        check_saved_name(cwd, target, &target_manifest, target_entry).map_err(reject)?;
+    }
     check_link_target_lock_sync(target, &target_manifest, target_entry)
 }
 
