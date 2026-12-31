@@ -1,5 +1,37 @@
 use super::*;
 
+const RENAMED_FOLDER: &str = "npm saves another name for its folder in the lockfile";
+
+pub(super) fn real_folder(cwd: &Path, target: &str) -> Option<PathBuf> {
+    let mut folder = fs::canonicalize(cwd).ok()?;
+    for segment in target.split('/') {
+        if segment == ".." {
+            folder.pop();
+        } else {
+            folder.push(segment);
+        }
+    }
+    Some(folder)
+}
+
+pub(super) fn check_saved_name(
+    cwd: &Path,
+    target: &str,
+    manifest: &Manifest<'_>,
+    entry: &LockfilePackage<'_>,
+) -> Result<(), &'static str> {
+    let folder = real_folder(cwd, target).ok_or(UNREADABLE_FOLDER)?;
+    let folder_name = crate::extraneous::name_from_folder(&folder);
+    let saved = manifest
+        .declared_name()
+        .filter(|name| folder_name.as_deref() != Some(*name));
+    if entry.name.as_deref() == saved {
+        Ok(())
+    } else {
+        Err(RENAMED_FOLDER)
+    }
+}
+
 pub(super) fn check_link_target_lock_sync(
     target: &str,
     target_manifest: &Manifest<'_>,

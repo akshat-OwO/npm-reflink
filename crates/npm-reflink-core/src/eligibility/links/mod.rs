@@ -1,6 +1,7 @@
 use std::ops::Bound;
 
 use super::*;
+use crate::fast_path::npm_prepares_links_anyway;
 
 const LINK_OUTSIDE_NODE_MODULES: &str = "the link is outside `node_modules`";
 const LINKED_STRATEGY: &str = "`install-strategy=linked` installs it differently";
@@ -9,6 +10,7 @@ const NO_MANIFEST: &str = "its folder has no `package.json`";
 const MISSING_FOLDER: &str = "its folder is missing";
 const LEADS_OUTSIDE: &str = "its folder leads outside the project";
 const OPTIONAL_WITH_SCRIPTS: &str = "it is optional and its folder has install scripts";
+const DEPRECATED: &str = "npm warns that the package in its folder is deprecated";
 const NO_FOLDER_SPEC: &str = "no dependency names its folder";
 const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
 const BIN_OUT_OF_SYNC: &str = "`bin` in its `package.json` differs from the lockfile";
@@ -73,6 +75,27 @@ fn has_nested_packages(packages: &Packages<'_>, folder: &str) -> bool {
 
 fn is_at_its_path(cwd: &Path, folder: &str, reached: &Path) -> bool {
     fs::canonicalize(cwd).is_ok_and(|root| root.join(folder) == reached)
+}
+
+fn policy_runs_links(effective: &EffectiveConfig) -> bool {
+    !effective.ignore_scripts
+        && (effective.dangerously_allow_all_scripts
+            || effective.npm_major.is_none_or(|major| major < 12))
+}
+
+fn npm_runs_folder_scripts(
+    effective: &EffectiveConfig,
+    manifest: &Manifest<'_>,
+    folder: &Path,
+) -> bool {
+    let only_prepares = effective
+        .npm_major
+        .is_some_and(|major| npm_prepares_links_anyway(effective.ignore_scripts, major));
+    (only_prepares || policy_runs_links(effective))
+        && manifest
+            .resolve_install_scripts(folder, true)
+            .iter()
+            .any(|(event, _)| !only_prepares || *event == "prepare")
 }
 
 fn check_directory_allowed(
@@ -161,7 +184,7 @@ fn validate_non_workspace_link<'e>(
     let folder = cwd.join(target);
     let is_outside = is_outside_the_project(target);
     let found = if is_outside {
-        outside::read_manifest(cwd, target, target_entry)
+        outside::read_manifest(cwd, target)
     } else {
         read_local_manifest(cwd, target)
     };
@@ -278,6 +301,10 @@ fn validate_non_workspace_link<'e>(
             }
         })?;
     }
+    check_saved_name(cwd, target, &target_manifest, target_entry).map_err(reject)?;
+    if target_entry.deprecated.message().is_some() {
+        return Err(reject(DEPRECATED));
+    }
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
         return Err(IneligibleReason::BundledDependency {
             path: target.to_owned(),
@@ -285,12 +312,7 @@ fn validate_non_workspace_link<'e>(
         });
     }
 
-    if target_entry.optional
-        && !effective.ignore_scripts
-        && !target_manifest
-            .resolve_install_scripts(&folder, true)
-            .is_empty()
-    {
+    if target_entry.optional && npm_runs_folder_scripts(effective, &target_manifest, &folder) {
         return Err(reject(OPTIONAL_WITH_SCRIPTS));
     }
 

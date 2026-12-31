@@ -51,10 +51,7 @@ fn npm_runs_the_scripts_of_links(
     root: &Manifest<'_>,
     cwd: Option<&Path>,
 ) -> bool {
-    let policy_allows_them = effective.dangerously_allow_all_scripts
-        || effective.npm_major.is_none_or(|major| major < 12);
-    !effective.ignore_scripts
-        && policy_allows_them
+    policy_runs_links(effective)
         && cwd.is_none_or(|cwd| !root.resolve_install_scripts(cwd, true).is_empty())
 }
 
