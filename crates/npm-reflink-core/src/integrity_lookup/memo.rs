@@ -45,12 +45,8 @@ impl IntegrityMemo {
     }
 
     pub(super) fn published(&self, packument_url: &str, version: &str) -> Option<PublishedVersion> {
-        let value = read_record(&self.dir, &Self::published_key(packument_url, version))?;
-        let (time, integrity) = value.split_once(' ').unwrap_or((&value, ""));
-        Some(PublishedVersion {
-            published_ms: time.parse().ok()?,
-            integrity: FoundIntegrity::parse(integrity),
-        })
+        let record = read_record(&self.dir, &Self::published_key(packument_url, version))?;
+        serde_json::from_str(&record).ok()
     }
 
     pub(super) fn put_published(
@@ -59,14 +55,10 @@ impl IntegrityMemo {
         version: &str,
         published: &PublishedVersion,
     ) -> io::Result<()> {
-        let value = match published.integrity {
-            Some(integrity) => format!("{} {}", published.published_ms, integrity.to_sri()),
-            None => published.published_ms.to_string(),
-        };
         write_record(
             &self.dir,
             &Self::published_key(packument_url, version),
-            &value,
+            &serde_json::to_string(published)?,
         )
     }
 

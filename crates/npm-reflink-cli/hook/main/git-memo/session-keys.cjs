@@ -11,10 +11,19 @@ function gitMemoKey({ npmVersion, env, resolved, ignoreScripts, config }) {
   };
 }
 
+function inNpmUnpackOrder(a, b) {
+  const [from, to] = [a, b].map((node) => node.location.split(/(?:^|\/)node_modules\//));
+  const at = from.findIndex((name, i) => name !== to[i]);
+  if (at === -1 || at >= to.length) {
+    return from.length - to.length;
+  }
+  return to[at].localeCompare(from[at], 'en');
+}
+
 function gitSessionKeys(ctx, npmVersion, nodes, startedAt) {
   const keys = { nodes: {} };
   const fetchers = new Map();
-  const warnings = [];
+  const unchecked = [];
   for (const node of nodes) {
     let fetcher;
     try {
@@ -44,9 +53,12 @@ function gitSessionKeys(ctx, npmVersion, nodes, startedAt) {
     };
     fetchers.set(node.location, { fetcher, tarballUrl: facts.tarballUrl });
     if (node.hasIntegrity) {
-      warnings.push(`skipping integrity check for git dependency ${fetcher.spec.fetchSpec}`);
+      unchecked.push({ location: node.location, spec: fetcher.spec.fetchSpec });
     }
   }
+  const warnings = unchecked
+    .sort(inNpmUnpackOrder)
+    .map(({ spec }) => `skipping integrity check for git dependency ${spec}`);
   debugLog(`git keys: ${nodes.length} in ${Date.now() - startedAt}ms`);
   return { keys, fetchers, warnings };
 }

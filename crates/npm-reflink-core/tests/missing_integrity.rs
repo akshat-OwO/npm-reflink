@@ -495,6 +495,100 @@ fn a_release_cutoff_admits_the_versions_npm_would_install() {
 }
 
 #[test]
+fn a_release_cutoff_leaves_versions_npm_refuses_for_another_reason_to_npm() {
+    let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n");
+    let dated = serde_json::json!({ "time": { "1.0.0": PUBLISHED } });
+    let packument = |dist: serde_json::Value, restricted: &str| {
+        let manifest = serde_json::json!({ "version": "1.0.0", "dist": dist });
+        let mut doc = dated.clone();
+        doc["policyRestrictions"]["versions"][restricted] = manifest.clone();
+        doc["versions"]["1.0.0"] = manifest;
+        doc
+    };
+    let sha512 = |bytes: &[u8]| serde_json::json!({ "integrity": sha512_of(bytes).to_sri() });
+    let shasum = serde_json::json!({ "shasum": hex(&Sha1::digest(b"other")) });
+    let is_eligible = |p: &Project| matches!(p.evaluate().0, Eligibility::Eligible(_));
+    let dated_project = || {
+        let p = project(&npmrc);
+        fill_sources(&p);
+        put_dated_packuments(&p, &dated);
+        p
+    };
+    for (case, newest, installs) in [
+        (
+            "same integrity",
+            packument(sha512(b"pinned"), "2.0.0"),
+            true,
+        ),
+        ("only a SHA-1", packument(shasum, "2.0.0"), true),
+        ("restricted", packument(sha512(b"pinned"), "1.0.0"), false),
+        (
+            "other integrity",
+            packument(sha512(b"other"), "2.0.0"),
+            false,
+        ),
+    ] {
+        let p = dated_project();
+        let url = "https://registry.npmjs.org/pinned";
+        put_cacache(&p.cacache, url, newest.to_string().as_bytes());
+        for run in ["first", "again"] {
+            assert_eq!(is_eligible(&p), installs, "{case}, {run}");
+        }
+    }
+
+    let p = dated_project();
+    assert!(is_eligible(&p));
+    let lock_path = p.dir.join("package-lock.json");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let pinned = sha512_of(b"pinned").to_sri();
+    fs::write(
+        &lock_path,
+        lock.replace(&pinned, &sha512_of(b"other").to_sri()),
+    )
+    .unwrap();
+    assert!(!is_eligible(&p), "a remembered integrity is compared too");
+}
+
+#[test]
+fn a_release_cutoff_leaves_aliases_with_scripts_to_npm() {
+    let p = project(&format!(
+        "@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n"
+    ));
+    fill_sources(&p);
+    put_dated_packuments(&p, &serde_json::json!({ "time": { "1.0.0": PUBLISHED } }));
+    let edit = |file: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let path = p.dir.join(file);
+        let mut doc = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        change(&mut doc);
+        fs::write(path, doc.to_string()).unwrap();
+    };
+    let spec = "npm:pinned@1.0.0";
+    edit("package.json", &|doc| {
+        doc["dependencies"]["alias"] = spec.into();
+    });
+    let list_alias = |has_script: bool| {
+        edit("package-lock.json", &|doc| {
+            let packages = &mut doc["packages"];
+            packages[""]["dependencies"]["alias"] = spec.into();
+            let mut entry = packages["node_modules/pinned"].clone();
+            entry["name"] = "pinned".into();
+            if has_script {
+                entry["hasInstallScript"] = true.into();
+            }
+            packages["node_modules/alias"] = entry;
+        });
+    };
+    list_alias(false);
+    assert!(matches!(p.evaluate().0, Eligibility::Eligible(_)));
+    list_alias(true);
+    assert!(matches!(
+        p.evaluate().0,
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { ref path, ref detail, .. })
+            if path == "node_modules/alias" && detail.contains("`allowScripts`")
+    ));
+}
+
+#[test]
 fn a_release_cutoff_asks_for_the_publish_times_it_lacks() {
     let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n");
     let undated = |rest: serde_json::Value| {

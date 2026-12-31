@@ -227,7 +227,7 @@ fn git_entries_npm_might_handle_differently_fall_back() {
 }
 
 #[test]
-fn a_repository_page_listed_over_https_is_left_to_npm_that_rewrites_it() {
+fn a_repository_page_is_left_to_npm_that_rewrites_its_locked_url() {
     let https = GIT_RESOLVED.replace("git+ssh://git@", "git+https://");
     let page = "https://github.com/example/my-git-pkg";
     for (npm, resolved, is_kept) in [
@@ -237,6 +237,9 @@ fn a_repository_page_listed_over_https_is_left_to_npm_that_rewrites_it() {
         ("10.9.11", &https, false),
         ("11.21.3", &https, false),
         ("12.2.3", &https, true),
+        ("12.2.3", &https.replace(".git#", "#"), false),
+        ("11.21.3", &GIT_RESOLVED.replace(".git#", "#"), false),
+        ("11.21.3", &GIT_RESOLVED.replace("//git@", "//"), false),
     ] {
         let dir = TempDir::new().unwrap();
         write_git_project(dir.path(), page, resolved, false);
@@ -248,7 +251,7 @@ fn a_repository_page_listed_over_https_is_left_to_npm_that_rewrites_it() {
         );
         if !is_kept {
             assert!(
-                format!("{decision:?}").contains("rewrite to SSH"),
+                format!("{decision:?}").contains("npm writes another URL"),
                 "{decision:?}"
             );
         }

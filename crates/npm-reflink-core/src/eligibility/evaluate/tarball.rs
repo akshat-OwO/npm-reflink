@@ -37,6 +37,9 @@ pub(super) fn tarball_integrity(
     found.ok().map(|found| found.sha512)
 }
 
+const NAMED_BY_DEPENDENTS: &str =
+    "npm names it for `allowScripts` after the packages that depend on it";
+
 struct FetchOnMiss {
     source: TarballSource,
     allow_remote_all: bool,
@@ -46,7 +49,7 @@ struct FetchOnMiss {
 impl PlanContext<'_> {
     fn leaves_an_alias_unnamed(
         &self,
-        resolved: &str,
+        resolved: Option<&str>,
         is_renamed: bool,
         incoming_specs: Option<&Vec<&str>>,
     ) -> bool {
@@ -57,7 +60,7 @@ impl PlanContext<'_> {
                 .any(|spec| spec.trim().starts_with("npm:"));
         is_aliased
             && self.config.defines_script_policy_keys()
-            && version_from_tgz(resolved).is_none()
+            && resolved.and_then(version_from_tgz).is_none()
     }
 
     fn may_run_scripts(&self, loc: &str, entry: &LockfilePackage<'_>) -> bool {
@@ -179,7 +182,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                         let edge_name = if fetch.is_remote_tarball {
                             EdgeName::NotRegistry
                         } else if ctx.leaves_an_alias_unnamed(
-                            resolved,
+                            Some(resolved),
                             pkg_name != folder_name,
                             incoming_specs,
                         ) {
@@ -194,9 +197,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                             self.sink.report(IneligibleReason::NonRegistryResolved {
                                 path: loc_str.to_owned(),
                                 resolved: Some(resolved.to_owned()),
-                                detail: "npm names it for `allowScripts` after the packages that \
-                                         depend on it"
-                                    .to_owned(),
+                                detail: NAMED_BY_DEPENDENTS.to_owned(),
                             })?;
                             Err(())
                         } else {
@@ -218,8 +219,23 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 incoming_specs,
             ) {
                 Ok(cutoff) => {
-                    age_cutoff = cutoff;
-                    Ok(None)
+                    let is_unnamed = cutoff.is_some()
+                        && ctx.leaves_an_alias_unnamed(
+                            None,
+                            pkg_name != folder_name,
+                            incoming_specs,
+                        );
+                    if is_unnamed {
+                        self.edge_names.insert(loc_str.to_owned(), EdgeName::Alias);
+                    }
+                    if is_unnamed && ctx.may_run_scripts(loc_str, entry) {
+                        let detail = release_age_detail(NAMED_BY_DEPENDENTS);
+                        self.sink.report(missing_resolved(loc_str, &detail))?;
+                        Err(())
+                    } else {
+                        age_cutoff = cutoff;
+                        Ok(None)
+                    }
                 }
                 Err(reason) => {
                     self.sink.report(reason)?;
@@ -262,6 +278,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 path: loc_str,
                 packument_url,
                 version: entry.version.as_deref().unwrap_or_default(),
+                integrity: lock_integrity,
                 cutoff_ms: *cutoff_ms,
             }),
             None => Ok(()),

@@ -70,3 +70,32 @@ fn github_urls_without_a_record_are_prepared_after_npm_resolves() {
         );
     }
 }
+
+#[test]
+fn unchecked_git_integrities_are_reported_in_the_order_npm_unpacks() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let locked = vanilla_lockfile(&f, "locked");
+    let lock = fs::read_to_string(locked.join("package-lock.json")).unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
+    let integrity = lock["packages"]["node_modules/hosted"]["integrity"].clone();
+    lock["packages"]["node_modules/git-tool"]["integrity"] = integrity;
+    let project = |label: &str| {
+        let dir = f.project(label, true);
+        fs::write(dir.join("package-lock.json"), format!("{lock:#}\n")).unwrap();
+        dir
+    };
+    let expected = npm_warnings(&f.vanilla(&project("vanilla"), &["ci"]));
+    let unchecked = expected
+        .iter()
+        .filter(|line| line.contains("skipping integrity check"))
+        .count();
+    assert_eq!(unchecked, 2, "{expected:?}");
+    f.hooked(&project("recorded"), PRIVATE, &[]);
+    let out = f.hooked(&project("hooked"), PRIVATE, &[]);
+    let log = stderr_str(&out);
+    assert!(log.contains("fast-path status=done "), "{log}");
+    assert_eq!(npm_warnings(&out), expected, "{log}");
+}

@@ -69,6 +69,17 @@ fn a_local_tarball_is_planned_only_when_it_is_the_locked_one() {
             "file:vendor/gone.tgz",
             Some("can't be read"),
         ),
+        (file, "file:./vendor/pkg.tgz", Some("npm rewrites")),
+        (
+            "file:node_modules/vendor/pkg.tgz",
+            "file:node_modules/vendor/pkg.tgz",
+            Some("inside `node_modules`"),
+        ),
+        (
+            "file:linked/pkg.tgz",
+            "file:linked/pkg.tgz",
+            Some("inside `node_modules`"),
+        ),
         (
             "file:/vendor/pkg.tgz",
             "file:/vendor/pkg.tgz",
@@ -82,6 +93,10 @@ fn a_local_tarball_is_planned_only_when_it_is_the_locked_one() {
     ] {
         let dir = TempDir::new().unwrap();
         write_project(dir.path(), spec, resolved, &tarball(&plain_manifest(), &[]));
+        let hidden = dir.path().join("node_modules/vendor");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::copy(dir.path().join("vendor/pkg.tgz"), hidden.join("pkg.tgz")).unwrap();
+        std::os::unix::fs::symlink(&hidden, dir.path().join("linked")).unwrap();
         let reason = fallback(dir.path(), "11.21.3");
         match expected {
             None => assert_eq!(reason, None, "{spec}"),

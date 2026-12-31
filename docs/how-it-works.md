@@ -110,7 +110,9 @@ npm-reflink uses a cached packument at any age, where npm would ask the registry
 The Fast-Path makes the same check. It reads the publish time from npm's cached packument, or fetches the packument as npm would, and records it in the integrity memo. This happens last, so an install that falls back for another reason reads no packuments. The install goes to npm when:
 
 - the version is too new, so that npm reports the error;
+- the packument restricts the version, or lists an integrity that contradicts the lockfile;
 - npm-reflink can't read the date, or `min-release-age` isn't a plain number of days;
+- the entry is an `npm:` alias that may run scripts, on an npm version with `allowScripts`. npm looks up the name behind the alias from the packages that depend on it;
 - both settings are set. Which one npm follows depends on where each is set and on the npm version;
 - the version turned old enough within the last minute.
 
@@ -121,6 +123,7 @@ The Fast-Path makes the same check. It reads the publish time from npm's cached 
 A dependency on a local tarball, such as `file:vendor/pkg.tgz`, can take the Fast-Path. Each install reads the file and compares it with the SHA-512 in the lockfile. If the file is missing or changed, npm does the install and reports the error. npm also installs a local tarball that:
 
 - has install scripts, a `binding.gyp`, a `bin` or bundled dependencies, according to the lockfile or its own `package.json`;
+- is in a `node_modules` folder, which npm may clear before it reads the file;
 - isn't a relative path to a `.tgz` or `.tar.gz` file, or is a dependency of a package that isn't the root or a workspace;
 - is limited by `allow-file`, or installed with `install-strategy=linked`.
 
@@ -232,7 +235,7 @@ A Git Memo hit skips Git and `prepare`. It replays npm 11+ `gitignore-fallback` 
 - The key covers the commit, whether npm used the host's tarball or a clone, the npm and Node versions, the platform, `NODE_ENV`, `ignore-scripts`, and the config the inner `npm install` resolves.
 - For GitHub, GitLab, and Bitbucket, a hit still makes one tarball request, to learn which source npm would use.
 
-A dependency can name its repository in any form npm knows: `github:owner/repo`, `https://github.com/owner/repo`, `git+ssh://`, `git@github.com:owner/repo`, or the same for GitLab, Bitbucket and gists. The lockfile must list the same repository at a full commit. A `#semver:` range must accept the locked version. On npm 10 and 11, an `https://` dependency whose lockfile entry starts with `git+https://` stays with npm, which rewrites the entry to `git+ssh://`.
+A dependency can name its repository in any form npm knows: `github:owner/repo`, `https://github.com/owner/repo`, `git+ssh://`, `git@github.com:owner/repo`, or the same for GitLab, Bitbucket and gists. The lockfile must list the same repository at a full commit. A `#semver:` range must accept the locked version. An `https://` dependency stays with npm when npm would write another URL for it to the lockfile. On npm 10 and 11 that includes entries that start with `git+https://`, which become `git+ssh://`.
 
 If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. On a miss it prepares the package with npm's own code while other packages download, as in ADR 0005. If install scripts require npm, the hook hands over before it prepares or requests anything.
 

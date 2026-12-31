@@ -10,19 +10,66 @@ use super::{
 use crate::iso_time::iso_time_ms;
 
 const TOO_NEW: &str = "this version was published after the cutoff date";
+const CONTRADICTS: &str = "the registry lists another integrity for this version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseAgeRequest<'a> {
     pub path: &'a str,
     pub packument_url: &'a str,
     pub version: &'a str,
+    pub integrity: Option<&'a str>,
     pub cutoff_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct PublishedVersion {
-    pub(super) published_ms: i64,
-    pub(super) integrity: Option<FoundIntegrity>,
+    published_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integrity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shasum: Option<String>,
+}
+
+impl PublishedVersion {
+    fn found_integrity(&self) -> Option<FoundIntegrity> {
+        dist_integrity(self.integrity.as_deref(), self.shasum.as_deref())
+    }
+
+    fn contradicts(&self, locked: &str) -> bool {
+        let listed = match self.integrity.as_deref().filter(|raw| !raw.is_empty()) {
+            Some(raw) => raw.to_owned(),
+            None => match self.shasum.as_deref().and_then(Sha1Digest::from_hex) {
+                Some(sha1) => sha1.to_sri(),
+                None => return false,
+            },
+        };
+        let (locked, listed) = (hashes_by_algorithm(locked), hashes_by_algorithm(&listed));
+        locked.iter().any(|(algorithm, hashes)| {
+            listed
+                .get(algorithm)
+                .is_some_and(|others| hashes.is_disjoint(others))
+        })
+    }
+
+    fn refusal(&self, locked: Option<&str>, cutoff_ms: i64) -> Option<String> {
+        if self.published_ms > cutoff_ms {
+            return Some(TOO_NEW.to_owned());
+        }
+        locked
+            .is_some_and(|locked| self.contradicts(locked))
+            .then(|| CONTRADICTS.to_owned())
+    }
+}
+
+fn hashes_by_algorithm(sri: &str) -> BTreeMap<&str, BTreeSet<&str>> {
+    let mut hashes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for hash in sri.split_whitespace() {
+        let hash = hash.split_once('?').map_or(hash, |(hash, _)| hash);
+        if let Some((algorithm, digest)) = hash.split_once('-') {
+            hashes.entry(algorithm).or_default().insert(digest);
+        }
+    }
+    hashes
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +79,7 @@ pub(super) enum PublishTimeMiss {
     Abbreviated,
     VersionMissing,
     NotListed,
+    Restricted,
 }
 
 impl fmt::Display for PublishTimeMiss {
@@ -42,6 +90,7 @@ impl fmt::Display for PublishTimeMiss {
             Self::Abbreviated => "the cached packument leaves out publish times",
             Self::VersionMissing => "the cached packument does not list this version",
             Self::NotListed => "the registry does not say when this version was published",
+            Self::Restricted => "the registry restricts this version",
         })
     }
 }
@@ -54,6 +103,7 @@ type ReadVersion = Result<PublishedVersion, PublishTimeMiss>;
 struct DeferredCheck {
     path: String,
     version: PackumentVersion,
+    integrity: Option<String>,
     cutoff_ms: i64,
 }
 
@@ -96,7 +146,7 @@ impl PublishTimes {
             return None;
         }
         let (source, read) = self.read.get(&(url.to_owned(), version.to_owned()))?;
-        Some((read.as_ref().ok()?.integrity?, *source))
+        Some((read.as_ref().ok()?.found_integrity()?, *source))
     }
 }
 
@@ -126,6 +176,7 @@ impl LocalLookup {
                     self.publish_times.deferred.push(DeferredCheck {
                         path: req.path.to_owned(),
                         version,
+                        integrity: req.integrity.map(str::to_owned),
                         cutoff_ms: req.cutoff_ms,
                     });
                     return Ok(());
@@ -135,8 +186,9 @@ impl LocalLookup {
             self.publish_times.read.insert(version.clone(), read);
         }
         match self.publish_times.read.get(&version).map(|(_, read)| read) {
-            Some(Ok(published)) if published.published_ms <= req.cutoff_ms => Ok(()),
-            Some(Ok(_)) => Err(TOO_NEW.to_owned()),
+            Some(Ok(published)) => published
+                .refusal(req.integrity, req.cutoff_ms)
+                .map_or(Ok(()), Err),
             Some(Err(miss)) => {
                 self.fetchable_miss = miss.npm_would_fetch();
                 Err(miss.to_string())
@@ -155,9 +207,7 @@ impl LocalLookup {
         let rejected = deferred.par_iter().find_map_first(|check| {
             let found = self.read_published(&check.version);
             let detail = match &found {
-                Ok(published) => {
-                    (published.published_ms > check.cutoff_ms).then_some(TOO_NEW.to_owned())
-                }
+                Ok(published) => published.refusal(check.integrity.as_deref(), check.cutoff_ms),
                 Err(miss) => {
                     (!self.fetch_misses || !miss.npm_would_fetch()).then(|| miss.to_string())
                 }
@@ -203,7 +253,7 @@ impl PublishTimeMiss {
 
 fn read_published_version(cacache_dir: &Path, packument_url: &str, version: &str) -> ReadVersion {
     let entries = read_request_cache_entries(cacache_dir, packument_url).unwrap_or_default();
-    let mut newest_miss = None;
+    let mut miss = PublishTimeMiss::NotCached;
     let mut seen = BTreeSet::new();
     for entry in entries.iter().rev() {
         let Some(integrity) = entry
@@ -220,13 +270,12 @@ fn read_published_version(cacache_dir: &Path, packument_url: &str, version: &str
             continue;
         };
         match published_version(&bytes, version) {
-            Ok(found) => return Ok(found),
-            Err(miss) => {
-                newest_miss.get_or_insert(miss);
-            }
+            Err(PublishTimeMiss::Abbreviated) => miss = PublishTimeMiss::Abbreviated,
+            Err(PublishTimeMiss::NotListed) if miss == PublishTimeMiss::Abbreviated => {}
+            newest_full => return newest_full,
         }
     }
-    Err(newest_miss.unwrap_or(PublishTimeMiss::NotCached))
+    Err(miss)
 }
 
 fn published_version(bytes: &[u8], version: &str) -> ReadVersion {
@@ -234,20 +283,27 @@ fn published_version(bytes: &[u8], version: &str) -> ReadVersion {
     let read = DatedPackumentSeed { version }
         .deserialize(&mut packument)
         .map_err(|_| PublishTimeMiss::NotListed)?;
-    let Some(manifest) = read.manifest else {
-        return Err(PublishTimeMiss::VersionMissing);
-    };
     if !read.has_times && read.is_abbreviated {
         return Err(PublishTimeMiss::Abbreviated);
     }
+    if read.is_restricted {
+        return Err(PublishTimeMiss::Restricted);
+    }
+    let Some(manifest) = read.manifest else {
+        return Err(PublishTimeMiss::VersionMissing);
+    };
     let published_ms = read
         .published
         .as_deref()
         .and_then(iso_time_ms)
         .ok_or(PublishTimeMiss::NotListed)?;
+    let (integrity, shasum) = manifest
+        .dist
+        .map_or((None, None), |dist| (dist.integrity, dist.shasum));
     Ok(PublishedVersion {
         published_ms,
-        integrity: manifest.dist.as_ref().and_then(dist_integrity),
+        integrity,
+        shasum,
     })
 }
 
@@ -261,6 +317,7 @@ struct DatedPackument {
     manifest: Option<DatedManifest>,
     has_times: bool,
     is_abbreviated: bool,
+    is_restricted: bool,
     published: Option<String>,
 }
 
@@ -302,6 +359,10 @@ impl<'de> Visitor<'de> for DatedPackumentSeed<'_> {
                         version: self.version,
                         manifest: PhantomData,
                     })?;
+                }
+                "policyRestrictions" => {
+                    let restrictions: serde_json::Value = map.next_value()?;
+                    found.is_restricted = restrictions["versions"].get(self.version).is_some();
                 }
                 "modified" => {
                     found.is_abbreviated = true;

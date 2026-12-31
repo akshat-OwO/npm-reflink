@@ -229,10 +229,13 @@ fn dist_sha1(dist: &PackumentDist) -> Option<Sha1Digest> {
     dist.shasum.as_deref().and_then(Sha1Digest::from_hex)
 }
 
-pub(super) fn dist_integrity(dist: &PackumentDist) -> Option<FoundIntegrity> {
+pub(super) fn dist_integrity(
+    integrity: Option<&str>,
+    shasum: Option<&str>,
+) -> Option<FoundIntegrity> {
     Some(FoundIntegrity {
-        sha512: Integrity::parse(dist.integrity.as_deref()?).ok()?,
-        sha1: dist_sha1(dist),
+        sha512: Integrity::parse(integrity?).ok()?,
+        sha1: shasum.and_then(Sha1Digest::from_hex),
     })
 }
 
@@ -250,7 +253,7 @@ fn packument_integrity(
     }
     let dist = read_packument_dist(cacache_dir, url, version)
         .map_err(|why| (why.to_string(), why != PackumentMiss::Unparseable))?;
-    if let Some(found) = dist_integrity(&dist) {
+    if let Some(found) = dist_integrity(dist.integrity.as_deref(), dist.shasum.as_deref()) {
         return Ok(found);
     }
     let sha1 = dist_sha1(&dist).ok_or_else(|| {

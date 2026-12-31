@@ -59,6 +59,7 @@ fn validate_git_entry(
     }
     let mut unnamed_source = None;
     let mut names_source = false;
+    let mut needs_kept_url = false;
     for &spec in incoming_specs.into_iter().flatten() {
         if registry_spec_valid(loc, entry, spec) == Some(true) {
             unnamed_source = Some(spec);
@@ -66,15 +67,15 @@ fn validate_git_entry(
         }
         check_git_edge(spec, resolved, entry.version.as_deref())
             .map_err(|why| reject(format!("incoming dependency spec `{spec}` {why}")))?;
-        if is_web_url(spec)
-            && effective.npm_major.is_none_or(|major| major < 12)
-            && is_hosted_over_https(resolved)
-        {
-            return Err(reject(
-                "Git dependency listed over HTTPS, which npm 10 and 11 rewrite to SSH".to_owned(),
-            ));
-        }
+        needs_kept_url |= !is_git_url_or_shortcut(spec) || spec.contains("semver:");
         names_source = true;
+    }
+    if (needs_kept_url || unnamed_source.is_some())
+        && !is_url_npm_keeps(resolved, effective.npm_major)
+    {
+        return Err(reject(
+            "npm writes another URL for this Git dependency".to_owned(),
+        ));
     }
     match unnamed_source {
         Some(spec) if !names_source => Err(reject(format!(
@@ -84,17 +85,33 @@ fn validate_git_entry(
     }
 }
 
-fn is_web_url(spec: &str) -> bool {
-    ["http://", "https://"].iter().any(|scheme| {
-        spec.get(..scheme.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-    })
+fn is_git_url_or_shortcut(spec: &str) -> bool {
+    let base = spec.split_once('#').map_or(spec, |(base, _)| base);
+    ["git+", "git://", "github:", "gitlab:", "bitbucket:"]
+        .iter()
+        .any(|prefix| base.starts_with(prefix))
+        || !base.contains([':', '@'])
 }
 
-fn is_hosted_over_https(resolved: &str) -> bool {
-    resolved.starts_with("git+https://")
-        && !resolved.contains('@')
-        && matches!(git_repository(resolved), GitRepository::Hosted { .. })
+fn is_url_npm_keeps(resolved: &str, npm_major: Option<u32>) -> bool {
+    let GitRepository::Hosted {
+        host,
+        user,
+        project,
+    } = git_repository(resolved)
+    else {
+        return true;
+    };
+    let base = resolved.split_once('#').map_or(resolved, |(base, _)| base);
+    let owner = if user.is_empty() {
+        user
+    } else {
+        format!("{user}/")
+    };
+    let path = format!("{host}/{owner}{project}.git");
+    base.strip_prefix("git+ssh://git@") == Some(path.as_str())
+        || (npm_major.is_some_and(|major| major >= 12)
+            && base.strip_prefix("git+https://") == Some(path.as_str()))
 }
 
 pub(crate) fn names_git_repository(spec: &str) -> bool {

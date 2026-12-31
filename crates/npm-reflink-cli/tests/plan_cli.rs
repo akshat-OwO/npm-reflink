@@ -180,8 +180,8 @@ fn plan_all_reasons_lists_every_blocker_and_default_plan_lists_the_first() {
          \x20 - override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm \
          `EOVERRIDE`)\n\
          \x20 - non-registry resolved: incoming dependency spec \
-         `git+https://github.com/example/my-git-pkg.git#semver:^1.0.0` is a Git semver range: 1 \
-         lockfile entry: node_modules/my-git-pkg\n\
+         `git+https://github.com/example/my-git-pkg.git#semver:^2.0.0` is a Git semver \
+         range the locked version may not satisfy: 1 lockfile entry: node_modules/my-git-pkg\n\
          \x20 - missing integrity: no integrity memo, and no cached packument: 7 lockfile \
          entries: node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, \
          node_modules/no-meta-d, node_modules/no-meta-e, and 2 more\n"

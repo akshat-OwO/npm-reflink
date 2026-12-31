@@ -27,6 +27,16 @@ fn project_path(from: &str, path: &str) -> Option<String> {
         .then(|| normalize_relpath(&format!("{from}/{path}")))
 }
 
+fn is_replaced_by_the_install(cwd: &Path, file: &Path) -> bool {
+    let (Ok(root), Ok(file)) = (fs::canonicalize(cwd), fs::canonicalize(file)) else {
+        return false;
+    };
+    file.strip_prefix(&root)
+        .unwrap_or(&file)
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("node_modules"))
+}
+
 fn is_real_folder(cwd: &Path, folder: &str) -> bool {
     folder.is_empty()
         || fs::canonicalize(cwd)
@@ -67,6 +77,9 @@ pub(super) fn check_local_tarball(
     let file = local_tarball_path(resolved)
         .and_then(|path| project_path("", path))
         .ok_or("its `resolved` path isn't a plain path to a `.tgz` file")?;
+    if local_tarball_path(resolved) != Some(file.as_str()) {
+        return Err("npm rewrites its `resolved` path");
+    }
 
     let dependents = ctx.graph.edges_in.get(loc).into_iter().flatten();
     let specs = ctx.graph.incoming_specs.get(loc).into_iter().flatten();
@@ -92,6 +105,9 @@ pub(super) fn check_local_tarball(
         .and_then(|raw| Integrity::parse(raw).ok())
         .ok_or("a local tarball needs a SHA-512 integrity")?;
     let file = cwd.join(&file);
+    if is_replaced_by_the_install(cwd, &file) {
+        return Err("npm may delete a tarball inside `node_modules` before it reads it");
+    }
     let contents = match lookup.store_entry(&listed) {
         Some(dir) => match hash_blob(&file) {
             Ok(Some((sha512, _))) if Integrity::from_sha512_bytes(sha512) == listed => RootFiles {
