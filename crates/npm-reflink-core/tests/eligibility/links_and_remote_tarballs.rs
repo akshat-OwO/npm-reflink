@@ -177,6 +177,22 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         ));
     }
 
+    for (contents, expected) in [
+        (None, "its folder has no `package.json`"),
+        (Some(b"\xff"), "its folder or `package.json` can't be read"),
+    ] {
+        let t = setup();
+        let manifest = t.path().join("vendor/code/package.json");
+        match contents {
+            Some(contents) => fs::write(manifest, contents).unwrap(),
+            None => fs::remove_file(manifest).unwrap(),
+        }
+        assert!(
+            matches!(eval(t.path(), &[]), Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { ref detail, .. }) if detail == expected),
+            "{expected}"
+        );
+    }
+
     let t = setup();
     let mut stray = base_lock();
     stray["packages"]["vendor/unlinked"] = j(r#"{"name":"stray","version":"1.0.0"}"#);
