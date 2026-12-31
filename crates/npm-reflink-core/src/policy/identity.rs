@@ -34,12 +34,11 @@ pub fn trusted_display_identity(pkg: &ScriptPackage<'_>) -> (String, Option<Stri
 pub fn version_from_tgz(tgz_url: &str) -> Option<(String, String)> {
     let rest = tgz_url
         .strip_prefix("https://")
-        .or_else(|| tgz_url.strip_prefix("http://"))
-        .filter(|rest| !rest.contains(['?', '#']))?;
-    let slash_idx = rest.find('/')?;
-    let pathname = &rest[slash_idx..];
-
-    let base = pathname.rsplit('/').next()?;
+        .or_else(|| tgz_url.strip_prefix("http://"))?;
+    let base = rest.trim_end_matches('/').rsplit('/').next()?;
+    let before_query = rest.split(['?', '#']).next()?;
+    let slash_idx = before_query.find('/')?;
+    let pathname = &before_query[slash_idx..];
     if !base.ends_with(".tgz") {
         return None;
     }

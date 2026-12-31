@@ -48,6 +48,25 @@ fn version_from_tgz_matches_arborist_rules() {
 }
 
 #[test]
+fn version_from_tgz_compares_the_whole_urls_basename_with_the_path() {
+    for (rest, is_named) in [
+        ("/-/foo-1.0.0.tgz?x=/foo-1.0.0.tgz", true),
+        ("/-/foo-1.0.0.tgz#/foo-1.0.0.tgz", true),
+        ("/-/foo-1.0.0.tgz?a/-/foo-1.0.0.tgz", true),
+        ("/-/foo-1.0.0.tgz?x=foo-1.0.0.tgz", false),
+        ("/-/foo-1.0.0.tgz?x=/bar-1.0.0.tgz", false),
+        ("/-/foo-1.0.0.tgz/", false),
+        ("/download/foo-1.0.0.tgz?x=/foo-1.0.0.tgz", false),
+    ] {
+        assert_eq!(
+            version_from_tgz(&format!("https://r.test/foo{rest}")),
+            is_named.then(|| ("foo".to_owned(), "1.0.0".to_owned())),
+            "{rest}"
+        );
+    }
+}
+
+#[test]
 fn allow_scripts_supports_bare_wildcard_exact_disjunction_and_deny_wins() {
     let cfg = default_config();
     let pkg = dep_pkg(

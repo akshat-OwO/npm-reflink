@@ -72,6 +72,27 @@ const ROWS: &[(&str, &str, &str, &str, &str)] = &[
         "deny",
     ),
     (
+        "foo",
+        "1.0.0",
+        "https://npm.corp.test/repo/foo/-/foo-1.0.0.tgz?file=/foo-1.0.0.tgz",
+        "foo@1.0.0",
+        "both",
+    ),
+    (
+        "foo",
+        "1.0.0",
+        "https://npm.corp.test/repo/foo/-/foo-1.0.0.tgz?file=/foo-1.0.0.tgz",
+        "foo@2.0.0",
+        "neither",
+    ),
+    (
+        "foo",
+        "1.0.0",
+        "https://npm.corp.test/repo/foo/-/foo-1.0.0.tgz?file=/bar-1.0.0.tgz",
+        "foo@2.0.0",
+        "deny",
+    ),
+    (
         "@corp/ui",
         "1.0.0",
         "https://npm.pkg.github.com/download/@corp/ui/1.0.0/0123abcd",
