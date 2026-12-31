@@ -122,7 +122,6 @@ fn cli_commands_and_safe_flag_allowlist() {
     for (flag, strategy) in [
         ("--install-strategy=linked", "linked"),
         ("--install-strategy=nested", "nested"),
-        ("--install-strategy=shallow", "shallow"),
     ] {
         assert_eq!(
             Eligibility::evaluate("ci", &[flag], &cfg, &lock, &manifests),
@@ -131,6 +130,16 @@ fn cli_commands_and_safe_flag_allowlist() {
             })
         );
     }
+    assert!(
+        Eligibility::evaluate(
+            "ci",
+            &["--install-strategy=shallow"],
+            &cfg,
+            &lock,
+            &manifests
+        )
+        .is_eligible()
+    );
     let linked_cfg = cfg.clone().with_modern_linked_layout(true);
     let Eligibility::Eligible(lp) = Eligibility::evaluate(
         "ci",

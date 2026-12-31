@@ -90,7 +90,7 @@ impl fmt::Display for IneligibleReason {
             Self::UnsupportedInstallStrategy { strategy } => {
                 write!(
                     f,
-                    "unsupported install-strategy `{strategy}` (only `hoisted` is eligible)"
+                    "unsupported install-strategy `{strategy}`: npm has to do this install"
                 )
             }
             Self::UnsupportedConfigOption {
