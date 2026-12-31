@@ -290,12 +290,12 @@ impl Fixture {
         cmd
     }
 
-    fn bin_wrapper(&self, name: &str, on_stream_ingest: &str) -> PathBuf {
+    fn bin_wrapper(&self, name: &str, command: &str, first: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let wrapper = self.scratch.path().join(name);
         let bin = bin_path();
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = ingest-stream ]; then {on_stream_ingest}; fi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = {command} ]; then {first}; fi\nexec '{}' \"$@\"\n",
             bin.display()
         );
         fs::write(&wrapper, script).unwrap();
@@ -309,7 +309,10 @@ impl Fixture {
             "i=0; while [ ! -e '{}' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
             release.display()
         );
-        (self.bin_wrapper("npm-reflink-held-stream", &wait), release)
+        (
+            self.bin_wrapper("npm-reflink-held-stream", "ingest-stream", &wait),
+            release,
+        )
     }
 
     fn hooked(&self, project: &Path, cache: &Path, args: &[&str]) -> Output {
@@ -610,7 +613,7 @@ fn a_streaming_ingestion_that_exits_early_falls_back_to_npms_cache() {
         return;
     }
     let fx = Fixture::new();
-    let wrapper = fx.bin_wrapper("npm-reflink-early-exit", "exit 0");
+    let wrapper = fx.bin_wrapper("npm-reflink-early-exit", "ingest-stream", "exit 0");
 
     let hooked = fx.project("hooked");
     let out = output_within(

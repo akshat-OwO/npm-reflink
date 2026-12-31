@@ -130,6 +130,7 @@ const countingFs = () => {
       path: platform, pacote, stats: { bypass: 0 },
       activeArborist: { idealTree: { path: root, children } },
       originalExtract: (spec, dest) => dest,
+      extractPrepared: () => null,
       getFetcher: () => { throw new Error('hook selected'); },
     });
     const extract = (dest, installStrategy = 'linked') =>
@@ -156,6 +157,7 @@ const countingFs = () => {
         events.push(['extract', settled, dest]);
         return dest;
       },
+      extractPrepared: () => null,
       getFetcher: () => { throw new Error('hook selected'); },
     });
     const pendingCall = gatedPacote.extract('child', child, { installStrategy: 'linked', integrity: sri('child') });

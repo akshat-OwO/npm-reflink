@@ -1,7 +1,7 @@
 function runPostResolve(x, r, input, downloads = null, git = null) {
   const { postResolve, spawn, bin, path, fs } = x;
-  const following = Boolean(downloads && downloads.follows());
-  const asksForMissing = following || Boolean(downloads && downloads.allowed && !git);
+  const following = Boolean(downloads && !git && downloads.follows());
+  const asksForMissing = following || Boolean(downloads && downloads.allowed);
   return new Promise((resolve) => {
     const debug = isDebugEnabled();
     const counters = isCountersEnabled();
@@ -134,7 +134,7 @@ function runPostResolve(x, r, input, downloads = null, git = null) {
       let reply;
       gate.pause();
       try {
-        reply = await git.reply(question);
+        reply = await git.reply(question, downloads);
       } catch (err) {
         reply = { fallback: `git session failed (${err && err.message})` };
       }

@@ -12,8 +12,8 @@ use crate::{
         CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
         POST_RESOLVE_SCRIPTS_REASON,
         git::{
-            GitKeys, GitPrepareRequest, GitResolution, GitSession, resolve_found_git_nodes,
-            resolve_git_nodes,
+            GitKeyed, GitKeys, GitPrepareRequest, GitResolution, GitSession,
+            resolve_found_git_nodes, resolve_git_nodes,
         },
         native_fetch::{Downloads, NativeRun},
         noop::root_has_project_scripts,
@@ -67,7 +67,7 @@ impl<'s> Rounds<'s> {
     }
 }
 
-fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
+fn will_run_scripts(ctx: &RunCtx<'_>, keyed: &GitKeyed, store: &Store) -> bool {
     let unknown_integrity_runs = ctx.plan.integrity_fetches.iter().any(|(path, fetch)| {
         let resolved = match &fetch.source {
             TarballSource::Resolved { resolved, .. } => Some(resolved.as_str()),
@@ -86,21 +86,30 @@ fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
             }) == Decision::Run
     });
     unknown_integrity_runs
-        || ctx.plan.nodes.iter().any(|node| {
-            let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
-                return false;
-            };
-            let runs_scripts = |entry: &StoreEntry| {
-                read_pkg_install_scripts(entry.path(), false)
-                    .iter()
-                    .any(|(event, _)| *event != LifecycleEvent::Prepare)
+        || ctx.plan.nodes.iter().enumerate().any(|(i, node)| {
+            let runs_scripts = |integrity: Option<Integrity>| {
+                integrity
+                    .and_then(|integrity| store.lookup(&integrity))
+                    .is_none_or(|entry| {
+                        read_pkg_install_scripts(entry.path(), false)
+                            .iter()
+                            .any(|(event, _)| *event != LifecycleEvent::Prepare)
+                    })
             };
             node.mutable
                 && ctx.policy.decide(&script_package_for_node(&ctx.plan, node)) == Decision::Run
-                && Integrity::parse(integrity)
-                    .ok()
-                    .and_then(|integrity| store.lookup(&integrity))
-                    .is_none_or(|entry| runs_scripts(&entry))
+                && match &node.kind {
+                    PlannedNodeKind::Package { integrity, .. } => {
+                        runs_scripts(Integrity::parse(integrity).ok())
+                    }
+                    PlannedNodeKind::Git { .. } => keyed
+                        .found
+                        .iter()
+                        .chain(&keyed.candidates)
+                        .filter(|(recorded, _)| *recorded == i)
+                        .all(|(_, record)| runs_scripts(Some(record.integrity))),
+                    _ => false,
+                }
         })
 }
 
@@ -251,7 +260,7 @@ pub(super) fn ensure_store_entries(
                 break (integrities, Vec::new());
             }
             GitResolution::NoGit => {
-                if opts.post_resolve() && will_run_scripts(ctx, store) {
+                if opts.post_resolve() && will_run_scripts(ctx, &GitKeyed::default(), store) {
                     return Ok(ControlFlow::Break(
                         ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
                     ));
@@ -278,6 +287,11 @@ pub(super) fn ensure_store_entries(
                     return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
                 }
                 if !requests.is_empty() || !prepare.is_empty() {
+                    if opts.post_resolve() && will_run_scripts(ctx, &keyed, store) {
+                        return Ok(ControlFlow::Break(
+                            ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
+                        ));
+                    }
                     let prepare = prepare
                         .iter()
                         .map(|&i| GitPrepareRequest {

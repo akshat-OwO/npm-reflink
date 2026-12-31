@@ -21,6 +21,7 @@ function installPacoteExtract(x) {
     gitCacheEnabled,
     path,
     gitExtract,
+    extractPrepared,
     linkedIntegrity,
     stats,
     bridgeableFetcher,
@@ -37,17 +38,11 @@ function installPacoteExtract(x) {
     packumentIndex,
   } = x;
   const extract = function npmReflinkExtract(spec, dest, opts) {
-    const failures =
-      opts && typeof opts === 'object' && typeof opts.resolved === 'string'
-        ? failedGitPreparations.get(opts.resolved)
-        : null;
-    if (failures && failures.length > 0) {
-      const err = failures.shift();
-      if (failures.length === 0) {
-        failedGitPreparations.delete(opts.resolved);
-      }
+    const resolved = opts && typeof opts === 'object' ? opts.resolved : null;
+    const failure = takeGitPreparation(failedGitPreparations, resolved);
+    if (failure) {
       debugLog(`git prepare already failed, not repeated: ${dest}`);
-      return Promise.reject(err);
+      return Promise.reject(failure);
     }
     const storeLink =
       opts?.installStrategy === 'linked'
@@ -71,6 +66,10 @@ function installPacoteExtract(x) {
       !(x.client && x.client.dead)
     ) {
       return gitExtract(spec, dest, opts);
+    }
+    const prepared = extractPrepared(spec, dest, opts);
+    if (prepared) {
+      return prepared;
     }
     const integrity =
       typeof dest === 'string' && path.isAbsolute(dest) && opts && typeof opts === 'object'
