@@ -118,6 +118,33 @@ fn deprecated_layout_settings_wait_for_npm_to_print_their_warning() {
         })
         .collect();
     assert_eq!(keys, ["global-style", "legacy-bundling"]);
+
+    for both in [
+        "global-style=true\nlegacy-bundling=true\n",
+        "legacy-bundling=true\nglobal-style=true\n",
+    ] {
+        fs::write(tmp.path().join(".npmrc"), both).unwrap();
+        let resolved = evaluate_dir_with_integrity_dirs(
+            tmp.path(),
+            None,
+            &owned_args(&["install"]),
+            darwin(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+            &IntegrityDirs {
+                resolved_lockfile: Some(Arc::from(lock_raw.as_str())),
+                ..IntegrityDirs::default()
+            },
+        );
+        assert_eq!(
+            resolved.decision,
+            Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
+                strategy: "nested".to_owned()
+            }),
+            "{both}"
+        );
+    }
 }
 
 #[test]

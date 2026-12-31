@@ -84,14 +84,14 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         }
         for (key, val, strategy) in [
             (
-                "legacy-bundling",
-                &layer.legacy_bundling,
-                InstallStrategy::Nested,
-            ),
-            (
                 "global-style",
                 &layer.global_style,
                 InstallStrategy::Shallow,
+            ),
+            (
+                "legacy-bundling",
+                &layer.legacy_bundling,
+                InstallStrategy::Nested,
             ),
         ] {
             let Some(val) = val else { continue };
