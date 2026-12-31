@@ -48,6 +48,8 @@ fn locked(h: &Harness, name: &str, files: Files) -> Files {
     files.into_iter().chain([locked]).collect()
 }
 
+type LabeledStep = (&'static str, fn(&Path), &'static str, &'static str);
+
 struct Step<'a> {
     label: &'a str,
     files: &'a Files,
@@ -426,7 +428,7 @@ fn a_folder_outside_the_project_stays_as_with_npm() {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "{}").unwrap();
     };
-    let steps: [(&str, fn(&Path), &str, &str); 5] = [
+    let steps: [LabeledStep; 5] = [
         ("fresh", |_| {}, "ci", "done"),
         ("unchanged", |_| {}, "install", "noop"),
         (

@@ -75,7 +75,7 @@ For workspace and `file:` commands, npm uses the `bin` value it originally loade
 
 ## Links to local folders
 
-A dependency such as `file:./packages/forms` or `./packages/forms` makes npm link the folder into `node_modules` and install the folder's own dependencies. Those that can't be shared with the root go in `packages/forms/node_modules`. The Fast-Path does the same for folders inside the project. It publishes the folder's `node_modules` together with the root's, so a failed or interrupted install restores both.
+A dependency such as `file:./packages/forms` or `./packages/forms` makes npm link the folder into `node_modules` and install the folder's own dependencies. Those that can't be shared with the root go in `packages/forms/node_modules`. The Fast-Path does the same. It publishes the folder's `node_modules` together with the root's, so a failed or interrupted install restores both.
 
 npm leaves other files in that `node_modules` alone, even on `npm ci`. npm-reflink replaces the whole folder, so npm does the install when the folder holds something npm would keep:
 
@@ -84,15 +84,31 @@ npm leaves other files in that `node_modules` alone, even on `npm ci`. npm-refli
 
 When a script fails, npm leaves the packages that were in the folder before and removes the ones it added. npm does the install if scripts will run and some of the folder's packages are missing.
 
+A folder outside the project, such as `file:..`, only gets a link. npm doesn't install its dependencies, and neither does npm-reflink. When npm would write to the folder, npm does the install.
+
 `npm-reflink plan` names the condition when a link sends the install to npm:
 
-- The folder is outside the project, is missing, or has no `package.json`.
-- The folder has install scripts and `ignore-scripts` is off.
+- The folder is missing, or it has no `package.json` and its lockfile entry isn't empty.
+- The folder has a `preinstall`, `install`, `postinstall` or `prepare` script or a `binding.gyp`, and `ignore-scripts` is off.
+- The folder is outside the project and has commands (`bin`) or one of these scripts, or the lockfile lists packages inside it.
+- The folder is outside the project and is reached through a symlink, or its lockfile entry has a `name` that npm drops because the folder has the same name.
 - The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
 - The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.
 - A dependency asks for another folder or for a version the folder doesn't have.
 - npm skips the folder's package on this platform or Node version, or the lockfile marks the folder extraneous.
 - `install-strategy=linked`, or an `allow-directory` value that refuses the link.
+
+### Folders nothing links to any more
+
+A lockfile can keep an entry for a folder after the last link to it is gone. npm marks it `extraneous` and installs nothing for it. The Fast-Path saves both lockfiles as the active npm does:
+
+| npm version | Entry |
+| --- | --- |
+| Before 11.15.0 | Kept. |
+| 11.15 and 11.16 | Dropped. |
+| 11.17.0 and later | Dropped, unless the folder lies inside another folder the lockfile lists. |
+
+npm does the install when it would keep packages inside such a folder.
 
 ## Projects that depend on themselves
 
