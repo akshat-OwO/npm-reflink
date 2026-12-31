@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    extraneous::is_at_or_below,
+    extraneous::{Unflagged, is_at_or_below},
     ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
 
@@ -15,11 +15,12 @@ pub(super) fn prune_lockfile<'a>(
     sink: &mut impl ReasonSink,
     config: &NpmConfig,
     effective: &EffectiveConfig,
-    lockfile: &Lockfile<'a>,
-    packages: &'a Packages<'a>,
+    lockfile: &'a Lockfile<'a>,
     workspace_paths: &BTreeSet<String>,
     recalculation: &FlagRecalculation<'_>,
+    resolved_by_npm: bool,
 ) -> Result<PrunedView<'a>, IneligibleReason> {
+    let packages = packages_of(lockfile)?;
     let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
@@ -41,6 +42,14 @@ pub(super) fn prune_lockfile<'a>(
                 workspace_paths,
                 effective.legacy_peer_deps,
                 &config.peer_optional_rules(),
+                if recalculation.prunes_unflagged()
+                    && !effective.legacy_peer_deps
+                    && !resolved_by_npm
+                {
+                    Unflagged::PrunedByFlags
+                } else {
+                    Unflagged::LeftToNpm
+                },
             ),
         };
         match decided {
@@ -64,9 +73,8 @@ pub(super) fn prune_lockfile<'a>(
     })
 }
 
-pub(super) struct FlaggedView<'p, 'a> {
-    pub(super) lockfile: Option<Lockfile<'a>>,
-    pub(super) optional_peers: BTreeSet<&'p str>,
+pub(super) struct FlaggedView<'p> {
+    pub(super) unneeded: BTreeSet<&'p str>,
     pub(super) recomputed_flags: BTreeMap<String, DepFlags>,
     pub(super) calculated: Option<Vec<DepFlags>>,
 }
@@ -80,7 +88,6 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     cmd: InstallCommand,
     config: &NpmConfig,
     effective: &EffectiveConfig,
-    lockfile: &Lockfile<'a>,
     packages: &'p Packages<'a>,
     workspace_paths: &BTreeSet<String>,
     graph: &LockfileGraph<'_>,
@@ -91,16 +98,15 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
     known: KnownPackages<'_>,
-) -> Result<FlaggedView<'p, 'a>, IneligibleReason> {
+) -> Result<FlaggedView<'p>, IneligibleReason> {
     let verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
         overridden,
         resolved_again,
     } = overrides.unwrap_or_default();
-    let mut flagged_lockfile: Option<Lockfile<'_>> = None;
     let mut recomputed_flags: BTreeMap<String, DepFlags> = BTreeMap::new();
     let mut calculated = None;
-    let mut optional_peers = BTreeSet::new();
+    let mut unneeded = BTreeSet::new();
     if !resolved_by_npm {
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
@@ -152,49 +158,49 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             let GraphFlags {
                 changed,
                 calculated: all,
-            } = recompute_dep_flags(sink, packages, flag_graph, unpruned, recalculation)?;
-            optional_peers = pruned_optional_peers(config, recalculation, packages, all.as_deref());
+                unneeded: extraneous,
+            } = recompute_dep_flags(
+                sink,
+                packages,
+                workspace_paths,
+                flag_graph,
+                unpruned,
+                recalculation,
+            )?;
+            unneeded = pruned_optional_peers(config, recalculation, packages, all.as_deref());
+            unneeded.extend(extraneous);
             calculated = all;
-            if !changed.is_empty() {
-                flagged_lockfile = Some(with_dep_flags(lockfile, packages, &changed));
-                recomputed_flags = changed
-                    .into_iter()
-                    .map(|(loc, flags)| (loc.to_owned(), flags))
-                    .collect();
-            }
+            recomputed_flags = changed
+                .into_iter()
+                .filter(|(loc, _)| !unneeded.contains(loc))
+                .map(|(loc, flags)| (loc.to_owned(), flags))
+                .collect();
         }
     }
-    if !optional_peers.is_empty() {
-        let flagged = flagged_lockfile.as_ref().unwrap_or(lockfile);
-        let flagged_packages = flagged.packages.as_ref().unwrap_or(packages);
-        flagged_lockfile = Some(without_entries(flagged, flagged_packages, &optional_peers));
-        recomputed_flags.retain(|loc, _| !optional_peers.contains(loc.as_str()));
+    if !unneeded.is_empty()
+        && let Some(all) = calculated.as_mut()
+    {
+        let mut locs = packages.keys();
+        all.retain(|_| {
+            locs.next()
+                .is_some_and(|loc| !unneeded.contains(loc.as_ref()))
+        });
     }
 
     Ok(FlaggedView {
-        lockfile: flagged_lockfile,
-        optional_peers,
+        unneeded,
         recomputed_flags,
         calculated,
     })
 }
 
-pub(super) type LockfileParts<'l, 'a> =
-    (&'l Lockfile<'a>, &'l Packages<'a>, &'l LockfilePackage<'a>);
-
-pub(super) fn lockfile_or<'l, 'a>(
-    changed: Option<&'l Lockfile<'a>>,
-    unchanged: LockfileParts<'l, 'a>,
-) -> Result<LockfileParts<'l, 'a>, IneligibleReason> {
-    let Some(changed) = changed else {
-        return Ok(unchanged);
-    };
-    let packages = changed
+pub(super) fn packages_of<'l, 'a>(
+    lockfile: &'l Lockfile<'a>,
+) -> Result<&'l Packages<'a>, IneligibleReason> {
+    lockfile
         .packages
         .as_ref()
-        .ok_or(IneligibleReason::MissingPackagesMap)?;
-    let root = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
-    Ok((changed, packages, root))
+        .ok_or(IneligibleReason::MissingPackagesMap)
 }
 
 pub(super) fn without_root_flags<'a>(
@@ -202,8 +208,13 @@ pub(super) fn without_root_flags<'a>(
     packages: &Packages<'a>,
     root_lock: &LockfilePackage<'_>,
 ) -> Option<Lockfile<'a>> {
-    (DepFlags::of_entry(root_lock) != DepFlags::NONE)
-        .then(|| with_dep_flags(lockfile, packages, &BTreeMap::from([("", DepFlags::NONE)])))
+    (DepFlags::of_entry(root_lock) != DepFlags::NONE).then(|| {
+        with_dep_flags(
+            lockfile,
+            packages,
+            &BTreeMap::from([(String::new(), DepFlags::NONE)]),
+        )
+    })
 }
 
 fn pruned_optional_peers<'p>(

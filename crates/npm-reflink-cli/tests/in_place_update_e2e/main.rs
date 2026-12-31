@@ -41,4 +41,6 @@ mod registry;
 #[cfg(test)]
 mod root_scripts;
 #[cfg(test)]
+mod unneeded_entries;
+#[cfg(test)]
 mod updates;

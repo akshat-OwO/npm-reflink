@@ -312,3 +312,39 @@ fn flags_npm_10_saved_for_the_root_leave_its_dependencies_unflagged() {
     });
     assert_eq!(hidden, expected);
 }
+
+#[test]
+fn a_link_to_the_root_that_nothing_depends_on_is_left_to_npm() {
+    let leaf = || json!({"node_modules/leaf": reg_entry("leaf", "1.0.0")});
+    for (label, extra) in [("only the link", json!({})), ("a leaf too", leaf())] {
+        let project = Project::new(&root_with(json!({"bin": {"self": "cli.js"}})), extra);
+        for npm in ["10.9.11", "11.11.0", "11.11.1", "12.2.3"] {
+            for command in ["ci", "install"] {
+                let decision = project.evaluate(npm, &[command]);
+                assert!(
+                    matches!(
+                        &decision,
+                        Eligibility::Ineligible(
+                            IneligibleReason::ExtraneousPackage { path, .. }
+                                | IneligibleReason::NonWorkspaceLink { path, .. }
+                        ) if path == LINK
+                    ),
+                    "npm {npm} {command}, {label}: {decision:?}"
+                );
+            }
+        }
+    }
+    let root = root_with(json!({"bin": {"self": "cli.js"}, "devDependencies": {"self": "file:."}}));
+    let project = Project::new(&root, leaf());
+    for (argv, expected) in [
+        (&["install"][..], &[LINK][..]),
+        (&["install", "--omit=dev", "--ignore-scripts"], &[]),
+    ] {
+        let decision = project.evaluate("11.21.3", argv);
+        let Eligibility::Eligible(plan) = decision else {
+            panic!("{argv:?}: {decision:?}");
+        };
+        let planned: Vec<&str> = plan.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert_eq!(planned, expected, "{argv:?}");
+    }
+}

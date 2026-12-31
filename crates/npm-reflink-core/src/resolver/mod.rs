@@ -68,6 +68,7 @@ pub(crate) trait RegistryRules {
 }
 
 pub(crate) struct Project<'a> {
+    pub(crate) ci: bool,
     pub(crate) name: &'a str,
     pub(crate) path: &'a Path,
     pub(crate) root_entry: Map<String, Value>,
@@ -131,9 +132,7 @@ pub(crate) fn resolve_lockfile(
         what: why.0,
     })?;
     let mut tree = Tree::new(dependencies);
-    if let Some(text) = project.lockfile {
-        saved::load(&mut tree, text, &project, rules)?;
-    }
+    let header = saved::load(&mut tree, &project, rules)?;
     let installed = tree
         .installed()
         .filter_map(|id| Some(tree.node(id).package.as_ref()?.name.to_string()));
@@ -171,7 +170,7 @@ pub(crate) fn resolve_lockfile(
             what: "no dependents left, so npm refuses its tarball",
         });
     }
-    saved::write(&tree, project, explanations.of_overridden_peers)
+    saved::write(&tree, project, header, explanations.of_overridden_peers)
 }
 
 fn build(

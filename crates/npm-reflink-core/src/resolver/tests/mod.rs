@@ -140,6 +140,7 @@ impl NpmCache {
         resolve_lockfile(
             Project {
                 name: "project",
+                ci: false,
                 path: Path::new("/project"),
                 root_entry: root.as_object().unwrap().clone(),
                 root_names: serde_json::from_str(&root.to_string()).unwrap(),

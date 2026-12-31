@@ -29,7 +29,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) gyp: BTreeSet<String>,
     pub(crate) undepended: BTreeSet<String>,
     pub(crate) root_name: Option<String>,
-    pub(crate) locked_root: crate::hidden_lockfile::RootHeader,
+    pub(crate) agreed_root: Option<crate::hidden_lockfile::RootHeader>,
     pub(crate) unsaved_root: Option<Arc<crate::hidden_lockfile::RootHeader>>,
     pub(crate) bundle_walk: Option<FlagWalk>,
     pub(crate) bundle_order: Vec<String>,

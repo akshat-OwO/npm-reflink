@@ -343,7 +343,8 @@ fn names_the_saved_root(
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
 ) -> bool {
-    let locked = &plan.recomputed.locked_root;
-    let locked = (locked.name.as_deref(), locked.version.as_deref());
-    saved_root(locked, plan, manifests) == (hidden.name.as_deref(), hidden.version.as_deref())
+    plan.recomputed.agreed_root.as_ref().is_none_or(|locked| {
+        let locked = (locked.name.as_deref(), locked.version.as_deref());
+        saved_root(locked, plan, manifests) == (hidden.name.as_deref(), hidden.version.as_deref())
+    })
 }
