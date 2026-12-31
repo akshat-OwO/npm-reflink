@@ -39,18 +39,18 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         loc_str: &str,
         folder_name: &str,
         entry: &LockfilePackage<'_>,
-        fetch_on_miss: Option<(&str, bool)>,
+        fetch_on_miss: Option<(TarballSource, bool)>,
         reason: IneligibleReason,
     ) -> Result<(), IneligibleReason> {
         match (fetch_on_miss, self.lookup.fetches_miss()) {
-            (Some((url, allow_remote_all)), true) => {
+            (Some((source, allow_remote_all)), true) => {
                 self.integrity_fetches.insert(
                     loc_str.to_owned(),
                     IntegrityFetch {
                         name: folder_name.to_owned(),
                         package_name: entry.name.as_deref().unwrap_or(folder_name).to_owned(),
                         version: entry.version.as_deref().map(str::to_owned),
-                        resolved: url.to_owned(),
+                        source,
                         integrity: entry
                             .integrity
                             .as_deref()
@@ -134,15 +134,25 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 }
             },
         };
-        let fetch_on_miss = match (resolved, registry_fetch) {
+        let fetch_on_miss = || match (resolved, &registry_fetch) {
+            _ if blocked => None,
             (Ok(Some(url)), Some(fetch))
-                if !blocked
-                    && !fetch.is_remote_tarball
-                    && fetch.spec_is_resolved
+                if !fetch.is_remote_tarball
                     && configured_registry(pkg_name, effective)
                         == configured_registry(&folder_name, effective) =>
             {
-                Some((url, fetch.allow_remote_all))
+                let source = TarballSource::Resolved {
+                    resolved: url.to_owned(),
+                    rewritten: fetch.spec.rewritten()?,
+                };
+                Some((source, fetch.allow_remote_all))
+            }
+            (Ok(None), _) => {
+                let source = TarballSource::Packument {
+                    url: packument_url(pkg_name, effective).ok()?,
+                    version: entry.version.as_deref()?.to_owned(),
+                };
+                Some((source, false))
             }
             _ => None,
         };
@@ -165,7 +175,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                                     loc_str,
                                     &folder_name,
                                     entry,
-                                    fetch_on_miss,
+                                    fetch_on_miss(),
                                     IneligibleReason::UnsupportedIntegrity {
                                         path: loc_str.to_owned(),
                                         integrity: raw_integrity.to_owned(),
@@ -205,7 +215,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                             loc_str,
                             &folder_name,
                             entry,
-                            fetch_on_miss,
+                            fetch_on_miss(),
                             IneligibleReason::MissingIntegrity {
                                 path: loc_str.to_owned(),
                                 detail,
@@ -238,8 +248,8 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             Vec::new()
         };
 
-        if let Some(fetch) = registry_fetch
-            && fetch.spec_is_resolved
+        if let Some(fetch) = &registry_fetch
+            && let Some(rewritten) = fetch.spec.rewritten()
             && derived.is_none()
             && resolved.is_some()
             && (fetch.is_remote_tarball
@@ -249,6 +259,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             self.prefetch.insert(
                 loc_str.to_owned(),
                 PrefetchSpec {
+                    rewritten,
                     allow_remote_all: fetch.allow_remote_all,
                     is_root: fetch.is_root,
                     is_remote_tarball: fetch.is_remote_tarball,
@@ -261,6 +272,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             self.registry_manifests.insert(
                 loc_str.to_owned(),
                 RegistryManifest {
+                    package_name: pkg_name.to_owned(),
                     packument_url: packument_url(pkg_name, effective),
                     version: version.to_owned(),
                 },

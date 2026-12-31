@@ -260,6 +260,7 @@ pub(crate) fn fresh_bin_phases(
                 &deps
             };
             owners.contains(bin.node_path.as_str())
+                || (slots.links > 0 && bin.leads_to_the_project())
         })
         .cloned()
         .collect();

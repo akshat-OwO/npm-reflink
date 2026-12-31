@@ -102,6 +102,7 @@ fn versions() -> Vec<Version> {
             json!({ "dependencies": { "peer-x": "^1.0.0", "wants-peer-x-2": "^1.0.0" } }),
         ),
         version("dev-tool", "1.0.0", json!({})),
+        version("big-packument", "1.0.0", json!({})),
         version(
             "extra",
             "1.0.0",
@@ -193,6 +194,9 @@ impl Fixture {
                     .or_insert_with(|| json!({ "name": v.name, "dist-tags": {}, "versions": {} }));
                 packument["versions"][v.version] = manifest;
                 packument["dist-tags"]["latest"] = json!(v.version);
+                if v.name == "big-packument" {
+                    packument["readme"] = json!("x".repeat(3 * 512 * 1024));
+                }
             }
             for (name, packument) in packuments {
                 routes.insert(

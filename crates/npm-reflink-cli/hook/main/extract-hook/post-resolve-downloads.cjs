@@ -1,22 +1,25 @@
 function postResolveRequestKey(req) {
-  return (!req.cacheOnly && pickSha512(req.integrity)) || `${req.integrity}\0${req.resolved}`;
+  const sha512 = !req.cacheOnly && pickSha512(req.integrity);
+  return sha512 || `${req.integrity}\0${req.spec || req.resolved}`;
 }
 
 function postResolveDownloads(x, arb, pending, fresh) {
   const { resolveInflight, resolvePrefetched, ensureClient, spawn, bin, pacote } = x;
   const opts = { ...arb.options, retry: { ...arb.options.retry, retries: 0 } };
+  const packuments = { pacote, getFetcher: x.getFetcher, opts };
   const cached = new Set();
   const caching = new Set();
   let leftToNpm = false;
 
   const download = async (req, onDownloaded) => {
-    const spec = `${req.name}@${req.resolved}`;
+    const spec = req.spec || `${req.name}@${req.resolved}`;
     const requestOpts = {
       ...opts,
       resolved: req.resolved,
       ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
       ...(req.isRoot ? { _isRoot: true } : {}),
     };
+    await askOncePerPackument(packuments, req);
     if (req.cacheOnly) {
       await fetchIntoCache(pacote, spec, { ...requestOpts, integrity: req.integrity || null });
       return;
@@ -83,7 +86,13 @@ function postResolveDownloads(x, arb, pending, fresh) {
     if (jobs.length > 0) {
       debugLog(`post-resolve fast-path: downloading ${jobs.length} missing packages`);
     }
-    settleBounded(jobs, prefetchLimit(opts), ({ req }) => requestOrigin(req.resolved), run);
+    expectPackuments(
+      packuments,
+      ensureClient(opts),
+      jobs.map(({ req }) => req),
+    );
+    const origin = ({ req }) => requestOrigin(req.resolved || req.packument);
+    settleBounded(jobs, prefetchLimit(opts), origin, run);
     return null;
   };
 

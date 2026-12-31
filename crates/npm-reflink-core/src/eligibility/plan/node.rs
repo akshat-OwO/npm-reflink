@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryManifest {
+    pub package_name: String,
     pub packument_url: Result<String, &'static str>,
     pub version: String,
 }
@@ -11,15 +12,28 @@ pub struct IntegrityFetch {
     pub name: String,
     pub package_name: String,
     pub version: Option<String>,
-    pub resolved: String,
+    pub source: TarballSource,
     pub integrity: Option<String>,
     pub allow_remote_all: bool,
     pub has_install_script: bool,
     pub reason: IneligibleReason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TarballSource {
+    Resolved {
+        resolved: String,
+        rewritten: Option<String>,
+    },
+    Packument {
+        url: String,
+        version: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrefetchSpec {
+    pub rewritten: Option<String>,
     pub allow_remote_all: bool,
     pub is_root: bool,
     pub is_remote_tarball: bool,

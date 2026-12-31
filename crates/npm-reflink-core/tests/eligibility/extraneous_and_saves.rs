@@ -6,7 +6,7 @@ const EXTRANEOUS_LOCS: [&str; 2] = [
 ];
 const ORPHAN_LOC: &str = "packages/a/node_modules/@t/dom/node_modules/ansi-styles";
 
-fn write_extraneous_project(dir: &Path, extra_npmrc: &str) -> String {
+fn write_extraneous_project(dir: &Path, extra_npmrc: &str) {
     write_json(
         &dir.join("package.json"),
         &j(
@@ -33,8 +33,7 @@ fn write_extraneous_project(dir: &Path, extra_npmrc: &str) -> String {
         "requires": true, "version": "1.0.0"
     });
     let text = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
-    fs::write(dir.join("package-lock.json"), &text).unwrap();
-    text
+    fs::write(dir.join("package-lock.json"), text).unwrap();
 }
 
 fn assert_orphan_left_out(decision: &Eligibility) {
@@ -78,12 +77,18 @@ fn npm_ci_installs_extraneous_entries_before_npm_11_11_1_and_prunes_them_since()
 #[test]
 fn npm_install_prunes_extraneous_entries_and_saves_the_lockfile_without_them() {
     let dir = TempDir::new().unwrap();
-    let text = write_extraneous_project(dir.path(), "");
-    let mut expected: Value = serde_json::from_str(&text).unwrap();
-    for loc in EXTRANEOUS_LOCS {
-        expected["packages"].as_object_mut().unwrap().remove(loc);
-    }
-    let expected = format!("{}\n", serde_json::to_string_pretty(&expected).unwrap());
+    write_extraneous_project(dir.path(), "");
+    let sri = format!("sha512-{}==", "A".repeat(86));
+    let in_npms_key_order = concat!(
+        r#"{"name":"root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"#,
+        r#""":{"name":"root","version":"1.0.0","workspaces":["packages/a"],"dependencies":{"is-number":"7.0.0"}},"#,
+        r#""node_modules/a":{"resolved":"packages/a","link":true},"#,
+        r#""node_modules/is-number":{"version":"7.0.0","resolved":"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz","integrity":"SRI"},"#,
+        r#""node_modules/kind-of":{"version":"6.0.3","resolved":"https://registry.npmjs.org/kind-of/-/kind-of-6.0.3.tgz","integrity":"SRI"},"#,
+        r#""packages/a":{"version":"1.0.0","dependencies":{"kind-of":"6.0.3"}},"#,
+        r#""packages/a/node_modules/@t/dom/node_modules/ansi-styles":{"version":"5.2.0","resolved":"https://registry.npmjs.org/ansi-styles/-/ansi-styles-5.2.0.tgz","integrity":"SRI","extraneous":true}}}"#,
+    )
+    .replace("SRI", &sri);
     for ver in ["10.9.11", "12.2.3"] {
         let dec = eval_with_npm(dir.path(), ver, &["install"]);
         assert_orphan_left_out(&dec);
@@ -96,9 +101,10 @@ fn npm_install_prunes_extraneous_entries_and_saves_the_lockfile_without_them() {
             unreachable!()
         };
         let save = plan.lockfile_save.unwrap();
+        let saved: String = save.contents.split_whitespace().collect();
         assert_eq!(
-            (save.file.as_str(), save.contents.as_str()),
-            ("package-lock.json", expected.as_str())
+            (save.file.as_str(), saved.as_str()),
+            ("package-lock.json", in_npms_key_order.as_str())
         );
         assert!(
             matches!(eval_with_npm(dir.path(), ver, &["install", "--no-save"]), Eligibility::Eligible(p) if p.lockfile_save.is_none())

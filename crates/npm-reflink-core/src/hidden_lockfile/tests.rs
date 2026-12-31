@@ -170,23 +170,27 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
     fs::create_dir(dir.join("npm")).unwrap();
     let npm = json!({"name": "npm", "version": "11.21.3"});
     fs::write(dir.join("npm/package.json"), npm.to_string()).unwrap();
-    let evaluated = evaluate_dir_with_integrity_dirs(
-        dir,
-        None,
-        &["install".to_owned()],
-        Platform::new("linux", "x64", None::<String>),
-        &BTreeMap::new(),
-        None,
-        Some(&NpmRuntime {
-            node_exec_path: dir.join("node"),
-            npm_dir: dir.join("npm"),
-            node_version: Some("v22.0.0".to_owned()),
-        }),
-        &IntegrityDirs::default(),
-    );
-    let Eligibility::Eligible(plan) = evaluated.decision else {
-        panic!("expected eligible: {:?}", evaluated.decision);
+    let plan_with = |argv: &[&str]| {
+        let evaluated = evaluate_dir_with_integrity_dirs(
+            dir,
+            None,
+            &argv.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>(),
+            Platform::new("linux", "x64", None::<String>),
+            &BTreeMap::new(),
+            None,
+            Some(&NpmRuntime {
+                node_exec_path: dir.join("node"),
+                npm_dir: dir.join("npm"),
+                node_version: Some("v22.0.0".to_owned()),
+            }),
+            &IntegrityDirs::default(),
+        );
+        let Eligibility::Eligible(plan) = evaluated.decision else {
+            panic!("expected eligible: {:?}", evaluated.decision);
+        };
+        plan
     };
+    let plan = plan_with(&["install"]);
     let manifests = ProjectManifests::load_from_dir(dir).unwrap();
     let hidden = format_hidden_lockfile(&lock_raw, &plan, &manifests).unwrap();
     let entries_with = |hidden: &str| {
@@ -196,11 +200,31 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
 
     assert_eq!(entries_with(&hidden), HiddenEntries::Current);
     let mut stale: serde_json::Value = serde_json::from_str(&hidden).unwrap();
-    stale["packages"]["local"]
-        .as_object_mut()
-        .unwrap()
-        .remove("dev");
+    stale["packages"]["local"] = json!({"version": "1.0.0"});
     assert_eq!(entries_with(&stale.to_string()), HiddenEntries::Stale);
+    for (field, old) in [("name", json!("old")), ("version", json!("0.9.0"))] {
+        for old in [old, json!(null)] {
+            let mut stale: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+            stale[field] = old;
+            assert_eq!(entries_with(&stale.to_string()), HiddenEntries::Stale);
+        }
+    }
+    for disagreeing in [json!("0.9.0"), json!(""), json!(null)] {
+        let mut lock: serde_json::Value = serde_json::from_str(&lock_raw).unwrap();
+        lock["version"] = disagreeing.clone();
+        let lock = serde_json::to_string_pretty(&lock).unwrap() + "\n";
+        fs::write(dir.join("package-lock.json"), &lock).unwrap();
+        for argv in [&["install"][..], &["install", "--no-save"]] {
+            let plan = plan_with(argv);
+            for kept in [&json!("1.0.0"), &disagreeing] {
+                let mut old: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+                old["version"] = kept.clone();
+                fs::write(nm.join(HIDDEN_LOCKFILE_NAME), old.to_string()).unwrap();
+                let entries = noop_tree_state(dir, &plan, &manifests).unwrap().entries;
+                assert_eq!(entries, HiddenEntries::Current, "{argv:?} {lock} {old}");
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

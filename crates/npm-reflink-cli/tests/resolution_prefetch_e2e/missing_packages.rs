@@ -129,6 +129,73 @@ fn npm_ci_waits_for_the_downloads_of_a_tree_npm_resolves() {
     assert_project_parity(&vanilla, &hooked, &[], "npm ci");
 }
 
+#[cfg(test)]
+fn without_resolved_and_integrity(lock: &str, names: &[&str]) -> String {
+    let mut parsed: Value = serde_json::from_str(lock).unwrap();
+    for name in names {
+        let location = format!("node_modules/{name}");
+        let entry = parsed["packages"][location.as_str()]
+            .as_object_mut()
+            .unwrap();
+        assert!(entry.remove("resolved").is_some(), "{name}");
+        assert!(entry.remove("integrity").is_some(), "{name}");
+    }
+    format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap())
+}
+
+#[test]
+fn entries_with_only_a_version_are_requested_as_npm_requests_them() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let conflicted = json!({ "conflicted": "1.0.0", "big-packument": "1.0.0" });
+    let source = fx.project_with("source", "dependencies", &conflicted);
+    fx.vanilla(&source, &INSTALL);
+    let only_versions = without_resolved_and_integrity(
+        &lockfile(&source),
+        &["shared", "aliased", "dev-tool", "big-packument"],
+    );
+    let mut outdated = conflicted.clone();
+    outdated["extra"] = json!("1.0.0");
+    for (label, args, dependencies) in [("ci", &CI, &conflicted), ("install", &INSTALL, &outdated)]
+    {
+        let project = |side: &str| {
+            let dir = fx.project_with(&format!("{side}-{label}"), "dependencies", dependencies);
+            fs::write(dir.join("package-lock.json"), &only_versions).unwrap();
+            dir
+        };
+        let (vanilla, hooked) = (project("vanilla"), project("hooked"));
+        fx.take_requests();
+        let cold = fx.cache(&format!("cold-{label}"));
+        let npm = isolated_npm_cmd(&vanilla, fx.scratch.path(), &cold)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&npm, label);
+        let mut expected = fx.take_requests();
+
+        let out = fx
+            .hooked_cmd(&hooked, &fx.cache(&format!("hooked-{label}")), args)
+            .env(
+                "NPM_REFLINK_DIR",
+                fx.scratch.path().join(format!("store-{label}")),
+            )
+            .output()
+            .unwrap();
+        assert_ok(&out, label);
+        let err = stderr_str(&out);
+        assert!(err.contains(DONE), "{label}: {err}");
+        assert_eq!(extract_counts(&err), (0, 0, 0), "{label}: {err}");
+        let mut actual = fx.take_requests();
+        expected.sort();
+        expected.dedup();
+        actual.sort();
+        assert_eq!(actual, expected, "{label}: {err}");
+        assert_project_parity(&vanilla, &hooked, &[], label);
+    }
+}
+
 #[test]
 fn a_missing_package_that_fails_to_download_is_left_to_npm() {
     if !assert_npm_available() {

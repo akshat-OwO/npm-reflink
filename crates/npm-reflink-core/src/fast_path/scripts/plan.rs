@@ -13,9 +13,9 @@ use crate::{
         result::FastPathError,
         scripts::{
             LifecycleEvent, NodeScriptInfo, ResolvedPlanScripts, ScriptPlanOutcome,
-            UnreviewedScript, decide_linked_workspace, decide_workspace_script,
-            linked_events_for_install, make_unreviewed_entry, npm_runs_ignored_prepare,
-            read_pkg_install_scripts,
+            UnreviewedScript, decide_linked_workspace,
+            links::{decide_link_script, linked_events_for_install},
+            make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
             rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
             script_package_for_node, workspace_events_for_install,
         },
@@ -207,7 +207,7 @@ pub(crate) fn resolve_plan_scripts(
                     continue;
                 }
                 let script_pkg = script_package_for_node(node, true);
-                match decide_workspace_script(policy, npm_major, &script_pkg) {
+                match decide_link_script(policy, npm_major, &script_pkg, link_target) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         link_runs.push(NodeScriptInfo {

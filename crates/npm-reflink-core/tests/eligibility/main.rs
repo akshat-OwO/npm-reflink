@@ -42,6 +42,8 @@ mod in_place;
 #[cfg(test)]
 mod links_and_remote_tarballs;
 #[cfg(test)]
+mod links_to_the_root;
+#[cfg(test)]
 mod manifests_and_overrides;
 #[cfg(test)]
 mod omitted_packages;
@@ -57,3 +59,5 @@ mod recomputed_fields;
 mod scale;
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod unneeded_entries;

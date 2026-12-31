@@ -26,7 +26,7 @@ use crate::{
     fast_path::{
         in_place::mount::same_mount,
         materializer::{DeferredTrash, PackageMaterializer},
-        scripts::folder_has_prepare,
+        scripts::links::folder_has_prepare,
     },
     fault,
     maintenance::STALE_STAGING_AGE,

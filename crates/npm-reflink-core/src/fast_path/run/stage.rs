@@ -7,9 +7,9 @@ use std::{
 
 use super::RunCtx;
 use crate::{
-    bin_links::{mark_manifest_bins_executable, materialize_bin_links},
+    bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
-    eligibility::PlannedNodeKind,
+    eligibility::{PlannedNodeKind, TarballSource},
     fast_path::{
         NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
         bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
@@ -174,12 +174,16 @@ pub(super) fn resolve_scripts(
 
 pub(super) fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
     let unknown_integrity_runs = ctx.plan.integrity_fetches.iter().any(|(path, fetch)| {
+        let resolved = match &fetch.source {
+            TarballSource::Resolved { resolved, .. } => Some(resolved.as_str()),
+            TarballSource::Packument { .. } => None,
+        };
         fetch.has_install_script
             && ctx.policy.decide(&ScriptPackage {
                 path,
                 name: &fetch.name,
                 version: fetch.version.as_deref(),
-                resolved: Some(&fetch.resolved),
+                resolved,
                 is_workspace: false,
                 in_bundle: false,
                 has_install_script: true,
@@ -426,9 +430,11 @@ pub(super) fn stage_and_materialize<'r>(
         .keys()
         .map(String::as_str)
         .collect();
-    materialize_bin_links(
+    let mut staged_bins = plan_bin_links(plan)?;
+    staged_bins.retain(|bin| !resolved_scripts.links_after_scripts(bin));
+    stage_bin_links(
         &opts.cwd,
-        plan,
+        staged_bins,
         &staged_nm_roots,
         &workspaces,
         materializer.umask(),

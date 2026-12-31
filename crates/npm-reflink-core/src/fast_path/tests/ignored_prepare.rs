@@ -113,7 +113,7 @@ impl PackageMaterializer for RecordingMaterializer {
     }
 }
 
-fn linked_fixture(
+pub(super) fn linked_fixture(
     tmp: &TempDir,
     rel_target: &str,
     pkg_name: &str,
@@ -274,7 +274,7 @@ fn ws_fixture(
     linked_fixture(tmp, "packages/ws", "ws", ws_scripts, true, include_dep)
 }
 
-fn opts_for(cwd: &Path, npm_major: u32) -> FastPathOptions {
+pub(super) fn opts_for(cwd: &Path, npm_major: u32) -> FastPathOptions {
     FastPathOptions {
         cwd: cwd.to_path_buf(),
         npm_major: Some(npm_major),

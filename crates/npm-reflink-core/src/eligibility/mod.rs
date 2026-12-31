@@ -58,7 +58,7 @@ pub(crate) use lockfile_graph::{
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{
-    is_inside_node_modules, node_modules_depth, normalize_relpath, rfind_nm_sep,
+    is_inside_node_modules, is_project_root, node_modules_depth, normalize_relpath, rfind_nm_sep,
 };
 use lockfile_save::*;
 use manifest_sync::*;
@@ -67,7 +67,7 @@ use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
     DerivedIntegrity, Eligibility, IntegrityFetch, LeftOutPackage, LockfileSave, Plan, PlannedNode,
-    PlannedNodeKind, PrefetchSpec, RegistryManifest,
+    PlannedNodeKind, PrefetchSpec, RegistryManifest, TarballSource,
 };
 pub(crate) use plan::{
     EntryTexts, LockfileSaveReason, ResolvedHere, WorkspaceLinkBins, normalizes_bin_on_materialize,

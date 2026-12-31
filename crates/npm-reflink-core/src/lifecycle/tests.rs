@@ -377,6 +377,38 @@ fn project_manifests_are_normalized_as_npm_does() {
 }
 
 #[test]
+fn a_link_to_the_project_runs_its_scripts_with_the_normalized_manifest() {
+    let mut project = Project::new();
+    let command = "echo $npm_package_bin_p >> log";
+    let manifest = json!({
+        "name": "@s/p", "version": "1.0.0", "bin": "./cli.js", "scripts": { "install": command },
+    });
+    project.package("", manifest);
+    let script = json!({ "location": "node_modules/@s/p", "cwdRel": "", "event": "install" });
+    project.scripts.push(script);
+    run(&project.job(json!({})), &RecordingHost::default()).unwrap();
+    assert_eq!(project.log(), ["cli.js"]);
+}
+
+#[test]
+fn a_link_to_the_project_runs_the_scripts_from_before_the_first_one_changed_them() {
+    let mut project = Project::new();
+    let changed = json!({ "name": "p", "scripts": { "install": "echo changed >> log" } });
+    project.package("changed", changed);
+    let manifest = json!({ "name": "p", "scripts": {
+        "prepare": "cp changed/package.json package.json", "install": "echo original >> log",
+    }});
+    project.package("", manifest);
+    for event in ["prepare", "install"] {
+        let script = json!({ "location": "node_modules/p", "cwdRel": "", "event": event });
+        project.scripts.push(script);
+    }
+    let job = project.job(json!({ "rootEvents": ["install"] }));
+    run(&job, &RecordingHost::default()).unwrap();
+    assert_eq!(project.log(), ["original", "changed"]);
+}
+
+#[test]
 fn the_search_path_starts_at_the_package_and_keeps_every_spelling() {
     let base = BaseEnvironment::from_variables(pairs(&[
         ("Path", "/one:/two:/one"),

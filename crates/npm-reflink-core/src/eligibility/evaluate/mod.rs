@@ -1,5 +1,5 @@
 use super::*;
-use crate::ideal_tree::FlagGraph;
+use crate::ideal_tree::{DepFlags, FlagGraph, LazyFlagGraph};
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -83,10 +83,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
     };
 
-    let packages = lockfile
-        .packages
-        .as_ref()
-        .ok_or(IneligibleReason::MissingPackagesMap)?;
+    let packages = packages_of(lockfile)?;
+    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
+    let unflagged_lockfile = (!resolved_by_npm)
+        .then(|| without_root_flags(lockfile, packages, root_lock))
+        .flatten();
+    let lockfile = unflagged_lockfile.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
     for (loc, entry) in packages {
@@ -98,7 +101,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         if entry.link {
             match entry.resolved.as_deref() {
                 Some(target) => {
-                    if let Err(reason) = validate_contained_relpath(target, loc.as_ref()) {
+                    if let Err(reason) = validate_link_target(target, loc.as_ref()) {
                         sink.report(reason)?;
                     }
                 }
@@ -175,23 +178,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         config,
         &effective,
         lockfile,
-        packages,
         &workspace_paths,
         &recalculation,
+        resolved_by_npm,
     )?;
-    let (lockfile, packages, root_lock) = match pruned_lockfile.as_ref() {
-        None => (lockfile, packages, root_lock),
-        Some(pruned) => {
-            let pruned_packages = pruned
-                .packages
-                .as_ref()
-                .ok_or(IneligibleReason::MissingPackagesMap)?;
-            let pruned_root = pruned_packages
-                .get("")
-                .ok_or(IneligibleReason::MissingRootEntry)?;
-            (pruned, pruned_packages, pruned_root)
-        }
-    };
+    let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
 
     if effective.legacy_peer_deps {
         verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
@@ -219,16 +211,14 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         })
     };
     let FlaggedView {
-        lockfile: flagged_lockfile,
-        optional_peers,
-        recomputed_flags,
+        unneeded,
+        mut recomputed_flags,
         calculated,
     } = lockfile_view(
         sink,
         cmd,
         config,
         &effective,
-        lockfile,
         packages,
         &workspace_paths,
         &graph,
@@ -240,25 +230,44 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         resolved_by_npm,
         known,
     )?;
+    let kept_lockfile =
+        (!unneeded.is_empty()).then(|| without_entries(lockfile, packages, &unneeded));
+    let lockfile = kept_lockfile.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
     let recorded_packages = packages;
-    let (lockfile, packages, root_lock) = match flagged_lockfile.as_ref() {
-        None => (lockfile, packages, root_lock),
-        Some(flagged) => {
-            let flagged_packages = flagged
-                .packages
-                .as_ref()
-                .ok_or(IneligibleReason::MissingPackagesMap)?;
-            let flagged_root = flagged_packages
-                .get("")
-                .ok_or(IneligibleReason::MissingRootEntry)?;
-            (flagged, flagged_packages, flagged_root)
-        }
-    };
+    let flagged_lockfile = (!recomputed_flags.is_empty())
+        .then(|| with_dep_flags(lockfile, packages, &recomputed_flags));
+    let lockfile = flagged_lockfile.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
+    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
-    let kept_graph = (!optional_peers.is_empty())
-        .then(|| build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps));
+    let kept_graph = (!unneeded.is_empty()).then(|| {
+        build_lockfile_graph(
+            recorded_packages,
+            &workspace_paths,
+            effective.legacy_peer_deps,
+        )
+    });
+    let built_kept_flag_graph = std::cell::OnceCell::new();
+    let kept_flag_graph = || {
+        built_kept_flag_graph.get_or_init(|| {
+            FlagGraph::new(
+                recorded_packages,
+                kept_graph
+                    .as_ref()
+                    .map_or(&[][..], |graph| &graph.raw_edges),
+                &workspace_paths,
+                &names_in_order,
+            )
+        })
+    };
+    let kept_or_whole_flag_graph: &LazyFlagGraph<'_, '_> = if unneeded.is_empty() {
+        &flag_graph
+    } else {
+        &kept_flag_graph
+    };
     let graph = kept_graph.as_ref().unwrap_or(&graph);
-    pruned_set.extend(&optional_peers);
+    pruned_set.extend(&unneeded);
 
     let opt_os = effective.os.as_deref().unwrap_or(&platform.os);
     let opt_cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
@@ -269,7 +278,24 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     };
 
     let optional_sets = OptionalSets::new(graph, &workspace_paths, config);
-    let omission = Omission::new(packages, &workspace_paths, &effective.omit, config);
+    let omitted_root_links = sink.check(
+        omitted_root_links(
+            &effective,
+            &recalculation,
+            &manifests.root,
+            cwd,
+            packages,
+            kept_or_whole_flag_graph,
+        ),
+        BTreeSet::new,
+    )?;
+    let omission = Omission::new(
+        packages,
+        &workspace_paths,
+        &effective.omit,
+        &omitted_root_links,
+        config,
+    );
     let make_skip_inputs = |omission| SkipInputs {
         packages,
         workspace_paths: &workspace_paths,
@@ -325,10 +351,21 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         && (!skipped_bundles.is_empty() || built.has_bundlers);
     let bundled = loads_bundles.then_some((&built.nodes[..], skipped_bundles, resolved_by_npm));
     let forgets = forgets_in_tree(cmd, config, &skip_inputs, &inert, &built.omitted, bundled);
-    let loaded = LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgets)
-        .with_order(known, &lockfile.package_order, key_orders);
+    let loaded = LoadedBundles::new(
+        kept_or_whole_flag_graph,
+        bundled,
+        calculated,
+        &recalculation,
+        forgets,
+    )
+    .with_order(known, &lockfile.package_order, key_orders);
+    if unflagged_lockfile.is_some() {
+        recomputed_flags
+            .entry(String::new())
+            .or_insert(DepFlags::NONE);
+    }
     let mut recomputed = RecomputedFields::new(recorded_packages, recomputed_flags, loaded, config)
-        .without(&optional_peers);
+        .without(&unneeded);
     let post_omission = (resolved_by_npm && effective.install_strategy != InstallStrategy::Linked)
         .then(|| {
             omission.after_bundles(

@@ -1,3 +1,70 @@
+const heldPackuments = new Map();
+const packumentRequests = new Map();
+const wantedVersions = new Map();
+
+function onlyVersions(packument, wanted) {
+  const listed = packument && packument.versions;
+  if (!listed || ![...wanted].every((version) => Object.hasOwn(listed, version))) {
+    return packument;
+  }
+  const versions = Object.fromEntries([...wanted].map((version) => [version, listed[version]]));
+  return { ...packument, versions };
+}
+
+function serveHeldPackuments(RegistryFetcher) {
+  const ask = RegistryFetcher.prototype.packument;
+  if (ask.npmReflinkHeld) {
+    return;
+  }
+  const packument = function npmReflinkHeldPackument() {
+    const held = heldPackuments.get(this.packumentUrl);
+    const { type, fetchSpec } = this.spec;
+    return held && type === 'version' && held.wanted.has(fetchSpec)
+      ? Promise.resolve(held.packument)
+      : ask.apply(this, arguments);
+  };
+  packument.npmReflinkHeld = true;
+  RegistryFetcher.prototype.packument = packument;
+}
+
+function ingestPackumentsWith(worker) {
+  if (packumentIndexState && !packumentIndexState.ingestRawPackument) {
+    packumentIndexState.ingestRawPackument = (src, encoding, cachePath) =>
+      worker.request({ op: 'ingest-packument', src, encoding, cachePath, deleteSrc: true });
+  }
+}
+
+function expectPackuments(ctx, worker, requests) {
+  const byVersion = requests.filter((req) => req.packument);
+  if (byVersion.length === 0) {
+    return;
+  }
+  ingestPackumentsWith(worker);
+  serveHeldPackuments(ctx.pacote.RegistryFetcher);
+  for (const req of byVersion) {
+    const wanted = wantedVersions.get(req.packument) || new Set();
+    wantedVersions.set(req.packument, wanted.add(req.spec.slice(req.name.length + 1)));
+  }
+}
+
+async function holdPackument(ctx, req) {
+  const retry = { ...ctx.opts.retry, retries: 0 };
+  const fetcher = ctx.getFetcher(req.spec, { ...ctx.opts, retry });
+  const wanted = new Set(wantedVersions.get(req.packument));
+  const packument = onlyVersions(await fetcher.packument(), wanted);
+  heldPackuments.set(fetcher.packumentUrl, { packument, wanted });
+}
+
+async function askOncePerPackument(ctx, req) {
+  if (!req.packument) {
+    return;
+  }
+  if (!packumentRequests.has(req.packument)) {
+    packumentRequests.set(req.packument, holdPackument(ctx, req));
+  }
+  await packumentRequests.get(req.packument);
+}
+
 function attachPrefetch(h) {
   const { spawn, fs, path, bin, probedSources, ui, listenForInterrupt } = h;
   const prefetchWorker = (ctx) =>
@@ -10,9 +77,11 @@ function attachPrefetch(h) {
     });
 
   const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
+    const spec = req.spec || `${req.name}@${req.resolved}`;
     if (req.cacheOnly) {
       try {
-        await fetchIntoCache(ctx.pacote, `${req.name}@${req.resolved}`, {
+        await askOncePerPackument(ctx, req);
+        await fetchIntoCache(ctx.pacote, spec, {
           ...ctx.opts,
           resolved: req.resolved,
           integrity: req.integrity || null,
@@ -31,12 +100,13 @@ function attachPrefetch(h) {
       return false;
     }
     try {
+      await askOncePerPackument(ctx, req);
       const how = await downloadIntoStore({
         spawn,
         bin,
         pacote: ctx.pacote,
         worker,
-        spec: `${req.name}@${req.resolved}`,
+        spec,
         opts: {
           ...ctx.opts,
           resolved: req.resolved,
@@ -99,6 +169,7 @@ function attachPrefetch(h) {
     if (ctx.opts.progress === false && ui) {
       ui.close();
     }
+    expectPackuments(ctx, worker, requests);
     const progress = prefetchProgress(requests.length, prepares.length);
     let streamed = 0;
     const prepareOne = async (req) => {
@@ -153,7 +224,7 @@ function attachPrefetch(h) {
         settleBounded(
           requests,
           prefetchLimit(ctx.opts),
-          (req) => requestOrigin(req.resolved),
+          (req) => requestOrigin(req.resolved || req.packument),
           async (req, release) => {
             const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
             streamed += wasStreamed ? 1 : 0;

@@ -208,7 +208,7 @@ pub(super) const BUNDLER: &str = "bundler";
 
 const BUNDLED: &str = "bundled";
 
-const MAY_WATCH: &str = "may-watch";
+pub(super) const MAY_WATCH: &str = "may-watch";
 
 const WATCHER_FOREIGN: &str = "watcher-foreign-os";
 

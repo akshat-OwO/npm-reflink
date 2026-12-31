@@ -52,7 +52,7 @@ function attachPrefetchFastPath(h) {
           return { fallback: 'status=prefetch without packages' };
         }
         for (const req of requests) {
-          const key = `${req.location}\0${req.resolved}`;
+          const key = `${req.location}\0${req.spec || req.resolved}`;
           if (asked.has(key)) {
             return { fallback: `prefetch: ${req.location} is still missing after fetching it` };
           }
@@ -63,12 +63,13 @@ function attachPrefetchFastPath(h) {
         if (ctx.opts.progress === false && ui) {
           ui.close();
         }
+        expectPackuments(ctx, worker, requests);
         const progress = prefetchProgress(requests.length);
         const stopListening = listenForInterrupt(answer);
         const outcomes = await settleBounded(
           requests,
           prefetchLimit(ctx.opts),
-          (req) => requestOrigin(req.resolved),
+          (req) => requestOrigin(req.resolved || req.packument),
           async (req, release) => {
             const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
             streamed += wasStreamed ? 1 : 0;

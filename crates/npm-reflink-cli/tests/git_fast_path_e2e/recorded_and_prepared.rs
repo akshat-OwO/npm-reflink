@@ -402,3 +402,50 @@ fn git_dependency_preparation_follows_npm() {
     assert_eq!(built(&ignored), built(&ignored_vanilla));
     assert_project_matches(&ignored_vanilla, &ignored);
 }
+
+#[test]
+fn git_projects_fetch_registry_entries_without_a_sha512() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    let locked = vanilla_lockfile(&f, "locked");
+    let lock = fs::read_to_string(locked.join("package-lock.json")).unwrap();
+    let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
+    for (case, resolved, sha1, prepared) in [("sha1", true, true, 2), ("neither", false, false, 0)]
+    {
+        let mut lock = lock.clone();
+        let entry = lock["packages"]["node_modules/reg-dep"]
+            .as_object_mut()
+            .unwrap();
+        if !resolved {
+            entry.remove("resolved");
+        }
+        entry.remove("integrity");
+        if sha1 {
+            entry.insert("integrity".to_owned(), reg_dep_sha1().into());
+        }
+        let text = serde_json::to_string_pretty(&lock).unwrap() + "\n";
+        let vanilla = f.project(&format!("{case}-vanilla"), true);
+        fs::write(vanilla.join("package-lock.json"), &text).unwrap();
+        let vanilla_out = f.vanilla(&vanilla, &["ci"]);
+        f.codeload_requests();
+
+        let project = f.project(&format!("{case}-hooked"), true);
+        fs::write(project.join("package-lock.json"), &text).unwrap();
+        let out = f.hooked(&project, PRIVATE, &[]);
+        let log = stderr_str(&out);
+        assert!(log.contains("hook prefetch: 1 packages "), "{case}: {log}");
+        assert_eq!(count(&log, "hook git prepared "), prepared, "{case}: {log}");
+        assert_eq!(count(&log, "fast-path status=done "), 1, "{case}: {log}");
+        assert!(!log.contains("hook fallback"), "{case}: {log}");
+        assert_project_matches(&vanilla, &project);
+        assert_eq!(
+            npm_warnings(&out),
+            npm_warnings(&vanilla_out),
+            "{case}: {log}"
+        );
+        assert_eq!(npm_summary(&out), npm_summary(&vanilla_out), "{case}");
+        f.codeload_requests();
+    }
+}
