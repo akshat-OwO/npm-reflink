@@ -338,6 +338,7 @@ pub(super) fn finish(
             .cloned()
             .collect(),
         uncounted: plan.unpack_skips.missing_bundlers.clone(),
+        replaced: plan.unpack_skips.replaced_by_bundles.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
         ..ResultDiff::default()
     });

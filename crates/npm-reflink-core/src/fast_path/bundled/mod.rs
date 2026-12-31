@@ -17,10 +17,11 @@ use crate::{
     store::{Integrity, StoreEntry},
 };
 
+pub(super) mod unshipped;
 pub(super) mod verify;
 
 pub(crate) enum BundlePlan {
-    Ready,
+    Ready { replaces_locked: bool },
     Fetch(Vec<String>),
     Fallback(String),
 }
@@ -40,7 +41,9 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
     cached: impl Fn(&str) -> Option<Integrity>,
 ) -> Result<BundlePlan, FastPathError> {
     if plan.is_linked() {
-        return Ok(BundlePlan::Ready);
+        return Ok(BundlePlan::Ready {
+            replaces_locked: false,
+        });
     }
     let listed: BTreeSet<&str> = plan
         .nodes
@@ -61,23 +64,29 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         }
     }
     if bundler_dirs.is_empty() {
-        return Ok(BundlePlan::Ready);
+        return Ok(BundlePlan::Ready {
+            replaces_locked: false,
+        });
     }
-    let (synthesized, uncounted, unpacked, missing) = match synthesize_omitted_bundles(
+    let (synthesized, uncounted, unpacked, missing, replaced) = match synthesize_omitted_bundles(
         plan,
         lockfile_raw,
         &bundler_dirs,
-        manifests.root.overrides.is_some(),
         opts.post_resolve() || plan.is_resolved_here(),
     ) {
-        Synthesis::Unchanged => return Ok(BundlePlan::Ready),
+        Synthesis::Unchanged => {
+            return Ok(BundlePlan::Ready {
+                replaces_locked: false,
+            });
+        }
         Synthesis::Fallback(reason) => return Ok(BundlePlan::Fallback(reason)),
         Synthesis::Lockfile {
             raw,
             uncounted,
             unpacked,
             missing_from_bundles,
-        } => (raw, uncounted, unpacked, missing_from_bundles),
+            replaced,
+        } => (raw, uncounted, unpacked, missing_from_bundles, replaced),
     };
     let skipped = plan.skipped_while_unpacking(config);
     let mut replanned = match evaluate_lockfile_raw(
@@ -137,6 +146,8 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             return Ok(BundlePlan::Fetch(needed.into_iter().collect()));
         }
     }
+    let replaces_locked = !replaced.is_empty();
+    plan.leave_out_replaced(replaced);
     let index: BTreeMap<String, usize> = plan
         .nodes
         .iter()
@@ -198,7 +209,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         )));
     }
     *lockfile_raw = to_save;
-    Ok(BundlePlan::Ready)
+    Ok(BundlePlan::Ready { replaces_locked })
 }
 
 pub(crate) struct DiskBundledPkg {

@@ -74,6 +74,8 @@ jobs:
             args+=(--known --seed undeclared-bundle --seed shadowed-bundle --seed scripts-shadowed-bundle)
             args+=(--seed linked-workspace-bin --seed scripts-linked-repeat --seed scripts-blocked-repeat)
             args+=(--seed bundle-workspace --seed bundle-dev-optional --seed skipped-libc --seed bundle-peer --seed bundle-skipped-child)
+            args+=(--seed bundle-directories-bin --seed bundle-overrides --seed bundle-install-fields)
+            args+=(--seed bundle-lacks-listed --seed bundle-replaces-locked)
             args+=(--seed no-save --seed missing-bin --seed missing-bin-linked --base "marked-repeat-$BASE" --minutes "$MINUTES")
           fi
           status=0

@@ -1,5 +1,6 @@
 mod bundled_flags;
 mod missing;
+mod replaced;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -9,6 +10,7 @@ use std::{
 
 use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadows};
 use missing::{downloaded_again, missing_from_bundles, uncounted_copies};
+use replaced::{changes_what_replaced_packages_need, replaced_by_bundles};
 use serde_json::Value;
 
 use crate::{
@@ -27,17 +29,15 @@ pub(crate) enum Synthesis {
         uncounted: BTreeMap<String, String>,
         unpacked: BTreeSet<String>,
         missing_from_bundles: BTreeSet<String>,
+        replaced: BTreeSet<String>,
     },
     Fallback(String),
 }
-
-const INSTALL_FIELDS: &[&str] = &["_resolved", "_integrity", "_hasShrinkwrap"];
 
 pub(crate) fn synthesize_omitted_bundles(
     plan: &Plan,
     lockfile_raw: &str,
     bundler_dirs: &BTreeMap<&str, &Path>,
-    root_has_overrides: bool,
     arborist_saves_lockfile: bool,
 ) -> Synthesis {
     if plan.command != InstallCommand::Ci && !arborist_saves_lockfile {
@@ -97,39 +97,18 @@ pub(crate) fn synthesize_omitted_bundles(
     let fallback =
         |detail: String| Synthesis::Fallback(format!("{BUNDLED_MISMATCH_REASON}: {detail}"));
 
-    if root_has_overrides {
-        return fallback(format!(
-            "lockfile omits the bundled packages of `{}` and the root has `overrides`",
-            first.bundler
-        ));
-    }
+    let replaced = match replaced_by_bundles(packages, &found, plan) {
+        Ok(replaced) => replaced,
+        Err(detail) => return fallback(detail),
+    };
     let planned: BTreeSet<&str> = plan
         .nodes
         .iter()
         .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
         .map(|node| node.path.as_str())
         .chain(plan.missing_from_bundles.iter().map(String::as_str))
+        .filter(|path| !replaced.contains(path))
         .collect();
-    for (loc, discovered) in &found {
-        if discovered.manifest.install_fields {
-            return fallback(format!(
-                "bundled package `{loc}` has npm install fields (`_resolved`, `_integrity` or \
-                 `_hasShrinkwrap`) in its package.json"
-            ));
-        }
-        let below = format!("{loc}/");
-        if packages.contains_key(loc.as_str())
-            || planned
-                .range(below.as_str()..)
-                .next()
-                .is_some_and(|path| path.starts_with(&below))
-        {
-            return fallback(format!(
-                "bundled package `{loc}` of `{}` collides with a lockfile entry",
-                discovered.bundler
-            ));
-        }
-    }
 
     let Ok(mut lock_json) = serde_json::from_str::<Value>(lockfile_raw) else {
         return Synthesis::Unchanged;
@@ -152,6 +131,16 @@ pub(crate) fn synthesize_omitted_bundles(
         };
         let synth: BTreeSet<&str> = found.keys().map(String::as_str).collect();
         let bundlers: BTreeSet<&str> = found.values().map(|d| d.bundler.as_str()).collect();
+        if let Some(detail) = changes_what_replaced_packages_need(
+            packages,
+            aug_packages,
+            &replaced,
+            &synth,
+            &bundlers,
+            plan.legacy_peer_deps,
+        ) {
+            return fallback(detail);
+        }
         let flags = match calc_bundled_flags(aug_packages, &synth, &bundlers, plan.legacy_peer_deps)
         {
             Ok(flags) => flags,
@@ -183,13 +172,19 @@ pub(crate) fn synthesize_omitted_bundles(
             &planned,
             plan.legacy_peer_deps,
         );
+        let uncounted = uncounted_copies(aug_packages, &synth, plan.legacy_peer_deps);
+        if let Some(again) = uncounted.iter().find(|loc| replaced.contains(loc.as_str())) {
+            return fallback(format!(
+                "npm downloads `{again}` again after its bundled copy replaces the locked one"
+            ));
+        }
         (
             flags
                 .into_iter()
                 .map(|(loc, flags)| (loc.to_owned(), flags))
                 .collect::<BTreeMap<String, DepFlags>>(),
             missing.into_iter().map(str::to_owned).collect(),
-            uncounted_copies(aug_packages, &synth, plan.legacy_peer_deps),
+            uncounted,
         )
     };
 
@@ -211,6 +206,7 @@ pub(crate) fn synthesize_omitted_bundles(
                 })
                 .collect(),
             missing_from_bundles: missing,
+            replaced: replaced.into_iter().map(str::to_owned).collect(),
             unpacked: found.into_keys().collect(),
         },
         Err(err) => fallback(format!(
@@ -264,7 +260,6 @@ struct Discovered {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ManifestFacts {
-    install_fields: bool,
     has_install_script: bool,
 }
 
@@ -284,9 +279,6 @@ impl ManifestFacts {
                 .is_some_and(|cmd| !cmd.is_empty())
         };
         Self {
-            install_fields: INSTALL_FIELDS
-                .iter()
-                .any(|key| obj.get(*key).is_some_and(is_truthy)),
             has_install_script: obj.get("hasInstallScript").is_some_and(is_truthy)
                 || ["preinstall", "install", "postinstall"]
                     .into_iter()
