@@ -457,3 +457,98 @@ fn linked_git_dependency_uses_fast_path_and_matches_vanilla() {
     }
     assert_dir_parity(&vanilla, &second, "linked git dep warm ci");
 }
+
+#[test]
+fn ci_keeps_locked_root_metadata_and_runs_current_manifest_scripts() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("template");
+    h.write_npmrc_at(&template, "");
+    let mut manifest = json!({
+        "name": "original", "version": "1.0.0",
+        "dependencies": {"@scope/cli": "1.0.0"},
+        "scripts": {"postinstall": "node -p \"process.env.npm_package_name + '@' + process.env.npm_package_version\""}
+    });
+    write_json_file(&template.join("package.json"), &manifest);
+    let args = ["ci", "--no-audit", "--no-fund"];
+    h.vanilla(
+        &template,
+        &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+    );
+    let lock: Value =
+        serde_json::from_slice(&fs::read(template.join("package-lock.json")).unwrap()).unwrap();
+    let warm = h.path("warm");
+    copy_dir_recursive(&template, &warm);
+    h.hooked(&warm, &args);
+
+    for (case, name, version) in [
+        ("name", "renamed", "1.0.0"),
+        ("version", "original", "2.0.0"),
+        ("both", "renamed", "2.0.0"),
+        ("missing-entry-name", "renamed", "2.0.0"),
+        ("missing-header", "renamed", "2.0.0"),
+        ("linked", "renamed", "2.0.0"),
+    ] {
+        let plain = h.path(&format!("{case}-plain"));
+        let hooked = h.path(&format!("{case}-hooked"));
+        copy_dir_recursive(&template, &plain);
+        manifest["name"] = json!(name);
+        manifest["version"] = json!(version);
+        write_json_file(&plain.join("package.json"), &manifest);
+        let mut input = lock.clone();
+        if case == "missing-entry-name" {
+            input["packages"][""]
+                .as_object_mut()
+                .unwrap()
+                .remove("name");
+        }
+        if case == "missing-header" {
+            let header = input.as_object_mut().unwrap();
+            header.remove("name");
+            header.remove("version");
+        }
+        if case == "linked" {
+            h.write_npmrc(&plain, "install-strategy=linked\n");
+        }
+        write_json_file(&plain.join("package-lock.json"), &input);
+        copy_dir_recursive(&plain, &hooked);
+        let expected = h.vanilla(&plain, &args);
+        let actual = h.hooked(&hooked, &args);
+        let status = if case == "linked" && !active_npm_supports_modern_linked_layout() {
+            "fast-path status=fallback"
+        } else {
+            "fast-path status=done"
+        };
+        let stderr = stderr_str(&actual);
+        assert!(stderr.contains(status), "{case}: {stderr}");
+        assert_dir_parity(&plain, &hooked, case);
+        let hidden =
+            |dir: &Path| fs::read_to_string(dir.join("node_modules/.package-lock.json")).unwrap();
+        assert_eq!(hidden(&hooked), hidden(&plain), "{case}");
+        let output = |out: &Output| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(strip_npm_summary_duration)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(output(&actual), output(&expected), "{case}");
+        assert!(
+            output(&expected).contains(&format!("{name}@{version}")),
+            "{case}"
+        );
+        let messages = |out: &Output| {
+            stderr_str(out)
+                .lines()
+                .filter(|line| {
+                    !line.starts_with("[npm-reflink]")
+                        && !line.starts_with("npm-reflink: copy-on-write fallback for devices")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(messages(&actual), messages(&expected), "{case}");
+    }
+}

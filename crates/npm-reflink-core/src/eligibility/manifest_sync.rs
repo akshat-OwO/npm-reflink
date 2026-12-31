@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn check_manifests_in_sync<'a>(
+    cmd: InstallCommand,
     packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root_lock: &LockfilePackage<'a>,
     manifests: &ProjectManifests<'_>,
@@ -16,14 +17,16 @@ pub(super) fn check_manifests_in_sync<'a>(
         });
     }
 
-    check_name_and_version(
-        "",
-        manifests.root.name.as_deref(),
-        manifests.root.version.as_deref(),
-        root_lock.name.as_deref(),
-        root_lock.version.as_deref(),
-        None,
-    )?;
+    if cmd == InstallCommand::Install {
+        check_name_and_version(
+            "",
+            manifests.root.name.as_deref(),
+            manifests.root.version.as_deref(),
+            root_lock.name.as_deref(),
+            root_lock.version.as_deref(),
+            None,
+        )?;
+    }
 
     let disk_ws_by_name = workspace_map_from_manifests(&manifests.workspaces)?;
     let lock_ws_by_name = workspace_map_from_lockfile(packages, root_lock)?;

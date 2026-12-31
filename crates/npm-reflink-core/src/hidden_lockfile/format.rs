@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{Plan, PlannedNodeKind},
+    eligibility::{InstallCommand, Plan, PlannedNodeKind},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, SW_KEY_ORDER, stringify_nice,
     },
@@ -197,7 +197,12 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = Map::new();
-    let (name, version) = if let Some(original) = &plan.recomputed.unsaved_root {
+    let (name, version) = if plan.command == InstallCommand::Ci {
+        (
+            source_obj.get("name").and_then(Value::as_str),
+            source_obj.get("version").and_then(Value::as_str),
+        )
+    } else if let Some(original) = &plan.recomputed.unsaved_root {
         (original.name.as_deref(), original.version.as_deref())
     } else {
         let name = plan
