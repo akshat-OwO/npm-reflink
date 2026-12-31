@@ -147,7 +147,7 @@ pub(in crate::eligibility) fn normalized_replace_registry_host(value: &str) -> &
     }
 }
 
-fn request_cache_url(url: &ParsedHttpUrl) -> Option<String> {
+pub(super) fn request_cache_url(url: &ParsedHttpUrl) -> Option<String> {
     let host_ok = !url.host.is_empty()
         && url
             .host

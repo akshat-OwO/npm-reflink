@@ -12,11 +12,12 @@ use crate::{
         CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
         POST_RESOLVE_SCRIPTS_REASON,
         git::{
-            GitPrepareRequest, GitResolution, GitSession, resolve_found_git_nodes,
+            GitKeys, GitPrepareRequest, GitResolution, GitSession, resolve_found_git_nodes,
             resolve_git_nodes,
         },
         native_fetch::{Downloads, NativeRun},
         noop::root_has_project_scripts,
+        options::FastPathOptions,
         prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
         prefetch_session::{self, EarlyStaging},
         result::{FastPathError, FastPathResult, FastPathStatus},
@@ -38,15 +39,37 @@ pub(super) struct Ensured {
     pub(super) bridge: Option<CacacheBridge>,
 }
 
+pub(super) struct Rounds<'s> {
+    session: Option<&'s mut dyn GitSession>,
+    git_keys: Option<GitKeys>,
+    probed: bool,
+    prepared: BTreeSet<String>,
+    fetched: BTreeSet<Integrity>,
+    without_sha512: BTreeSet<String>,
+}
+
+impl<'s> Rounds<'s> {
+    pub(super) fn new(opts: &FastPathOptions, session: Option<&'s mut dyn GitSession>) -> Self {
+        Self {
+            session,
+            git_keys: opts.git.clone(),
+            probed: false,
+            prepared: BTreeSet::new(),
+            fetched: BTreeSet::new(),
+            without_sha512: BTreeSet::new(),
+        }
+    }
+}
+
 pub(super) fn ensure_store_entries(
     ctx: &mut RunCtx<'_>,
+    asked: &mut Rounds<'_>,
     store: &Store,
     required_nm_roots: &BTreeSet<String>,
     no_in_place: bool,
-    mut session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
     mut native: Option<&mut NativeRun<'_>>,
-) -> Result<ControlFlow<FastPathResult, Ensured>, FastPathError> {
+) -> Result<ControlFlow<FastPathResult, Option<Ensured>>, FastPathError> {
     let opts = ctx.opts;
     let git_locations: BTreeSet<String> = ctx
         .plan
@@ -55,17 +78,19 @@ pub(super) fn ensure_store_entries(
         .filter(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
         .map(|node| node.path.clone())
         .collect();
-    let mut git_keys = opts.git.clone();
-    let mut probed = false;
     let mut ensured: BTreeSet<Integrity> = BTreeSet::new();
-    let mut fetched: BTreeSet<Integrity> = BTreeSet::new();
-    let mut prepared: BTreeSet<String> = BTreeSet::new();
     let mut store_guard = None;
     let mut bridge: Option<CacacheBridge> = None;
-    let mut store_reported = ctx.pass == Pass::WithBundles;
+    let mut store_reported = ctx.pass == Pass::Again;
     let (integrities, pack_warnings) = loop {
         let t_git = Instant::now();
-        let git = resolve_git_nodes(opts, git_keys.as_ref(), &ctx.plan, store, opts.prefetch);
+        let git = resolve_git_nodes(
+            opts,
+            asked.git_keys.as_ref(),
+            &ctx.plan,
+            store,
+            opts.prefetch,
+        );
         ctx.timings.git += t_git.elapsed();
         if let GitResolution::Fallback(reason) = &git {
             return Ok(ControlFlow::Break(ctx.emit_fallback(reason)));
@@ -127,6 +152,7 @@ pub(super) fn ensure_store_entries(
         ctx.timings.cacache += t_cacache.elapsed();
 
         let mut requests: Vec<PrefetchRequest> = Vec::new();
+        let mut registry_missing: Vec<Integrity> = Vec::new();
         let mut prepare: Vec<usize> = match &git {
             GitResolution::Keyed(keyed) => keyed.prepare.clone(),
             _ => Vec::new(),
@@ -135,7 +161,6 @@ pub(super) fn ensure_store_entries(
             if !opts.prefetch {
                 return Ok(ControlFlow::Break(ctx.emit_fallback(CACHE_MISS_REASON)));
             }
-            let mut registry_missing: Vec<Integrity> = Vec::new();
             for integrity in &missing {
                 if let Some(nodes) = git_entries.get(integrity) {
                     prepare.extend(nodes.iter().copied());
@@ -146,7 +171,7 @@ pub(super) fn ensure_store_entries(
             }
             if registry_missing
                 .iter()
-                .any(|integrity| fetched.contains(integrity))
+                .any(|integrity| asked.fetched.contains(integrity))
             {
                 return Ok(ControlFlow::Break(ctx.emit_fallback(CACHE_MISS_REASON)));
             }
@@ -161,7 +186,7 @@ pub(super) fn ensure_store_entries(
         if let Some(path) = prepare
             .iter()
             .map(|&i| &ctx.plan.nodes[i].path)
-            .find(|path| prepared.contains(*path))
+            .find(|path| asked.prepared.contains(*path))
         {
             let reason = format!("{GIT_MISS_REASON}: `{path}` is still missing after preparing it");
             return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
@@ -195,7 +220,9 @@ pub(super) fn ensure_store_entries(
                 break (collect_unique_integrities(&ctx.plan)?, pack_warnings);
             }
             GitResolution::Keyed(keyed) => {
-                if probed && let Some(probe) = keyed.probes.first() {
+                if asked.probed
+                    && let Some(probe) = keyed.probes.first()
+                {
                     let reason = format!(
                         "{GIT_KEY_REASON}: `{}` has no probed source",
                         probe.location
@@ -234,7 +261,7 @@ pub(super) fn ensure_store_entries(
         if opts.debug {
             ctx.timings.emit_debug(answer.status, None, elapsed);
         }
-        let Some(session) = session.as_deref_mut() else {
+        let Some(session) = asked.session.as_deref_mut() else {
             let mut answer = answer;
             if answer.status == FastPathStatus::Prefetch
                 && no_in_place
@@ -289,7 +316,7 @@ pub(super) fn ensure_store_entries(
                 };
                 match native.download(opts.debug, store.root(), round, bridge, early) {
                     Downloads::Complete(done) => {
-                        fetched.extend(done);
+                        asked.fetched.extend(done);
                         continue;
                     }
                     Downloads::Partial {
@@ -318,26 +345,41 @@ pub(super) fn ensure_store_entries(
             answer.reads_bundles = ctx.reads_bundles;
             return Ok(ControlFlow::Break(answer));
         };
-        probed |= !answer.git_probe.is_empty();
-        fetched.extend(
-            answer
-                .prefetch
+        let fetches = answer.status == FastPathStatus::Prefetch;
+        let plans_again = fetches && !ctx.plan.integrity_fetches.is_empty();
+        if plans_again
+            && let Some(fetch) = ctx
+                .plan
+                .integrity_fetches
                 .iter()
-                .filter_map(|request| Integrity::parse(request.integrity.as_deref()?).ok()),
-        );
-        prepared.extend(
+                .find_map(|(location, fetch)| {
+                    (!asked.without_sha512.insert(location.clone())).then_some(fetch)
+                })
+        {
+            return Ok(ControlFlow::Break(
+                ctx.emit_fallback(&fetch.reason.to_string()),
+            ));
+        }
+        asked.probed |= !answer.git_probe.is_empty();
+        if fetches {
+            asked.fetched.extend(registry_missing);
+        }
+        asked.prepared.extend(
             answer
                 .git_prepare
                 .iter()
                 .map(|request| request.location.clone()),
         );
         match session.exchange(&answer) {
-            Ok(keys) => git_keys = Some(keys),
+            Ok(keys) => asked.git_keys = Some(keys),
             Err(err) => {
                 return Ok(ControlFlow::Break(
                     ctx.emit_fallback(&format!("{GIT_SESSION_REASON}: {err}")),
                 ));
             }
+        }
+        if plans_again {
+            return Ok(ControlFlow::Continue(None));
         }
     };
 
@@ -352,13 +394,13 @@ pub(super) fn ensure_store_entries(
         entries.insert(integrity, entry);
     }
     store.note_used(entries.values());
-    Ok(ControlFlow::Continue(Ensured {
+    Ok(ControlFlow::Continue(Some(Ensured {
         entries,
         git_locations,
         pack_warnings,
         store_guard,
         bridge,
-    }))
+    })))
 }
 
 fn fetches_only_packages(answer: &FastPathResult) -> bool {

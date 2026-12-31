@@ -84,12 +84,22 @@ Set `NPM_REFLINK_PREFETCH=0` to let npm handle missing packages.
 
 ### Lockfile entries without a SHA-512
 
-Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` integrity. The Fast-Path looks up the SHA-512 for those entries on this machine. It never requests a packument to find one.
+Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` integrity. The Fast-Path looks up the SHA-512 for those entries on this machine first. When it isn't there, the Fast-Path Prefetch makes the requests npm itself makes to install the entry, and no others.
 
 - It reads the integrity memo, `<store>/v2/integrity`, and npm's cached packument or tarball for the entry.
 - When npm installs such an entry on its normal path, the Extract Hook records its SHA-512 in the memo. The next install can then take the Fast-Path.
-- If no local source has the SHA-512 and the entry has `resolved`, the Fast-Path Prefetch downloads that tarball, the same request `npm ci` makes for it. pacote writes the tarball to npm's cache. The Fast-Path then checks it against the lockfile's `sha1-` integrity, if there is one, reads the SHA-512 from there, and records it in the memo. This happens on `npm ci`, and on `npm install` when `node_modules` is empty, in projects without Git dependencies.
-- In every other case, the install falls back to npm. That covers entries without `resolved`, `NPM_REFLINK_PREFETCH=0`, and `npm install` over an existing tree.
+- If no local source has the SHA-512, pacote fetches the package with the arguments npm gives it, and writes what it downloads to npm's cache.
+  - **With `resolved`,** pacote requests that tarball. An `http://registry.npmjs.org` URL is requested over `https`, as npm does.
+  - **Without `resolved`,** pacote requests the packument and then the tarball it lists for the locked version. npm makes the same two requests, and packages that share a packument request it once. The hook keeps the locked versions of each packument in memory until npm exits, so a fallback doesn't request it again.
+- The Fast-Path then plans again from npm's cache. It checks the tarball against the lockfile's `sha1-` integrity, if there is one, and records the SHA-512 in the memo.
+
+This happens on `npm ci`, and on `npm install` when `node_modules` is empty, including projects with Git dependencies. The install falls back to npm:
+
+- with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
+- with `install-strategy=linked` in a project with Git dependencies;
+- with `before` or `min-release-age`, for entries without `resolved`;
+- when `resolved` names another registry than the configured one, and npm would rewrite its host;
+- when the request fails, the packument doesn't list the version, the contents don't match the lockfile's `sha1-` integrity, or the registry's `no-store` keeps the response out of npm's cache.
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.
 

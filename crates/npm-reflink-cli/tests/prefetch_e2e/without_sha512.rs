@@ -100,7 +100,7 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
         .insert("only-dep".to_owned(), "^1.0.0".to_owned());
     let mut packages = basic_packages();
     packages.push(old);
-    packages.push(Pkg::plain("only-dep"));
+    packages.push(Pkg::plain("only-dep").with_lock_resolved(LockResolved::Absent));
     let f = Fixture::new(packages, &[]);
     let linked = |label: &str| {
         let dir = f.project(label);
@@ -115,8 +115,9 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
         &f.npm(&vanilla, &vanilla_cache, CI).output().unwrap(),
         "vanilla npm ci",
     );
-    let expected_requests = tarball_requests(&f.take_requests());
-    assert_eq!(expected_requests.len(), f.packages.len());
+    let mut expected_requests = f.take_requests();
+    expected_requests.sort();
+    assert_eq!(expected_requests.len(), f.packages.len() + 1);
     let old_path = f.pkg("old-pkg").tarball_path();
     let npm_headers = f.take_pacote_headers(&old_path);
     assert_eq!(npm_headers.len(), 1, "{npm_headers:?}");
@@ -146,7 +147,9 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     assert!(log.contains("hook prefetch: 1 packages in "), "{log}");
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
-    assert_eq!(tarball_requests(&f.take_requests()), expected_requests);
+    let mut requests = f.take_requests();
+    requests.sort();
+    assert_eq!(requests, expected_requests);
     assert_eq!(f.take_pacote_headers(&old_path), npm_headers);
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
@@ -156,4 +159,215 @@ fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
         fs::read_to_string(project.join("package-lock.json")).unwrap(),
         fs::read_to_string(vanilla.join("package-lock.json")).unwrap()
     );
+}
+
+fn packages_without_resolved() -> Vec<Pkg> {
+    let absent = |name: &str, lock_integrity| {
+        Pkg::plain(name)
+            .with_lock_integrity(lock_integrity)
+            .with_lock_resolved(LockResolved::Absent)
+    };
+    let mut shasum_only = absent("shasum-only", LockIntegrity::Absent);
+    shasum_only.publishes_sha512 = false;
+    let mut tool = Pkg::new(
+        "@demo/bare-tool",
+        &[
+            (
+                "package.json",
+                br#"{"name":"@demo/bare-tool","version":"1.0.0","license":"MIT","bin":{"bare-tool":"cli.js"}}"#,
+                0o644,
+            ),
+            ("cli.js", b"#!/usr/bin/env node\n", 0o644),
+        ],
+    )
+    .with_lock_integrity(LockIntegrity::Absent)
+    .with_lock_resolved(LockResolved::Absent);
+    tool.bin = Some(("bare-tool".to_owned(), "cli.js".to_owned()));
+    let mut neither = absent("neither", LockIntegrity::Absent);
+    neither.readme_bytes = 1_100_000;
+    let mut packages = basic_packages();
+    packages.extend([
+        neither,
+        absent("sha1-only", LockIntegrity::Sha1),
+        absent("sha512-only", LockIntegrity::Sha512),
+        shasum_only,
+        tool,
+        Pkg::plain("over-https").with_lock_resolved(LockResolved::OverHttps),
+        Pkg::plain("old-over-https")
+            .with_lock_integrity(LockIntegrity::Sha1)
+            .with_lock_resolved(LockResolved::OverHttps),
+    ]);
+    packages
+}
+
+fn project_with(f: &Fixture, label: &str, npmrc: &str) -> PathBuf {
+    let dir = f.project(label);
+    let listed = fs::read_to_string(dir.join(".npmrc")).unwrap();
+    fs::write(dir.join(".npmrc"), listed + npmrc).unwrap();
+    dir
+}
+
+fn sorted_requests(f: &Fixture) -> Vec<(String, Vec<String>)> {
+    f.take_requests();
+    let mut requests = std::mem::take(&mut *f.pacote_headers.lock().unwrap());
+    requests.sort();
+    requests
+}
+
+fn assert_same_install(vanilla: &Path, hooked: &Path) {
+    assert_trees_match_npm(
+        &snapshot_tree(&vanilla.join("node_modules")),
+        &snapshot_tree(&hooked.join("node_modules")),
+    );
+    for file in ["package-lock.json", "node_modules/.package-lock.json"] {
+        assert_eq!(
+            fs::read_to_string(hooked.join(file)).unwrap(),
+            fs::read_to_string(vanilla.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn cold_install_asks_for_the_packuments_npm_asks_for() {
+    if !assert_npm_available() {
+        return;
+    }
+    const REWRITES: &str = "replace-registry-host=always\n";
+    const INSTALL: &[&str] = &["install", "--ignore-scripts", "--no-audit", "--no-fund"];
+    let revalidated = Serve::With(&[("Cache-Control", "no-cache")]);
+    let f = Fixture::new(packages_without_resolved(), &[("/neither", revalidated)]);
+    let without_resolved = 5;
+    for (command, args) in [("ci", CI), ("install", INSTALL)] {
+        let vanilla = project_with(&f, &format!("{command}-vanilla"), REWRITES);
+        let vanilla_cache = f.dir(&format!("{command}-vanilla-cache"));
+        let vanilla_out = f.npm(&vanilla, &vanilla_cache, args).output().unwrap();
+        assert_ok(&vanilla_out, command);
+        let expected_requests = sorted_requests(&f);
+        assert_eq!(
+            expected_requests.len(),
+            f.packages.len() + without_resolved,
+            "{expected_requests:?}"
+        );
+
+        let project = project_with(&f, &format!("{command}-hooked"), REWRITES);
+        let cache = f.dir(&format!("{command}-cache"));
+        let store = f.dir(&format!("{command}-store"));
+        let out = f
+            .hooked(&project, &cache, &store, args, &[])
+            .output()
+            .unwrap();
+        assert_ok(&out, command);
+        let log = stderr_str(&out);
+        assert!(log.contains("fast-path status=done"), "{command}: {log}");
+        assert!(!log.contains("hook fallback"), "{command}: {log}");
+        assert_eq!(sorted_requests(&f), expected_requests, "{command}: {log}");
+        assert_same_install(&vanilla, &project);
+    }
+
+    let again = project_with(&f, "again", REWRITES);
+    let out = f
+        .hooked(&again, &f.dir("empty-cache"), &f.dir("ci-store"), CI, &[])
+        .output()
+        .unwrap();
+    assert_ok(&out, "npm ci with only the Package Store");
+    let log = stderr_str(&out);
+    assert!(log.contains("integrity lookup: memo=5 "), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert_eq!(sorted_requests(&f), [], "{log}");
+}
+
+#[test]
+fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let fast_retries: &[(&str, &str)] = &[
+        ("npm_config_fetch_retry_mintimeout", "10"),
+        ("npm_config_fetch_retry_maxtimeout", "100"),
+    ];
+    let cacheable = Serve::With(&[("Cache-Control", "public, max-age=31557600")]);
+    for (case, target, serve, lock_integrity, npm_error, why) in [
+        (
+            "no packument",
+            "/bare-pkg",
+            Serve::NotFound,
+            LockIntegrity::Absent,
+            Some("E404"),
+            "prefetch failed (E404)",
+        ),
+        (
+            "contents the packument doesn't describe",
+            "bare-pkg",
+            Serve::Corrupt,
+            LockIntegrity::Absent,
+            Some("EINTEGRITY"),
+            "prefetch failed (EINTEGRITY)",
+        ),
+        (
+            "a sha1 npm doesn't compare with the packument's SHA-512",
+            "bare-pkg",
+            cacheable.clone(),
+            LockIntegrity::OtherSha1,
+            None,
+            "prefetch: node_modules/bare-pkg is still missing after fetching it",
+        ),
+        (
+            "a packument npm's cache may not keep",
+            "/bare-pkg",
+            Serve::With(&[("Cache-Control", "no-store")]),
+            LockIntegrity::Absent,
+            None,
+            "prefetch: node_modules/bare-pkg is still missing after fetching it",
+        ),
+    ] {
+        let mut packages = basic_packages();
+        packages.push(
+            Pkg::plain("bare-pkg")
+                .with_lock_integrity(lock_integrity)
+                .with_lock_resolved(LockResolved::Absent),
+        );
+        let f = Fixture::new(
+            packages,
+            &[("bare-pkg", cacheable.clone()), (target, serve)],
+        );
+        let vanilla = f.project("vanilla");
+        let v = f
+            .npm(&vanilla, &f.dir("vanilla-cache"), CI)
+            .envs(fast_retries.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(v.status.success(), npm_error.is_none(), "{case}");
+        let expected_requests = sorted_requests(&f);
+
+        let project = f.project("hooked");
+        let h = f
+            .hooked(&project, &f.dir("cache"), &f.dir("store"), CI, fast_retries)
+            .output()
+            .unwrap();
+        let log = stderr_str(&h);
+        assert_eq!(h.status.code(), v.status.code(), "{case}: {log}");
+        assert!(
+            log.contains(&format!("hook fallback: {why}")),
+            "{case}: {log}"
+        );
+        assert!(!log.contains("fast-path status=done"), "{case}: {log}");
+        assert_eq!(staging_trees(&project), Vec::<String>::new(), "{case}");
+        match npm_error {
+            Some(code) => {
+                let line = format!("npm error code {code}");
+                assert!(stderr_str(&v).contains(&line), "{case}: {}", stderr_str(&v));
+                assert!(log.contains(&line), "{case}: {log}");
+                assert_eq!(
+                    project.join("node_modules").exists(),
+                    vanilla.join("node_modules").exists(),
+                    "{case}"
+                );
+            }
+            None => {
+                assert_eq!(sorted_requests(&f), expected_requests, "{case}: {log}");
+                assert_same_install(&vanilla, &project);
+            }
+        }
+    }
 }
