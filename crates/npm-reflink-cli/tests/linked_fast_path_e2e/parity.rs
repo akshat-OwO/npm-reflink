@@ -489,6 +489,7 @@ fn ci_keeps_locked_root_metadata_and_runs_current_manifest_scripts() {
         ("both", "renamed", "2.0.0"),
         ("missing-entry-name", "renamed", "2.0.0"),
         ("missing-header", "renamed", "2.0.0"),
+        ("null-header", "renamed", "2.0.0"),
         ("linked", "renamed", "2.0.0"),
     ] {
         let plain = h.path(&format!("{case}-plain"));
@@ -503,6 +504,10 @@ fn ci_keeps_locked_root_metadata_and_runs_current_manifest_scripts() {
                 .as_object_mut()
                 .unwrap()
                 .remove("name");
+        }
+        if case == "null-header" {
+            input["name"] = Value::Null;
+            input["version"] = Value::Null;
         }
         if case == "missing-header" {
             let header = input.as_object_mut().unwrap();
