@@ -11,7 +11,7 @@ use npm_reflink_core::{
     cacache::{REQUEST_CACHE_KEY_PREFIX, content_path, index_bucket_path, sha1_content_path},
     eligibility::{
         DerivedIntegrity, Eligibility, IneligibleReason, IntegrityDirs, IntegrityFetch, NpmRuntime,
-        Plan, PlannedNodeKind, Platform, evaluate_dir_with_integrity_dirs,
+        Plan, PlannedNodeKind, Platform, TarballSource, evaluate_dir_with_integrity_dirs,
     },
     integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
     store::Integrity,
@@ -305,16 +305,99 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
         Eligibility::Ineligible(IneligibleReason::MissingIntegrity { ref path, .. })
             if path == "node_modules/bare"
     ));
-    let cold = project(&format!("@scope:registry={SCOPED_REGISTRY}\n"));
-    let fetching_cold = IntegrityDirs {
+}
+
+fn sources_to_fetch(p: &Project) -> Vec<(String, TarballSource)> {
+    let fetching = IntegrityDirs {
         fetch_misses: true,
-        ..cold.dirs()
+        ..p.dirs()
     };
-    assert!(matches!(
-        cold.evaluate_dirs(&fetching_cold).0,
-        Eligibility::Ineligible(IneligibleReason::MissingIntegrity { ref path, .. })
-            if path == "node_modules/@scope/pkg"
-    ));
+    let decision = p.evaluate_dirs(&fetching).0;
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible, got {decision:?}");
+    };
+    plan.integrity_fetches
+        .into_iter()
+        .map(|(loc, fetch)| (loc, fetch.source))
+        .collect()
+}
+
+#[test]
+fn misses_without_resolved_ask_the_registry_npm_would_ask() {
+    let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\n");
+    let packument = |url: &str| TarballSource::Packument {
+        url: url.to_owned(),
+        version: "1.0.0".to_owned(),
+    };
+    let without_resolved = |p: &Project| {
+        let mut sources = sources_to_fetch(p);
+        sources.retain(|(_, source)| matches!(source, TarballSource::Packument { .. }));
+        sources
+    };
+    let both = [
+        (
+            "node_modules/@scope/pkg".to_owned(),
+            packument("https://npm.example.com/private/@scope%2fpkg"),
+        ),
+        (
+            "node_modules/plain".to_owned(),
+            packument("https://registry.npmjs.org/plain"),
+        ),
+    ];
+    assert_eq!(without_resolved(&project(&npmrc)), both, "empty cache");
+
+    let outdated = project(&npmrc);
+    for (url, version) in [
+        ("https://npm.example.com/private/@scope%2fpkg", "0.9.0"),
+        ("https://registry.npmjs.org/plain", "1.0.0"),
+    ] {
+        put_packument(
+            &outdated.cacache,
+            url,
+            version,
+            serde_json::json!({ "integrity": sha512_of(b"plain").to_sri() }),
+        );
+    }
+    assert_eq!(
+        without_resolved(&outdated),
+        both[..1],
+        "cached packument without the version"
+    );
+}
+
+#[test]
+fn an_entry_listed_over_http_is_fetched_where_npm_fetches_it() {
+    const LISTED: &str = "http://registry.npmjs.org/old/-/old-1.0.0.tgz";
+    for (npmrc, rewritten) in [
+        ("", Some("https://registry.npmjs.org/old/-/old-1.0.0.tgz")),
+        ("registry=https://mirror.example.com/\n", None),
+    ] {
+        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
+        let lockfile = p.dir.join("package-lock.json");
+        let lock = fs::read_to_string(&lockfile).unwrap();
+        let https = "https://registry.npmjs.org/old/-/old-1.0.0.tgz";
+        assert!(lock.contains(https));
+        fs::write(&lockfile, lock.replace(https, LISTED)).unwrap();
+        let Some(rewritten) = rewritten else {
+            let fetching = IntegrityDirs {
+                fetch_misses: true,
+                ..p.dirs()
+            };
+            assert!(
+                matches!(p.evaluate_dirs(&fetching).0, Eligibility::Ineligible(_)),
+                "another registry"
+            );
+            continue;
+        };
+        let old = sources_to_fetch(&p)
+            .into_iter()
+            .find(|(loc, _)| loc == "node_modules/old");
+        let source = TarballSource::Resolved {
+            resolved: LISTED.to_owned(),
+            rewritten: Some(rewritten.to_owned()),
+        };
+        assert_eq!(old, Some(("node_modules/old".to_owned(), source)));
+    }
 }
 
 #[test]

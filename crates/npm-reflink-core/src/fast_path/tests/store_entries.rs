@@ -127,7 +127,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
         funding_with_listed_skips: None,
-        engine_warnings: Vec::new(),
+        engine_warnings: Default::default(),
         config_warnings: Vec::new(),
         lockfile_save: None,
         noop_lockfile_save: None,
@@ -254,6 +254,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
     registry_manifests.insert(
         "node_modules/demo".to_owned(),
         RegistryManifest {
+            package_name: "demo".to_owned(),
             packument_url: Ok(url.to_owned()),
             version: version.to_owned(),
         },
@@ -313,7 +314,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
         funding_with_listed_skips: None,
-        engine_warnings: Vec::new(),
+        engine_warnings: Default::default(),
         config_warnings: Vec::new(),
         lockfile_save: None,
         noop_lockfile_save: None,

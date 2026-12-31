@@ -254,27 +254,27 @@ impl Env {
         dir
     }
 
-    fn with_env(&self, mut cmd: Command, args: &[&str]) -> Command {
+    fn with_env(&self, mut cmd: Command) -> Command {
         cmd.env("FIXTURE_LOG", &self.log)
             .env("PYTHONHASHSEED", "0")
             .env_remove("NPM_REFLINK_BUILD_CACHE")
-            .args(["ci", "--no-audit", "--no-fund"])
-            .args(args);
+            .args(["ci", "--no-audit", "--no-fund"]);
         cmd
     }
 
     fn vanilla(&self, dir: &Path, cache: &str) -> Output {
         let cmd = isolated_npm_cmd(dir, self.root.path(), &self.path(cache));
-        self.with_env(cmd, &[]).output().unwrap()
+        self.with_env(cmd).output().unwrap()
     }
 
-    fn hooked(&self, dir: &Path, args: &[&str]) -> Output {
+    fn hooked(&self, dir: &Path, prefetch: &str) -> Output {
         let cache = self.path("npm-cache");
         if cache.exists() {
             fs::remove_dir_all(&cache).unwrap();
         }
-        let cmd = hooked_npm_cmd(dir, self.root.path(), &cache, &self.store, &self.hook, true);
-        self.with_env(cmd, args).output().unwrap()
+        let mut cmd = hooked_npm_cmd(dir, self.root.path(), &cache, &self.store, &self.hook, true);
+        cmd.env("NPM_REFLINK_PREFETCH", prefetch);
+        self.with_env(cmd).output().unwrap()
     }
 
     fn script_runs(&self) -> Vec<String> {
@@ -349,7 +349,7 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     fs::remove_file(&env.log).unwrap();
 
     let cold = env.project("cold", "");
-    let out = env.hooked(&cold, &[]);
+    let out = env.hooked(&cold, "0");
     assert_ok(&out, "cold hooked npm ci");
     let err = stderr_str(&out);
     assert!(err.contains("fast-path status=fallback"), "{err}");
@@ -408,7 +408,7 @@ fn fallback_install_bridges_packages_without_a_sha512_for_the_next_fast_path() {
     fs::remove_file(&env.log).unwrap();
 
     let warm = env.project("warm", "");
-    let out = env.hooked(&warm, &[]);
+    let out = env.hooked(&warm, "1");
     assert_ok(&out, "warm hooked npm ci");
     let err = stderr_str(&out);
     assert!(err.contains("fast-path status=done"), "{err}");

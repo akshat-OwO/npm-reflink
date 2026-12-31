@@ -69,7 +69,7 @@ use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
     DerivedIntegrity, Eligibility, IntegrityFetch, LeftOutPackage, LockfileSave, Plan, PlannedNode,
-    PlannedNodeKind, PrefetchSpec, RegistryManifest,
+    PlannedNodeKind, PrefetchSpec, RegistryManifest, TarballSource,
 };
 pub(crate) use plan::{
     EntryTexts, LockfileSaveReason, ResolvedHere, WorkspaceLinkBins, normalizes_bin_on_materialize,

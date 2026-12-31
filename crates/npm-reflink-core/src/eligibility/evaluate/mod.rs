@@ -128,11 +128,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
     let supports_dev_engines =
         manifests.root.dev_engines.is_some() && config.supports_dev_engines();
-    if let Some(dev_engines) = &manifests.root.dev_engines
-        && supports_dev_engines
-    {
-        check_dev_engines_in(sink, dev_engines, platform, host_libc, &mut engine_eval)?;
-    }
+    let warns_dev_engines = match &manifests.root.dev_engines {
+        Some(dev_engines) if supports_dev_engines => {
+            check_dev_engines_in(sink, dev_engines, platform, host_libc, &mut engine_eval)?
+        }
+        _ => false,
+    };
 
     let workspace_mode = if manifests.root.overrides.is_some() && !workspace_paths.is_empty() {
         config.workspace_override_mode()
@@ -438,6 +439,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             funding: built.funding,
             funding_with_listed_skips: built.funding_with_listed_skips,
             supports_dev_engines,
+            warns_dev_engines,
             bin_dir_step: built.bin_dir_step,
             nodes: built.nodes,
             prefetch: built.prefetch,

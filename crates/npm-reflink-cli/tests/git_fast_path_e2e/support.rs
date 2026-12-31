@@ -56,14 +56,24 @@ pub(super) fn remove_store_entries_named(store: &Path, name: &str) -> usize {
     removed
 }
 
+fn reg_dep_tarball(manifest: &serde_json::Value) -> (Vec<u8>, Integrity) {
+    let package_json = serde_json::to_vec_pretty(manifest).unwrap();
+    build_tgz(&[
+        ("package.json", &package_json, 0o644),
+        ("index.js", b"module.exports = 'reg';\n", 0o644),
+    ])
+}
+
+pub(super) fn reg_dep_sha1() -> String {
+    let manifest = json!({ "name": "reg-dep", "version": "1.0.0", "license": "MIT" });
+    let (tgz, _) = reg_dep_tarball(&manifest);
+    Sha1Digest(Sha1::digest(&tgz).into()).to_sri()
+}
+
 pub(super) fn start_registry(deprecated: Option<&str>) -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let manifest = json!({ "name": "reg-dep", "version": "1.0.0", "license": "MIT" });
-        let package_json = serde_json::to_vec_pretty(&manifest).unwrap();
-        let (tgz, integrity) = build_tgz(&[
-            ("package.json", &package_json, 0o644),
-            ("index.js", b"module.exports = 'reg';\n", 0o644),
-        ]);
+        let (tgz, integrity) = reg_dep_tarball(&manifest);
         let tarball = "/reg-dep/-/reg-dep-1.0.0.tgz";
         let mut version = manifest;
         version["dist"] = json!({

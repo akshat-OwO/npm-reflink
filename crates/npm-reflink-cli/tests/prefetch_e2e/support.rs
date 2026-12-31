@@ -5,6 +5,7 @@ use super::*;
 const MOVED: &str = "/elsewhere";
 const TOKEN: &str = "fixture-token";
 
+#[derive(Clone)]
 pub struct Pkg {
     pub name: String,
     pub tgz: Vec<u8>,
@@ -12,12 +13,23 @@ pub struct Pkg {
     pub dependencies: BTreeMap<String, String>,
     pub bin: Option<(String, String)>,
     pub lock_integrity: LockIntegrity,
+    pub lock_resolved: LockResolved,
+    pub publishes_sha512: bool,
+    pub readme_bytes: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LockIntegrity {
     Sha512,
     Sha1,
+    OtherSha1,
+    Absent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LockResolved {
+    Listed,
+    OverHttps,
     Absent,
 }
 
@@ -31,7 +43,46 @@ impl Pkg {
             dependencies: BTreeMap::new(),
             bin: None,
             lock_integrity: LockIntegrity::Sha512,
+            lock_resolved: LockResolved::Listed,
+            publishes_sha512: true,
+            readme_bytes: 0,
         }
+    }
+
+    pub fn with_lock_resolved(mut self, lock_resolved: LockResolved) -> Self {
+        self.lock_resolved = lock_resolved;
+        self
+    }
+
+    pub fn packument_path(&self) -> String {
+        format!("/{}", self.name.replace('/', "%2f"))
+    }
+
+    pub fn sha1(&self) -> Sha1Digest {
+        Sha1Digest(Sha1::digest(&self.tgz).into())
+    }
+
+    fn packument(&self, base: &str) -> Vec<u8> {
+        let mut dist = serde_json::json!({
+            "tarball": format!("{base}{}", self.tarball_path()),
+            "shasum": self.sha1().0.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        });
+        if self.publishes_sha512 {
+            dist["integrity"] = self.integrity.to_sri().into();
+        }
+        let mut version = serde_json::json!({
+            "name": self.name, "version": "1.0.0", "dist": dist, "dependencies": self.dependencies,
+        });
+        if let Some((name, target)) = &self.bin {
+            version["bin"] = serde_json::json!({ name: target });
+        }
+        let packument = serde_json::json!({
+            "name": self.name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": version },
+            "readme": "r".repeat(self.readme_bytes),
+        });
+        serde_json::to_vec(&packument).unwrap()
     }
 
     pub fn with_lock_integrity(mut self, lock_integrity: LockIntegrity) -> Self {
@@ -122,15 +173,30 @@ impl Fixture {
             .iter()
             .map(|p| (p.tarball_path(), (Serve::Tarball, p.tgz.clone())))
             .collect();
-        for (name, serve) in overrides {
+        for (name, serve) in overrides.iter().filter(|(name, _)| !name.starts_with('/')) {
             let pkg = packages.iter().find(|p| p.name == *name).unwrap();
             routes.get_mut(&pkg.tarball_path()).unwrap().0 = serve.clone();
         }
+        let packuments: Vec<(String, Serve, Pkg)> = packages
+            .iter()
+            .filter(|p| p.lock_resolved == LockResolved::Absent)
+            .map(|p| {
+                let path = p.packument_path();
+                let serve = overrides.iter().find(|(name, _)| *name == path);
+                let serve = serve.map_or(Serve::Tarball, |(_, serve)| serve.clone());
+                (path, serve, p.clone())
+            })
+            .collect();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let pacote_headers = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         let seen_headers = Arc::clone(&pacote_headers);
-        let registry = LocalTarballRegistry::serve_http(move |_| {
+        let registry = LocalTarballRegistry::serve_http(move |base| {
+            routes.extend(
+                packuments
+                    .iter()
+                    .map(|(path, serve, pkg)| (path.clone(), (serve.clone(), pkg.packument(base)))),
+            );
             move |path: &str, head: &str| {
                 seen.lock().unwrap().push(path.to_owned());
                 let lines: Vec<String> = head
@@ -238,13 +304,23 @@ impl Fixture {
         for p in &self.packages {
             let mut entry = serde_json::json!({
                 "version": "1.0.0",
-                "resolved": self.registry.url(&p.tarball_path()),
                 "license": "MIT",
             });
+            let url = self.registry.url(&p.tarball_path());
+            match p.lock_resolved {
+                LockResolved::Listed => entry["resolved"] = url.into(),
+                LockResolved::OverHttps => {
+                    entry["resolved"] = url.replacen("http:", "https:", 1).into();
+                }
+                LockResolved::Absent => {}
+            }
             match p.lock_integrity {
                 LockIntegrity::Sha512 => entry["integrity"] = p.integrity.to_sri().into(),
                 LockIntegrity::Sha1 => {
-                    entry["integrity"] = Sha1Digest(Sha1::digest(&p.tgz).into()).to_sri().into();
+                    entry["integrity"] = p.sha1().to_sri().into();
+                }
+                LockIntegrity::OtherSha1 => {
+                    entry["integrity"] = Sha1Digest([0; 20]).to_sri().into();
                 }
                 LockIntegrity::Absent => {}
             }

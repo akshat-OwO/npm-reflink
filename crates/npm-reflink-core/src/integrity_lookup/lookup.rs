@@ -162,9 +162,13 @@ impl LocalLookup {
             .cacache_dir
             .as_deref()
             .ok_or_else(|| miss(&"npm's cache directory is unknown"))?;
-        let found = self
-            .packument_integrity(cacache_dir, req, version)
-            .map_err(|why| miss(&why))?;
+        let found = match packument_integrity(cacache_dir, req, version) {
+            Ok(found) => found,
+            Err((why, npm_would_fetch)) => {
+                self.fetchable_miss = npm_would_fetch;
+                return Err(miss(&why));
+            }
+        };
         if let Some(key) = key {
             self.remember(&key, found);
         }
@@ -210,39 +214,41 @@ impl LocalLookup {
             }
         }
     }
+}
 
-    fn packument_integrity(
-        &self,
-        cacache_dir: &Path,
-        req: &IntegrityRequest<'_>,
-        version: &str,
-    ) -> Result<FoundIntegrity, String> {
-        let url = req
-            .packument_url
-            .as_deref()
-            .map_err(|why| (*why).to_owned())?;
-        if version.is_empty() {
-            return Err("the lockfile entry has no version".to_owned());
-        }
-        let dist = read_packument_dist(cacache_dir, url, version).map_err(|why| why.to_string())?;
-        let shasum = dist.shasum.as_deref().and_then(Sha1Digest::from_hex);
-        match dist.integrity.as_deref().map(Integrity::parse) {
-            Some(Ok(sha512)) => Ok(FoundIntegrity {
-                sha512,
-                sha1: shasum,
-            }),
-            _ => {
-                let sha1 = shasum
-                    .ok_or_else(|| "the cached packument has no dist integrity".to_owned())?;
-                let fetched = dist
-                    .tarball
-                    .as_deref()
-                    .and_then(|t| req.rewrite.fetch_url(t));
-                map_sha1(cacache_dir, sha1, fetched.as_deref())
-                    .ok_or_else(|| "no cached tarball matches the packument's shasum".to_owned())
-            }
-        }
+fn packument_integrity(
+    cacache_dir: &Path,
+    req: &IntegrityRequest<'_>,
+    version: &str,
+) -> Result<FoundIntegrity, (String, bool)> {
+    let url = req
+        .packument_url
+        .as_deref()
+        .map_err(|why| ((*why).to_owned(), false))?;
+    if version.is_empty() {
+        return Err(("the lockfile entry has no version".to_owned(), false));
     }
+    let dist = read_packument_dist(cacache_dir, url, version)
+        .map_err(|why| (why.to_string(), why != PackumentMiss::Unparseable))?;
+    let shasum = dist.shasum.as_deref().and_then(Sha1Digest::from_hex);
+    if let Some(Ok(sha512)) = dist.integrity.as_deref().map(Integrity::parse) {
+        return Ok(FoundIntegrity {
+            sha512,
+            sha1: shasum,
+        });
+    }
+    let sha1 = shasum.ok_or_else(|| {
+        let why = "the cached packument has no dist integrity";
+        (why.to_owned(), false)
+    })?;
+    let fetched = dist
+        .tarball
+        .as_deref()
+        .and_then(|t| req.rewrite.fetch_url(t));
+    map_sha1(cacache_dir, sha1, fetched.as_deref()).ok_or_else(|| {
+        let why = "no cached tarball matches the packument's shasum";
+        (why.to_owned(), true)
+    })
 }
 
 impl IntegrityLookup for LocalLookup {
