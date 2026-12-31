@@ -1,3 +1,20 @@
+function npmPackumentCache(path, npmDir) {
+  try {
+    const arborist = require.resolve('@npmcli/arborist', { paths: [npmDir] });
+    const PackumentCache = require(path.join(path.dirname(arborist), 'packument-cache.js'));
+    return new PackumentCache();
+  } catch {
+    return new Map();
+  }
+}
+
+function ingestPackumentsWith(worker) {
+  if (packumentIndexState && !packumentIndexState.ingestRawPackument) {
+    packumentIndexState.ingestRawPackument = (src, encoding, cachePath) =>
+      worker.request({ op: 'ingest-packument', src, encoding, cachePath, deleteSrc: true });
+  }
+}
+
 function attachPrefetch(h) {
   const { spawn, fs, path, bin, probedSources, ui, listenForInterrupt } = h;
   const prefetchWorker = (ctx) =>
@@ -9,11 +26,35 @@ function attachPrefetch(h) {
       cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
     });
 
+  let packumentCache = null;
+  const packumentRequests = new Map();
+  const askOncePerPackument = async (ctx, worker, req) => {
+    if (!req.packument) {
+      return {};
+    }
+    if (!packumentCache) {
+      packumentCache = npmPackumentCache(path, ctx.npmDir);
+      ingestPackumentsWith(worker);
+    }
+    if (!packumentRequests.has(req.packument)) {
+      const opts = { ...ctx.opts, packumentCache, retry: { ...ctx.opts.retry, retries: 0 } };
+      const asking = ctx.getFetcher(req.spec, opts).packument();
+      packumentRequests.set(
+        req.packument,
+        asking.then(() => {}),
+      );
+    }
+    await packumentRequests.get(req.packument);
+    return { packumentCache };
+  };
+
   const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
+    const spec = req.spec || `${req.name}@${req.resolved}`;
     if (req.cacheOnly) {
       try {
-        await fetchIntoCache(ctx.pacote, `${req.name}@${req.resolved}`, {
+        await fetchIntoCache(ctx.pacote, spec, {
           ...ctx.opts,
+          ...(await askOncePerPackument(ctx, worker, req)),
           resolved: req.resolved,
           integrity: req.integrity || null,
           ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
@@ -36,9 +77,10 @@ function attachPrefetch(h) {
         bin,
         pacote: ctx.pacote,
         worker,
-        spec: `${req.name}@${req.resolved}`,
+        spec,
         opts: {
           ...ctx.opts,
+          ...(await askOncePerPackument(ctx, worker, req)),
           resolved: req.resolved,
           ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
           ...(req.isRoot ? { _isRoot: true } : {}),
@@ -153,7 +195,7 @@ function attachPrefetch(h) {
         settleBounded(
           requests,
           prefetchLimit(ctx.opts),
-          (req) => requestOrigin(req.resolved),
+          (req) => requestOrigin(req.resolved || req.packument),
           async (req, release) => {
             const wasStreamed = await fetchIntoStore(ctx, worker, req, release);
             streamed += wasStreamed ? 1 : 0;

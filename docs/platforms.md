@@ -96,7 +96,7 @@ A missing, v1 or stale lockfile can require resolution. If only the root name or
 | Area | Falls back when |
 | --- | --- |
 | Local or remote sources | `file:` packages, remote tarballs, non-workspace links, blocked Git sources or Git refs without a full commit. |
-| Package metadata | A package has its own `npm-shrinkwrap.json` or no recoverable SHA-512. |
+| Package metadata | A package has its own `npm-shrinkwrap.json` or an entry without a SHA-512 that npm-reflink [can't look up or fetch](how-it-works.md#lockfile-entries-without-a-sha-512). |
 | Bundles | npm must download a bundled copy again because it lacks declared contents. Before 11.6.2, a bundled link can also point to a skipped package after a version conflict. |
 | `package.json` | Root `overrides` npm-reflink can't verify, such as a dist-tag or a Git value. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. |
 | Scripts | On npm 12, the root project has a `preinstall` script. On npm 11.16 and later, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, or a workspace sets `allowScripts`. |
