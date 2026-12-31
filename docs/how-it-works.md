@@ -98,10 +98,19 @@ This happens on `npm ci`, and on `npm install` when `node_modules` is empty, inc
 - with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
 - in a project with Git dependencies, after npm resolves the tree or with `install-strategy=linked`;
 - with `before` or `min-release-age`, for entries without `resolved`;
-- when `resolved` names another registry than the configured one, and npm would rewrite its host;
+- when npm may rewrite the host of `resolved` and the result isn't certain: the URL has a query or a login, or `replace-registry-host` is a full URL on npm 11;
 - when the request fails, the packument doesn't list the version, the contents don't match the lockfile's `sha1-` integrity, or the registry's `no-store` keeps the response out of npm's cache.
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.
+
+### Tarballs on another registry
+
+A lockfile written against a mirror keeps the mirror's URLs, and npm downloads from them whatever `registry` is set to. The Fast-Path does the same. It uses the stored copy, or downloads from the URL npm would use after `replace-registry-host`, and leaves `resolved` in both lockfiles as npm does. A login goes only to the host it is configured for, also after a redirect.
+
+These entries stay with npm:
+
+- where `allow-remote` isn't `all`, so by default on npm 12. npm refuses most of them with `EALLOWREMOTE`;
+- where npm would name a package for `allowScripts` after its dependents, because its URL has a query or isn't `<name>-<version>.tgz` under `/-/`, and the project lists allowed scripts or depends on it through an `npm:` alias.
 
 ### Registry checks and timing
 

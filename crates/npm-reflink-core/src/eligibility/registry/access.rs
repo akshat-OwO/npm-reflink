@@ -257,7 +257,7 @@ fn decode_password(encoded: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn has_userinfo(url: &str) -> bool {
+pub(super) fn has_userinfo(url: &str) -> bool {
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };

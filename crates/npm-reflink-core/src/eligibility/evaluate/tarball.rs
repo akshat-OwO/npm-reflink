@@ -1,4 +1,5 @@
 use super::*;
+use crate::policy::version_from_tgz;
 
 pub(super) fn tarball_integrity(
     entry: &LockfilePackage<'_>,
@@ -31,6 +32,25 @@ pub(super) fn tarball_integrity(
         rewrite: tarball_rewrite(effective),
     });
     found.ok().map(|found| found.sha512)
+}
+
+impl PlanContext<'_> {
+    fn names_scripts_by_edge(&self, loc: &str, resolved: &str) -> bool {
+        if version_from_tgz(resolved).is_some() && !resolved.contains('?') {
+            return false;
+        }
+        let is_alias = self
+            .graph
+            .incoming_specs
+            .get(loc)
+            .into_iter()
+            .flatten()
+            .any(|spec| spec.trim().starts_with("npm:"));
+        self.config.defines_script_policy_keys()
+            && (is_alias
+                || self.manifests.root.allow_scripts.is_some()
+                || self.config.lists_allowed_scripts())
+    }
 }
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
@@ -111,6 +131,18 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     graph.edges_in.get(loc_str),
                     graph.incoming_specs.get(loc_str),
                 ) {
+                    Ok(fetch)
+                        if fetch.is_elsewhere && ctx.names_scripts_by_edge(loc_str, resolved) =>
+                    {
+                        self.sink.report(IneligibleReason::NonRegistryResolved {
+                            path: loc_str.to_owned(),
+                            resolved: Some(resolved.to_owned()),
+                            detail: "npm names it for `allowScripts` after the packages that \
+                                     depend on it"
+                                .to_owned(),
+                        })?;
+                        Err(())
+                    }
                     Ok(fetch) => {
                         registry_fetch = Some(fetch);
                         Ok(Some(resolved))

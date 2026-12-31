@@ -62,10 +62,17 @@ pub(in crate::eligibility) fn npm_tarball_fetch_url(
     replace_registry_host: &str,
     npm_major: Option<u32>,
 ) -> Option<String> {
-    if resolved.contains(['?', '#']) || registry.contains(['?', '#']) {
+    if resolved.contains('#') || registry.contains(['?', '#']) {
         return None;
     }
     let parsed = ParsedHttpUrl::parse(resolved)?;
+    if let Some((_, query)) = resolved.split_once('?') {
+        let url = request_cache_url(&parsed)?;
+        return (!pacote_replaces_host(&parsed, replace_registry_host)
+            && !arborist_may_replace_host(&parsed, replace_registry_host)
+            && is_plain_query(query))
+        .then(|| format!("{url}?{query}"));
+    }
     let rewritten = if npm_major == Some(10) {
         arborist_registry_resolved_npm10(&parsed, registry, replace_registry_host)
     } else {
@@ -114,11 +121,41 @@ pub(super) fn arborist_registry_resolved_npm10(
     })
 }
 
-fn pacote_remote_fetch_url(
-    url: &ParsedHttpUrl,
-    registry: &str,
-    replace_registry_host: &str,
-) -> Option<ParsedHttpUrl> {
+pub(super) fn moves_to_registry(
+    resolved: &str,
+    resolved_url: &ParsedHttpUrl,
+    moved: &ParsedHttpUrl,
+    effective: &EffectiveConfig,
+) -> bool {
+    let EffectiveConfig {
+        registry,
+        replace_registry_host,
+        ..
+    } = effective;
+    if has_userinfo(resolved) || has_userinfo(registry) || registry.contains(['?', '#']) {
+        return false;
+    }
+    if effective.npm_major != Some(11) {
+        return true;
+    }
+    effective.allow_remote_mode() == AllowSourceMode::All
+        && arborist_registry_resolved_npm10(resolved_url, registry, replace_registry_host).as_ref()
+            == Some(moved)
+}
+
+fn is_plain_query(query: &str) -> bool {
+    !query.is_empty()
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&()*+,;=:@%/?".contains(&b))
+}
+
+fn arborist_may_replace_host(url: &ParsedHttpUrl, replace_registry_host: &str) -> bool {
+    let rrh = normalized_replace_registry_host(replace_registry_host);
+    rrh == "always" || rrh.contains(['/', '\\', ':']) || rrh.eq_ignore_ascii_case(&url.host)
+}
+
+fn pacote_replaces_host(url: &ParsedHttpUrl, replace_registry_host: &str) -> bool {
     let rrh = normalized_replace_registry_host(replace_registry_host);
     let default_port = if url.scheme == "https" { 443 } else { 80 };
     let host = if url.port == default_port {
@@ -126,7 +163,15 @@ fn pacote_remote_fetch_url(
     } else {
         format!("{}:{}", url.host, url.port)
     };
-    if rrh == "never" || (rrh != "always" && rrh != host) {
+    rrh != "never" && (rrh == "always" || rrh == host)
+}
+
+fn pacote_remote_fetch_url(
+    url: &ParsedHttpUrl,
+    registry: &str,
+    replace_registry_host: &str,
+) -> Option<ParsedHttpUrl> {
+    if !pacote_replaces_host(url, replace_registry_host) {
         return Some(url.clone());
     }
     if url.path.starts_with("//") || url.path.starts_with("/\\") {
