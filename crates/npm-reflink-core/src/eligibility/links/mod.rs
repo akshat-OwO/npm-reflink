@@ -16,7 +16,7 @@ pub(super) fn resolved_link_target<'a>(
     packages.get(target.as_str())
 }
 
-fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
+pub(crate) fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
     if spec_rel.starts_with('/') || spec_rel.contains('\\') {
         return None;
     }
@@ -203,7 +203,7 @@ fn validate_non_workspace_link<'e>(
     else {
         return Err(reject());
     };
-    let mut has_dir_edge = false;
+    let mut has_dir_edge = graph.folders_from_overrides.contains(target);
     for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
         if let Some(dir_rel) = parse_dir_spec_path(spec) {
             if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {

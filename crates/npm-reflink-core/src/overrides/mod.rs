@@ -4,7 +4,11 @@ use std::{
 };
 
 use crate::{
-    eligibility::{IneligibleReason, edge_specs, resolve_dep_location, resolve_link_target},
+    eligibility::{
+        IneligibleReason, edge_specs, git_entry_matches, is_inside_node_modules,
+        names_git_repository, parse_dir_spec_path, resolve_dep_location, resolve_link_target,
+        resolve_relpath_from,
+    },
     lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
     npm_semver::{MAX_LENGTH, Range, Version, is_js_whitespace},
 };
@@ -22,7 +26,7 @@ use npm10::{
     npm10_toggle_ends_applied,
 };
 use override_tree::{Context, OverrideTree, ROOT, SetId};
-use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, resolve_reference};
+use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, parse_source_value, resolve_reference};
 pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +53,14 @@ pub(crate) struct OverrideRuntime {
 pub(crate) type OverriddenEdges = BTreeSet<(String, String)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceEdge {
+    pub from: String,
+    pub name: String,
+    pub raw_spec: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedAgainEdge {
     pub from: String,
     pub name: String,
@@ -59,6 +71,7 @@ pub(crate) struct ResolvedAgainEdge {
 #[derive(Debug, Default)]
 pub(crate) struct VerifiedOverrides {
     pub overridden: OverriddenEdges,
+    pub sources: Vec<SourceEdge>,
     pub resolved_again: Vec<ResolvedAgainEdge>,
 }
 

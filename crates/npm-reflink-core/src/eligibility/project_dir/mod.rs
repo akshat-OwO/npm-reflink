@@ -10,6 +10,7 @@ pub struct EvaluatedDir {
     pub argv: Vec<String>,
     pub integrity_lookup: LookupStats,
     pub resolvable: bool,
+    pub if_resolved: Option<Box<Plan>>,
     pub if_resolved_unchanged: Option<PlanIfUnchanged>,
     pub installs_if_confirmed: bool,
     pub unresolvable_because: Option<&'static str>,

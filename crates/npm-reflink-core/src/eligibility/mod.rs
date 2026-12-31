@@ -49,9 +49,11 @@ use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;
 use git::*;
+pub(crate) use git::{git_entry_matches, names_git_repository};
 pub(crate) use install_options::should_omit;
 use install_options::*;
 pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};
+pub(crate) use links::resolve_relpath_from;
 use links::*;
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
@@ -90,7 +92,7 @@ pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons
 pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
-pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url};
+pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url, parse_dir_spec_path};
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;
 

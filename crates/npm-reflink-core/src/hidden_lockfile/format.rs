@@ -199,7 +199,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = root_flags(source_obj);
-    if plan.command == InstallCommand::Ci {
+    if plan.command == InstallCommand::Ci && plan.recomputed.unsaved_root.is_none() {
         for key in ["name", "version"] {
             if let Some(value) = source_obj.get(key) {
                 root.insert(key.to_owned(), value.clone());

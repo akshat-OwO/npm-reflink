@@ -188,7 +188,7 @@ fn git_entries_npm_might_handle_differently_fall_back() {
         &'a [(&'a str, &'a str)],
         &'a str,
     );
-    let cases: [GitCase<'_>; 11] = [
+    let cases: [GitCase<'_>; 15] = [
         ("SHA-256 on npm 10", "github:example/my-git-pkg".into(), sha256_resolved.clone(), "10.9.9", &[], "SHA-256"),
         ("other commit", GIT_SPEC.replace("0123", "fedc"), GIT_RESOLVED.into(), "11.6.2", &[], "names another commit"),
         ("upper-case commit", "git+https://github.com/example/my-git-pkg.git#0123456789ABCDEF0123456789ABCDEF01234567".into(), GIT_RESOLVED.into(), "11.6.2", &[], "names another commit"),
@@ -196,6 +196,10 @@ fn git_entries_npm_might_handle_differently_fall_back() {
         ("other local repo", "git+file:///tmp/repo-b".into(), "git+file:///tmp/repo-a#0123456789abcdef0123456789abcdef01234567".into(), "11.6.2", &[], "may name another repository"),
         ("explicit port", "git+ssh://git@github.com:22/example/my-git-pkg.git".into(), GIT_RESOLVED.into(), "11.6.2", &[], "may name another repository"),
         ("semver range", "github:example/my-git-pkg#semver:^1.0.0".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
+        ("encoded semver range", "github:example/my-git-pkg#semver%3A%5E2".into(), GIT_RESOLVED.into(), "10.9.9", &[], "encoded Git fragment"),
+        ("41 hex digits", format!("{GIT_SPEC}0"), GIT_RESOLVED.into(), "11.6.2", &[], "names another commit"),
+        ("semver range in a folder", "github:example/my-git-pkg#path:x::semver:^2".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
+        ("other commit in a folder", GIT_SPEC.replace("#0123", "#path:x::fedc"), GIT_RESOLVED.into(), "11.6.2", &[], "names another commit"),
         ("path spec", "./my-git-pkg".into(), GIT_RESOLVED.into(), "11.6.2", &[], "not a Git spec"),
         ("unpinned resolved", GIT_SPEC.into(), "git+ssh://git@github.com/example/my-git-pkg.git#main".into(), "11.6.2", &[], "Git dependency"),
         ("replace-registry-host=always", GIT_SPEC.into(), GIT_RESOLVED.into(), "11.6.2", &[("npm_config_replace_registry_host", "always")], "replace-registry-host"),

@@ -290,7 +290,7 @@ fn finished_process() -> u32 {
     child.id()
 }
 
-fn package(name: &'static str, version: &'static str, fields: Value) -> Published {
+pub(super) fn package(name: &'static str, version: &'static str, fields: Value) -> Published {
     Published {
         name,
         version,
@@ -325,7 +325,7 @@ fn bundling_host(part: &str, part_versions: &[&'static str]) -> Vec<Published> {
     published
 }
 
-fn replace_repository(repo: &Path) -> String {
+pub(super) fn replace_repository(repo: &Path) -> String {
     if repo.exists() {
         npm_reflink_testing::remove_tree(repo).unwrap();
     }
@@ -342,7 +342,7 @@ fn replace_repository(repo: &Path) -> String {
     git(repo, &["rev-parse", "HEAD"])
 }
 
-struct Registry {
+pub(super) struct Registry {
     server: LocalTarballRegistry,
     routes: Arc<Mutex<Option<Routes>>>,
     notifies: Arc<AtomicBool>,
@@ -388,17 +388,17 @@ impl Registry {
     }
 }
 
-struct SideBySide {
+pub(super) struct SideBySide {
     work: TempDir,
     registry: Registry,
     hook: PathBuf,
     vanilla: PathBuf,
-    hooked: PathBuf,
+    pub(super) hooked: PathBuf,
     hardlinks: &'static str,
 }
 
 impl SideBySide {
-    fn new(published: &[Published], pkg: &Value) -> Self {
+    pub(super) fn new(published: &[Published], pkg: &Value) -> Self {
         let work = TempDir::new().unwrap();
         for folder in ["scratch", "home"] {
             fs::create_dir_all(work.path().join(folder)).unwrap();
@@ -431,7 +431,7 @@ impl SideBySide {
             })
     }
 
-    fn write(&self, file: &str, contents: &str) {
+    pub(super) fn write(&self, file: &str, contents: &str) {
         for project in [&self.vanilla, &self.hooked] {
             let path = project.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -439,7 +439,7 @@ impl SideBySide {
         }
     }
 
-    fn write_npmrc(&self, more: &str) {
+    pub(super) fn write_npmrc(&self, more: &str) {
         let registry = self.registry.server.url("/");
         self.write(
             ".npmrc",
@@ -463,7 +463,7 @@ impl SideBySide {
         .unwrap()
     }
 
-    fn install(&self, args: &[&str], path: &str) -> Output {
+    pub(super) fn install(&self, args: &[&str], path: &str) -> Output {
         let at = |name: &str| self.work.path().join(name);
         let npm = isolated_npm_cmd(&self.vanilla, &at("scratch"), &at("vanilla-cache"))
             .args(args)

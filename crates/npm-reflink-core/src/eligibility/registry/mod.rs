@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn parse_dir_spec_path(spec: &str) -> Option<&str> {
+pub(crate) fn parse_dir_spec_path(spec: &str) -> Option<&str> {
     let inner = spec.trim();
     inner
         .get(..5)
