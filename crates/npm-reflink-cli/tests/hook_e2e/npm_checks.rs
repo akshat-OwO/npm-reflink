@@ -449,15 +449,17 @@ fn real_npm_engine_checks_match_npm() {
         );
     }
 
-    let warnings = |out: &Output| -> Vec<String> {
+    let script_ran = "postinstall ran";
+    let warnings_and_script = |out: &Output| -> Vec<String> {
         stderr_str(out)
             .lines()
-            .filter(|l| l.starts_with("npm warn"))
+            .filter(|l| l.starts_with("npm warn") || *l == script_ran)
             .map(str::to_owned)
             .collect()
     };
     let mut warned_root = bad_root("dev-engines-warn");
-    warned_root["scripts"] = serde_json::json!({ "postinstall": "node -e 0" });
+    warned_root["scripts"] =
+        serde_json::json!({ "postinstall": format!("node -e \"console.error('{script_ran}')\"") });
     warned_root["devEngines"] = serde_json::json!({
         "runtime": [
             { "name": "bun", "onFail": "error" },
@@ -470,15 +472,22 @@ fn real_npm_engine_checks_match_npm() {
         ],
         "os": { "name": "nonexistent-os", "onFail": "warn" }
     });
-    for (label, rc, env, args, repeat) in [
+    for (label, rc, env, runs) in [
         (
             "without scripts, among npm's config warnings",
             "not-an-npm-setting=1\n",
             &[("npm_config_not_a_setting_either", "1")][..],
-            &["ci", "--ignore-scripts"][..],
-            Some(&["install", "--ignore-scripts"][..]),
+            &[
+                (&["ci", "--ignore-scripts"][..], "done"),
+                (&["install", "--ignore-scripts"], "noop"),
+            ][..],
         ),
-        ("before scripts run", "", &[][..], &["ci"][..], None),
+        (
+            "before scripts run",
+            "",
+            &[][..],
+            &[(&["ci"][..], "done")][..],
+        ),
     ] {
         let [vanilla, hooked] = twins(
             warned_root.clone(),
@@ -486,28 +495,36 @@ fn real_npm_engine_checks_match_npm() {
             serde_json::json!({ "node": ">=999.0.0" }),
             rc,
         );
-        let v_out = run_with(vanilla.path(), false, args, env);
-        let v_warnings = warnings(&v_out);
-        assert!(v_out.status.success(), "{label}: {}", stderr_str(&v_out));
-        assert_eq!(
-            v_warnings.iter().any(|l| l.contains("EBADDEVENGINES")),
-            active_npm_supports_dev_engines(),
-            "{label}: {v_warnings:?}"
-        );
-        for (args, status) in [(Some(args), "done"), (repeat, "noop")] {
-            let Some(args) = args else { continue };
+        for (args, status) in runs {
+            let v_out = run_with(vanilla.path(), false, args, env);
+            let v_lines = warnings_and_script(&v_out);
+            assert!(v_out.status.success(), "{label}: {}", stderr_str(&v_out));
+            assert_eq!(
+                v_lines.iter().any(|l| l.contains("EBADDEVENGINES")),
+                active_npm_supports_dev_engines(),
+                "{label}: {v_lines:?}"
+            );
+            assert_eq!(
+                v_lines.iter().any(|l| l == script_ran),
+                !args.contains(&"--ignore-scripts"),
+                "{label}: {v_lines:?}"
+            );
             let h_out = run_with(hooked.path(), true, args, env);
             let h_stderr = stderr_str(&h_out);
             assert!(
                 h_out.status.success() && h_stderr.contains(&format!("fast-path status={status}")),
                 "{label}, npm {args:?}: expected Fast-Path {status}, got: {h_stderr}"
             );
-            assert_eq!(warnings(&h_out), v_warnings, "{label}, npm {args:?}");
+            assert_eq!(
+                warnings_and_script(&h_out),
+                v_lines,
+                "{label}, npm {args:?}"
+            );
+            assert_trees_match_npm(
+                &snapshot_tree(&vanilla.path().join("node_modules")),
+                &snapshot_tree(&hooked.path().join("node_modules")),
+            );
         }
-        assert_trees_match_npm(
-            &snapshot_tree(&vanilla.path().join("node_modules")),
-            &snapshot_tree(&hooked.path().join("node_modules")),
-        );
     }
 
     let [v_bad, h_bad] = twins(
