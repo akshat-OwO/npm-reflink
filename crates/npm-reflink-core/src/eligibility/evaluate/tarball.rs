@@ -35,17 +35,18 @@ pub(super) fn tarball_integrity(
 }
 
 impl PlanContext<'_> {
-    fn names_scripts_by_edge(&self, loc: &str, resolved: &str) -> bool {
+    fn names_scripts_by_edge(&self, loc: &str, resolved: &str, is_renamed: bool) -> bool {
         if version_from_tgz(resolved).is_some() && !resolved.contains('?') {
             return false;
         }
-        let is_alias = self
-            .graph
-            .incoming_specs
-            .get(loc)
-            .into_iter()
-            .flatten()
-            .any(|spec| spec.trim().starts_with("npm:"));
+        let is_alias = is_renamed
+            || self
+                .graph
+                .incoming_specs
+                .get(loc)
+                .into_iter()
+                .flatten()
+                .any(|spec| spec.trim().starts_with("npm:"));
         self.config.defines_script_policy_keys()
             && (is_alias
                 || self.manifests.root.allow_scripts.is_some()
@@ -132,7 +133,12 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     graph.incoming_specs.get(loc_str),
                 ) {
                     Ok(fetch)
-                        if fetch.is_elsewhere && ctx.names_scripts_by_edge(loc_str, resolved) =>
+                        if fetch.is_elsewhere
+                            && ctx.names_scripts_by_edge(
+                                loc_str,
+                                resolved,
+                                pkg_name != folder_name,
+                            ) =>
                     {
                         self.sink.report(IneligibleReason::NonRegistryResolved {
                             path: loc_str.to_owned(),

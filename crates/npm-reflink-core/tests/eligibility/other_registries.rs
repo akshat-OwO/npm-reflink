@@ -131,3 +131,34 @@ fn leaves_script_names_only_npm_can_tell_to_npm() {
         );
     }
 }
+
+#[test]
+fn leaves_the_script_name_of_an_overridden_alias_to_npm() {
+    let root = j(
+        r#"{"name":"app","version":"1.0.0","dependencies":{"needs-foo":"1.0.0"},"overrides":{"foo":"npm:bar@1.0.0"}}"#,
+    );
+    for (resolved, expected) in [(MIRROR, from(MIRROR)), (LEGACY, Outcome::LeftToNpm)] {
+        let packages = json!({
+            "node_modules/needs-foo": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/needs-foo/-/needs-foo-1.0.0.tgz",
+                "integrity": ZERO_SRI,
+                "dependencies": {"foo": "^2.0.0"},
+            },
+            "node_modules/foo": {
+                "name": "bar",
+                "version": "1.0.0",
+                "resolved": resolved,
+                "integrity": ZERO_SRI,
+            },
+        });
+        assert_eq!(
+            outcome(
+                eval_lock("ci", &[], &config("11.21.3", ""), &root, packages),
+                resolved
+            ),
+            expected,
+            "{resolved}"
+        );
+    }
+}

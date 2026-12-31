@@ -127,6 +127,12 @@ fn keeps_credentials_on_the_host_they_are_for() {
             None,
         ),
         (
+            "the token of a registry at another path of the same host",
+            "registry=https://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "https://mirror.test/repo-b/react/-/react-19.0.0.tgz",
+            Some("Bearer repo-a"),
+        ),
+        (
             "the token of the same host at another port",
             "registry=https://mirror.test:8443/\n//mirror.test:8443/:_authToken=port",
             mirror,
