@@ -105,6 +105,10 @@ impl LocalLookup {
         self.publish_times.defers = true;
     }
 
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.publish_times.deferred.is_empty()
+    }
+
     pub(crate) fn take_deferred(&mut self) -> bool {
         !std::mem::take(&mut self.publish_times.deferred).is_empty()
     }

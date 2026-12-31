@@ -1,5 +1,27 @@
 use super::*;
 
+fn bundle_that_loses_a_package<'p>(plan: &'p Plan, lockfile: &Lockfile<'_>) -> Option<&'p str> {
+    let mut lost: BTreeMap<&str, &str> = lockfile
+        .packages
+        .iter()
+        .filter(|(_, entry)| entry.extraneous && entry.in_bundle)
+        .filter_map(|(path, _)| Some((path.as_ref(), path.rsplit_once("/node_modules/")?.0)))
+        .filter(|(path, _)| !plan.unpack_skips.bundled.contains(*path))
+        .collect();
+    if lost.is_empty() || plan.is_linked() {
+        return None;
+    }
+    for node in &plan.nodes {
+        lost.remove(node.path.as_str());
+    }
+    let bundlers: BTreeSet<&str> = lost.into_values().collect();
+    plan.nodes
+        .iter()
+        .filter(|node| node.has_bundle_dependencies)
+        .map(|node| node.path.as_str())
+        .find(|path| bundlers.contains(path))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the public wrappers' arguments plus the reason sink"
@@ -144,10 +166,22 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
     if S::STOPS_AT_FIRST {
         lookup.defer_publish_times();
     }
-    let evaluated = evaluate(&mut lookup).and_then(|plan| match lookup.read_deferred() {
-        Ok(false) => Ok(plan),
-        Ok(true) => evaluate(&mut lookup),
-        Err(TooNew { path, detail }) => Err(missing_resolved(&path, &release_age_detail(&detail))),
+    let evaluated = evaluate(&mut lookup).and_then(|plan| {
+        if lookup.has_deferred()
+            && let Some(bundler) = bundle_that_loses_a_package(&plan, &lockfile)
+        {
+            return Err(missing_resolved(
+                bundler,
+                &release_age_detail("npm removes a package from its bundle"),
+            ));
+        }
+        match lookup.read_deferred() {
+            Ok(false) => Ok(plan),
+            Ok(true) => evaluate(&mut lookup),
+            Err(TooNew { path, detail }) => {
+                Err(missing_resolved(&path, &release_age_detail(&detail)))
+            }
+        }
     });
     lookup.take_deferred();
     let decision = match evaluated {
