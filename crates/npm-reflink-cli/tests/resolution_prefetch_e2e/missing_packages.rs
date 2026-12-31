@@ -7,6 +7,16 @@ const INSTALL: [&str; 3] = ["install", "--no-audit", "--no-fund"];
 const CI: [&str; 3] = ["ci", "--no-audit", "--no-fund"];
 const DONE: &str = "post-resolve fast-path: status=done";
 
+#[cfg(test)]
+fn tarballs(requests: Vec<String>) -> Vec<String> {
+    let mut paths: Vec<String> = requests
+        .into_iter()
+        .filter(|path| path.ends_with(".tgz"))
+        .collect();
+    paths.sort();
+    paths
+}
+
 #[test]
 fn packages_missing_after_npm_resolved_are_downloaded_once_and_installed_as_npm_does() {
     if !assert_npm_available() {
@@ -15,17 +25,9 @@ fn packages_missing_after_npm_resolved_are_downloaded_once_and_installed_as_npm_
     let fx = Fixture::new();
     let vanilla = fx.project("vanilla");
     fx.vanilla(&vanilla, &INSTALL);
-    let vanilla_tarballs = |requests: Vec<String>| {
-        let mut paths: Vec<String> = requests
-            .into_iter()
-            .filter(|path| path.ends_with(".tgz"))
-            .collect();
-        paths.sort();
-        paths
-    };
     let helper = tarball_path("plat-helper", "1.0.0");
     let keeps_helper = vanilla.join("node_modules/plat-helper").exists();
-    let every_tarball: Vec<String> = vanilla_tarballs(fx.take_requests())
+    let every_tarball: Vec<String> = tarballs(fx.take_requests())
         .into_iter()
         .filter(|path| keeps_helper || *path != helper)
         .collect();
@@ -41,8 +43,7 @@ fn packages_missing_after_npm_resolved_are_downloaded_once_and_installed_as_npm_
         let err = stderr_str(&out);
         assert!(err.contains(DONE), "{label}: {err}");
         assert_eq!(extract_counts(&err), (0, 0, 0), "{label}: {err}");
-        let tarballs = vanilla_tarballs(fx.take_requests());
-        assert_eq!(tarballs, expected, "{label}: {err}");
+        assert_eq!(tarballs(fx.take_requests()), expected, "{label}: {err}");
     };
 
     let hooked = fx.project("hooked");
@@ -57,7 +58,7 @@ fn packages_missing_after_npm_resolved_are_downloaded_once_and_installed_as_npm_
     let extra = json!({ "extra": "1.0.0" });
     let fresh_vanilla = changed("vanilla-outdated", &extra);
     fx.vanilla(&fresh_vanilla, &INSTALL);
-    let missing = vanilla_tarballs(fx.take_requests());
+    let missing = tarballs(fx.take_requests());
     assert!(missing.contains(&tarball_path("extra", "1.0.0")));
     let label = "one package is missing with an outdated lockfile";
     let fresh = changed("outdated", &extra);
@@ -83,6 +84,14 @@ fn with_only_sha1(lock: &str, cache: &Path, name: &str) -> String {
     let sha512 = Integrity::parse(integrity.as_str().unwrap()).unwrap();
     let tarball = fs::read(content_path(&cache.join("_cacache"), &sha512)).unwrap();
     *integrity = json!(Sha1Digest(Sha1::digest(&tarball).into()).to_sri());
+    format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap())
+}
+
+#[cfg(test)]
+fn without_bundled(lock: &str) -> String {
+    let mut parsed: Value = serde_json::from_str(lock).unwrap();
+    let packages = parsed["packages"].as_object_mut().unwrap();
+    packages.retain(|_, entry| entry["inBundle"] != true);
     format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap())
 }
 
@@ -157,4 +166,51 @@ fn a_missing_package_that_fails_to_download_is_left_to_npm() {
         );
     }
     assert!(find_reflink_leftovers(&hooked).is_empty(), "{err}");
+}
+
+#[test]
+fn an_installed_tree_downloads_only_what_npm_downloads_with_a_cold_store() {
+    if !assert_npm_available() {
+        return;
+    }
+    for name in ["dev-tool", "optional-bundler"] {
+        let fx = Fixture::new();
+        let bundler = json!({ "optional-bundler": "1.0.0" });
+        let vanilla = fx.project_with("vanilla", "optionalDependencies", &bundler);
+        fx.vanilla(&vanilla, &INSTALL);
+        for file in ["package-lock.json", "node_modules/.package-lock.json"] {
+            let lock = fs::read_to_string(vanilla.join(file)).unwrap();
+            let changed = if name == "dev-tool" {
+                with_only_sha1(&lock, &fx.cache("vanilla"), name)
+            } else {
+                without_bundled(&lock)
+            };
+            fs::write(vanilla.join(file), changed).unwrap();
+        }
+        let manifest = vanilla.join("package.json");
+        let mut root: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        root["dependencies"]["extra"] = json!("1.0.0");
+        fs::write(&manifest, root.to_string()).unwrap();
+        let hooked = vanilla.with_file_name("hooked");
+        let copied = Command::new("cp")
+            .arg("-pR")
+            .args([&vanilla, &hooked])
+            .status();
+        assert!(copied.unwrap().success());
+        fx.take_requests();
+
+        let npm = isolated_npm_cmd(&vanilla, fx.scratch.path(), &fx.cache("cold"))
+            .args(INSTALL)
+            .output()
+            .unwrap();
+        assert_ok(&npm, name);
+        let expected = tarballs(fx.take_requests());
+        assert!(expected.contains(&tarball_path("extra", "1.0.0")), "{name}");
+
+        let out = fx.hooked(&hooked, &fx.cache("hooked"), &INSTALL);
+        let err = stderr_str(&out);
+        assert!(!err.contains("missing packages"), "{name}: {err}");
+        assert_eq!(tarballs(fx.take_requests()), expected, "{name}: {err}");
+        assert_project_parity(&vanilla, &hooked, &[], name);
+    }
 }

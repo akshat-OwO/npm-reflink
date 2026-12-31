@@ -113,6 +113,14 @@ fn versions() -> Vec<Version> {
             json!({ "dependencies": { "plain": "latest" }, "bundleDependencies": ["plain"] }),
         ),
         version("plain", "1.0.0", json!({})),
+        version(
+            "optional-bundler",
+            "1.0.0",
+            json!({
+                "dependencies": { "plain": "1.0.0", "plat-helper": "^1.0.0" },
+                "bundleDependencies": ["plain"],
+            }),
+        ),
     ]
 }
 

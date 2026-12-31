@@ -105,10 +105,73 @@ const download = async (finishAfter) => {
 });
 "#;
 
-#[test]
-fn waiting_for_the_network_does_not_use_up_the_time_limit() {
+const LEFT_TO_NPM: &str = r#"
+const assert = require('node:assert/strict');
+const { postResolveDownloads } = require(process.argv[1]);
+
+const HOST = 'https://registry.example.test';
+const request = (name, fields) => ({
+  name,
+  location: `node_modules/${name}`,
+  resolved: `${HOST}/${name}.tgz`,
+  integrity: `sha512-${Buffer.alloc(64, name).toString('base64')}`,
+  ...fields,
+});
+const onlySha1 = request('only-sha1', { integrity: 'sha1-AAAA', cacheOnly: true });
+
+const leave = async (requests, failed) => {
+  const started = [];
+  const release = [];
+  const stream = (spec) => {
+    const name = spec.split('@')[0];
+    started.push(name);
+    return new Promise((resolve, reject) => {
+      if (name.startsWith('broken')) {
+        reject(new Error('404'));
+      } else {
+        release.push(resolve);
+      }
+    });
+  };
+  const x = {
+    resolveInflight: new Map(),
+    resolvePrefetched: new Set(),
+    ensureClient: () => ({}),
+    pacote: { tarball: { stream } },
+  };
+  const downloads = postResolveDownloads(x, { options: { maxSockets: 1 } }, new Map(), true);
+  assert.equal(downloads.start(requests), null);
+  assert.equal(await downloads.stored([failed]), `${failed.location} failed to download`);
+  let left = false;
+  const leaving = downloads.leaveToNpm().then(() => {
+    left = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  return { started, release, leaving, left: () => left };
+};
+
+(async () => {
+  const broken = request('broken');
+  const held = ['held-a', 'held-b'].map((name) => request(name));
+  const queued = await leave([broken, ...held, onlySha1], broken);
+  assert.ok(queued.left(), 'npm waits for a download that never started');
+  assert.deepEqual(queued.started, ['broken', 'held-a', 'held-b']);
+
+  const alsoBroken = request('broken-too');
+  const running = await leave([onlySha1, alsoBroken], alsoBroken);
+  assert.ok(!running.left(), 'npm would request a tarball that is still downloading');
+  running.release.forEach((finish) => finish());
+  await running.leaving;
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+#[cfg(test)]
+fn run_script(script: &str) {
     let out = Command::new("node")
-        .args(["-e", SCRIPT])
+        .args(["-e", script])
         .arg(hook_bundle_path())
         .env_remove("NODE_OPTIONS")
         .output()
@@ -119,4 +182,14 @@ fn waiting_for_the_network_does_not_use_up_the_time_limit() {
         String::from_utf8_lossy(&out.stdout),
         stderr_str(&out),
     );
+}
+
+#[test]
+fn waiting_for_the_network_does_not_use_up_the_time_limit() {
+    run_script(SCRIPT);
+}
+
+#[test]
+fn an_install_left_to_npm_waits_only_for_downloads_that_started() {
+    run_script(LEFT_TO_NPM);
 }

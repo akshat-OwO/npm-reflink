@@ -53,6 +53,7 @@ for (const name of [
   'postResolveTreeDecline',
   'postResolveDiff',
   'postResolveGrant',
+  'postResolveDownloads',
   'runPostResolve',
   'postResolveTreeFacts',
   'postResolvePutBackBundled',

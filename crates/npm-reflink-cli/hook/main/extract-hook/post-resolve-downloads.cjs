@@ -6,7 +6,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
   const { resolveInflight, resolvePrefetched, ensureClient, spawn, bin, pacote } = x;
   const opts = { ...arb.options, retry: { ...arb.options.retry, retries: 0 } };
   const cached = new Set();
-  const caching = [];
+  const caching = new Set();
   let leftToNpm = false;
 
   const download = async (req, onDownloaded) => {
@@ -33,10 +33,13 @@ function postResolveDownloads(x, arb, pending, fresh) {
     });
   };
 
-  const run = async ({ req, key, finish }, release) => {
+  const run = async ({ req, key, done, finish }, release) => {
     try {
-      if (req.cacheOnly && leftToNpm) {
-        return;
+      if (req.cacheOnly) {
+        if (leftToNpm) {
+          return;
+        }
+        caching.add(done);
       }
       await download(req, release);
       (req.cacheOnly ? cached : resolvePrefetched).add(key);
@@ -64,19 +67,17 @@ function postResolveDownloads(x, arb, pending, fresh) {
     }
     for (const job of jobs) {
       const { req, key } = job;
-      const done = new Promise((resolve) => {
+      job.done = new Promise((resolve) => {
         job.finish = () => {
-          if (resolveInflight.get(key) === done) {
+          if (resolveInflight.get(key) === job.done) {
             resolveInflight.delete(key);
           }
           resolve();
         };
       });
-      pending.set(key, done);
-      if (req.cacheOnly) {
-        caching.push(done);
-      } else {
-        resolveInflight.set(key, done);
+      pending.set(key, job.done);
+      if (!req.cacheOnly) {
+        resolveInflight.set(key, job.done);
       }
     }
     if (jobs.length > 0) {
