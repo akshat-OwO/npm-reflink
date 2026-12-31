@@ -219,13 +219,20 @@ fn a_stale_link_between_workspaces_that_stay_is_left_to_npm_when_it_prunes() {
             ("12.2.3", "install", true),
         ] {
             let decision = eval_with_npm(dir.path(), npm, &[command]);
-            let is_left_to_npm = matches!(
-                &decision,
-                Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { path, .. })
-                    if path == "packages/a/node_modules/b"
-            );
-            assert_eq!(
-                is_left_to_npm, prunes,
+            let stale = "packages/a/node_modules/b";
+            if !prunes {
+                assert!(
+                    planned_paths(&decision).contains(stale),
+                    "npm {npm} {command}, {label}: {decision:?}"
+                );
+                continue;
+            }
+            assert!(
+                matches!(
+                    &decision,
+                    Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { path, .. })
+                        if path == stale
+                ),
                 "npm {npm} {command}, {label}: {decision:?}"
             );
         }
