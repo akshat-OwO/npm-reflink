@@ -225,3 +225,59 @@ fn git_entries_npm_might_handle_differently_fall_back() {
         sha256_resolved
     );
 }
+
+#[test]
+fn a_repository_page_listed_over_https_is_left_to_npm_that_rewrites_it() {
+    let https = GIT_RESOLVED.replace("git+ssh://git@", "git+https://");
+    let page = "https://github.com/example/my-git-pkg";
+    for (npm, resolved, is_kept) in [
+        ("10.9.11", GIT_RESOLVED, true),
+        ("11.21.3", GIT_RESOLVED, true),
+        ("12.2.3", GIT_RESOLVED, true),
+        ("10.9.11", &https, false),
+        ("11.21.3", &https, false),
+        ("12.2.3", &https, true),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_git_project(dir.path(), page, resolved, false);
+        let decision = eval_git(dir.path(), npm, &[("npm_config_allow_git", "all")]);
+        assert_eq!(
+            decision.is_eligible(),
+            is_kept,
+            "{npm} {resolved}: {decision:?}"
+        );
+        if !is_kept {
+            assert!(
+                format!("{decision:?}").contains("rewrite to SSH"),
+                "{decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_peer_range_on_a_git_dependency_needs_a_matching_version() {
+    for (peer, is_met) in [("^1.0.0", true), ("^2.0.0", false)] {
+        let dir = TempDir::new().unwrap();
+        let root = json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": {"my-git-pkg": GIT_SPEC, "plugin": "^1.0.0"}
+        });
+        write_json(&dir.path().join("package.json"), &root);
+        write_json(
+            &dir.path().join("package-lock.json"),
+            &json!({
+                "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": {
+                    "": root,
+                    "node_modules/my-git-pkg": {"version": "1.0.0", "resolved": GIT_RESOLVED},
+                    "node_modules/plugin": reg_entry_extra(
+                        "plugin", "1.0.0", json!({"peerDependencies": {"my-git-pkg": peer}})
+                    ),
+                }
+            }),
+        );
+        let decision = eval_git(dir.path(), "11.21.3", &[]);
+        assert_eq!(decision.is_eligible(), is_met, "{peer}: {decision:?}");
+    }
+}

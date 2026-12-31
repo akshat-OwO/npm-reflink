@@ -200,21 +200,21 @@ fn packages_without_resolved() -> Vec<Pkg> {
     packages
 }
 
-fn project_with(f: &Fixture, label: &str, npmrc: &str) -> PathBuf {
+pub(super) fn project_with(f: &Fixture, label: &str, npmrc: &str) -> PathBuf {
     let dir = f.project(label);
     let listed = fs::read_to_string(dir.join(".npmrc")).unwrap();
     fs::write(dir.join(".npmrc"), listed + npmrc).unwrap();
     dir
 }
 
-fn sorted_requests(f: &Fixture) -> Vec<(String, Vec<String>)> {
+pub(super) fn sorted_requests(f: &Fixture) -> Vec<(String, Vec<String>)> {
     f.take_requests();
     let mut requests = std::mem::take(&mut *f.pacote_headers.lock().unwrap());
     requests.sort();
     requests
 }
 
-fn assert_same_install(vanilla: &Path, hooked: &Path) {
+pub(super) fn assert_same_install(vanilla: &Path, hooked: &Path) {
     assert_trees_match_npm(
         &snapshot_tree(&vanilla.join("node_modules")),
         &snapshot_tree(&hooked.join("node_modules")),

@@ -66,6 +66,14 @@ fn validate_git_entry(
         }
         check_git_edge(spec, resolved, entry.version.as_deref())
             .map_err(|why| reject(format!("incoming dependency spec `{spec}` {why}")))?;
+        if is_web_url(spec)
+            && effective.npm_major.is_none_or(|major| major < 12)
+            && is_hosted_over_https(resolved)
+        {
+            return Err(reject(
+                "Git dependency listed over HTTPS, which npm 10 and 11 rewrite to SSH".to_owned(),
+            ));
+        }
         names_source = true;
     }
     match unnamed_source {
@@ -74,6 +82,19 @@ fn validate_git_entry(
         ))),
         _ => Ok(()),
     }
+}
+
+fn is_web_url(spec: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        spec.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
+}
+
+fn is_hosted_over_https(resolved: &str) -> bool {
+    resolved.starts_with("git+https://")
+        && !resolved.contains('@')
+        && matches!(git_repository(resolved), GitRepository::Hosted { .. })
 }
 
 pub(crate) fn names_git_repository(spec: &str) -> bool {

@@ -46,9 +46,11 @@ pub(super) fn check_local_tarball(
     if effective.install_strategy == InstallStrategy::Linked {
         return Err("`install-strategy=linked` installs a local tarball differently");
     }
-    if effective
-        .allow_file
-        .is_some_and(|mode| mode != AllowSourceMode::All)
+    let has_allow_file = effective.npm_major.is_none_or(|major| major >= 11);
+    if has_allow_file
+        && effective
+            .allow_file
+            .is_some_and(|mode| mode != AllowSourceMode::All)
     {
         return Err("`allow-file` limits local tarballs");
     }

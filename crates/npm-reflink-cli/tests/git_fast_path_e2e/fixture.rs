@@ -113,6 +113,7 @@ impl Fixture {
         );
         let sha = hosted.rsplit('#').next().unwrap().to_owned();
         let bare = repos.join("hosted.git");
+        git(&bare, &["tag", "v1.0", &sha]);
         let archive = tmp.path().join("codeload.tgz");
         git(
             &bare,

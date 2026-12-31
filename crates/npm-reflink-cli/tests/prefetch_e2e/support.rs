@@ -16,6 +16,7 @@ pub struct Pkg {
     pub lock_resolved: LockResolved,
     pub publishes_sha512: bool,
     pub readme_bytes: usize,
+    pub published: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,7 @@ impl Pkg {
             lock_resolved: LockResolved::Listed,
             publishes_sha512: true,
             readme_bytes: 0,
+            published: None,
         }
     }
 
@@ -76,12 +78,15 @@ impl Pkg {
         if let Some((name, target)) = &self.bin {
             version["bin"] = serde_json::json!({ name: target });
         }
-        let packument = serde_json::json!({
+        let mut packument = serde_json::json!({
             "name": self.name,
             "dist-tags": { "latest": "1.0.0" },
             "versions": { "1.0.0": version },
             "readme": "r".repeat(self.readme_bytes),
         });
+        if let Some(published) = self.published {
+            packument["time"] = serde_json::json!({ "1.0.0": published });
+        }
         serde_json::to_vec(&packument).unwrap()
     }
 

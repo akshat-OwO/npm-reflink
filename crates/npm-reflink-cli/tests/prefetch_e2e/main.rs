@@ -28,7 +28,11 @@ mod offered_fetch;
 #[cfg(test)]
 mod other_registry;
 #[cfg(test)]
+mod release_age;
+#[cfg(test)]
 mod support;
+#[cfg(test)]
+mod tarball_sources;
 #[cfg(test)]
 mod without_sha512;
 

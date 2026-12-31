@@ -27,9 +27,9 @@ server.listen(0, '127.0.0.1', () => console.log(server.address().port));
 
 const RECORDS: &str = "v2/node-trusted";
 
-struct TlsProxy {
+pub(super) struct TlsProxy {
     child: Child,
-    port: u16,
+    pub(super) port: u16,
 }
 
 impl Drop for TlsProxy {
@@ -39,7 +39,7 @@ impl Drop for TlsProxy {
     }
 }
 
-struct Served {
+pub(super) struct Served {
     chain: Vec<Certificate>,
     key: KeyPair,
     root: Option<Certificate>,
@@ -71,7 +71,7 @@ fn issued(leaf: &CertificateParams, issuer_name: &[(DnType, &str)], presents_roo
     }
 }
 
-fn self_signed() -> Served {
+pub(super) fn self_signed() -> Served {
     let key = KeyPair::generate().unwrap();
     Served {
         chain: vec![leaf("127.0.0.1").self_signed(&key).unwrap()],
@@ -80,7 +80,7 @@ fn self_signed() -> Served {
     }
 }
 
-fn serve_tls(f: &Fixture, label: &str, served: &Served) -> TlsProxy {
+pub(super) fn serve_tls(f: &Fixture, label: &str, served: &Served) -> TlsProxy {
     let dir = f.dir(&format!("{label}-tls"));
     let chain: String = served.chain.iter().map(Certificate::pem).collect();
     fs::write(dir.join("cert.pem"), chain).unwrap();
@@ -121,7 +121,7 @@ fn https_project(f: &Fixture, label: &str, proxy: &TlsProxy) -> PathBuf {
     project
 }
 
-fn npm_errors(out: &std::process::Output) -> Vec<String> {
+pub(super) fn npm_errors(out: &std::process::Output) -> Vec<String> {
     stderr_str(out)
         .lines()
         .filter(|line| line.starts_with("npm error") && !line.contains("complete log"))
