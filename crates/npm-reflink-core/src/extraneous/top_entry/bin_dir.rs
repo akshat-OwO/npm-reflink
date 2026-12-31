@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde_json::{Map, Value};
 
@@ -48,6 +48,21 @@ pub(crate) struct BinDir<'a> {
 pub(crate) enum BinDirStep {
     Walk,
     Glob,
+}
+
+pub(crate) fn bins_every_npm_finds(
+    folder: &Path,
+    dir_bin: &str,
+) -> Option<BTreeMap<String, String>> {
+    let walked = walk_bin_dir(folder, &secure_path(dir_bin, false)?)?;
+    let unixified = dir_bin.replace(['\\', ':'], "/");
+    let globbed = glob_bin_dir(folder, &secure_path(&unixified, true)?)?;
+    (walked == globbed).then(|| {
+        walked
+            .into_iter()
+            .filter_map(|(name, target)| Some((name, target.as_str()?.to_owned())))
+            .collect()
+    })
 }
 
 pub(super) fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {

@@ -490,18 +490,20 @@ fn installed_bundles_nothing_needs_are_extraneous_as_in_npm() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Step {
+pub(super) enum Step {
     LockWithNpm,
     LockWithoutContentsOf(&'static str),
     Install,
     InstallWithSymlinkedStore,
     LockWithNpmThenOmitDev,
     Reinstall,
+    ReinstallAsLocked,
     Repeat,
     RepeatWithWrongFlag,
     RepeatWithMovedField,
     Ci,
     Add(&'static str),
+    Override(&'static str, &'static str),
     Remove(&'static str),
     RemoveWithLockfile(&'static str),
     WithoutLockfile,
@@ -510,7 +512,11 @@ enum Step {
     Replace(&'static str, &'static str),
 }
 
-fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step, &str)]) {
+pub(super) fn assert_installs_match_npm(
+    case: &str,
+    published: &[Published],
+    steps: &[(Step, &str)],
+) {
     let registry = start_registry(published);
     let work = TempDir::new().unwrap();
     let scratch = work.path().join("scratch");
@@ -534,6 +540,9 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         if let Step::Add(name) | Step::Replace(_, name) = step {
             pkg["dependencies"][name] = json!("1.0.0");
         }
+        if let Step::Override(name, version) = step {
+            pkg["overrides"][name] = json!(version);
+        }
         if let Step::RequireAfterBuild(name, range) = step {
             pkg["dependencies"][name] = json!(range);
         }
@@ -542,9 +551,10 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
         }
         let (command, fast_path) = match step {
             Step::Ci => ("ci", "[npm-reflink] fast-path"),
-            Step::Repeat | Step::RepeatWithWrongFlag | Step::RepeatWithMovedField => {
-                ("install", "[npm-reflink] fast-path")
-            }
+            Step::ReinstallAsLocked
+            | Step::Repeat
+            | Step::RepeatWithWrongFlag
+            | Step::RepeatWithMovedField => ("install", "[npm-reflink] fast-path"),
             _ => ("install", "post-resolve fast-path:"),
         };
         let mut args = vec![command];
@@ -589,7 +599,7 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
                 lock["packages"][format!("node_modules/{name}")]["hasInstallScript"] = json!(true);
                 fs::write(&hidden, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
             }
-            if matches!(step, Step::Reinstall) {
+            if matches!(step, Step::Reinstall | Step::ReinstallAsLocked) {
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();
             }
         }
@@ -630,7 +640,8 @@ fn assert_installs_match_npm(case: &str, published: &[Published], steps: &[(Step
             .output()
             .unwrap();
         assert_ok(&h_out, &case);
-        let keeps_node_modules = index > 0 && !matches!(step, Step::Reinstall | Step::Ci);
+        let keeps_node_modules =
+            index > 0 && !matches!(step, Step::Reinstall | Step::ReinstallAsLocked | Step::Ci);
         if keeps_node_modules {
             let only_npm_lists = listed_skipped(&vanilla) - listed_skipped(&hooked);
             assert_summaries_match(

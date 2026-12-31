@@ -6,7 +6,89 @@ const lock = (location, key, value) => ({
   file: 'package-lock.json', key: ['packages', location, ...key], value,
 });
 
+const reinstall = { edits: [{ remove: 'node_modules' }], run: ['ci'] };
+const relock = {
+  edits: [{ remove: 'node_modules' }, { remove: 'package-lock.json' }], run: ['install', '--no-audit'],
+};
+const everyInstall = [
+  { edits: [], run: ['ci'] },
+  reinstall,
+  install(),
+  { ...reinstall, run: ['install'] },
+  relock,
+  install(),
+  reinstall,
+];
+
+const omitted = ['inner', 'leaf'].map((name) => lock(`node_modules/host/node_modules/${name}`, [], null));
+
+// Replays for #484, one for each unusual bundle.
+const shapes = {
+  'bundle-directories-bin': {
+    packages: {
+      host: { [version]: {
+        dependencies: { tool: version }, bundleDependencies: ['tool'], $bundled: { tool: version },
+      } },
+      tool: { [version]: { directories: { bin: './bin' }, $files: ['bin/tool-one', 'bin/tool-two'] } },
+    },
+    root: { dependencies: { host: version } },
+  },
+  'bundle-overrides': {
+    packages: {
+      host: { [version]: {
+        dependencies: { inner: version }, bundleDependencies: ['inner'], $bundled: { inner: version, leaf: version },
+      } },
+      inner: { [version]: { dependencies: { leaf: '^1.0.0' } } },
+      user: { [version]: { dependencies: { leaf: '^1.0.0' } } },
+      leaf: { [version]: {}, '2.0.0': {} },
+    },
+    root: { dependencies: { host: version, user: version }, overrides: { leaf: '2.0.0' } },
+    steps: ['ci', 'install'].map((command) => ({ edits: [...omitted, ...reinstall.edits], run: [command] })),
+  },
+  'bundle-replaces-locked': {
+    packages: {
+      host: { [version]: {
+        dependencies: { inner: version, leaf: '^1.0.0' }, bundleDependencies: ['inner'],
+        $bundled: { inner: version, leaf: version }, $markBundled: true,
+      } },
+      inner: { [version]: { dependencies: { leaf: '^1.0.0' } } },
+      leaf: { [version]: { bin: 'leaf.js' }, '1.1.0': { bin: 'leaf.js' }, '2.0.0': {} },
+    },
+    root: { dependencies: { host: version, leaf: '2.0.0' } },
+  },
+  'bundle-lacks-listed': {
+    packages: {
+      host: { [version]: {
+        dependencies: { inner: version, peer: '^1.0.0', deep: '2.0.0' },
+        bundleDependencies: ['inner'], $bundled: { inner: version },
+      } },
+      inner: { [version]: { peerDependencies: { peer: '>=1' } } },
+      peer: { [version]: { bin: 'peer.js', dependencies: { deep: '^1.0.0' } }, '2.0.0': {} },
+      deep: { [version]: {}, '2.0.0': {} },
+    },
+    root: { dependencies: { host: version, peer: '2.0.0' } },
+  },
+  'bundle-install-fields': {
+    packages: {
+      host: { [version]: {
+        dependencies: { inner: version }, bundleDependencies: ['inner'], $bundled: { inner: version },
+      } },
+      inner: { [version]: {
+        _resolved: 'https://registry.example/inner.tgz', _integrity: 'sha512-AAAA', _hasShrinkwrap: true,
+        _requiredBy: ['/host'], bundleDependencies: false, deprecated: false,
+      } },
+    },
+    root: { dependencies: { host: version } },
+  },
+};
+
 export function bundleCase(seed) {
+  if (Object.hasOwn(shapes, seed)) {
+    const { packages, root, steps = [] } = shapes[seed];
+    return {
+      seed, npmrc: {}, packages, files: { 'package.json': { ...project, ...root } }, steps: [...everyInstall, ...steps],
+    };
+  }
   const packages = {
     'zeta-js': { '1.2.3': {} },
     lam: { [version]: {

@@ -64,17 +64,17 @@ function gzip(bytes) {
 function manifestOf(name, version, definition) {
   const {
     $bindingGyp = false, $bundled = {}, $markBundled = false,
-    $binMode = 0o755, $stale = false, $omitBins = false, ...fields
+    $binMode = 0o755, $stale = false, $omitBins = false, $files = [], ...fields
   } = definition;
   return {
     manifest: { name, version, ...fields },
     bindingGyp: $bindingGyp, bundled: $bundled, markBundled: $markBundled,
-    binMode: $binMode, stale: $stale, omitBins: $omitBins,
+    binMode: $binMode, stale: $stale, omitBins: $omitBins, extraFiles: $files,
   };
 }
 
 function addFiles(files, folder, packages, name, version, marked = false) {
-  const { manifest, bindingGyp, bundled, binMode, markBundled, omitBins } =
+  const { manifest, bindingGyp, bundled, binMode, markBundled, omitBins, extraFiles } =
     manifestOf(name, version, packages[name][version]);
   if (bindingGyp) files.push([`${folder}/binding.gyp`, '{}\n', 0o644]);
   if (marked) manifest.license = 'MIT';
@@ -86,6 +86,9 @@ function addFiles(files, folder, packages, name, version, marked = false) {
       const content = `#!/usr/bin/env node\nconsole.log('${name}@${version} ${bin}');\n`;
       files.push([`${folder}/${bin}`, content, binMode]);
     }
+  }
+  for (const file of extraFiles) {
+    files.push([`${folder}/${file}`, `#!/usr/bin/env node\nconsole.log('${name}@${version} ${file}');\n`, 0o644]);
   }
   // `$bundled` is flat: it already lists what the bundled packages need.
   if (folder !== 'package') return;

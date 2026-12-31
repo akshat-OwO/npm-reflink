@@ -10,8 +10,11 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
-        bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
+        BUNDLED_MISMATCH_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        UNWRITABLE_PROJECT_REASON,
+        bundled::{
+            BundlePlan, synthesize_omitted_bundles_into_plan, unshipped::leave_out_unshipped,
+        },
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::InPlace,
         is_unwritable_project_error,
@@ -109,7 +112,11 @@ pub(super) fn resolve_scripts(
             request.bundle_specs = specs;
             return Ok(ControlFlow::Break(request));
         }
-        BundlePlan::Ready => {}
+        BundlePlan::Ready { replaces_locked } if replaces_locked && in_place.is_some() => {
+            let reason = format!("{BUNDLED_MISMATCH_REASON}: a bundle replaces installed packages");
+            return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+        }
+        BundlePlan::Ready { .. } => {}
     }
     for integrity in ctx.plan.unpack_skips.registry_copies.values() {
         if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(*integrity) {
@@ -124,21 +131,28 @@ pub(super) fn resolve_scripts(
             slot.insert(entry);
         }
     }
-    let resolved_scripts = match resolve_plan_scripts(
-        &opts.cwd,
-        &ctx.plan,
-        &ctx.lockfile_raw,
-        git_locations,
-        &ctx.manifests,
-        entries,
-        store,
-        &ctx.policy,
-        ctx.npm_major,
-        &|| ctx.config.records_libc(),
-        opts.fallback_on_root_scripts,
-    )? {
-        ScriptPlanOutcome::Ready(resolved) => resolved,
-        ScriptPlanOutcome::Fallback(reason) => {
+    let resolved_scripts = loop {
+        let outcome = resolve_plan_scripts(
+            &opts.cwd,
+            &ctx.plan,
+            &ctx.lockfile_raw,
+            git_locations,
+            &ctx.manifests,
+            entries,
+            store,
+            &ctx.policy,
+            ctx.npm_major,
+            &|| ctx.config.records_libc(),
+            opts.fallback_on_root_scripts,
+        )?;
+        let reason = match outcome {
+            ScriptPlanOutcome::Ready(resolved) => break resolved,
+            ScriptPlanOutcome::Fallback(reason) => reason,
+        };
+        let format = &ctx.manifests.root_format;
+        if in_place.is_some()
+            || !leave_out_unshipped(&mut ctx.plan, &ctx.lockfile_raw, entries, format)?
+        {
             return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
         }
     };

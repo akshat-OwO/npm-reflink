@@ -94,6 +94,12 @@ Arborist learns the full contents of a bundle only after extraction. The Fast-Pa
 
 If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
 
+The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ.
+
+Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
+
+A lockfile can list a bundled package that the tarball lacks. When only the bundle needs it, npm doesn't install or count it and keeps its lockfile entries unchanged. The Fast-Path does the same unless the entry lists an install script or npm would correct its dependency flags.
+
 ### Packages discovered during extraction
 
 A bundled package can depend on a sibling in the bundler's `node_modules`. npm treats the sibling and its exclusive local dependencies as bundled too. If the tarball lacks one, npm leaves an empty folder, marks it `inBundle` in both lockfiles and excludes it from the count.
@@ -103,6 +109,8 @@ The Fast-Path may already have downloaded that package before seeing the bundle.
 A dependency back to the bundler can make npm download other bundled packages again. npm takes over if one declares a missing bundle. Before 11.6.2 it also takes over when resolving an installed bundle whose version a package in this situation rejects. Moving or downloading packages can change bundle membership again.
 
 A tarball can contain a package that npm installs separately. For a copy outside the bundle, the In-Process Resolver can reuse a fresh registry manifest and a matching Store Entry. Otherwise the hook asks npm for the exact registry version. It checks the Package Store and npm cache before downloading the tarball. The Fast-Path replaces the shipped files in the staging directory before publishing `node_modules`. Arborist reads the original manifests from the parent’s Store Entry for the lockfile and audit.
+
+A tarball can also contain a package that the lockfile lists separately under the bundler, often in another version. npm installs the tarball's copy. In the lockfiles it writes, the entry has `inBundle` and no `resolved` or `integrity`. The Fast-Path does this only if the listed package has no bundle, its dependencies are in the tarball or the copy needs them too, and only the bundler and its bundled packages need it. Otherwise npm can leave packages behind that nothing needs, and npm 12 can fail with `EALLOWREMOTE`, so npm handles the install.
 
 If a tarball replaces a skipped package with another version, the hook removes the skipped entry and its exclusive dependencies before Arborist saves. If npm would remove an installed package, npm handles the install.
 
