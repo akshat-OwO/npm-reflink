@@ -1,5 +1,5 @@
 use super::*;
-use crate::ideal_tree::FlagWalk;
+use crate::{extraneous::UnlinkedFolders, ideal_tree::FlagWalk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NpmRuntime {
@@ -142,6 +142,10 @@ impl NpmRuntime {
             }
         }
         self.npm_semver().map(|version| version >= (11, 11, 1))
+    }
+
+    pub(crate) fn unlinked_folders(&self) -> Option<UnlinkedFolders> {
+        self.npm_semver().map(UnlinkedFolders::of_npm)
     }
 
     pub(crate) fn explains_overridden_peers_as_known(&self) -> bool {

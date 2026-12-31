@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    extraneous::{Unflagged, is_at_or_below},
+    extraneous::{
+        Unflagged, UnlinkedFolders, is_at_or_below, is_unlinked_folder, without_packages,
+    },
     ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
 
@@ -25,7 +27,20 @@ pub(super) fn prune_lockfile<'a>(
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
     if let Some(first) = first_extraneous(packages) {
+        let folder = packages
+            .iter()
+            .find(|(loc, entry)| is_unlinked_folder(loc, entry))
+            .map(|(loc, _)| loc.as_ref());
+        let folders = config.unlinked_folders();
+        let unknown = folders.is_none();
+        let folders = folders.unwrap_or(UnlinkedFolders::Kept);
         let decided = match recalculation.happens() {
+            _ if folder.is_some() && unknown => Err((
+                folder.unwrap_or(first).to_owned(),
+                "npm's version is unknown: it keeps entries of folders nothing links to before \
+                 npm 11.15.0 and drops them since"
+                    .to_owned(),
+            )),
             None => Err((
                 first.to_owned(),
                 "npm's version is unknown: `npm ci` installs extraneous entries before npm \
@@ -35,7 +50,14 @@ pub(super) fn prune_lockfile<'a>(
             Some(false) => {
                 let is_final = recalculation.is_final_tree();
                 check_kept_extraneous(sink, packages, effective.install_strategy, is_final)?;
-                crate::extraneous::orphaned(packages).map(|orphans| (BTreeSet::new(), orphans))
+                crate::extraneous::orphaned(packages).map(|mut orphans| {
+                    let (kept, dropped): (BTreeSet<&str>, BTreeSet<&str>) =
+                        without_packages(packages, workspace_paths)
+                            .into_iter()
+                            .partition(|loc| folders.keeps(packages, loc));
+                    orphans.extend(kept);
+                    (dropped, orphans)
+                })
             }
             Some(true) => crate::extraneous::pruned_locations(
                 packages,
@@ -50,6 +72,7 @@ pub(super) fn prune_lockfile<'a>(
                 } else {
                     Unflagged::LeftToNpm
                 },
+                folders,
             ),
         };
         match decided {
@@ -257,4 +280,56 @@ pub(super) fn undepended_packages(
         })
         .map(|(loc, _)| loc.to_string())
         .collect()
+}
+
+fn is_outside_the_project(loc: &str, entry: &LockfilePackage<'_>) -> bool {
+    let inner = loc.trim_start_matches("../");
+    inner.len() < loc.len()
+        && is_unlinked_folder(loc, entry)
+        && validate_contained_relpath(inner, loc).is_ok()
+        && inner.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+}
+
+pub(super) fn check_locations(
+    sink: &mut impl ReasonSink,
+    packages: &Packages<'_>,
+) -> Result<(), IneligibleReason> {
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if !loc.is_empty()
+            && !is_outside_the_project(loc, entry)
+            && let Err(reason) = validate_contained_relpath(loc, loc)
+        {
+            sink.report(reason)?;
+        }
+        if !entry.link {
+            continue;
+        }
+        match entry.resolved.as_deref() {
+            Some(target) => {
+                if let Err(reason) = validate_link_target(target, loc) {
+                    sink.report(reason)?;
+                }
+            }
+            None => sink.report(IneligibleReason::MissingLinkTarget {
+                path: loc.to_owned(),
+                target: String::new(),
+            })?,
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_unlinked_folders(
+    sink: &mut impl ReasonSink,
+    packages: &Packages<'_>,
+) -> Result<(), IneligibleReason> {
+    for (loc, entry) in packages {
+        if is_outside_the_project(loc, entry)
+            && let Err(reason) = validate_contained_relpath(loc, loc)
+        {
+            sink.report(reason)?;
+        }
+    }
+    Ok(())
 }

@@ -92,26 +92,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let packages = packages_of(lockfile)?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
-    for (loc, entry) in packages {
-        if !loc.is_empty()
-            && let Err(reason) = validate_contained_relpath(loc.as_ref(), loc.as_ref())
-        {
-            sink.report(reason)?;
-        }
-        if entry.link {
-            match entry.resolved.as_deref() {
-                Some(target) => {
-                    if let Err(reason) = validate_link_target(target, loc.as_ref()) {
-                        sink.report(reason)?;
-                    }
-                }
-                None => sink.report(IneligibleReason::MissingLinkTarget {
-                    path: loc.to_string(),
-                    target: String::new(),
-                })?,
-            }
-        }
-    }
+    check_locations(sink, packages)?;
 
     let workspace_paths = sink.check(
         check_manifests_in_sync(cmd, packages, root_lock, manifests),
@@ -184,6 +165,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     )?;
     let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
+    check_unlinked_folders(sink, packages)?;
 
     if effective.legacy_peer_deps {
         verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
