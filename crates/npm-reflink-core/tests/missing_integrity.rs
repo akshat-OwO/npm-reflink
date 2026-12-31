@@ -369,8 +369,11 @@ fn misses_without_resolved_ask_the_registry_npm_would_ask() {
 fn an_entry_listed_over_http_is_fetched_where_npm_fetches_it() {
     const LISTED: &str = "http://registry.npmjs.org/old/-/old-1.0.0.tgz";
     for (npmrc, rewritten) in [
-        ("", Some("https://registry.npmjs.org/old/-/old-1.0.0.tgz")),
-        ("registry=https://mirror.example.com/\n", None),
+        ("", "https://registry.npmjs.org/old/-/old-1.0.0.tgz"),
+        (
+            "registry=https://mirror.example.com/\n",
+            "https://mirror.example.com/old/-/old-1.0.0.tgz",
+        ),
     ] {
         let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
         let lockfile = p.dir.join("package-lock.json");
@@ -378,17 +381,6 @@ fn an_entry_listed_over_http_is_fetched_where_npm_fetches_it() {
         let https = "https://registry.npmjs.org/old/-/old-1.0.0.tgz";
         assert!(lock.contains(https));
         fs::write(&lockfile, lock.replace(https, LISTED)).unwrap();
-        let Some(rewritten) = rewritten else {
-            let fetching = IntegrityDirs {
-                fetch_misses: true,
-                ..p.dirs()
-            };
-            assert!(
-                matches!(p.evaluate_dirs(&fetching).0, Eligibility::Ineligible(_)),
-                "another registry"
-            );
-            continue;
-        };
         let old = sources_to_fetch(&p)
             .into_iter()
             .find(|(loc, _)| loc == "node_modules/old");
