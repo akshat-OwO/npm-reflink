@@ -183,9 +183,11 @@ fn packages_without_resolved() -> Vec<Pkg> {
     .with_lock_integrity(LockIntegrity::Absent)
     .with_lock_resolved(LockResolved::Absent);
     tool.bin = Some(("bare-tool".to_owned(), "cli.js".to_owned()));
+    let mut neither = absent("neither", LockIntegrity::Absent);
+    neither.readme_bytes = 1_100_000;
     let mut packages = basic_packages();
     packages.extend([
-        absent("neither", LockIntegrity::Absent),
+        neither,
         absent("sha1-only", LockIntegrity::Sha1),
         absent("sha512-only", LockIntegrity::Sha512),
         shasum_only,
