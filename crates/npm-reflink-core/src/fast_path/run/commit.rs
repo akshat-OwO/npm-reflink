@@ -17,7 +17,7 @@ use crate::{
         EXISTING_TREE_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         git::build_candidates,
         in_place::{InPlace, hoisted::publish_in_place},
-        linked_folders::nested_trees,
+        linked_folders::{is_tree_of_linked_folder, nested_trees},
         materialize::collect_top_nm_roots,
         materializer::DeferredTrash,
         options::debug_log,
@@ -356,6 +356,9 @@ pub(super) fn finish(
     }
     result.diff = diff;
     result.published_trees = published.published_trees;
+    result
+        .published_trees
+        .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     result.build_candidates = build_candidates;

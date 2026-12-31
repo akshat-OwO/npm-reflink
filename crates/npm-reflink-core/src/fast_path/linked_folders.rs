@@ -10,6 +10,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use crate::{
     bin_links::plan_bin_links,
     eligibility::{Plan, PlannedNodeKind},
+    extraneous::is_at_or_below,
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, split_nm_dir_and_entry},
     lockfile::ProjectManifests,
 };
@@ -68,6 +69,31 @@ pub(crate) fn linked_folders_hold_other_packages(
             let planned = planned.get(tree.as_str());
             !planned.is_some_and(|planned| holds_only(&cwd.join(tree), planned).unwrap_or(false))
         })
+}
+
+pub(crate) fn linked_folders_lack_planned_entries(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    required_nm_roots: &BTreeSet<String>,
+) -> bool {
+    let existing: Vec<&str> = required_nm_roots
+        .iter()
+        .filter(|tree| is_tree_of_linked_folder(tree, manifests))
+        .filter(|tree| fs::symlink_metadata(cwd.join(tree)).is_ok())
+        .map(String::as_str)
+        .collect();
+    if existing.is_empty() {
+        return false;
+    }
+    let bins = plan_bin_links(plan).unwrap_or_default();
+    let bins = bins.iter().map(|bin| bin.link_rel_path.as_str());
+    plan.nodes
+        .iter()
+        .map(|node| node.path.as_str())
+        .chain(bins)
+        .filter(|path| existing.iter().any(|tree| is_at_or_below(path, tree)))
+        .any(|path| fs::symlink_metadata(cwd.join(path)).is_err())
 }
 
 fn entries_by_tree(plan: &Plan) -> BTreeMap<String, BTreeSet<String>> {

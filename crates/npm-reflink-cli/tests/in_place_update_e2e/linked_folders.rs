@@ -24,15 +24,22 @@ fn project_with_folders(h: &Harness, name: &str, folder_deps: &Value) -> Files {
         "bin": { "ws-tool": "cli.js" },
         "dependencies": folder_deps,
     });
-    let files = vec![
-        ("package.json".to_owned(), manifest.to_string()),
-        (format!("{FOLDER}/package.json"), folder.to_string()),
-        (format!("{FOLDER}/cli.js"), CLI.to_owned()),
-        (
-            format!("{PLAIN}/package.json"),
-            json!({ "name": "@demo/plain", "type": "module" }).to_string(),
-        ),
-    ];
+    locked(
+        h,
+        name,
+        vec![
+            ("package.json".to_owned(), manifest.to_string()),
+            (format!("{FOLDER}/package.json"), folder.to_string()),
+            (format!("{FOLDER}/cli.js"), CLI.to_owned()),
+            (
+                format!("{PLAIN}/package.json"),
+                json!({ "name": "@demo/plain", "type": "module" }).to_string(),
+            ),
+        ],
+    )
+}
+
+fn locked(h: &Harness, name: &str, files: Files) -> Files {
     let dir = h.dir(name);
     write_project(&dir, &files);
     h.npm(&dir, false, &["install", "--package-lock-only"]);
@@ -134,5 +141,83 @@ fn folders_with_their_own_packages_install_as_with_npm() {
         };
         assert_eq!(mode(&hooked), mode(&vanilla), "{label}: cli.js");
         assert!(!hooked.join(PLAIN).join("node_modules").exists(), "{label}");
+    }
+}
+
+#[test]
+fn a_failing_script_leaves_a_linked_folder_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "dependencies": { FRAGILE: "^1.0.0", "shared": "^2.0.0", "ws": format!("file:{FOLDER}") },
+        "allowScripts": { FRAGILE: true },
+    });
+    let folder = json!({
+        "name": "ws",
+        "version": "1.0.0",
+        "dependencies": { "keep": "^1.0.0", "shared": "^1.0.0" },
+    });
+    let files = locked(
+        &h,
+        "locked",
+        vec![
+            ("package.json".to_owned(), manifest.to_string()),
+            (format!("{FOLDER}/package.json"), folder.to_string()),
+        ],
+    );
+    let fail = |dir: &Path| fs::write(dir.join(FAIL), "").unwrap();
+    let steps: [(&str, &dyn Fn(&Path), &str, &str); 6] = [
+        ("no tree yet", &fail, "ci", "done"),
+        (
+            "nothing fails",
+            &|dir| fs::remove_file(dir.join(FAIL)).unwrap(),
+            "ci",
+            "done",
+        ),
+        ("folder has its tree", &fail, "ci", "done"),
+        ("again without a root tree", &fail, "install", "done"),
+        (
+            "folder lacks a package",
+            &|dir| fs::remove_dir_all(dir.join(FOLDER).join("node_modules/shared")).unwrap(),
+            "ci",
+            "fallback",
+        ),
+        (
+            "next install",
+            &|dir| fs::remove_file(dir.join(FAIL)).unwrap(),
+            "ci",
+            "done",
+        ),
+    ];
+    let sides = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+        let dir = h.dir(side);
+        write_project(&dir, &files);
+        (dir, hook)
+    });
+    for (label, before, command, path) in steps {
+        let [plain, fast] = sides.each_ref().map(|(dir, hook)| {
+            before(dir);
+            h.npm_output(dir, *hook, &[command])
+        });
+        let stderr = stderr_str(&fast);
+        assert!(
+            stderr.contains(&format!("fast-path status={path}")),
+            "{label}: {stderr}"
+        );
+        assert_eq!(fast.status.code(), plain.status.code(), "{label}: {stderr}");
+        let [vanilla, hooked] = sides.each_ref().map(|(dir, _)| {
+            ["node_modules", "packages/ws/node_modules"].map(|tree| {
+                let tree = dir.join(tree);
+                (tree.exists(), snapshot_tree(&tree))
+            })
+        });
+        for ((exists, npm), (kept, ours)) in vanilla.iter().zip(&hooked) {
+            assert_eq!(kept, exists, "{label}: {stderr}");
+            assert_trees_match_npm(npm, ours);
+        }
     }
 }

@@ -10,13 +10,17 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
+        EXISTING_TREE_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        UNWRITABLE_PROJECT_REASON,
         bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::InPlace,
         is_unwritable_project_error,
+        linked_folders::linked_folders_lack_planned_entries,
         manifest_bins::registry_manifest_bins,
-        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
+        materialize::{
+            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
+        },
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -156,6 +160,16 @@ pub(super) fn resolve_scripts(
         return Ok(ControlFlow::Break(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
         ));
+    }
+    if resolved_scripts.runs_scripts()
+        && linked_folders_lack_planned_entries(
+            &opts.cwd,
+            &ctx.plan,
+            &ctx.manifests,
+            &collect_top_nm_roots(&ctx.plan),
+        )
+    {
+        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
     }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(
