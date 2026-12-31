@@ -661,3 +661,62 @@ fn unwritable_staging_and_lock_errors_fall_back_and_clean_up() {
         assert!(staged_siblings(in_place_project.path()).is_empty());
     }
 }
+
+#[test]
+fn a_resolved_tree_whose_scripts_npm_runs_is_left_to_npm_before_any_download() {
+    let scratch = TempDir::new().unwrap();
+    let project = scratch.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let dependencies = serde_json::json!({ "dep": "1.0.0" });
+    let integrity = build_tgz(&[("package.json", b"{}", 0o644)]).1.to_sri();
+    write_json_file(
+        &project.join("package.json"),
+        &serde_json::json!({ "name": "app", "version": "1.0.0", "dependencies": dependencies }),
+    );
+    let run = |scripted: bool, integrity: &str, argv: &[&str]| {
+        let mut dep = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": "https://registry.npmjs.org/dep/-/dep-1.0.0.tgz",
+            "integrity": integrity,
+        });
+        if scripted {
+            dep["hasInstallScript"] = true.into();
+        }
+        let lock = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": dependencies },
+                "node_modules/dep": dep,
+            },
+        });
+        let mut opts = test_fast_path_opts(
+            &project,
+            scratch.path(),
+            &scratch.path().join("npm"),
+            &scratch.path().join("store"),
+            &scratch.path().join("cache"),
+            argv,
+        );
+        opts.prefetch = true;
+        opts.resolved_lockfile = Some(Arc::new(
+            ResolvedLockfile::parse(&serde_json::to_string_pretty(&lock).unwrap()).unwrap(),
+        ));
+        let result = run_fast_path(&opts, &Materializer::new()).unwrap();
+        (result.status, result.reason)
+    };
+    let left_to_npm = (
+        FastPathStatus::Fallback,
+        Some("post-resolve-scripts".to_owned()),
+    );
+    let downloads = (FastPathStatus::Prefetch, None);
+    let only_sha1 = "sha1-3F5pjL0HkmW8c+A3doGk5Og/YW4=";
+    for integrity in [integrity.as_str(), only_sha1] {
+        assert_eq!(run(true, integrity, &["ci"]), left_to_npm);
+        let ignored = run(true, integrity, &["ci", "--ignore-scripts"]);
+        assert_eq!(ignored, downloads);
+        assert_eq!(run(false, integrity, &["ci"]), downloads);
+    }
+}

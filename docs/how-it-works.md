@@ -154,6 +154,7 @@ When npm has to resolve the dependency graph, Arborist fetches packuments a few 
 - A single `lstat` per entry avoids worker calls for stored packages. Checks stop after 64 consecutive misses and never start for an empty store.
 - With a lockfile, it starts downloading the locked tarballs right away.
 - A wrong guess costs one request. Arborist still resolves on its own and writes the same `package-lock.json`.
+- The [Fast-Path Install that follows](install-details.md#installing-arborists-result) downloads what the walk missed.
 
 Resolution Prefetch is off with `--offline`, `NPM_REFLINK_RESOLVE_PREFETCH=0`, or `NPM_REFLINK_PREFETCH=0`.
 

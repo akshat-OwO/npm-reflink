@@ -50,10 +50,49 @@ const run = async ({ replyAfter, answers }) => {
     fs: require('node:fs'),
     resolvePrefetched: new Set(),
   };
-  return { answer: await runPostResolve(x, {}, 'lock', new Map(), git), written };
+  return { answer: await runPostResolve(x, {}, 'lock', null, git), written };
+};
+
+const download = async (finishAfter) => {
+  const child = new EventEmitter();
+  child.stdout = Object.assign(new EventEmitter(), { setEncoding() {} });
+  child.kill = () => child.emit('close', null, 'SIGTERM');
+  const print = (line) => child.stdout.emit('data', `${JSON.stringify(line)}\n`);
+  child.stdin = Object.assign(new EventEmitter(), {
+    write(text) {
+      if (text === '{"fetched":true}\n') {
+        print({ notice: 'publishing' });
+      }
+    },
+    end(text) {
+      if (text) {
+        print({ status: 'done' });
+      }
+      child.emit('close', text ? 0 : 1, null);
+    },
+    destroy() {},
+  });
+  const x = {
+    postResolve: { args: ['fast-path'], timeout: TIMEOUT, cwd: '/p' },
+    spawn: () => {
+      setImmediate(print, { status: 'prefetch', earlyStaging: true, prefetch: [] });
+      return child;
+    },
+    path: require('node:path'),
+    fs: require('node:fs'),
+  };
+  const downloads = {
+    follows: () => true,
+    count: () => 1,
+    start: () => null,
+    stored: () => new Promise((resolve) => setTimeout(resolve, finishAfter, null)),
+  };
+  return runPostResolve(x, {}, 'lock', downloads);
 };
 
 (async () => {
+  assert.deepEqual(await download(TIMEOUT * 2), { result: { status: 'done' } }, 'a download');
+
   const slow = await run({ replyAfter: TIMEOUT * 2, answers: true });
   assert.deepEqual(slow.answer, { result: { status: 'done' } }, 'a slow host');
   assert.equal(slow.written.at(-1), '{"publish":true}\n', 'a slow host');
@@ -67,7 +106,7 @@ const run = async ({ replyAfter, answers }) => {
 "#;
 
 #[test]
-fn waiting_for_a_git_host_does_not_use_up_the_time_limit() {
+fn waiting_for_the_network_does_not_use_up_the_time_limit() {
     let out = Command::new("node")
         .args(["-e", SCRIPT])
         .arg(hook_bundle_path())

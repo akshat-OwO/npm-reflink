@@ -1,0 +1,159 @@
+function postResolveRequestKey(req) {
+  return (!req.cacheOnly && pickSha512(req.integrity)) || `${req.integrity}\0${req.resolved}`;
+}
+
+function postResolveDownloads(x, arb, pending, fresh) {
+  const { resolveInflight, resolvePrefetched, ensureClient, spawn, bin, pacote } = x;
+  const opts = { ...arb.options, retry: { ...arb.options.retry, retries: 0 } };
+  const cached = new Set();
+  const caching = [];
+  let leftToNpm = false;
+
+  const download = async (req, onDownloaded) => {
+    const spec = `${req.name}@${req.resolved}`;
+    const requestOpts = {
+      ...opts,
+      resolved: req.resolved,
+      ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+      ...(req.isRoot ? { _isRoot: true } : {}),
+    };
+    if (req.cacheOnly) {
+      await fetchIntoCache(pacote, spec, { ...requestOpts, integrity: req.integrity || null });
+      return;
+    }
+    await downloadIntoStore({
+      spawn,
+      bin,
+      pacote,
+      worker: ensureClient(opts),
+      spec,
+      opts: requestOpts,
+      integrity: req.integrity,
+      onDownloaded,
+    });
+  };
+
+  const run = async ({ req, key, finish }, release) => {
+    try {
+      if (req.cacheOnly && leftToNpm) {
+        return;
+      }
+      await download(req, release);
+      (req.cacheOnly ? cached : resolvePrefetched).add(key);
+    } catch (err) {
+      fastPathFailed.add(key);
+      debugLog(`post-resolve fast-path: ${req.location}: ${err && (err.code || err.message)}`);
+    } finally {
+      finish();
+    }
+  };
+
+  const start = (requests) => {
+    const jobs = [];
+    const queued = new Set();
+    for (const req of requests) {
+      const key = postResolveRequestKey(req);
+      if (pending.has(key) || queued.has(key)) {
+        continue;
+      }
+      queued.add(key);
+      if (fastPathFailed.has(key)) {
+        return `${req.location} failed to download`;
+      }
+      jobs.push({ req, key });
+    }
+    for (const job of jobs) {
+      const { req, key } = job;
+      const done = new Promise((resolve) => {
+        job.finish = () => {
+          if (resolveInflight.get(key) === done) {
+            resolveInflight.delete(key);
+          }
+          resolve();
+        };
+      });
+      pending.set(key, done);
+      if (req.cacheOnly) {
+        caching.push(done);
+      } else {
+        resolveInflight.set(key, done);
+      }
+    }
+    if (jobs.length > 0) {
+      debugLog(`post-resolve fast-path: downloading ${jobs.length} missing packages`);
+    }
+    settleBounded(jobs, prefetchLimit(opts), ({ req }) => requestOrigin(req.resolved), run);
+    return null;
+  };
+
+  const stored = async (requests, onStored = () => {}) => {
+    let failed = null;
+    const waits = requests.map(async (req) => {
+      const key = postResolveRequestKey(req);
+      await pending.get(key);
+      if (!cached.has(key) && !resolvePrefetched.has(key)) {
+        failed = failed || `${req.location} failed to download`;
+        throw new Error(failed);
+      }
+      onStored(req);
+    });
+    await Promise.all(waits).catch(() => {});
+    return failed;
+  };
+
+  const leaveToNpm = async () => {
+    leftToNpm = true;
+    await Promise.all(caching);
+  };
+
+  return {
+    allowed: process.env.NPM_REFLINK_PREFETCH !== '0' && !opts.offline,
+    follows: () => fresh && pending.size > 0,
+    count: () => pending.size,
+    all: () => Promise.all(pending.values()),
+    start,
+    stored,
+    leaveToNpm,
+  };
+}
+
+async function runPostResolveDownloading(x, r, input, { downloads, fresh }, git) {
+  const asked = new Set();
+  for (;;) {
+    const answer = await runPostResolve(x, r, input, downloads, git);
+    const round = answer.result;
+    if (!round || round.status !== 'prefetch') {
+      if (!round || round.status === 'fallback') {
+        await downloads.leaveToNpm();
+      }
+      return answer;
+    }
+    let why = postResolveRoundDecline(round, { asked, fresh }) || downloads.start(round.prefetch);
+    if (!why && !fresh) {
+      why = await downloads.stored(round.prefetch);
+    }
+    if (why) {
+      await downloads.leaveToNpm();
+      return { error: why };
+    }
+  }
+}
+
+function postResolveRoundDecline(round, { asked, fresh, opening = false }) {
+  const requests = Array.isArray(round.prefetch) ? round.prefetch : [];
+  if (requests.length === 0 && !opening) {
+    return 'status=prefetch without packages';
+  }
+  if (fresh && !round.earlyStaging) {
+    return 'no node_modules and still downloading, without early staging';
+  }
+  const keys = requests.map(postResolveRequestKey);
+  const again = keys.findIndex((key) => asked.has(key));
+  if (again !== -1) {
+    return `${requests[again].location} is still missing after downloading it`;
+  }
+  for (const key of keys) {
+    asked.add(key);
+  }
+  return null;
+}

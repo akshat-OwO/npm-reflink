@@ -9,6 +9,7 @@ use super::RunCtx;
 use crate::{
     bin_links::{mark_manifest_bins_executable, materialize_bin_links},
     cacache::CacacheBridge,
+    eligibility::PlannedNodeKind,
     fast_path::{
         NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
         bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
@@ -30,12 +31,13 @@ use crate::{
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{
-            ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
-            plan::resolve_plan_scripts, read_pkg_install_scripts,
+            LifecycleEvent, ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
+            plan::resolve_plan_scripts, read_pkg_install_scripts, script_package_for_node,
         },
         store_access::collect_unique_integrities,
     },
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, format_hidden_lockfile},
+    policy::{Decision, ScriptPackage},
     store::{Integrity, Store, StoreEntry},
     umask::Umask,
 };
@@ -168,6 +170,38 @@ pub(super) fn resolve_scripts(
             Err(reason) => return Ok(ControlFlow::Break(ctx.emit_fallback(&reason))),
         };
     Ok(ControlFlow::Continue((resolved_scripts, manifest_bins)))
+}
+
+pub(super) fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
+    let unknown_integrity_runs = ctx.plan.integrity_fetches.iter().any(|(path, fetch)| {
+        fetch.has_install_script
+            && ctx.policy.decide(&ScriptPackage {
+                path,
+                name: &fetch.name,
+                version: fetch.version.as_deref(),
+                resolved: Some(&fetch.resolved),
+                is_workspace: false,
+                in_bundle: false,
+                has_install_script: true,
+            }) == Decision::Run
+    });
+    unknown_integrity_runs
+        || ctx.plan.nodes.iter().any(|node| {
+            let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
+                return false;
+            };
+            let runs_scripts = |entry: &StoreEntry| {
+                read_pkg_install_scripts(entry.path(), false)
+                    .iter()
+                    .any(|(event, _)| *event != LifecycleEvent::Prepare)
+            };
+            node.mutable
+                && ctx.policy.decide(&script_package_for_node(node, true)) == Decision::Run
+                && Integrity::parse(integrity)
+                    .ok()
+                    .and_then(|integrity| store.lookup(&integrity))
+                    .is_none_or(|entry| runs_scripts(&entry))
+        })
 }
 
 pub(super) fn runs_scripts_whatever_the_probe_finds(

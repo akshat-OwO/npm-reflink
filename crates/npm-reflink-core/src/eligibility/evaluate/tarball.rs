@@ -38,10 +38,9 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         &mut self,
         loc_str: &str,
         folder_name: &str,
-        pkg_name: &str,
+        entry: &LockfilePackage<'_>,
         fetch_on_miss: Option<(&str, bool)>,
         reason: IneligibleReason,
-        integrity: Option<&str>,
     ) -> Result<(), IneligibleReason> {
         match (fetch_on_miss, self.lookup.fetches_miss()) {
             (Some((url, allow_remote_all)), true) => {
@@ -49,10 +48,16 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     loc_str.to_owned(),
                     IntegrityFetch {
                         name: folder_name.to_owned(),
-                        package_name: pkg_name.to_owned(),
+                        package_name: entry.name.as_deref().unwrap_or(folder_name).to_owned(),
+                        version: entry.version.as_deref().map(str::to_owned),
                         resolved: url.to_owned(),
-                        integrity: integrity.map(str::to_owned),
+                        integrity: entry
+                            .integrity
+                            .as_deref()
+                            .filter(|raw| !raw.is_empty())
+                            .map(str::to_owned),
                         allow_remote_all,
+                        has_install_script: entry.has_install_script,
                         reason,
                     },
                 );
@@ -159,14 +164,13 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                                 self.miss(
                                     loc_str,
                                     &folder_name,
-                                    pkg_name,
+                                    entry,
                                     fetch_on_miss,
                                     IneligibleReason::UnsupportedIntegrity {
                                         path: loc_str.to_owned(),
                                         integrity: raw_integrity.to_owned(),
                                         detail: format!("only `sha1`: {detail}"),
                                     },
-                                    Some(raw_integrity),
                                 )?;
                                 None
                             }
@@ -200,13 +204,12 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                         self.miss(
                             loc_str,
                             &folder_name,
-                            pkg_name,
+                            entry,
                             fetch_on_miss,
                             IneligibleReason::MissingIntegrity {
                                 path: loc_str.to_owned(),
                                 detail,
                             },
-                            None,
                         )?;
                         None
                     }

@@ -103,13 +103,6 @@ async function tryPostResolve(x, r, arb, options) {
       const sha512 = pickSha512(node.integrity);
       return Boolean(sha512 && resolveDownloading.has(sha512));
     };
-    if (ci) {
-      for (const node of tree.inventory.values()) {
-        if (downloading(node)) {
-          return why_(`no node_modules and still downloading ${node.location}`);
-        }
-      }
-    }
     const lookups = [];
     for (const node of tree.inventory.values()) {
       const sha512 = pickSha512(node.integrity);
@@ -245,8 +238,15 @@ async function tryPostResolve(x, r, arb, options) {
   x.npmLockfile = lockJson;
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
   const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb) : null);
+  const downloads = postResolveDownloads(x, arb, pending, fresh);
   const run = () =>
-    runPostResolve(x, r, `${lockJson}\0${JSON.stringify(facts)}`, pending, git);
+    runPostResolveDownloading(
+      x,
+      r,
+      `${lockJson}\0${JSON.stringify(facts)}`,
+      { downloads, fresh },
+      git,
+    );
   let git = startGit();
   let answer = foretold ? { result: foretold } : await run();
   if (answer.result && answer.result.reason === 'shared-files') {

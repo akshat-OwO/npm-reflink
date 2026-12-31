@@ -10,9 +10,11 @@ pub struct RegistryManifest {
 pub struct IntegrityFetch {
     pub name: String,
     pub package_name: String,
+    pub version: Option<String>,
     pub resolved: String,
     pub integrity: Option<String>,
     pub allow_remote_all: bool,
+    pub has_install_script: bool,
     pub reason: IneligibleReason,
 }
 

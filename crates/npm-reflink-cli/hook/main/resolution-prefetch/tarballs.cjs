@@ -225,6 +225,7 @@ function attachPrefetchTarballs(p) {
           tally.cancelled += 1;
         } else {
           tally.failed += 1;
+          fastPathFailed.add(job.integrity);
           debugLog(`resolution prefetch: tarball ${job.name}: ${err && (err.code || err.message)}`);
         }
       })
