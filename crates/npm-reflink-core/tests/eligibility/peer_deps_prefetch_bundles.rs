@@ -536,3 +536,66 @@ fn npm_10_bundle_load_requires_ancestors_of_non_optional_links() {
         "non-optional link inside optional bundle clears optional on its incompatible ancestor: {decision:?}"
     );
 }
+
+#[test]
+fn publish_times_are_not_asked_for_when_npm_removes_a_bundled_package() {
+    let dir = TempDir::new().unwrap();
+    let root = json!({"name": "app", "version": "1.0.0", "dependencies": {"bundler": "^1.0.0"}});
+    let dirs = IntegrityDirs {
+        store_dir: Some(dir.path().join("store")),
+        cacache_dir: Some(dir.path().join("_cacache")),
+        fetch_misses: true,
+        ..IntegrityDirs::default()
+    };
+    write_json(&dir.path().join("package.json"), &root);
+    fs::write(dir.path().join(".npmrc"), "before=2025-01-01\n").unwrap();
+    for (npm, extraneous, is_asked) in [
+        ("11.21.3", true, false),
+        ("11.21.3", false, true),
+        ("10.9.11", true, true),
+    ] {
+        let mut inner = json!({"version": "1.0.0", "inBundle": true, "license": "MIT"});
+        let mut bundler = json!({"version": "1.0.0", "bundleDependencies": ["inner"]});
+        if extraneous {
+            inner["extraneous"] = json!(true);
+        } else {
+            bundler["dependencies"] = json!({"inner": "^1.0.0"});
+        }
+        write_json(
+            &dir.path().join("package-lock.json"),
+            &json!({
+                "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": {
+                    "": root,
+                    "node_modules/bundler": bundler,
+                    "node_modules/bundler/node_modules/inner": inner,
+                }
+            }),
+        );
+        let (_npm, runtime) = npm_runtime_with_version(npm);
+        let decision = evaluate_dir_with_integrity_dirs(
+            dir.path(),
+            None,
+            &owned_args(&["ci"]),
+            linux_glibc(),
+            &empty_env(),
+            None,
+            Some(&runtime),
+            &dirs,
+        )
+        .decision;
+        match &decision {
+            Eligibility::Eligible(plan) if is_asked => {
+                assert!(plan.integrity_fetches.contains_key("node_modules/bundler"));
+            }
+            Eligibility::Ineligible(reason) if !is_asked => {
+                let reason = reason.to_string();
+                assert!(
+                    reason.contains("removes a package from its bundle"),
+                    "{reason}"
+                );
+            }
+            _ => panic!("npm {npm}, extraneous {extraneous}: {decision:?}"),
+        }
+    }
+}
