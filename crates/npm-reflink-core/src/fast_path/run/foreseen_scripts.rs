@@ -41,7 +41,7 @@ pub(in crate::fast_path) fn a_new_tree_runs_scripts(
     plan.nodes.iter().any(|node| {
         let decision = match &node.kind {
             PlannedNodeKind::Package { .. } if node.mutable => {
-                policy.decide(&script_package_for_node(node, true))
+                policy.decide(&script_package_for_node(plan, node))
             }
             PlannedNodeKind::Link { link_target }
                 if !plan.is_linked()

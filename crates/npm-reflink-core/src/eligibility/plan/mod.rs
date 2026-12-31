@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use super::*;
-use crate::hidden_lockfile::en_locale_cmp;
+use crate::{hidden_lockfile::en_locale_cmp, policy::EdgeName};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "detail", rename_all = "snake_case")]
@@ -109,6 +109,8 @@ pub struct Plan {
     pub registry_manifests: BTreeMap<String, RegistryManifest>,
     #[serde(skip)]
     pub integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    #[serde(skip)]
+    pub(crate) edge_names: BTreeMap<String, EdgeName>,
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
     #[serde(skip)]

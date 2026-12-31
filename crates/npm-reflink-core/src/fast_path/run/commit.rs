@@ -65,7 +65,7 @@ pub(super) fn publish_in_place_or_fallback(
         .nodes
         .iter()
         .filter(|node| !changed.contains(&*node.path));
-    let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, kept, &ctx.policy);
+    let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, full, kept, &ctx.policy);
     unreviewed.sort_by(|a, b| full.compare_as_npm_lists(&a.location, &b.location));
     if !unreviewed.is_empty() {
         if ctx.policy.strict_allow_scripts() {

@@ -109,7 +109,7 @@ A lockfile written against a mirror keeps the mirror's URLs, and npm downloads f
 
 Where `allow-remote` isn't `all`, which is the default on npm 12, these entries stay with npm. npm refuses most of them with `EALLOWREMOTE`.
 
-On any registry, npm takes a package's name for `allowScripts` from its dependents when the tarball URL has a query or isn't `<name>-<version>.tgz` under `/-/`. If the project lists allowed or denied scripts, or renames that package with an `npm:` alias, the install goes to npm.
+On any registry, a tarball URL with a query, or one that isn't `<name>-<version>.tgz` under `/-/`, doesn't tell npm which package it is. GitHub Packages, GitLab and `/download/` mirrors have such URLs. npm and the Fast-Path then match `allowScripts` by the name the dependents use, without a version: `"foo": true` allows the scripts, `"foo@1.0.0": true` doesn't, and either key denies them with `false`. If the package is installed under an `npm:` alias and has install scripts, the install goes to npm.
 
 ### Registry checks and timing
 

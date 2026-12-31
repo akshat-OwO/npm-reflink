@@ -150,6 +150,10 @@ impl Policy {
             };
         }
 
+        if pkg.edge_name == EdgeName::Alias {
+            return Decision::Fallback("aliased-package-name".to_owned());
+        }
+
         let verdict = self.match_allow_scripts(pkg);
         if self.npm_major == 11 {
             match verdict {
@@ -193,7 +197,7 @@ impl Policy {
     }
 
     fn match_allow_scripts(&self, pkg: &ScriptPackage<'_>) -> Option<bool> {
-        if pkg.in_bundle || self.rules.is_empty() {
+        if pkg.in_bundle || pkg.edge_name == EdgeName::NotRegistry || self.rules.is_empty() {
             return None;
         }
 

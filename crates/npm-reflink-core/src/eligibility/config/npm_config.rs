@@ -441,18 +441,6 @@ impl NpmConfig {
         })
     }
 
-    pub(in crate::eligibility) fn lists_allowed_scripts(&self) -> bool {
-        [
-            &self.builtin,
-            &self.global,
-            &self.user,
-            &self.project,
-            &self.env,
-        ]
-        .iter()
-        .any(|layer| layer.allow_scripts.is_some())
-    }
-
     pub(crate) fn defines_script_policy_keys(&self) -> bool {
         defines_script_policy_keys(
             self.npm_major,

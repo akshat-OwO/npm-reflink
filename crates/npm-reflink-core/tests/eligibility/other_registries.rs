@@ -95,7 +95,7 @@ fn downloads_from_the_url_npm_would_use() {
 }
 
 #[test]
-fn leaves_script_names_only_npm_can_tell_to_npm() {
+fn leaves_only_an_unnamed_alias_with_scripts_to_npm() {
     let aliased = r#"{"foo":"npm:bar@1.0.0"}"#;
     let plain = r#"{"foo":"1.0.0"}"#;
     let allowing = r#","allowScripts":{"foo":true}"#;
@@ -103,49 +103,91 @@ fn leaves_script_names_only_npm_can_tell_to_npm() {
     let own = "registry=https://mirror.example.com/";
     let moving = "registry=https://npm.corp.example/repo/\nreplace-registry-host=always";
     let moved = "https://npm.corp.example/repo/foo/download/foo-1.0.0.tgz";
-    for (npm, dependencies, manifest, rc, resolved, expected) in [
-        ("11.21.3", plain, "", "", LEGACY, from(LEGACY)),
-        ("11.21.3", plain, allowing, "", MIRROR, from(MIRROR)),
-        ("11.21.3", plain, allowing, "", LEGACY, Outcome::LeftToNpm),
+    for (npm, dependencies, has_script, manifest, rc, resolved, expected) in [
+        ("11.21.3", plain, true, allowing, "", MIRROR, from(MIRROR)),
+        ("11.21.3", plain, true, allowing, "", LEGACY, from(LEGACY)),
         (
             "11.21.3",
             plain,
+            true,
             "",
             "allow-scripts=foo",
             LEGACY,
-            Outcome::LeftToNpm,
+            from(LEGACY),
         ),
-        ("11.21.3", plain, "", moving, LEGACY, from(moved)),
+        ("11.21.3", plain, true, denying, moving, LEGACY, from(moved)),
+        ("11.21.3", plain, true, denying, own, LEGACY, from(LEGACY)),
+        ("11.21.3", plain, true, denying, moving, MIRROR, from(MOVED)),
         (
             "11.21.3",
-            plain,
-            denying,
-            moving,
+            aliased,
+            false,
+            allowing,
+            "",
             LEGACY,
-            Outcome::LeftToNpm,
+            from(LEGACY),
         ),
-        ("11.21.3", plain, denying, own, LEGACY, Outcome::LeftToNpm),
-        ("11.21.3", plain, "", own, LEGACY, from(LEGACY)),
-        ("11.21.3", plain, denying, moving, MIRROR, from(MOVED)),
-        ("11.21.3", aliased, "", "", LEGACY, Outcome::LeftToNpm),
-        ("10.9.11", aliased, allowing, "", LEGACY, from(LEGACY)),
+        ("11.21.3", aliased, true, "", "", MIRROR, from(MIRROR)),
+        ("11.21.3", aliased, true, "", "", LEGACY, Outcome::LeftToNpm),
+        ("12.2.3", aliased, true, "", own, LEGACY, Outcome::LeftToNpm),
+        ("10.9.11", aliased, true, allowing, "", LEGACY, from(LEGACY)),
     ] {
         let root = j(&format!(
             r#"{{"name":"app","version":"1.0.0","dependencies":{dependencies}{manifest}}}"#
         ));
-        let mut entry = json!({"version": "1.0.0", "resolved": resolved, "integrity": ZERO_SRI});
+        let mut entry = json!({
+            "version": "1.0.0",
+            "resolved": resolved,
+            "integrity": ZERO_SRI,
+            "hasInstallScript": has_script,
+        });
         if dependencies == aliased {
             entry["name"] = "bar".into();
         }
         let packages = json!({ "node_modules/foo": entry });
+        let rc = if npm.starts_with("12") {
+            format!("{rc}\nallow-remote=all")
+        } else {
+            rc.to_owned()
+        };
         assert_eq!(
             outcome(
-                eval_lock("ci", &[], &config(npm, rc), &root, packages),
+                eval_lock("ci", &[], &config(npm, &rc), &root, packages),
                 resolved
             ),
             expected,
-            "npm {npm}, {dependencies}{manifest} {rc} {resolved}"
+            "npm {npm}, {dependencies}{manifest} {has_script} {rc} {resolved}"
         );
+    }
+}
+
+#[test]
+fn takes_registry_urls_that_name_no_package_beside_allowed_scripts() {
+    for (registry, resolved) in [
+        (
+            "https://npm.pkg.github.com/",
+            "https://npm.pkg.github.com/download/@corp/ui/1.0.0/0123abcd",
+        ),
+        (
+            "https://gitlab.example.com/api/v4/projects/7/packages/npm/",
+            "https://gitlab.example.com/api/v4/projects/7/packages/npm/@corp/ui/-/@corp/ui-1.0.0.tgz",
+        ),
+    ] {
+        for npm in ["11.21.3", "12.2.3"] {
+            let root = j(
+                r#"{"name":"app","version":"1.0.0","dependencies":{"@corp/ui":"1.0.0"},"allowScripts":{"esbuild":true}}"#,
+            );
+            let packages = json!({
+                "node_modules/@corp/ui": {
+                    "version": "1.0.0",
+                    "resolved": resolved,
+                    "integrity": ZERO_SRI,
+                },
+            });
+            let rc = format!("@corp:registry={registry}\nallow-remote=all");
+            let found = eval_lock("ci", &[], &config(npm, &rc), &root, packages);
+            assert!(found.is_eligible(), "npm {npm}: {resolved}: {found:?}");
+        }
     }
 }
 
@@ -167,6 +209,7 @@ fn leaves_the_script_name_of_an_overridden_alias_to_npm() {
                 "version": "1.0.0",
                 "resolved": resolved,
                 "integrity": ZERO_SRI,
+                "hasInstallScript": true,
             },
         });
         assert_eq!(

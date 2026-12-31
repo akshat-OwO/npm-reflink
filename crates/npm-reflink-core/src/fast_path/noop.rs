@@ -58,7 +58,7 @@ pub(crate) fn build_noop_or_fallback(
 ) -> Option<FastPathResult> {
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut workspace_dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
-    let mut unreviewed_scripts = unreviewed_in_tree(&opts.cwd, &plan.nodes, policy);
+    let mut unreviewed_scripts = unreviewed_in_tree(&opts.cwd, plan, &plan.nodes, policy);
     unreviewed_scripts.extend(unreviewed_folders(&opts.cwd, plan, manifests, policy));
     if policy.strict_allow_scripts() && !unreviewed_scripts.is_empty() {
         let elapsed = total_start.elapsed();

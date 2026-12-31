@@ -1,5 +1,5 @@
 use super::*;
-use crate::policy::version_from_tgz;
+use crate::policy::{EdgeName, version_from_tgz};
 
 pub(super) fn tarball_integrity(
     entry: &LockfilePackage<'_>,
@@ -35,22 +35,27 @@ pub(super) fn tarball_integrity(
 }
 
 impl PlanContext<'_> {
-    fn names_scripts_by_edge(
+    fn leaves_an_alias_unnamed(
         &self,
         resolved: &str,
         is_renamed: bool,
         incoming_specs: Option<&Vec<&str>>,
     ) -> bool {
-        let depends_on_name = is_renamed
-            || self.manifests.root.allow_scripts.is_some()
-            || self.config.lists_allowed_scripts()
+        let is_aliased = is_renamed
             || incoming_specs
                 .into_iter()
                 .flatten()
                 .any(|spec| spec.trim().starts_with("npm:"));
-        depends_on_name
+        is_aliased
             && self.config.defines_script_policy_keys()
-            && (resolved.contains('?') || version_from_tgz(resolved).is_none())
+            && version_from_tgz(resolved).is_none()
+    }
+
+    fn may_run_scripts(&self, loc: &str, entry: &LockfilePackage<'_>) -> bool {
+        entry.has_install_script
+            || self
+                .cwd
+                .is_some_and(|cwd| cwd.join(loc).join("binding.gyp").is_file())
     }
 }
 
@@ -133,26 +138,34 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     graph.edges_in.get(loc_str),
                     incoming_specs,
                 ) {
-                    Ok(fetch)
-                        if !fetch.is_remote_tarball
-                            && ctx.names_scripts_by_edge(
-                                resolved,
-                                pkg_name != folder_name,
-                                incoming_specs,
-                            ) =>
-                    {
-                        self.sink.report(IneligibleReason::NonRegistryResolved {
-                            path: loc_str.to_owned(),
-                            resolved: Some(resolved.to_owned()),
-                            detail: "npm names it for `allowScripts` after the packages that \
-                                     depend on it"
-                                .to_owned(),
-                        })?;
-                        Err(())
-                    }
                     Ok(fetch) => {
-                        registry_fetch = Some(fetch);
-                        Ok(Some(resolved))
+                        let edge_name = if fetch.is_remote_tarball {
+                            EdgeName::NotRegistry
+                        } else if ctx.leaves_an_alias_unnamed(
+                            resolved,
+                            pkg_name != folder_name,
+                            incoming_specs,
+                        ) {
+                            EdgeName::Alias
+                        } else {
+                            EdgeName::Folder
+                        };
+                        if edge_name != EdgeName::Folder {
+                            self.edge_names.insert(loc_str.to_owned(), edge_name);
+                        }
+                        if edge_name == EdgeName::Alias && ctx.may_run_scripts(loc_str, entry) {
+                            self.sink.report(IneligibleReason::NonRegistryResolved {
+                                path: loc_str.to_owned(),
+                                resolved: Some(resolved.to_owned()),
+                                detail: "npm names it for `allowScripts` after the packages that \
+                                         depend on it"
+                                    .to_owned(),
+                            })?;
+                            Err(())
+                        } else {
+                            registry_fetch = Some(fetch);
+                            Ok(Some(resolved))
+                        }
                     }
                     Err(reason) => {
                         self.sink.report(reason)?;

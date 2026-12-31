@@ -14,6 +14,7 @@ fn dep_pkg<'a>(name: &'a str, version: &'a str, resolved: &'a str) -> ScriptPack
         is_workspace: false,
         in_bundle: false,
         has_install_script: true,
+        edge_name: EdgeName::Folder,
     }
 }
 
@@ -105,6 +106,7 @@ fn bundled_dependencies_follow_npm_10_11_12_script_policy() {
         is_workspace: false,
         in_bundle: true,
         has_install_script: true,
+        edge_name: EdgeName::Folder,
     };
 
     let p10 = ScriptPolicy::resolve(10, &Manifest::default(), &cfg, &[]);

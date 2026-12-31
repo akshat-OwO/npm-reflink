@@ -47,7 +47,7 @@ impl<'m> EarlyStaging<'m> {
                         integrity,
                         node_mutable: node.mutable,
                         scripts_may_run: !matches!(
-                            round.policy.decide(&script_package_for_node(node, true)),
+                            round.policy.decide(&script_package_for_node(plan, node)),
                             Decision::Skip(_)
                         ),
                         has_bundle_dependencies: node.has_bundle_dependencies,

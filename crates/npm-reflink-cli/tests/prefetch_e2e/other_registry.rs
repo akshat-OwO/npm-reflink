@@ -311,7 +311,7 @@ fn npm_refuses_the_lockfiles_registry_where_allow_remote_does() {
 }
 
 #[test]
-fn a_denied_script_stays_denied_when_npm_moves_its_url() {
+fn allowed_scripts_match_as_in_npm_when_the_url_names_no_package() {
     if !assert_npm_available() || !active_npm_has_script_policy() {
         return;
     }
@@ -330,7 +330,7 @@ fn a_denied_script_stays_denied_when_npm_moves_its_url() {
             scripted.tgz.clone(),
         ))
     });
-    let project = |label: &str| {
+    let project = |label: &str, allow_scripts: &serde_json::Value| {
         let dir = f.project(label);
         for (file, field) in [
             ("package.json", None),
@@ -345,7 +345,7 @@ fn a_denied_script_stays_denied_when_npm_moves_its_url() {
                     "http://mirror.test/scripted-pkg/download/scripted-pkg-1.0.0.tgz".into();
                 entry["hasInstallScript"] = true.into();
             } else {
-                json["allowScripts"] = serde_json::json!({ "scripted-pkg": false });
+                json["allowScripts"] = allow_scripts.clone();
             }
             write_json_file(&path, &json);
         }
@@ -357,30 +357,37 @@ fn a_denied_script_stays_denied_when_npm_moves_its_url() {
         fs::write(dir.join(".npmrc"), config).unwrap();
         dir
     };
-    let vanilla = project("vanilla");
-    let npm = f
-        .npm(&vanilla, &f.dir("vanilla-cache"), WITH_SCRIPTS)
-        .output()
-        .unwrap();
-    assert_ok(&npm, "vanilla npm ci");
-    let hooked = project("hooked");
-    let out = f
-        .hooked(
-            &hooked,
-            &f.dir("cache"),
-            &f.dir("store"),
-            WITH_SCRIPTS,
-            NATIVE,
-        )
-        .output()
-        .unwrap();
-    assert_ok(&out, "hooked npm ci");
-    let log = stderr_str(&out);
-    assert!(log.contains("hook fallback"), "{log}");
-    assert!(
-        !hooked.join("node_modules/scripted-pkg/built.txt").exists(),
-        "{log}"
-    );
-    assert_same_install(&vanilla, &hooked, "denied script");
-    assert_eq!(messages(&log), messages(&stderr_str(&npm)));
+    for (label, allow_scripts) in [
+        ("denied", serde_json::json!({ "scripted-pkg": false })),
+        ("allowed", serde_json::json!({ "scripted-pkg": true })),
+        (
+            "allowed-version",
+            serde_json::json!({ "scripted-pkg@1.0.0": true }),
+        ),
+    ] {
+        let vanilla = project(&format!("{label}-vanilla"), &allow_scripts);
+        let npm = f
+            .npm(&vanilla, &f.dir("vanilla-cache"), WITH_SCRIPTS)
+            .output()
+            .unwrap();
+        assert_ok(&npm, "vanilla npm ci");
+        let hooked = project(&format!("{label}-hooked"), &allow_scripts);
+        let out = f
+            .hooked(
+                &hooked,
+                &f.dir("cache"),
+                &f.dir("store"),
+                WITH_SCRIPTS,
+                NATIVE,
+            )
+            .output()
+            .unwrap();
+        assert_ok(&out, "hooked npm ci");
+        let log = stderr_str(&out);
+        assert!(log.contains("fast-path status=done"), "{label}: {log}");
+        let built = |dir: &Path| dir.join("node_modules/scripted-pkg/built.txt").exists();
+        assert_eq!(built(&hooked), built(&vanilla), "{label}: {log}");
+        assert_same_install(&vanilla, &hooked, label);
+        assert_eq!(messages(&log), messages(&stderr_str(&npm)), "{label}");
+    }
 }

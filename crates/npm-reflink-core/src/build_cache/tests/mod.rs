@@ -302,6 +302,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         prefetch: BTreeMap::new(),
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
+        edge_names: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -778,7 +779,6 @@ fn a_half_written_key_secret_is_waited_for() {
     let path = dir.path().join("v2/git/hmac-key");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, [7; 16]).unwrap();
-
     let writing = store.secret_creation.running.lock().unwrap();
     let read = std::thread::scope(|scope| {
         let read = scope.spawn(|| secret::secret_or_create(&store));
