@@ -2,6 +2,7 @@ mod bundled;
 mod git;
 mod in_place;
 mod isolation;
+mod linked_folders;
 mod manifest_bins;
 mod materialize;
 mod materializer;

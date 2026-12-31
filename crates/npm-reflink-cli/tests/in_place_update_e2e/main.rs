@@ -29,6 +29,8 @@ mod foretold;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]
+mod linked_folders;
+#[cfg(test)]
 mod links_to_the_root;
 #[cfg(test)]
 mod post_resolve;

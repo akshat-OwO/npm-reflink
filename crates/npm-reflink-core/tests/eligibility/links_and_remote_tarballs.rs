@@ -129,6 +129,9 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         ("npm:@demo/code@file:../../vendor/code", false),
         ("file:../../vendor/other", false),
         ("FILE:../../vendor/code", true),
+        ("../../vendor/code", true),
+        ("./../../vendor//code/", true),
+        ("../vendor/code", false),
     ] {
         let t = setup();
         set_manifest_field(
@@ -156,10 +159,23 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
         j(r#"{"sub":"1.0.0"}"#),
     );
     write_json(&t.path().join("package-lock.json"), &with_nm);
-    assert!(matches!(
-        eval(t.path(), &[]),
-        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
-    ));
+    let Eligibility::Eligible(plan) = eval(t.path(), &[]) else {
+        panic!("a folder can have its own packages")
+    };
+    assert!(
+        plan.nodes
+            .iter()
+            .any(|n| n.path == "vendor/code/node_modules/sub" && n.dev)
+    );
+    #[cfg(unix)]
+    {
+        fs::rename(t.path().join("vendor/code"), t.path().join("vendor/real")).unwrap();
+        std::os::unix::fs::symlink("real", t.path().join("vendor/code")).unwrap();
+        assert!(matches!(
+            eval(t.path(), &[]),
+            Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        ));
+    }
 
     let t = setup();
     let mut stray = base_lock();
@@ -402,7 +418,7 @@ fn a_bundled_link_to_a_skipped_package_goes_to_npm_that_loses_the_package() {
         let decision = eval_lock("ci", &[], &config, &root, packages.clone());
         if goes_to_npm {
             assert!(
-                matches!(&decision, Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { path, target }) if path == link && target == "node_modules/skipped"),
+                matches!(&decision, Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { path, target, .. }) if path == link && target == "node_modules/skipped"),
                 "{case}, npm {npm}: {decision:?}"
             );
         } else {

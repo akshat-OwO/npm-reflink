@@ -5,6 +5,7 @@ use crate::{
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_SCRIPTS_REASON,
         UNSAFE_COMMIT_REASON, UNWRITABLE_PROJECT_REASON, is_unwritable_project_error,
+        linked_folders::linked_folders_hold_other_packages,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -199,22 +200,25 @@ pub(crate) fn revalidate_under_lock(
         }
         return Ok(Some(res));
     }
-    let reason =
-        if is_install && has_existing_tree_to_reconcile(&opts.cwd, manifests, required_nm_roots) {
-            if !opts.post_resolve()
-                && (!materializer.hardlinks_enabled()
-                    || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
-                    || (npm_runs_ignored_prepare(policy, npm_major)
-                        && plan_has_linked_prepare(&opts.cwd, plan, manifests)))
-            {
-                let _ = own_files().give_what_can_be_read(ProjectLock::Held);
-            }
-            EXISTING_TREE_REASON
-        } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
-            UNSAFE_COMMIT_REASON
-        } else {
-            return Ok(None);
-        };
+    let reason = if is_install
+        && has_existing_tree_to_reconcile(&opts.cwd, plan, manifests, required_nm_roots)
+    {
+        if !opts.post_resolve()
+            && (!materializer.hardlinks_enabled()
+                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
+                || (npm_runs_ignored_prepare(policy, npm_major)
+                    && plan_has_linked_prepare(&opts.cwd, plan, manifests)))
+        {
+            let _ = own_files().give_what_can_be_read(ProjectLock::Held);
+        }
+        EXISTING_TREE_REASON
+    } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
+        UNSAFE_COMMIT_REASON
+    } else if linked_folders_hold_other_packages(&opts.cwd, plan, manifests, required_nm_roots) {
+        EXISTING_TREE_REASON
+    } else {
+        return Ok(None);
+    };
     let elapsed = total_start.elapsed();
     if opts.debug {
         timings.emit_debug(FastPathStatus::Fallback, Some(reason), elapsed);

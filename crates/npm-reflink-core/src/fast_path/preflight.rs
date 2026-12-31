@@ -10,6 +10,7 @@ use crate::{
     },
     fast_path::{
         ROOT_LIFECYCLE_SCRIPT_REASON, ROOT_PREINSTALL_REASON, WORKSPACE_ALLOW_SCRIPTS_REASON,
+        linked_folders::is_linked_folder,
         noop::root_has_project_scripts,
         options::FastPathOptions,
         result::{FastPathResult, FastPathStatus},
@@ -193,7 +194,15 @@ pub(crate) fn can_commit_plan_safely(
         if nm_rel == "node_modules" {
             continue;
         }
-        if !known_ws_nm_roots.contains(nm_rel) {
+        if known_ws_nm_roots.contains(nm_rel) {
+            continue;
+        }
+        let is_linked = nm_rel.strip_suffix("/node_modules").is_some_and(|folder| {
+            is_safe_workspace_rel(folder)
+                && is_linked_folder(plan, folder)
+                && cwd.join(folder).is_dir()
+        });
+        if !is_linked {
             return false;
         }
     }

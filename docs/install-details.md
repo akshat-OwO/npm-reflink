@@ -4,6 +4,7 @@ Use this reference when debugging a difference between npm and the [Fast-Path In
 
 - [Updating an existing tree](#updating-an-existing-tree)
 - [When Arborist resolves again](#when-arborist-resolves-again)
+- [Links to local folders](#links-to-local-folders)
 - [Projects that depend on themselves](#projects-that-depend-on-themselves)
 - [Bundled packages](#bundled-packages)
 - [Lockfile fields](#lockfile-fields)
@@ -71,6 +72,22 @@ npm also finishes the install for:
 - Existing linked trees that require npm, or hoisted trees with orphaned `extraneous` entries in the Hidden Lockfile.
 
 For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.
+
+## Links to local folders
+
+A dependency such as `file:./packages/forms` or `./packages/forms` makes npm link the folder into `node_modules` and install the folder's own dependencies. Those that can't be shared with the root go in `packages/forms/node_modules`. The Fast-Path does the same for folders inside the project. It publishes the folder's `node_modules` together with the root's, so a failed or interrupted install restores both.
+
+npm leaves other files in that `node_modules` alone, even on `npm ci`. When the folder holds something the lockfile doesn't put there, npm-reflink lets npm do the install.
+
+`npm-reflink plan` names the condition when a link sends the install to npm:
+
+- The folder is outside the project, is missing, or has no `package.json`.
+- The folder has install scripts and `ignore-scripts` is off.
+- The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
+- The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.
+- A dependency asks for another folder or for a version the folder doesn't have.
+- npm skips the folder's package on this platform or Node version, or the lockfile marks the folder extraneous.
+- `install-strategy=linked`, or an `allow-directory` value that refuses the link.
 
 ## Projects that depend on themselves
 

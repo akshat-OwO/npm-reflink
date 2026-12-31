@@ -1,4 +1,21 @@
+use std::ops::Bound;
+
 use super::*;
+
+const LINK_OUTSIDE_NODE_MODULES: &str = "the link is outside `node_modules`";
+const LINKED_STRATEGY: &str = "`install-strategy=linked` installs it differently";
+const UNREADABLE_FOLDER: &str = "its folder or `package.json` can't be read";
+const NO_FOLDER_SPEC: &str = "no dependency names its folder";
+const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
+const BIN_OUT_OF_SYNC: &str = "`bin` in its `package.json` differs from the lockfile";
+
+pub(super) fn rejected_link(loc: &str, target: &str, detail: &str) -> IneligibleReason {
+    IneligibleReason::NonWorkspaceLink {
+        path: loc.to_owned(),
+        target: target.to_owned(),
+        detail: detail.to_owned(),
+    }
+}
 
 pub(super) struct ValidNonWsLink {
     pub(super) bins: BTreeMap<String, String>,
@@ -42,6 +59,18 @@ fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
+fn has_nested_packages(packages: &Packages<'_>, folder: &str) -> bool {
+    let nested = format!("{folder}/node_modules/");
+    packages
+        .range::<str, _>((Bound::Included(nested.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|(loc, _)| loc.starts_with(&nested))
+}
+
+fn is_at_its_path(cwd: &Path, folder: &str, reached: &Path) -> bool {
+    fs::canonicalize(cwd).is_ok_and(|root| root.join(folder) == reached)
+}
+
 fn check_directory_allowed(
     loc_str: &str,
     target: &str,
@@ -62,7 +91,9 @@ fn check_directory_allowed(
                 });
                 let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
                     e_list.iter().zip(s_list).any(|((from, _), spec)| {
-                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
+                        folder_spec_path(spec).is_some()
+                            && !from.is_empty()
+                            && !workspace_paths.contains(*from)
                     })
                 });
                 has_root_edge && !non_root_dir_edge
@@ -86,7 +117,7 @@ fn validate_non_workspace_link<'e>(
     loc_str: &str,
     target: &str,
     target_entry: &LockfilePackage<'_>,
-    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    packages: &Packages<'_>,
     workspace_paths: &BTreeSet<String>,
     inert: &BTreeSet<&str>,
     effective: &EffectiveConfig,
@@ -100,48 +131,49 @@ fn validate_non_workspace_link<'e>(
     engine_eval: &mut EngineEvaluator<'e>,
     cwd: Option<&Path>,
 ) -> Result<ValidNonWsLink, IneligibleReason> {
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: target.to_owned(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, target, detail);
 
-    if !is_inside_node_modules(loc_str)
-        || effective.install_strategy == InstallStrategy::Linked
-        || target.is_empty()
-        || target.split('/').any(|seg| seg == "..")
-        || target_entry.link
-        || target_entry.extraneous
-        || inert.contains(target)
-    {
-        return Err(reject());
+    if !is_inside_node_modules(loc_str) {
+        return Err(reject(LINK_OUTSIDE_NODE_MODULES));
     }
-
-    let nm_prefix = format!("{target}/node_modules/");
-    let has_own_nm = packages
-        .range::<str, _>((
-            std::ops::Bound::Included(nm_prefix.as_str()),
-            std::ops::Bound::Unbounded,
-        ))
-        .next()
-        .is_some_and(|(k, _)| k.starts_with(&nm_prefix));
-    if has_own_nm {
-        return Err(reject());
+    if effective.install_strategy == InstallStrategy::Linked {
+        return Err(reject(LINKED_STRATEGY));
+    }
+    if target_entry.link {
+        return Err(reject("its folder is itself a link"));
+    }
+    if target_entry.extraneous {
+        return Err(reject("its folder is marked extraneous"));
+    }
+    if inert.contains(target) {
+        return Err(reject("npm skips the package in its folder"));
     }
 
     check_directory_allowed(loc_str, target, effective, graph, workspace_paths)?;
 
     let Some(cwd) = cwd else {
-        return Err(reject());
-    };
-    let Some((manifest_path, raw_manifest)) = read_local_manifest(cwd, target) else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let folder = cwd.join(target);
-    let Ok(canon_target) = fs::canonicalize(&folder) else {
-        return Err(reject());
+    let Some((manifest_path, raw_manifest)) = read_local_manifest(cwd, target) else {
+        return Err(reject(if folder.join("package.json").is_file() {
+            "its folder leads outside the project"
+        } else {
+            "its folder has no `package.json`"
+        }));
     };
+    let Ok(canon_target) = fs::canonicalize(&folder) else {
+        return Err(reject(UNREADABLE_FOLDER));
+    };
+    if has_nested_packages(packages, target)
+        && (is_inside_node_modules(target) || !is_at_its_path(cwd, target, &canon_target))
+    {
+        return Err(reject(
+            "its folder has its own packages inside `node_modules` or behind a symlink",
+        ));
+    }
     let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
 
     if !target_entry.optional {
@@ -195,51 +227,31 @@ fn validate_non_workspace_link<'e>(
             true
         };
         if !platform_ok || !engine_ok {
-            return Err(reject());
+            return Err(reject("npm skips the package in its folder"));
         }
     }
 
     let (Some(edges), Some(specs)) = (graph.edges_in.get(target), graph.incoming_specs.get(target))
     else {
-        return Err(reject());
+        return Err(reject(NO_FOLDER_SPEC));
     };
     let mut has_dir_edge = false;
     for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
-        if let Some(dir_rel) = parse_dir_spec_path(spec) {
-            if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {
-                return Err(reject());
-            }
-            let req_path = if from.is_empty() {
-                cwd.join(dir_rel)
-            } else {
-                cwd.join(from).join(dir_rel)
-            };
-            let Ok(canon_req) = std::fs::canonicalize(&req_path) else {
-                return Err(reject());
-            };
-            if canon_req != canon_target {
-                return Err(reject());
+        if let Some(dir_rel) = folder_spec_path(spec) {
+            let leads_to_the_folder = resolve_relpath_from(from, dir_rel).as_deref()
+                == Some(target)
+                && fs::canonicalize(cwd.join(from).join(dir_rel))
+                    .is_ok_and(|reached| reached == canon_target);
+            if !leads_to_the_folder {
+                return Err(reject("a dependency asks for another folder"));
             }
             has_dir_edge = true;
-        } else if is_non_registry_spec(spec) {
-            return Err(reject());
-        } else if spec.trim() != "*" {
-            let Some(ver_raw) = target_manifest.version.as_deref() else {
-                return Err(reject());
-            };
-            let Some(ver) = npm_semver::Version::parse(ver_raw) else {
-                return Err(reject());
-            };
-            let Some(range) = npm_semver::Range::parse(spec) else {
-                return Err(reject());
-            };
-            if !range.test(&ver) {
-                return Err(reject());
-            }
+        } else if !version_satisfies(target_manifest.version.as_deref(), spec) {
+            return Err(reject(UNACCEPTED_VERSION));
         }
     }
     if !has_dir_edge {
-        return Err(reject());
+        return Err(reject(NO_FOLDER_SPEC));
     }
 
     check_link_target_lock_sync(target, &target_manifest, target_entry)?;
@@ -257,7 +269,7 @@ fn validate_non_workspace_link<'e>(
         let has_gyp = folder.join("binding.gyp").is_file()
             && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
         if target_entry.has_install_script || has_manifest_script || has_gyp {
-            return Err(reject());
+            return Err(reject("its folder has install scripts"));
         }
     }
 
@@ -274,7 +286,7 @@ fn validate_non_workspace_link<'e>(
         .as_ref()
         .map(|b| crate::lockfile::normalize_bin_field(b, Some(&pkg_name)));
     if manifest_bins.as_ref().unwrap_or(&BTreeMap::new()) != &lock_bins {
-        return Err(reject());
+        return Err(reject(BIN_OUT_OF_SYNC));
     }
 
     Ok(ValidNonWsLink {
@@ -405,7 +417,7 @@ pub(super) fn check_links<'a>(
 
 mod root;
 pub(super) use root::omitted_root_links;
-use root::validate_root_link;
+use root::{validate_root_link, version_satisfies};
 
 mod target_sync;
 pub(super) use target_sync::*;

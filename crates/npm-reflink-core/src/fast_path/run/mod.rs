@@ -33,6 +33,7 @@ use crate::{
 mod commit;
 mod plan;
 mod private_files;
+mod recovery;
 mod resolve_here;
 mod rounds;
 mod stage;
@@ -126,9 +127,14 @@ impl RunCtx<'_> {
         self.plan.command == InstallCommand::Install
     }
 
-    fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
+    pub(super) fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
         self.plan.command == InstallCommand::Install
-            && has_existing_tree_to_reconcile(&self.opts.cwd, &self.manifests, required_nm_roots)
+            && has_existing_tree_to_reconcile(
+                &self.opts.cwd,
+                &self.plan,
+                &self.manifests,
+                required_nm_roots,
+            )
     }
 
     pub(super) fn root_nm_abs(&self) -> PathBuf {

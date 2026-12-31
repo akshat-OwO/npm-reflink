@@ -36,10 +36,11 @@ pub(in crate::eligibility) fn omitted_root_links<'a>(
         if is_omitted && !root_gets_the_flags {
             omitted.insert(loc);
         } else if is_omitted || (flags[at].optional && optional_links_fall_back) {
-            return Err(IneligibleReason::NonWorkspaceLink {
-                path: loc.to_owned(),
-                target: String::new(),
-            });
+            return Err(rejected_link(
+                loc,
+                "",
+                "npm may omit the link or run the project's scripts through it",
+            ));
         }
     }
     Ok(omitted)
@@ -61,16 +62,16 @@ pub(super) fn validate_root_link(
     ctx: &PlanContext<'_>,
     loc_str: &str,
 ) -> Result<ValidNonWsLink, IneligibleReason> {
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: String::new(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, "", detail);
     let root = &ctx.manifests.root;
-    if !is_inside_node_modules(loc_str)
-        || ctx.effective.install_strategy == InstallStrategy::Linked
-        || !every_edge_accepts_the_root(ctx, loc_str)
-    {
-        return Err(reject());
+    if !is_inside_node_modules(loc_str) {
+        return Err(reject(LINK_OUTSIDE_NODE_MODULES));
+    }
+    if ctx.effective.install_strategy == InstallStrategy::Linked {
+        return Err(reject(LINKED_STRATEGY));
+    }
+    if !every_edge_accepts_the_root(ctx, loc_str) {
+        return Err(reject("a dependency doesn't accept the project itself"));
     }
     check_directory_allowed(loc_str, "", ctx.effective, ctx.graph, ctx.workspace_paths)?;
     if root.has_bundle_dependencies() {
@@ -85,7 +86,9 @@ pub(super) fn validate_root_link(
     if bins.is_empty()
         && workspace_declares_bin_at(root, ctx.manifests, ctx.cwd, "", &bin_dir_step) != Some(false)
     {
-        return Err(reject());
+        return Err(reject(
+            "npm's load of the project's `directories.bin` isn't modeled",
+        ));
     }
     Ok(ValidNonWsLink {
         bins,
@@ -117,16 +120,6 @@ fn every_edge_accepts_the_root(ctx: &PlanContext<'_>, loc_str: &str) -> bool {
     names_the_folder
 }
 
-fn folder_spec_path(spec: &str) -> Option<&str> {
-    let spec = spec.trim();
-    parse_dir_spec_path(spec).or_else(|| {
-        spec.split('/')
-            .all(|segment| matches!(segment, "" | "." | ".."))
-            .then_some(spec)
-            .filter(|spec| spec.starts_with('.'))
-    })
-}
-
 fn leads_to_the_root(cwd: Option<&Path>, from: &str, folder: &str) -> bool {
     if resolve_relpath_from(from, folder).is_none_or(|reached| !is_project_root(&reached)) {
         return false;
@@ -138,7 +131,7 @@ fn leads_to_the_root(cwd: Option<&Path>, from: &str, folder: &str) -> bool {
         })
 }
 
-fn version_satisfies(version: Option<&str>, spec: &str) -> bool {
+pub(super) fn version_satisfies(version: Option<&str>, spec: &str) -> bool {
     if is_non_registry_spec(spec) {
         return false;
     }
