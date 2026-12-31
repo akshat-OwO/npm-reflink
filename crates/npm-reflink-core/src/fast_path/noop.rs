@@ -22,11 +22,14 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
             NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON,
-            links::{decide_link_script, linked_events_for_install, linked_prepare_script},
+            links::{
+                decide_link_script, linked_events_for_install, linked_folders_have_scripts,
+                linked_prepare_script, unreviewed_folders,
+            },
             npm_runs_ignored_prepare,
             plan::queue_linked_workspace_runs,
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
-            script_package_for_node, unreviewed_in_tree,
+            unreviewed_in_tree,
         },
         store_access::{set_file_modified, touch_file_now},
     },
@@ -56,6 +59,7 @@ pub(crate) fn build_noop_or_fallback(
     let mut link_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut workspace_dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
     let mut unreviewed_scripts = unreviewed_in_tree(&opts.cwd, &plan.nodes, policy);
+    unreviewed_scripts.extend(unreviewed_folders(&opts.cwd, plan, manifests, policy));
     if policy.strict_allow_scripts() && !unreviewed_scripts.is_empty() {
         let elapsed = total_start.elapsed();
         if opts.debug {
@@ -88,8 +92,7 @@ pub(crate) fn build_noop_or_fallback(
                     if events.is_empty() {
                         continue;
                     }
-                    let script_pkg = script_package_for_node(node, true);
-                    match decide_link_script(policy, npm_major, &script_pkg, link_target) {
+                    match decide_link_script(policy, npm_major, node, link_target, manifests) {
                         Decision::Fallback(reason) => {
                             let elapsed = total_start.elapsed();
                             if opts.debug {
@@ -362,8 +365,14 @@ pub(crate) fn root_scripts_need_npm_in_place(root: &Manifest<'_>, npm_major: u32
     root.has_dependencies_scripts() || (npm_major >= 12 && root.has_preinstall_script())
 }
 
-pub(crate) fn project_has_any_scripts(cwd: &Path, manifests: &ProjectManifests<'_>) -> bool {
-    root_has_project_scripts(&manifests.root, cwd) || workspaces_have_scripts(cwd, manifests)
+pub(crate) fn project_has_any_scripts(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> bool {
+    root_has_project_scripts(&manifests.root, cwd)
+        || workspaces_have_scripts(cwd, manifests)
+        || linked_folders_have_scripts(cwd, plan, manifests)
 }
 
 pub(crate) fn plan_has_linked_prepare(

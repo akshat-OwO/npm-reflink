@@ -123,20 +123,47 @@ fn a_linked_folder_without_a_manifest_needs_an_empty_entry() {
 }
 
 #[test]
-fn a_linked_folders_prepublish_script_is_no_install_script() {
-    for (event, eligible) in [
-        ("prepublish", true),
-        ("prepare", false),
-        ("postinstall", false),
+fn an_optional_folder_with_install_scripts_falls_back_when_they_would_run() {
+    for (event, optional, args, eligible) in [
+        ("postinstall", true, &["ci"][..], false),
+        ("prepare", true, &["ci"], false),
+        ("prepublish", true, &["ci"], true),
+        ("postinstall", true, &["ci", "--ignore-scripts"], true),
+        ("postinstall", false, &["ci"], true),
     ] {
-        let dir = project(
-            json!({"lib": {"version": "1.0.0", "hasInstallScript": event == "postinstall"}}),
-        );
+        let mut entry = json!({"version": "1.0.0"});
+        if event == "postinstall" {
+            entry["hasInstallScript"] = json!(true);
+        }
+        let mut link = json!({"resolved": "lib", "link": true});
+        let field = if optional {
+            entry["optional"] = json!(true);
+            link["optional"] = json!(true);
+            "optionalDependencies"
+        } else {
+            "dependencies"
+        };
+        let dir = project(json!({"lib": entry, "node_modules/lib": link}));
+        let mut root =
+            json!({"name": "root", "version": "1.0.0", "dependencies": {"is-number": "7.0.0"}});
+        root[field]["lib"] = json!("file:lib");
+        write_json(&dir.path().join("package.json"), &root);
+        set_lock_entry(&dir.path().join("package-lock.json"), "", root);
         let manifest = json!({"name": "lib", "version": "1.0.0", "scripts": {event: "node x.js"}});
         write_json(&dir.path().join("lib/package.json"), &manifest);
-        let decision = eval_with_npm(dir.path(), "12.2.3", &["ci"]);
-        assert_eq!(decision.is_eligible(), eligible, "{event}: {decision:?}");
+        let decision = eval_with_npm(dir.path(), "12.2.3", args);
+        assert_eq!(
+            decision.is_eligible(),
+            eligible,
+            "{event} {optional} {args:?}: {decision:?}"
+        );
     }
+}
+
+fn set_lock_entry(path: &Path, loc: &str, entry: Value) {
+    let mut lock: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    lock["packages"][loc] = entry;
+    write_json(path, &lock);
 }
 
 fn beside(folder: Value, entry: Value, extra: Value) -> (TempDir, PathBuf) {

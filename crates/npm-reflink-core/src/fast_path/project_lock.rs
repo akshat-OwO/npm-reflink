@@ -206,7 +206,7 @@ pub(crate) fn revalidate_under_lock(
     {
         if !opts.post_resolve()
             && (!materializer.hardlinks_enabled()
-                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, manifests))
+                || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, plan, manifests))
                 || (npm_runs_ignored_prepare(policy, npm_major)
                     && plan_has_linked_prepare(&opts.cwd, plan, manifests)))
         {

@@ -68,7 +68,7 @@ On a fresh install the binary stages available packages while Resolution Prefetc
 npm also finishes the install for:
 
 - Named packages, workspace filters, `--json`, `--long`, `--dry-run` or `--package-lock-only`.
-- Added or replaced packages with install scripts, workspace install scripts, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
+- Added or replaced packages with install scripts, install scripts in a workspace or a linked folder, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
 - Existing linked trees that require npm, or hoisted trees with orphaned `extraneous` entries in the Hidden Lockfile.
 
 For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.
@@ -84,13 +84,15 @@ npm leaves other files in that `node_modules` alone, even on `npm ci`. npm-refli
 
 When a script fails, npm leaves the packages that were in the folder before and removes the ones it added. npm does the install if scripts will run and some of the folder's packages are missing.
 
+The folder's `preinstall`, `install`, `postinstall` and `prepare` scripts run as with npm. npm 12 runs them only with `dangerously-allow-all-scripts` or an `allowScripts` entry for the folder; npm does the install when there is such an entry.
+
 A folder outside the project, such as `file:..`, only gets a link. npm doesn't install its dependencies, and neither does npm-reflink. When npm would write to the folder, npm does the install.
 
 `npm-reflink plan` names the condition when a link sends the install to npm:
 
 - The folder is missing, or it has no `package.json` and its lockfile entry isn't empty.
-- The folder has a `preinstall`, `install`, `postinstall` or `prepare` script or a `binding.gyp`, and `ignore-scripts` is off.
-- The folder is outside the project and has commands (`bin`) or one of these scripts, or the lockfile lists packages inside it.
+- The link is optional and the folder's install scripts would run. When one fails, npm removes the link and continues.
+- The folder is outside the project and has commands (`bin`) or install scripts, or the lockfile lists packages inside it.
 - The folder is outside the project and is reached through a symlink, or its lockfile entry has a `name` that npm drops because the folder has the same name.
 - The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
 - The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.

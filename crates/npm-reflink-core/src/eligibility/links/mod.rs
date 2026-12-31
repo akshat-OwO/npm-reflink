@@ -8,6 +8,7 @@ const UNREADABLE_FOLDER: &str = "its folder or `package.json` can't be read";
 const NO_MANIFEST: &str = "its folder has no `package.json`";
 const MISSING_FOLDER: &str = "its folder is missing";
 const LEADS_OUTSIDE: &str = "its folder leads outside the project";
+const OPTIONAL_WITH_SCRIPTS: &str = "it is optional and its folder has install scripts";
 const NO_FOLDER_SPEC: &str = "no dependency names its folder";
 const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
 const BIN_OUT_OF_SYNC: &str = "`bin` in its `package.json` differs from the lockfile";
@@ -284,15 +285,13 @@ fn validate_non_workspace_link<'e>(
         });
     }
 
-    if !effective.ignore_scripts {
-        let has_manifest_script = ["preinstall", "install", "postinstall", "prepare"]
-            .iter()
-            .any(|ev| target_manifest.scripts.contains_key(*ev));
-        let has_gyp = folder.join("binding.gyp").is_file()
-            && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
-        if target_entry.has_install_script || has_manifest_script || has_gyp {
-            return Err(reject("its folder has install scripts"));
-        }
+    if target_entry.optional
+        && !effective.ignore_scripts
+        && !target_manifest
+            .resolve_install_scripts(&folder, true)
+            .is_empty()
+    {
+        return Err(reject(OPTIONAL_WITH_SCRIPTS));
     }
 
     let pkg_name = target_manifest

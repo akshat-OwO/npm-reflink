@@ -246,7 +246,8 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     }
     if !opts.post_resolve()
         && ctx.materializer.hardlinks_enabled()
-        && ((!ctx.plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &ctx.manifests))
+        && ((!ctx.plan.ignore_scripts
+            && project_has_any_scripts(&opts.cwd, &ctx.plan, &ctx.manifests))
             || (npm_runs_ignored_prepare(&ctx.policy, ctx.npm_major)
                 && plan_has_linked_prepare(&opts.cwd, &ctx.plan, &ctx.manifests)))
     {
