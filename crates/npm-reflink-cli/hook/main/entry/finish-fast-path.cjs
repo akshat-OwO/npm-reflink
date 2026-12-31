@@ -117,6 +117,7 @@ async function finishFastPath(h, f, api, served = null) {
       if (typeof npm.config.logWarnings === 'function') {
         npm.config.logWarnings();
       }
+      writeDevEnginesWarnings(h, f, npm.color, log);
       if (
         typeof npm.config.getUnknownConfigs === 'function' &&
         !npm.config.get('strict-npmrc')

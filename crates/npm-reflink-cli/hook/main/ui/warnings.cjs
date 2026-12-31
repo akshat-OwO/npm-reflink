@@ -153,6 +153,34 @@ function resultEngineWarnings(result) {
   return out;
 }
 
+function devEngineWarnings(npmDir, npmVersion, cwd) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  try {
+    const text = fs.readFileSync(path.join(cwd, 'package.json'), 'utf8');
+    const { devEngines } = JSON.parse(text.replace(/^\uFEFF/, ''));
+    const { checkDevEngines, currentEnv } = require(
+      require.resolve('npm-install-checks', { paths: [npmDir] }),
+    );
+    const current = currentEnv.devEngines({ nodeVersion: process.version, npmVersion });
+    const intro =
+      'The developer of this package has specified the following through devEngines';
+    return checkDevEngines(devEngines, current)
+      .filter((failure) => failure.isWarn)
+      .flatMap((failure, i) => [
+        [
+          ...(i === 0 ? [intro] : []),
+          failure.message,
+          ...failure.errors.map((error) => error.message),
+        ].join('\n'),
+        { current: failure.current, required: failure.required },
+      ]);
+  } catch (err) {
+    debugLog(`devEngines warning unavailable: ${err && err.message}`);
+    return [];
+  }
+}
+
 function resultConfigWarnings(result, env = process.env) {
   if (!Array.isArray(result.configWarnings)) {
     return [];

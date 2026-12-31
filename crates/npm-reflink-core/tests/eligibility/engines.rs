@@ -209,7 +209,7 @@ fn dev_engines_parity_on_all_fast_path_installs() {
     );
 
     assert!(eval_patch(j(r#"{"devEngines":{"runtime":{"name":"node","version":">=99.0.0","onFail":"ignore"}}}"#), &cfg).is_eligible());
-    for on_fail in [None, Some("error"), Some("download"), Some("warn")] {
+    for on_fail in [None, Some("error"), Some("download")] {
         let mut rule = j(r#"{"name":"node","version":">=99.0.0"}"#);
         if let Some(m) = on_fail {
             rule["onFail"] = json!(m);
@@ -217,6 +217,39 @@ fn dev_engines_parity_on_all_fast_path_installs() {
         assert!(
             matches!(eval_patch(json!({"devEngines": {"runtime": rule}}), &cfg), Eligibility::Ineligible(IneligibleReason::IncompatibleDevEngine { ref engine, .. }) if engine == "runtime")
         );
+    }
+    for (case, dev_engines, warns) in [
+        (
+            "npm warns and installs",
+            r#"{"packageManager":{"name":"npm","version":"^12","onFail":"warn"}}"#,
+            Some(true),
+        ),
+        (
+            "the last alternative's onFail counts",
+            r#"{"runtime":[{"name":"bun","onFail":"error"},{"name":"node","version":">=99","onFail":"warn"}]}"#,
+            Some(true),
+        ),
+        (
+            "one alternative matches",
+            r#"{"runtime":[{"name":"bun"},{"name":"node","onFail":"warn"}]}"#,
+            Some(false),
+        ),
+        (
+            "another engine still stops npm",
+            r#"{"packageManager":{"name":"npm","version":"^12","onFail":"warn"},"cpu":{"name":"x64"}}"#,
+            None,
+        ),
+        (
+            "npm rejects the entry before it can warn",
+            r#"{"packageManager":{"name":"npm","version":"^12","onFail":"warn"},"runtime":{"onFail":"warn"}}"#,
+            None,
+        ),
+    ] {
+        let warned = match eval_patch(json!({"devEngines": j(dev_engines)}), &cfg) {
+            Eligibility::Eligible(plan) => Some(plan.engine_warnings.dev_engines),
+            Eligibility::Ineligible(_) => None,
+        };
+        assert_eq!(warned, warns, "{case}");
     }
     let pre = NpmConfig::new(darwin())
         .with_node_version("v24.18.1-alpha.1")
@@ -323,10 +356,12 @@ fn engine_warnings_follow_arborist_inventory_without_engine_strict() {
         };
         assert!(
             plan.engine_warnings
+                .packages
                 .iter()
                 .all(|w| w.node.as_deref() == Some("v22.0.0"))
         );
         plan.engine_warnings
+            .packages
             .into_iter()
             .map(|w| (w.id, w.required_json))
             .collect()

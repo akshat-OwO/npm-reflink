@@ -138,7 +138,7 @@ pub struct Plan {
     #[serde(skip)]
     pub funding_with_listed_skips: Option<FundingCount>,
     #[serde(skip)]
-    pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    pub engine_warnings: crate::engine_warnings::EngineWarnings,
     #[serde(skip)]
     pub config_warnings: Vec<ConfigWarning>,
     #[serde(skip)]
