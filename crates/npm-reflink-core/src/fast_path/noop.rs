@@ -11,9 +11,7 @@ use crate::{
     fast_path::{
         HIDDEN_LOCKFILE_FORMAT_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         in_place::CreatedDirs,
-        linked_folders::{
-            is_tree_of_linked_folder, linked_folders_hold_other_packages, nested_trees,
-        },
+        linked_folders::{LinkedFolders, is_tree_of_linked_folder, nested_trees},
         materializer::PackageMaterializer,
         noop_save::{
             HiddenLockfileSave, hidden_lockfile_is_older, hidden_lockfile_save, missing_dirs,
@@ -391,6 +389,7 @@ pub(crate) fn has_existing_tree_to_reconcile(
     plan: &Plan,
     manifests: &crate::lockfile::ProjectManifests<'_>,
     required_nm_roots: &BTreeSet<String>,
+    umask: Umask,
 ) -> bool {
     let mut nm_dirs = nested_trees(manifests, required_nm_roots);
     nm_dirs.insert("node_modules".to_owned());
@@ -398,7 +397,8 @@ pub(crate) fn has_existing_tree_to_reconcile(
         .iter()
         .filter(|nm_rel| !is_tree_of_linked_folder(nm_rel, manifests))
         .any(|nm_rel| dir_has_existing_tree(&cwd.join(nm_rel)))
-        || linked_folders_hold_other_packages(cwd, plan, manifests, required_nm_roots)
+        || LinkedFolders::with_trees(cwd, plan, manifests, required_nm_roots)
+            .hold_what_npm_keeps(umask)
 }
 
 fn dir_has_existing_tree(nm_abs: &Path) -> bool {

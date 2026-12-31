@@ -217,6 +217,22 @@ pub(super) fn is_hoisted_tree_up_to_date(
             .insert(entry_name.to_owned(), expected);
     }
 
+    for folder in workspace_targets.keys() {
+        let nm_rel = format!("{folder}/node_modules");
+        if expected_by_nm_dir.contains_key(&nm_rel) {
+            continue;
+        }
+        let nm_abs = cwd.join(nm_rel);
+        counters::inc(Counter::FsLstat);
+        match fs::symlink_metadata(&nm_abs) {
+            Ok(meta) if meta.is_dir() && !has_any_non_dot_entry(&nm_abs).unwrap_or(true) => {
+                newer_workspace |= !mtime_not_newer(&meta, lock_deadline);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+
     for (nm_rel, expected_entries) in &expected_by_nm_dir {
         let nm_abs = cwd.join(nm_rel);
         if expected_entries.is_empty() {

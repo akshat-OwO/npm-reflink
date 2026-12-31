@@ -5,6 +5,8 @@ use super::*;
 const LINK_OUTSIDE_NODE_MODULES: &str = "the link is outside `node_modules`";
 const LINKED_STRATEGY: &str = "`install-strategy=linked` installs it differently";
 const UNREADABLE_FOLDER: &str = "its folder or `package.json` can't be read";
+const NO_MANIFEST: &str = "its folder has no `package.json`";
+const LEADS_OUTSIDE: &str = "its folder leads outside the project";
 const NO_FOLDER_SPEC: &str = "no dependency names its folder";
 const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
 const BIN_OUT_OF_SYNC: &str = "`bin` in its `package.json` differs from the lockfile";
@@ -155,13 +157,7 @@ fn validate_non_workspace_link<'e>(
         return Err(reject(UNREADABLE_FOLDER));
     };
     let folder = cwd.join(target);
-    let Some((manifest_path, raw_manifest)) = read_local_manifest(cwd, target) else {
-        return Err(reject(if folder.join("package.json").is_file() {
-            "its folder leads outside the project"
-        } else {
-            "its folder has no `package.json`"
-        }));
-    };
+    let (manifest_path, raw_manifest) = read_local_manifest(cwd, target).map_err(reject)?;
     let Ok(canon_target) = fs::canonicalize(&folder) else {
         return Err(reject(UNREADABLE_FOLDER));
     };
@@ -422,23 +418,30 @@ use root::{validate_root_link, version_satisfies};
 mod target_sync;
 pub(super) use target_sync::*;
 
-pub(super) fn read_local_manifest(cwd: &Path, folder: &str) -> Option<(PathBuf, String)> {
-    let canon_root = fs::canonicalize(cwd).ok()?;
-    let is_inside = |path: &Path| fs::canonicalize(path).is_ok_and(|p| p.starts_with(&canon_root));
+pub(super) fn read_local_manifest(
+    cwd: &Path,
+    folder: &str,
+) -> Result<(PathBuf, String), &'static str> {
+    let canon_root = fs::canonicalize(cwd).map_err(|_| UNREADABLE_FOLDER)?;
+    let check_inside = |path: &Path| match fs::canonicalize(path) {
+        Ok(reached) if reached.starts_with(&canon_root) => Ok(()),
+        Ok(_) => Err(LEADS_OUTSIDE),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(NO_MANIFEST),
+        Err(_) => Err(UNREADABLE_FOLDER),
+    };
     let mut path = cwd.to_path_buf();
     for segment in folder.split('/') {
         path.push(segment);
-        if !is_inside(&path) {
-            return None;
-        }
+        check_inside(&path)?;
     }
     if !path.is_dir() {
-        return None;
+        return Err(NO_MANIFEST);
     }
     path.push("package.json");
-    if !is_inside(&path) || !path.is_file() {
-        return None;
+    check_inside(&path)?;
+    if !path.is_file() {
+        return Err(NO_MANIFEST);
     }
-    let raw = fs::read_to_string(&path).ok()?;
-    Some((path, raw))
+    let raw = fs::read_to_string(&path).map_err(|_| UNREADABLE_FOLDER)?;
+    Ok((path, raw))
 }

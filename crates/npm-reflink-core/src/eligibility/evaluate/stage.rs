@@ -127,6 +127,7 @@ pub(super) fn build_plan_stage<'a>(
         config,
     );
     if !integrity_fetches.is_empty()
+        && effective.install_strategy == InstallStrategy::Linked
         && nodes
             .iter()
             .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))

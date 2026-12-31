@@ -2,6 +2,8 @@
 mod deferred_delete;
 mod ignored_prepare;
 mod isolation;
+#[cfg(unix)]
+mod linked_folders;
 mod links_to_the_root;
 mod publication;
 #[cfg(unix)]

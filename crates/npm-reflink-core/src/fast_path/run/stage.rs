@@ -16,7 +16,6 @@ use crate::{
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::InPlace,
         is_unwritable_project_error,
-        linked_folders::linked_folders_lack_planned_entries,
         manifest_bins::registry_manifest_bins,
         materialize::{
             collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
@@ -162,12 +161,9 @@ pub(super) fn resolve_scripts(
         ));
     }
     if resolved_scripts.runs_scripts()
-        && linked_folders_lack_planned_entries(
-            &opts.cwd,
-            &ctx.plan,
-            &ctx.manifests,
-            &collect_top_nm_roots(&ctx.plan),
-        )
+        && ctx
+            .linked_folders(&collect_top_nm_roots(&ctx.plan))
+            .lack_planned_entries()
     {
         return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
     }

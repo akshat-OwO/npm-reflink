@@ -5,7 +5,7 @@ use crate::{
     fast_path::{
         EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_SCRIPTS_REASON,
         UNSAFE_COMMIT_REASON, UNWRITABLE_PROJECT_REASON, is_unwritable_project_error,
-        linked_folders::linked_folders_hold_other_packages,
+        linked_folders::LinkedFolders,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -200,8 +200,9 @@ pub(crate) fn revalidate_under_lock(
         }
         return Ok(Some(res));
     }
+    let umask = materializer.umask();
     let reason = if is_install
-        && has_existing_tree_to_reconcile(&opts.cwd, plan, manifests, required_nm_roots)
+        && has_existing_tree_to_reconcile(&opts.cwd, plan, manifests, required_nm_roots, umask)
     {
         if !opts.post_resolve()
             && (!materializer.hardlinks_enabled()
@@ -214,7 +215,9 @@ pub(crate) fn revalidate_under_lock(
         EXISTING_TREE_REASON
     } else if !can_commit_plan_safely(&opts.cwd, plan, manifests, required_nm_roots) {
         UNSAFE_COMMIT_REASON
-    } else if linked_folders_hold_other_packages(&opts.cwd, plan, manifests, required_nm_roots) {
+    } else if LinkedFolders::with_trees(&opts.cwd, plan, manifests, required_nm_roots)
+        .hold_what_npm_keeps(umask)
+    {
         EXISTING_TREE_REASON
     } else {
         return Ok(None);

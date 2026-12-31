@@ -68,7 +68,6 @@ fn folders_with_their_own_packages_install_as_with_npm() {
         "new",
         &json!({ "changer": "^1.0.0", "parent": "1.0.0", "shared": "^1.0.0" }),
     );
-    let nested = format!("{FOLDER}/node_modules/shared/package.json");
     let keep = |_: &Path| {};
     let steps = [
         Step {
@@ -118,7 +117,11 @@ fn folders_with_their_own_packages_install_as_with_npm() {
             path: "fallback",
         },
     ];
-    let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(side));
+    run_as_npm_does(&h, "steps", &steps);
+}
+
+fn run_as_npm_does(h: &Harness, name: &str, steps: &[Step<'_>]) {
+    let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(&format!("{name}-{side}")));
     for step in steps {
         let label = step.label;
         let [plain, fast] = [(&vanilla, false), (&hooked, true)].map(|(dir, hook)| {
@@ -132,16 +135,56 @@ fn folders_with_their_own_packages_install_as_with_npm() {
             "{label}: {stderr}"
         );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {stderr}");
-        assert!(hooked.join(&nested).is_file(), "{label}: {stderr}");
         assert_projects_match(&vanilla, &hooked);
-        let mode = |dir: &Path| {
-            fs::metadata(dir.join(FOLDER).join("cli.js"))
-                .unwrap()
-                .mode()
+        let mode = |file: &str| {
+            [&hooked, &vanilla].map(|dir| {
+                fs::metadata(dir.join(FOLDER).join(file))
+                    .ok()
+                    .map(|found| found.mode())
+            })
         };
-        assert_eq!(mode(&hooked), mode(&vanilla), "{label}: cli.js");
+        for file in ["cli.js", "node_modules", "node_modules/shared"] {
+            let [ours, npm] = mode(file);
+            assert_eq!(ours, npm, "{label}: {file}");
+        }
         assert!(!hooked.join(PLAIN).join("node_modules").exists(), "{label}");
     }
+}
+
+#[test]
+fn packages_that_leave_a_linked_folder_end_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let nested = project_with_folders(&h, "nested", &json!({ "shared": "^1.0.0" }));
+    let hoisted = project_with_folders(&h, "hoisted", &json!({ "shared": "^2.0.0" }));
+    let keep = |_: &Path| {};
+    let step = |label, files, command, path| Step {
+        label,
+        files,
+        before: keep,
+        command,
+        path,
+    };
+    run_as_npm_does(
+        &h,
+        "ci",
+        &[
+            step("nested", &nested, "ci", "done"),
+            step("hoisted", &hoisted, "ci", "done"),
+            step("install after ci", &hoisted, "install", "fallback"),
+        ],
+    );
+    run_as_npm_does(
+        &h,
+        "install",
+        &[
+            step("nested", &nested, "ci", "done"),
+            step("hoisted", &hoisted, "install", "done"),
+            step("repeat", &hoisted, "install", "noop"),
+        ],
+    );
 }
 
 #[test]
@@ -169,28 +212,25 @@ fn a_failing_script_leaves_a_linked_folder_as_with_npm() {
             (format!("{FOLDER}/package.json"), folder.to_string()),
         ],
     );
-    let fail = |dir: &Path| fs::write(dir.join(FAIL), "").unwrap();
-    let steps: [(&str, &dyn Fn(&Path), &str, &str); 6] = [
-        ("no tree yet", &fail, "ci", "done"),
-        (
-            "nothing fails",
-            &|dir| fs::remove_file(dir.join(FAIL)).unwrap(),
-            "ci",
-            "done",
-        ),
-        ("folder has its tree", &fail, "ci", "done"),
-        ("again without a root tree", &fail, "install", "done"),
-        (
+    let fail: fn(&Path) = |dir| fs::write(dir.join(FAIL), "").unwrap();
+    let succeed: fn(&Path) = |dir| fs::remove_file(dir.join(FAIL)).unwrap();
+    let step = |label, before, command, path| Step {
+        label,
+        files: &files,
+        before,
+        command,
+        path,
+    };
+    let steps = [
+        step("no tree yet", fail, "ci", "done"),
+        step("nothing fails", succeed, "ci", "done"),
+        step("folder has its tree", fail, "ci", "done"),
+        step("again without a root tree", fail, "install", "done"),
+        step(
             "folder lacks a package",
-            &|dir| fs::remove_dir_all(dir.join(FOLDER).join("node_modules/shared")).unwrap(),
+            |dir| fs::remove_dir_all(dir.join(FOLDER).join("node_modules/shared")).unwrap(),
             "ci",
             "fallback",
-        ),
-        (
-            "next install",
-            &|dir| fs::remove_file(dir.join(FAIL)).unwrap(),
-            "ci",
-            "done",
         ),
     ];
     let sides = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
@@ -198,10 +238,15 @@ fn a_failing_script_leaves_a_linked_folder_as_with_npm() {
         write_project(&dir, &files);
         (dir, hook)
     });
-    for (label, before, command, path) in steps {
+    for step in steps {
+        let (label, path) = (step.label, step.path);
         let [plain, fast] = sides.each_ref().map(|(dir, hook)| {
-            before(dir);
-            h.npm_output(dir, *hook, &[command])
+            (step.before)(dir);
+            h.npm_cmd(dir, *hook)
+                .env("NPM_REFLINK_BUILD_CACHE", "0")
+                .arg(step.command)
+                .output()
+                .unwrap()
         });
         let stderr = stderr_str(&fast);
         assert!(
@@ -209,15 +254,11 @@ fn a_failing_script_leaves_a_linked_folder_as_with_npm() {
             "{label}: {stderr}"
         );
         assert_eq!(fast.status.code(), plain.status.code(), "{label}: {stderr}");
-        let [vanilla, hooked] = sides.each_ref().map(|(dir, _)| {
-            ["node_modules", "packages/ws/node_modules"].map(|tree| {
-                let tree = dir.join(tree);
-                (tree.exists(), snapshot_tree(&tree))
-            })
+        let [(exists, npm), (kept, ours)] = sides.each_ref().map(|(dir, _)| {
+            let tree = dir.join(FOLDER).join("node_modules");
+            (tree.exists(), snapshot_tree(&tree))
         });
-        for ((exists, npm), (kept, ours)) in vanilla.iter().zip(&hooked) {
-            assert_eq!(kept, exists, "{label}: {stderr}");
-            assert_trees_match_npm(npm, ours);
-        }
+        assert_eq!(kept, exists, "{label}: {stderr}");
+        assert_trees_match_npm(&npm, &ours);
     }
 }

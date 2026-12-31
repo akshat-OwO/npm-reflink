@@ -77,7 +77,12 @@ For workspace and `file:` commands, npm uses the `bin` value it originally loade
 
 A dependency such as `file:./packages/forms` or `./packages/forms` makes npm link the folder into `node_modules` and install the folder's own dependencies. Those that can't be shared with the root go in `packages/forms/node_modules`. The Fast-Path does the same for folders inside the project. It publishes the folder's `node_modules` together with the root's, so a failed or interrupted install restores both.
 
-npm leaves other files in that `node_modules` alone, even on `npm ci`. When the folder holds something the lockfile doesn't put there, npm-reflink lets npm do the install.
+npm leaves other files in that `node_modules` alone, even on `npm ci`. npm-reflink replaces the whole folder, so npm does the install when the folder holds something npm would keep:
+
+- A package, file or command the lockfile doesn't put there, or an empty scope or `.bin` folder.
+- A folder whose permissions differ from the ones npm would give it.
+
+When a script fails, npm leaves the packages that were in the folder before and removes the ones it added. npm does the install if scripts will run and some of the folder's packages are missing.
 
 `npm-reflink plan` names the condition when a link sends the install to npm:
 

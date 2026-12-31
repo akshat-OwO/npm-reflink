@@ -138,7 +138,10 @@ impl<'a> EdgeNames<'a> {
     }
 
     fn sort_as_in_linked_folder(&self, folder: &str, names: &mut [&str]) {
-        let Some((path, raw)) = self.cwd.and_then(|cwd| read_local_manifest(cwd, folder)) else {
+        let Some((path, raw)) = self
+            .cwd
+            .and_then(|cwd| read_local_manifest(cwd, folder).ok())
+        else {
             return;
         };
         let Ok(manifest) = Manifest::parse_with_path(&raw, &path) else {

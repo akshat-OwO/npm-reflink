@@ -19,7 +19,6 @@ use crate::{
         POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, SHARED_FILES_REASON,
         UNSAFE_COMMIT_REASON,
         in_place::{InPlace, PlannedUpdate, check_kept_commands, plan_in_place},
-        linked_folders::linked_folders_hold_other_packages,
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -194,10 +193,7 @@ pub(super) fn evaluate<'r>(
     Ok(ControlFlow::Continue(ctx))
 }
 
-pub(super) fn preflight(
-    ctx: &mut RunCtx<'_>,
-    has_session: bool,
-) -> ControlFlow<FastPathResult, BTreeSet<String>> {
+pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTreeSet<String>> {
     let opts = ctx.opts;
     if opts.post_resolve() && ctx.plan.noop_lockfile_save.is_some() {
         return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON));
@@ -233,7 +229,7 @@ pub(super) fn preflight(
     let required_nm_roots = collect_top_nm_roots(&ctx.plan);
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
-        && (has_session || ctx.updates_tree(&required_nm_roots))
+        && (opts.post_resolve() || ctx.updates_tree(&required_nm_roots))
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())
@@ -438,12 +434,9 @@ pub(super) fn noop_or_in_place(
         return Ok(ControlFlow::Break(ctx.emit_fallback(UNSAFE_COMMIT_REASON)));
     }
     if in_place.is_none()
-        && linked_folders_hold_other_packages(
-            &opts.cwd,
-            &ctx.plan,
-            &ctx.manifests,
-            required_nm_roots,
-        )
+        && ctx
+            .linked_folders(required_nm_roots)
+            .hold_what_npm_keeps(materializer.umask())
     {
         return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
     }
