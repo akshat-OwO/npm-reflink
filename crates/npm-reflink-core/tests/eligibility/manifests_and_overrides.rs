@@ -180,15 +180,11 @@ fn rejects_file_tarball_remote_url_missing_integrity_sha1_and_accepts_custom_reg
 }
 
 #[test]
-fn a_workspace_with_an_empty_name_needs_npm_only_when_linked() {
+fn an_unnamed_workspace_needs_npm_only_when_linked() {
     let tmp = TempDir::new().unwrap();
     write_json(
         &tmp.path().join("package.json"),
         &j(r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#),
-    );
-    write_json(
-        &tmp.path().join("packages/ws/package.json"),
-        &j(r#"{"name":"","version":"1.0.0"}"#),
     );
     write_json(
         &tmp.path().join("package-lock.json"),
@@ -200,7 +196,13 @@ fn a_workspace_with_an_empty_name_needs_npm_only_when_linked() {
         ),
     );
     let (_npm, runtime) = modern_linked_npm_runtime("12.2.3");
-    for command in ["ci", "install"] {
+    for (manifest, command) in [
+        (r#"{"name":"","version":"1.0.0"}"#, "ci"),
+        (r#"{"name":"","version":"1.0.0"}"#, "install"),
+        (r#"{"version":"1.0.0"}"#, "ci"),
+        (r#"{"version":"1.0.0"}"#, "install"),
+    ] {
+        write_json(&tmp.path().join("packages/ws/package.json"), &j(manifest));
         let hoisted = eval_dir_rt(
             tmp.path(),
             &[command],
@@ -208,7 +210,7 @@ fn a_workspace_with_an_empty_name_needs_npm_only_when_linked() {
             &empty_env(),
             Some(&runtime),
         );
-        assert!(hoisted.is_eligible(), "{command}: {hoisted:?}");
+        assert!(hoisted.is_eligible(), "{command} {manifest}: {hoisted:?}");
         let linked = eval_dir_rt(
             tmp.path(),
             &[command, "--install-strategy=linked"],
@@ -221,7 +223,7 @@ fn a_workspace_with_an_empty_name_needs_npm_only_when_linked() {
                 linked,
                 Eligibility::Ineligible(IneligibleReason::WorkspaceOutOfSync { .. })
             ),
-            "{command}: {linked:?}"
+            "{command} {manifest}: {linked:?}"
         );
     }
 }

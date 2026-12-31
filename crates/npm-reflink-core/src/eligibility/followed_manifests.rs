@@ -36,26 +36,26 @@ fn check(
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
     Ok(
         check_manifests_in_sync(cmd, packages, root_lock, manifests).and_then(|paths| {
-            reject_linked_empty_names(effective, manifests)?;
+            reject_linked_unnamed_workspaces(effective, manifests)?;
             Ok(paths)
         }),
     )
 }
 
-fn reject_linked_empty_names(
+fn reject_linked_unnamed_workspaces(
     effective: &EffectiveConfig,
     manifests: &ProjectManifests<'_>,
 ) -> Result<(), IneligibleReason> {
     if effective.install_strategy != InstallStrategy::Linked {
         return Ok(());
     }
-    let empty = manifests
+    let unnamed = manifests
         .workspaces
         .iter()
-        .find(|(_, manifest)| manifest.name.as_deref() == Some(""));
-    match empty {
+        .find(|(_, manifest)| manifest.declared_name().is_none());
+    match unnamed {
         Some((path, _)) => Err(IneligibleReason::WorkspaceOutOfSync {
-            detail: format!("workspace `{path}` has an empty name, which npm links differently"),
+            detail: format!("workspace `{path}` has no name, so npm links it differently"),
         }),
         None => Ok(()),
     }
