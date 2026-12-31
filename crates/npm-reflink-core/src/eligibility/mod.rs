@@ -58,7 +58,8 @@ pub(crate) use lockfile_graph::{
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{
-    is_inside_node_modules, is_project_root, node_modules_depth, normalize_relpath, rfind_nm_sep,
+    is_inside_node_modules, is_outside_the_project, is_project_root, node_modules_depth,
+    normalize_relpath, rfind_nm_sep,
 };
 use lockfile_save::*;
 use manifest_sync::*;

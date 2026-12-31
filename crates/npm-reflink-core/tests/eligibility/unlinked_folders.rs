@@ -138,3 +138,116 @@ fn a_linked_folders_prepublish_script_is_no_install_script() {
         assert_eq!(decision.is_eligible(), eligible, "{event}: {decision:?}");
     }
 }
+
+fn beside(folder: Value, entry: Value, extra: Value) -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let cwd = dir.path().join("app");
+    let root =
+        json!({"name": "root", "version": "1.0.0", "dependencies": {"lib": "file:../lib-dir"}});
+    write_json(&cwd.join("package.json"), &root);
+    write_json(&dir.path().join("lib-dir/package.json"), &folder);
+    let mut lock = json!({
+        "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": root,
+            "../lib-dir": entry,
+            "node_modules/lib": {"resolved": "../lib-dir", "link": true},
+        },
+    });
+    let packages = lock["packages"].as_object_mut().unwrap();
+    packages.extend(extra.as_object().unwrap().clone());
+    write_json(&cwd.join("package-lock.json"), &lock);
+    (dir, cwd)
+}
+
+#[test]
+fn a_folder_outside_the_project_is_linked_only_when_npm_leaves_it_alone() {
+    let with = |patch: &str| {
+        let mut value = json!({"name": "lib", "version": "1.0.0"});
+        let patch = j(patch);
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        value
+    };
+    let plain = "{}";
+    let deps = r#"{"dependencies":{"is-odd":"1.0.0"},"devDependencies":{"is-number":"6.0.0"}}"#;
+    let nested = json!({"../lib-dir/node_modules/is-odd": reg_entry("is-odd", "1.0.0")});
+    for (label, folder, entry, extra, eligible) in [
+        ("plain", plain, plain, json!({}), true),
+        (
+            "dependencies npm doesn't install",
+            deps,
+            deps,
+            json!({}),
+            true,
+        ),
+        ("packages of its own", plain, plain, nested, false),
+        ("changed", r#"{"version":"1.0.1"}"#, plain, json!({}), false),
+        ("changed dependencies", deps, plain, json!({}), false),
+        ("other name", r#"{"name":"other"}"#, plain, json!({}), false),
+        (
+            "command",
+            r#"{"bin":{"lib":"cli.js"}}"#,
+            r#"{"bin":{"lib":"cli.js"}}"#,
+            json!({}),
+            false,
+        ),
+        (
+            "folder of commands",
+            r#"{"directories":{"bin":"bin"}}"#,
+            plain,
+            json!({}),
+            false,
+        ),
+        (
+            "script",
+            r#"{"scripts":{"postinstall":"node x.js"}}"#,
+            r#"{"hasInstallScript":true}"#,
+            json!({}),
+            false,
+        ),
+        (
+            "prepare",
+            r#"{"scripts":{"prepare":"node x.js"}}"#,
+            plain,
+            json!({}),
+            false,
+        ),
+    ] {
+        let (_dir, cwd) = beside(with(folder), with(entry), extra);
+        for (npm, command) in [("10.9.11", "ci"), ("11.21.3", "install"), ("12.2.3", "ci")] {
+            let decision = eval_with_npm(&cwd, npm, &[command]);
+            assert_eq!(
+                decision.is_eligible(),
+                eligible,
+                "{label}, npm {npm}: {decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_outside_folder_keeps_the_name_npm_saves() {
+    let folder = json!({"name": "lib-dir", "version": "1.0.0"});
+    let unnamed = json!({"version": "1.0.0"});
+    for (entry, eligible) in [(unnamed, true), (folder.clone(), false)] {
+        let (_dir, cwd) = beside(folder.clone(), entry, json!({}));
+        let decision = eval_with_npm(&cwd, "12.2.3", &["install"]);
+        assert_eq!(decision.is_eligible(), eligible, "{decision:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_outside_folder_behind_a_symlink_or_missing_falls_back() {
+    let folder = json!({"name": "lib", "version": "1.0.0"});
+    let (dir, cwd) = beside(folder.clone(), folder, json!({}));
+    let lib = dir.path().join("lib-dir");
+    let real = dir.path().join("real");
+    fs::rename(&lib, &real).unwrap();
+    assert!(!eval_with_npm(&cwd, "12.2.3", &["ci"]).is_eligible());
+    std::os::unix::fs::symlink(&real, &lib).unwrap();
+    assert!(!eval_with_npm(&cwd, "12.2.3", &["ci"]).is_eligible());
+}

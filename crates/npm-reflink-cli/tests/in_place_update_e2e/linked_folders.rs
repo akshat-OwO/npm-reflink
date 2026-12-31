@@ -373,3 +373,103 @@ fn entries_of_folders_nothing_links_to_end_as_with_npm() {
         );
     }
 }
+
+#[test]
+fn a_folder_outside_the_project_stays_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let outer = json!({
+        "name": "outer",
+        "version": "2.0.0",
+        "license": "MIT",
+        "scripts": { "test": "true" },
+        "dependencies": { "shared": "^1.0.0" },
+        "devDependencies": { "keep": "^1.0.0" },
+    });
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "dependencies": {
+            "outer": "file:..",
+            "shared": "^2.0.0",
+            "sibling": "file:../libs/sibling",
+        },
+    });
+    let sibling =
+        json!({ "name": "sibling", "version": "1.0.0", "devDependencies": { "nope": "1.0.0" } });
+    let files: Files = vec![
+        ("package.json".to_owned(), outer.to_string()),
+        ("index.js".to_owned(), String::new()),
+        ("libs/sibling/package.json".to_owned(), sibling.to_string()),
+        ("app/package.json".to_owned(), manifest.to_string()),
+    ];
+    let lay_out = |name: &str| {
+        let dir = h.dir(name);
+        write_project(&dir, &files);
+        fs::rename(dir.join(".npmrc"), dir.join("app/.npmrc")).unwrap();
+        dir
+    };
+    let locked = lay_out("locked");
+    let app = locked.join("app");
+    h.npm(&app, false, &["install", "--package-lock-only"]);
+    let lockfile = fs::read_to_string(app.join("package-lock.json")).unwrap();
+    assert!(lockfile.contains("\"..\": {"), "{lockfile}");
+    let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| {
+        let dir = lay_out(side);
+        fs::write(dir.join("app/package-lock.json"), &lockfile).unwrap();
+        dir
+    });
+    let add = |dir: &Path, file: &str| {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "{}").unwrap();
+    };
+    let steps: [(&str, fn(&Path), &str, &str); 5] = [
+        ("fresh", |_| {}, "ci", "done"),
+        ("unchanged", |_| {}, "install", "noop"),
+        (
+            "without a tree",
+            |dir| fs::remove_dir_all(dir.join("app/node_modules")).unwrap(),
+            "install",
+            "done",
+        ),
+        (
+            "without a lockfile",
+            |dir| {
+                fs::remove_dir_all(dir.join("app/node_modules")).unwrap();
+                fs::remove_file(dir.join("app/package-lock.json")).unwrap();
+            },
+            "install",
+            "done",
+        ),
+        ("again", |_| {}, "ci", "done"),
+    ];
+    for with_packages in [false, true] {
+        for (label, before, command, path) in &steps {
+            let [plain, fast] = [(&vanilla, false), (&hooked, true)].map(|(dir, hook)| {
+                if with_packages {
+                    add(dir, "node_modules/shared/package.json");
+                    add(dir, "libs/sibling/node_modules/other/package.json");
+                }
+                before(dir);
+                h.npm(&dir.join("app"), hook, &[command])
+            });
+            let stderr = stderr_str(&fast);
+            if !with_packages {
+                let taken = format!("fast-path status={path}");
+                assert!(stderr.contains(&taken), "{label}: {stderr}");
+            }
+            assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {stderr}");
+            assert_projects_match(&vanilla.join("app"), &hooked.join("app"));
+            for folder in ["libs", "node_modules"] {
+                assert_trees_match_npm(
+                    &snapshot_tree(&vanilla.join(folder)),
+                    &snapshot_tree(&hooked.join(folder)),
+                );
+            }
+            assert_eq!(hooked.join("node_modules").exists(), with_packages);
+        }
+    }
+}

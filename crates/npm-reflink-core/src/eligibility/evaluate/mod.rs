@@ -90,9 +90,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         .flatten();
     let lockfile = unflagged_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
-    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
-    check_locations(sink, packages)?;
+    let outside = check_locations(sink, packages)?;
+    let opaque =
+        (!outside.is_empty()).then(|| without_dependencies_of(lockfile, packages, &outside));
+    let lockfile = opaque.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
+    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
     let workspace_paths = sink.check(
         check_manifests_in_sync(cmd, packages, root_lock, manifests),

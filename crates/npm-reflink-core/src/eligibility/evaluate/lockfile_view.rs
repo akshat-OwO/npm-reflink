@@ -282,42 +282,64 @@ pub(super) fn undepended_packages(
         .collect()
 }
 
-fn is_outside_the_project(loc: &str, entry: &LockfilePackage<'_>) -> bool {
-    let inner = loc.trim_start_matches("../");
-    inner.len() < loc.len()
-        && is_unlinked_folder(loc, entry)
-        && validate_contained_relpath(inner, loc).is_ok()
-        && inner.split('/').all(|seg| !matches!(seg, "" | "." | ".."))
+fn is_outside_target(packages: &Packages<'_>, loc: &str) -> bool {
+    let nested = format!("{loc}/node_modules/");
+    is_outside_the_project(loc)
+        && packages.get(loc).is_some_and(|entry| !entry.link)
+        && !packages.keys().any(|other| other.starts_with(&nested))
 }
 
-pub(super) fn check_locations(
+pub(super) fn check_locations<'a>(
     sink: &mut impl ReasonSink,
-    packages: &Packages<'_>,
-) -> Result<(), IneligibleReason> {
+    packages: &'a Packages<'_>,
+) -> Result<BTreeSet<&'a str>, IneligibleReason> {
+    let mut outside = BTreeSet::new();
+    for (loc, entry) in packages {
+        if !entry.link {
+            continue;
+        }
+        let Some(target) = entry.resolved.as_deref() else {
+            sink.report(IneligibleReason::MissingLinkTarget {
+                path: loc.to_string(),
+                target: String::new(),
+            })?;
+            continue;
+        };
+        if is_outside_target(packages, target) {
+            outside.insert(target);
+        } else if let Err(reason) = validate_link_target(target, loc) {
+            sink.report(reason)?;
+        }
+    }
     for (loc, entry) in packages {
         let loc = loc.as_ref();
         if !loc.is_empty()
-            && !is_outside_the_project(loc, entry)
+            && !outside.contains(loc)
+            && !(is_outside_the_project(loc) && is_unlinked_folder(loc, entry))
             && let Err(reason) = validate_contained_relpath(loc, loc)
         {
             sink.report(reason)?;
         }
-        if !entry.link {
-            continue;
-        }
-        match entry.resolved.as_deref() {
-            Some(target) => {
-                if let Err(reason) = validate_link_target(target, loc) {
-                    sink.report(reason)?;
-                }
-            }
-            None => sink.report(IneligibleReason::MissingLinkTarget {
-                path: loc.to_owned(),
-                target: String::new(),
-            })?,
+    }
+    Ok(outside)
+}
+
+pub(super) fn without_dependencies_of<'a>(
+    lockfile: &Lockfile<'a>,
+    packages: &Packages<'a>,
+    folders: &BTreeSet<&str>,
+) -> Lockfile<'a> {
+    let mut lockfile = without_entries(lockfile, packages, &BTreeSet::new());
+    for (loc, entry) in lockfile.packages.iter_mut().flatten() {
+        if folders.contains(loc.as_ref()) {
+            entry.dependencies = Default::default();
+            entry.dev_dependencies = Default::default();
+            entry.optional_dependencies = Default::default();
+            entry.peer_dependencies = Default::default();
+            entry.peer_dependencies_meta = Default::default();
         }
     }
-    Ok(())
+    lockfile
 }
 
 pub(super) fn check_unlinked_folders(
@@ -325,7 +347,8 @@ pub(super) fn check_unlinked_folders(
     packages: &Packages<'_>,
 ) -> Result<(), IneligibleReason> {
     for (loc, entry) in packages {
-        if is_outside_the_project(loc, entry)
+        if is_outside_the_project(loc)
+            && is_unlinked_folder(loc, entry)
             && let Err(reason) = validate_contained_relpath(loc, loc)
         {
             sink.report(reason)?;

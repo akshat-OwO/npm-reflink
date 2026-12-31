@@ -158,7 +158,12 @@ fn validate_non_workspace_link<'e>(
         return Err(reject(UNREADABLE_FOLDER));
     };
     let folder = cwd.join(target);
-    let found = read_local_manifest(cwd, target);
+    let is_outside = is_outside_the_project(target);
+    let found = if is_outside {
+        outside::read_manifest(cwd, target, target_entry)
+    } else {
+        read_local_manifest(cwd, target)
+    };
     let has_manifest = !matches!(found, Err(NO_MANIFEST));
     let (manifest_path, raw_manifest) = match found {
         Err(NO_MANIFEST) => (folder.join("package.json"), "{}".to_owned()),
@@ -240,8 +245,12 @@ fn validate_non_workspace_link<'e>(
     let mut has_dir_edge = false;
     for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
         if let Some(dir_rel) = folder_spec_path(spec) {
-            let leads_to_the_folder = resolve_relpath_from(from, dir_rel).as_deref()
-                == Some(target)
+            let named = if is_outside {
+                Some(normalize_relpath(&format!("{from}/{dir_rel}")))
+            } else {
+                resolve_relpath_from(from, dir_rel)
+            };
+            let leads_to_the_folder = named.as_deref() == Some(target)
                 && fs::canonicalize(cwd.join(from).join(dir_rel))
                     .is_ok_and(|reached| reached == canon_target);
             if !leads_to_the_folder {
@@ -256,13 +265,18 @@ fn validate_non_workspace_link<'e>(
         return Err(reject(NO_FOLDER_SPEC));
     }
 
-    check_link_target_lock_sync(target, &target_manifest, target_entry).map_err(|err| {
-        if has_manifest {
-            err
-        } else {
-            reject(NO_MANIFEST)
-        }
-    })?;
+    if is_outside {
+        outside::check_npm_leaves_it_alone(&target_manifest, &raw_manifest, target_entry, &folder)
+            .map_err(reject)?;
+    } else {
+        check_link_target_lock_sync(target, &target_manifest, target_entry).map_err(|err| {
+            if has_manifest {
+                err
+            } else {
+                reject(NO_MANIFEST)
+            }
+        })?;
+    }
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
         return Err(IneligibleReason::BundledDependency {
             path: target.to_owned(),
@@ -353,7 +367,8 @@ pub(super) fn check_links<'a>(
         let Some(target_raw) = entry.resolved.as_deref() else {
             continue;
         };
-        if validate_link_target(target_raw, loc_str).is_err() {
+        if !is_outside_the_project(target_raw) && validate_link_target(target_raw, loc_str).is_err()
+        {
             continue;
         }
         let target = normalize_relpath(target_raw);
@@ -423,6 +438,7 @@ pub(super) fn check_links<'a>(
     }
 }
 
+mod outside;
 mod root;
 pub(super) use root::omitted_root_links;
 use root::{validate_root_link, version_satisfies};
