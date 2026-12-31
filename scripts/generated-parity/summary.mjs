@@ -7,7 +7,7 @@ export const FAST_PATHS = ['done', 'done-after-resolve', 'noop'];
 // Reasons "When the Fast-Path falls back to npm" in docs/platforms.md covers. The others are findings:
 // a project should not fall back for a reason users can't look up.
 const DOCUMENTED = [
-  /^existing-tree$/,
+  /^existing-tree(?:: |$)/,
   /^bundled-version-rejected: /,
   /^unsupported (?:install-strategy|config) /,
   /^manifest .* is out of sync with lockfile/,

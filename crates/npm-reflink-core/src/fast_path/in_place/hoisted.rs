@@ -9,7 +9,7 @@ use crate::{
     bin_links::{PlannedBinLink, relative_posix_path},
     eligibility::{Plan, PlannedNodeKind},
     fast_path::{
-        EXISTING_TREE_REASON,
+        existing_tree_reason,
         in_place::{
             CreatedDirs, IN_PLACE_OLD_MARKER, IN_PLACE_STAGE, IN_PLACE_TMP_MARKER, InPlace,
             InPlaceDelta, create_in_place_staging, in_place_temp,
@@ -100,18 +100,15 @@ pub(crate) fn publish_in_place(
         ) {
             Ok(save) => save,
             Err(why) => {
+                let reason = existing_tree_reason(&format!("package-lock.json: {why}"));
                 let elapsed = total_start.elapsed();
                 if opts.debug {
                     debug_log(format_args!(
                         "[npm-reflink] in-place update: package-lock.json: {why}"
                     ));
-                    timings.emit_debug(
-                        FastPathStatus::Fallback,
-                        Some(EXISTING_TREE_REASON),
-                        elapsed,
-                    );
+                    timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
                 }
-                return Ok(FastPathResult::fallback(EXISTING_TREE_REASON, elapsed));
+                return Ok(FastPathResult::fallback(reason, elapsed));
             }
         }
     };

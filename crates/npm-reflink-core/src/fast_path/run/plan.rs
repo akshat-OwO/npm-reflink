@@ -14,9 +14,9 @@ use crate::{
         evaluate_dir_skipping, written_workspaces,
     },
     fast_path::{
-        EXISTING_TREE_REASON, HIDDEN_LOCKFILE_FORMAT_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
+        HIDDEN_LOCKFILE_FORMAT_REASON, MISSING_BIN_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
         POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, SHARED_FILES_REASON,
-        UNSAFE_COMMIT_REASON,
+        UNSAFE_COMMIT_REASON, existing_tree_reason,
         in_place::{InPlace, PlannedUpdate, check_kept_commands, plan_in_place},
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
@@ -308,7 +308,7 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     {
         let _ = give_own_files_before_scripts(ctx);
     }
-    ctx.emit_fallback(EXISTING_TREE_REASON)
+    ctx.emit_fallback(&existing_tree_reason(why))
 }
 
 fn npm_changes_unchanged_tree(ctx: &RunCtx<'_>, tree: &NoopTree) -> Option<&'static str> {
@@ -317,7 +317,7 @@ fn npm_changes_unchanged_tree(ctx: &RunCtx<'_>, tree: &NoopTree) -> Option<&'sta
         return None;
     }
     if keeps_package_without_its_bin(&opts.cwd, &ctx.plan, &BTreeSet::new()) {
-        return Some(EXISTING_TREE_REASON);
+        return Some(MISSING_BIN_REASON);
     }
     if !npm_would_save_the_same(opts, &ctx.lockfile_raw, &ctx.plan, &ctx.manifests, tree) {
         return Some(POST_RESOLVE_LOCKFILE_SAVE_REASON);

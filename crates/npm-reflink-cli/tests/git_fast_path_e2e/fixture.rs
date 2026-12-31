@@ -35,7 +35,7 @@ const HOSTED_MANIFEST: &str = "{\"name\":\"hosted\",\"version\":\"1.0.0\"}\n";
 const HOSTED_MANIFEST_WITH_SCRIPT: &str = r#"{
   "name": "hosted",
   "version": "1.0.0",
-  "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('ran.txt', 'ran')\"" }
+  "scripts": { "postinstall": "node post.js" }
 }
 "#;
 
@@ -101,6 +101,10 @@ impl Fixture {
             "hosted",
             &[
                 ("package.json", hosted_manifest),
+                (
+                    "post.js",
+                    "if (process.cwd().includes('node_modules')) require('fs').writeFileSync('ran.txt', '');\n",
+                ),
                 ("index.js", "module.exports = 'hosted';\n"),
                 ("extra.txt", "only in a clone\n"),
                 (".gitignore", "node_modules\n"),
