@@ -8,7 +8,7 @@ On a Git Memo miss, prepare the package during Fast-Path Prefetch. **Dependency 
 
 When npm resolves the tree first, the same steps run once it has, before the Fast-Path installs the result.
 
-If preparation fails, the Extract Hook passes the original error to npm. If only the record can't be saved, it installs the package npm packed. Scripts run once. npm reports the error or skips an optional dependency.
+If preparation fails, the Extract Hook passes the original error to npm. If the memo can't answer afterwards, it installs the package npm packed. Scripts run once. npm reports the error or skips an optional dependency.
 
 ## What preparation sees during `npm ci`
 

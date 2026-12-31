@@ -4,7 +4,7 @@ const fastPathFailed = new Set();
 
 const failedGitPreparations = new Map();
 
-const unrecordedGitPreparations = new Map();
+const finishedGitPreparations = new Map();
 
 function leaveGitPreparation(left, resolved, outcome) {
   left.set(resolved, [...(left.get(resolved) || []), outcome]);

@@ -283,12 +283,24 @@ fn an_installed_tree_downloads_only_what_npm_downloads_with_a_cold_store() {
 }
 
 #[cfg(unix)]
-fn project_with_git_tool(fx: &Fixture, label: &str, build: &str) -> PathBuf {
+fn project_with_git_tools(fx: &Fixture, label: &str, tools: &[(&str, &str)]) -> PathBuf {
     let repos = fx.scratch.path().join(format!("{label}-repos"));
-    let package_json = r#"{"name":"git-tool","version":"1.0.0","files":["built.js"],"scripts":{"prepare":"node build.js"}}"#;
-    let files = [("package.json", package_json), ("build.js", build)];
-    let tool = bare_git_dependency(&repos, "git-tool", &files);
-    let project = fx.project_with(label, "dependencies", &json!({ "git-tool": tool }));
+    let mut specs = json!({});
+    for (name, build) in tools {
+        let package_json = json!({
+            "name": name,
+            "version": "1.0.0",
+            "scripts": { "prepare": "node build.js" },
+        });
+        let package_json = package_json.to_string();
+        let files = [
+            ("package.json", package_json.as_str()),
+            ("build.js", *build),
+            (".gitignore", "node_modules\n"),
+        ];
+        specs[*name] = json!(bare_git_dependency(&repos, name, &files));
+    }
+    let project = fx.project_with(label, "dependencies", &specs);
     if npm_major_version().unwrap_or(0) >= 12 {
         let npmrc = project.join(".npmrc");
         let registry = fs::read_to_string(&npmrc).unwrap();
@@ -313,7 +325,7 @@ fn a_git_dependency_is_prepared_while_the_other_packages_are_still_downloading()
     }
     let fx = Fixture::new();
     let build = "require('fs').writeFileSync('built.js', '');\n";
-    let vanilla = project_with_git_tool(&fx, "vanilla", build);
+    let vanilla = project_with_git_tools(&fx, "vanilla", &[("git-tool", build)]);
     let hooked = vanilla.with_file_name("hooked");
     copy_manifests(&vanilla, &hooked);
     fx.vanilla(&vanilla, &INSTALL);
@@ -356,7 +368,7 @@ fn npm_waits_for_a_git_preparation_that_outlives_the_fast_path_process() {
            for (let i = 0; i < 600 && !fs.existsSync(RELEASE); i += 1) Atomics.wait(sleeper, 0, 0, 50);\n\
          }\n\
          fs.writeFileSync('built.js', '');\n";
-    let vanilla = project_with_git_tool(&fx, "vanilla", build);
+    let vanilla = project_with_git_tools(&fx, "vanilla", &[("git-tool", build)]);
     let hooked = vanilla.with_file_name("hooked");
     copy_manifests(&vanilla, &hooked);
     let scratch = |name: &str| fx.scratch.path().join(name);
@@ -395,4 +407,83 @@ fn npm_waits_for_a_git_preparation_that_outlives_the_fast_path_process() {
     assert!(release.exists(), "{err}");
     assert_eq!(runs("hooked-runs"), runs("npm-runs"), "{err}");
     assert_project_parity(&vanilla, &hooked, &[], "an interrupted Fast-Path");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_preparation_is_not_repeated_when_the_worker_dies_during_another() {
+    if !assert_npm_available() || !git_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let first = "const fs = require('fs');\n\
+         fs.appendFileSync(process.env.PREPARED, 'first\\n');\n\
+         fs.writeFileSync('built.js', '');\n";
+    let second = "const fs = require('fs');\n\
+         const { WORKER_PID, PREPARED, RELEASE } = process.env;\n\
+         fs.appendFileSync(PREPARED, 'second\\n');\n\
+         if (WORKER_PID && fs.existsSync(WORKER_PID)) {\n\
+           const sleeper = new Int32Array(new SharedArrayBuffer(4));\n\
+           for (let i = 0; i < 600 && !fs.existsSync(RELEASE); i += 1) Atomics.wait(sleeper, 0, 0, 50);\n\
+           process.kill(Number(fs.readFileSync(WORKER_PID, 'utf8')), 'SIGKILL');\n\
+           fs.rmSync(WORKER_PID);\n\
+         }\n\
+         fs.writeFileSync('built.js', '');\n";
+    let tools = [("git-first", first), ("git-second", second)];
+    let vanilla = project_with_git_tools(&fx, "vanilla", &tools);
+    let hooked = vanilla.with_file_name("hooked");
+    copy_manifests(&vanilla, &hooked);
+    let scratch = |name: &str| fx.scratch.path().join(name);
+    let runs = |side: &str| {
+        let text = fs::read_to_string(scratch(side)).unwrap();
+        let mut runs: Vec<String> = text.lines().map(str::to_owned).collect();
+        runs.sort();
+        runs
+    };
+    let npm = isolated_npm_cmd(&vanilla, fx.scratch.path(), &fx.cache("vanilla"))
+        .args(INSTALL)
+        .env("PREPARED", scratch("npm-runs"))
+        .output()
+        .unwrap();
+    assert_ok(&npm, "vanilla npm install");
+
+    let (pid, release) = (scratch("worker.pid"), scratch("release-prepare"));
+    let write_pid = format!(
+        "case \"$PWD\" in */hooked) echo $$ > '{}';; esac",
+        pid.display()
+    );
+    let wrapper = fx.bin_wrapper("npm-reflink-with-pid", "worker", &write_pid);
+    let out = output_releasing(
+        fx.hooked_cmd(&hooked, &fx.cache("hooked"), &INSTALL)
+            .env("NPM_REFLINK_BIN", &wrapper)
+            .env("PREPARED", scratch("hooked-runs"))
+            .env("WORKER_PID", &pid)
+            .env("RELEASE", &release),
+        120,
+        Some(("git prepared clone node_modules/git-first", &release)),
+    );
+    assert_ok(&out, "hooked npm install");
+    let err = stderr_str(&out);
+    assert!(release.exists() && !pid.exists(), "{err}");
+    assert!(
+        err.contains("fallback: git ingest failed for node_modules/git-second"),
+        "{err}"
+    );
+    assert_eq!(runs("hooked-runs"), runs("npm-runs"), "{err}");
+    let warnings = |out: &Output| {
+        let text = stderr_str(out);
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|line| line.starts_with("npm warn"))
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(warnings(&out), warnings(&npm), "{err}");
+    if npm_major_version().unwrap_or(0) >= 11 {
+        assert!(!warnings(&npm).is_empty());
+    }
+    assert_eq!(npm_summary(&out), npm_summary(&npm), "{err}");
+    assert_project_parity(&vanilla, &hooked, &[], "a worker that died");
 }

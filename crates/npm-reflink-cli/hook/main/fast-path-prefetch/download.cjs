@@ -210,10 +210,11 @@ async function prepareIntoGitMemo(
     integrity,
     packWarnings: warnings,
   });
+  const notCached = ingested && ingested.ok && !ingested.recorded;
+  if (!notCached) {
+    leaveGitPreparation(finishedGitPreparations, resolved, { integrity, warnings });
+  }
   if (!ingested || !ingested.ok || !ingested.recorded) {
-    if (!ingested || !ingested.ok) {
-      leaveGitPreparation(unrecordedGitPreparations, resolved, { integrity, warnings });
-    }
     const why = ingested ? ingested.error || ingested.ingested : 'worker unavailable';
     throw new Error(`git ingest failed for ${location} (${why})`);
   }

@@ -21,6 +21,7 @@ function installPacoteExtract(x) {
     gitCacheEnabled,
     path,
     gitExtract,
+    extractPrepared,
     linkedIntegrity,
     stats,
     bridgeableFetcher,
@@ -55,18 +56,6 @@ function installPacoteExtract(x) {
       }
       return originalExtract.apply(this, arguments);
     }
-    const unrecorded = takeGitPreparation(unrecordedGitPreparations, resolved);
-    if (unrecorded) {
-      debugLog(`git prepare already ran, not repeated: ${dest}`);
-      const prepared = getFetcher(spec, opts);
-      Object.assign(prepared, { integrity: unrecorded.integrity, preferOnline: false });
-      return prepared.extract(dest).then((result) => {
-        for (const args of unrecorded.warnings) {
-          process.emit('log', 'warn', ...args);
-        }
-        return result;
-      });
-    }
     if (
       gitCacheEnabled &&
       opts &&
@@ -77,6 +66,10 @@ function installPacoteExtract(x) {
       !(x.client && x.client.dead)
     ) {
       return gitExtract(spec, dest, opts);
+    }
+    const prepared = extractPrepared(spec, dest, opts);
+    if (prepared) {
+      return prepared;
     }
     const integrity =
       typeof dest === 'string' && path.isAbsolute(dest) && opts && typeof opts === 'object'
