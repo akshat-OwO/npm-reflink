@@ -4,6 +4,7 @@ Use this reference when debugging a difference between npm and the [Fast-Path In
 
 - [Updating an existing tree](#updating-an-existing-tree)
 - [When Arborist resolves again](#when-arborist-resolves-again)
+- [Projects that depend on themselves](#projects-that-depend-on-themselves)
 - [Bundled packages](#bundled-packages)
 - [Lockfile fields](#lockfile-fields)
 - [Optional packages](#optional-packages)
@@ -71,6 +72,22 @@ npm also finishes the install for:
 
 For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.
 
+## Projects that depend on themselves
+
+A project can list itself as a dependency with `file:.`, for example to import its own package by name. npm creates a link such as `node_modules/my-lib -> ..` and records it with an empty `resolved`. The Fast-Path publishes the same link and never walks through it. A workspace can link to the root in the same way, with `file:../..`.
+
+- **Scripts.** Before npm 12, npm runs the project's install scripts twice: first for the link, then for the root project. The Fast-Path does the same. npm 12 runs them for the link only with `dangerously-allow-all-scripts`. With `--ignore-scripts`, npm 10 still runs `prepare` once.
+- **Flags.** Before 11.6.3, npm copies the link's `dev`, `optional` and `peer` flags to the root project. It saves them at the top level of both lockfiles and keeps them there. They never affect the project's other dependencies.
+- **`--omit`.** From 11.6.3 on, npm leaves out a link that only an omitted dependency type needs. `npm ci` always does so from 11.11.1.
+
+npm handles the install itself in these cases:
+
+- `install-strategy=linked`, `bundleDependencies` in the root project, or an `allow-directory` value that refuses the link.
+- Another package needs a version of the project that its `package.json` doesn't have.
+- An in-place update when the project's scripts would run for the link.
+- The link is optional and the project's scripts would run for it. When one fails, npm removes the link and continues.
+- Before 11.6.3, when npm computes the flags again and the link is optional or left out by `--omit`. npm then treats the root project as optional or omitted too, and can delete the project's files. `npm install` always computes them again. `npm ci` does when `package.json` lists a dependency twice, for example.
+
 ## Bundled packages
 
 Arborist learns the full contents of a bundle only after extraction. The Fast-Path reads them from the Store Entry. The hook adds them to Arborist's tree for the lockfile and audit. With `install-strategy=linked`, bundled dependencies stay inside the bundler. They have no separate entries and don't contribute to its store key.
@@ -110,7 +127,7 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 
 npm walks the tree to set `dev`, `optional`, `devOptional` and `peer`. Before 11.6.3 traversal order matters. For root, workspace and linked manifests, follow `package.json` order instead of the sorted lockfile.
 
-`npm install` always recalculates flags. `npm ci` does so from 11.11.1. Earlier versions do this only when root dependencies differ from the lockfile, for example with a trailing slash in a workspace pattern.
+`npm install` always recalculates flags. `npm ci` always does so from 11.11.1. Earlier versions do this only when root dependencies differ from the lockfile, for example with a trailing slash in a workspace pattern.
 
 ### New and retained bundles
 

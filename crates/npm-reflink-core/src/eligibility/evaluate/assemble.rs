@@ -1,5 +1,5 @@
 use super::*;
-use crate::{extraneous::has_lines_as_by_npm, fast_path::Deprecation};
+use crate::{extraneous::has_lines_as_by_npm, fast_path::Deprecation, hidden_lockfile::RootHeader};
 
 pub(super) struct Assembly<'a> {
     pub(super) cmd: InstallCommand,
@@ -130,6 +130,11 @@ pub(super) fn assemble(
         ),
         TopEntryRewrites::default,
     )?;
+    let entry_version = packages.get("").and_then(|entry| entry.version.as_deref());
+    recomputed.agreed_root = (lockfile.version.as_deref() == entry_version).then(|| RootHeader {
+        name: lockfile.name.as_deref().map(str::to_owned),
+        version: entry_version.map(str::to_owned),
+    });
     if saves_lockfile && !resolved_by_npm {
         recomputed.skipped_registry_bundle = recomputed.bundle_walk.is_some()
             && !inert.is_empty()

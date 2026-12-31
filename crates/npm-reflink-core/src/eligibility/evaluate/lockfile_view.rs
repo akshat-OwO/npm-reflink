@@ -20,10 +20,7 @@ pub(super) fn prune_lockfile<'a>(
     recalculation: &FlagRecalculation<'_>,
     resolved_by_npm: bool,
 ) -> Result<PrunedView<'a>, IneligibleReason> {
-    let packages = lockfile
-        .packages
-        .as_ref()
-        .ok_or(IneligibleReason::MissingPackagesMap)?;
+    let packages = packages_of(lockfile)?;
     let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
@@ -194,6 +191,29 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
         unneeded,
         recomputed_flags,
         calculated,
+    })
+}
+
+pub(super) fn packages_of<'l, 'a>(
+    lockfile: &'l Lockfile<'a>,
+) -> Result<&'l Packages<'a>, IneligibleReason> {
+    lockfile
+        .packages
+        .as_ref()
+        .ok_or(IneligibleReason::MissingPackagesMap)
+}
+
+pub(super) fn without_root_flags<'a>(
+    lockfile: &Lockfile<'a>,
+    packages: &Packages<'a>,
+    root_lock: &LockfilePackage<'_>,
+) -> Option<Lockfile<'a>> {
+    (DepFlags::of_entry(root_lock) != DepFlags::NONE).then(|| {
+        with_dep_flags(
+            lockfile,
+            packages,
+            &BTreeMap::from([(String::new(), DepFlags::NONE)]),
+        )
     })
 }
 

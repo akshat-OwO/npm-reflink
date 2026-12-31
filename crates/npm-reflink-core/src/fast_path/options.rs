@@ -38,7 +38,7 @@ pub struct FastPathOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedLockfile {
     pub text: Arc<str>,
-    pub unsaved_root: Option<Arc<crate::hidden_lockfile::UnsavedRoot>>,
+    pub unsaved_root: Option<Arc<crate::hidden_lockfile::RootHeader>>,
     pub bundle_integrities: BTreeMap<String, String>,
     pub manifest_integrity: BTreeMap<String, String>,
     pub flagged_install_script: BTreeSet<String>,
@@ -53,7 +53,7 @@ pub struct ResolvedLockfile {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolvedTreeFacts<'a> {
-    unsaved_root: Option<crate::hidden_lockfile::UnsavedRoot>,
+    unsaved_root: Option<crate::hidden_lockfile::RootHeader>,
     #[serde(default)]
     bundle_integrities: BTreeMap<String, String>,
     #[serde(default)]

@@ -43,6 +43,17 @@ pub(super) fn validate_contained_relpath(
     Ok(())
 }
 
+pub(super) fn validate_link_target(target: &str, loc: &str) -> Result<(), IneligibleReason> {
+    if is_project_root(target) {
+        return Ok(());
+    }
+    validate_contained_relpath(target, loc)
+}
+
+pub(crate) fn is_project_root(loc: &str) -> bool {
+    loc.is_empty()
+}
+
 fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'

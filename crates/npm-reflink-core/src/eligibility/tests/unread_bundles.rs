@@ -300,7 +300,13 @@ fn after_bundles_handles_11_6_1_bundled_and_non_bundled_omission_flips() {
     };
 
     let cfg_1161 = config_for("11.6.1");
-    let before = Omission::new(packages, &workspace_paths, &omit, &cfg_1161);
+    let before = Omission::new(
+        packages,
+        &workspace_paths,
+        &omit,
+        &BTreeSet::new(),
+        &cfg_1161,
+    );
     let after = before
         .after_bundles(packages, &workspace_paths, &omit, &cfg_1161, &bundle_flags)
         .expect("11.6.1 recomputes post-bundle omission");
@@ -315,7 +321,7 @@ fn after_bundles_handles_11_6_1_bundled_and_non_bundled_omission_flips() {
     assert!(after.unlisted.contains("node_modules/kappa"));
 
     let cfg_10 = config_for("10.9.11");
-    let before_10 = Omission::new(packages, &workspace_paths, &omit, &cfg_10);
+    let before_10 = Omission::new(packages, &workspace_paths, &omit, &BTreeSet::new(), &cfg_10);
     assert!(
         before_10
             .after_bundles(packages, &workspace_paths, &omit, &cfg_10, &bundle_flags)
