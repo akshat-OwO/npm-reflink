@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::{
     cacache::CacacheBridge,
-    eligibility::{Plan, PlannedNodeKind},
+    eligibility::{Plan, PlannedNodeKind, local_tarball_path},
     fast_path::{options::FastPathOptions, result::FastPathError},
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
     integrity_lookup::Sha1Digest,

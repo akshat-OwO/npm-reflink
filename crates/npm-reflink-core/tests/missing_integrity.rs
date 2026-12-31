@@ -369,8 +369,11 @@ fn misses_without_resolved_ask_the_registry_npm_would_ask() {
 fn an_entry_listed_over_http_is_fetched_where_npm_fetches_it() {
     const LISTED: &str = "http://registry.npmjs.org/old/-/old-1.0.0.tgz";
     for (npmrc, rewritten) in [
-        ("", Some("https://registry.npmjs.org/old/-/old-1.0.0.tgz")),
-        ("registry=https://mirror.example.com/\n", None),
+        ("", "https://registry.npmjs.org/old/-/old-1.0.0.tgz"),
+        (
+            "registry=https://mirror.example.com/\n",
+            "https://mirror.example.com/old/-/old-1.0.0.tgz",
+        ),
     ] {
         let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
         let lockfile = p.dir.join("package-lock.json");
@@ -378,17 +381,6 @@ fn an_entry_listed_over_http_is_fetched_where_npm_fetches_it() {
         let https = "https://registry.npmjs.org/old/-/old-1.0.0.tgz";
         assert!(lock.contains(https));
         fs::write(&lockfile, lock.replace(https, LISTED)).unwrap();
-        let Some(rewritten) = rewritten else {
-            let fetching = IntegrityDirs {
-                fetch_misses: true,
-                ..p.dirs()
-            };
-            assert!(
-                matches!(p.evaluate_dirs(&fetching).0, Eligibility::Ineligible(_)),
-                "another registry"
-            );
-            continue;
-        };
         let old = sources_to_fetch(&p)
             .into_iter()
             .find(|(loc, _)| loc == "node_modules/old");
@@ -438,26 +430,153 @@ fn the_scope_registry_decides_which_packument_is_read() {
     ));
 }
 
+const PUBLISHED: &str = "2024-03-01T00:00:00.000Z";
+
+fn put_dated_packuments(p: &Project, rest: &serde_json::Value) {
+    for (url, bytes) in [
+        ("https://registry.npmjs.org/plain", b"plain".as_slice()),
+        ("https://npm.example.com/private/@scope%2fpkg", b"scoped"),
+        ("https://registry.npmjs.org/pinned", b"pinned"),
+    ] {
+        let dist = serde_json::json!({ "integrity": sha512_of(bytes).to_sri() });
+        let mut doc = rest.clone();
+        doc["versions"] = serde_json::json!({ "1.0.0": { "version": "1.0.0", "dist": dist } });
+        put_cacache(&p.cacache, url, doc.to_string().as_bytes());
+    }
+}
+
 #[test]
-fn before_and_min_release_age_keep_entries_without_resolved_on_npm() {
-    for npmrc in ["before=2020-01-01\n", "min-release-age=3\n"] {
-        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
+fn a_release_cutoff_admits_the_versions_npm_would_install() {
+    let dated = serde_json::json!({ "time": { "1.0.0": PUBLISHED } });
+    for (npmrc, installs) in [
+        ("before=2024-03-01", true),
+        ("before=2024-03-01T00:00:01Z", true),
+        ("before=2024-02-29T23:59:59.999Z", false),
+        ("before=1 April 2024", false),
+        ("min-release-age=3", true),
+        ("min-release-age=50000", false),
+    ] {
+        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}\n"));
         fill_sources(&p);
-        let (decision, lookups) = p.evaluate();
+        put_dated_packuments(&p, &dated);
+        let fetching = IntegrityDirs {
+            fetch_misses: true,
+            ..p.dirs()
+        };
+        for dirs in [&p.dirs(), &fetching] {
+            let decision = p.evaluate_dirs(dirs).0;
+            match (installs, &decision) {
+                (true, Eligibility::Eligible(plan)) => {
+                    assert!(plan.integrity_fetches.is_empty(), "{npmrc}: {plan:?}");
+                }
+                (
+                    false,
+                    Eligibility::Ineligible(IneligibleReason::NonRegistryResolved {
+                        path,
+                        detail,
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(path, "node_modules/@scope/pkg", "{npmrc}");
+                    let why = "missing `resolved` URL with `before` or `min-release-age` set";
+                    assert!(detail.starts_with(why), "{npmrc}: {detail}");
+                }
+                _ => panic!("{npmrc}: {decision:?}"),
+            }
+        }
+        if installs {
+            fs::remove_dir_all(&p.cacache).unwrap();
+            assert!(
+                matches!(p.evaluate().0, Eligibility::Eligible(_)),
+                "{npmrc}: publish times are remembered"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_release_cutoff_asks_for_the_publish_times_it_lacks() {
+    let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n");
+    let undated = |rest: serde_json::Value| {
+        let p = project(&npmrc);
+        fill_sources(&p);
+        put_dated_packuments(&p, &rest);
+        p
+    };
+    let without_resolved = ["@scope/pkg", "pinned", "plain"].map(|n| format!("node_modules/{n}"));
+    for (case, p) in [
+        ("empty cache", project(&npmrc)),
+        (
+            "abbreviated packuments",
+            undated(serde_json::json!({ "modified": PUBLISHED })),
+        ),
+    ] {
+        let mut asked = sources_to_fetch(&p);
+        asked.retain(|(_, source)| matches!(source, TarballSource::Packument { .. }));
+        let asked: Vec<String> = asked.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(asked, without_resolved, "{case}");
+    }
+
+    let abbreviated = undated(serde_json::json!({ "time": { "1.0.0": PUBLISHED } }));
+    put_dated_packuments(&abbreviated, &serde_json::json!({ "modified": PUBLISHED }));
+    assert!(
+        matches!(abbreviated.evaluate().0, Eligibility::Eligible(_)),
+        "npm's cache keeps the full packument next to the abbreviated one"
+    );
+
+    for rest in [
+        serde_json::json!({}),
+        serde_json::json!({ "time": {}, "modified": PUBLISHED }),
+        serde_json::json!({ "time": { "1.0.0": "yesterday" } }),
+        serde_json::json!({ "time": null }),
+    ] {
+        let p = undated(rest.clone());
+        let fetching = IntegrityDirs {
+            fetch_misses: true,
+            ..p.dirs()
+        };
         assert!(
             matches!(
-                decision,
-                Eligibility::Ineligible(IneligibleReason::NonRegistryResolved {
-                    ref path,
-                    ref detail,
-                    ..
-                }) if path == "node_modules/@scope/pkg"
-                    && detail == "missing `resolved` URL with `before` or `min-release-age` set"
+                p.evaluate_dirs(&fetching).0,
+                Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
             ),
-            "{npmrc}: {decision:?}"
+            "{rest}"
         );
-        assert_eq!(lookups, 0, "{npmrc}");
     }
+}
+
+#[test]
+fn a_fallback_for_another_reason_reads_no_publish_times() {
+    let p = project(&format!(
+        "@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n"
+    ));
+    fill_sources(&p);
+    put_dated_packuments(&p, &serde_json::json!({ "time": { "1.0.0": PUBLISHED } }));
+    let lock_path = p.dir.join("package-lock.json");
+    let sound = fs::read_to_string(&lock_path).unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&sound).unwrap();
+    lock["packages"]["node_modules/plain"]["resolved"] = "ftp://example.com/plain.tgz".into();
+    fs::write(&lock_path, lock.to_string()).unwrap();
+    assert!(matches!(
+        p.evaluate().0,
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { ref path, .. })
+            if path == "node_modules/plain"
+    ));
+    fs::write(&lock_path, sound).unwrap();
+    fs::remove_dir_all(&p.cacache).unwrap();
+    let decision = p.evaluate().0;
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { ref path, .. })
+                if path == "node_modules/@scope/pkg"
+        ),
+        "the fallback remembered a publish time: {decision:?}"
+    );
+}
+
+#[test]
+fn a_cleared_release_cutoff_checks_nothing() {
     let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\nbefore=null\n"));
     fill_sources(&p);
     assert!(matches!(p.evaluate().0, Eligibility::Eligible(_)));

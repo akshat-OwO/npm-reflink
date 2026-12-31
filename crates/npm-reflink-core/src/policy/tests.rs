@@ -14,6 +14,7 @@ fn dep_pkg<'a>(name: &'a str, version: &'a str, resolved: &'a str) -> ScriptPack
         is_workspace: false,
         in_bundle: false,
         has_install_script: true,
+        edge_name: EdgeName::Folder,
     }
 }
 
@@ -44,6 +45,25 @@ fn version_from_tgz_matches_arborist_rules() {
         version_from_tgz("git+https://github.com/org/repo.git#abc"),
         None
     );
+}
+
+#[test]
+fn version_from_tgz_compares_the_whole_urls_basename_with_the_path() {
+    for (rest, is_named) in [
+        ("/-/foo-1.0.0.tgz?x=/foo-1.0.0.tgz", true),
+        ("/-/foo-1.0.0.tgz#/foo-1.0.0.tgz", true),
+        ("/-/foo-1.0.0.tgz?a/-/foo-1.0.0.tgz", true),
+        ("/-/foo-1.0.0.tgz?x=foo-1.0.0.tgz", false),
+        ("/-/foo-1.0.0.tgz?x=/bar-1.0.0.tgz", false),
+        ("/-/foo-1.0.0.tgz/", false),
+        ("/download/foo-1.0.0.tgz?x=/foo-1.0.0.tgz", false),
+    ] {
+        assert_eq!(
+            version_from_tgz(&format!("https://r.test/foo{rest}")),
+            is_named.then(|| ("foo".to_owned(), "1.0.0".to_owned())),
+            "{rest}"
+        );
+    }
 }
 
 #[test]
@@ -105,6 +125,7 @@ fn bundled_dependencies_follow_npm_10_11_12_script_policy() {
         is_workspace: false,
         in_bundle: true,
         has_install_script: true,
+        edge_name: EdgeName::Folder,
     };
 
     let p10 = ScriptPolicy::resolve(10, &Manifest::default(), &cfg, &[]);

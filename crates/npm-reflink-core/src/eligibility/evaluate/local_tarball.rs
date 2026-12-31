@@ -1,7 +1,17 @@
+use sha2::{Digest as _, Sha512};
+
 use super::*;
-use crate::{cacache::hash_blob, overrides::registry_spec_valid};
+use crate::{
+    cacache::{RootFiles, hash_blob, read_root_files},
+    overrides::registry_spec_valid,
+};
 
 const NOT_ITS_TARBALL: &str = "a dependency doesn't name its local tarball";
+const UNREADABLE: &str = "the local tarball can't be read";
+const CHANGED: &str = "the local tarball doesn't match its integrity";
+const HAS_SCRIPTS: &str = "a local tarball with install scripts is left to npm";
+const HAS_BIN: &str = "npm makes every `bin` of a local tarball executable";
+const HAS_BUNDLE: &str = "a local tarball with bundled dependencies is left to npm";
 
 pub(crate) fn local_tarball_path(resolved: &str) -> Option<&str> {
     resolved.strip_prefix("file:")
@@ -26,6 +36,7 @@ fn is_real_folder(cwd: &Path, folder: &str) -> bool {
 
 pub(super) fn check_local_tarball(
     ctx: &PlanContext<'_>,
+    lookup: &dyn IntegrityLookup,
     loc: &str,
     entry: &LockfilePackage<'_>,
     resolved: &str,
@@ -42,15 +53,15 @@ pub(super) fn check_local_tarball(
         return Err("`allow-file` limits local tarballs");
     }
     if entry.has_install_script {
-        return Err("a local tarball with install scripts is left to npm");
+        return Err(HAS_SCRIPTS);
     }
     if entry.bin.is_some() {
-        return Err("npm makes every `bin` of a local tarball executable");
+        return Err(HAS_BIN);
     }
     if has_bundle_dependencies {
-        return Err("a local tarball with bundled dependencies is left to npm");
+        return Err(HAS_BUNDLE);
     }
-    let cwd = ctx.cwd.ok_or("the local tarball can't be read")?;
+    let cwd = ctx.cwd.ok_or(UNREADABLE)?;
     let file = local_tarball_path(resolved)
         .and_then(|path| project_path("", path))
         .ok_or("its `resolved` path isn't a plain path to a `.tgz` file")?;
@@ -78,9 +89,49 @@ pub(super) fn check_local_tarball(
         .as_deref()
         .and_then(|raw| Integrity::parse(raw).ok())
         .ok_or("a local tarball needs a SHA-512 integrity")?;
-    match hash_blob(&cwd.join(&file)) {
-        Ok(Some((sha512, _))) if Integrity::from_sha512_bytes(sha512) == listed => Ok(()),
-        Ok(Some(_)) => Err("the local tarball doesn't match its integrity"),
-        Ok(None) | Err(_) => Err("the local tarball can't be read"),
+    let file = cwd.join(&file);
+    let contents = match lookup.store_entry(&listed) {
+        Some(dir) => match hash_blob(&file) {
+            Ok(Some((sha512, _))) if Integrity::from_sha512_bytes(sha512) == listed => RootFiles {
+                manifest: fs::read(dir.join("package.json")).ok(),
+                has_gyp: dir.join("binding.gyp").exists(),
+            },
+            Ok(Some(_)) => return Err(CHANGED),
+            Ok(None) | Err(_) => return Err(UNREADABLE),
+        },
+        None => {
+            let is_file = fs::metadata(&file).is_ok_and(|meta| meta.is_file());
+            let bytes = is_file.then(|| fs::read(&file).ok()).flatten();
+            let bytes = bytes.ok_or(UNREADABLE)?;
+            if Integrity::from_sha512_bytes(Sha512::digest(&bytes).into()) != listed {
+                return Err(CHANGED);
+            }
+            read_root_files(&bytes).map_err(|_| UNREADABLE)?
+        }
+    };
+    check_contents(&contents)
+}
+
+fn check_contents(contents: &RootFiles) -> Result<(), &'static str> {
+    let manifest: serde_json::Value = contents
+        .manifest
+        .as_deref()
+        .and_then(|raw| serde_json::from_slice(raw).ok())
+        .ok_or("the local tarball's `package.json` can't be read")?;
+    let is_set = |value: &serde_json::Value| !matches!(value, serde_json::Value::Null);
+    let scripts = &manifest["scripts"];
+    if contents.has_gyp
+        || ["preinstall", "install", "postinstall"]
+            .iter()
+            .any(|event| is_set(&scripts[*event]))
+    {
+        return Err(HAS_SCRIPTS);
     }
+    if is_set(&manifest["bin"]) || is_set(&manifest["directories"]["bin"]) {
+        return Err(HAS_BIN);
+    }
+    if is_set(&manifest["bundleDependencies"]) || is_set(&manifest["bundledDependencies"]) {
+        return Err(HAS_BUNDLE);
+    }
+    Ok(())
 }

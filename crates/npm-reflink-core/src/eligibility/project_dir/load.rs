@@ -124,21 +124,33 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
         normalized: None,
     };
     let mut lookup = dirs.lookup(cwd, env, home, &config);
-    let decision = match evaluate_inner(
-        &command,
-        &mut cli,
-        &config,
-        &config.platform,
-        &lockfile,
-        Some(&lock_raw),
-        dirs.resolved_key_orders.as_deref(),
-        &manifests,
-        Some(cwd),
-        sink,
-        &mut lookup,
-        dirs.resolved_by_npm(),
-        dirs.known_by_npm(),
-    ) {
+    let mut evaluate = |lookup: &mut LocalLookup| {
+        evaluate_inner(
+            &command,
+            &mut cli,
+            &config,
+            &config.platform,
+            &lockfile,
+            Some(&lock_raw),
+            dirs.resolved_key_orders.as_deref(),
+            &manifests,
+            Some(cwd),
+            sink,
+            lookup,
+            dirs.resolved_by_npm(),
+            dirs.known_by_npm(),
+        )
+    };
+    if S::STOPS_AT_FIRST {
+        lookup.defer_publish_times();
+    }
+    let evaluated = evaluate(&mut lookup).and_then(|plan| match lookup.read_deferred() {
+        Ok(false) => Ok(plan),
+        Ok(true) => evaluate(&mut lookup),
+        Err(TooNew { path, detail }) => Err(missing_resolved(&path, &release_age_detail(&detail))),
+    });
+    lookup.take_deferred();
+    let decision = match evaluated {
         Ok(mut plan) => {
             if let Some(bins) = &dirs.resolved_link_bins {
                 plan.link_bins_npm_loaded(bins);
@@ -241,6 +253,7 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
             known,
         )
         .ok()
+        .filter(|_| !lookup.take_deferred())
         .map(Box::new)
     };
     let evaluate_as_resolved = |lookup: &mut LocalLookup, is_final_tree: bool| {

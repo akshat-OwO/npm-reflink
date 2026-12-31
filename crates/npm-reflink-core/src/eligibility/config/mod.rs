@@ -222,7 +222,7 @@ mod entry;
 use entry::*;
 
 mod values;
-pub(super) use values::*;
+use values::*;
 
 mod release_age;
 pub(super) use release_age::*;

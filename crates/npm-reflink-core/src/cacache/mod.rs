@@ -154,6 +154,7 @@ mod bridge;
 pub use bridge::CacacheBridge;
 
 mod extract;
+pub(crate) use extract::{RootFiles, read_root_files};
 use extract::{extract_archive_bytes, extract_archive_reader, extract_archive_stream};
 
 #[cfg(test)]

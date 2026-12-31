@@ -44,23 +44,33 @@ impl IntegrityMemo {
         write_record(&self.dir, &key.render(), &value.to_sri())
     }
 
-    pub fn publish_time(&self, packument_url: &str, version: &str) -> Option<i64> {
-        read_record(&self.dir, &Self::publish_time_key(packument_url, version))?
-            .parse()
-            .ok()
+    pub(super) fn published(&self, packument_url: &str, version: &str) -> Option<PublishedVersion> {
+        let value = read_record(&self.dir, &Self::published_key(packument_url, version))?;
+        let (time, integrity) = value.split_once(' ').unwrap_or((&value, ""));
+        Some(PublishedVersion {
+            published_ms: time.parse().ok()?,
+            integrity: FoundIntegrity::parse(integrity),
+        })
     }
 
-    pub fn put_publish_time(
+    pub(super) fn put_published(
         &self,
         packument_url: &str,
         version: &str,
-        published_ms: i64,
+        published: &PublishedVersion,
     ) -> io::Result<()> {
-        let key = Self::publish_time_key(packument_url, version);
-        write_record(&self.dir, &key, &published_ms.to_string())
+        let value = match published.integrity {
+            Some(integrity) => format!("{} {}", published.published_ms, integrity.to_sri()),
+            None => published.published_ms.to_string(),
+        };
+        write_record(
+            &self.dir,
+            &Self::published_key(packument_url, version),
+            &value,
+        )
     }
 
-    fn publish_time_key(packument_url: &str, version: &str) -> String {
+    fn published_key(packument_url: &str, version: &str) -> String {
         format!("published:{packument_url}#{version}")
     }
 

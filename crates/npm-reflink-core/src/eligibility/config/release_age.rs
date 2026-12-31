@@ -59,9 +59,8 @@ pub(in crate::eligibility) fn resolve_release_cutoff<'l>(
     npm_major: Option<u32>,
 ) -> ReleaseCutoff {
     let defines_min_release_age = npm_major.is_none_or(|major| major >= 11);
-    let is_set = |cutoff: Option<ReleaseCutoff>| {
-        cutoff.is_some_and(|cutoff| cutoff != ReleaseCutoff::Unset)
-    };
+    let is_set =
+        |cutoff: Option<ReleaseCutoff>| cutoff.is_some_and(|cutoff| cutoff != ReleaseCutoff::Unset);
     let (mut sets_before, mut sets_age) = (false, false);
     let mut cutoff = ReleaseCutoff::Unset;
     for layer in layers {

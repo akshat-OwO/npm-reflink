@@ -90,6 +90,15 @@ impl ParsedHttpUrl {
         })
     }
 
+    pub(super) fn host_with_port(&self) -> String {
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        if self.port == default_port {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
     pub(in crate::eligibility) fn matches_registry(&self, registry: &Self) -> bool {
         if self.scheme != registry.scheme
             || self.host != registry.host

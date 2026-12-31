@@ -1,6 +1,7 @@
 mod lookup;
 mod memo;
 mod packument;
+mod published;
 mod tarball;
 
 use std::{
@@ -24,7 +25,9 @@ pub use packument::{
     PackumentBinTargets, PackumentDist, PackumentMiss, cached_packument_integrity,
     read_packument_bin_targets, read_packument_dist,
 };
-use packument::read_published_version;
+pub use published::ReleaseAgeRequest;
+pub(crate) use published::TooNew;
+use published::{PublishTimes, PublishedVersion};
 use serde::{
     Deserialize as _,
     de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
@@ -43,7 +46,6 @@ use crate::{
         open_content_blob, read_index_entry, read_request_cache_entries, read_verified_content,
         read_verified_content_status, sha1_content_path,
     },
-    iso_time::iso_time_ms,
     lockfile::{BinField, normalize_bin_field},
     store::{Integrity, STAGING_PREFIX, STORE_VERSION_DIR, Store},
 };

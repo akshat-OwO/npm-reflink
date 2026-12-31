@@ -14,7 +14,7 @@ use crate::{
         noop::root_has_project_scripts,
         options::FastPathOptions,
         result::{FastPathResult, FastPathStatus},
-        scripts::script_package_for_node,
+        scripts::{edge_name, script_package_for_node},
     },
     lockfile::ProjectManifests,
     policy::{Decision, Policy, ScriptPackage, ScriptPolicy},
@@ -65,7 +65,7 @@ fn check_strict_allow_scripts_all(
         .nodes
         .iter()
         .filter(|node| node.mutable)
-        .map(|node| script_package_for_node(node, true))
+        .map(|node| script_package_for_node(plan, node))
         .chain(unplanned.iter().map(|entry| ScriptPackage {
             path: &entry.path,
             name: &entry.name,
@@ -74,6 +74,7 @@ fn check_strict_allow_scripts_all(
             is_workspace: false,
             in_bundle: entry.in_bundle,
             has_install_script: true,
+            edge_name: edge_name(plan, &entry.path),
         }))
         .collect();
     packages.sort_by(|a, b| {
@@ -143,7 +144,7 @@ pub(crate) fn check_script_policy_preflight<S: ReasonSink>(
         for node in &plan.nodes {
             if node.mutable
                 && let Decision::Fallback(reason) =
-                    policy.decide(&script_package_for_node(node, true))
+                    policy.decide(&script_package_for_node(plan, node))
             {
                 sink.report(script_policy_reason(&reason, Some(&node.path)))?;
             }

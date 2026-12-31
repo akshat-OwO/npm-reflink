@@ -21,9 +21,10 @@ use crate::{
         prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
         prefetch_session::{self, EarlyStaging},
         result::{FastPathError, FastPathResult, FastPathStatus},
-        scripts::{LifecycleEvent, read_pkg_install_scripts, script_package_for_node},
+        scripts::{LifecycleEvent, edge_name, read_pkg_install_scripts, script_package_for_node},
         store_access::{
-            collect_sha1s, collect_unique_integrities, open_cacache_bridge, store_check_summary,
+            collect_sha1s, collect_unique_integrities, local_tarballs, open_cacache_bridge,
+            store_check_summary,
         },
     },
     git_cache::PackWarning,
@@ -82,6 +83,7 @@ fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
                 is_workspace: false,
                 in_bundle: false,
                 has_install_script: true,
+                edge_name: edge_name(&ctx.plan, path),
             }) == Decision::Run
     });
     unknown_integrity_runs
@@ -95,7 +97,7 @@ fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
                     .any(|(event, _)| *event != LifecycleEvent::Prepare)
             };
             node.mutable
-                && ctx.policy.decide(&script_package_for_node(node, true)) == Decision::Run
+                && ctx.policy.decide(&script_package_for_node(&ctx.plan, node)) == Decision::Run
                 && Integrity::parse(integrity)
                     .ok()
                     .and_then(|integrity| store.lookup(&integrity))
@@ -170,12 +172,10 @@ pub(super) fn ensure_store_entries(
             let sha1s = collect_sha1s(&ctx.plan);
             store.note_sha1(&sha1s);
             let mut aliases = local_tarballs(&ctx.plan, &opts.cwd);
-            aliases.extend(sha1s
-                .iter()
-                .map(|(integrity, sha1)| {
-                    let blob = sha1_content_path(bridge.cacache_dir(), &sha1.0);
-                    (*integrity, blob)
-                }));
+            aliases.extend(sha1s.iter().map(|(integrity, sha1)| {
+                let blob = sha1_content_path(bridge.cacache_dir(), &sha1.0);
+                (*integrity, blob)
+            }));
             progress::start("Checking store", pending.len());
             let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
             if !store_reported {

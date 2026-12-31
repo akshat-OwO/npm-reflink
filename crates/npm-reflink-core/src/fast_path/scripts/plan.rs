@@ -21,7 +21,7 @@ use crate::{
         },
     },
     hidden_lockfile::join_posix,
-    policy::{Decision, Policy, ScriptPackage, SkipReason},
+    policy::{Decision, EdgeName, Policy, ScriptPackage, SkipReason},
     store::{Integrity, Store, StoreEntry},
 };
 
@@ -103,7 +103,7 @@ pub(crate) fn resolve_plan_scripts(
                     .collect();
                 if listed.is_empty() {
                     if node.mutable {
-                        let script_pkg = script_package_for_node(node, true);
+                        let script_pkg = script_package_for_node(plan, node);
                         match policy.decide(&script_pkg) {
                             Decision::Fallback(reason) => {
                                 return Ok(ScriptPlanOutcome::Fallback(reason));
@@ -123,7 +123,7 @@ pub(crate) fn resolve_plan_scripts(
                     }
                     continue;
                 }
-                let script_pkg = script_package_for_node(node, true);
+                let script_pkg = script_package_for_node(plan, node);
                 match policy.decide(&script_pkg) {
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
@@ -178,7 +178,7 @@ pub(crate) fn resolve_plan_scripts(
                 if !node.mutable {
                     gyp.insert(node.path.clone());
                 }
-                let script_pkg = script_package_for_node(node, true);
+                let script_pkg = script_package_for_node(plan, node);
                 if policy.is_unreviewed(&script_pkg) {
                     unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &events));
                 }
@@ -345,6 +345,7 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
             is_workspace: true,
             in_bundle: false,
             has_install_script: true,
+            edge_name: EdgeName::NotRegistry,
         };
         match decide_linked_workspace(policy, npm_major, &script_pkg) {
             Decision::Fallback(reason) => return Some(reason),

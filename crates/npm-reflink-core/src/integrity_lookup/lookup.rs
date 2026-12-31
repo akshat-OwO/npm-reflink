@@ -37,7 +37,7 @@ pub enum IntegritySource {
 pub trait IntegrityLookup {
     fn lookup(&mut self, req: &IntegrityRequest<'_>) -> Result<FoundIntegrity, String>;
 
-    fn publish_time_ms(&mut self, _packument_url: &str, _version: &str) -> Result<i64, String> {
+    fn check_release_age(&mut self, _req: &ReleaseAgeRequest<'_>) -> Result<(), String> {
         Err("npm's cache directory is unknown".to_owned())
     }
 
@@ -82,10 +82,11 @@ impl LookupStats {
 #[derive(Debug, Clone)]
 pub struct LocalLookup {
     store: Option<Store>,
-    memo: Option<IntegrityMemo>,
-    cacache_dir: Option<PathBuf>,
-    fetch_misses: bool,
-    fetchable_miss: bool,
+    pub(super) memo: Option<IntegrityMemo>,
+    pub(super) cacache_dir: Option<PathBuf>,
+    pub(super) fetch_misses: bool,
+    pub(super) fetchable_miss: bool,
+    pub(super) publish_times: PublishTimes,
     pub stats: LookupStats,
 }
 
@@ -97,6 +98,7 @@ impl LocalLookup {
             cacache_dir,
             fetch_misses: false,
             fetchable_miss: false,
+            publish_times: PublishTimes::default(),
             stats: LookupStats::default(),
         }
     }
@@ -116,6 +118,9 @@ impl LocalLookup {
         &mut self,
         req: &IntegrityRequest<'_>,
     ) -> Result<(FoundIntegrity, IntegritySource), String> {
+        if let Some(found) = self.publish_times.integrity(req) {
+            return Ok(found);
+        }
         if let Some(sha1) = req.sha1 {
             let key = MemoKey::Sha1(sha1);
             if let Some(found) = self.memo.as_ref().and_then(|m| m.get(&key)) {
@@ -179,36 +184,6 @@ impl LocalLookup {
         Ok((found, IntegritySource::Packument))
     }
 
-    fn read_publish_time(&mut self, packument_url: &str, version: &str) -> Result<i64, String> {
-        let remembered = self
-            .memo
-            .as_ref()
-            .and_then(|memo| memo.publish_time(packument_url, version));
-        if let Some(published_ms) = remembered {
-            return Ok(published_ms);
-        }
-        let cacache_dir = self
-            .cacache_dir
-            .as_deref()
-            .ok_or("npm's cache directory is unknown")?;
-        let found =
-            read_published_version(cacache_dir, packument_url, version).map_err(|miss| {
-                self.fetchable_miss = miss.npm_would_fetch();
-                miss.to_string()
-            })?;
-        if let Some(memo) = &self.memo {
-            let _ = memo.put_publish_time(packument_url, version, found.published_ms);
-        }
-        if let Some(integrity) = dist_integrity(&found.dist) {
-            let key = MemoKey::Packument {
-                url: packument_url,
-                version,
-            };
-            self.remember(&key, integrity);
-        }
-        Ok(found.published_ms)
-    }
-
     fn resolved_integrity(
         &mut self,
         url: &str,
@@ -254,7 +229,7 @@ fn dist_sha1(dist: &PackumentDist) -> Option<Sha1Digest> {
     dist.shasum.as_deref().and_then(Sha1Digest::from_hex)
 }
 
-fn dist_integrity(dist: &PackumentDist) -> Option<FoundIntegrity> {
+pub(super) fn dist_integrity(dist: &PackumentDist) -> Option<FoundIntegrity> {
     Some(FoundIntegrity {
         sha512: Integrity::parse(dist.integrity.as_deref()?).ok()?,
         sha1: dist_sha1(dist),
@@ -308,12 +283,12 @@ impl IntegrityLookup for LocalLookup {
         result.map(|(found, _)| found)
     }
 
-    fn publish_time_ms(&mut self, packument_url: &str, version: &str) -> Result<i64, String> {
+    fn check_release_age(&mut self, req: &ReleaseAgeRequest<'_>) -> Result<(), String> {
         let start = Instant::now();
         self.fetchable_miss = false;
-        let published = self.read_publish_time(packument_url, version);
+        let checked = self.is_old_enough(req);
         self.stats.elapsed += start.elapsed();
-        published
+        checked
     }
 
     fn fetches_miss(&self) -> bool {

@@ -179,7 +179,9 @@ pub(super) fn validate_registry_resolved<'e>(
             .is_some_and(|reg| resolved_url.matches_registry(reg))
         && resolved_url.path.contains("/-/");
 
-    if !matches_effective_configured && !matches_default_npm {
+    let npm_fetches_it =
+        effective_url.is_some() && effective.allow_remote_mode() == AllowSourceMode::All;
+    if !matches_effective_configured && !matches_default_npm && !npm_fetches_it {
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -200,7 +202,11 @@ pub(super) fn validate_registry_resolved<'e>(
     };
     let spec = match arborist_url {
         Some(url) if url == resolved_url => FetchSpec::Resolved,
-        Some(url) if url.host == resolved_url.host && !resolved.contains('?') => {
+        Some(url)
+            if !resolved.contains('?')
+                && (url.host == resolved_url.host
+                    || moves_to_registry(resolved, &resolved_url, &url, effective)) =>
+        {
             request_cache_url(&url).map_or(FetchSpec::Unknown, FetchSpec::Rewritten)
         }
         _ => FetchSpec::Unknown,
@@ -265,15 +271,29 @@ pub(super) fn missing_resolved(loc: &str, detail: &str) -> IneligibleReason {
     }
 }
 
+pub(super) fn release_age_detail(why: &str) -> String {
+    format!("with `before` or `min-release-age` set, and {why}")
+}
+
 pub(super) fn validate_registry_fetch_without_resolved(
     loc: &str,
+    pkg_name: &str,
     version: Option<&str>,
+    effective: &EffectiveConfig,
     incoming_specs: Option<&Vec<&str>>,
-) -> Result<(), IneligibleReason> {
+) -> Result<Option<(String, i64)>, IneligibleReason> {
     if version.is_none_or(str::is_empty) {
         return Err(missing_resolved(loc, "and `version`"));
     }
-    check_incoming_registry_specs(loc, None, incoming_specs)
+    check_incoming_registry_specs(loc, None, incoming_specs)?;
+    let too_uncertain = |why: &str| missing_resolved(loc, &release_age_detail(why));
+    match effective.release_cutoff {
+        ReleaseCutoff::Unset => Ok(None),
+        ReleaseCutoff::Unknown => Err(too_uncertain("the cutoff date can't be read exactly")),
+        ReleaseCutoff::PublishedBy(cutoff_ms) => packument_url(pkg_name, effective)
+            .map(|url| Some((url, cutoff_ms)))
+            .map_err(too_uncertain),
+    }
 }
 
 mod access;

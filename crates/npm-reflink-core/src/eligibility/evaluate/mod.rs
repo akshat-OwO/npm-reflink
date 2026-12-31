@@ -1,5 +1,8 @@
 use super::*;
-use crate::ideal_tree::{DepFlags, FlagGraph, LazyFlagGraph};
+use crate::{
+    ideal_tree::{DepFlags, FlagGraph, LazyFlagGraph},
+    policy::EdgeName,
+};
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
 pub(super) struct PlanContext<'a> {
@@ -27,6 +30,7 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     prefetch: BTreeMap<String, PrefetchSpec>,
     registry_manifests: BTreeMap<String, RegistryManifest>,
     integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    edge_names: BTreeMap<String, EdgeName>,
     omitted: BTreeSet<String>,
     link_target_bins: BTreeSet<String>,
     workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
@@ -424,6 +428,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             prefetch: built.prefetch,
             registry_manifests: built.registry_manifests,
             integrity_fetches: built.integrity_fetches,
+            edge_names: built.edge_names,
             omitted: built.omitted,
             omission: &omission,
             skipped_parent_dirs: built.skipped_parent_dirs,

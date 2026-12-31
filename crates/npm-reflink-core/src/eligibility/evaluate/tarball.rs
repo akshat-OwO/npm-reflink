@@ -2,6 +2,7 @@ use super::{
     local_tarball::{check_local_tarball, local_tarball_path},
     *,
 };
+use crate::policy::{EdgeName, version_from_tgz};
 
 pub(super) fn tarball_integrity(
     entry: &LockfilePackage<'_>,
@@ -42,9 +43,29 @@ struct FetchOnMiss {
     is_root: bool,
 }
 
-struct ReleaseAgeError {
-    why: String,
-    may_fetch: bool,
+impl PlanContext<'_> {
+    fn leaves_an_alias_unnamed(
+        &self,
+        resolved: &str,
+        is_renamed: bool,
+        incoming_specs: Option<&Vec<&str>>,
+    ) -> bool {
+        let is_aliased = is_renamed
+            || incoming_specs
+                .into_iter()
+                .flatten()
+                .any(|spec| spec.trim().starts_with("npm:"));
+        is_aliased
+            && self.config.defines_script_policy_keys()
+            && version_from_tgz(resolved).is_none()
+    }
+
+    fn may_run_scripts(&self, loc: &str, entry: &LockfilePackage<'_>) -> bool {
+        entry.has_install_script
+            || self
+                .cwd
+                .is_some_and(|cwd| cwd.join(loc).join("binding.gyp").is_file())
+    }
 }
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
@@ -81,32 +102,6 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             _ => self.sink.report(reason),
         }
     }
-    fn check_release_age(
-        &mut self,
-        pkg_name: &str,
-        version: Option<&str>,
-        effective: &EffectiveConfig,
-    ) -> Result<(), ReleaseAgeError> {
-        let error = |why: &str, may_fetch| ReleaseAgeError {
-            why: why.to_owned(),
-            may_fetch,
-        };
-        let ReleaseCutoff::PublishedBy(cutoff) = effective.release_cutoff else {
-            return Err(error("the cutoff date can't be read exactly", false));
-        };
-        let url = packument_url(pkg_name, effective).map_err(|why| error(why, false))?;
-        let published = self
-            .lookup
-            .publish_time_ms(&url, version.unwrap_or_default())
-            .map_err(|why| error(&why, true))?;
-        if published > cutoff {
-            return Err(error(
-                "this version was published after the cutoff date",
-                false,
-            ));
-        }
-        Ok(())
-    }
     pub(in crate::eligibility) fn derived(
         lockfile: Option<&str>,
         found: FoundIntegrity,
@@ -140,11 +135,24 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             Integrity::parse(raw).is_ok() || Sha1Digest::parse_sri_only(raw).is_some()
         });
 
+        let incoming_specs = graph.incoming_specs.get(loc_str);
         let mut registry_fetch = None;
+        let mut age_cutoff = None;
         let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
             Some(resolved) if local_tarball_path(resolved).is_some() => {
-                match check_local_tarball(ctx, loc_str, entry, resolved, has_bundle_dependencies) {
-                    Ok(()) => Ok(Some(resolved)),
+                match check_local_tarball(
+                    ctx,
+                    self.lookup,
+                    loc_str,
+                    entry,
+                    resolved,
+                    has_bundle_dependencies,
+                ) {
+                    Ok(()) => {
+                        self.edge_names
+                            .insert(loc_str.to_owned(), EdgeName::NotRegistry);
+                        Ok(Some(resolved))
+                    }
                     Err(detail) => {
                         self.sink.report(IneligibleReason::NonRegistryResolved {
                             path: loc_str.to_owned(),
@@ -165,11 +173,36 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     &mut self.registry_urls,
                     workspace_paths,
                     graph.edges_in.get(loc_str),
-                    graph.incoming_specs.get(loc_str),
+                    incoming_specs,
                 ) {
                     Ok(fetch) => {
-                        registry_fetch = Some(fetch);
-                        Ok(Some(resolved))
+                        let edge_name = if fetch.is_remote_tarball {
+                            EdgeName::NotRegistry
+                        } else if ctx.leaves_an_alias_unnamed(
+                            resolved,
+                            pkg_name != folder_name,
+                            incoming_specs,
+                        ) {
+                            EdgeName::Alias
+                        } else {
+                            EdgeName::Folder
+                        };
+                        if edge_name != EdgeName::Folder {
+                            self.edge_names.insert(loc_str.to_owned(), edge_name);
+                        }
+                        if edge_name == EdgeName::Alias && ctx.may_run_scripts(loc_str, entry) {
+                            self.sink.report(IneligibleReason::NonRegistryResolved {
+                                path: loc_str.to_owned(),
+                                resolved: Some(resolved.to_owned()),
+                                detail: "npm names it for `allowScripts` after the packages that \
+                                         depend on it"
+                                    .to_owned(),
+                            })?;
+                            Err(())
+                        } else {
+                            registry_fetch = Some(fetch);
+                            Ok(Some(resolved))
+                        }
                     }
                     Err(reason) => {
                         self.sink.report(reason)?;
@@ -179,10 +212,15 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
             None => match validate_registry_fetch_without_resolved(
                 loc_str,
+                pkg_name,
                 entry.version.as_deref(),
-                graph.incoming_specs.get(loc_str),
+                effective,
+                incoming_specs,
             ) {
-                Ok(()) => Ok(None),
+                Ok(cutoff) => {
+                    age_cutoff = cutoff;
+                    Ok(None)
+                }
                 Err(reason) => {
                     self.sink.report(reason)?;
                     Err(())
@@ -219,21 +257,20 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
             _ => None,
         };
-        let is_old_enough = match (resolved, effective.release_cutoff) {
-            (Ok(None), cutoff) if cutoff != ReleaseCutoff::Unset => {
-                match self.check_release_age(pkg_name, entry.version.as_deref(), effective) {
-                    Ok(()) => true,
-                    Err(ReleaseAgeError { why, may_fetch }) => {
-                        let detail = format!("with `before` or `min-release-age` set, and {why}");
-                        let reason = missing_resolved(loc_str, &detail);
-                        let fetch = fetch_on_miss().filter(|_| may_fetch);
-                        self.miss(loc_str, &folder_name, entry, fetch, reason)?;
-                        false
-                    }
-                }
-            }
-            _ => true,
+        let age = match &age_cutoff {
+            Some((packument_url, cutoff_ms)) => self.lookup.check_release_age(&ReleaseAgeRequest {
+                path: loc_str,
+                packument_url,
+                version: entry.version.as_deref().unwrap_or_default(),
+                cutoff_ms: *cutoff_ms,
+            }),
+            None => Ok(()),
         };
+        let is_old_enough = age.is_ok();
+        if let Err(why) = age {
+            let reason = missing_resolved(loc_str, &release_age_detail(&why));
+            self.miss(loc_str, &folder_name, entry, fetch_on_miss(), reason)?;
+        }
         let parsed_integrity = match lock_integrity {
             _ if !is_old_enough => None,
             Some(raw_integrity) => match Integrity::parse(raw_integrity) {
