@@ -8,6 +8,7 @@ function attachPrefetchFastPath(h) {
     npmVersion,
     parsed,
     prefetchWorker,
+    expectPackuments,
     ui,
     listenForInterrupt,
     fetchIntoStore,
@@ -63,6 +64,7 @@ function attachPrefetchFastPath(h) {
         if (ctx.opts.progress === false && ui) {
           ui.close();
         }
+        expectPackuments(ctx, worker, requests);
         const progress = prefetchProgress(requests.length);
         const stopListening = listenForInterrupt(answer);
         const outcomes = await settleBounded(

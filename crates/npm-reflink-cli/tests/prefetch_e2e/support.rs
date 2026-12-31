@@ -170,20 +170,19 @@ impl Fixture {
             .iter()
             .map(|p| (p.tarball_path(), (Serve::Tarball, p.tgz.clone())))
             .collect();
-        let missing_packuments: Vec<String> = overrides
-            .iter()
-            .filter(|(name, _)| name.starts_with('/'))
-            .map(|(path, _)| (*path).to_owned())
-            .collect();
         for (name, serve) in overrides.iter().filter(|(name, _)| !name.starts_with('/')) {
             let pkg = packages.iter().find(|p| p.name == *name).unwrap();
             routes.get_mut(&pkg.tarball_path()).unwrap().0 = serve.clone();
         }
-        let packuments: Vec<(String, Pkg)> = packages
+        let packuments: Vec<(String, Serve, Pkg)> = packages
             .iter()
             .filter(|p| p.lock_resolved == LockResolved::Absent)
-            .filter(|p| !missing_packuments.contains(&p.packument_path()))
-            .map(|p| (p.packument_path(), p.clone()))
+            .map(|p| {
+                let path = p.packument_path();
+                let serve = overrides.iter().find(|(name, _)| *name == path);
+                let serve = serve.map_or(Serve::Tarball, |(_, serve)| serve.clone());
+                (path, serve, p.clone())
+            })
             .collect();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let pacote_headers = Arc::new(Mutex::new(Vec::new()));
@@ -193,7 +192,7 @@ impl Fixture {
             routes.extend(
                 packuments
                     .iter()
-                    .map(|(path, pkg)| (path.clone(), (Serve::Tarball, pkg.packument(base)))),
+                    .map(|(path, serve, pkg)| (path.clone(), (serve.clone(), pkg.packument(base)))),
             );
             move |path: &str, head: &str| {
                 seen.lock().unwrap().push(path.to_owned());

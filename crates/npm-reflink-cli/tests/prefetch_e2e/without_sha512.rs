@@ -233,7 +233,8 @@ fn cold_install_asks_for_the_packuments_npm_asks_for() {
     }
     const REWRITES: &str = "replace-registry-host=always\n";
     const INSTALL: &[&str] = &["install", "--ignore-scripts", "--no-audit", "--no-fund"];
-    let f = Fixture::new(packages_without_resolved(), &[]);
+    let revalidated = Serve::With(&[("Cache-Control", "no-cache")]);
+    let f = Fixture::new(packages_without_resolved(), &[("/neither", revalidated)]);
     let without_resolved = 5;
     for (command, args) in [("ci", CI), ("install", INSTALL)] {
         let vanilla = project_with(&f, &format!("{command}-vanilla"), REWRITES);
@@ -283,6 +284,7 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
         ("npm_config_fetch_retry_mintimeout", "10"),
         ("npm_config_fetch_retry_maxtimeout", "100"),
     ];
+    let cacheable = Serve::With(&[("Cache-Control", "public, max-age=31557600")]);
     for (case, target, serve, lock_integrity, npm_error, why) in [
         (
             "no packument",
@@ -303,8 +305,16 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
         (
             "a sha1 npm doesn't compare with the packument's SHA-512",
             "bare-pkg",
-            Serve::Tarball,
+            cacheable.clone(),
             LockIntegrity::OtherSha1,
+            None,
+            "prefetch: node_modules/bare-pkg is still missing after fetching it",
+        ),
+        (
+            "a packument npm's cache may not keep",
+            "/bare-pkg",
+            Serve::With(&[("Cache-Control", "no-store")]),
+            LockIntegrity::Absent,
             None,
             "prefetch: node_modules/bare-pkg is still missing after fetching it",
         ),
@@ -315,7 +325,10 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
                 .with_lock_integrity(lock_integrity)
                 .with_lock_resolved(LockResolved::Absent),
         );
-        let f = Fixture::new(packages, &[(target, serve)]);
+        let f = Fixture::new(
+            packages,
+            &[("bare-pkg", cacheable.clone()), (target, serve)],
+        );
         let vanilla = f.project("vanilla");
         let v = f
             .npm(&vanilla, &f.dir("vanilla-cache"), CI)
@@ -323,6 +336,7 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
             .output()
             .unwrap();
         assert_eq!(v.status.success(), npm_error.is_none(), "{case}");
+        let expected_requests = sorted_requests(&f);
 
         let project = f.project("hooked");
         let h = f
@@ -348,7 +362,10 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
                     "{case}"
                 );
             }
-            None => assert_same_install(&vanilla, &project),
+            None => {
+                assert_eq!(sorted_requests(&f), expected_requests, "{case}: {log}");
+                assert_same_install(&vanilla, &project);
+            }
         }
     }
 }

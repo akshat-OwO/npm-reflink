@@ -1,11 +1,28 @@
-function npmPackumentCache(path, npmDir) {
-  try {
-    const arborist = require.resolve('@npmcli/arborist', { paths: [npmDir] });
-    const PackumentCache = require(path.join(path.dirname(arborist), 'packument-cache.js'));
-    return new PackumentCache();
-  } catch {
-    return new Map();
+const heldPackuments = new Map();
+
+function onlyVersions(packument, wanted) {
+  const listed = packument && packument.versions;
+  if (!listed || ![...wanted].every((version) => Object.hasOwn(listed, version))) {
+    return packument;
   }
+  const versions = Object.fromEntries([...wanted].map((version) => [version, listed[version]]));
+  return { ...packument, versions };
+}
+
+function serveHeldPackuments(RegistryFetcher) {
+  const ask = RegistryFetcher.prototype.packument;
+  if (ask.npmReflinkHeld) {
+    return;
+  }
+  const packument = function npmReflinkHeldPackument() {
+    const held = heldPackuments.get(this.packumentUrl);
+    const { type, fetchSpec } = this.spec;
+    return held && type === 'version' && held.wanted.has(fetchSpec)
+      ? Promise.resolve(held.packument)
+      : ask.apply(this, arguments);
+  };
+  packument.npmReflinkHeld = true;
+  RegistryFetcher.prototype.packument = packument;
 }
 
 function ingestPackumentsWith(worker) {
@@ -26,35 +43,44 @@ function attachPrefetch(h) {
       cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
     });
 
-  let packumentCache = null;
   const packumentRequests = new Map();
-  const askOncePerPackument = async (ctx, worker, req) => {
-    if (!req.packument) {
-      return {};
+  const wantedVersions = new Map();
+  const expectPackuments = (ctx, worker, requests) => {
+    const byVersion = requests.filter((req) => req.packument);
+    if (byVersion.length === 0) {
+      return;
     }
-    if (!packumentCache) {
-      packumentCache = npmPackumentCache(path, ctx.npmDir);
-      ingestPackumentsWith(worker);
+    ingestPackumentsWith(worker);
+    serveHeldPackuments(ctx.pacote.RegistryFetcher);
+    for (const req of byVersion) {
+      const wanted = wantedVersions.get(req.packument) || new Set();
+      wantedVersions.set(req.packument, wanted.add(req.spec.slice(req.name.length + 1)));
+    }
+  };
+  const holdPackument = async (ctx, req) => {
+    const retry = { ...ctx.opts.retry, retries: 0 };
+    const fetcher = ctx.getFetcher(req.spec, { ...ctx.opts, retry });
+    const wanted = new Set(wantedVersions.get(req.packument));
+    const packument = onlyVersions(await fetcher.packument(), wanted);
+    heldPackuments.set(fetcher.packumentUrl, { packument, wanted });
+  };
+  const askOncePerPackument = async (ctx, req) => {
+    if (!req.packument) {
+      return;
     }
     if (!packumentRequests.has(req.packument)) {
-      const opts = { ...ctx.opts, packumentCache, retry: { ...ctx.opts.retry, retries: 0 } };
-      const asking = ctx.getFetcher(req.spec, opts).packument();
-      packumentRequests.set(
-        req.packument,
-        asking.then(() => {}),
-      );
+      packumentRequests.set(req.packument, holdPackument(ctx, req));
     }
     await packumentRequests.get(req.packument);
-    return { packumentCache };
   };
 
   const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
     const spec = req.spec || `${req.name}@${req.resolved}`;
     if (req.cacheOnly) {
       try {
+        await askOncePerPackument(ctx, req);
         await fetchIntoCache(ctx.pacote, spec, {
           ...ctx.opts,
-          ...(await askOncePerPackument(ctx, worker, req)),
           resolved: req.resolved,
           integrity: req.integrity || null,
           ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
@@ -72,6 +98,7 @@ function attachPrefetch(h) {
       return false;
     }
     try {
+      await askOncePerPackument(ctx, req);
       const how = await downloadIntoStore({
         spawn,
         bin,
@@ -80,7 +107,6 @@ function attachPrefetch(h) {
         spec,
         opts: {
           ...ctx.opts,
-          ...(await askOncePerPackument(ctx, worker, req)),
           resolved: req.resolved,
           ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
           ...(req.isRoot ? { _isRoot: true } : {}),
@@ -141,6 +167,7 @@ function attachPrefetch(h) {
     if (ctx.opts.progress === false && ui) {
       ui.close();
     }
+    expectPackuments(ctx, worker, requests);
     const progress = prefetchProgress(requests.length, prepares.length);
     let streamed = 0;
     const prepareOne = async (req) => {
@@ -246,6 +273,7 @@ function attachPrefetch(h) {
   Object.assign(h, {
     prefetchInGitSession,
     prefetchWorker,
+    expectPackuments,
     fetchIntoStore,
   });
 }

@@ -90,7 +90,7 @@ Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` 
 - When npm installs such an entry on its normal path, the Extract Hook records its SHA-512 in the memo. The next install can then take the Fast-Path.
 - If no local source has the SHA-512, pacote fetches the package with the arguments npm gives it, and writes what it downloads to npm's cache.
   - **With `resolved`,** pacote requests that tarball. An `http://registry.npmjs.org` URL is requested over `https`, as npm does.
-  - **Without `resolved`,** pacote requests the packument and then the tarball it lists for the locked version. npm makes the same two requests, and packages that share a packument request it once.
+  - **Without `resolved`,** pacote requests the packument and then the tarball it lists for the locked version. npm makes the same two requests, and packages that share a packument request it once. The hook keeps the locked versions of each packument in memory until npm exits, so a fallback doesn't request it again.
 - The Fast-Path then plans again from npm's cache. It checks the tarball against the lockfile's `sha1-` integrity, if there is one, and records the SHA-512 in the memo.
 
 This happens on `npm ci`, and on `npm install` when `node_modules` is empty, including projects with Git dependencies. The install falls back to npm:
