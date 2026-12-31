@@ -423,7 +423,10 @@ fn resolved_bundle_saves_preserve_ci_lockfiles_and_expand_installs() {
     let dirs = BTreeMap::from([(BUNDLER, entry.as_path())]);
     let raw = lockfile(&json!({}));
     let lock: Value = serde_json::from_str(&raw).unwrap();
-    write_pkg(&cwd, "", &lock["packages"][""]);
+    let mut manifest = lock["packages"][""].clone();
+    manifest["name"] = json!("renamed");
+    manifest["version"] = json!("2.0.0");
+    write_pkg(&cwd, "", &manifest);
     write_pkg(&cwd, "npm", &json!({"name":"npm","version":"11.21.3"}));
     let runtime = NpmRuntime {
         node_exec_path: PathBuf::new(),
@@ -459,6 +462,17 @@ fn resolved_bundle_saves_preserve_ci_lockfiles_and_expand_installs() {
         };
         let child = "node_modules/host/node_modules/inner";
         assert!(expanded.contains(child));
+        let hidden = crate::hidden_lockfile::format_hidden_lockfile(
+            &expanded,
+            &plan,
+            result.manifests.as_ref().unwrap(),
+        )
+        .unwrap();
+        let hidden: Value = serde_json::from_str(&hidden).unwrap();
+        let expected = if command == "ci" { &lock } else { &manifest };
+        for key in ["name", "version"] {
+            assert_eq!(hidden[key], expected[key], "{command} {key}");
+        }
         plan.save_with_bundles(&expanded, &Default::default())
             .unwrap();
         for save in [plan.lockfile_save, plan.noop_lockfile_save] {
