@@ -82,6 +82,35 @@ impl<'t> UnpackedTree<'t> {
 
     fn require_dependencies(&mut self, bundler: &'t str) {
         let mut queue = vec![bundler];
+        let mut reachable: BTreeSet<&'t str> = BTreeSet::from([bundler]);
+        let mut walk = vec![bundler];
+        let folder = format!("{bundler}/node_modules/");
+        while let Some(from) = walk.pop() {
+            for &(to, _) in self.edges_out.get(from).into_iter().flatten() {
+                if to.starts_with(folder.as_str()) && reachable.insert(to) {
+                    walk.push(to);
+                }
+            }
+        }
+        for (loc, entry) in packages_inside(self.packages, bundler) {
+            if !entry.link || self.replaced.contains(loc) {
+                continue;
+            }
+            let Some(target) = resolve_link_target(self.packages, entry) else {
+                continue;
+            };
+            if self.is_optional(target) || !reachable.contains(parent_resolve_dir(loc)) {
+                continue;
+            }
+            let mut parent = parent_resolve_dir(loc);
+            while parent != bundler && !parent.is_empty() {
+                if self.is_optional(parent) {
+                    self.required.insert(parent);
+                    queue.push(parent);
+                }
+                parent = parent_resolve_dir(parent);
+            }
+        }
         while let Some(from) = queue.pop() {
             if self.is_optional(from) {
                 continue;

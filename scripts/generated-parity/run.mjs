@@ -16,7 +16,7 @@ import { appliesTo, hasCpusFor, hasStopped, KNOWN_CASES } from './known-cases.mj
 import { Registry } from './registry.mjs';
 import { FIXED_SEEDS, RESOLVER_SEED, resolverCase } from './resolver-cases.mjs';
 import { parseShrinkKinds, shrink, SHRINK_KINDS, signatureOf } from './shrink.mjs';
-import { failures, nameOf, renderSummary } from './summary.mjs';
+import { failures, nameOf, prioritizeDifferences, renderSummary } from './summary.mjs';
 import { exitCodeFor, summarizeTriage, triageCase, verifyShrunkRegression } from './triage.mjs';
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -263,8 +263,12 @@ async function main() {
       }
     };
     const recordFailure = async (runner, baselineRunner, entry, testCase, result, npm, paths = []) => {
+      const originalStep = paths[0]?.step ?? result.steps.length;
+      const originalPath = result.steps[originalStep - 1]?.path ?? { status: 'missing', reason: result.reason };
+      const originalSignature = paths.length ? paths.map(({ text }) => text) : signatureOf(result);
       let small = testCase;
       let finalResult = result;
+      let shrunkAccepted = false;
       if (!values['no-shrink'] && !isLifecycleCase(testCase) && !paths.length) {
         const requiredSignatures = values.shrinkKinds.length === 0 ? (entry.triage?.newSignatures ?? []) : [];
         const until = Math.min(deadline, Date.now() + SHRINK_MINUTES * 60_000);
@@ -286,19 +290,35 @@ async function main() {
             requiredSignatures,
             control: values.control,
           });
-          if (valid) [small, finalResult] = [shrunk.testCase, again];
+          if (valid) {
+            [small, finalResult] = [shrunk.testCase, again];
+            shrunkAccepted = true;
+          }
         }
       }
       const step = paths[0]?.step ?? finalResult.steps.length;
       const differences = [...paths, ...(finalResult.steps.at(-1)?.differences ?? [])];
+      const signature = paths.length ? paths.map(({ text }) => text) : signatureOf(finalResult);
+      const takenPath = finalResult.steps[step - 1]?.path ?? { status: 'missing', reason: result.reason };
+      const originalChanged =
+        shrunkAccepted &&
+        (step !== originalStep ||
+          takenPath.status !== originalPath.status ||
+          takenPath.reason !== originalPath.reason ||
+          JSON.stringify(signature) !== JSON.stringify(originalSignature));
       entry.status = 'different';
       entry.failure = {
-        signature: paths.length ? paths.map(({ text }) => text) : signatureOf(finalResult),
+        signature,
         size: JSON.stringify(small).length,
         description: describeCase(small),
-        path: finalResult.steps[step - 1]?.path ?? { status: 'missing', reason: result.reason },
+        path: takenPath,
         step,
-        differences: differences.slice(0, 12).map((d) => ({ ...d, text: d.text.slice(0, 400) })),
+        ...(originalChanged
+          ? { original: { step: originalStep, path: originalPath, signature: originalSignature } }
+          : {}),
+        differences: prioritizeDifferences(differences)
+          .slice(0, 12)
+          .map((d) => ({ ...d, text: d.text.slice(0, 400) })),
         differenceCount: differences.length,
       };
       const [text] = failures([entry]);

@@ -583,3 +583,105 @@ async function makeProjectTree(dir) {
 
     run_with_npm_dir(SCRIPT);
 }
+
+#[test]
+fn post_resolve_detach_keep_installed_and_linked_workspace_skip_regressions() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {
+  loadRootOnlyActualTree,
+  postResolveDetachAbsent,
+  postResolveKeepInstalledBundles,
+} = require(process.argv[1]);
+const arboristLib = path.join(
+  path.dirname(require.resolve('@npmcli/arborist/package.json', { paths: [process.argv[2]] })),
+  'lib',
+);
+const Node = require(path.join(arboristLib, 'node.js'));
+
+(async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-regressions-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'root', version: '1.0.0', workspaces: ['packages/*'] }),
+    );
+    fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'node_modules', '.package-lock.json'),
+      JSON.stringify({ name: 'root', lockfileVersion: 3, packages: {} }),
+    );
+    const cache = { loaded: false, Node: null, realpath: null, readPkg: null };
+    const wsArb = { path: dir, installLinks: false, legacyPeerDeps: false, actualTree: null };
+    assert.equal(
+      await loadRootOnlyActualTree(wsArb, { fs, path, arboristLib, cache }),
+      null,
+      'projects with workspaces must not skip loadActual',
+    );
+
+    const root = new Node({ path: dir, pkg: { name: 'root', version: '1.0.0' } });
+    const clearedAfterBundle = new Node({
+      parent: root,
+      name: 'cleared',
+      pkg: { name: 'cleared', version: '1.0.0' },
+    });
+    clearedAfterBundle.dev = false;
+    const kept = new Node({ parent: root, name: 'kept', pkg: { name: 'kept', version: '1.0.0' } });
+    kept.dev = false;
+    postResolveDetachAbsent(root, {
+      skipped: new Set(),
+      omitted: new Set([clearedAfterBundle]),
+      options: { omit: ['dev'] },
+      reifySource: '',
+    });
+    assert.equal(clearedAfterBundle.parent, null);
+    assert.equal(kept.parent, root);
+
+    const bundlerRoot = new Node({ path: dir, pkg: { name: 'root', version: '1.0.0' } });
+    const bundler = new Node({
+      parent: bundlerRoot,
+      name: 'bundler',
+      pkg: { name: 'bundler', version: '1.0.0', bundleDependencies: ['extra'] },
+    });
+    const extra = new Node({
+      parent: bundler,
+      name: 'extra',
+      inBundle: true,
+      pkg: { name: 'extra', version: '1.0.0' },
+    });
+    extra.extraneous = true;
+    extra.dev = true;
+    extra.optional = true;
+    extra.devOptional = true;
+    extra.peer = true;
+    const changed = postResolveKeepInstalledBundles(
+      { loaded: [bundler], unloaded: [] },
+      {
+        tree: bundlerRoot,
+        installed: {
+          'node_modules/bundler': { version: '1.0.0', bundleDependencies: ['extra'] },
+          'node_modules/bundler/node_modules/extra': {
+            version: '1.0.0',
+            inBundle: true,
+            extraneous: true,
+          },
+        },
+      },
+    );
+    assert.equal(changed, false);
+    assert.deepEqual(
+      [extra.extraneous, extra.dev, extra.optional, extra.devOptional, extra.peer],
+      [true, true, true, true, true],
+      'extraneous bundled node retains loadActual all-true flags',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+})().catch((err) => { console.error(err); process.exitCode = 1; });
+"#;
+
+    run_with_npm_dir(SCRIPT);
+}

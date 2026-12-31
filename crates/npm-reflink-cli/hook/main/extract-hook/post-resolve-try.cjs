@@ -327,6 +327,7 @@ async function tryPostResolve(x, r, arb, options) {
     result,
     installed,
   });
+  const omittedBeforeBundles = omittedPackages(tree, arb.options);
   const skippedBundlers = isPlainJsonObject(result.skippedBundlers) ? result.skippedBundlers : {};
   const bundlesApplied = await postResolveApplyBundles({
     fs,
@@ -372,6 +373,7 @@ async function tryPostResolve(x, r, arb, options) {
     skipped: npmMarksSkipped(tree)
       ? packagesMarkedSkipped(tree)
       : packagesAt(tree, result.skipped || []),
+    omitted: omittedBeforeBundles,
     options: arb.options,
     reifySource: readReifySource(),
   });

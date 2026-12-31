@@ -125,6 +125,13 @@ impl Plan {
         } else {
             Default::default()
         };
+        if self.install_strategy != InstallStrategy::Linked && !self.omit.is_empty() {
+            for (loc, flags) in &bundled {
+                if should_omit_flags(*flags, &self.omit) {
+                    self.unlisted.insert(loc.clone());
+                }
+            }
+        }
         let mut flags = std::mem::take(&mut self.recomputed.changed_by_loading);
         flags.extend(bundled);
         self.recomputed.installed_bundles = flags.clone();
@@ -167,8 +174,12 @@ impl Plan {
             self.write_lockfile_saves(lockfile_raw, &manifests.root_format);
             self.save_kept_bundle_edits(lockfile_raw, &manifests.root_format, &removed, &unmarked)?;
         }
-        self.recomputed.is_in_hidden_lockfile =
-            updated_in_place.is_none() && self.recomputed.only_repeats(&self.nodes, &recorded);
+        self.recomputed.is_in_hidden_lockfile = updated_in_place.is_none()
+            && !self
+                .unlisted
+                .iter()
+                .any(|loc| recorded.contains_key(loc.as_str()))
+            && self.recomputed.only_repeats(&self.nodes, &recorded);
         Ok(())
     }
 

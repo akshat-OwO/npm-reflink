@@ -17,8 +17,8 @@ import { describeCase } from './project.mjs';
 import { Registry, routesOf, tarball } from './registry.mjs';
 import { updateIssue } from './report.mjs';
 import { resolverCase } from './resolver-cases.mjs';
-import { failsLike, shrink, signatureOf } from './shrink.mjs';
-import { renderSummary } from './summary.mjs';
+import { classOf, failsLike, shrink, signatureOf } from './shrink.mjs';
+import { failures, prioritizeDifferences, renderSummary } from './summary.mjs';
 
 const HASH = 'a'.repeat(64);
 
@@ -578,6 +578,42 @@ test('skips the copy that npm drops from a workspace, and no other', () => {
   assert.equal(unexplained(summary('added 2 packages'), summary('removed 97 packages')), 2, 'removed');
   assert.equal(unexplained(summary('added 2 packages'), summary('added 1 package')), 2, 'fewer');
   assert.equal(unexplained(summary('added 2 packages'), summary('added 9 packages')), 2, 'more than the copy');
+  assert.equal(
+    known(
+      { packages, stdout: summary('removed 1 package, and audited 5 packages') },
+      { packages, stdout: summary('up to date'), tree: copy + bins },
+      { ...run, status: 'noop' },
+    )[1],
+    0,
+    'noop keeps workspace copy that npm removes',
+  );
+  assert.equal(
+    known(
+      { packages, stdout: summary('removed 1 package, and audited 5 packages') },
+      { packages, stdout: summary('up to date, audited 5 packages'), tree: copy + bins },
+      { ...run, status: 'noop', reason: 'out of sync' },
+    )[1],
+    0,
+    'post-resolve noop keeps audited count when npm removes workspace copy',
+  );
+  assert.equal(
+    known(
+      { packages, stdout: summary('removed 2 packages, and audited 5 packages') },
+      { packages, stdout: summary('up to date'), tree: copy + bins },
+      { ...run, status: 'noop' },
+    )[1],
+    2,
+    'more removed than the workspace copy',
+  );
+  assert.equal(
+    known(
+      { packages, stdout: summary('removed 1 package, and audited 5 packages') },
+      { packages, stdout: summary('up to date'), tree: copy + bins },
+      { ...run, status: 'done' },
+    )[1],
+    2,
+    'removedLess applies only to noop',
+  );
 });
 
 test('skips what older npm writes about packages it skipped', () => {
@@ -605,6 +641,41 @@ test('skips what older npm writes about packages it skipped', () => {
   assert.deepEqual(known({ ...nested, ...warns('1.0.0') }, listed('b')).slice(0, 2), [['ideallyInert packages'], 0]);
   assert.equal(known({ ...nested, ...warns('2.0.0') }, listed('b'))[1], 1, 'npm installed that version');
   assert.equal(known(nested, listed())[1], 1, 'b is not below a skipped package');
+
+  const hoisted = (installedHoisted, countDelta = 2, rootNeedsHoisted = false) => {
+    const entries = {
+      'node_modules/a': { version: '1.0.0', ideallyInert: true, dependencies: { h: '1.0.0' } },
+      'node_modules/h': { version: '1.0.0', funding: 'https://example.com/h' },
+      'node_modules/kept': { version: '1.0.0' },
+    };
+    const packages = {
+      '': {
+        dependencies: { kept: '1.0.0', ...(rootNeedsHoisted ? { h: '1.0.0' } : {}) },
+        optionalDependencies: { a: '1.0.0' },
+      },
+      'node_modules/a': { version: '1.0.0', optional: true, dependencies: { h: '1.0.0' } },
+      'node_modules/h': { version: '1.0.0', funding: 'https://example.com/h' },
+      'node_modules/kept': { version: '1.0.0' },
+    };
+    const tree = `f node_modules/kept/package.json 0644 1 ${HASH} links=1\n` +
+      (installedHoisted ? `f node_modules/h/package.json 0644 1 ${HASH} links=1\n` : '');
+    const plainHidden = JSON.stringify({ packages: entries });
+    const reflinkHidden = JSON.stringify({
+      packages: installedHoisted
+        ? { 'node_modules/h': entries['node_modules/h'], 'node_modules/kept': entries['node_modules/kept'] }
+        : { 'node_modules/kept': entries['node_modules/kept'] },
+    });
+    const plainOut = `${prints(`added ${1 + countDelta} packages`).stdout}\n1 package is looking for funding\n  run \`npm fund\` for details\n`;
+    const reflinkOut = prints('added 1 package').stdout;
+    return known(
+      { packages, hidden: plainHidden, tree, stdout: plainOut },
+      { packages, hidden: reflinkHidden, tree, stdout: reflinkOut },
+    );
+  };
+  assert.deepEqual(hoisted(false, 2).slice(0, 2), [['ideallyInert packages'], 0], 'hoisted dep only needed by inert');
+  assert.deepEqual(hoisted(true, 1, false).slice(0, 2), [['ideallyInert packages'], 0], 'installed dep reached only through inert funding');
+  assert.ok(hoisted(true, 1, true)[1] > 0, 'shared funding required by root must not be suppressed');
+  assert.ok(hoisted(true, 2)[1] > 0, 'installed hoisted dep is not counted as inert added');
 
   const failed = (stderr) => ({ exit: 1, stderr: `${stderr}npm error code ENOENT\n` });
   const linked = { npmMajor: 10, status: 'fallback', testCase: { npmrc: { 'install-strategy': 'linked' } } };
@@ -801,4 +872,93 @@ test('repeat seeds change workspace bins or regenerate the lock with the same om
     assert.deepEqual(steps[1].run, ['install', omit]);
     assert.deepEqual(steps[2], { edits: [], run: steps[1].run });
   }
+});
+
+test('failures prioritize exit and error lines ahead of tree diffs and show original shrink metadata', () => {
+  const treeDiffs = Array.from({ length: 14 }, (_, i) => ({
+    kind: 'node_modules',
+    text: `- f node_modules/pkg-${i}/index.js 0644 1 ${HASH} links=1`,
+    intermittent: false,
+  }));
+  const mixed = [
+    ...treeDiffs,
+    { kind: 'hidden-lockfile', text: 'node_modules/.package-lock.json: ["packages"]["node_modules/a"]: 1 -> 2', intermittent: false },
+    { kind: 'stderr', text: '- npm warn deprecated a@1.0.0: old', intermittent: false },
+    { kind: 'stderr', text: '+ npm error code ERESOLVE', intermittent: false },
+    { kind: 'exit', text: 'exit 0 -> 1', intermittent: false },
+  ];
+  const ordered = prioritizeDifferences(mixed);
+  assert.equal(ordered[0].kind, 'exit');
+  assert.equal(ordered[1].text, '+ npm error code ERESOLVE');
+  assert.equal(ordered[2].text, '- npm warn deprecated a@1.0.0: old');
+
+  const [report] = failures([
+    {
+      seed: 's-shrink',
+      npm: '11.6.1',
+      failure: {
+        signature: ['ci done: exit 0 -> 1'],
+        size: 10,
+        step: 1,
+        path: { status: 'done' },
+        original: {
+          step: 4,
+          path: { status: 'done-after-resolve', reason: 'out of sync' },
+          signature: ['install done-after-resolve: exit 0 -> 1', 'install done-after-resolve: node_modules - f'],
+        },
+        description: 'registry:\n  a@1.0.0 {}',
+        differences: mixed,
+        differenceCount: mixed.length,
+      },
+    },
+  ]);
+  assert.match(report, /original: step 4 \(done-after-resolve: out of sync\) \[install done-after-resolve: exit 0 -> 1; install done-after-resolve: node_modules - f\]/);
+  const diffLines = report.split('differences, plain npm -> npm-reflink:\n')[1].split('\n');
+  assert.equal(diffLines[0], '  [exit] exit 0 -> 1');
+  assert.equal(diffLines[1], '  [stderr] + npm error code ERESOLVE');
+  assert.equal(diffLines[2], '  [stderr] - npm warn deprecated a@1.0.0: old');
+  assert.match(diffLines.at(-1), /\.\.\. and 6 more/);
+});
+
+test('verbose npm usage boilerplate collapses into compact signatures without merging unrelated indented errors', () => {
+  const usageDiffs = [
+    { kind: 'stderr', text: '+ npm error code EUSAGE' },
+    { kind: 'stderr', text: '+ npm error Usage:' },
+    { kind: 'stderr', text: '+ npm error npm ci' },
+    { kind: 'stderr', text: '+ npm error Options:' },
+    { kind: 'stderr', text: '+ npm error [--install-strategy <hoisted|nested|shallow|linked>] [--legacy-bundling]' },
+    { kind: 'stderr', text: '+ npm error [--global-style] [--omit <dev|optional|peer> [--omit <dev|optional|peer> ...]]' },
+    { kind: 'stderr', text: '+ npm error [-w|--workspace <workspace-name> [-w|--workspace <workspace-name> ...]]' },
+    { kind: 'stderr', text: '+ npm error   --global-style' },
+    { kind: 'stderr', text: '+ npm error     Only install direct dependencies in the top level `node_modules`' },
+    { kind: 'stderr', text: '+ npm error aliases: clean-install, ic, install-clean, isntall-clean' },
+    { kind: 'stderr', text: '+ npm error Run "npm help ci" for more info' },
+    { kind: 'stderr', text: '+ npm error A complete log of this run can be found in: <cache>/_logs/<time>-debug-0.log' },
+  ];
+  assert.equal(classOf(usageDiffs[0]), 'stderr + npm error code EUSAGE');
+  assert.equal(classOf(usageDiffs[2]), 'stderr + npm usage');
+  assert.equal(classOf(usageDiffs[5]), 'stderr + npm usage');
+  assert.equal(classOf(usageDiffs[6]), 'stderr + npm usage');
+  const sig = signatureOf({
+    steps: [{ run: ['ci'], path: { status: 'fallback' }, differences: usageDiffs }],
+  });
+  assert.deepEqual(sig, [
+    'ci fallback: stderr + npm error code EUSAGE',
+    'ci fallback: stderr + npm log',
+    'ci fallback: stderr + npm usage',
+  ]);
+
+  const indentedErrors = [
+    { kind: 'stderr', text: '+ npm error code ERESOLVE' },
+    { kind: 'stderr', text: '+ npm error   Found: react@18.0.0' },
+    { kind: 'stderr', text: '+ npm error   Could not resolve dependency:' },
+  ];
+  const errSig = signatureOf({
+    steps: [{ run: ['install'], path: { status: 'fallback' }, differences: indentedErrors }],
+  });
+  assert.deepEqual(errSig, [
+    'install fallback: stderr + npm error   Could',
+    'install fallback: stderr + npm error   Found:',
+    'install fallback: stderr + npm error code ERESOLVE',
+  ]);
 });

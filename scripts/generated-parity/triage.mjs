@@ -8,7 +8,7 @@
 
 import { compareRuns, inconclusive } from '../nightly-parity/compare.mjs';
 import { hasStopped } from './known-cases.mjs';
-import { classOf, failsLike, signatureOf } from './shrink.mjs';
+import { classifyDifferences, failsLike, signatureOf } from './shrink.mjs';
 import { pathDifferences } from './paths.mjs';
 import { FAST_PATHS, nameOf } from './summary.mjs';
 
@@ -119,10 +119,11 @@ function headOnlySignatures(headResult, baselineResult, plainNoise) {
     return [];
   }
   const baselineSet = new Set((baselineResult.steps.at(-1)?.differences ?? []).map(diffIdentity));
-  const { run, path } = headResult.steps.at(-1);
+  const { run, path, differences } = headResult.steps.at(-1);
+  const classify = classifyDifferences(differences);
   const novel = diffEntriesOf(headResult)
     .filter(([key, diff]) => !noiseMatches(plainNoise, key, diff) && !baselineSet.has(diffIdentity(diff)))
-    .map(([, diff]) => `${run[0]} ${path.status}: ${classOf(diff)}`);
+    .map(([, diff]) => `${run[0]} ${path.status}: ${classify(diff)}`);
   return [...new Set(novel)].sort();
 }
 

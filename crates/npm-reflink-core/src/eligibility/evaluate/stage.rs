@@ -1,0 +1,164 @@
+use super::*;
+
+pub(super) struct BuiltPlanStage {
+    pub(super) nodes: Vec<PlannedNode>,
+    pub(super) prefetch: BTreeMap<String, PrefetchSpec>,
+    pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
+    pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    pub(super) omitted: BTreeSet<String>,
+    pub(super) link_target_bins: BTreeSet<String>,
+    pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
+    pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
+    pub(super) skipped_parent_dirs: BTreeSet<String>,
+    pub(super) skipped_bundlers: BTreeSet<String>,
+    pub(super) left_out_in_tree: BTreeMap<String, LeftOutPackage>,
+    pub(super) funding: FundingCount,
+    pub(super) funding_with_listed_skips: Option<FundingCount>,
+    pub(super) bins: BinEdits,
+    pub(super) has_bundlers: bool,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "re-runs entry planning after post-bundle omission flips"
+)]
+pub(super) fn build_plan_stage<'a>(
+    sink: &mut impl ReasonSink,
+    cmd: InstallCommand,
+    skip_inputs: &SkipInputs<'_, 'a>,
+    config: &NpmConfig,
+    host_checks: HostChecks<'_>,
+    root_lock: &'a LockfilePackage<'a>,
+    manifests: &ProjectManifests<'a>,
+    graph: &LockfileGraph<'a>,
+    inert: &BTreeSet<&'a str>,
+    unpack_skips: &mut UnpackSkips,
+    cwd: Option<&Path>,
+    lockfile_raw: Option<&str>,
+    all_packages: &'a Packages<'a>,
+    pruned_set: &BTreeSet<&'a str>,
+    orphaned_extraneous: &[String],
+    resolved_by_npm: bool,
+    engine_eval: &mut EngineEvaluator<'_>,
+    lookup: &mut dyn IntegrityLookup,
+) -> Result<BuiltPlanStage, IneligibleReason> {
+    let packages = skip_inputs.packages;
+    let workspace_paths = skip_inputs.workspace_paths;
+    let effective = skip_inputs.effective;
+    let bundles = index_bundles(sink, skip_inputs, root_lock, manifests, inert)?;
+    let has_bundlers = bundles.has_bundlers(packages);
+    let context = PlanContext {
+        cmd,
+        effective,
+        config,
+        host_checks,
+        packages,
+        workspace_paths,
+        graph,
+        optional_sets: skip_inputs.optional_sets,
+        bundles,
+        inert,
+        missing_from_bundles: &unpack_skips.missing_from_bundles,
+        shadowed: &unpack_skips.shadowed,
+        unread_bundlers: &unpack_skips.unread_bundlers,
+        omission: skip_inputs.omission,
+        manifests,
+        cwd,
+        lockfile_raw,
+    };
+    let mut builder = PlanBuilder {
+        nodes: Vec::with_capacity(packages.len()),
+        prefetch: BTreeMap::new(),
+        registry_manifests: BTreeMap::new(),
+        integrity_fetches: BTreeMap::new(),
+        omitted: BTreeSet::new(),
+        link_target_bins: BTreeSet::new(),
+        workspace_link_bins: BTreeMap::new(),
+        registry_urls: RegistryUrls::new(effective),
+        sink,
+        lookup,
+        bin_dir_step: std::cell::OnceCell::new(),
+        skips_omitted_checks: std::cell::OnceCell::new(),
+    };
+    let (opt_os, opt_cpu, opt_libc) = skip_inputs.host;
+    let links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
+    builder.plan_entries(&context, links, engine_eval)?;
+    let PlanBuilder {
+        nodes,
+        prefetch,
+        registry_manifests,
+        mut integrity_fetches,
+        omitted,
+        link_target_bins,
+        workspace_link_bins,
+        sink,
+        bin_dir_step,
+        ..
+    } = builder;
+    let (read_for_lockfile, nodes) = set_aside_skipped(nodes, &unpack_skips.unread_bundlers, inert);
+    unpack_skips.read_for_lockfile = read_for_lockfile;
+    let unpacks_first = std::cell::OnceCell::new();
+    let unpacks_before_omitting =
+        || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
+    let mut skipped_parent_dirs = skipped_parent_dirs(
+        skip_inputs,
+        &unpacks_before_omitting,
+        inert,
+        &omitted,
+        &nodes,
+    );
+    skipped_parent_dirs.extend(unpack_skips.missing_from_bundles.iter().cloned());
+    let skipped_bundlers = skipped_bundlers(skip_inputs, inert);
+    let left_out_in_tree = if cmd == InstallCommand::Install {
+        left_out_in_tree(skip_inputs, &unpacks_before_omitting, inert, &omitted)
+    } else {
+        BTreeMap::new()
+    };
+    let (funding, funding_with_listed_skips) = FundingTree::evaluate(
+        packages,
+        workspace_paths,
+        manifests,
+        &graph.raw_edges,
+        effective,
+        resolved_by_npm,
+        inert,
+        &omitted,
+        skip_inputs.omission,
+        config,
+    );
+    if !integrity_fetches.is_empty()
+        && nodes
+            .iter()
+            .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
+    {
+        for fetch in std::mem::take(&mut integrity_fetches).into_values() {
+            sink.report(fetch.reason)?;
+        }
+    }
+    let nodes = by_depth(nodes);
+    let bins = classify_bins(
+        sink,
+        &context,
+        &nodes,
+        all_packages,
+        pruned_set,
+        orphaned_extraneous,
+    )?;
+    Ok(BuiltPlanStage {
+        nodes,
+        prefetch,
+        registry_manifests,
+        integrity_fetches,
+        omitted,
+        link_target_bins,
+        workspace_link_bins,
+        bin_dir_step,
+        skipped_parent_dirs,
+        skipped_bundlers,
+        left_out_in_tree,
+        funding,
+        funding_with_listed_skips,
+        bins,
+        has_bundlers,
+    })
+}

@@ -245,6 +245,9 @@ pub(crate) fn publish_in_place(
     for dir in &full.skipped_parent_dirs {
         created.ensure(&cwd.join(dir), umask)?;
     }
+    for dir in &delta.skip_bin_dirs {
+        created.ensure(&cwd.join(dir), umask)?;
+    }
     timings.swap = t_swap.elapsed();
 
     let t_bins = Instant::now();
@@ -288,7 +291,8 @@ pub(crate) fn publish_in_place(
     let _ = touch_file_now(&hidden_path);
     timings.swap += t_commit.elapsed();
     drop(_lock);
-    let changed = delta.changed.len() + delta.changed_then_removed.len();
+    let changed =
+        delta.changed.len() + delta.changed_listed_skips.len() + delta.changed_then_removed.len();
     let removed = delta.counted_removed().count();
     progress::done(progress::StepKind::Link, || {
         format!(
@@ -317,6 +321,7 @@ pub(crate) fn publish_in_place(
         .iter()
         .filter(|loc| !full.unlisted.contains(*loc))
         .count()
+        + delta.added_listed_skips.len()
         + plan.unpack_skips.registry_copies.len();
     let mut result =
         FastPathResult::done(&full, added, elapsed, Vec::new(), Vec::new(), Vec::new());
@@ -328,11 +333,17 @@ pub(crate) fn publish_in_place(
             added: delta
                 .added
                 .iter()
+                .chain(&delta.added_listed_skips)
                 .chain(plan.unpack_skips.registry_copies.keys())
                 .cloned()
                 .collect(),
             uncounted: BTreeSet::new(),
-            changed: delta.changed.iter().cloned().collect(),
+            changed: delta
+                .changed
+                .iter()
+                .chain(&delta.changed_listed_skips)
+                .cloned()
+                .collect(),
             changed_then_removed: delta.changed_then_removed.iter().cloned().collect(),
             removed: delta.counted_removed().cloned().collect(),
             gyp: full.recomputed.gyp.iter().cloned().collect(),

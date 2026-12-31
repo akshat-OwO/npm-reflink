@@ -150,7 +150,7 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
     for (const location of missing) {
       const entry = installed[location];
       const path = `${tree.path}/${location}`;
-      const node = new bundler.constructor({
+      new bundler.constructor({
         path,
         realpath: path,
         root: tree,
@@ -160,7 +160,6 @@ function postResolveKeepInstalledBundles(bundlers, { tree, installed }) {
         legacyPeerDeps: bundler.legacyPeerDeps,
         installLinks: bundler.installLinks,
       });
-      postResolveSetFlags(node, entry);
       kept = true;
     }
   }

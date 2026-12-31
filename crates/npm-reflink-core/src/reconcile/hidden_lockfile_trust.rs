@@ -100,7 +100,14 @@ pub(super) fn tree_trust(
             return TreeTrust::Broken;
         }
     }
-    if !keys.iter().all(|loc| walk.seen.contains(*loc)) {
+    if !old.iter().all(|(loc, entry)| {
+        let on_disk = walk.seen.contains(loc.as_ref());
+        if entry.ideally_inert {
+            !on_disk
+        } else {
+            on_disk
+        }
+    }) {
         return TreeTrust::Broken;
     }
     if walk.newer_linked_folder {

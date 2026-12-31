@@ -131,8 +131,8 @@ function omittedPackages(tree, options) {
   return [...tree.inventory.values()].filter((node) => isOmittedPackage(node, options));
 }
 
-function postResolveDetachAbsent(tree, { skipped, options, reifySource }) {
-  const absent = omittedPackages(tree, options);
+function postResolveDetachAbsent(tree, { skipped, omitted = [], options, reifySource }) {
+  const absent = [...omitted, ...omittedPackages(tree, options)];
   if (reifyDetachesInert(reifySource) || reifyTrashesSkippedOptional(reifySource)) {
     absent.push(...skipped);
   }

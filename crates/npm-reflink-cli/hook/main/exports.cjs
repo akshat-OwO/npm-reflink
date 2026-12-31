@@ -73,6 +73,8 @@ for (const name of [
   'handOffQuickAudit',
   'hiddenLockfileLoadsCleanly',
   'readHiddenLockfile',
+  'loadRootOnlyActualTree',
+  'postResolveDetachAbsent',
   'downloadIntoStore',
   'findNpmModulesFaster',
   'loadRareModulesWhenUsed',

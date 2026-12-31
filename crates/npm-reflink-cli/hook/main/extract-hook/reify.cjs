@@ -88,6 +88,40 @@ function patchArboristReify(x) {
     proto.loadActual = wrappedLoadActual;
   }
 
+  const reifyNodeSym = Symbol.for('reifyNode');
+  const originalReifyNode = proto && proto[reifyNodeSym];
+  if (typeof originalReifyNode === 'function' && !originalReifyNode.npmReflinkReifyNodeHook) {
+    const wrappedReifyNode = function npmReflinkReifyNode(node) {
+      const res = originalReifyNode.call(this, node);
+      if (
+        this.options?.installStrategy === 'linked' &&
+        Number.parseInt(x.npmVersion, 10) >= 11 &&
+        node &&
+        node.isStoreLink &&
+        typeof node.path === 'string' &&
+        res &&
+        typeof res.then === 'function'
+      ) {
+        if (!x.pendingStoreLinks) {
+          x.pendingStoreLinks = new Map();
+        }
+        const tracked = Promise.resolve(res).then(
+          () => {},
+          () => {},
+        );
+        x.pendingStoreLinks.set(node.path, tracked);
+        tracked.finally(() => {
+          if (x.pendingStoreLinks && x.pendingStoreLinks.get(node.path) === tracked) {
+            x.pendingStoreLinks.delete(node.path);
+          }
+        });
+      }
+      return res;
+    };
+    wrappedReifyNode.npmReflinkReifyNodeHook = true;
+    proto[reifyNodeSym] = wrappedReifyNode;
+  }
+
   r.reifySource = undefined;
   const readReifySource = () => {
     if (r.reifySource === undefined) {

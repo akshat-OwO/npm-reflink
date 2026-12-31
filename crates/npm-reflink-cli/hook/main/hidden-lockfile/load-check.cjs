@@ -431,6 +431,10 @@ async function loadRootOnlyActualTree(arb, { fs, path, arboristLib, cache }) {
   if (pkg.failed) {
     params.error = pkg.error;
   } else {
+    if (pkg.content && pkg.content.workspaces) {
+      debugLog('linked loadActual skip fell back: project has workspaces');
+      return null;
+    }
     params.pkg = pkg.content;
   }
   const root = new cache.Node(params);

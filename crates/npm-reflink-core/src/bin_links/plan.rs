@@ -33,7 +33,10 @@ fn plan_bins_of(
             PlannedNodeKind::Package { .. }
             | PlannedNodeKind::Git { .. }
             | PlannedNodeKind::Bundled { .. } => {
-                if !links_only && plan.rebuilds(node) {
+                if !links_only
+                    && plan.rebuilds(node)
+                    && !plan.skipped_link_targets.contains(&node.path)
+                {
                     dep_nodes.push(node);
                 }
             }

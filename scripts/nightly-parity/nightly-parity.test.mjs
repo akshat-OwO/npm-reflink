@@ -117,19 +117,24 @@ test('names bin links and the Hidden Lockfile, also in a subfolder', () => {
 test('compares adjacent npm extraction warnings by text and count on stderr', () => {
   const deprecated = 'npm warn deprecated old@1.0.0: unsupported';
   const fallback = 'npm warn gitignore-fallback No .npmignore file found, using .gitignore for file exclusion. Consider creating a .npmignore file to explicitly control published files.';
+  const tarWarn = 'npm warn tar TAR_ENTRY_ERROR TAR_SYMLINK_ERROR: Cannot extract through symbolic link';
   const warnings = (...lines) => run({ stderr: lines.join('\n') });
-  const mixed = warnings(fallback, deprecated, fallback);
-  assert.deepEqual(kinds(mixed, warnings(deprecated, fallback, fallback)), []);
-  assert.deepEqual(kinds(mixed, warnings(deprecated, fallback)), [`stderr: - ${fallback}`]);
+  const mixed = warnings(fallback, deprecated, tarWarn, fallback);
+  assert.deepEqual(kinds(mixed, warnings(tarWarn, deprecated, fallback, fallback)), []);
+  assert.deepEqual(kinds(mixed, warnings(deprecated, tarWarn, fallback)), [`stderr: - ${fallback}`]);
+  assert.deepEqual(kinds(warnings(tarWarn, deprecated), warnings(deprecated)), [`stderr: - ${tarWarn}`]);
   assert.deepEqual(kinds(warnings(fallback), warnings(fallback + '!')), [
     `stderr: - ${fallback}`, `stderr: + ${fallback}!`,
   ]);
   for (const boundary of ['npm warn ERESOLVE conflict', 'npm error failed', 'script output']) {
     const moved = kinds(warnings(fallback, boundary, deprecated), warnings(deprecated, boundary, fallback));
     assert.match(moved.join(), /^stderr: same lines, other order/, boundary);
+    const movedTar = kinds(warnings(tarWarn, boundary, deprecated), warnings(deprecated, boundary, tarWarn));
+    assert.match(movedTar.join(), /^stderr: same lines, other order/, boundary);
   }
   const stdout = (...lines) => run({ stdout: lines.join('\n') });
   assert.match(kinds(stdout(fallback, deprecated), stdout(deprecated, fallback)).join(), /^stdout: same lines, other order/);
+  assert.match(kinds(stdout(tarWarn, deprecated), stdout(deprecated, tarWarn)).join(), /^stdout: same lines, other order/);
 });
 
 test('ignores the order of neighbouring deprecations and engine warning blocks', () => {

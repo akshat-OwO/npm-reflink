@@ -22,6 +22,7 @@ pub(super) struct Assembly<'a> {
     pub(super) unpack_skips: UnpackSkips,
     pub(super) deprecations: BTreeMap<String, Deprecation>,
     pub(super) funding: FundingCount,
+    pub(super) funding_with_listed_skips: Option<FundingCount>,
     pub(super) supports_dev_engines: bool,
     pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
     pub(super) nodes: Vec<PlannedNode>,
@@ -65,6 +66,7 @@ pub(super) fn assemble(
         mut unpack_skips,
         deprecations,
         funding,
+        funding_with_listed_skips,
         supports_dev_engines,
         bin_dir_step,
         nodes,
@@ -262,6 +264,10 @@ pub(super) fn assemble(
             .chain(taken_out_with_skipped(packages, &inert, config))
             .map(str::to_owned)
             .collect(),
+        skipped_link_targets: skipped_link_targets(packages, &inert)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         skipped_parent_dirs,
         missing_from_bundles: std::mem::take(&mut unpack_skips.missing_from_bundles),
         skipped_bundlers,
@@ -280,6 +286,7 @@ pub(super) fn assemble(
         unpack_skips,
         deprecations,
         funding,
+        funding_with_listed_skips,
         engine_warnings,
         config_warnings: effective.config_warnings,
         lockfile_save: saves.fresh,

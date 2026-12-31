@@ -235,3 +235,44 @@ fn npm_checks_the_engines_of_an_omitted_folder_outside_node_modules() {
         );
     }
 }
+
+#[test]
+fn npm_11_6_1_keeps_skipped_parent_dirs_inside_omitted_owners() {
+    let dir = TempDir::new().unwrap();
+    let root = json!({
+        "name": "root",
+        "version": "1.0.0",
+        "peerDependencies": {"owner": "1.0.0"},
+    });
+    write_json(&dir.path().join("package.json"), &root);
+    write_json(
+        &dir.path().join("package-lock.json"),
+        &json!({
+            "lockfileVersion": 3,
+            "name": "root",
+            "version": "1.0.0",
+            "requires": true,
+            "packages": {
+                "": root,
+                "node_modules/owner": reg_entry_extra("owner", "1.0.0", json!({
+                    "peer": true,
+                    "optionalDependencies": {"@scope/skip": "1.0.0"},
+                })),
+                "node_modules/owner/node_modules/@scope/skip": reg_entry_extra("@scope/skip", "1.0.0", json!({
+                    "optional": true,
+                    "os": ["win32"],
+                })),
+            },
+        }),
+    );
+    let Eligibility::Eligible(plan) = eval_with_npm(dir.path(), "11.6.1", &["ci", "--omit=peer"])
+    else {
+        panic!("expected eligible on npm 11.6.1");
+    };
+    assert!(
+        plan.skipped_parent_dirs
+            .contains("node_modules/owner/node_modules/@scope"),
+        "expected skipped child parent dir inside omitted owner: {:?}",
+        plan.skipped_parent_dirs
+    );
+}

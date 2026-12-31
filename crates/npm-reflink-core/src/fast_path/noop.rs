@@ -290,6 +290,11 @@ pub(crate) fn publish_noop(
     let umask = materializer.umask();
     res.added = tree.counted_as_added;
     res.changed = tree.counted_as_changed;
+    if tree.skip_entries != crate::hidden_lockfile::SkipEntries::NotListed
+        && let Some(funding) = &plan.funding_with_listed_skips
+    {
+        res.funding = funding.clone();
+    }
     let missing_dirs = missing_dirs(cwd, plan, &tree);
     let save = hidden_lockfile_save(
         cwd,

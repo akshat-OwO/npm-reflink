@@ -775,3 +775,30 @@ test('a resolver project whose installs never reach the resolver fails the run',
   assert.deepEqual(skippedAt('11.11.0', withoutResolver), [2, 3]);
   assert.deepEqual(skippedAt('11.10.9', withoutResolver), []);
 });
+
+test('differential shrinking keeps full-step usage context when classifying head-only signatures', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'generated-parity-usage-triage-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const headDir = path.join(root, 'head');
+  const baseDir = path.join(root, 'base');
+  fs.mkdirSync(headDir);
+  fs.mkdirSync(baseDir);
+
+  const testCase = minimalCase();
+  const fallbackHook = '[npm-reflink] fast-path status=fallback reason="planted"\n';
+  const baselineStderr = `${fallbackHook}npm error Options:\n`;
+  const headStderr = `${fallbackHook}npm error Options:\nnpm error   --global-style\n`;
+  const headRunner = runnerFor(headDir, async ({ hook, dir }) => {
+    if (dir === 'lock') return makeRun();
+    return makeRun({ stderr: hook ? headStderr : '' });
+  });
+  const baselineRunner = runnerFor(baseDir, async ({ hook, dir }) => {
+    if (dir === 'lock') return makeRun();
+    return makeRun({ stderr: hook ? baselineStderr : '' });
+  });
+  const headResult = await headRunner.run(testCase);
+  const verdict = await triageCase({ testCase, headResult, headRunner, baselineRunner });
+  assert.equal(verdict.verdict, 'new-regression');
+  assert.deepEqual(verdict.newSignatures, ['ci fallback: stderr + npm usage']);
+  assert.equal(failsLike(headResult, headResult, { requiredSignatures: verdict.newSignatures }), true);
+});
