@@ -10,7 +10,7 @@ function postResolveInstallsGit(tree, context) {
   return wanted.some((node) => !skipped.has(node));
 }
 
-function postResolveGitSession(x, arb) {
+function postResolveGitSession(x, arb, tree) {
   const { npmConfig, pacote, getFetcher, tarballFallsBack, ensureClonesTracked, npmVersion } = x;
   const ctx = {
     captured: npmConfig,
@@ -33,7 +33,7 @@ function postResolveGitSession(x, arb) {
     return outcome;
   };
   const keysFor = (nodes) => {
-    const answer = gitSessionKeys(ctx, npmVersion, nodes, Date.now());
+    const answer = gitSessionKeys(ctx, npmVersion, nodes, Date.now(), () => treeOrder(tree));
     if (answer.fallback) {
       return answer;
     }

@@ -11,16 +11,62 @@ function gitMemoKey({ npmVersion, env, resolved, ignoreScripts, config }) {
   };
 }
 
-function inNpmUnpackOrder(a, b) {
-  const [from, to] = [a, b].map((node) => node.location.split(/(?:^|\/)node_modules\//));
-  const at = from.findIndex((name, i) => name !== to[i]);
-  if (at === -1 || at >= to.length) {
-    return from.length - to.length;
+function withFoldersAbove(location) {
+  const [folder, ...names] = location.split(/(?:^|\/)node_modules\//);
+  const steps = [folder];
+  for (const name of names) {
+    const above = steps.at(-1);
+    steps.push(`${above}${above && '/'}node_modules/${name}`);
   }
-  return to[at].localeCompare(from[at], 'en');
+  return steps;
 }
 
-function gitSessionKeys(ctx, npmVersion, nodes, startedAt) {
+const isInRootModules = ([folder, ...packages]) => folder === '' && packages.length === 1;
+
+function inNpmUnpackOrder(nodes, siblingOrder) {
+  if (nodes.length < 2) {
+    return nodes;
+  }
+  const places = new Map(siblingOrder().map((location, i) => [location, i]));
+  const placeOf = (location) => places.get(location) ?? -1;
+  return nodes
+    .map((node) => ({ node, steps: withFoldersAbove(node.location) }))
+    .sort(({ steps: a }, { steps: b }) => {
+      if (isInRootModules(a) !== isInRootModules(b)) {
+        return isInRootModules(a) ? -1 : 1;
+      }
+      const at = a.findIndex((step, i) => step !== b[i]);
+      return at === -1 || at >= b.length
+        ? a.length - b.length
+        : placeOf(b[at]) - placeOf(a[at]);
+    })
+    .map(({ node }) => node);
+}
+
+function lockfileOrder(fs, path, root, npmVersion) {
+  const readsShrinkwrap = Number.parseInt(npmVersion, 10) < 12;
+  const files = [...(readsShrinkwrap ? ['npm-shrinkwrap.json'] : []), 'package-lock.json'];
+  const file = files.map((name) => path.join(root, name)).find((name) => fs.existsSync(name));
+  try {
+    return Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).packages);
+  } catch (err) {
+    debugLog(`git keys: no lockfile order (${err && err.message})`);
+    return [];
+  }
+}
+
+function treeOrder(node) {
+  const children = [...node.children.values()];
+  return [
+    ...children.flatMap((child) => [postResolveLocation(child), ...treeOrder(child)]),
+    ...[...node.fsChildren].flatMap((folder) => [
+      postResolveLocation(folder),
+      ...treeOrder(folder),
+    ]),
+  ];
+}
+
+function gitSessionKeys(ctx, npmVersion, nodes, startedAt, siblingOrder = () => []) {
   const keys = { nodes: {} };
   const fetchers = new Map();
   const unchecked = [];
@@ -56,9 +102,9 @@ function gitSessionKeys(ctx, npmVersion, nodes, startedAt) {
       unchecked.push({ location: node.location, spec: fetcher.spec.fetchSpec });
     }
   }
-  const warnings = unchecked
-    .sort(inNpmUnpackOrder)
-    .map(({ spec }) => `skipping integrity check for git dependency ${spec}`);
+  const warnings = inNpmUnpackOrder(unchecked, siblingOrder).map(
+    ({ spec }) => `skipping integrity check for git dependency ${spec}`,
+  );
   debugLog(`git keys: ${nodes.length} in ${Date.now() - startedAt}ms`);
   return { keys, fetchers, warnings };
 }
