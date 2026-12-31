@@ -90,6 +90,7 @@ const download = async (finishAfter) => {
   return runPostResolve(x, {}, 'lock', downloads);
 };
 
+process.exitCode = 1;
 (async () => {
   assert.deepEqual(await download(TIMEOUT * 2), { result: { status: 'done' } }, 'a download');
 
@@ -99,6 +100,7 @@ const download = async (finishAfter) => {
 
   const stuck = await run({ replyAfter: 0, answers: false });
   assert.match(stuck.answer.error, /timed out/, 'a run that hangs after the reply');
+  process.exitCode = 0;
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -150,6 +152,7 @@ const leave = async (requests, failed) => {
   return { started, release, leaving, left: () => left };
 };
 
+process.exitCode = 1;
 (async () => {
   const broken = request('broken');
   const held = ['held-a', 'held-b'].map((name) => request(name));
@@ -162,6 +165,7 @@ const leave = async (requests, failed) => {
   assert.ok(!running.left(), 'npm would request a tarball that is still downloading');
   running.release.forEach((finish) => finish());
   await running.leaving;
+  process.exitCode = 0;
 })().catch((err) => {
   console.error(err);
   process.exit(1);
