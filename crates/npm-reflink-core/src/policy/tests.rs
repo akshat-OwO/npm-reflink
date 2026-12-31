@@ -137,3 +137,65 @@ fn bundled_dependencies_follow_npm_10_11_12_script_policy() {
         );
     }
 }
+
+#[test]
+fn github_rules_match_the_resolved_repository_and_commit() {
+    const COMMIT: &str = "cb93efcc1881c826ee98ad34e66955c08713acb2";
+    let cfg = default_config();
+    let resolved = |base: &str| format!("{base}#{COMMIT}");
+    let ssh = resolved("git+ssh://git@github.com/laverdet/isolated-vm.git");
+    let unreviewed = Decision::Skip(SkipReason::Unreviewed);
+    for (rule, resolved, expected) in [
+        (
+            format!("github:laverdet/isolated-vm#{COMMIT}"),
+            &ssh,
+            Decision::Run,
+        ),
+        (
+            "github:laverdet/isolated-vm#cb93efc".to_owned(),
+            &ssh,
+            Decision::Run,
+        ),
+        (
+            "github:laverdet/isolated-vm#93efc".to_owned(),
+            &ssh,
+            unreviewed.clone(),
+        ),
+        (
+            format!("github:laverdet/isolated-vm#{COMMIT}0"),
+            &ssh,
+            unreviewed.clone(),
+        ),
+        (
+            format!("github:other/isolated-vm#{COMMIT}"),
+            &ssh,
+            unreviewed.clone(),
+        ),
+        (
+            format!("github:laverdet/isolated-vm#{COMMIT}"),
+            &resolved("git+ssh://git@gitlab.com/laverdet/isolated-vm.git"),
+            unreviewed.clone(),
+        ),
+        (
+            format!("github:laverdet/isolated-vm#{COMMIT}"),
+            &"https://registry.npmjs.org/isolated-vm/-/isolated-vm-5.0.0.tgz".to_owned(),
+            unreviewed.clone(),
+        ),
+        ("isolated-vm".to_owned(), &ssh, unreviewed.clone()),
+        (
+            "github:laverdet/isolated-vm#v5".to_owned(),
+            &ssh,
+            Decision::Fallback("unsupported-allow-scripts-spec".to_owned()),
+        ),
+        (
+            "github:laverdet/isolated-vm".to_owned(),
+            &ssh,
+            Decision::Fallback("unsupported-allow-scripts-spec".to_owned()),
+        ),
+    ] {
+        let root = manifest_with_allow_scripts(&format!("{{\"{rule}\": true}}"));
+        let policy = ScriptPolicy::resolve(12, &root, &cfg, &[]);
+        let pkg = dep_pkg("isolated-vm", "5.0.0", resolved);
+        assert_eq!(policy.decide(&pkg), expected, "{rule} against {resolved}");
+    }
+}

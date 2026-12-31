@@ -1,4 +1,5 @@
 use super::*;
+use crate::eligibility::github_repository;
 
 pub(super) fn parse_manifest_allow_scripts(
     raw: Option<&serde_json::Value>,
@@ -51,6 +52,10 @@ fn parse_allow_scripts_spec(raw: &str) -> Result<AllowMatcher, String> {
         return Err("invalid-allow-scripts-spec".to_owned());
     }
 
+    if spec.starts_with("github:") {
+        return parse_github_spec(spec).ok_or_else(|| "unsupported-allow-scripts-spec".to_owned());
+    }
+
     let lower = spec.to_ascii_lowercase();
     if lower.contains("://")
         || lower.starts_with("git+")
@@ -96,6 +101,19 @@ fn parse_allow_scripts_spec(raw: &str) -> Result<AllowMatcher, String> {
     Ok(AllowMatcher::ExactVersions {
         name: name.to_owned(),
         versions,
+    })
+}
+
+fn parse_github_spec(spec: &str) -> Option<AllowMatcher> {
+    let (_, commit_prefix) = spec.split_once('#')?;
+    let is_commit = !commit_prefix.is_empty()
+        && commit_prefix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let repository = github_repository(spec).ok()??;
+    is_commit.then(|| AllowMatcher::GitHub {
+        repository,
+        commit_prefix: commit_prefix.to_owned(),
     })
 }
 

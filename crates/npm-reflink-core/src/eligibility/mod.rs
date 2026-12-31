@@ -46,6 +46,7 @@ use evaluate::*;
 pub(crate) use evaluate::{UnpackSkips, counted_as_bundled};
 pub use funding::FundingCount;
 use funding::*;
+pub(crate) use git::github_repository;
 use git::*;
 pub(crate) use install_options::should_omit;
 use install_options::*;

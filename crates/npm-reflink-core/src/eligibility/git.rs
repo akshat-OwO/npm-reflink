@@ -86,6 +86,9 @@ const GIT_HOSTS: [&str; 5] = [
     "git.sr.ht",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnknownRepository;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum GitRepository<'a> {
     Hosted {
@@ -95,6 +98,18 @@ pub(super) enum GitRepository<'a> {
     },
     Url(&'a str),
     Unknown,
+}
+
+pub(crate) fn github_repository(spec: &str) -> Result<Option<(String, String)>, UnknownRepository> {
+    match git_repository(spec) {
+        GitRepository::Hosted {
+            host: "github.com",
+            user,
+            project,
+        } => Ok(Some((user, project))),
+        GitRepository::Hosted { .. } | GitRepository::Url(_) => Ok(None),
+        GitRepository::Unknown => Err(UnknownRepository),
+    }
 }
 
 fn same_git_repository(spec: &str, resolved: &str) -> bool {
