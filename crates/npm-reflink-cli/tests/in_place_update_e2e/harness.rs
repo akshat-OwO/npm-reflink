@@ -12,6 +12,7 @@ pub(super) struct Harness {
 pub(super) enum Strategy {
     Hoisted,
     Linked,
+    Shallow,
 }
 
 pub(super) type Files = Vec<(String, String)>;
@@ -36,9 +37,11 @@ impl Harness {
         let dir = self.tmp.path().join(name);
         fs::create_dir_all(&dir).unwrap();
         let mut npmrc = format!("registry={}/\n", self.registry.url(""));
-        if strategy == Strategy::Linked {
-            npmrc.push_str("install-strategy=linked\n");
-        }
+        npmrc.push_str(match strategy {
+            Strategy::Hoisted => "",
+            Strategy::Linked => "install-strategy=linked\n",
+            Strategy::Shallow => "install-strategy=shallow\n",
+        });
         fs::write(dir.join(".npmrc"), npmrc).unwrap();
         dir
     }
