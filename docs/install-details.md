@@ -126,6 +126,8 @@ After resolution a manifest edit can also trigger a read. A newly unused bundled
 
 npm computes flags before pruning, so optional peers can still count. `npm install` removes extraneous entries and saves after dependency scripts. `npm ci` installs them before 11.11.1 and omits them from that release onward.
 
+An entry that nothing depends on is extraneous even if the lockfile doesn't mark it. The planner finds such entries from the recalculated flags and removes them with everything inside their folders. From 11.6.3 this includes packages that only an optional peer dependency points to. If the lockfile isn't in npm's key order, the save after pruning rewrites the whole file, as npm does.
+
 - Without a lockfile, from 11.6.3 an unused optional peer can survive one install as `extraneous` in both files. The hook sends the omitted flags separately for platform and `--omit` checks. The next `npm install` removes it.
 - An orphan with no parent entry stays in the project lockfile and never installs.
 - A needed bundled package stays even if marked extraneous. Before 11.3.0 a skipped package missing from the Hidden Lockfile could cause that label.

@@ -1,5 +1,8 @@
 use super::*;
-use crate::ideal_tree::{DepFlags, FlagWalk, LazyFlagGraph};
+use crate::{
+    extraneous::{UNFLAGGED, unneeded_locations},
+    ideal_tree::{DepFlags, FlagWalk, LazyFlagGraph},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LegacyDepFlags {
@@ -242,11 +245,13 @@ pub(super) fn verify_legacy_peer_deps_flags<'a, S: ReasonSink>(
 pub(super) struct GraphFlags<'a> {
     pub(super) changed: BTreeMap<&'a str, DepFlags>,
     pub(super) calculated: Option<Vec<DepFlags>>,
+    pub(super) unneeded: BTreeSet<&'a str>,
 }
 
 pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     sink: &mut S,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
     graph: &LazyFlagGraph<'g, 'a>,
     unpruned: &UnprunedFlags<'_>,
     recalculation: &FlagRecalculation<'_>,
@@ -271,8 +276,8 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     if compared().all(|(_, entry, flags)| !flags.extraneous && flags.correction_of(entry).is_none())
     {
         return Ok(GraphFlags {
-            changed: BTreeMap::new(),
             calculated: Some(calculated),
+            ..GraphFlags::default()
         });
     }
     if recalculation.happens() == Some(false) {
@@ -280,16 +285,26 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     }
 
     let mut changed: BTreeMap<&'a str, DepFlags> = BTreeMap::new();
+    let mut unneeded: BTreeSet<&'a str> = BTreeSet::new();
     for (loc, entry, flags) in compared() {
-        if flags.extraneous {
+        if flags.extraneous && recalculation.prunes_unflagged() {
+            unneeded.insert(loc);
+        } else if flags.extraneous {
             sink.report(IneligibleReason::ExtraneousPackage {
                 path: loc.to_owned(),
-                detail: "nothing depends on this entry, so npm prunes it although the lockfile \
-                         doesn't mark it extraneous"
-                    .to_owned(),
+                detail: UNFLAGGED.to_owned(),
             })?;
         } else if let Some(written) = flags.correction_of(entry) {
             changed.insert(loc, written);
+        }
+    }
+    if !unneeded.is_empty() {
+        match unneeded_locations(packages, workspace_paths, &unneeded) {
+            Ok(pruned) => unneeded = pruned,
+            Err((path, detail)) => {
+                sink.report(IneligibleReason::ExtraneousPackage { path, detail })?;
+                return Ok(GraphFlags::default());
+            }
         }
     }
     if let Some((&loc, &computed)) = changed.iter().next()
@@ -309,6 +324,7 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     Ok(GraphFlags {
         changed,
         calculated: Some(calculated),
+        unneeded,
     })
 }
 
@@ -332,7 +348,7 @@ fn shown(flags: DepFlags) -> String {
 pub(super) fn with_dep_flags<'a>(
     lockfile: &Lockfile<'a>,
     packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
-    flags: &BTreeMap<&str, DepFlags>,
+    flags: &BTreeMap<String, DepFlags>,
 ) -> Lockfile<'a> {
     Lockfile {
         name: lockfile.name.clone(),

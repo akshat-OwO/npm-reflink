@@ -66,6 +66,10 @@ impl<'c> FlagRecalculation<'c> {
         })
     }
 
+    pub(in crate::eligibility) fn prunes_unflagged(&self) -> bool {
+        self.happens() == Some(true) && self.config.knows_npm_version()
+    }
+
     pub(in crate::eligibility) fn blocker(
         &self,
         packages: &Packages<'_>,
