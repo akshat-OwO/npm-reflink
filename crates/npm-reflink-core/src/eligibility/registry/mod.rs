@@ -179,7 +179,9 @@ pub(super) fn validate_registry_resolved<'e>(
             .is_some_and(|reg| resolved_url.matches_registry(reg))
         && resolved_url.path.contains("/-/");
 
-    if !matches_effective_configured && !matches_default_npm {
+    let npm_fetches_it =
+        effective_url.is_some() && effective.allow_remote_mode() == AllowSourceMode::All;
+    if !matches_effective_configured && !matches_default_npm && !npm_fetches_it {
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -200,7 +202,11 @@ pub(super) fn validate_registry_resolved<'e>(
     };
     let spec = match arborist_url {
         Some(url) if url == resolved_url => FetchSpec::Resolved,
-        Some(url) if url.host == resolved_url.host && !resolved.contains('?') => {
+        Some(url)
+            if !resolved.contains('?')
+                && (url.host == resolved_url.host
+                    || moves_to_registry(resolved, &resolved_url, &url, effective)) =>
+        {
             request_cache_url(&url).map_or(FetchSpec::Unknown, FetchSpec::Rewritten)
         }
         _ => FetchSpec::Unknown,

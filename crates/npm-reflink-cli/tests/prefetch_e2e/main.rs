@@ -26,6 +26,8 @@ mod native_fetch;
 #[cfg(test)]
 mod offered_fetch;
 #[cfg(test)]
+mod other_registry;
+#[cfg(test)]
 mod support;
 #[cfg(test)]
 mod without_sha512;

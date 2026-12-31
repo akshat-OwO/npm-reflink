@@ -98,10 +98,18 @@ This happens on `npm ci`, and on `npm install` when `node_modules` is empty, inc
 - with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
 - in a project with Git dependencies, after npm resolves the tree or with `install-strategy=linked`;
 - with `before` or `min-release-age`, for entries without `resolved`;
-- when `resolved` names another registry than the configured one, and npm would rewrite its host;
+- when npm may rewrite the host of `resolved` and the result isn't certain: the URL has a query or a login, or `replace-registry-host` is a full URL on npm 11;
 - when the request fails, the packument doesn't list the version, the contents don't match the lockfile's `sha1-` integrity, or the registry's `no-store` keeps the response out of npm's cache.
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.
+
+### Tarballs on another registry
+
+A lockfile written against a mirror keeps the mirror's URLs, and npm downloads from them whatever `registry` is set to. The Fast-Path does the same. It uses the stored copy, or downloads from the URL npm would use after `replace-registry-host`, and leaves `resolved` in both lockfiles as npm does. A login goes only to the host it is configured for, also after a redirect.
+
+Where `allow-remote` isn't `all`, which is the default on npm 12, these entries stay with npm. npm refuses most of them with `EALLOWREMOTE`.
+
+On any registry, a tarball URL with a query, or one that isn't `<name>-<version>.tgz` under `/-/`, doesn't tell npm which package it is. GitHub Packages, GitLab and `/download/` mirrors have such URLs. npm and the Fast-Path then match `allowScripts` by the name the dependents use, without a version: `"foo": true` allows the scripts, `"foo@1.0.0": true` doesn't, and either key denies them with `false`. If the package is installed under an `npm:` alias and has install scripts, the install goes to npm.
 
 ### Registry checks and timing
 

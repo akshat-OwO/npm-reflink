@@ -198,14 +198,22 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
         (Some(&spec(true)), None)
     );
 
-    assert!(
-        pf_for(
-            &root,
-            pub_pkgs,
-            Some("registry=https://mirror.example/npm/\nreplace-registry-host=always"),
-            11
+    let pf = pf_for(
+        &root,
+        pub_pkgs,
+        Some("registry=https://mirror.example/npm/\nreplace-registry-host=always"),
+        11,
+    );
+    let moved = |url: &str| PrefetchSpec {
+        rewritten: Some(url.to_owned()),
+        ..spec(true)
+    };
+    assert_eq!(
+        (pf.get("node_modules/foo"), pf.get("node_modules/alias")),
+        (
+            Some(&moved("https://mirror.example/npm/foo/-/foo-1.0.0.tgz")),
+            Some(&moved("https://mirror.example/npm/bar/-/bar-1.0.0.tgz"))
         )
-        .is_empty()
     );
     let mirror = pkgs(
         "https://mirror.example/npm/foo/-/foo-1.0.0.tgz",

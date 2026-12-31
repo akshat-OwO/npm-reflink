@@ -151,6 +151,10 @@ impl Policy {
             };
         }
 
+        if pkg.edge_name == EdgeName::Alias {
+            return Decision::Fallback("aliased-package-name".to_owned());
+        }
+
         if self.has_github_rules()
             && git_source(pkg).is_some_and(|resolved| github_repository(resolved).is_err())
         {

@@ -1,47 +1,44 @@
 use super::*;
 
 pub fn trusted_registry_identity(pkg: &ScriptPackage<'_>) -> Option<TrustedIdentity> {
-    if let Some(resolved) = pkg.resolved.filter(|r| !r.is_empty()) {
-        if let Some((name, version)) = version_from_tgz(resolved) {
-            return Some(TrustedIdentity {
-                name,
-                version: Some(version),
-            });
-        }
+    if pkg.edge_name == EdgeName::NotRegistry
+        || pkg.resolved.is_some_and(|url| !url.starts_with("http"))
+    {
         return None;
     }
-    if !pkg.name.is_empty() {
+    if let Some((name, version)) = pkg.resolved.and_then(version_from_tgz) {
         return Some(TrustedIdentity {
-            name: pkg.name.to_owned(),
-            version: None,
+            name,
+            version: Some(version),
         });
     }
-    None
+    (pkg.edge_name == EdgeName::Folder && !pkg.name.is_empty()).then(|| TrustedIdentity {
+        name: pkg.name.to_owned(),
+        version: None,
+    })
 }
 
 pub fn trusted_display_identity(pkg: &ScriptPackage<'_>) -> (String, Option<String>) {
-    let trusted = trusted_registry_identity(pkg);
-    let name = trusted
-        .as_ref()
-        .map(|t| t.name.clone())
-        .or_else(|| (!pkg.name.is_empty()).then(|| pkg.name.to_owned()))
-        .unwrap_or_else(|| "<unknown>".to_owned());
-    let version = trusted
-        .and_then(|t| t.version)
-        .or_else(|| pkg.version.filter(|v| !v.is_empty()).map(str::to_owned));
-    (name, version)
+    if let Some((name, version)) = pkg.resolved.and_then(version_from_tgz) {
+        return (name, Some(version));
+    }
+    let name = if pkg.name.is_empty() {
+        "<unknown>"
+    } else {
+        pkg.name
+    };
+    let version = pkg.version.filter(|version| !version.is_empty());
+    (name.to_owned(), version.map(str::to_owned))
 }
 
 pub fn version_from_tgz(tgz_url: &str) -> Option<(String, String)> {
     let rest = tgz_url
         .strip_prefix("https://")
         .or_else(|| tgz_url.strip_prefix("http://"))?;
-    let before_frag = rest.split_once('#').map_or(rest, |(a, _)| a);
-    let before_query = before_frag.split_once('?').map_or(before_frag, |(a, _)| a);
+    let base = rest.trim_end_matches('/').rsplit('/').next()?;
+    let before_query = rest.split(['?', '#']).next()?;
     let slash_idx = before_query.find('/')?;
     let pathname = &before_query[slash_idx..];
-
-    let base = pathname.rsplit('/').next()?;
     if !base.ends_with(".tgz") {
         return None;
     }

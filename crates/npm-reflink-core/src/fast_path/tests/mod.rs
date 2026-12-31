@@ -9,5 +9,6 @@ mod links_to_the_root;
 mod publication;
 #[cfg(unix)]
 mod script_isolation;
+mod script_names;
 mod store_entries;
 mod unshipped;

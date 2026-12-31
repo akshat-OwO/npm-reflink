@@ -1,4 +1,5 @@
 use super::*;
+use crate::policy::{EdgeName, version_from_tgz};
 
 pub(super) fn tarball_integrity(
     entry: &LockfilePackage<'_>,
@@ -31,6 +32,31 @@ pub(super) fn tarball_integrity(
         rewrite: tarball_rewrite(effective),
     });
     found.ok().map(|found| found.sha512)
+}
+
+impl PlanContext<'_> {
+    fn leaves_an_alias_unnamed(
+        &self,
+        resolved: &str,
+        is_renamed: bool,
+        incoming_specs: Option<&Vec<&str>>,
+    ) -> bool {
+        let is_aliased = is_renamed
+            || incoming_specs
+                .into_iter()
+                .flatten()
+                .any(|spec| spec.trim().starts_with("npm:"));
+        is_aliased
+            && self.config.defines_script_policy_keys()
+            && version_from_tgz(resolved).is_none()
+    }
+
+    fn may_run_scripts(&self, loc: &str, entry: &LockfilePackage<'_>) -> bool {
+        entry.has_install_script
+            || self
+                .cwd
+                .is_some_and(|cwd| cwd.join(loc).join("binding.gyp").is_file())
+    }
 }
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
@@ -97,6 +123,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
         let has_sha512_integrity = lock_integrity.is_some_and(|raw| Integrity::parse(raw).is_ok());
 
+        let incoming_specs = graph.incoming_specs.get(loc_str);
         let mut registry_fetch = None;
         let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
             Some(resolved) => {
@@ -109,11 +136,36 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     &mut self.registry_urls,
                     workspace_paths,
                     graph.edges_in.get(loc_str),
-                    graph.incoming_specs.get(loc_str),
+                    incoming_specs,
                 ) {
                     Ok(fetch) => {
-                        registry_fetch = Some(fetch);
-                        Ok(Some(resolved))
+                        let edge_name = if fetch.is_remote_tarball {
+                            EdgeName::NotRegistry
+                        } else if ctx.leaves_an_alias_unnamed(
+                            resolved,
+                            pkg_name != folder_name,
+                            incoming_specs,
+                        ) {
+                            EdgeName::Alias
+                        } else {
+                            EdgeName::Folder
+                        };
+                        if edge_name != EdgeName::Folder {
+                            self.edge_names.insert(loc_str.to_owned(), edge_name);
+                        }
+                        if edge_name == EdgeName::Alias && ctx.may_run_scripts(loc_str, entry) {
+                            self.sink.report(IneligibleReason::NonRegistryResolved {
+                                path: loc_str.to_owned(),
+                                resolved: Some(resolved.to_owned()),
+                                detail: "npm names it for `allowScripts` after the packages that \
+                                         depend on it"
+                                    .to_owned(),
+                            })?;
+                            Err(())
+                        } else {
+                            registry_fetch = Some(fetch);
+                            Ok(Some(resolved))
+                        }
                     }
                     Err(reason) => {
                         self.sink.report(reason)?;
@@ -125,7 +177,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 loc_str,
                 entry.version.as_deref(),
                 effective,
-                graph.incoming_specs.get(loc_str),
+                incoming_specs,
             ) {
                 Ok(()) => Ok(None),
                 Err(reason) => {
