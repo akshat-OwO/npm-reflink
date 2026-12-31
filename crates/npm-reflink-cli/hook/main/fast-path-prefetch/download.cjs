@@ -166,7 +166,7 @@ async function withProcessEnv(env, fn) {
 
 async function prepareGitDependency({ getFetcher, Arborist, clonedSpecs }, spec, opts, hosted) {
   const fetcher = getFetcher(spec, { ...opts, Arborist });
-  const { warnings } = await collectPackWarnings(() =>
+  const pack = () =>
     fetcher.tarballStream(
       (stream) =>
         new Promise((resolve, reject) => {
@@ -174,9 +174,56 @@ async function prepareGitDependency({ getFetcher, Arborist, clonedSpecs }, spec,
           stream.on('end', resolve);
           stream.resume();
         }),
-    ),
-  );
+    );
+  const { warnings } = await collectPackWarnings(pack, { aheadOfNpm: true });
   const source = !hosted || clonedSpecs.has(fetcher.spec) ? 'clone' : 'tarball';
   const integrity = pickSha512(fetcher.integrity && String(fetcher.integrity));
   return { integrity, source, warnings };
+}
+
+async function prepareIntoGitMemo(
+  { preparation, opts, worker, keys, fetchers, probedSources },
+  node,
+) {
+  const { location, resolved } = node;
+  const entry = keys.nodes[location];
+  let prepared;
+  try {
+    prepared = await prepareGitDependency(
+      preparation,
+      `${node.name}@${resolved}`,
+      { ...opts, resolved, integrity: null, _isRoot: Boolean(node.rootDependency) },
+      Boolean(entry.hosted),
+    );
+  } catch (err) {
+    leaveGitPreparation(failedGitPreparations, resolved, err);
+    const message = String((err && (err.code || err.message)) || err).split('\n')[0];
+    throw new Error(`git prepare failed for ${location} (${message})`);
+  }
+  const { integrity, source, warnings } = prepared;
+  if (!integrity) {
+    throw new Error(`git prepare failed for ${location} (no SHA-512)`);
+  }
+  const ingested = await worker.request({
+    op: 'git-ingest',
+    key: { ...entry.key, source },
+    integrity,
+    packWarnings: warnings,
+  });
+  const notCached = ingested && ingested.ok && !ingested.recorded;
+  if (!notCached) {
+    leaveGitPreparation(finishedGitPreparations, resolved, { integrity, warnings });
+  }
+  if (!ingested || !ingested.ok || !ingested.recorded) {
+    const why = ingested ? ingested.error || ingested.ingested : 'worker unavailable';
+    throw new Error(`git ingest failed for ${location} (${why})`);
+  }
+  debugLog(`git prepared ${source} ${location}`);
+  if (entry.hosted) {
+    entry.source = source;
+    const known = fetchers.get(location);
+    if (known) {
+      probedSources.set(known.fetcher.resolved, source);
+    }
+  }
 }

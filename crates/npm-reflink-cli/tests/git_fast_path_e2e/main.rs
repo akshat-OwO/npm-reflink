@@ -14,6 +14,7 @@ use std::{
 use common::*;
 use fixture::*;
 use npm_reflink_core::{integrity_lookup::Sha1Digest, store::Integrity};
+use post_resolve::*;
 use recovery::*;
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
@@ -27,6 +28,8 @@ mod git_session;
 mod hosted_urls;
 #[cfg(test)]
 mod post_resolve;
+#[cfg(test)]
+mod prepared_after_resolve;
 #[cfg(test)]
 mod recorded_and_prepared;
 #[cfg(test)]

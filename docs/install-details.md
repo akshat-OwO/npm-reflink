@@ -80,7 +80,7 @@ Arborist saves `package-lock.json`. When the tree already matches, for example a
 
 On a fresh install the binary stages available packages while Resolution Prefetch finishes. It publishes only after every download succeeds. On failure npm takes over and reports the error. Set `NPM_REFLINK_POST_RESOLVE=0` to leave the install to npm.
 
-Resolution Prefetch can miss packages Arborist then picks. The binary lists them before it stages anything, and the hook starts downloading them through npm's pacote. A fresh install stages meanwhile. An existing tree stays as it is until they are stored. If the install still goes to npm, npm waits for the downloads under way instead of requesting those packages again.
+Resolution Prefetch can miss packages Arborist then picks. The binary lists them before it stages anything, and the hook starts downloading them through npm's pacote. A fresh install stages meanwhile. An existing tree stays as it is until they are stored. With Git dependencies the hook also prepares the ones without a [Git Memo](how-it-works.md#git-dependencies) record, and nothing is staged until all are stored. If the install still goes to npm, npm waits for the downloads under way instead of requesting those packages again.
 
 npm also finishes the install for:
 

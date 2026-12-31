@@ -15,6 +15,21 @@ function attachGitExtract(x) {
     recordStoreDest,
     clonedSpecs,
   } = x;
+  function extractPrepared(spec, dest, opts) {
+    const finished = takeGitPreparation(finishedGitPreparations, opts && opts.resolved);
+    if (!finished) {
+      return null;
+    }
+    debugLog(`git prepare already ran, not repeated: ${dest}`);
+    const fetcher = getFetcher(spec, opts);
+    Object.assign(fetcher, { integrity: finished.integrity, preferOnline: false });
+    return fetcher.extract(dest).then((result) => {
+      for (const args of finished.warnings) {
+        process.emit('log', 'warn', ...args);
+      }
+      return result;
+    });
+  }
   function gitExtract(spec, dest, opts) {
     const fetcher = getFetcher(spec, opts);
     const { cacheable, hosted, tarballUrl } = gitFetchFacts(
@@ -100,6 +115,10 @@ function attachGitExtract(x) {
       }
       stats.gitMiss += 1;
       debugLog(`git miss (${reason}) ${dest}`);
+      const prepared = extractPrepared(spec, dest, opts);
+      if (prepared) {
+        return prepared;
+      }
       clonedSpecs.delete(fetcher.spec);
       const { value: result, warnings } = await collectPackWarnings(() => fetcher.extract(dest));
       const produced = clonedSpecs.has(fetcher.spec) || !hosted ? 'clone' : 'tarball';
@@ -130,5 +149,5 @@ function attachGitExtract(x) {
       return result;
     })();
   }
-  Object.assign(x, { gitExtract });
+  Object.assign(x, { gitExtract, extractPrepared });
 }

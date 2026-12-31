@@ -1,3 +1,5 @@
+use std::io::ErrorKind;
+
 use super::*;
 
 pub(super) fn count(haystack: &str, needle: &str) -> usize {
@@ -22,9 +24,13 @@ pub(super) fn assert_project_matches(vanilla: &Path, actual: &Path) {
         "package-lock.json",
         "node_modules/.package-lock.json",
     ] {
+        let read = |project: &Path| match fs::read_to_string(project.join(file)) {
+            Err(err) if err.kind() == ErrorKind::NotFound && file != "package.json" => None,
+            text => Some(text.unwrap()),
+        };
         assert_eq!(
-            fs::read_to_string(actual.join(file)).unwrap(),
-            fs::read_to_string(vanilla.join(file)).unwrap(),
+            read(actual),
+            read(vanilla),
             "{file} differs from vanilla npm in `{}`",
             actual.display()
         );

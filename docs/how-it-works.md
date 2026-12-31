@@ -232,7 +232,9 @@ A Git Memo hit skips Git and `prepare`. It replays npm 11+ `gitignore-fallback` 
 
 A dependency can name its repository in any form npm knows: `github:owner/repo`, `https://github.com/owner/repo`, `git+ssh://`, `git@github.com:owner/repo`, or the same for GitLab, Bitbucket and gists. The lockfile must list the same repository at a full commit. A `#semver:` range must accept the locked version. On npm 10 and 11, an `https://` dependency whose lockfile entry starts with `git+https://` stays with npm, which rewrites the entry to `git+ssh://`.
 
-If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. A miss lets npm prepare the package and populate the memo. If scripts already require npm, the hook hands over before requesting a tarball.
+If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. On a miss it prepares the package with npm's own code while other packages download, as in ADR 0005. If install scripts require npm, the hook hands over before it prepares or requests anything.
+
+npm passes options such as `--no-save` to scripts as `npm_config_*` variables. `prepare` can read them, so installs with other options have their own records.
 
 Set `NPM_REFLINK_GIT_CACHE=0` to let npm prepare every Git dependency on every install. [ADR 0005](adr/0005-prepare-git-dependencies-before-npm-loads.md) explains how the Fast-Path prepares Git dependencies before npm loads.
 

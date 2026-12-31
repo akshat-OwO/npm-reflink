@@ -29,7 +29,9 @@ function patchArboristReify(x) {
 
   if (typeof originalLoadActual === 'function' && !originalLoadActual.npmReflinkLoadActualHook) {
     const wrappedLoadActual = function npmReflinkLoadActual(loadOpts = {}) {
-      x.loadedArborist = this;
+      if (!preparesAheadOfNpm()) {
+        x.loadedArborist = this;
+      }
       if (this.actualTree) {
         return Promise.resolve(this.actualTree);
       }

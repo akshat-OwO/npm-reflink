@@ -175,50 +175,9 @@ function attachPrefetch(h) {
     expectPackuments(ctx, worker, requests);
     const progress = prefetchProgress(requests.length, prepares.length);
     let streamed = 0;
+    const memo = { preparation, opts: ctx.opts, worker, keys, fetchers, probedSources };
     const prepareOne = async (req) => {
-      const node = byLocation.get(req.location);
-      const entry = keys.nodes[req.location];
-      let prepared;
-      try {
-        prepared = await prepareGitDependency(
-          preparation,
-          `${node.name}@${node.resolved}`,
-          {
-            ...ctx.opts,
-            resolved: node.resolved,
-            integrity: null,
-            _isRoot: Boolean(node.rootDependency),
-          },
-          Boolean(entry.hosted),
-        );
-      } catch (err) {
-        const failures = failedGitPreparations.get(node.resolved) || [];
-        failures.push(err);
-        failedGitPreparations.set(node.resolved, failures);
-        const message = String((err && (err.code || err.message)) || err).split('\n')[0];
-        throw new Error(`git prepare failed for ${req.location} (${message})`);
-      }
-      if (!prepared.integrity) {
-        throw new Error(`git prepare failed for ${req.location} (no SHA-512)`);
-      }
-      const ingested = await worker.request({
-        op: 'git-ingest',
-        key: { ...entry.key, source: prepared.source },
-        integrity: prepared.integrity,
-        packWarnings: prepared.warnings,
-      });
-      if (!ingested || !ingested.ok || !ingested.recorded) {
-        const why = ingested ? ingested.error || ingested.ingested : 'worker unavailable';
-        throw new Error(`git ingest failed for ${req.location} (${why})`);
-      }
-      debugLog(`git prepared ${prepared.source} ${req.location}`);
-      if (entry.hosted) {
-        entry.source = prepared.source;
-        const known = fetchers.get(req.location);
-        if (known) {
-          probedSources.set(known.fetcher.resolved, prepared.source);
-        }
-      }
+      await prepareIntoGitMemo(memo, byLocation.get(req.location));
       progress.tickGit();
     };
     const stopListening = listenForInterrupt(answer);

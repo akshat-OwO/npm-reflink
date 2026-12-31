@@ -50,6 +50,9 @@ function patchRunScript(x) {
       continue;
     }
     const wrappedRunScript = async function npmReflinkRunScript(options = {}) {
+      if (preparesAheadOfNpm()) {
+        return originalRunScript.call(this, options);
+      }
       await x.buildsRead;
       const build = x.activeBuild;
       const dir =
@@ -73,8 +76,9 @@ function patchRunScript(x) {
               (typeof options.path === 'string' && options.path) ||
               process.cwd(),
           );
+          const cache = getCfg('cache');
           const isolationOpts = {
-            cache: getCfg('cache'),
+            cache: typeof cache === 'string' ? path.join(cache, '_cacache') : null,
             umask: getCfg('umask'),
             ignoreScripts: Boolean(getCfg('ignore-scripts')),
           };

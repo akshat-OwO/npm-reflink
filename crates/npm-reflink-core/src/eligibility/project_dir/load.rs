@@ -4,6 +4,7 @@ fn bundle_that_loses_a_package<'p>(plan: &'p Plan, lockfile: &Lockfile<'_>) -> O
     let mut lost: BTreeMap<&str, &str> = lockfile
         .packages
         .iter()
+        .flatten()
         .filter(|(_, entry)| entry.extraneous && entry.in_bundle)
         .filter_map(|(path, _)| Some((path.as_ref(), path.rsplit_once("/node_modules/")?.0)))
         .filter(|(path, _)| !plan.unpack_skips.bundled.contains(*path))

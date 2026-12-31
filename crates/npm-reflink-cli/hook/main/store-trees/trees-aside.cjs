@@ -4,6 +4,22 @@ const fastPathFailed = new Set();
 
 const failedGitPreparations = new Map();
 
+const finishedGitPreparations = new Map();
+
+function leaveGitPreparation(left, resolved, outcome) {
+  left.set(resolved, [...(left.get(resolved) || []), outcome]);
+}
+
+function takeGitPreparation(left, resolved) {
+  const [outcome = null, ...rest] = left.get(resolved) || [];
+  if (rest.length > 0) {
+    left.set(resolved, rest);
+  } else {
+    left.delete(resolved);
+  }
+  return outcome;
+}
+
 async function ciTreeDirs(path, npmDir, projectDir) {
   const getWorkspaces = require(path.join(npmDir, 'lib', 'utils', 'get-workspaces.js'));
   const workspaces = await getWorkspaces([], { path: projectDir, includeWorkspaceRoot: true });
