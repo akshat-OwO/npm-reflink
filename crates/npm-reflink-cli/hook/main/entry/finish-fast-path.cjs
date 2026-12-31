@@ -207,8 +207,9 @@ async function finishFastPath(h, f, api, served = null) {
       }
       const runDependencyScript = async (item) => {
         const pkgDir = path.resolve(where, item.cwdRel);
-        const pkg = item.bundledManifestDir
-          ? await readRootPackage(h.npmDir, item.bundledManifestDir)
+        const normalizedDir = item.cwdRel === '' ? where : item.bundledManifestDir;
+        const pkg = normalizedDir
+          ? await readRootPackage(h.npmDir, normalizedDir)
           : readScriptPackage(fs, path, pkgDir);
         log.info(
           'run',

@@ -377,6 +377,20 @@ fn project_manifests_are_normalized_as_npm_does() {
 }
 
 #[test]
+fn a_link_to_the_project_runs_its_scripts_with_the_normalized_manifest() {
+    let mut project = Project::new();
+    let command = "echo $npm_package_bin_p >> log";
+    let manifest = json!({
+        "name": "@s/p", "version": "1.0.0", "bin": "./cli.js", "scripts": { "install": command },
+    });
+    project.package("", manifest);
+    let script = json!({ "location": "node_modules/@s/p", "cwdRel": "", "event": "install" });
+    project.scripts.push(script);
+    run(&project.job(json!({})), &RecordingHost::default()).unwrap();
+    assert_eq!(project.log(), ["cli.js"]);
+}
+
+#[test]
 fn the_search_path_starts_at_the_package_and_keeps_every_spelling() {
     let base = BaseEnvironment::from_variables(pairs(&[
         ("Path", "/one:/two:/one"),

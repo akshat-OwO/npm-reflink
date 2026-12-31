@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{
     bin_links::relink_replaced_bins,
+    eligibility::is_project_root,
     fast_path::{BinPhase, PlannedScript},
 };
 
@@ -278,6 +279,7 @@ fn start_planned_script<H: LifecycleHost>(
     let dir = resolve_path(project, &script.cwd_rel);
     let package = match &script.bundled_manifest_dir {
         Some(source) => ScriptPackage::of_project(source)?,
+        None if is_project_root(&script.cwd_rel) => ScriptPackage::of_project(&dir)?,
         None => ScriptPackage::installed(&dir),
     };
     crate::fault::point("run-scripts-before-started");

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     counters::{self, Counter},
-    eligibility::{Plan, PlannedNodeKind, normalize_relpath},
+    eligibility::{Plan, PlannedNodeKind, is_project_root, normalize_relpath},
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
     reconcile::reread_installed_tree,
@@ -134,7 +134,9 @@ pub(super) fn is_hoisted_tree_up_to_date(
                 if normalize_relpath(entry_resolved) != *link_target {
                     return false;
                 }
-                workspace_targets.insert(link_target.as_str(), node.version.as_deref());
+                if !is_project_root(link_target) {
+                    workspace_targets.insert(link_target.as_str(), node.version.as_deref());
+                }
             }
         }
     }

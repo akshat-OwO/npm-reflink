@@ -198,7 +198,7 @@ function linkBinPhase(h, where, links, trashedLocations, createdByInstall) {
     ) {
       return false;
     }
-    const pkgRoot = link.workspaceTarget || link.storeTarget || link.nodePath;
+    const pkgRoot = link.workspaceTarget ?? link.storeTarget ?? link.nodePath;
     const target = path.resolve(where, pkgRoot, link.targetRelInPkg);
     try {
       fs.lstatSync(target);

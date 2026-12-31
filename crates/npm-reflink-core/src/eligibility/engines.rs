@@ -58,19 +58,20 @@ pub(super) fn collect_engine_warnings(
     };
 
     let root = &scan.manifests.root;
+    let root_hit = || Hit {
+        id: package_id(root.name.as_deref(), root.version.as_deref()),
+        source: scan
+            .cwd
+            .map(|cwd| EnginesSource::File(cwd.join("package.json"))),
+        sorted_json: sorted(root.engines.as_ref()),
+    };
     if !scan.root_has_dev_engines
         && matches!(
             engine_eval.check(root.engines.as_ref()),
             EngineCheck::Mismatch(_)
         )
     {
-        hits.push(Hit {
-            id: package_id(root.name.as_deref(), root.version.as_deref()),
-            source: scan
-                .cwd
-                .map(|cwd| EnginesSource::File(cwd.join("package.json"))),
-            sorted_json: sorted(root.engines.as_ref()),
-        });
+        hits.push(root_hit());
     }
 
     let link_targets: BTreeSet<String> = scan
@@ -142,13 +143,19 @@ pub(super) fn collect_engine_warnings(
         }) else {
             continue;
         };
+        let engines = if is_project_root(target) {
+            root.engines.as_ref()
+        } else {
+            target_entry.engines.as_ref()
+        };
         if target_entry.optional
-            || !matches!(
-                engine_eval.check(target_entry.engines.as_ref()),
-                EngineCheck::Mismatch(_)
-            )
+            || !matches!(engine_eval.check(engines), EngineCheck::Mismatch(_))
             || is_omitted(loc)
         {
+            continue;
+        }
+        if is_project_root(target) {
+            hits.push(root_hit());
             continue;
         }
         hits.push(Hit {

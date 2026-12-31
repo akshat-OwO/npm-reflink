@@ -17,7 +17,7 @@ pub(super) fn resolved_link_target<'a>(
 }
 
 fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
-    if spec_rel.is_empty() || spec_rel.starts_with('/') || spec_rel.contains('\\') {
+    if spec_rel.starts_with('/') || spec_rel.contains('\\') {
         return None;
     }
     if spec_rel.as_bytes().get(1).is_some_and(|b| *b == b':')
@@ -39,11 +39,46 @@ fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
             other => segs.push(other),
         }
     }
-    if segs.is_empty() {
-        None
-    } else {
-        Some(segs.join("/"))
+    Some(segs.join("/"))
+}
+
+fn check_directory_allowed(
+    loc_str: &str,
+    target: &str,
+    effective: &EffectiveConfig,
+    graph: &LockfileGraph<'_>,
+    workspace_paths: &BTreeSet<String>,
+) -> Result<(), IneligibleReason> {
+    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_directory
+    {
+        let root_allowed = match mode {
+            AllowSourceMode::None => false,
+            AllowSourceMode::Root => {
+                let edges = graph.edges_in.get(target);
+                let specs = graph.incoming_specs.get(target);
+                let has_root_edge = edges.is_some_and(|list| {
+                    list.iter()
+                        .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
+                });
+                let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
+                    e_list.iter().zip(s_list).any(|((from, _), spec)| {
+                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
+                    })
+                });
+                has_root_edge && !non_root_dir_edge
+            }
+            AllowSourceMode::All => true,
+        };
+        if !root_allowed {
+            return Err(IneligibleReason::UnsupportedConfigOption {
+                key: "allow-directory".to_owned(),
+                value: mode.as_str().to_owned(),
+                detail: format!("npm refuses the directory link `{loc_str}` -> `{target}`"),
+                path: Some(loc_str.to_owned()),
+            });
+        }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,35 +128,7 @@ fn validate_non_workspace_link<'e>(
         return Err(reject());
     }
 
-    if let Some(mode @ (AllowSourceMode::None | AllowSourceMode::Root)) = effective.allow_directory
-    {
-        let root_allowed = match mode {
-            AllowSourceMode::None => false,
-            AllowSourceMode::Root => {
-                let edges = graph.edges_in.get(target);
-                let specs = graph.incoming_specs.get(target);
-                let has_root_edge = edges.is_some_and(|list| {
-                    list.iter()
-                        .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))
-                });
-                let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
-                    e_list.iter().zip(s_list).any(|((from, _), spec)| {
-                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
-                    })
-                });
-                has_root_edge && !non_root_dir_edge
-            }
-            AllowSourceMode::All => true,
-        };
-        if !root_allowed {
-            return Err(IneligibleReason::UnsupportedConfigOption {
-                key: "allow-directory".to_owned(),
-                value: mode.as_str().to_owned(),
-                detail: format!("npm refuses the directory link `{loc_str}` -> `{target}`"),
-                path: Some(loc_str.to_owned()),
-            });
-        }
-    }
+    check_directory_allowed(loc_str, target, effective, graph, workspace_paths)?;
 
     let Some(cwd) = cwd else {
         return Err(reject());
@@ -326,7 +333,7 @@ pub(super) fn check_links<'a>(
         let Some(target_raw) = entry.resolved.as_deref() else {
             continue;
         };
-        if validate_contained_relpath(target_raw, loc_str).is_err() {
+        if validate_link_target(target_raw, loc_str).is_err() {
             continue;
         }
         let target = normalize_relpath(target_raw);
@@ -336,6 +343,12 @@ pub(super) fn check_links<'a>(
         let Some((target_key, target_entry)) = packages.get_key_value(target.as_str()) else {
             continue;
         };
+        if is_project_root(&target) {
+            if !omission.contains(loc_str) {
+                non_ws_link_outcomes.insert(loc_str, validate_root_link(ctx, loc_str));
+            }
+            continue;
+        }
         if omission.contains(loc_str) {
             match check_omitted_link_target_sync(loc_str, &target, target_entry, cwd) {
                 Ok(()) => meta_checks.push((loc_str, target, true)),
@@ -389,6 +402,10 @@ pub(super) fn check_links<'a>(
         omitted_link_errors,
     }
 }
+
+mod root;
+pub(super) use root::omitted_root_links;
+use root::validate_root_link;
 
 mod target_sync;
 pub(super) use target_sync::*;

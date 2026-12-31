@@ -13,6 +13,7 @@ impl<'a> Omission<'a> {
         packages: &'a Packages<'a>,
         workspace_paths: &BTreeSet<String>,
         omit: &BTreeSet<OmitType>,
+        root_links: &BTreeSet<&str>,
         config: &NpmConfig,
     ) -> Self {
         if omit.is_empty() {
@@ -22,7 +23,8 @@ impl<'a> Omission<'a> {
             .iter()
             .filter(|(loc, entry)| {
                 let node = resolved_link_target(entry, packages).unwrap_or(entry);
-                should_omit(node, omit) && npm_may_omit(loc, workspace_paths)
+                (should_omit(node, omit) || root_links.contains(loc.as_ref()))
+                    && npm_may_omit(loc, workspace_paths)
             })
             .map(|(loc, _)| loc.as_ref())
             .collect();

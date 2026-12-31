@@ -179,6 +179,33 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     })
 }
 
+pub(super) type LockfileParts<'l, 'a> =
+    (&'l Lockfile<'a>, &'l Packages<'a>, &'l LockfilePackage<'a>);
+
+pub(super) fn lockfile_or<'l, 'a>(
+    changed: Option<&'l Lockfile<'a>>,
+    unchanged: LockfileParts<'l, 'a>,
+) -> Result<LockfileParts<'l, 'a>, IneligibleReason> {
+    let Some(changed) = changed else {
+        return Ok(unchanged);
+    };
+    let packages = changed
+        .packages
+        .as_ref()
+        .ok_or(IneligibleReason::MissingPackagesMap)?;
+    let root = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
+    Ok((changed, packages, root))
+}
+
+pub(super) fn without_root_flags<'a>(
+    lockfile: &Lockfile<'a>,
+    packages: &Packages<'a>,
+    root_lock: &LockfilePackage<'_>,
+) -> Option<Lockfile<'a>> {
+    (DepFlags::of_entry(root_lock) != DepFlags::NONE)
+        .then(|| with_dep_flags(lockfile, packages, &BTreeMap::from([("", DepFlags::NONE)])))
+}
+
 fn pruned_optional_peers<'p>(
     config: &NpmConfig,
     recalculation: &FlagRecalculation<'_>,

@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{Plan, PlannedNodeKind},
+    eligibility::{Plan, PlannedNodeKind, is_project_root},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, SW_KEY_ORDER, stringify_nice,
     },
@@ -88,7 +88,9 @@ pub(crate) fn format_hidden_lockfile_with_mode(
                 link_obj.insert("resolved".to_owned(), Value::String(link_target.clone()));
                 link_obj.insert("link".to_owned(), Value::Bool(true));
                 packages.insert(node.path.clone(), Value::Object(link_obj));
-                workspace_targets.insert(link_target.clone(), node.bins.clone());
+                if !is_project_root(link_target) {
+                    workspace_targets.insert(link_target.clone(), node.bins.clone());
+                }
             }
             PlannedNodeKind::Package { .. }
             | PlannedNodeKind::Git { .. }
@@ -196,7 +198,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
 
     packages.remove("");
 
-    let mut root = Map::new();
+    let mut root = root_flags(source_obj);
     let (name, version) = if let Some(original) = &plan.recomputed.unsaved_root {
         (original.name.as_deref(), original.version.as_deref())
     } else {
@@ -224,6 +226,15 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("packages".to_owned(), Value::Object(packages));
 
     stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
+}
+
+fn root_flags(source: &Map<String, Value>) -> Map<String, Value> {
+    const DEP_FLAGS: [&str; 5] = ["dev", "optional", "devOptional", "peer", "extraneous"];
+    source
+        .iter()
+        .filter(|(key, _)| DEP_FLAGS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 fn top_entry_or_source(

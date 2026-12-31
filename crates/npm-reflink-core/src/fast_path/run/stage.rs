@@ -7,7 +7,7 @@ use std::{
 
 use super::RunCtx;
 use crate::{
-    bin_links::{mark_manifest_bins_executable, materialize_bin_links},
+    bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
         NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
@@ -392,9 +392,11 @@ pub(super) fn stage_and_materialize<'r>(
         .keys()
         .map(String::as_str)
         .collect();
-    materialize_bin_links(
+    let mut staged_bins = plan_bin_links(plan)?;
+    staged_bins.retain(|bin| !resolved_scripts.links_after_its_own_scripts(bin));
+    stage_bin_links(
         &opts.cwd,
-        plan,
+        staged_bins,
         &staged_nm_roots,
         &workspaces,
         materializer.umask(),

@@ -9,7 +9,19 @@ pub fn materialize_bin_links(
     umask: Umask,
     workers: usize,
 ) -> Result<(), BinLinksError> {
-    let (local_links, packages): (Vec<_>, Vec<_>) = plan_bin_links(plan)?
+    let bins = plan_bin_links(plan)?;
+    stage_bin_links(cwd, bins, staged_nm_roots, workspaces, umask, workers)
+}
+
+pub(crate) fn stage_bin_links(
+    cwd: &Path,
+    bins: Vec<PlannedBinLink>,
+    staged_nm_roots: &BTreeMap<String, PathBuf>,
+    workspaces: &[&str],
+    umask: Umask,
+    workers: usize,
+) -> Result<(), BinLinksError> {
+    let (local_links, packages): (Vec<_>, Vec<_>) = bins
         .into_iter()
         .partition(|bin| bin.workspace_target.is_some());
     let mut targets = TargetCache::before_swap(Staging {
