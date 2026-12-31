@@ -16,7 +16,7 @@ use crate::{
         preflight::effective_npm_major,
         publish::set_dir_mode,
         result::{FastPathError, FastPathResult, FastPathStatus},
-        scripts::npm_prepares_links_anyway,
+        scripts::{links::linked_folders_have_scripts, npm_prepares_links_anyway},
     },
     fault,
     lockfile::ProjectManifests,
@@ -126,6 +126,9 @@ pub(crate) fn plan_in_place(
         }
         if workspaces_have_scripts(&opts.cwd, manifests) {
             return Err("a workspace runs lifecycle scripts".to_owned());
+        }
+        if linked_folders_have_scripts(&opts.cwd, plan, manifests) {
+            return Err("a linked folder runs lifecycle scripts".to_owned());
         }
     }
     if npm_prepares_links_anyway(plan.ignore_scripts, npm_major)

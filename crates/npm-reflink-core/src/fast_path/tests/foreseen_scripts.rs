@@ -16,25 +16,47 @@ use crate::{
 #[test]
 fn scripts_are_foreseen_as_the_install_later_plans_them() {
     let ignored = &["--ignore-scripts"][..];
-    for (npm_major, flags, script, has_dependency_script, runs) in [
-        (10, ignored, "prepare", false, true),
-        (10, ignored, "postinstall", true, false),
-        (11, ignored, "prepare", true, false),
-        (12, ignored, "prepare", true, false),
-        (10, &[], "test", false, false),
-        (11, &[], "test", true, true),
-        (11, &[], "postinstall", false, true),
-        (12, &[], "test", true, false),
-        (12, &["--dangerously-allow-all-scripts"], "test", true, true),
+    for (npm_major, flags, script, is_workspace, has_dependency_script, runs) in [
+        (10, ignored, "prepare", true, false, true),
+        (10, ignored, "postinstall", true, true, false),
+        (11, ignored, "prepare", true, true, false),
+        (12, ignored, "prepare", true, true, false),
+        (10, &[], "test", true, false, false),
+        (11, &[], "test", true, true, true),
+        (11, &[], "postinstall", true, false, true),
+        (12, &[], "test", true, true, false),
+        (
+            12,
+            &["--dangerously-allow-all-scripts"],
+            "test",
+            true,
+            true,
+            true,
+        ),
+        (10, ignored, "prepare", false, false, true),
+        (11, ignored, "prepare", false, false, false),
+        (10, &[], "postinstall", false, false, true),
+        (11, &[], "prepare", false, false, true),
+        (11, &[], "test", false, false, false),
+        (12, &[], "postinstall", false, false, false),
+        (
+            12,
+            &["--dangerously-allow-all-scripts"],
+            "postinstall",
+            false,
+            false,
+            true,
+        ),
     ] {
-        let case = format!("npm {npm_major} {flags:?} {script} {has_dependency_script}");
+        let case =
+            format!("npm {npm_major} {flags:?} {script} {is_workspace} {has_dependency_script}");
         let tmp = TempDir::new().unwrap();
         let (mut plan, manifests, store, entries) = linked_fixture(
             &tmp,
             "packages/ws",
             "ws",
             json!({ script: "echo" }),
-            true,
+            is_workspace,
             has_dependency_script,
         );
         plan.ignore_scripts = flags == ignored;

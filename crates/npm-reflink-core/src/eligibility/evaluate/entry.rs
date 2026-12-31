@@ -83,6 +83,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     self.sink.report(IneligibleReason::NonWorkspaceLink {
                         path: loc_str.to_owned(),
                         target,
+                        detail: "npm skips the package in its folder".to_owned(),
                     })?;
                 }
                 self.report_rejections_of_absent(ctx, loc_str, entry, engine_eval)?;
@@ -161,6 +162,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                             self.sink.report(IneligibleReason::NonWorkspaceLink {
                                 path: loc_str.to_owned(),
                                 target,
+                                detail: "its lockfile entry isn't valid".to_owned(),
                             })?;
                         }
                     }

@@ -1,5 +1,37 @@
 use super::*;
 
+const RENAMED_FOLDER: &str = "npm saves another name for its folder in the lockfile";
+
+pub(super) fn real_folder(cwd: &Path, target: &str) -> Option<PathBuf> {
+    let mut folder = fs::canonicalize(cwd).ok()?;
+    for segment in target.split('/') {
+        if segment == ".." {
+            folder.pop();
+        } else {
+            folder.push(segment);
+        }
+    }
+    Some(folder)
+}
+
+pub(super) fn check_saved_name(
+    cwd: &Path,
+    target: &str,
+    manifest: &Manifest<'_>,
+    entry: &LockfilePackage<'_>,
+) -> Result<(), &'static str> {
+    let folder = real_folder(cwd, target).ok_or(UNREADABLE_FOLDER)?;
+    let folder_name = crate::extraneous::name_from_folder(&folder);
+    let saved = manifest
+        .declared_name()
+        .filter(|name| folder_name.as_deref() != Some(*name));
+    if entry.name.as_deref() == saved {
+        Ok(())
+    } else {
+        Err(RENAMED_FOLDER)
+    }
+}
+
 pub(super) fn check_link_target_lock_sync(
     target: &str,
     target_manifest: &Manifest<'_>,
@@ -46,25 +78,25 @@ pub(super) fn check_omitted_link_target_sync(
     target_entry: &LockfilePackage<'_>,
     cwd: Option<&Path>,
 ) -> Result<(), IneligibleReason> {
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: target.to_owned(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, target, detail);
     if is_inside_node_modules(target) {
         return Ok(());
     }
     let Some(cwd) = cwd else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let manifest_path = cwd.join(target).join("package.json");
     let raw_manifest = match std::fs::read_to_string(&manifest_path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(reject()),
+        Err(_) => return Err(reject(UNREADABLE_FOLDER)),
     };
     let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
+    if is_outside_the_project(target) {
+        check_saved_name(cwd, target, &target_manifest, target_entry).map_err(reject)?;
+    }
     check_link_target_lock_sync(target, &target_manifest, target_entry)
 }
 
@@ -111,27 +143,24 @@ pub(super) fn check_link_target_lock_meta(
     if is_inside_node_modules(target) {
         return Ok(());
     }
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: target.to_owned(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, target, detail);
     let Some(cwd) = cwd else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let raw_manifest = match std::fs::read_to_string(cwd.join(target).join("package.json")) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(reject()),
+        Err(_) => return Err(reject(UNREADABLE_FOLDER)),
     };
     let raw_manifest = raw_manifest
         .strip_prefix('\u{feff}')
         .unwrap_or(&raw_manifest);
     let Ok(disk) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_manifest)
     else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let Some(lock_entry) = lock_entry else {
-        return Err(reject());
+        return Err(reject("the lockfile entry of its folder can't be read"));
     };
     let disk_meta = link_target_lock_meta(&disk);
     let lock_meta = link_target_lock_meta(lock_entry);

@@ -62,7 +62,8 @@ pub(crate) use lockfile_graph::{
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{
-    is_inside_node_modules, is_project_root, node_modules_depth, normalize_relpath, rfind_nm_sep,
+    is_inside_node_modules, is_outside_the_project, is_project_root, node_modules_depth,
+    normalize_relpath, rfind_nm_sep,
 };
 use lockfile_save::*;
 use manifest_sync::*;
@@ -92,7 +93,7 @@ pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons
 pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
-pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url, parse_dir_spec_path};
+pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url, folder_spec_path};
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;
 

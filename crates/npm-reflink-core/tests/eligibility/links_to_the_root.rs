@@ -39,7 +39,7 @@ fn root_with(fields: Value) -> Value {
 
 fn assert_names_the_link(decision: &Eligibility, link: &str, case: &str) {
     assert!(
-        matches!(decision, Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { path, target }) if path == link && target.is_empty()),
+        matches!(decision, Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { path, target, .. }) if path == link && target.is_empty()),
         "{case}: {decision:?}"
     );
 }

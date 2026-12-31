@@ -666,7 +666,8 @@ fn a_folder_outside_node_modules_is_walked_in_the_order_of_its_package_json() {
             ("dependencies", &[][..]),
             ("optionalDependencies", &["optional"][..]),
         ] {
-            let sorted = json!({"name": "own", "version": "1.0.0", section: {"@one/needs": "1.0.0", "host": "1.0.0"}});
+            let sorted =
+                json!({"version": "1.0.0", section: {"@one/needs": "1.0.0", "host": "1.0.0"}});
             let lock = json!({
                 "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
                 "packages": {

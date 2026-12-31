@@ -200,7 +200,7 @@ fn is_registry_name(name: &str) -> bool {
 }
 
 pub(super) fn parse_source_value(value: &str) -> Option<DepSpec> {
-    if let Some(path) = parse_dir_spec_path(value) {
+    if let Some(path) = folder_spec_path(value) {
         let plain = !path.starts_with('~') && !path.contains(['%', '?', '#', ':']);
         return plain
             .then(|| resolve_relpath_from("", path))

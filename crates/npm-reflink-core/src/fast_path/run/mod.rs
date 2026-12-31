@@ -14,6 +14,7 @@ use crate::{
         UNWRITABLE_PROJECT_REASON,
         git::GitSession,
         in_place::InPlace,
+        linked_folders::LinkedFolders,
         materializer::PackageMaterializer,
         native_fetch::NativeRun,
         noop::has_existing_tree_to_reconcile,
@@ -34,6 +35,7 @@ mod commit;
 pub(super) mod foreseen_scripts;
 mod plan;
 mod private_files;
+mod recovery;
 mod resolve_here;
 mod rounds;
 mod stage;
@@ -127,9 +129,27 @@ impl RunCtx<'_> {
         self.plan.command == InstallCommand::Install
     }
 
-    fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
+    pub(super) fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
         self.plan.command == InstallCommand::Install
-            && has_existing_tree_to_reconcile(&self.opts.cwd, &self.manifests, required_nm_roots)
+            && has_existing_tree_to_reconcile(
+                &self.opts.cwd,
+                &self.plan,
+                &self.manifests,
+                required_nm_roots,
+                self.materializer.umask(),
+            )
+    }
+
+    pub(super) fn linked_folders<'a>(
+        &'a self,
+        required_nm_roots: &'a BTreeSet<String>,
+    ) -> LinkedFolders<'a> {
+        LinkedFolders::with_trees(
+            &self.opts.cwd,
+            &self.plan,
+            &self.manifests,
+            required_nm_roots,
+        )
     }
 
     pub(super) fn root_nm_abs(&self) -> PathBuf {

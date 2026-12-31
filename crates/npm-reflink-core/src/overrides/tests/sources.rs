@@ -95,7 +95,7 @@ fn a_git_override_replaces_the_original_range_on_every_npm() {
 
 #[test]
 fn a_folder_override_matches_the_folder_npm_linked() {
-    for value in ["$c", "file:stubs/c", "file:./stubs/c"] {
+    for value in ["$c", "file:stubs/c", "file:./stubs/c", "./stubs/c"] {
         let from_dependent: Vec<_> = sources(&linked_tree(), json!({ "a": { "c": value } }))
             .unwrap()
             .into_iter()
@@ -107,6 +107,7 @@ fn a_folder_override_matches_the_folder_npm_linked() {
     with_dependencies["stubs/c"]["dependencies"] = json!({ "a": "^1" });
     for (tree, value) in [
         (linked_tree(), "file:stubs/other"),
+        (linked_tree(), "./stubs/other"),
         (with_dependencies, "file:stubs/c"),
     ] {
         assert_unsupported(
@@ -144,6 +145,7 @@ fn source_overrides_npm_may_apply_to_some_versions_only_stay_unsupported() {
         "file:stubs/%63",
         "file:node_modules/c",
         "file:.",
+        ".",
     ] {
         assert_unsupported(
             sources(&linked_tree(), json!({ "a": { "c": value } })).map(|_| ()),

@@ -1,15 +1,13 @@
 use super::*;
 
-pub(crate) fn parse_dir_spec_path(spec: &str) -> Option<&str> {
-    let inner = spec.trim();
-    inner
-        .get(..5)
+pub(crate) fn folder_spec_path(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    if spec.starts_with('.') {
+        return Some(spec);
+    }
+    spec.get(..5)
         .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
-        .map(|_| &inner[5..])
-}
-
-pub(super) fn is_file_spec(spec: &str) -> bool {
-    parse_dir_spec_path(spec).is_some()
+        .map(|_| &spec[5..])
 }
 
 fn remote_tarball_urls_match(spec_url: &str, resolved: &str) -> bool {

@@ -271,7 +271,13 @@ pub(crate) fn evaluate_dir_collect(
 
 pub(super) fn in_place_blocker(cwd: &Path, lockfile: &Lockfile<'_>) -> Option<&'static str> {
     let packages = lockfile.packages.as_ref()?;
-    let orphans = match crate::extraneous::orphaned(packages) {
+    let orphans = match crate::extraneous::orphaned(packages).map(|mut orphans| {
+        let folders = packages
+            .iter()
+            .filter(|(loc, entry)| crate::extraneous::is_unlinked_folder(loc, entry));
+        orphans.extend(folders.map(|(loc, _)| loc.as_ref()));
+        orphans
+    }) {
         Ok(orphans) if orphans.is_empty() => return None,
         Ok(orphans) => orphans,
         Err(_) => return Some("the lockfile has extraneous entries npm can't install"),

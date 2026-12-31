@@ -1,9 +1,10 @@
 use std::{fs, path::Path};
 
 use crate::{
-    eligibility::{Plan, PlannedNodeKind, is_project_root},
+    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_project_root},
     fast_path::scripts::{
-        LifecycleEvent, decide_linked_workspace, decide_workspace_script, npm_runs_ignored_prepare,
+        LifecycleEvent, UnreviewedScript, decide_linked_workspace, decide_workspace_script,
+        make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
         script_package_for_node, workspace_events_for_install,
     },
     lockfile::{Manifest, ProjectManifests},
@@ -70,22 +71,80 @@ pub(crate) fn linked_events_for_install(
                 .collect(),
         );
     }
-    if npm_runs_ignored_prepare(policy, npm_major)
-        && let Some(cmd) = linked_prepare_script(cwd, link_target, manifests)
-    {
-        return vec![(LifecycleEvent::Prepare, cmd)];
+    workspace_events_for_install(policy, npm_major, folder_scripts(cwd, link_target))
+}
+
+fn folder_scripts(cwd: &Path, folder: &str) -> Vec<(LifecycleEvent, String)> {
+    read_pkg_install_scripts(&cwd.join(folder), true)
+}
+
+fn linked_folders<'p>(
+    plan: &'p Plan,
+    manifests: &'p ProjectManifests<'_>,
+) -> impl Iterator<Item = (&'p PlannedNode, &'p str)> {
+    plan.nodes.iter().filter_map(|node| match &node.kind {
+        PlannedNodeKind::Link { link_target }
+            if !plan.is_linked() && linked_project_manifest(manifests, link_target).is_none() =>
+        {
+            Some((node, link_target.as_str()))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn linked_folders_have_scripts(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> bool {
+    linked_folders(plan, manifests).any(|(_, folder)| !folder_scripts(cwd, folder).is_empty())
+}
+
+pub(crate) fn unreviewed_folders(
+    cwd: &Path,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+    policy: &Policy,
+) -> Vec<UnreviewedScript> {
+    if policy.ignore_scripts() || !policy.has_script_policy() {
+        return Vec::new();
     }
-    Vec::new()
+    linked_folders(plan, manifests)
+        .filter(|(node, folder)| policy.is_unreviewed(&unnamed_folder(node, folder)))
+        .filter_map(|(node, folder)| {
+            let scripts = folder_scripts(cwd, folder);
+            let package = ScriptPackage {
+                name: &node.name,
+                ..unnamed_folder(node, folder)
+            };
+            (!scripts.is_empty()).then(|| make_unreviewed_entry(&package, &scripts))
+        })
+        .collect()
+}
+
+fn unnamed_folder<'n>(node: &'n PlannedNode, folder: &'n str) -> ScriptPackage<'n> {
+    ScriptPackage {
+        path: folder,
+        name: "",
+        is_workspace: false,
+        ..script_package_for_node(node, true)
+    }
 }
 
 pub(crate) fn decide_link_script(
     policy: &Policy,
     npm_major: u32,
-    pkg: &ScriptPackage<'_>,
+    node: &PlannedNode,
     link_target: &str,
+    manifests: &ProjectManifests<'_>,
 ) -> Decision {
+    let pkg = &script_package_for_node(node, true);
     if is_project_root(link_target) {
         decide_linked_workspace(policy, npm_major, pkg)
+    } else if linked_project_manifest(manifests, link_target).is_none()
+        && !npm_runs_ignored_prepare(policy, npm_major)
+    {
+        policy.decide(&unnamed_folder(node, link_target))
     } else {
         decide_workspace_script(policy, npm_major, pkg)
     }
@@ -107,12 +166,7 @@ pub(crate) fn link_to_the_root_runs_scripts(
                 && !linked_events_for_install(cwd, link_target, manifests, policy, npm_major)
                     .is_empty()
                 && !matches!(
-                    decide_link_script(
-                        policy,
-                        npm_major,
-                        &script_package_for_node(node, true),
-                        link_target
-                    ),
+                    decide_link_script(policy, npm_major, node, link_target, manifests),
                     Decision::Skip(_)
                 )
         })

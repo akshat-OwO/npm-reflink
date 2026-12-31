@@ -232,6 +232,7 @@ impl<'a> IsolatedGraph<'a> {
                     return Err(IneligibleReason::NonWorkspaceLink {
                         path: loc.clone(),
                         target,
+                        detail: "npm omits it".to_owned(),
                     });
                 }
                 omitted_link_targets.insert(loc.as_str(), target);

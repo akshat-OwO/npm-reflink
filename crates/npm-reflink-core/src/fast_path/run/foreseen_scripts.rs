@@ -39,9 +39,10 @@ pub(in crate::fast_path) fn a_new_tree_runs_scripts(
     npm_major: u32,
 ) -> bool {
     plan.nodes.iter().any(|node| {
-        let package = script_package_for_node(node, true);
         let decision = match &node.kind {
-            PlannedNodeKind::Package { .. } if node.mutable => policy.decide(&package),
+            PlannedNodeKind::Package { .. } if node.mutable => {
+                policy.decide(&script_package_for_node(node, true))
+            }
             PlannedNodeKind::Link { link_target }
                 if !plan.is_linked()
                     && !linked_events_for_install(
@@ -53,7 +54,7 @@ pub(in crate::fast_path) fn a_new_tree_runs_scripts(
                     )
                     .is_empty() =>
             {
-                decide_link_script(policy, npm_major, &package, link_target)
+                decide_link_script(policy, npm_major, node, link_target, manifests)
             }
             _ => return false,
         };

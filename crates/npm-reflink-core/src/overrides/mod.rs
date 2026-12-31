@@ -5,9 +5,8 @@ use std::{
 
 use crate::{
     eligibility::{
-        IneligibleReason, edge_specs, git_entry_matches, is_inside_node_modules,
-        names_git_repository, parse_dir_spec_path, resolve_dep_location, resolve_link_target,
-        resolve_relpath_from,
+        IneligibleReason, edge_specs, folder_spec_path, git_entry_matches, is_inside_node_modules,
+        names_git_repository, resolve_dep_location, resolve_link_target, resolve_relpath_from,
     },
     lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
     npm_semver::{MAX_LENGTH, Range, Version, is_js_whitespace},

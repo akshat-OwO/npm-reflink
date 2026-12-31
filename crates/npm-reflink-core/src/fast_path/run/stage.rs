@@ -9,10 +9,9 @@ use super::RunCtx;
 use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
-    eligibility::{PlannedNodeKind, TarballSource},
     fast_path::{
-        BUNDLED_MISMATCH_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
-        UNWRITABLE_PROJECT_REASON,
+        BUNDLED_MISMATCH_REASON, EXISTING_TREE_REASON, NO_ROLLBACK_IDENTITY_REASON,
+        POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
         bundled::{
             BundlePlan, synthesize_omitted_bundles_into_plan, unshipped::leave_out_unshipped,
         },
@@ -20,7 +19,9 @@ use crate::{
         in_place::InPlace,
         is_unwritable_project_error,
         manifest_bins::registry_manifest_bins,
-        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
+        materialize::{
+            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
+        },
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -34,13 +35,12 @@ use crate::{
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{
-            LifecycleEvent, ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
-            plan::resolve_plan_scripts, read_pkg_install_scripts, script_package_for_node,
+            ResolvedPlanScripts, ScriptPlanOutcome, linked_install_scripts,
+            plan::resolve_plan_scripts, read_pkg_install_scripts,
         },
         store_access::collect_unique_integrities,
     },
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, format_hidden_lockfile},
-    policy::{Decision, ScriptPackage},
     store::{Integrity, Store, StoreEntry},
     umask::Umask,
 };
@@ -177,6 +177,13 @@ pub(super) fn resolve_scripts(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
         ));
     }
+    if resolved_scripts.runs_scripts()
+        && ctx
+            .linked_folders(&collect_top_nm_roots(&ctx.plan))
+            .lack_planned_entries()
+    {
+        return Ok(ControlFlow::Break(ctx.emit_fallback(EXISTING_TREE_REASON)));
+    }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(
             ctx.emit_fallback(POST_RESOLVE_SCRIPTS_REASON),
@@ -188,42 +195,6 @@ pub(super) fn resolve_scripts(
             Err(reason) => return Ok(ControlFlow::Break(ctx.emit_fallback(&reason))),
         };
     Ok(ControlFlow::Continue((resolved_scripts, manifest_bins)))
-}
-
-pub(super) fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
-    let unknown_integrity_runs = ctx.plan.integrity_fetches.iter().any(|(path, fetch)| {
-        let resolved = match &fetch.source {
-            TarballSource::Resolved { resolved, .. } => Some(resolved.as_str()),
-            TarballSource::Packument { .. } => None,
-        };
-        fetch.has_install_script
-            && ctx.policy.decide(&ScriptPackage {
-                path,
-                name: &fetch.name,
-                version: fetch.version.as_deref(),
-                resolved,
-                is_workspace: false,
-                in_bundle: false,
-                has_install_script: true,
-            }) == Decision::Run
-    });
-    unknown_integrity_runs
-        || ctx.plan.nodes.iter().any(|node| {
-            let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
-                return false;
-            };
-            let runs_scripts = |entry: &StoreEntry| {
-                read_pkg_install_scripts(entry.path(), false)
-                    .iter()
-                    .any(|(event, _)| *event != LifecycleEvent::Prepare)
-            };
-            node.mutable
-                && ctx.policy.decide(&script_package_for_node(node, true)) == Decision::Run
-                && Integrity::parse(integrity)
-                    .ok()
-                    .and_then(|integrity| store.lookup(&integrity))
-                    .is_none_or(|entry| runs_scripts(&entry))
-        })
 }
 
 pub(super) fn runs_scripts_whatever_the_probe_finds(

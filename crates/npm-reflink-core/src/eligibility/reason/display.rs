@@ -149,12 +149,11 @@ impl fmt::Display for IneligibleReason {
             Self::LockfileFormatMismatch { detail } => {
                 write!(f, "lockfile format differs from `package.json`: {detail}")
             }
-            Self::NonWorkspaceLink { path, target } => {
-                write!(
-                    f,
-                    "non-workspace link `{path}` -> `{target}` is not eligible in v1"
-                )
-            }
+            Self::NonWorkspaceLink {
+                path,
+                target,
+                detail,
+            } => write!(f, "non-workspace link `{path}` -> `{target}`: {detail}"),
             Self::MissingLinkTarget { path, target } => {
                 write!(
                     f,

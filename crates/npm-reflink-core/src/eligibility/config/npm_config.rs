@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     counters::{self, Counter},
+    extraneous::UnlinkedFolders,
     ideal_tree::FlagWalk,
 };
 
@@ -234,6 +235,17 @@ impl NpmConfig {
             .as_deref()
             .and_then(parse_npm_semver_str)
             .map(|version| version >= (11, 11, 1))
+    }
+
+    pub(crate) fn unlinked_folders(&self) -> Option<UnlinkedFolders> {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.unlinked_folders(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(UnlinkedFolders::of_npm),
+        }
     }
 
     pub(crate) fn optional_set_rule(&self) -> OptionalSetRule {

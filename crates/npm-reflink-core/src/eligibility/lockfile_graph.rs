@@ -109,7 +109,7 @@ impl<'a> LockfileGraph<'a> {
     ) -> Self {
         let checks_directories = allow_directory.is_some_and(|mode| mode != AllowSourceMode::All);
         for edge in sources {
-            let is_directory = is_file_spec(&edge.value);
+            let is_directory = folder_spec_path(&edge.value).is_some();
             if is_directory && checks_directories {
                 continue;
             }

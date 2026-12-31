@@ -40,7 +40,7 @@ fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
         assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
     }
     f.write_generation(dir, &NEW);
-    for file in DOT_FILES {
+    for file in f.dot_files() {
         fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
         fs::write(dir.join(file), file).unwrap();
     }
@@ -137,7 +137,7 @@ fn check_next_install(f: &Fixture, dir: &Path, scenario: &Scenario, expected: &[
         problems.push(format!("{} left {left:?}", answer["status"]));
     }
     if scenario.command == "install" {
-        for file in DOT_FILES {
+        for file in f.dot_files() {
             if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(file) {
                 problems.push(format!("{} lost {file}", answer["status"]));
             }
@@ -354,15 +354,25 @@ enum Fault {
     DiskFull,
 }
 
+#[test]
+fn an_interrupted_update_of_a_linked_folder_is_finished_by_the_next_install() {
+    for fault in [Fault::KillThenInstall, Fault::KillThenCi, Fault::DiskFull] {
+        exercise_in(&Fixture::with_linked_folder(), &[CI, IN_PLACE], fault);
+    }
+}
+
 fn exercise(scenarios: &[Scenario], fault: Fault) {
+    exercise_in(&Fixture::new(), scenarios, fault);
+}
+
+fn exercise_in(f: &Fixture, scenarios: &[Scenario], fault: Fault) {
     if !cfg!(debug_assertions) {
         return;
     }
-    let f = Fixture::new();
-    let expected = expected_trees(&f);
+    let expected = expected_trees(f);
     let mut failures = Vec::new();
     for (index, scenario) in scenarios.iter().enumerate() {
-        let hits = trace(&f, &f.tmp.path().join(format!("trace-{index}")), scenario);
+        let hits = trace(f, &f.tmp.path().join(format!("trace-{index}")), scenario);
         assert!(!hits.is_empty(), "{}: no step was traced", scenario.label);
         let mut seen = BTreeSet::new();
         for hit in &hits {
@@ -374,17 +384,17 @@ fn exercise(scenarios: &[Scenario], fault: Fault) {
             }
             assert!(seen.insert(at), "{}: duplicate {at}", scenario.label);
             let dir = f.tmp.path().join(format!("case-{index}-{}", seen.len()));
-            prepare(&f, &dir, scenario);
+            prepare(f, &dir, scenario);
             let problems = match fault {
-                Fault::DiskFull => disk_full(&f, &dir, scenario, &expected, at),
+                Fault::DiskFull => disk_full(f, &dir, scenario, &expected, at),
                 Fault::KillThenInstall | Fault::KillThenCi => {
                     let out = f.run(&dir, scenario.command, &format!("{},{at}", scenario.given));
                     if out.status.code() != Some(KILLED) {
                         format!("not killed: {}", stderr_str(&out))
                     } else if matches!(fault, Fault::KillThenInstall) {
-                        check_next_install(&f, &dir, scenario, &expected)
+                        check_next_install(f, &dir, scenario, &expected)
                     } else {
-                        check_next_ci(&f, &dir, &expected)
+                        check_next_ci(f, &dir, &expected)
                     }
                 }
             };

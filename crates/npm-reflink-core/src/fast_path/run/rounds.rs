@@ -4,13 +4,10 @@ use std::{
     time::Instant,
 };
 
-use super::{
-    Pass, RunCtx,
-    stage::{runs_scripts_whatever_the_probe_finds, will_run_scripts},
-};
+use super::{Pass, RunCtx, stage::runs_scripts_whatever_the_probe_finds};
 use crate::{
     cacache::{CacacheBridge, sha1_content_path},
-    eligibility::PlannedNodeKind,
+    eligibility::{PlannedNodeKind, TarballSource},
     fast_path::{
         CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
         POST_RESOLVE_SCRIPTS_REASON,
@@ -24,11 +21,13 @@ use crate::{
         prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
         prefetch_session::{self, EarlyStaging},
         result::{FastPathError, FastPathResult, FastPathStatus},
+        scripts::{LifecycleEvent, read_pkg_install_scripts, script_package_for_node},
         store_access::{
             collect_sha1s, collect_unique_integrities, open_cacache_bridge, store_check_summary,
         },
     },
     git_cache::PackWarning,
+    policy::{Decision, ScriptPackage},
     progress,
     store::{Integrity, Store, StoreEntry},
     store_lock::StoreReadGuard,
@@ -66,6 +65,42 @@ impl<'s> Rounds<'s> {
     pub(super) fn has_session(&self) -> bool {
         self.session.is_some()
     }
+}
+
+fn will_run_scripts(ctx: &RunCtx<'_>, store: &Store) -> bool {
+    let unknown_integrity_runs = ctx.plan.integrity_fetches.iter().any(|(path, fetch)| {
+        let resolved = match &fetch.source {
+            TarballSource::Resolved { resolved, .. } => Some(resolved.as_str()),
+            TarballSource::Packument { .. } => None,
+        };
+        fetch.has_install_script
+            && ctx.policy.decide(&ScriptPackage {
+                path,
+                name: &fetch.name,
+                version: fetch.version.as_deref(),
+                resolved,
+                is_workspace: false,
+                in_bundle: false,
+                has_install_script: true,
+            }) == Decision::Run
+    });
+    unknown_integrity_runs
+        || ctx.plan.nodes.iter().any(|node| {
+            let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
+                return false;
+            };
+            let runs_scripts = |entry: &StoreEntry| {
+                read_pkg_install_scripts(entry.path(), false)
+                    .iter()
+                    .any(|(event, _)| *event != LifecycleEvent::Prepare)
+            };
+            node.mutable
+                && ctx.policy.decide(&script_package_for_node(node, true)) == Decision::Run
+                && Integrity::parse(integrity)
+                    .ok()
+                    .and_then(|integrity| store.lookup(&integrity))
+                    .is_none_or(|entry| runs_scripts(&entry))
+        })
 }
 
 pub(super) fn ensure_store_entries(

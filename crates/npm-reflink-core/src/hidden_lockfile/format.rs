@@ -175,6 +175,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
             }
         }
 
+        plan.recomputed.apply(ws_target, &mut entry);
         packages.insert(ws_target.clone(), Value::Object(entry));
     }
 

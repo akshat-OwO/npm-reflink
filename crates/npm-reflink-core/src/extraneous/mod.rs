@@ -186,6 +186,64 @@ pub(crate) fn orphaned<'a>(
     Ok(orphans)
 }
 
+pub(crate) fn is_unlinked_folder(loc: &str, entry: &LockfilePackage<'_>) -> bool {
+    entry.extraneous && !entry.link && !loc.is_empty() && !is_inside_node_modules(loc)
+}
+
+pub(crate) fn without_packages<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+) -> BTreeSet<&'a str> {
+    let linked: BTreeSet<&str> = packages
+        .values()
+        .filter_map(|entry| resolve_link_target(packages, entry))
+        .collect();
+    packages
+        .iter()
+        .filter(|(loc, entry)| is_unlinked_folder(loc, entry))
+        .map(|(loc, _)| loc.as_ref())
+        .filter(|loc| !workspace_paths.contains(*loc) && !linked.contains(loc))
+        .filter(|loc| {
+            let nested = format!("{loc}/node_modules/");
+            !packages.keys().any(|other| other.starts_with(&nested))
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnlinkedFolders {
+    Kept,
+    Dropped,
+    KeptInsideFolders,
+}
+
+impl UnlinkedFolders {
+    pub(crate) fn of_npm(version: (u32, u32, u32)) -> Self {
+        if version < (11, 15, 0) {
+            Self::Kept
+        } else if version < (11, 17, 0) {
+            Self::Dropped
+        } else {
+            Self::KeptInsideFolders
+        }
+    }
+
+    pub(crate) fn keeps(
+        self,
+        packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+        loc: &str,
+    ) -> bool {
+        match self {
+            Self::Kept => true,
+            Self::Dropped => false,
+            Self::KeptInsideFolders => {
+                std::iter::successors(loc.rsplit_once('/'), |(dir, _)| dir.rsplit_once('/'))
+                    .any(|(dir, _)| packages.contains_key(dir))
+            }
+        }
+    }
+}
+
 pub(crate) const UNFLAGGED: &str = "nothing depends on this entry, so npm prunes it although the \
                                     lockfile doesn't mark it extraneous";
 
@@ -203,9 +261,10 @@ pub(crate) fn pruned_locations<'a>(
     legacy_peer_deps: bool,
     rules: &[PeerOptionalRule],
     unflagged: Unflagged,
+    folders: UnlinkedFolders,
 ) -> Result<Unplanned<'a>, (String, String)> {
     let mut flagged = flagged(packages);
-    let orphans = orphaned(packages)?;
+    let mut orphans = orphaned(packages)?;
     let computed_by_rule: Vec<BTreeSet<&'a str>> = rules
         .iter()
         .map(|&rule| computed_extraneous(packages, workspace_paths, legacy_peer_deps, rule))
@@ -241,6 +300,15 @@ pub(crate) fn pruned_locations<'a>(
         }
     }
     check_prunable(packages, &pruned, workspace_paths)?;
+    let kept: Vec<&'a str> = pruned
+        .iter()
+        .copied()
+        .filter(|loc| !is_inside_node_modules(loc) && folders.keeps(packages, loc))
+        .collect();
+    for loc in kept {
+        pruned.remove(loc);
+        orphans.insert(loc);
+    }
     Ok((pruned, orphans))
 }
 

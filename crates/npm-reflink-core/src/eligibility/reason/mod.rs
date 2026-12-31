@@ -125,6 +125,8 @@ pub enum IneligibleReason {
     NonWorkspaceLink {
         path: String,
         target: String,
+        #[serde(default)]
+        detail: String,
     },
     MissingLinkTarget {
         path: String,
@@ -228,7 +230,7 @@ impl IneligibleReason {
             Self::TopEntryRewrite { .. } => {
                 "lockfile entry npm rewrites from `package.json`".to_owned()
             }
-            Self::NonWorkspaceLink { .. } => "non-workspace link (not eligible in v1)".to_owned(),
+            Self::NonWorkspaceLink { detail, .. } => format!("non-workspace link: {detail}"),
             Self::MissingLinkTarget { .. } => "link to a missing lockfile target".to_owned(),
             Self::IncompatiblePlatform { .. } => {
                 "required package is incompatible with the platform".to_owned()
@@ -260,9 +262,8 @@ impl IneligibleReason {
 
     pub(super) fn group_item(&self) -> Option<String> {
         match self {
-            Self::NonWorkspaceLink { path, target } | Self::MissingLinkTarget { path, target } => {
-                Some(format!("{path} -> {target}"))
-            }
+            Self::NonWorkspaceLink { path, target, .. }
+            | Self::MissingLinkTarget { path, target } => Some(format!("{path} -> {target}")),
             other => other.lockfile_path().map(str::to_owned),
         }
     }
