@@ -73,6 +73,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     }
 
     let mut install_strategy = InstallStrategy::Hoisted;
+    let mut deprecated_layout = None;
     for (source, layer) in &layers {
         if let Some(val) = &layer.install_strategy {
             install_strategy = sink.check(
@@ -80,25 +81,36 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
                 || install_strategy,
             )?;
         }
-        if let Some(val) = &layer.legacy_bundling
-            && sink.check(unwrap_config_value("legacy-bundling", *source, val), || {
-                false
-            })?
-        {
-            install_strategy = InstallStrategy::Nested;
-        }
-        if let Some(val) = &layer.global_style
-            && sink.check(unwrap_config_value("global-style", *source, val), || false)?
-        {
-            install_strategy = InstallStrategy::Shallow;
+        for (key, val, strategy) in [
+            (
+                "legacy-bundling",
+                &layer.legacy_bundling,
+                InstallStrategy::Nested,
+            ),
+            (
+                "global-style",
+                &layer.global_style,
+                InstallStrategy::Shallow,
+            ),
+        ] {
+            let Some(val) = val else { continue };
+            let is_on = sink.check(unwrap_config_value(key, *source, val), || false)?;
+            deprecated_layout = Some((key, is_on));
+            if is_on {
+                install_strategy = strategy;
+            }
         }
     }
-    let npm_warns_of_deprecated_layout = layers
-        .iter()
-        .any(|(_, layer)| layer.global_style.is_some() || layer.legacy_bundling.is_some());
+    if let Some((key, is_on)) = deprecated_layout {
+        sink.report(IneligibleReason::UnsupportedConfigOption {
+            key: key.to_owned(),
+            value: is_on.to_string(),
+            detail: "npm warns that this setting is deprecated".to_owned(),
+            path: None,
+        })?;
+    }
     match install_strategy {
-        InstallStrategy::Hoisted => {}
-        InstallStrategy::Shallow if !npm_warns_of_deprecated_layout => {}
+        InstallStrategy::Hoisted | InstallStrategy::Shallow => {}
         InstallStrategy::Linked => {
             if !config.supports_modern_linked_layout() {
                 sink.report(IneligibleReason::UnsupportedInstallStrategy {
@@ -106,7 +118,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
                 })?;
             }
         }
-        InstallStrategy::Nested | InstallStrategy::Shallow => {
+        InstallStrategy::Nested => {
             sink.report(IneligibleReason::UnsupportedInstallStrategy {
                 strategy: install_strategy.as_str().to_owned(),
             })?;

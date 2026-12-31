@@ -244,29 +244,22 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
         ("workspaces = false", "workspaces"),
         ("workspace[] = @demo/pkg-a", "workspace"),
         ("bin-links = false", "bin-links"),
+        ("legacy-bundling = true", "legacy-bundling"),
+        ("legacy-bundling = false", "legacy-bundling"),
+        ("global-style = true", "global-style"),
+        ("global-style = false", "global-style"),
+        (
+            "install-strategy = shallow\nglobal-style = false",
+            "global-style",
+        ),
+        (
+            "install-strategy = shallow\nlegacy-bundling = false",
+            "legacy-bundling",
+        ),
     ] {
         assert_unsupported_config(
             &Eligibility::evaluate("ci", &[], &cfg_rc(rc), &lock, &manifests),
             key,
-        );
-    }
-    for (rc, strat) in [
-        ("legacy-bundling = true", "nested"),
-        ("global-style = true", "shallow"),
-        (
-            "install-strategy = shallow\nglobal-style = false",
-            "shallow",
-        ),
-        (
-            "install-strategy = shallow\nlegacy-bundling = false",
-            "shallow",
-        ),
-    ] {
-        assert_eq!(
-            Eligibility::evaluate("ci", &[], &cfg_rc(rc), &lock, &manifests),
-            Eligibility::Ineligible(IneligibleReason::UnsupportedInstallStrategy {
-                strategy: strat.to_owned()
-            })
         );
     }
 
