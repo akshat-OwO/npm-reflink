@@ -133,6 +133,24 @@ fn keeps_credentials_on_the_host_they_are_for() {
             Some("Bearer repo-a"),
         ),
         (
+            "the token of a registry over https, at its port over http",
+            "registry=https://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "http://mirror.test:443/repo-b/react/-/react-19.0.0.tgz",
+            None,
+        ),
+        (
+            "the token of a registry over http, at its port over https",
+            "registry=http://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "https://mirror.test:80/repo-b/react/-/react-19.0.0.tgz",
+            None,
+        ),
+        (
+            "the token of a registry over https, at the default port over http",
+            "registry=https://mirror.test/repo-a/\n//mirror.test/repo-a/:_authToken=repo-a",
+            "http://mirror.test/repo-b/react/-/react-19.0.0.tgz",
+            Some("Bearer repo-a"),
+        ),
+        (
             "the token of the same host at another port",
             "registry=https://mirror.test:8443/\n//mirror.test:8443/:_authToken=port",
             mirror,

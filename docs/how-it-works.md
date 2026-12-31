@@ -107,10 +107,9 @@ npm-reflink uses a cached packument at any age, where npm would ask the registry
 
 A lockfile written against a mirror keeps the mirror's URLs, and npm downloads from them whatever `registry` is set to. The Fast-Path does the same. It uses the stored copy, or downloads from the URL npm would use after `replace-registry-host`, and leaves `resolved` in both lockfiles as npm does. A login goes only to the host it is configured for, also after a redirect.
 
-These entries stay with npm:
+Where `allow-remote` isn't `all`, which is the default on npm 12, these entries stay with npm. npm refuses most of them with `EALLOWREMOTE`.
 
-- where `allow-remote` isn't `all`, so by default on npm 12. npm refuses most of them with `EALLOWREMOTE`;
-- where npm would name a package for `allowScripts` after its dependents, because its URL has a query or isn't `<name>-<version>.tgz` under `/-/`, and the project lists allowed scripts or depends on it through an `npm:` alias.
+On any registry, npm takes a package's name for `allowScripts` from its dependents when the tarball URL has a query or isn't `<name>-<version>.tgz` under `/-/`. If the project lists allowed or denied scripts, or renames that package with an `npm:` alias, the install goes to npm.
 
 ### Registry checks and timing
 

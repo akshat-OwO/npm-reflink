@@ -157,13 +157,7 @@ fn arborist_may_replace_host(url: &ParsedHttpUrl, replace_registry_host: &str) -
 
 fn pacote_replaces_host(url: &ParsedHttpUrl, replace_registry_host: &str) -> bool {
     let rrh = normalized_replace_registry_host(replace_registry_host);
-    let default_port = if url.scheme == "https" { 443 } else { 80 };
-    let host = if url.port == default_port {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
-    rrh != "never" && (rrh == "always" || rrh == host)
+    rrh != "never" && (rrh == "always" || rrh == url.host_with_port())
 }
 
 fn pacote_remote_fetch_url(

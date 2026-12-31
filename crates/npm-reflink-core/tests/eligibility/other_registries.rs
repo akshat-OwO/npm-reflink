@@ -3,6 +3,8 @@ use super::*;
 const MIRROR: &str = "https://mirror.example.com/foo/-/foo-1.0.0.tgz";
 const LEGACY: &str = "https://mirror.example.com/foo/download/foo-1.0.0.tgz";
 
+const MOVED: &str = "https://npm.corp.example/repo/foo/-/foo-1.0.0.tgz";
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     FetchedFrom(String),
@@ -67,7 +69,6 @@ fn downloads_from_the_url_npm_would_use() {
     let query = "https://mirror.example.com/foo/download/foo-1.0.0.tgz?cache=0&other_urls=a%2Fb";
     let login = "https://me:pw@mirror.example.com/foo/-/foo-1.0.0.tgz";
     let corp = "registry=https://npm.corp.example/repo/\n";
-    let moved = "https://npm.corp.example/repo/foo/-/foo-1.0.0.tgz";
     let replacing = |host: &str| format!("{corp}replace-registry-host={host}");
     for npm in ["10.9.11", "11.21.3", "12.2.3"] {
         for (rc, resolved, expected) in [
@@ -75,10 +76,10 @@ fn downloads_from_the_url_npm_would_use() {
             (String::new(), http, from(http)),
             (String::new(), query, from(query)),
             (corp.to_owned(), MIRROR, from(MIRROR)),
-            (corp.to_owned(), npmjs, from(moved)),
+            (corp.to_owned(), npmjs, from(MOVED)),
             (replacing("never"), npmjs, from(npmjs)),
-            (replacing("always"), MIRROR, from(moved)),
-            (replacing("mirror.example.com"), MIRROR, from(moved)),
+            (replacing("always"), MIRROR, from(MOVED)),
+            (replacing("mirror.example.com"), MIRROR, from(MOVED)),
             (replacing("other.example.com"), MIRROR, from(MIRROR)),
             (replacing("always"), query, Outcome::OnlyStored),
             (replacing("always"), login, Outcome::OnlyStored),
@@ -98,6 +99,10 @@ fn leaves_script_names_only_npm_can_tell_to_npm() {
     let aliased = r#"{"foo":"npm:bar@1.0.0"}"#;
     let plain = r#"{"foo":"1.0.0"}"#;
     let allowing = r#","allowScripts":{"foo":true}"#;
+    let denying = r#","allowScripts":{"foo":false}"#;
+    let own = "registry=https://mirror.example.com/";
+    let moving = "registry=https://npm.corp.example/repo/\nreplace-registry-host=always";
+    let moved = "https://npm.corp.example/repo/foo/download/foo-1.0.0.tgz";
     for (npm, dependencies, manifest, rc, resolved, expected) in [
         ("11.21.3", plain, "", "", LEGACY, from(LEGACY)),
         ("11.21.3", plain, allowing, "", MIRROR, from(MIRROR)),
@@ -110,6 +115,18 @@ fn leaves_script_names_only_npm_can_tell_to_npm() {
             LEGACY,
             Outcome::LeftToNpm,
         ),
+        ("11.21.3", plain, "", moving, LEGACY, from(moved)),
+        (
+            "11.21.3",
+            plain,
+            denying,
+            moving,
+            LEGACY,
+            Outcome::LeftToNpm,
+        ),
+        ("11.21.3", plain, denying, own, LEGACY, Outcome::LeftToNpm),
+        ("11.21.3", plain, "", own, LEGACY, from(LEGACY)),
+        ("11.21.3", plain, denying, moving, MIRROR, from(MOVED)),
         ("11.21.3", aliased, "", "", LEGACY, Outcome::LeftToNpm),
         ("10.9.11", aliased, allowing, "", LEGACY, from(LEGACY)),
     ] {

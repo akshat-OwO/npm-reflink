@@ -309,3 +309,78 @@ fn npm_refuses_the_lockfiles_registry_where_allow_remote_does() {
         vanilla.join("node_modules").exists()
     );
 }
+
+#[test]
+fn a_denied_script_stays_denied_when_npm_moves_its_url() {
+    if !assert_npm_available() || !active_npm_has_script_policy() {
+        return;
+    }
+    let scripted = Pkg::new(
+        "scripted-pkg",
+        &[(
+            "package.json",
+            br#"{"name":"scripted-pkg","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('fs').writeFileSync('built.txt', '')\""}}"#,
+            0o644,
+        )],
+    );
+    let f = Fixture::new(vec![scripted.clone()], &[]);
+    let registry = Host::new(move |_| {
+        Some(HttpReply::ok(
+            "application/octet-stream",
+            scripted.tgz.clone(),
+        ))
+    });
+    let project = |label: &str| {
+        let dir = f.project(label);
+        for (file, field) in [
+            ("package.json", None),
+            ("package-lock.json", Some("packages")),
+        ] {
+            let path = dir.join(file);
+            let mut json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            if field.is_some() {
+                let entry = &mut json["packages"]["node_modules/scripted-pkg"];
+                entry["resolved"] =
+                    "http://mirror.test/scripted-pkg/download/scripted-pkg-1.0.0.tgz".into();
+                entry["hasInstallScript"] = true.into();
+            } else {
+                json["allowScripts"] = serde_json::json!({ "scripted-pkg": false });
+            }
+            write_json_file(&path, &json);
+        }
+        let config = format!(
+            "registry={}\nreplace-registry-host=always\n{}",
+            registry.server.url("/"),
+            allow_remote_tarballs()
+        );
+        fs::write(dir.join(".npmrc"), config).unwrap();
+        dir
+    };
+    let vanilla = project("vanilla");
+    let npm = f
+        .npm(&vanilla, &f.dir("vanilla-cache"), WITH_SCRIPTS)
+        .output()
+        .unwrap();
+    assert_ok(&npm, "vanilla npm ci");
+    let hooked = project("hooked");
+    let out = f
+        .hooked(
+            &hooked,
+            &f.dir("cache"),
+            &f.dir("store"),
+            WITH_SCRIPTS,
+            NATIVE,
+        )
+        .output()
+        .unwrap();
+    assert_ok(&out, "hooked npm ci");
+    let log = stderr_str(&out);
+    assert!(log.contains("hook fallback"), "{log}");
+    assert!(
+        !hooked.join("node_modules/scripted-pkg/built.txt").exists(),
+        "{log}"
+    );
+    assert_same_install(&vanilla, &hooked, "denied script");
+    assert_eq!(messages(&log), messages(&stderr_str(&npm)));
+}

@@ -35,22 +35,22 @@ pub(super) fn tarball_integrity(
 }
 
 impl PlanContext<'_> {
-    fn names_scripts_by_edge(&self, loc: &str, resolved: &str, is_renamed: bool) -> bool {
-        if version_from_tgz(resolved).is_some() && !resolved.contains('?') {
-            return false;
-        }
-        let is_alias = is_renamed
-            || self
-                .graph
-                .incoming_specs
-                .get(loc)
+    fn names_scripts_by_edge(
+        &self,
+        resolved: &str,
+        is_renamed: bool,
+        incoming_specs: Option<&Vec<&str>>,
+    ) -> bool {
+        let depends_on_name = is_renamed
+            || self.manifests.root.allow_scripts.is_some()
+            || self.config.lists_allowed_scripts()
+            || incoming_specs
                 .into_iter()
                 .flatten()
                 .any(|spec| spec.trim().starts_with("npm:"));
-        self.config.defines_script_policy_keys()
-            && (is_alias
-                || self.manifests.root.allow_scripts.is_some()
-                || self.config.lists_allowed_scripts())
+        depends_on_name
+            && self.config.defines_script_policy_keys()
+            && (resolved.contains('?') || version_from_tgz(resolved).is_none())
     }
 }
 
@@ -118,6 +118,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
         let has_sha512_integrity = lock_integrity.is_some_and(|raw| Integrity::parse(raw).is_ok());
 
+        let incoming_specs = graph.incoming_specs.get(loc_str);
         let mut registry_fetch = None;
         let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
             Some(resolved) => {
@@ -130,14 +131,14 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     &mut self.registry_urls,
                     workspace_paths,
                     graph.edges_in.get(loc_str),
-                    graph.incoming_specs.get(loc_str),
+                    incoming_specs,
                 ) {
                     Ok(fetch)
-                        if fetch.is_elsewhere
+                        if !fetch.is_remote_tarball
                             && ctx.names_scripts_by_edge(
-                                loc_str,
                                 resolved,
                                 pkg_name != folder_name,
+                                incoming_specs,
                             ) =>
                     {
                         self.sink.report(IneligibleReason::NonRegistryResolved {
@@ -163,7 +164,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 loc_str,
                 entry.version.as_deref(),
                 effective,
-                graph.incoming_specs.get(loc_str),
+                incoming_specs,
             ) {
                 Ok(()) => Ok(None),
                 Err(reason) => {

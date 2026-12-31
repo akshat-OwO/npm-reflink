@@ -145,7 +145,6 @@ pub(super) fn validate_registry_resolved<'e>(
             allow_remote_all: false,
             is_root,
             is_remote_tarball: true,
-            is_elsewhere: false,
         });
     }
 
@@ -180,10 +179,9 @@ pub(super) fn validate_registry_resolved<'e>(
             .is_some_and(|reg| resolved_url.matches_registry(reg))
         && resolved_url.path.contains("/-/");
 
-    let is_elsewhere = !matches_effective_configured && !matches_default_npm;
     let npm_fetches_it =
         effective_url.is_some() && effective.allow_remote_mode() == AllowSourceMode::All;
-    if is_elsewhere && !npm_fetches_it {
+    if !matches_effective_configured && !matches_default_npm && !npm_fetches_it {
         return Err(IneligibleReason::NonRegistryResolved {
             path: loc.to_owned(),
             resolved: Some(resolved.to_owned()),
@@ -220,7 +218,6 @@ pub(super) fn validate_registry_resolved<'e>(
             && matches_effective_configured,
         is_root: false,
         is_remote_tarball: false,
-        is_elsewhere,
     })
 }
 
@@ -247,7 +244,6 @@ pub(super) struct RegistryFetch {
     pub(super) allow_remote_all: bool,
     pub(super) is_root: bool,
     pub(super) is_remote_tarball: bool,
-    pub(super) is_elsewhere: bool,
 }
 
 fn check_incoming_registry_specs(
