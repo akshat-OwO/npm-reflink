@@ -60,7 +60,7 @@ fn git_node(decision: &Eligibility) -> (String, bool) {
 }
 
 #[test]
-fn an_entry_without_a_sha512_behind_a_git_dependency_is_not_fetched_first() {
+fn a_linked_entry_without_a_sha512_before_a_git_dependency_is_not_fetched_first() {
     let tmp = TempDir::new().unwrap();
     write_git_project(tmp.path(), GIT_SPEC, GIT_RESOLVED, true);
     let sha1 = format!("sha1-{}=", "A".repeat(27));
@@ -91,6 +91,14 @@ fn an_entry_without_a_sha512_behind_a_git_dependency_is_not_fetched_first() {
                 &dirs,
             )
             .decision;
+            if fetch_misses && npmrc.is_empty() {
+                assert_eq!(git_node(&dec).0, GIT_RESOLVED);
+                let Eligibility::Eligible(plan) = &dec else {
+                    unreachable!()
+                };
+                assert!(plan.integrity_fetches.keys().eq(["node_modules/via"]));
+                continue;
+            }
             assert!(
                 matches!(&dec, Eligibility::Ineligible(IneligibleReason::UnsupportedIntegrity { path, integrity, .. }) if path == "node_modules/via" && *integrity == sha1)
             );

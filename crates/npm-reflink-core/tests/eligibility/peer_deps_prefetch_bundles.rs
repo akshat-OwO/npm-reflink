@@ -164,6 +164,7 @@ fn plan_prefetch_lists_nodes_the_hook_can_fetch_as_npm() {
         plan.prefetch
     };
     let spec = |allow_remote_all| PrefetchSpec {
+        rewritten: None,
         allow_remote_all,
         is_root: false,
         is_remote_tarball: false,

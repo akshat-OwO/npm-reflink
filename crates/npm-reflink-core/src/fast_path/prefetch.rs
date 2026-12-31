@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    eligibility::{Plan, PlannedNodeKind},
+    eligibility::{Plan, PlannedNode, PlannedNodeKind, TarballSource},
     fast_path::{
         git::{GitPrepareRequest, GitProbeRequest},
         result::{FastPathResult, FastPathStatus},
@@ -16,7 +16,12 @@ use crate::{
 pub struct PrefetchRequest {
     pub location: String,
     pub name: String,
-    pub resolved: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packument: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -27,6 +32,29 @@ pub struct PrefetchRequest {
     pub cache_only: bool,
 }
 
+impl PrefetchRequest {
+    fn new(location: &str, name: &str, source: &TarballSource, integrity: Option<String>) -> Self {
+        let (resolved, spec, packument) = match source {
+            TarballSource::Resolved {
+                resolved,
+                rewritten,
+            } => (Some(resolved), rewritten.as_ref(), None),
+            TarballSource::Packument { url, version } => (None, Some(version), Some(url)),
+        };
+        Self {
+            location: location.to_owned(),
+            name: name.to_owned(),
+            resolved: resolved.cloned(),
+            spec: spec.map(|wanted| format!("{name}@{wanted}")),
+            packument: packument.cloned(),
+            integrity,
+            allow_remote_all: false,
+            is_root: false,
+            cache_only: false,
+        }
+    }
+}
+
 pub(crate) fn prefetch_requests(
     plan: &Plan,
     missing: &[Integrity],
@@ -34,53 +62,81 @@ pub(crate) fn prefetch_requests(
     let mut wanted: BTreeSet<String> = missing.iter().map(Integrity::to_sri).collect();
     let mut requests = Vec::with_capacity(wanted.len());
     for node in &plan.nodes {
-        let PlannedNodeKind::Package {
-            integrity,
-            resolved: Some(resolved),
-            derived: None,
-        } = &node.kind
-        else {
+        let PlannedNodeKind::Package { integrity, .. } = &node.kind else {
             continue;
         };
-        let Some(spec) = plan.prefetch.get(&node.path) else {
-            continue;
-        };
-        if wanted.remove(integrity) {
-            requests.push(PrefetchRequest {
-                location: node.path.clone(),
-                name: node.name.clone(),
-                resolved: resolved.clone(),
-                integrity: Some(integrity.clone()),
-                allow_remote_all: spec.allow_remote_all,
-                is_root: spec.is_root,
-                cache_only: false,
-            });
+        if wanted.contains(integrity)
+            && let Some(request) = package_request(plan, node)
+        {
+            wanted.remove(integrity);
+            requests.push(request);
         }
     }
     wanted.is_empty().then_some(requests)
 }
 
-pub(crate) fn integrity_fetch_requests(plan: &Plan) -> impl Iterator<Item = PrefetchRequest> + '_ {
+fn package_request(plan: &Plan, node: &PlannedNode) -> Option<PrefetchRequest> {
+    let PlannedNodeKind::Package {
+        integrity,
+        resolved,
+        derived,
+    } = &node.kind
+    else {
+        return None;
+    };
+    let Some(resolved) = resolved else {
+        let location = plan.source_lockfile_path(&node.path);
+        let manifest = plan.registry_manifests.get(location)?;
+        let source = TarballSource::Packument {
+            url: manifest.packument_url.clone().ok()?,
+            version: manifest.version.clone(),
+        };
+        let integrity = match derived {
+            Some(derived) => derived.lockfile.clone().filter(|_| !plan.is_linked()),
+            None => Some(integrity.clone()),
+        };
+        return Some(PrefetchRequest {
+            cache_only: derived.is_some(),
+            ..PrefetchRequest::new(&node.path, &manifest.package_name, &source, integrity)
+        });
+    };
+    let spec = plan
+        .prefetch
+        .get(&node.path)
+        .filter(|_| derived.is_none())?;
+    let source = TarballSource::Resolved {
+        resolved: resolved.clone(),
+        rewritten: spec.rewritten.clone(),
+    };
+    Some(PrefetchRequest {
+        allow_remote_all: spec.allow_remote_all,
+        is_root: spec.is_root,
+        ..PrefetchRequest::new(&node.path, &node.name, &source, Some(integrity.clone()))
+    })
+}
+
+pub(crate) fn integrity_fetch_requests(plan: &Plan) -> Vec<PrefetchRequest> {
     let linked = plan.is_linked();
-    plan.integrity_fetches
-        .iter()
-        .map(move |(location, fetch)| PrefetchRequest {
-            location: location.clone(),
-            name: if linked {
-                fetch.package_name.clone()
-            } else {
-                fetch.name.clone()
-            },
-            resolved: fetch.resolved.clone(),
-            integrity: if linked {
-                None
-            } else {
-                fetch.integrity.clone()
-            },
+    let mut asked = BTreeSet::new();
+    let mut requests = Vec::with_capacity(plan.integrity_fetches.len());
+    for (location, fetch) in &plan.integrity_fetches {
+        let by_version = matches!(fetch.source, TarballSource::Packument { .. });
+        let name = if linked || by_version {
+            &fetch.package_name
+        } else {
+            &fetch.name
+        };
+        let integrity = fetch.integrity.clone().filter(|_| !linked);
+        let request = PrefetchRequest {
             allow_remote_all: fetch.allow_remote_all,
-            is_root: false,
             cache_only: true,
-        })
+            ..PrefetchRequest::new(location, name, &fetch.source, integrity)
+        };
+        if !by_version || asked.insert((request.spec.clone(), request.integrity.clone())) {
+            requests.push(request);
+        }
+    }
+    requests
 }
 
 pub(crate) fn prefetch_answer(

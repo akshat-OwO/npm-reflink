@@ -55,7 +55,7 @@ impl IsolatedGraph<'_> {
             let store_nm = format!("{container}/node_modules");
             let location = format!("{store_nm}/{}", gnode.package_name);
 
-            if let Some(spec) = hoisted.prefetch.get(&orig.path).copied() {
+            if let Some(spec) = hoisted.prefetch.get(&orig.path).cloned() {
                 new_prefetch.insert(location.clone(), spec);
             }
 
