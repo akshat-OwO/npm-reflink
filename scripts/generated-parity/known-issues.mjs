@@ -833,18 +833,16 @@ export const RULES = [
           !isInstalled(plain, location) && !isInstalled(reflink, location);
       });
       const fundedRestored = linkDiffs.filter(([, { path: at }]) => Boolean(packages[at]?.funding)).length;
-      const FUNDING = /\n\n(\d+) packages? (?:is|are) looking for funding\n[^\n]*/;
-      const fundingOf = (text) => ({
-        count: Number(FUNDING.exec(text)?.[1] ?? 0),
-        rest: text.replace(FUNDING, ''),
-      });
-      const [npmFunding, ourFunding] = [plain, reflink].map((side) => fundingOf(outputOf(side, workDir)));
+      const FUNDING = /\n\n(\d+) packages? (?:is|are) looking for funding\n  run `npm fund` for details/;
+      const [npmRaw, ourRaw] = [plain, reflink].map((side) => outputOf(side, workDir));
+      const [npmFunded, ourFunded] = [npmRaw, ourRaw].map((text) => Number(FUNDING.exec(text)?.[1] ?? 0));
+      const stripFunding = ourFunded > npmFunded && growsBy(npmFunded, ourFunded, fundedRestored);
+      const [npmText, ourText] = stripFunding ? [npmRaw, ourRaw].map((text) => text.replace(FUNDING, '')) : [npmRaw, ourRaw];
       const [before, after] = [
-        ['done', 'noop'].includes(status) && !reason ? withoutAudit(npmFunding.rest) : npmFunding.rest,
-        ourFunding.rest,
+        ['done', 'noop'].includes(status) && !reason ? withoutAudit(npmText) : npmText,
+        ourText,
       ].map(summaryCounts);
       const explained =
-        growsBy(npmFunding.count, ourFunding.count, fundedRestored) &&
         sameCounts(before, after, 'added', 'removed', 'changed') &&
         growsBy(before.audited, after.audited, linkDiffs.length);
       return keysOf([...linkDiffs, ...hiddenDiffs, ...(explained ? entriesOf(found, 'stdout') : [])]);

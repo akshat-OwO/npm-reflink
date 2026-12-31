@@ -150,6 +150,21 @@ test('skips linked dropped link when a removed bundler also bundled the package'
     known(badFundingPlain, validFundingReflink, opts),
     [['removed bundler drops a required link with linked'], 0, true],
   );
+  const unfundedPackages = { ...packages, 'node_modules/beta': { version: '2.1.0' } };
+  const changedHintPlain = {
+    ...plain,
+    packages: unfundedPackages,
+    stdout: '\nup to date, audited 2 packages in 1s\n\n1 package is looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n',
+  };
+  const changedHintReflink = {
+    ...reflink,
+    packages: unfundedPackages,
+    stdout: '\nup to date, audited 3 packages in 1s\n\n1 package is looking for funding\n  run `npm audit` for details\n\nfound 0 vulnerabilities\n',
+  };
+  assert.ok(
+    known(changedHintPlain, changedHintReflink, opts)[1] > 0,
+    'changed funding hint stays unexplained when funding count did not increase',
+  );
 });
 
 test('skips npm 10 ENOENT crash loading a skipped optional bundle', () => {
