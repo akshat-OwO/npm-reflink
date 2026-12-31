@@ -53,6 +53,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     config: &NpmConfig,
     cli: &ConfigLayer,
     cmd: InstallCommand,
+    resolved_by_npm: bool,
 ) -> Result<EffectiveConfig, IneligibleReason> {
     let layers: [(ConfigSource, &ConfigLayer); 6] = [
         (ConfigSource::Builtin, &config.builtin),
@@ -73,7 +74,7 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     }
 
     let mut install_strategy = InstallStrategy::Hoisted;
-    let mut deprecated_layout = None;
+    let mut deprecated_layouts = BTreeMap::new();
     for (source, layer) in &layers {
         if let Some(val) = &layer.install_strategy {
             install_strategy = sink.check(
@@ -95,19 +96,21 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         ] {
             let Some(val) = val else { continue };
             let is_on = sink.check(unwrap_config_value(key, *source, val), || false)?;
-            deprecated_layout = Some((key, is_on));
+            deprecated_layouts.insert(key, is_on);
             if is_on {
                 install_strategy = strategy;
             }
         }
     }
-    if let Some((key, is_on)) = deprecated_layout {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: key.to_owned(),
-            value: is_on.to_string(),
-            detail: "npm warns that this setting is deprecated".to_owned(),
-            path: None,
-        })?;
+    if !resolved_by_npm {
+        for (key, is_on) in deprecated_layouts {
+            sink.report(IneligibleReason::UnsupportedConfigOption {
+                key: key.to_owned(),
+                value: is_on.to_string(),
+                detail: "npm warns that this setting is deprecated".to_owned(),
+                path: None,
+            })?;
+        }
     }
     match install_strategy {
         InstallStrategy::Hoisted | InstallStrategy::Shallow => {}

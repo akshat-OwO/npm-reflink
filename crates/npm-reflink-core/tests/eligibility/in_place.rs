@@ -53,6 +53,74 @@ fn resolvable_install_and_resolved_lockfile() {
 }
 
 #[test]
+fn deprecated_layout_settings_wait_for_npm_to_print_their_warning() {
+    let tmp = typescript_copy();
+    let lp = tmp.path().join("package-lock.json");
+    let lock_raw = fs::read_to_string(&lp).unwrap();
+    for (command, key, value, installs_after_npm) in [
+        ("install", "global-style", "false", true),
+        ("install", "global-style", "true", true),
+        ("install", "legacy-bundling", "false", true),
+        ("install", "legacy-bundling", "true", false),
+        ("ci", "global-style", "false", true),
+        ("ci", "legacy-bundling", "true", false),
+    ] {
+        let case = format!("{command} {key}={value}");
+        let out_of_sync = fixtures_dir().join("out-of-sync");
+        let env = env_map(&[(&format!("npm_config_{}", key.replace('-', "_")), value)]);
+        let eval = |dir: &Path, resolved: Option<&str>| {
+            evaluate_dir_with_integrity_dirs(
+                dir,
+                None,
+                &owned_args(&[command]),
+                darwin(),
+                &env,
+                None,
+                Some(&no_npm_runtime()),
+                &IntegrityDirs {
+                    resolved_lockfile: resolved.map(Arc::from),
+                    ..IntegrityDirs::default()
+                },
+            )
+        };
+        let locked = eval(tmp.path(), None);
+        assert_unsupported_config(&locked.decision, key);
+        assert_eq!(locked.resolvable, installs_after_npm, "{case}: locked");
+        let resolved = eval(tmp.path(), Some(&lock_raw)).decision;
+        assert_eq!(
+            resolved.is_eligible(),
+            installs_after_npm,
+            "{case}: {resolved:?}"
+        );
+        if command == "install" {
+            let stale = eval(&out_of_sync, None);
+            assert_eq!(stale.resolvable, installs_after_npm, "{case}: stale");
+            fs::remove_file(&lp).unwrap();
+            assert_eq!(
+                eval(tmp.path(), None).resolvable,
+                installs_after_npm,
+                "{case}: no lockfile"
+            );
+            fs::write(&lp, &lock_raw).unwrap();
+        }
+    }
+
+    let both = "global-style=false\nlegacy-bundling=false\n";
+    fs::write(tmp.path().join(".npmrc"), both).unwrap();
+    let reasons = eval_all(tmp.path(), &["ci"], Some(&no_npm_runtime()));
+    let keys: Vec<&str> = reasons
+        .iter()
+        .map(|reason| match reason {
+            IneligibleReason::UnsupportedConfigOption { key, value, .. } if value == "false" => {
+                key.as_str()
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(keys, ["global-style", "legacy-bundling"]);
+}
+
+#[test]
 fn in_place_blockers_keep_an_existing_tree_with_npm() {
     let eval = |dir: &Path| {
         evaluate_dir_with_integrity_dirs(

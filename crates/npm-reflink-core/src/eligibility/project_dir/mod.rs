@@ -324,7 +324,7 @@ fn cli_layer_and_effective(
         config.defines_script_policy_keys(),
         config.npm_major,
     )?;
-    let effective = flatten_config_in(&mut FirstReason, config, &layer, command)?;
+    let effective = flatten_config_in(&mut FirstReason, config, &layer, command, true)?;
     Ok((layer, effective))
 }
 

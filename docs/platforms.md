@@ -77,7 +77,8 @@ Run `npm-reflink plan --all-reasons -- ci` to [diagnose your project](usage.md#f
 
 Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 
-- The layout is `nested`, or `global-style` or `legacy-bundling` is set. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages, workspaces without a name and dependencies from outside a bundle into it.
+- The layout is `nested`, which `legacy-bundling=true` also selects. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages, workspaces without a name and dependencies from outside a bundle into it.
+- `global-style` or `legacy-bundling` is set, even to `false`. npm loads its config and prints its deprecation warning first. The Fast-Path can then still install the packages, unless the layout is `nested`.
 - Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
