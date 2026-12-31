@@ -97,11 +97,34 @@ This happens on `npm ci`, and on `npm install` when `node_modules` is empty, inc
 
 - with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
 - in a project with Git dependencies, after npm resolves the tree or with `install-strategy=linked`;
-- with `before` or `min-release-age`, for entries without `resolved`;
+- with `before` or `min-release-age`, for entries without `resolved` that [npm may refuse](#release-age);
 - when npm may rewrite the host of `resolved` and the result isn't certain: the URL has a query or a login, or `replace-registry-host` is a full URL on npm 11;
 - when the request fails, the packument doesn't list the version, the contents don't match the lockfile's `sha1-` integrity, or the registry's `no-store` keeps the response out of npm's cache.
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.
+
+### Release age
+
+`before` and `min-release-age` make npm refuse versions published after a date. npm checks a locked version only when its lockfile entry has no `resolved`, by reading the publish time in the packument. Entries with `resolved` install at any age.
+
+The Fast-Path makes the same check. It reads the publish time from npm's cached packument, or fetches the packument as npm would, and records it in the integrity memo. This happens last, so an install that falls back for another reason reads no packuments. The install goes to npm when:
+
+- the version is too new, so that npm reports the error;
+- npm-reflink can't read the date, or `min-release-age` isn't a plain number of days;
+- both settings are set. Which one npm follows depends on where each is set and on the npm version;
+- the version turned old enough within the last minute.
+
+### Tarballs in the project
+
+A dependency on a local tarball, such as `file:vendor/pkg.tgz`, can take the Fast-Path. Each install reads the file and compares it with the SHA-512 in the lockfile. If the file is missing or changed, npm does the install and reports the error. npm also installs a local tarball that:
+
+- has install scripts, a `binding.gyp`, a `bin` or bundled dependencies, according to the lockfile or its own `package.json`;
+- isn't a relative path to a `.tgz` or `.tar.gz` file, or is a dependency of a package that isn't the root or a workspace;
+- is limited by `allow-file`, or installed with `install-strategy=linked`.
+
+### Tarballs from a URL
+
+A dependency on an `https` tarball outside a registry can take the Fast-Path when the lockfile has its SHA-512 or `sha1-` integrity. With only a `sha1-`, the Fast-Path Prefetch downloads the tarball as npm would, checks it and records its SHA-512. Without an integrity, nothing ties the contents to the lockfile, so npm does the install. On npm 12, `allow-remote` has to allow the URL.
 
 ### Tarballs on another registry
 
@@ -206,6 +229,8 @@ A Git Memo hit skips Git and `prepare`. It replays npm 11+ `gitignore-fallback` 
 
 - The key covers the commit, whether npm used the host's tarball or a clone, the npm and Node versions, the platform, `NODE_ENV`, `ignore-scripts`, and the config the inner `npm install` resolves.
 - For GitHub, GitLab, and Bitbucket, a hit still makes one tarball request, to learn which source npm would use.
+
+A dependency can name its repository in any form npm knows: `github:owner/repo`, `https://github.com/owner/repo`, `git+ssh://`, `git@github.com:owner/repo`, or the same for GitLab, Bitbucket and gists. The lockfile must list the same repository at a full commit. A `#semver:` range must accept the locked version. On npm 10 and 11, an `https://` dependency whose lockfile entry starts with `git+https://` stays with npm, which rewrites the entry to `git+ssh://`.
 
 If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. A miss lets npm prepare the package and populate the memo. If scripts already require npm, the hook hands over before requesting a tarball.
 
