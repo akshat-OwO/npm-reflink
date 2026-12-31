@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn folder_spec_path(spec: &str) -> Option<&str> {
+pub(crate) fn folder_spec_path(spec: &str) -> Option<&str> {
     let spec = spec.trim();
     if spec.starts_with('.') {
         return Some(spec);

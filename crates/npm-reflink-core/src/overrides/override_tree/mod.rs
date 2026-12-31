@@ -26,7 +26,7 @@ impl OverrideSet {
         match &self.spec {
             None | Some((_, DepSpec::Star)) => Some(Cow::Owned(Range::any())),
             Some((_, DepSpec::Range(range))) => Some(Cow::Borrowed(range)),
-            Some((_, DepSpec::Alias { .. })) => None,
+            Some((_, DepSpec::Alias { .. } | DepSpec::Git(_) | DepSpec::Directory(_))) => None,
         }
     }
 }
@@ -176,12 +176,19 @@ impl OverrideTree {
                     "override `{key}` value `{value}` does not name a root dependency"
                 ))
             })?;
-            let dep_spec = parse_dep_spec(resolved).ok_or_else(|| {
-                unsupported(format!(
-                    "override `{key}` value `{resolved}` is not a semver range, `*`, or \
-                     `npm:<name>@<range>` alias"
-                ))
-            })?;
+            let dep_spec = parse_dep_spec(resolved)
+                .or_else(|| {
+                    (key_spec == "*")
+                        .then(|| parse_source_value(resolved))
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "override `{key}` value `{resolved}` is not a semver range, `*`, \
+                         `npm:<name>@<range>` alias, or a Git repository or project folder for \
+                         every version"
+                    ))
+                })?;
             Some((resolved.to_owned(), dep_spec))
         };
         let key_range = if key_spec == "*" {

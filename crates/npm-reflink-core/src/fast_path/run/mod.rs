@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod commit;
+pub(super) mod foreseen_scripts;
 mod plan;
 mod private_files;
 mod recovery;

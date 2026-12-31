@@ -77,7 +77,7 @@ Run `npm-reflink plan --all-reasons -- ci` to [diagnose your project](usage.md#f
 
 Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 
-- The layout is `nested` or `shallow`. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages and dependencies from outside a bundle into it.
+- The layout is `nested` or `shallow`. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages, workspaces without a name and dependencies from outside a bundle into it.
 - Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
@@ -85,7 +85,7 @@ Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 
 #### Lockfiles
 
-A missing, v1 or stale lockfile can require resolution. If only the root name or version changed, `npm ci` can use the Fast-Path and leaves `package-lock.json` unchanged. The [In-Process Resolver](how-it-works.md#in-process-resolver) handles some projects. Missing or incompatible dependencies and changed or unknown [bundled sources](install-details.md#checking-the-source-of-a-bundled-dependency) can require Arborist first.
+A missing, v1 or stale lockfile can require resolution. `npm ci` can use the Fast-Path with a lockfile that npm still accepts, and leaves `package-lock.json` unchanged. The [install details](install-details.md#npm-ci-with-an-older-lockfile) list the differences it allows. The [In-Process Resolver](how-it-works.md#in-process-resolver) handles some projects. Missing or incompatible dependencies, [overrides npm-reflink can't check](install-details.md#overrides) and changed or unknown [bundled sources](install-details.md#checking-the-source-of-a-bundled-dependency) can require Arborist first.
 
 - **Format changes.** npm handles v3 to v2 conversion and v2 files missing legacy `dependencies`. Commit the corrected file to avoid repeating the work in fresh checkouts. `lockfile-version=1` always sends saving installs to npm. These rewrites don't affect `npm ci` or `--no-save`.
 - **Invalid settings.** A value such as `lockfile-version=4` sends every command to npm for its warning or error, even if another setting overrides it.
@@ -98,10 +98,10 @@ A missing, v1 or stale lockfile can require resolution. If only the root name or
 | Local or remote sources | `file:` packages, remote tarballs, [some links to local folders](install-details.md#links-to-local-folders), blocked Git sources or Git refs without a full commit. |
 | Package metadata | A package has its own `npm-shrinkwrap.json` or an entry without a SHA-512 that npm-reflink [can't look up or fetch](how-it-works.md#lockfile-entries-without-a-sha-512). |
 | Bundles | npm must download a bundled copy again because it lacks declared contents. A bundled copy replaces a package the lockfile lists separately, and another package needs the listed one or one of its dependencies. A bundled `directories.bin` folder in which npm versions find different commands. Before 11.6.2, a bundled link can also point to a skipped package after a version conflict. |
-| `package.json` | Root `overrides` npm-reflink can't verify, such as a dist-tag or a Git value. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. A `devEngines` entry that npm rejects, or one that checks the OS version. With `onFail` set to `warn`, npm-reflink prints npm's warning and installs. |
+| `package.json` | Root `overrides` that conflict with a direct dependency, or a Git or folder override npm-reflink can't match to the locked package. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. A `devEngines` entry that npm rejects, or one that checks the OS version. With `onFail` set to `warn`, npm-reflink prints npm's warning and installs. |
 | Scripts | On npm 12, the root project has a `preinstall` script. On npm 11.16 and later, `strict-allow-scripts` is set and a dependency's scripts aren't in `allowScripts`, or a workspace sets `allowScripts`. |
 | Existing install | An [in-place update](install-details.md#updating-an-existing-tree) needs npm. On npm before 11.6.2, npm resolves the tree over a `node_modules` that has a bundle with a version one of its own packages rejects, and npm doesn't count that package as bundled: npm then downloads or moves packages of the bundle. `npm ci` replaces the tree and doesn't fall back. |
-| Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. After npm resolves, packages still to download in a fresh install of workspaces with active install scripts. |
+| Missing packages | A package npm-reflink can't fetch exactly as npm would, or a fetch fails. After npm resolves, packages still to download in a fresh install of workspaces or linked folders with active install scripts. |
 | Environment variables | `NPM_REFLINK_FAST_PATH=0`. `NPM_REFLINK_PREFETCH=0` with missing packages. `NPM_REFLINK_GIT_CACHE=0` with Git dependencies. |
 
 ### Other limitations

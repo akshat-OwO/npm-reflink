@@ -126,6 +126,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     let crate::overrides::VerifiedOverrides {
         overridden,
         resolved_again,
+        ..
     } = overrides.unwrap_or_default();
     let mut recomputed_flags: BTreeMap<String, DepFlags> = BTreeMap::new();
     let mut calculated = None;
@@ -217,7 +218,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     })
 }
 
-pub(super) fn packages_of<'l, 'a>(
+pub(in crate::eligibility) fn packages_of<'l, 'a>(
     lockfile: &'l Lockfile<'a>,
 ) -> Result<&'l Packages<'a>, IneligibleReason> {
     lockfile

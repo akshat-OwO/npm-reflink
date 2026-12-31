@@ -387,3 +387,48 @@ fn funding_with_listed_skips_tracks_funded_inert_entries_for_npm_11_6() {
         );
     }
 }
+
+#[test]
+fn overrides_only_npm_can_check_are_left_to_it() {
+    let tmp = typescript_copy();
+    let pkg = tmp.path().join("package.json");
+    let lock = fs::read_to_string(tmp.path().join("package-lock.json")).unwrap();
+    let eval = |argv: &[&str], resolved: Option<&str>| {
+        evaluate_dir_with_integrity_dirs(
+            tmp.path(),
+            None,
+            &owned_args(argv),
+            darwin(),
+            &empty_env(),
+            None,
+            Some(&no_npm_runtime()),
+            &IntegrityDirs {
+                resolved_lockfile: resolved.map(Arc::from),
+                ..IntegrityDirs::default()
+            },
+        )
+    };
+    for overrides in [r#"{"has-flag":"latest"}"#, r#"{"has-flag":"3.0.0"}"#] {
+        set_manifest_field(&pkg, "overrides", j(overrides));
+        for command in ["ci", "install"] {
+            let before = eval(&[command], None);
+            assert!(
+                !before.decision.is_eligible() && before.resolvable,
+                "{overrides} {command}"
+            );
+            let resolved = eval(&[command], Some(&lock));
+            assert!(resolved.decision.is_eligible(), "{overrides} {command}");
+        }
+    }
+
+    set_manifest_field(&pkg, "overrides", j(r#"{"typescript":"5.0.0"}"#));
+    for resolved in [None, Some(lock.as_str())] {
+        let conflict = eval(&["ci"], resolved);
+        assert!(
+            matches!(
+                conflict.decision,
+                Eligibility::Ineligible(IneligibleReason::OverrideConflict { .. })
+            ) && !conflict.resolvable
+        );
+    }
+}

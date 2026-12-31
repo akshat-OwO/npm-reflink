@@ -101,9 +101,20 @@ fn folders_with_their_own_packages_install_as_with_npm() {
             path: "done",
         },
         Step {
-            label: "again",
+            label: "folder moved to devDependencies, lockfile left behind",
             files: &new,
-            before: keep,
+            before: |dir| {
+                let path = dir.join("package.json");
+                let mut manifest: Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                let moved = manifest["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ws")
+                    .unwrap();
+                manifest["devDependencies"]["ws"] = moved;
+                fs::write(path, manifest.to_string()).unwrap();
+            },
             command: "ci",
             path: "done",
         },

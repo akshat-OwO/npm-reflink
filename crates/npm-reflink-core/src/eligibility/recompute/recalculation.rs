@@ -94,7 +94,13 @@ pub(in crate::eligibility) fn root_differs_from_lockfile(
     manifests: &ProjectManifests<'_>,
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
+    follows_manifests: bool,
 ) -> bool {
+    if follows_manifests
+        && root_edges_differ(root_lock, manifests, workspace_paths, legacy_peer_deps)
+    {
+        return true;
+    }
     let workspaces = workspace_names_in_npm_order(manifests, workspace_paths);
     let optional = &root_lock.optional_dependencies;
     let dev = &root_lock.dev_dependencies;

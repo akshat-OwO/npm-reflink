@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod deferred_delete;
+mod foreseen_scripts;
 mod ignored_prepare;
 mod isolation;
 #[cfg(unix)]

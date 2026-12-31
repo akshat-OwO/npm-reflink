@@ -98,10 +98,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let packages = packages_of(lockfile)?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
-    let workspace_paths = sink.check(
-        check_manifests_in_sync(cmd, packages, root_lock, manifests),
-        || fallback_workspace_paths(packages, root_lock, manifests),
-    )?;
+    let (followed_lockfile, workspace_paths) =
+        sync_with_manifests(sink, cmd, &effective, lockfile, manifests, resolved_by_npm)?;
+    let lockfile = followed_lockfile.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
 
     let host_libc = if platform.os == "linux" {
         platform.libc.as_deref()
@@ -120,28 +120,24 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         _ => false,
     };
 
-    let workspace_mode = if manifests.root.overrides.is_some() && !workspace_paths.is_empty() {
-        config.workspace_override_mode()
-    } else {
-        crate::overrides::WorkspaceOverrideMode::Conservative
+    let forwards_overrides = manifests.root.overrides.is_some() && !workspace_paths.is_empty();
+    let verified = crate::overrides::verify_root_overrides(
+        packages,
+        &lockfile.package_order,
+        &manifests.root,
+        &workspace_paths,
+        effective.legacy_peer_deps,
+        config.override_runtime(forwards_overrides),
+        resolved_by_npm,
+    );
+    let mut overrides = match verified {
+        Err(reason) if resolved_by_npm && reason.leaves_overrides_to_npm() => None,
+        verified => sink.check(verified.map(Some), || None)?,
     };
-    let overrides = sink.check(
-        crate::overrides::verify_root_overrides(
-            packages,
-            &lockfile.package_order,
-            &manifests.root,
-            &workspace_paths,
-            effective.legacy_peer_deps,
-            crate::overrides::OverrideRuntime {
-                conflict_mode: config.override_conflict_mode,
-                matches_raw_spec: config.override_matches_raw_spec,
-                workspace_mode,
-            },
-            resolved_by_npm,
-        )
-        .map(Some),
-        || None,
-    )?;
+    let sources = overrides
+        .as_mut()
+        .map(|verified| std::mem::take(&mut verified.sources))
+        .unwrap_or_default();
 
     let root_differs = || {
         root_differs_from_lockfile(
@@ -149,6 +145,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             manifests,
             &workspace_paths,
             effective.legacy_peer_deps,
+            followed_lockfile.is_some(),
         )
     };
     let recalculation = FlagRecalculation::new(cmd, config, &root_differs, &workspace_paths, known);
@@ -176,7 +173,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
     }
 
-    let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps);
+    let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps)
+        .with_overridden_sources(packages, &sources, effective.allow_directory);
 
     let edge_names = EdgeNames {
         cwd,
@@ -234,6 +232,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             &workspace_paths,
             effective.legacy_peer_deps,
         )
+        .with_overridden_sources(recorded_packages, &sources, effective.allow_directory)
     });
     let built_kept_flag_graph = std::cell::OnceCell::new();
     let kept_flag_graph = || {
@@ -465,7 +464,7 @@ use unpacking::*;
 pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
 
 mod lockfile_view;
-use lockfile_view::*;
+pub(super) use lockfile_view::*;
 
 mod entry;
 use entry::*;

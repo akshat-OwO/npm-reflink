@@ -25,6 +25,8 @@ mod hoisted;
 #[cfg(test)]
 mod linked;
 #[cfg(test)]
+mod overrides;
+#[cfg(test)]
 mod pruned;
 #[cfg(test)]
 mod published;
