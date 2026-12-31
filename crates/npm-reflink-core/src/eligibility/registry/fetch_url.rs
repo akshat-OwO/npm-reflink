@@ -85,6 +85,10 @@ pub(in crate::eligibility) fn npm_tarball_fetch_url(
     )?)
 }
 
+pub(crate) fn is_plain_http_url(raw: &str) -> bool {
+    ParsedHttpUrl::parse(raw).is_some_and(|url| request_cache_url(&url).is_some())
+}
+
 pub(crate) fn dist_tarball_fetch_url(
     dist_tarball: &str,
     registry: &str,

@@ -7,7 +7,7 @@ use super::{
     packument::VersionsSeed,
     *,
 };
-use crate::iso_time::iso_time_ms;
+use crate::{eligibility::is_plain_http_url, iso_time::iso_time_ms};
 
 const TOO_NEW: &str = "this version was published after the cutoff date";
 const CONTRADICTS: &str = "the registry lists another integrity for this version";
@@ -92,7 +92,7 @@ impl fmt::Display for PublishTimeMiss {
             Self::VersionMissing => "the cached packument does not list this version",
             Self::NotListed => "the registry does not say when this version was published",
             Self::Restricted => "the registry restricts this version",
-            Self::NoTarball => "the registry lists no tarball URL for this version",
+            Self::NoTarball => "the registry lists no plain tarball URL for this version",
         })
     }
 }
@@ -301,10 +301,7 @@ fn published_version(bytes: &[u8], version: &str) -> ReadVersion {
         .ok_or(PublishTimeMiss::NotListed)?;
     let dist = manifest
         .dist
-        .filter(|dist| {
-            let tarball = dist.tarball.as_deref().unwrap_or_default();
-            tarball.starts_with("https://") || tarball.starts_with("http://")
-        })
+        .filter(|dist| dist.tarball.as_deref().is_some_and(is_plain_http_url))
         .ok_or(PublishTimeMiss::NoTarball)?;
     Ok(PublishedVersion {
         published_ms,

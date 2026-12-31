@@ -93,7 +93,9 @@ pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons
 pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
-pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url, folder_spec_path};
+pub(crate) use registry::{
+    RegistryAccess, dist_tarball_fetch_url, folder_spec_path, is_plain_http_url,
+};
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;
 

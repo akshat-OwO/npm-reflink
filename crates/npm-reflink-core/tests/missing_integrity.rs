@@ -528,8 +528,18 @@ fn a_release_cutoff_leaves_versions_npm_refuses_for_another_reason_to_npm() {
         ("restricted", packument(sha512(b"pinned"), "1.0.0"), false),
         ("no tarball", packument(without_tarball, "2.0.0"), false),
         (
-            "tarball without a URL",
+            "tarball x-1.0.0.tgz",
             packument(sha512_at("x-1.0.0.tgz", b"pinned"), "2.0.0"),
+            false,
+        ),
+        (
+            "tarball https://",
+            packument(sha512_at("https://", b"pinned"), "2.0.0"),
+            false,
+        ),
+        (
+            "tarball https://bad host/x.tgz",
+            packument(sha512_at("https://bad host/x.tgz", b"pinned"), "2.0.0"),
             false,
         ),
         (
