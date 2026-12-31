@@ -134,7 +134,7 @@ async function runPostResolveDownloading(x, r, input, { downloads, fresh }, git)
     const round = answer.result;
     if (!round || round.status !== 'prefetch') {
       if (!round || round.status === 'fallback') {
-        await downloads.leaveToNpm();
+        await Promise.all([downloads.leaveToNpm(), git && git.leaveToNpm()]);
       }
       return answer;
     }

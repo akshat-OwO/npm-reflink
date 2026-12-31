@@ -24,6 +24,14 @@ function postResolveGitSession(x, arb) {
     },
   };
   let asked = null;
+  const preparing = new Set();
+  const prepare = (memo, node) => {
+    const outcome = prepareIntoGitMemo(memo, node)
+      .catch((err) => err.message)
+      .finally(() => preparing.delete(outcome));
+    preparing.add(outcome);
+    return outcome;
+  };
   const keysFor = (nodes) => {
     const answer = gitSessionKeys(ctx, npmVersion, nodes, Date.now());
     if (answer.fallback) {
@@ -63,9 +71,10 @@ function postResolveGitSession(x, arb) {
       probes.length > 0
         ? probeGitSources(x, ctx, { probes, ...asked, allowMissing: true }).then(
             (probed) => probed.fallback,
+            (err) => `git probe failed (${err && err.message})`,
           )
         : null,
-      ...prepares.map((node) => prepareIntoGitMemo(memo, node).catch((err) => err.message)),
+      ...prepares.map((node) => prepare(memo, node)),
     ]);
     debugLog(
       `post-resolve fast-path: ${requests.length} packages, ${prepares.length} Git prepared,` +
@@ -92,6 +101,12 @@ function postResolveGitSession(x, arb) {
       const allowMissing = Boolean(downloads && downloads.allowed);
       const probed = await probeGitSources(x, ctx, { probes, ...asked, allowMissing });
       return probed.fallback ? probed : { keys: asked.keys };
+    },
+    async leaveToNpm() {
+      if (preparing.size > 0) {
+        debugLog(`post-resolve fast-path: npm waits for ${preparing.size} Git preparations`);
+        await Promise.all(preparing);
+      }
     },
     warnings() {
       return asked ? asked.warnings : [];
