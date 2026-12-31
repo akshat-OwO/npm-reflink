@@ -172,6 +172,46 @@ process.exitCode = 1;
 });
 "#;
 
+const HELD_PACKUMENT: &str = r#"
+const assert = require('node:assert/strict');
+const { askOncePerPackument, expectPackuments } = require(process.argv[1]);
+
+const URL = 'https://registry.example.test/pkg';
+let asked = [];
+class RegistryFetcher {
+  constructor(spec, opts) {
+    this.spec = { type: 'version', fetchSpec: spec.split('@')[1] };
+    this.packumentUrl = URL;
+    this.fullMetadata = Boolean(opts.fullMetadata);
+  }
+  async packument() {
+    const form = this.fullMetadata ? 'full' : 'short';
+    asked.push(form);
+    this.fullMetadata = true;
+    return { form, versions: { '1.0.0': {} } };
+  }
+}
+const form = async (opts) => (await new RegistryFetcher('pkg@1.0.0', opts).packument()).form;
+
+process.exitCode = 1;
+(async () => {
+  const getFetcher = (spec, opts) => new RegistryFetcher(spec, opts);
+  const ctx = { pacote: { RegistryFetcher }, getFetcher, opts: {} };
+  const req = { name: 'pkg', spec: 'pkg@1.0.0', packument: URL };
+  expectPackuments(ctx, {}, [req]);
+  await askOncePerPackument(ctx, req);
+  assert.deepEqual(asked, ['short']);
+  assert.equal(await form({}), 'short');
+  assert.deepEqual(asked, ['short'], 'the held packument was requested again');
+  assert.equal(await form({ fullMetadata: true }), 'full');
+  assert.deepEqual(asked, ['short', 'full']);
+  process.exitCode = 0;
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
 #[cfg(test)]
 fn run_script(script: &str) {
     let out = Command::new("node")
@@ -196,4 +236,9 @@ fn waiting_for_the_network_does_not_use_up_the_time_limit() {
 #[test]
 fn an_install_left_to_npm_waits_only_for_downloads_that_started() {
     run_script(LEFT_TO_NPM);
+}
+
+#[test]
+fn a_held_packument_never_answers_a_request_for_full_metadata() {
+    run_script(HELD_PACKUMENT);
 }

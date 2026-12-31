@@ -54,6 +54,8 @@ for (const name of [
   'postResolveDiff',
   'postResolveGrant',
   'postResolveDownloads',
+  'expectPackuments',
+  'askOncePerPackument',
   'runPostResolve',
   'postResolveTreeFacts',
   'postResolvePutBackBundled',

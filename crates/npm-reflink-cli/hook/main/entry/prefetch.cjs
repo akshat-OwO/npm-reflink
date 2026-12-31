@@ -19,7 +19,8 @@ function serveHeldPackuments(RegistryFetcher) {
   const packument = function npmReflinkHeldPackument() {
     const held = heldPackuments.get(this.packumentUrl);
     const { type, fetchSpec } = this.spec;
-    return held && type === 'version' && held.wanted.has(fetchSpec)
+    const same = held && held.fullMetadata === Boolean(this.fullMetadata);
+    return same && type === 'version' && held.wanted.has(fetchSpec)
       ? Promise.resolve(held.packument)
       : ask.apply(this, arguments);
   };
@@ -50,9 +51,10 @@ function expectPackuments(ctx, worker, requests) {
 async function holdPackument(ctx, req) {
   const retry = { ...ctx.opts.retry, retries: 0 };
   const fetcher = ctx.getFetcher(req.spec, { ...ctx.opts, retry });
+  const fullMetadata = Boolean(fetcher.fullMetadata);
   const wanted = new Set(wantedVersions.get(req.packument));
   const packument = onlyVersions(await fetcher.packument(), wanted);
-  heldPackuments.set(fetcher.packumentUrl, { packument, wanted });
+  heldPackuments.set(fetcher.packumentUrl, { packument, wanted, fullMetadata });
 }
 
 async function askOncePerPackument(ctx, req) {
