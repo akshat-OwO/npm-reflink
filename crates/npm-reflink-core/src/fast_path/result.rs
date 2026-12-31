@@ -166,6 +166,8 @@ pub struct FastPathResult {
     pub funding: FundingCount,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub warns_dev_engines: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overridden_peers: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -255,6 +257,8 @@ pub struct ResultDiff {
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub uncounted: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replaced: BTreeSet<String>,
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_then_removed: Vec<String>,
@@ -295,7 +299,8 @@ impl FastPathResult {
             deprecations: Vec::new(),
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
-            engine_warnings: plan.engine_warnings.clone(),
+            engine_warnings: plan.engine_warnings.packages.clone(),
+            warns_dev_engines: plan.engine_warnings.dev_engines,
             overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
@@ -363,7 +368,8 @@ impl FastPathResult {
             deprecations: Vec::new(),
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
-            engine_warnings: plan.engine_warnings.clone(),
+            engine_warnings: plan.engine_warnings.packages.clone(),
+            warns_dev_engines: plan.engine_warnings.dev_engines,
             overridden_peers: plan.overridden_peers(),
             config_warnings: plan.config_warnings.clone(),
             published_trees: Vec::new(),
@@ -426,6 +432,7 @@ impl FastPathResult {
             pack_warnings: Vec::new(),
             funding: FundingCount::default(),
             engine_warnings: Vec::new(),
+            warns_dev_engines: false,
             overridden_peers: Vec::new(),
             config_warnings: Vec::new(),
             published_trees: Vec::new(),

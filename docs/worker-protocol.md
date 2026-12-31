@@ -277,6 +277,8 @@ What it sets aside goes to `<store>/v2/repairs`, and to `<store>/v2/repair-notic
 - A post-resolve run that fails after it started to publish prints `{"notice":"rolledBack"}` when it put everything back. Otherwise it reports on stderr that `node_modules` may hold part of the update.
 - With `--progress-fd`, the run draws its progress in the hook's style, and the hook keeps the run's step report on screen until its install summary. Keep `crates/npm-reflink-cli/src/progress.rs` in step with `createInstallProgress` and its colours with `UI_SGR` in the hook.
 - `--git-session` works with `--resolved-lockfile-stdin` too. After the lockfile, the hook answers each `git` and `git_probe` line with one line of keys, and the grant comes last. The hook doesn't combine it with a prefetch session: with Git dependencies and downloads still running, npm installs.
+- With `--resolved-lockfile-stdin --prefetch` but no session, a run that lacks packages answers `prefetch` and ends before it stages anything. The hook starts the downloads and runs it again, as a prefetch session on a fresh install. If npm would run install scripts of the tree's packages, the run falls back instead of asking for downloads.
+- A post-resolve session answers `{"fetched":true,"cacheOnly":true}` to a round with `readsBundles` or packages without a SHA-512. The bundles or hashes it then reads can add packages to a later round.
 - In a prefetch session, a thread reads the hook's lines (`{"stored":…}`, `{"fetched":true}`, `{"publish":true}`) while the run materializes, so the hook never waits on the run.
 
 ## Test hooks

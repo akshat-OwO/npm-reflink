@@ -138,7 +138,7 @@ pub struct Plan {
     #[serde(skip)]
     pub funding_with_listed_skips: Option<FundingCount>,
     #[serde(skip)]
-    pub engine_warnings: Vec<crate::engine_warnings::EngineWarning>,
+    pub engine_warnings: crate::engine_warnings::EngineWarnings,
     #[serde(skip)]
     pub config_warnings: Vec<ConfigWarning>,
     #[serde(skip)]
@@ -174,6 +174,16 @@ pub struct Plan {
 impl Plan {
     pub(crate) fn rebuilds(&self, node: &PlannedNode) -> bool {
         self.rebuild_bundle || !node.installed_from_bundle()
+    }
+
+    pub(crate) fn leave_out_replaced(&mut self, replaced: BTreeSet<String>) {
+        if replaced.is_empty() {
+            return;
+        }
+        self.nodes.retain(|node| !replaced.contains(&node.path));
+        let locs = replaced.iter().map(String::as_str).collect();
+        self.recomputed = std::mem::take(&mut self.recomputed).without(&locs);
+        self.unpack_skips.replaced_by_bundles = replaced;
     }
 
     pub(crate) fn skipped_while_unpacking(&self, config: &NpmConfig) -> Option<BTreeSet<String>> {

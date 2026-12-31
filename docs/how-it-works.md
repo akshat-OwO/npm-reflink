@@ -93,10 +93,10 @@ Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` 
   - **Without `resolved`,** pacote requests the packument and then the tarball it lists for the locked version. npm makes the same two requests, and packages that share a packument request it once. The hook keeps the locked versions of each packument in memory until npm exits, so a fallback doesn't request it again.
 - The Fast-Path then plans again from npm's cache. It checks the tarball against the lockfile's `sha1-` integrity, if there is one, and records the SHA-512 in the memo.
 
-This happens on `npm ci`, and on `npm install` when `node_modules` is empty, including projects with Git dependencies. The install falls back to npm:
+This happens on `npm ci`, and on `npm install` when `node_modules` is empty, including projects with Git dependencies. It also happens after npm resolves the tree. The install falls back to npm:
 
 - with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
-- with `install-strategy=linked` in a project with Git dependencies;
+- in a project with Git dependencies, after npm resolves the tree or with `install-strategy=linked`;
 - with `before` or `min-release-age`, for entries without `resolved`;
 - when `resolved` names another registry than the configured one, and npm would rewrite its host;
 - when the request fails, the packument doesn't list the version, the contents don't match the lockfile's `sha1-` integrity, or the registry's `no-store` keeps the response out of npm's cache.
@@ -164,6 +164,7 @@ When npm has to resolve the dependency graph, Arborist fetches packuments a few 
 - A single `lstat` per entry avoids worker calls for stored packages. Checks stop after 64 consecutive misses and never start for an empty store.
 - With a lockfile, it starts downloading the locked tarballs right away.
 - A wrong guess costs one request. Arborist still resolves on its own and writes the same `package-lock.json`.
+- The [Fast-Path Install that follows](install-details.md#installing-arborists-result) downloads what the walk missed.
 
 Resolution Prefetch is off with `--offline`, `NPM_REFLINK_RESOLVE_PREFETCH=0`, or `NPM_REFLINK_PREFETCH=0`.
 

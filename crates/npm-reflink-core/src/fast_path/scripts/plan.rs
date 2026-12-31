@@ -69,7 +69,7 @@ pub(crate) fn resolve_plan_scripts(
         &mut mutable_paths,
         npm_records_libc,
     ) {
-        return Ok(ScriptPlanOutcome::Fallback(reason));
+        return Ok(ScriptPlanOutcome::BundleMismatch(reason));
     }
 
     for node in &plan.nodes {

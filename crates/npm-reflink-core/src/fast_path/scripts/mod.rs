@@ -272,6 +272,7 @@ impl ResolvedPlanScripts {
 
 pub(crate) enum ScriptPlanOutcome {
     Ready(ResolvedPlanScripts),
+    BundleMismatch(String),
     Fallback(String),
 }
 

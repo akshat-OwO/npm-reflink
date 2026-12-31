@@ -18,8 +18,8 @@ pub(crate) use self::{
         name_from_folder, root_header_rewrite,
     },
     top_entry::{
-        BinDir, BinDirStep, TopEntry, js_truthy, top_entry_from_disk, top_entry_unchanged,
-        workspace_declares_bin,
+        BinDir, BinDirStep, TopEntry, bins_every_npm_finds, js_truthy, top_entry_from_disk,
+        top_entry_unchanged, workspace_declares_bin,
     },
 };
 use crate::{

@@ -141,7 +141,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
         deprecations: BTreeMap::new(),
         funding: crate::eligibility::FundingCount::default(),
         funding_with_listed_skips: None,
-        engine_warnings: Vec::new(),
+        engine_warnings: Default::default(),
         config_warnings: Vec::new(),
         lockfile_save: None,
         noop_lockfile_save: None,
@@ -162,13 +162,7 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
 
 fn run(command: InstallCommand, lockfile_raw: &str, entry: &Path) -> Synthesis {
     let dirs = BTreeMap::from([(BUNDLER, entry)]);
-    synthesize_omitted_bundles(
-        &plan(command, lockfile_raw),
-        lockfile_raw,
-        &dirs,
-        false,
-        false,
-    )
+    synthesize_omitted_bundles(&plan(command, lockfile_raw), lockfile_raw, &dirs, false)
 }
 
 fn synthesized_packages(out: Synthesis) -> serde_json::Map<String, Value> {
@@ -210,13 +204,8 @@ fn bundles_are_synthesized_only_where_the_lockfile_stays_or_arborist_saves_it() 
             true,
         ),
     ] {
-        let out = synthesize_omitted_bundles(
-            &plan(command, &raw),
-            &raw,
-            &dirs,
-            false,
-            arborist_saves_lockfile,
-        );
+        let out =
+            synthesize_omitted_bundles(&plan(command, &raw), &raw, &dirs, arborist_saves_lockfile);
         assert_eq!(
             matches!(out, Synthesis::Lockfile { .. }),
             synthesizes,
@@ -259,7 +248,6 @@ fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
         &inert_raw,
         &dirs,
         false,
-        false,
     ));
     assert!(packages.contains_key("node_modules/host/node_modules/inner"));
 
@@ -273,14 +261,10 @@ fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
 }
 
 #[test]
-fn bundled_paths_colliding_with_locked_entries_fall_back() {
+fn bundles_replace_locked_packages_only_when_nothing_else_changes() {
     let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
-
-    let same = lockfile(&json!({
-        "node_modules/host/node_modules/inner": { "version": "1.0.0", "dev": true },
-    }));
-    assert_fallback(run(InstallCommand::Ci, &same, &entry), "collides");
+    let inner = "node_modules/host/node_modules/inner";
 
     let below = lockfile(&json!({
         "node_modules/host/node_modules/inner/node_modules/other": {
@@ -288,6 +272,61 @@ fn bundled_paths_colliding_with_locked_entries_fall_back() {
         },
     }));
     assert_fallback(run(InstallCommand::Ci, &below, &entry), "collides");
+    let nested = lockfile(&json!({
+        inner: { "version": "0.9.0", "dev": true },
+        "node_modules/host/node_modules/inner/node_modules/other": {
+            "version": "1.0.0", "dev": true,
+        },
+    }));
+    assert_fallback(run(InstallCommand::Ci, &nested, &entry), "collides");
+    let bundler = lockfile(&json!({
+        inner: { "version": "0.9.0", "dev": true, "bundleDependencies": ["deep"] },
+    }));
+    assert_fallback(run(InstallCommand::Ci, &bundler, &entry), "collides");
+
+    let orphans = lockfile(&json!({
+        inner: { "version": "0.9.0", "dev": true, "dependencies": { "twig": "1.0.0" } },
+        "node_modules/twig": { "version": "1.0.0", "dev": true },
+    }));
+    assert_fallback(
+        run(InstallCommand::Ci, &orphans, &entry),
+        "replaces a locked one that needs `node_modules/twig`",
+    );
+    let shared = lockfile(&json!({
+        inner: { "version": "0.9.0", "dev": true },
+        "node_modules/host/node_modules/other": {
+            "version": "1.0.0", "dev": true, "dependencies": { "inner": "^0.9.0" },
+        },
+    }));
+    assert_fallback(
+        run(InstallCommand::Ci, &shared, &entry),
+        "replaces a locked one that `node_modules/host/node_modules/other` needs",
+    );
+
+    let older = lockfile(&json!({
+        inner: {
+            "version": "0.9.0", "dev": true, "resolved": "https://r/inner-0.9.0.tgz",
+            "dependencies": { "deep": "^1.0.0" },
+        },
+        "node_modules/host/node_modules/inner/node_modules/deep": {
+            "version": "1.1.0", "dev": true, "resolved": "https://r/deep-1.1.0.tgz",
+        },
+    }));
+    let out = run(InstallCommand::Ci, &older, &entry);
+    let Synthesis::Lockfile { replaced, .. } = &out else {
+        panic!("expected a synthesized lockfile, got {out:?}");
+    };
+    assert_eq!(
+        replaced.iter().collect::<Vec<_>>(),
+        [
+            inner,
+            "node_modules/host/node_modules/inner/node_modules/deep"
+        ]
+    );
+    let packages = synthesized_packages(out);
+    assert_eq!(packages[inner]["version"], "1.0.0");
+    assert_eq!(packages[inner]["inBundle"], true);
+    assert_eq!(packages[inner].get("resolved"), None);
 
     let mut disjoint: Value = serde_json::from_str(&lockfile(&json!({
         "node_modules/host/node_modules/other": { "version": "1.0.0", "dev": true },
@@ -296,11 +335,11 @@ fn bundled_paths_colliding_with_locked_entries_fall_back() {
     disjoint["packages"][BUNDLER]["dependencies"]["other"] = json!("1.0.0");
     let packages = synthesized_packages(run(InstallCommand::Ci, &disjoint.to_string(), &entry));
     assert!(packages.contains_key("node_modules/host/node_modules/other"));
-    assert!(packages.contains_key("node_modules/host/node_modules/inner"));
+    assert!(packages.contains_key(inner));
 }
 
 #[test]
-fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
+fn flag_changes_and_extraneous_bundles_fall_back() {
     let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
     write_pkg(
@@ -337,18 +376,76 @@ fn flag_changes_extraneous_bundles_and_npm6_fields_fall_back() {
         run(InstallCommand::Ci, &lockfile(&json!({})), &entry),
         "`node_modules/host/node_modules/stray` is extraneous",
     );
+}
 
+#[test]
+fn install_fields_of_old_npm_versions_stay_out_of_the_lockfile() {
     let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = bundler_entry(tmp.path());
     write_pkg(
         &entry,
         "node_modules/inner/node_modules/deep",
-        &json!({ "name": "deep", "version": "1.2.0", "_resolved": "https://r/deep.tgz" }),
+        &json!({
+            "name": "deep", "version": "1.2.0", "_resolved": "https://r/deep.tgz",
+            "_integrity": "sha512-x", "_hasShrinkwrap": true,
+        }),
     );
-    assert_fallback(
-        run(InstallCommand::Ci, &lockfile(&json!({})), &entry),
-        "npm install fields",
+    let packages = synthesized_packages(run(InstallCommand::Ci, &lockfile(&json!({})), &entry));
+    assert_eq!(
+        packages["node_modules/host/node_modules/inner/node_modules/deep"],
+        json!({ "version": "1.2.0", "inBundle": true, "dev": true })
     );
+}
+
+#[test]
+fn folder_commands_are_read_only_where_all_npm_versions_agree() {
+    let deep = "node_modules/host/node_modules/inner/node_modules/deep";
+    for (label, folder, bin, file, commands) in [
+        (
+            "a flat folder",
+            "./tools",
+            json!(null),
+            "tools/run",
+            Some("tools/run"),
+        ),
+        ("a missing folder", "absent", json!(null), "tools/run", None),
+        (
+            "`bin` wins",
+            "tools",
+            json!({ "run": "cli.js" }),
+            "tools/other",
+            Some("cli.js"),
+        ),
+    ] {
+        let tmp = npm_reflink_testing::TempDir::new().unwrap();
+        let entry = folder_commands_entry(tmp.path(), folder, &bin, file);
+        let found = discover_bundled_packages(BUNDLER, &entry).unwrap();
+        let expected = commands.map(|target| ("run".to_owned(), target.to_owned()));
+        assert_eq!(found[deep].bins, expected.into_iter().collect(), "{label}");
+    }
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
+    let entry = folder_commands_entry(tmp.path(), "tools", &json!(null), "tools/nested/run");
+    let Err(reason) = discover_bundled_packages(BUNDLER, &entry) else {
+        panic!("npm 11.6.1 and later also link `nested`");
+    };
+    assert!(reason.contains("npm versions load differently"), "{reason}");
+}
+
+fn folder_commands_entry(tmp: &Path, folder: &str, bin: &Value, file: &str) -> PathBuf {
+    let entry = bundler_entry(tmp);
+    let deep = "node_modules/inner/node_modules/deep";
+    write_pkg(
+        &entry,
+        deep,
+        &json!({
+            "name": "deep", "version": "1.2.0", "bin": bin, "directories": { "bin": folder },
+        }),
+    );
+    let file = entry.join(deep).join(file);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file.with_file_name("__proto__"), "").unwrap();
+    fs::write(file, "").unwrap();
+    entry
 }
 
 #[test]
@@ -455,8 +552,7 @@ fn resolved_bundle_saves_preserve_ci_lockfiles_and_expand_installs() {
         };
         assert!(plan.is_resolved_here());
         let resolved = result.lockfile_raw.unwrap();
-        let out =
-            synthesize_omitted_bundles(&plan, &resolved, &dirs, false, plan.is_resolved_here());
+        let out = synthesize_omitted_bundles(&plan, &resolved, &dirs, plan.is_resolved_here());
         let Synthesis::Lockfile { raw: expanded, .. } = out else {
             panic!("{out:?}")
         };

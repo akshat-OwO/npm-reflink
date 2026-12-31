@@ -8,7 +8,6 @@ function attachPrefetchFastPath(h) {
     npmVersion,
     parsed,
     prefetchWorker,
-    expectPackuments,
     ui,
     listenForInterrupt,
     fetchIntoStore,

@@ -193,7 +193,10 @@ pub(super) fn evaluate<'r>(
     Ok(ControlFlow::Continue(ctx))
 }
 
-pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTreeSet<String>> {
+pub(super) fn preflight(
+    ctx: &mut RunCtx<'_>,
+    has_session: bool,
+) -> ControlFlow<FastPathResult, BTreeSet<String>> {
     let opts = ctx.opts;
     if opts.post_resolve() && ctx.plan.noop_lockfile_save.is_some() {
         return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON));
@@ -229,7 +232,7 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
     let required_nm_roots = collect_top_nm_roots(&ctx.plan);
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
-        && (opts.post_resolve() || ctx.updates_tree(&required_nm_roots))
+        && ((opts.post_resolve() && has_session) || ctx.updates_tree(&required_nm_roots))
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())

@@ -4,6 +4,17 @@ function peerWarningsOf(result) {
     : [];
 }
 
+function writeDevEnginesWarnings(h, f, color, log = null) {
+  const warnings = f.devEnginesWarnings.map((arg) => ['EBADDEVENGINES', arg]);
+  if (log) {
+    for (const args of warnings) {
+      log.warn(...args);
+    }
+  } else {
+    writeNpmWarnings(h.npmDir, warnings, color);
+  }
+}
+
 function writeDependencyWarnings(h, f, color, log = null) {
   const { npmDir, parsed } = h;
   const { reifyWarning, peerWarnings, engineWarnings } = f;
@@ -117,6 +128,10 @@ function startFinish(
     ? resultDeprecations(result)
     : [];
   const engineWarnings = resultEngineWarnings(result);
+  const devEnginesWarnings =
+    result.warnsDevEngines && showsWarnings(result.loglevel || 'notice')
+      ? devEngineWarnings(npmDir, npmVersion, cwd)
+      : [];
   const peerWarnings = peerWarningsOf(result);
   const packWarnings = packWarningsOf(result);
   const configWarnings = resultConfigWarnings(result);
@@ -131,7 +146,12 @@ function startFinish(
       ui.close();
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
-      writeNpmWarnings(npmDir, configWarnings.map((w) => [w.message]), colorNow);
+      const followsDevEngines = (w) => npmMajor >= 12 && w.source !== 'env';
+      const writeConfigWarnings = (warnings) =>
+        writeNpmWarnings(npmDir, warnings.map((w) => [w.message]), colorNow);
+      writeConfigWarnings(configWarnings.filter((w) => !followsDevEngines(w)));
+      writeDevEnginesWarnings(h, f, colorNow);
+      writeConfigWarnings(configWarnings.filter(followsDevEngines));
       writeDependencyWarnings(h, f, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);
@@ -329,6 +349,7 @@ function startFinish(
     warnUnreviewed,
     configWarnings,
     engineWarnings,
+    devEnginesWarnings,
     peerWarnings,
     gitWarnings,
     packWarnings,

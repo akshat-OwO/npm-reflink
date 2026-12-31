@@ -63,7 +63,7 @@ impl DepFlags {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct EdgeType {
     dev: bool,
     optional: bool,

@@ -138,7 +138,7 @@ pub(super) fn answer_if_unchanged(
     }
     ctx.plan.engine_warnings.clear();
     ctx.plan.config_warnings.clear();
-    let ControlFlow::Continue(_) = preflight(&mut ctx) else {
+    let ControlFlow::Continue(_) = preflight(&mut ctx, false) else {
         return None;
     };
     let skips = NpmSkips::planned_as(&ctx)?;

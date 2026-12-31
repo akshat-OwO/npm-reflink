@@ -74,6 +74,7 @@ extract-hook/run-script.cjs
 extract-hook/fix-bin.cjs
 extract-hook/reify.cjs
 extract-hook/post-resolve-git.cjs
+extract-hook/post-resolve-downloads.cjs
 extract-hook/post-resolve-try.cjs
 extract-hook/post-resolve-run.cjs
 extract-hook/build-ideal-tree.cjs
