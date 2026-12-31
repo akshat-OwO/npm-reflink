@@ -262,3 +262,114 @@ fn a_failing_script_leaves_a_linked_folder_as_with_npm() {
         assert_trees_match_npm(&npm, &ours);
     }
 }
+
+fn with_stale_entry(files: &Files, loc: &str, before: &str) -> Files {
+    let mut files = files.clone();
+    let (_, text) = files
+        .iter_mut()
+        .find(|(path, _)| path == "package-lock.json")
+        .unwrap();
+    let next = format!("    \"{before}\": {{\n");
+    assert_eq!(text.matches(&next).count(), 1, "{text}");
+    let entry = format!(
+        r#"    "{loc}": {{
+      "name": "three",
+      "version": "0.161.0",
+      "extraneous": true,
+      "license": "MIT",
+      "devDependencies": {{
+        "chalk": "^5.2.0"
+      }}
+    }},
+"#
+    );
+    *text = text.replace(&next, &format!("{entry}{next}"));
+    files
+}
+
+#[test]
+fn a_folder_without_a_manifest_installs_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "dependencies": { "@demo/plain": format!("file:./{PLAIN}/"), "shared": "^2.0.0" },
+    });
+    let mut files = locked(
+        &h,
+        "locked",
+        vec![
+            ("package.json".to_owned(), manifest.to_string()),
+            (format!("{PLAIN}/package.json"), "{}".to_owned()),
+            (format!("{PLAIN}/index.js"), String::new()),
+        ],
+    );
+    files.retain(|(path, _)| path != &format!("{PLAIN}/package.json"));
+    let step = |label, before, command, path| Step {
+        label,
+        files: &files,
+        before,
+        command,
+        path,
+    };
+    let keep = |_: &Path| {};
+    run_as_npm_does(
+        &h,
+        "bare",
+        &[
+            step("fresh", keep, "ci", "done"),
+            step("unchanged", keep, "install", "noop"),
+            step(
+                "without a tree",
+                |dir| fs::remove_dir_all(dir.join("node_modules")).unwrap(),
+                "install",
+                "done",
+            ),
+            step("again", keep, "ci", "done"),
+        ],
+    );
+}
+
+#[test]
+fn entries_of_folders_nothing_links_to_end_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let files = project_with_folders(&h, "locked", &json!({ "shared": "^1.0.0" }));
+    let first = "node_modules/@demo/plain";
+    let below = format!("{FOLDER}/gone");
+    let nested = format!("{FOLDER}/node_modules/shared");
+    for (name, loc, before) in [
+        ("outside", "../gone", first),
+        ("inside", "gone/x", first),
+        ("below", &below, &nested),
+    ] {
+        let files = with_stale_entry(&files, loc, before);
+        let step = |label, before, command, path| Step {
+            label,
+            files: &files,
+            before,
+            command,
+            path,
+        };
+        let keep = |_: &Path| {};
+        run_as_npm_does(
+            &h,
+            name,
+            &[
+                step("fresh", keep, "ci", "done"),
+                step(
+                    "without a tree",
+                    |dir| fs::remove_dir_all(dir.join("node_modules")).unwrap(),
+                    "install",
+                    "done",
+                ),
+                step("again", keep, "ci", "done"),
+            ],
+        );
+    }
+}

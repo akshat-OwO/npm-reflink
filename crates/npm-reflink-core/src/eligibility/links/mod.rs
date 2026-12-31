@@ -6,6 +6,7 @@ const LINK_OUTSIDE_NODE_MODULES: &str = "the link is outside `node_modules`";
 const LINKED_STRATEGY: &str = "`install-strategy=linked` installs it differently";
 const UNREADABLE_FOLDER: &str = "its folder or `package.json` can't be read";
 const NO_MANIFEST: &str = "its folder has no `package.json`";
+const MISSING_FOLDER: &str = "its folder is missing";
 const LEADS_OUTSIDE: &str = "its folder leads outside the project";
 const NO_FOLDER_SPEC: &str = "no dependency names its folder";
 const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
@@ -157,7 +158,12 @@ fn validate_non_workspace_link<'e>(
         return Err(reject(UNREADABLE_FOLDER));
     };
     let folder = cwd.join(target);
-    let (manifest_path, raw_manifest) = read_local_manifest(cwd, target).map_err(reject)?;
+    let found = read_local_manifest(cwd, target);
+    let has_manifest = !matches!(found, Err(NO_MANIFEST));
+    let (manifest_path, raw_manifest) = match found {
+        Err(NO_MANIFEST) => (folder.join("package.json"), "{}".to_owned()),
+        found => found.map_err(reject)?,
+    };
     let Ok(canon_target) = fs::canonicalize(&folder) else {
         return Err(reject(UNREADABLE_FOLDER));
     };
@@ -250,7 +256,13 @@ fn validate_non_workspace_link<'e>(
         return Err(reject(NO_FOLDER_SPEC));
     }
 
-    check_link_target_lock_sync(target, &target_manifest, target_entry)?;
+    check_link_target_lock_sync(target, &target_manifest, target_entry).map_err(|err| {
+        if has_manifest {
+            err
+        } else {
+            reject(NO_MANIFEST)
+        }
+    })?;
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
         return Err(IneligibleReason::BundledDependency {
             path: target.to_owned(),
@@ -259,7 +271,7 @@ fn validate_non_workspace_link<'e>(
     }
 
     if !effective.ignore_scripts {
-        let has_manifest_script = crate::lockfile::INSTALL_LIFECYCLE_SCRIPT_EVENTS
+        let has_manifest_script = ["preinstall", "install", "postinstall", "prepare"]
             .iter()
             .any(|ev| target_manifest.scripts.contains_key(*ev));
         let has_gyp = folder.join("binding.gyp").is_file()
@@ -423,24 +435,24 @@ pub(super) fn read_local_manifest(
     folder: &str,
 ) -> Result<(PathBuf, String), &'static str> {
     let canon_root = fs::canonicalize(cwd).map_err(|_| UNREADABLE_FOLDER)?;
-    let check_inside = |path: &Path| match fs::canonicalize(path) {
+    let check_inside = |path: &Path, missing| match fs::canonicalize(path) {
         Ok(reached) if reached.starts_with(&canon_root) => Ok(()),
         Ok(_) => Err(LEADS_OUTSIDE),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(NO_MANIFEST),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(missing),
         Err(_) => Err(UNREADABLE_FOLDER),
     };
     let mut path = cwd.to_path_buf();
     for segment in folder.split('/') {
         path.push(segment);
-        check_inside(&path)?;
+        check_inside(&path, MISSING_FOLDER)?;
     }
     if !path.is_dir() {
-        return Err(NO_MANIFEST);
+        return Err(MISSING_FOLDER);
     }
     path.push("package.json");
-    check_inside(&path)?;
+    check_inside(&path, NO_MANIFEST)?;
     if !path.is_file() {
-        return Err(NO_MANIFEST);
+        return Err(UNREADABLE_FOLDER);
     }
     let raw = fs::read_to_string(&path).map_err(|_| UNREADABLE_FOLDER)?;
     Ok((path, raw))

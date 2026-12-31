@@ -109,3 +109,32 @@ fn a_linked_folder_outside_the_project_still_falls_back() {
         ));
     }
 }
+
+#[test]
+fn a_linked_folder_without_a_manifest_needs_an_empty_entry() {
+    for (entry, eligible) in [(json!({}), true), (json!({"version": "1.0.0"}), false)] {
+        let dir = project(json!({"lib": entry}));
+        fs::remove_file(dir.path().join("lib/package.json")).unwrap();
+        for command in ["ci", "install"] {
+            let decision = eval_with_npm(dir.path(), "12.2.3", &[command]);
+            assert_eq!(decision.is_eligible(), eligible, "{decision:?}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_folders_prepublish_script_is_no_install_script() {
+    for (event, eligible) in [
+        ("prepublish", true),
+        ("prepare", false),
+        ("postinstall", false),
+    ] {
+        let dir = project(
+            json!({"lib": {"version": "1.0.0", "hasInstallScript": event == "postinstall"}}),
+        );
+        let manifest = json!({"name": "lib", "version": "1.0.0", "scripts": {event: "node x.js"}});
+        write_json(&dir.path().join("lib/package.json"), &manifest);
+        let decision = eval_with_npm(dir.path(), "12.2.3", &["ci"]);
+        assert_eq!(decision.is_eligible(), eligible, "{event}: {decision:?}");
+    }
+}
