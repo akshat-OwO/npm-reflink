@@ -81,7 +81,7 @@ Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 - Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
-- Legacy peer handling would change the tree, or npm's umask clears execute bits.
+- Legacy peer handling would change the tree or the `dev`, `optional` and `peer` flags in the lockfile, or npm's umask clears execute bits.
 
 #### Lockfiles
 
