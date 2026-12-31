@@ -124,12 +124,23 @@ fn a_linked_folder_without_a_manifest_needs_an_empty_entry() {
 
 #[test]
 fn an_optional_folder_with_install_scripts_falls_back_when_they_would_run() {
-    for (event, optional, args, eligible) in [
-        ("postinstall", true, &["ci"][..], false),
-        ("prepare", true, &["ci"], false),
-        ("prepublish", true, &["ci"], true),
-        ("postinstall", true, &["ci", "--ignore-scripts"], true),
-        ("postinstall", false, &["ci"], true),
+    let ci = &["ci"][..];
+    let ignored = &["ci", "--ignore-scripts"][..];
+    let allowed = &["ci", "--dangerously-allow-all-scripts"][..];
+    for (npm, event, optional, args, eligible) in [
+        ("10.9.11", "postinstall", true, ci, false),
+        ("11.21.3", "postinstall", true, ci, false),
+        ("12.2.3", "postinstall", true, ci, true),
+        ("12.2.3", "postinstall", true, allowed, false),
+        ("10.9.11", "prepare", true, ci, false),
+        ("11.21.3", "prepare", true, ci, false),
+        ("12.2.3", "prepare", true, ci, true),
+        ("11.21.3", "prepublish", true, ci, true),
+        ("10.9.11", "postinstall", true, ignored, true),
+        ("11.21.3", "postinstall", true, ignored, true),
+        ("10.9.11", "prepare", true, ignored, false),
+        ("11.21.3", "prepare", true, ignored, true),
+        ("11.21.3", "postinstall", false, ci, true),
     ] {
         let mut entry = json!({"version": "1.0.0"});
         if event == "postinstall" {
@@ -151,12 +162,30 @@ fn an_optional_folder_with_install_scripts_falls_back_when_they_would_run() {
         set_lock_entry(&dir.path().join("package-lock.json"), "", root);
         let manifest = json!({"name": "lib", "version": "1.0.0", "scripts": {event: "node x.js"}});
         write_json(&dir.path().join("lib/package.json"), &manifest);
-        let decision = eval_with_npm(dir.path(), "12.2.3", args);
+        let decision = eval_with_npm(dir.path(), npm, args);
         assert_eq!(
             decision.is_eligible(),
             eligible,
-            "{event} {optional} {args:?}: {decision:?}"
+            "npm {npm} {event} {optional} {args:?}: {decision:?}"
         );
+    }
+}
+
+#[test]
+fn a_folder_whose_entry_repeats_its_name_or_is_deprecated_is_left_to_npm() {
+    let named = json!({"name": "lib", "version": "1.0.0"});
+    let deprecated = json!({"version": "1.0.0", "deprecated": "old"});
+    for entry in [named, deprecated] {
+        let mut manifest = entry.clone();
+        manifest["name"] = json!("lib");
+        let dir = project(json!({"lib": entry}));
+        write_json(&dir.path().join("lib/package.json"), &manifest);
+        for npm in ["10.9.11", "11.21.3", "12.2.3"] {
+            for command in ["ci", "install"] {
+                let decision = eval_with_npm(dir.path(), npm, &[command]);
+                assert!(!decision.is_eligible(), "npm {npm} {command}: {decision:?}");
+            }
+        }
     }
 }
 
@@ -167,18 +196,22 @@ fn set_lock_entry(path: &Path, loc: &str, entry: Value) {
 }
 
 fn beside(folder: Value, entry: Value, extra: Value) -> (TempDir, PathBuf) {
+    beside_at("lib-dir", folder, entry, extra)
+}
+
+fn beside_at(at: &str, folder: Value, entry: Value, extra: Value) -> (TempDir, PathBuf) {
+    let target = format!("../{at}");
     let dir = TempDir::new().unwrap();
     let cwd = dir.path().join("app");
-    let root =
-        json!({"name": "root", "version": "1.0.0", "dependencies": {"lib": "file:../lib-dir"}});
+    let root = json!({"name": "root", "version": "1.0.0", "dependencies": {"lib": format!("file:{target}")}});
     write_json(&cwd.join("package.json"), &root);
-    write_json(&dir.path().join("lib-dir/package.json"), &folder);
+    write_json(&dir.path().join(at).join("package.json"), &folder);
     let mut lock = json!({
         "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
         "packages": {
             "": root,
-            "../lib-dir": entry,
-            "node_modules/lib": {"resolved": "../lib-dir", "link": true},
+            &target: entry,
+            "node_modules/lib": {"resolved": &target, "link": true},
         },
     });
     let packages = lock["packages"].as_object_mut().unwrap();
@@ -257,12 +290,54 @@ fn a_folder_outside_the_project_is_linked_only_when_npm_leaves_it_alone() {
 
 #[test]
 fn an_outside_folder_keeps_the_name_npm_saves() {
-    let folder = json!({"name": "lib-dir", "version": "1.0.0"});
-    let unnamed = json!({"version": "1.0.0"});
-    for (entry, eligible) in [(unnamed, true), (folder.clone(), false)] {
-        let (_dir, cwd) = beside(folder.clone(), entry, json!({}));
-        let decision = eval_with_npm(&cwd, "12.2.3", &["install"]);
-        assert_eq!(decision.is_eligible(), eligible, "{decision:?}");
+    for (at, name, saved, eligible) in [
+        ("lib-dir", Some("lib-dir"), None, true),
+        ("lib-dir", Some("lib-dir"), Some("lib-dir"), false),
+        ("lib-dir", Some("lib"), Some("lib"), true),
+        ("lib-dir", Some("renamed"), None, false),
+        ("lib-dir", Some("renamed"), Some("lib"), false),
+        ("lib-dir", None, None, true),
+        ("lib-dir", None, Some("lib"), false),
+        ("@scope/lib", Some("@scope/lib"), None, true),
+        ("@scope/lib", Some("@scope/lib"), Some("@scope/lib"), false),
+        ("@scope/lib", Some("lib"), Some("lib"), true),
+        ("@scope/lib", Some("lib"), None, false),
+    ] {
+        let named = |name: Option<&str>| {
+            let mut value = json!({"version": "1.0.0"});
+            if let Some(name) = name {
+                value["name"] = json!(name);
+            }
+            value
+        };
+        let (_dir, cwd) = beside_at(at, named(name), named(saved), json!({}));
+        for (npm, command) in [("10.9.11", "ci"), ("11.21.3", "install"), ("12.2.3", "ci")] {
+            let decision = eval_with_npm(&cwd, npm, &[command]);
+            assert_eq!(
+                decision.is_eligible(),
+                eligible,
+                "`{at}` {name:?} saved as {saved:?}, npm {npm}: {decision:?}"
+            );
+        }
+        for file in ["package.json", "package-lock.json"] {
+            let raw = fs::read_to_string(cwd.join(file)).unwrap();
+            let raw = raw.replace("\"dependencies\"", "\"devDependencies\"");
+            fs::write(cwd.join(file), raw).unwrap();
+        }
+        let lockfile = cwd.join("package-lock.json");
+        for loc in [&format!("../{at}"), "node_modules/lib"] {
+            let mut entry = j(&fs::read_to_string(&lockfile).unwrap())["packages"][loc].take();
+            entry["dev"] = json!(true);
+            set_lock_entry(&lockfile, loc, entry);
+        }
+        for npm in ["10.9.11", "11.21.3", "12.2.3"] {
+            let decision = eval_with_npm(&cwd, npm, &["ci", "--omit=dev"]);
+            assert_eq!(
+                decision.is_eligible(),
+                eligible,
+                "omitted `{at}` {name:?} saved as {saved:?}, npm {npm}: {decision:?}"
+            );
+        }
     }
 }
 

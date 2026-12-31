@@ -109,9 +109,11 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 `npm-reflink plan` names the condition when a link sends the install to npm:
 
 - The folder is missing, or it has no `package.json` and its lockfile entry isn't empty.
-- The link is optional and the folder's install scripts would run. When one fails, npm removes the link and continues.
+- The link is optional and npm would run the folder's scripts. When one fails, npm removes the link and continues.
 - The folder is outside the project and has commands (`bin`) or install scripts, or the lockfile lists packages inside it.
-- The folder is outside the project and is reached through a symlink, or its lockfile entry has a `name` that npm drops because the folder has the same name.
+- The folder is outside the project and is reached through a symlink.
+- npm would save another `name` for the folder in the lockfile. It saves the package's name only when it differs from the folder's.
+- The folder's package is `deprecated`, so npm prints a warning.
 - The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
 - The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.
 - A dependency asks for another folder or for a version the folder doesn't have.

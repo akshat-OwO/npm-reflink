@@ -39,7 +39,7 @@ fn write_project(dir: &Path) {
         "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
         "packages": {
             "": root,
-            "forms": forms,
+            "forms": { "version": "1.0.0", "dependencies": forms["dependencies"] },
             "forms/node_modules/ms": ms,
             "forms/node_modules/outer": {
                 "version": "1.0.0",

@@ -60,6 +60,7 @@ pub use run::{
     FileStamp, IfUnchanged, run_fast_path, run_fast_path_with_git_session,
     set_used_entries_listener, take_entries_a_failed_run_used,
 };
+pub(crate) use scripts::npm_prepares_links_anyway;
 pub use scripts::{BinPhase, LifecycleEvent, PlannedScript, ScriptEventCommand, UnreviewedScript};
 
 pub const DEBUG_ENV: &str = "NPM_REFLINK_DEBUG";

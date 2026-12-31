@@ -179,7 +179,11 @@ impl Fixture {
             "node_modules/ws".to_owned(),
             json!({ "resolved": "packages/ws", "link": true }),
         );
-        packages.insert("packages/ws".to_owned(), workspace.clone());
+        let mut locked_folder = workspace.clone();
+        if self.links_the_folder {
+            locked_folder.as_object_mut().unwrap().remove("name");
+        }
+        packages.insert("packages/ws".to_owned(), locked_folder);
         packages.insert(
             "packages/ws/node_modules/nested".to_owned(),
             locked(&pkg("nested", generation.workspace, None)),
