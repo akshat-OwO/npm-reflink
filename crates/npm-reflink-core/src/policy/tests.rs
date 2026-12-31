@@ -144,6 +144,7 @@ fn github_rules_match_the_resolved_repository_and_commit() {
     let cfg = default_config();
     let resolved = |base: &str| format!("{base}#{COMMIT}");
     let ssh = resolved("git+ssh://git@github.com/laverdet/isolated-vm.git");
+    let with_path = ssh.replace('#', "#path:packages/vm::");
     let unreviewed = Decision::Skip(SkipReason::Unreviewed);
     let unsupported = Decision::Fallback("unsupported-allow-scripts-spec".to_owned());
     for (rule, resolved, expected) in [
@@ -192,6 +193,16 @@ fn github_rules_match_the_resolved_repository_and_commit() {
             "github:laverdet/isolated-vm.git#".to_owned(),
             &ssh,
             Decision::Run,
+        ),
+        (
+            format!("github:laverdet/isolated-vm#{COMMIT}"),
+            &with_path,
+            Decision::Run,
+        ),
+        (
+            "github:laverdet/isolated-vm#path".to_owned(),
+            &with_path,
+            unreviewed.clone(),
         ),
         (
             "github:Laverdet/isolated-vm".to_owned(),

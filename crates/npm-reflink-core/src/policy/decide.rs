@@ -233,7 +233,7 @@ impl Policy {
                     repository,
                     commit_prefix,
                 } => git.is_some_and(|resolved| {
-                    let commit = resolved.split_once('#').map_or("", |(_, commit)| commit);
+                    let commit = locked_commit(resolved).unwrap_or("");
                     commit.starts_with(commit_prefix.as_str())
                         && github_repository(resolved)
                             .is_ok_and(|named| named.as_ref() == Some(repository))
@@ -260,4 +260,9 @@ impl Policy {
 
 fn git_source<'a>(pkg: &ScriptPackage<'a>) -> Option<&'a str> {
     pkg.resolved.filter(|resolved| resolved.starts_with("git"))
+}
+
+fn locked_commit(resolved: &str) -> Option<&str> {
+    let (_, committish) = resolved.split_once('#')?;
+    committish.split("::").find(|part| !part.contains(':'))
 }
