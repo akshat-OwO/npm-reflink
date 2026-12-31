@@ -382,7 +382,13 @@ impl Plan {
         let legacy_peer_deps = self.legacy_peer_deps;
         let resets = !workspace_paths.is_empty()
             || packages.get("").is_some_and(|root| {
-                root_differs_from_lockfile(root, manifests, &workspace_paths, legacy_peer_deps)
+                root_differs_from_lockfile(
+                    root,
+                    manifests,
+                    &workspace_paths,
+                    legacy_peer_deps,
+                    false,
+                )
             });
         let edges = build_lockfile_graph(&packages, &workspace_paths, legacy_peer_deps).raw_edges;
         let edge_names = EdgeNames {

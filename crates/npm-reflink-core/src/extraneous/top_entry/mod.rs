@@ -171,6 +171,7 @@ fn top_entry_meta(
     }
     let name = data.get("name").and_then(Value::as_str);
     if let Some(name) = name
+        && !name.is_empty()
         && folder != Some(name)
     {
         meta.insert("name".to_owned(), Value::String(name.to_owned()));

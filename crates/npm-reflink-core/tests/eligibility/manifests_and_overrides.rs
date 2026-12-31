@@ -187,8 +187,16 @@ fn rejects_workspace_manifest_drift_and_untracked_workspace() {
 
     let pkg_a = tmp.path().join("packages/pkg-a/package.json");
     let orig = fs::read_to_string(&pkg_a).unwrap();
-    fs::write(&pkg_a, orig.replace("^1.3.0", "^1.4.0")).unwrap();
-    assert_out_of_sync(&eval_ci(tmp.path()), "packages/pkg-a");
+    for unverified in ["^1.4.0", "latest", "github:demo/dep"] {
+        fs::write(&pkg_a, orig.replace("^1.3.0", unverified)).unwrap();
+        assert_out_of_sync(&eval_ci(tmp.path()), "packages/pkg-a");
+    }
+    fs::write(&pkg_a, orig.replace("^1.3.0", "1")).unwrap();
+    assert!(eval_ci(tmp.path()).is_eligible());
+    assert_out_of_sync(
+        &eval_with_npm(tmp.path(), "12.2.3", &["install"]),
+        "packages/pkg-a",
+    );
 
     fs::write(&pkg_a, orig).unwrap();
     write_json(
