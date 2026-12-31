@@ -159,6 +159,7 @@ pub(crate) fn evaluate_resolving_here(
         .and_then(|now| u64::try_from(now.as_millis()).ok())
         .ok_or(left("the clock is before 1970"))?;
 
+    let ci = InstallCommand::parse(&command) == Some(InstallCommand::Ci);
     let Resolved {
         lockfile: resolved,
         extraneous,
@@ -168,6 +169,7 @@ pub(crate) fn evaluate_resolving_here(
     } = resolve_lockfile(
         Project {
             name: &folder,
+            ci,
             path: cwd,
             root_entry,
             root_names,
@@ -196,7 +198,6 @@ pub(crate) fn evaluate_resolving_here(
     }
     let mut lockfile =
         Lockfile::parse(&resolved).map_err(|_| left("the result can't be parsed"))?;
-    let ci = InstallCommand::parse(&command) == Some(InstallCommand::Ci);
     if ci {
         let original = existing_lockfile
             .and_then(|text| Lockfile::parse(text).ok())
