@@ -1,15 +1,21 @@
 use super::*;
 
+const MANIFEST: &str = r#"{
+  "name": "hosted-url",
+  "version": "1.0.0",
+  "dependencies": {
+    "hosted": "https://github.com/fixture/hosted.git#v1.0"
+  }
+}
+"#;
+
 #[test]
 fn github_urls_take_the_fast_path() {
     if skip() {
         return;
     }
     let mut f = Fixture::new();
-    f.package_json = "{\n  \"name\": \"hosted-url\",\n  \"version\": \"1.0.0\",\n  \
-                      \"dependencies\": {\n    \
-                      \"hosted\": \"https://github.com/fixture/hosted.git#v1.0\"\n  }\n}\n"
-        .to_owned();
+    f.package_json = MANIFEST.to_owned();
     let locked = vanilla_lockfile(&f, "locked");
     let locked = fs::read_to_string(locked.join("package-lock.json")).unwrap();
     let (before, listed) = locked.split_once("\"resolved\": \"git+").unwrap();
@@ -46,5 +52,21 @@ fn github_urls_take_the_fast_path() {
             );
             assert_project_matches(&vanilla, &hooked);
         }
+    }
+}
+
+#[test]
+fn github_urls_without_a_record_are_prepared_after_npm_resolves() {
+    if skip() {
+        return;
+    }
+    let f = Fixture::new();
+    for (label, flags) in [("no-lockfile", &[][..]), ("no-save", &["--no-save"])] {
+        let log = install_both(&f, label, &[MANIFEST], PRIVATE, flags).log;
+        assert!(
+            log.contains("post-resolve fast-path: status=done")
+                && log.contains(", 1 Git prepared, "),
+            "{label}: {log}"
+        );
     }
 }

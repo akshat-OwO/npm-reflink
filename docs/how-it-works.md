@@ -114,6 +114,8 @@ The Fast-Path makes the same check. It reads the publish time from npm's cached 
 - both settings are set. Which one npm follows depends on where each is set and on the npm version;
 - the version turned old enough within the last minute.
 
+`min-release-age-exclude` doesn't change this check. npm applies it when it chooses a version, and still refuses to install a locked one that is too new.
+
 ### Tarballs in the project
 
 A dependency on a local tarball, such as `file:vendor/pkg.tgz`, can take the Fast-Path. Each install reads the file and compares it with the SHA-512 in the lockfile. If the file is missing or changed, npm does the install and reports the error. npm also installs a local tarball that:
