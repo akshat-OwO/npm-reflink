@@ -62,6 +62,18 @@ fn validate_git_entry(
     Ok(())
 }
 
+pub(crate) fn names_git_repository(spec: &str) -> bool {
+    git_spec_committish(spec).is_some_and(|committish| !committish.contains(':'))
+        && git_repository(spec) != GitRepository::Unknown
+}
+
+pub(crate) fn git_entry_matches(spec: &str, resolved: &str) -> bool {
+    is_git_resolved(resolved)
+        && resolved
+            .rsplit_once('#')
+            .is_some_and(|(_, commit)| check_git_edge(spec, resolved, commit).is_ok())
+}
+
 pub(super) fn check_git_edge(spec: &str, resolved: &str, commit: &str) -> Result<(), &'static str> {
     let committish = git_spec_committish(spec).ok_or("is not a Git spec")?;
     if committish.starts_with("semver:") {

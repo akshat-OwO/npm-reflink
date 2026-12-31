@@ -174,6 +174,13 @@ impl From<UnsupportedNpm> for IneligibleReason {
 }
 
 impl IneligibleReason {
+    pub(crate) fn leaves_overrides_to_npm(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedOverride { .. } | Self::OverrideNotSatisfied { .. }
+        )
+    }
+
     pub fn lockfile_path(&self) -> Option<&str> {
         match self {
             Self::InvalidLocation { path, .. }

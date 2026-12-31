@@ -5,6 +5,8 @@ pub(super) enum DepSpec {
     Star,
     Range(Range),
     Alias { name: String, range: Option<Range> },
+    Git(String),
+    Directory(String),
 }
 
 pub(crate) fn registry_spec_valid(
@@ -94,6 +96,13 @@ pub(super) fn dep_valid(
     let range = match spec {
         DepSpec::Star => return Ok(true),
         DepSpec::Range(range) => range,
+        DepSpec::Git(value) => {
+            return Ok(entry
+                .resolved
+                .as_deref()
+                .is_some_and(|resolved| git_entry_matches(value, resolved)));
+        }
+        DepSpec::Directory(path) => return Ok(loc == path),
         DepSpec::Alias { name, range } => {
             let locked_name = entry
                 .name
@@ -188,6 +197,18 @@ fn is_registry_name(name: &str) -> bool {
             && [".tgz", ".tar.gz", ".tar"]
                 .iter()
                 .any(|ext| bare.ends_with(ext)))
+}
+
+pub(super) fn parse_source_value(value: &str) -> Option<DepSpec> {
+    if let Some(path) = parse_dir_spec_path(value) {
+        let plain = !path.starts_with('~') && !path.contains(['%', '?', '#', ':']);
+        return plain
+            .then(|| resolve_relpath_from("", path))
+            .flatten()
+            .filter(|path| !path.is_empty() && !is_inside_node_modules(path))
+            .map(DepSpec::Directory);
+    }
+    names_git_repository(value).then(|| DepSpec::Git(value.to_owned()))
 }
 
 pub(super) fn parse_dep_spec(raw: &str) -> Option<DepSpec> {

@@ -271,6 +271,12 @@ pub(super) fn evaluate_dir_in<S: ReasonSink>(
                     | IneligibleReason::DependencyFlags { .. }
             )
         );
+    if resolved.is_none()
+        && let Eligibility::Ineligible(reason) = &decision
+        && reason.leaves_overrides_to_npm()
+    {
+        resolvable = evaluate_as_resolved(&mut lookup, false).is_some();
+    }
     let mut installs_if_confirmed = false;
     if resolved.is_none()
         && InstallCommand::parse(&command) == Some(InstallCommand::Ci)

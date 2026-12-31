@@ -42,13 +42,18 @@ npm checks dependencies reachable from the root, including workspaces and linked
 | --- | --- |
 | Missing optional dependency | From 11.6.2. On older npm, also check whether the parent bundles a missing or incompatible dependency or a peer in its own `node_modules`. Read `build-ideal-tree.js` first and use the version only if unavailable. |
 | Peer | A required peer is missing, incompatible, nested inside its dependent or has a range npm-reflink can't check, such as `^019.0.0-rc.1`. Missing optional peers stay absent. |
+| Override | npm-reflink can't check a root override, such as a dist-tag or rules that give one package different versions, or the lockfile doesn't satisfy it. |
 | Tag, Git or URL | Only a bundled copy satisfies the request and it lacks `resolved`. npm must check the source again. |
 
 Arborist may install peers, change other packages, warn or fail with `ERESOLVE` before touching the tree. Both commands can return to the Fast-Path after resolution. `npm ci` still clears the tree and preserves the project lockfile.
 
-### Overrides on npm 10 and 11.0–11.1
+### Overrides
 
-These versions apply nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
+npm-reflink compares each overridden dependency with its locked package. It needs no entry for an optional peer npm leaves out. A Git value must name the locked repository, and the locked commit if it has one. A `file:` value must name the linked folder, which can't have dependencies of its own. Both apply only to rules for every version of a package.
+
+When a rule conflicts with a direct dependency, npm reports `EOVERRIDE`. For other rules npm-reflink can't check, Arborist decides whether the lockfile is right.
+
+On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
 
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 

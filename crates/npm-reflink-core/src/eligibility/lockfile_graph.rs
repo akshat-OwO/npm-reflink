@@ -98,6 +98,38 @@ pub(crate) fn build_lockfile_graph<'a>(
     }
 }
 
+impl<'a> LockfileGraph<'a> {
+    pub(super) fn with_overridden_sources(
+        mut self,
+        packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+        sources: &'a [crate::overrides::SourceEdge],
+        allow_directory: Option<AllowSourceMode>,
+    ) -> Self {
+        let checks_directories = allow_directory.is_some_and(|mode| mode != AllowSourceMode::All);
+        for edge in sources {
+            let is_directory = is_file_spec(&edge.value);
+            if is_directory && checks_directories {
+                continue;
+            }
+            let Some(target) = resolve_dep_location(packages, &edge.from, &edge.name) else {
+                continue;
+            };
+            let (Some(dependents), Some(specs)) = (
+                self.edges_in.get(target),
+                self.incoming_specs.get_mut(target),
+            ) else {
+                continue;
+            };
+            for ((dependent, _), spec) in dependents.iter().zip(specs) {
+                if *dependent == edge.from && *spec == edge.raw_spec {
+                    *spec = if is_directory { "*" } else { &edge.value };
+                }
+            }
+        }
+        self
+    }
+}
+
 fn edges_ending_at_inner_links<'a>(
     locs: &[&'a str],
     entries: &[&LockfilePackage<'_>],

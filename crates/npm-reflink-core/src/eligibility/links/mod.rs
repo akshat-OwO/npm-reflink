@@ -16,7 +16,7 @@ pub(super) fn resolved_link_target<'a>(
     packages.get(target.as_str())
 }
 
-fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
+pub(crate) fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
     if spec_rel.starts_with('/') || spec_rel.contains('\\') {
         return None;
     }

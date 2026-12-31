@@ -103,6 +103,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     let crate::overrides::VerifiedOverrides {
         overridden,
         resolved_again,
+        ..
     } = overrides.unwrap_or_default();
     let mut recomputed_flags: BTreeMap<String, DepFlags> = BTreeMap::new();
     let mut calculated = None;

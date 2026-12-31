@@ -1,0 +1,115 @@
+use super::{
+    remembered::{SideBySide, package, replace_repository},
+    *,
+};
+
+const DIRECT: &str = "fast-path status=done";
+const FALLBACK: &str = "npm-reflink] hook fallback: ";
+const AFTER_RESOLVING: &str = "post-resolve fast-path: status=done";
+
+fn app(dependencies: Value, overrides: Value) -> Value {
+    json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": dependencies,
+        "overrides": overrides,
+    })
+}
+
+#[test]
+fn an_override_for_a_package_npm_leaves_out_keeps_the_fast_path() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let host = json!({
+        "optionalDependencies": { "part": "^1.0.0" },
+        "peerDependencies": { "extra": "^1.0.0" },
+        "peerDependenciesMeta": { "extra": { "optional": true } },
+    });
+    let published = [
+        package("host", "1.0.0", host),
+        package("part", "1.0.0", json!({})),
+        package("extra", "1.0.0", json!({})),
+    ];
+    let overrides = json!({ "extra": "1.0.0", "part": "1.0.0" });
+    let both = SideBySide::new(&published, &app(json!({ "host": "1.0.0" }), overrides));
+    both.install(&["install"], AFTER_RESOLVING);
+    let saved = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
+    assert!(!saved.contains("node_modules/extra"));
+    both.install(&["ci"], DIRECT);
+
+    let mut lock: Value = serde_json::from_str(&saved).unwrap();
+    let packages = lock["packages"].as_object_mut().unwrap();
+    packages.remove("node_modules/part").unwrap();
+    both.write("package-lock.json", &lock.to_string());
+    let adds_optional = !npm_is_before([11, 6, 2]);
+    both.install(&["ci"], if adds_optional { FALLBACK } else { DIRECT });
+}
+
+#[test]
+fn git_and_folder_overrides_install_what_npm_locked() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() || !git_available() {
+        return;
+    }
+    let repos = TempDir::new().unwrap();
+    let repo = fs::canonicalize(repos.path()).unwrap().join("part");
+    replace_repository(&repo);
+    let published = [
+        package(
+            "host",
+            "1.0.0",
+            json!({ "dependencies": { "part": "^1.0.0" } }),
+        ),
+        package("part", "1.0.0", json!({})),
+    ];
+    let git_value = format!("git+file://{}#main", repo.display());
+    let from_git = app(json!({ "host": "1.0.0" }), json!({ "part": git_value }));
+    let from_folder = app(
+        json!({ "host": "1.0.0", "part": "file:stubs/part" }),
+        json!({ "part": "$part" }),
+    );
+    for (pkg, resolved) in [(from_git, "git+file://"), (from_folder, "stubs/part")] {
+        let both = SideBySide::new(&published, &pkg);
+        both.write_npmrc("allow-git=all\n");
+        let part = json!({ "name": "part", "version": "1.0.0", "license": "MIT" });
+        both.write("stubs/part/package.json", &part.to_string());
+        both.install(&["install"], "");
+        let saved = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
+        assert!(saved.contains(&format!("\"resolved\": \"{resolved}")));
+        both.install(&["ci"], DIRECT);
+    }
+}
+
+#[test]
+fn overrides_npm_has_to_check_install_after_npm_resolves() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let needs = |name: &str| json!({ "dependencies": { name: "^1.0.0" } });
+    let published = [
+        package("left", "1.0.0", needs("shared")),
+        package("right", "1.0.0", needs("shared")),
+        package("shared", "1.0.0", needs("part")),
+        package("part", "2.0.0", json!({})),
+        package("part", "1.0.0", json!({})),
+        package("part", "1.1.0", json!({})),
+    ];
+    let pkg = |overrides: Value| app(json!({ "left": "1.0.0", "right": "1.0.0" }), overrides);
+    let conflicting = json!({ "left": { "part": "1.0.0" }, "right": { "part": "1.1.0" } });
+    for overrides in [json!({ "part": "latest" }), conflicting] {
+        let both = SideBySide::new(&published, &pkg(overrides));
+        both.install(&["install"], "");
+        both.install(&["ci"], AFTER_RESOLVING);
+    }
+
+    let both = SideBySide::new(&published, &pkg(json!({ "part": "1.0.0" })));
+    both.install(&["install"], "");
+    let moved = pkg(json!({ "part": "2.0.0" })).to_string();
+    both.write("package.json", &moved);
+    let rejected = both.install(&["ci"], FALLBACK);
+    assert!(!rejected.status.success(), "npm rejects the lockfile");
+    both.install(&["install"], FALLBACK);
+    let back = pkg(json!({ "part": "1.0.0" })).to_string();
+    both.write("package.json", &back);
+    both.install(&["install"], AFTER_RESOLVING);
+}

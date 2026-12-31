@@ -264,6 +264,7 @@ pub(super) fn is_idempotent_under_npm10(tree: &OverrideTree, id: SetId) -> bool 
             range: Some(range), ..
         } => range.clone(),
         DepSpec::Star | DepSpec::Alias { range: None, .. } => Range::any(),
+        DepSpec::Git(_) | DepSpec::Directory(_) => return false,
     };
     override_range.intersects(key_range)
 }

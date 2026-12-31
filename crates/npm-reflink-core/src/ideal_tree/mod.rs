@@ -38,7 +38,7 @@ pub(crate) fn effective_peer(entry: &LockfilePackage<'_>, name: &str, top: bool)
     })
 }
 
-fn bundles(entry: &LockfilePackage<'_>, name: &str) -> bool {
+pub(crate) fn bundles(entry: &LockfilePackage<'_>, name: &str) -> bool {
     match &entry.bundle_dependencies {
         Some(BundleDependencies::List(list)) => list.iter().any(|n| n == name),
         Some(BundleDependencies::Flag(true)) => entry.dependencies.contains_key(name),
