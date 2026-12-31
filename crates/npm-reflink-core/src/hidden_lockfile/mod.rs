@@ -30,10 +30,10 @@ pub use self::{
 };
 use crate::eligibility::{Plan, normalizes_bin_on_materialize, rfind_nm_sep};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub struct UnsavedRoot {
-    name: Option<String>,
-    version: Option<String>,
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct RootHeader {
+    pub(crate) name: Option<String>,
+    pub(crate) version: Option<String>,
 }
 
 pub const HIDDEN_LOCKFILE_REL: &str = "node_modules/.package-lock.json";

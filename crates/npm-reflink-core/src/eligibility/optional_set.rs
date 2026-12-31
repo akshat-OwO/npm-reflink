@@ -99,7 +99,11 @@ pub(super) fn optional_set<'t>(
     let mut expand: VecDeque<&'t str> = boundary.iter().copied().collect();
     while let Some(from) = expand.pop_front() {
         for &(to, is_optional) in edges_out.get(from).into_iter().flatten() {
-            if !workspace_paths.contains(to) && counts(from, to, is_optional) && set.insert(to) {
+            if !is_project_root(to)
+                && !workspace_paths.contains(to)
+                && counts(from, to, is_optional)
+                && set.insert(to)
+            {
                 expand.push_back(to);
             }
         }
@@ -136,7 +140,7 @@ pub(super) fn tied_by_required_edges<'t>(
     let mut expand: Vec<&str> = tied.iter().copied().collect();
     while let Some(from) = expand.pop() {
         for &(to, is_optional) in edges_out.get(from).into_iter().flatten() {
-            if !is_optional && tied.insert(to) {
+            if !is_optional && !is_project_root(to) && tied.insert(to) {
                 expand.push(to);
             }
         }

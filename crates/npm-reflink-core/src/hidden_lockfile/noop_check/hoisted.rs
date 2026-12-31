@@ -8,8 +8,10 @@ use super::{
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     counters::{self, Counter},
-    eligibility::{Plan, PlannedNodeKind, normalize_relpath},
-    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
+    eligibility::{Plan, PlannedNodeKind, is_project_root, normalize_relpath},
+    hidden_lockfile::{
+        HIDDEN_LOCKFILE_NAME, MTIME_JITTER, format::saved_root, split_nm_dir_and_entry,
+    },
     lockfile::{Lockfile, ProjectManifests},
     reconcile::reread_installed_tree,
 };
@@ -134,7 +136,9 @@ pub(super) fn is_hoisted_tree_up_to_date(
                 if normalize_relpath(entry_resolved) != *link_target {
                     return false;
                 }
-                workspace_targets.insert(link_target.as_str(), node.version.as_deref());
+                if !is_project_root(link_target) {
+                    workspace_targets.insert(link_target.as_str(), node.version.as_deref());
+                }
             }
         }
     }
@@ -317,7 +321,11 @@ pub(super) fn is_hoisted_tree_up_to_date(
     let (counted_as_changed, bin_dirs) = listed_skips.changed(newer_workspace);
 
     *tree = NoopTree {
-        entries: HiddenEntries::new(&hidden, plan, stale_entries),
+        entries: HiddenEntries::new(
+            &hidden,
+            plan,
+            stale_entries || !names_the_saved_root(&hidden, plan, manifests),
+        ),
         installed_bundles_differ: !bundle_licenses.is_empty()
             || plan.installed_bundles_differ(hidden_pkgs),
         bundle_licenses,
@@ -328,4 +336,15 @@ pub(super) fn is_hoisted_tree_up_to_date(
         reread_at: newer_workspace.then_some(checked_at),
     };
     true
+}
+
+fn names_the_saved_root(
+    hidden: &Lockfile<'_>,
+    plan: &Plan,
+    manifests: &ProjectManifests<'_>,
+) -> bool {
+    plan.recomputed.agreed_root.as_ref().is_none_or(|locked| {
+        let locked = (locked.name.as_deref(), locked.version.as_deref());
+        saved_root(locked, plan, manifests) == (hidden.name.as_deref(), hidden.version.as_deref())
+    })
 }

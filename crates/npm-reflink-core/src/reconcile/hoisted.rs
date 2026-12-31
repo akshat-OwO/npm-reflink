@@ -13,7 +13,7 @@ use super::{
 use crate::{
     bin_links::plan_bin_links,
     counters::{self, Counter},
-    eligibility::{Plan, PlannedNode, PlannedNodeKind},
+    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_project_root},
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
 };
@@ -122,6 +122,7 @@ pub(crate) fn plan_reconcile_with_licenses(
             PlannedNodeKind::Link { link_target } => Some(link_target.as_str()),
             _ => None,
         })
+        .filter(|target| !is_project_root(target))
         .collect();
 
     let orphans: BTreeSet<&str> = plan
@@ -366,12 +367,16 @@ pub(super) fn relink_in_place(
     if !old.get(loc).is_some_and(|entry| is_unchanged(entry, node)) {
         return Err(changes());
     }
-    let (Some(target_entry), Some((nm_dir, name))) =
-        (old.get(link_target), split_nm_dir_and_entry(loc))
-    else {
+    let Some((nm_dir, name)) = split_nm_dir_and_entry(loc) else {
         return Err(changes());
     };
-    let hidden_bins = target_entry.normalized_bins(Some(name));
+    let hidden_bins = if is_project_root(link_target) {
+        node.bins.clone()
+    } else {
+        old.get(link_target)
+            .ok_or_else(changes)?
+            .normalized_bins(Some(name))
+    };
     let names: BTreeSet<&String> = hidden_bins.keys().chain(node.bins.keys()).collect();
     let mut retired = Vec::new();
     for bin in names {

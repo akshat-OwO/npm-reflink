@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules, node_modules_depth},
+    eligibility::{
+        Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules, is_project_root,
+        node_modules_depth,
+    },
     hidden_lockfile::{en_locale_cmp, join_posix, split_nm_dir_and_entry},
     umask::Umask,
 };
@@ -60,6 +63,12 @@ impl PlannedBinLink {
         }
     }
 
+    pub(crate) fn leads_to_the_project(&self) -> bool {
+        self.workspace_target
+            .as_deref()
+            .is_some_and(is_project_root)
+    }
+
     pub fn in_links_pass(&self, plan: &Plan) -> bool {
         self.workspace_target.is_some() && !plan.is_store_link(&self.node_path)
     }
@@ -81,6 +90,7 @@ mod plan;
 pub use plan::{plan_bin_links, plan_rebuild_bins, plan_rebuilt_link_bins};
 
 mod link;
+pub(crate) use link::stage_bin_links;
 pub use link::{
     bins_to_relink, fix_bin_targets, fix_replaced_bins, mark_manifest_bins_executable,
     materialize_bin_links, relink_bins, relink_replaced_bins,

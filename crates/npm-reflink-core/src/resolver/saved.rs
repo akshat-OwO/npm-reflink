@@ -27,16 +27,18 @@ const LINK_MARK: &str = "\"link\"";
 
 pub(super) fn load(
     tree: &mut Tree,
-    text: &str,
     project: &Project<'_>,
     rules: &dyn RegistryRules,
-) -> Result<(), LeftToArborist> {
+) -> Result<Map<String, Value>, LeftToArborist> {
+    let Some(text) = project.lockfile else {
+        return Ok(manifest_header(project));
+    };
     if text.contains(LINK_MARK) {
         return Err(LeftToArborist::Project("the lockfile has links"));
     }
-    let unusual = LeftToArborist::Project("the lockfile has an unusual header");
+    let unusual = || LeftToArborist::Project("the lockfile has an unusual header");
     let Ok(lockfile) = serde_json::from_str::<BTreeMap<String, &RawValue>>(text) else {
-        return Err(unusual);
+        return Err(unusual());
     };
     let says = |key: &str, value: &str| lockfile.get(key).is_some_and(|raw| raw.get() == value);
     let has_usual_header = lockfile
@@ -50,14 +52,40 @@ pub(super) fn load(
         .filter(|_| has_usual_header)
         .and_then(|raw| serde_json::from_str::<InFileOrder<'_>>(raw.get()).ok())
     else {
-        return Err(unusual);
+        return Err(unusual());
     };
     for (location, entry) in &packages.0 {
         if !location.is_empty() {
             load_entry(tree, location, entry.get(), project.peers, rules)?;
         }
     }
-    Ok(())
+    if !project.ci {
+        return Ok(manifest_header(project));
+    }
+    let mut header = Map::new();
+    for key in ["name", "version"] {
+        if let Some(raw) = lockfile.get(key) {
+            header.insert(
+                key.to_owned(),
+                serde_json::from_str(raw.get()).map_err(|_| unusual())?,
+            );
+        }
+    }
+    Ok(header)
+}
+
+fn manifest_header(project: &Project<'_>) -> Map<String, Value> {
+    let mut header = Map::new();
+    let name = project
+        .root_entry
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| project.name.into());
+    header.insert("name".to_owned(), name);
+    if let Some(version) = project.root_entry.get("version") {
+        header.insert("version".to_owned(), version.clone());
+    }
+    header
 }
 
 fn load_entry(
@@ -111,6 +139,7 @@ fn parent_and_name<'l>(tree: &Tree, location: &'l str) -> Option<(NodeId, &'l st
 pub(super) fn write(
     tree: &Tree,
     project: Project<'_>,
+    mut lockfile: Map<String, Value>,
     overridden_peers: Vec<Value>,
 ) -> Result<Resolved, LeftToArborist> {
     let flags_of = dependency_flags(tree);
@@ -118,8 +147,6 @@ pub(super) fn write(
     let mut packages = Map::new();
     let mut extraneous = ExtraneousFlags::default();
     let mut open_edges = OpenEdges::default();
-    let root_name = project.root_entry.get("name").cloned();
-    let root_version = project.root_entry.get("version").cloned();
     packages.insert(String::new(), Value::Object(project.root_entry));
     for id in tree.installed() {
         let node = tree.node(id);
@@ -158,14 +185,6 @@ pub(super) fn write(
         packages.insert(node.location.clone(), Value::Object(entry));
     }
 
-    let mut lockfile = Map::new();
-    lockfile.insert(
-        "name".to_owned(),
-        root_name.unwrap_or_else(|| project.name.into()),
-    );
-    if let Some(version) = root_version {
-        lockfile.insert("version".to_owned(), version);
-    }
     lockfile.insert("lockfileVersion".to_owned(), LOCKFILE_VERSION.into());
     lockfile.insert("requires".to_owned(), Value::Bool(true));
     lockfile.insert("packages".to_owned(), Value::Object(packages));

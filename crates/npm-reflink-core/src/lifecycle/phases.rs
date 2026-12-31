@@ -1,8 +1,9 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::{
-        Mutex, PoisonError,
+        Mutex, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -15,6 +16,7 @@ use super::{
 };
 use crate::{
     bin_links::relink_replaced_bins,
+    eligibility::is_project_root,
     fast_path::{BinPhase, PlannedScript},
 };
 
@@ -23,6 +25,11 @@ pub(super) fn run_plan<H: LifecycleHost>(
     progress: &PlanProgress,
 ) -> Result<usize, LifecycleError> {
     let job = runner.job;
+    if job.scripts.iter().any(|s| is_project_root(&s.cwd_rel)) {
+        let _ = progress
+            .project_before_scripts
+            .set(ScriptPackage::of_project(&job.project)?);
+    }
     let mut bin_phases = job.bin_phases.iter().peekable();
     let mut saves_builds = job.saves_builds;
     for batch in script_batches(&job.scripts, &job.bin_phases) {
@@ -51,6 +58,7 @@ pub(super) fn run_plan<H: LifecycleHost>(
 
 #[derive(Default)]
 pub(super) struct PlanProgress {
+    project_before_scripts: OnceLock<ScriptPackage>,
     trashed: Mutex<BTreeSet<String>>,
     ran: AtomicUsize,
     log: Mutex<Vec<LoggedRun>>,
@@ -276,9 +284,14 @@ fn start_planned_script<H: LifecycleHost>(
     }
     let project = &runner.job.project;
     let dir = resolve_path(project, &script.cwd_rel);
-    let package = match &script.bundled_manifest_dir {
-        Some(source) => ScriptPackage::of_project(source)?,
-        None => ScriptPackage::installed(&dir),
+    let of_project = progress
+        .project_before_scripts
+        .get()
+        .filter(|_| is_project_root(&script.cwd_rel));
+    let package = match (&script.bundled_manifest_dir, of_project) {
+        (Some(source), _) => Cow::Owned(ScriptPackage::of_project(source)?),
+        (None, Some(project)) => Cow::Borrowed(project),
+        (None, None) => Cow::Owned(ScriptPackage::installed(&dir)),
     };
     crate::fault::point("run-scripts-before-started");
     runner.tell(&LifecycleNotice::Started {

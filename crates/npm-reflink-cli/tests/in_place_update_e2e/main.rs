@@ -29,6 +29,8 @@ mod foretold;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]
+mod links_to_the_root;
+#[cfg(test)]
 mod post_resolve;
 #[cfg(test)]
 mod private_files;
@@ -38,5 +40,7 @@ mod publication_gate;
 mod registry;
 #[cfg(test)]
 mod root_scripts;
+#[cfg(test)]
+mod unneeded_entries;
 #[cfg(test)]
 mod updates;

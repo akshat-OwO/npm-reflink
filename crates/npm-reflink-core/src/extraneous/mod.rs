@@ -23,7 +23,7 @@ pub(crate) use self::{
     },
 };
 use crate::{
-    eligibility::{parent_resolve_dir, resolve_link_target},
+    eligibility::{is_inside_node_modules, parent_resolve_dir, resolve_link_target},
     lockfile::LockfilePackage,
 };
 
@@ -186,6 +186,15 @@ pub(crate) fn orphaned<'a>(
     Ok(orphans)
 }
 
+pub(crate) const UNFLAGGED: &str = "nothing depends on this entry, so npm prunes it although the \
+                                    lockfile doesn't mark it extraneous";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unflagged {
+    PrunedByFlags,
+    LeftToNpm,
+}
+
 pub(crate) type Unplanned<'a> = (BTreeSet<&'a str>, BTreeSet<&'a str>);
 
 pub(crate) fn pruned_locations<'a>(
@@ -193,6 +202,7 @@ pub(crate) fn pruned_locations<'a>(
     workspace_paths: &BTreeSet<String>,
     legacy_peer_deps: bool,
     rules: &[PeerOptionalRule],
+    unflagged: Unflagged,
 ) -> Result<Unplanned<'a>, (String, String)> {
     let mut flagged = flagged(packages);
     let orphans = orphaned(packages)?;
@@ -204,15 +214,24 @@ pub(crate) fn pruned_locations<'a>(
         !packages[*loc].in_bundle || computed_by_rule.iter().any(|set| set.contains(loc))
     });
     for computed in &computed_by_rule {
-        if let Some(&loc) = computed.symmetric_difference(&flagged).next() {
-            let detail = if flagged.contains(loc) {
+        if let Some(&loc) = flagged.difference(computed).next() {
+            return Err((
+                loc.to_owned(),
                 "npm finds a dependency on this entry, so it keeps it and clears the flag"
-            } else {
-                "nothing depends on this entry, so npm prunes it although the lockfile doesn't \
-                 mark it extraneous"
-            };
-            return Err((loc.to_owned(), detail.to_owned()));
+                    .to_owned(),
+            ));
         }
+        let Some(&loc) = computed.difference(&flagged).next() else {
+            continue;
+        };
+        if unflagged == Unflagged::PrunedByFlags
+            && !computed.iter().any(|loc| {
+                packages[*loc].in_bundle && !has_unbundled_ancestor_in(packages, loc, computed)
+            })
+        {
+            return Ok((BTreeSet::new(), orphans));
+        }
+        return Err((loc.to_owned(), UNFLAGGED.to_owned()));
     }
 
     let mut pruned: BTreeSet<&'a str> = BTreeSet::new();
@@ -221,7 +240,74 @@ pub(crate) fn pruned_locations<'a>(
             pruned.insert(loc);
         }
     }
+    check_prunable(packages, &pruned, workspace_paths)?;
+    Ok((pruned, orphans))
+}
 
+fn has_unbundled_ancestor_in(
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    loc: &str,
+    computed: &BTreeSet<&str>,
+) -> bool {
+    std::iter::successors(Some(parent_resolve_dir(loc)), |loc| {
+        Some(parent_resolve_dir(loc))
+    })
+    .take_while(|loc| !loc.is_empty())
+    .any(|loc| computed.contains(loc) && packages.get(loc).is_some_and(|entry| !entry.in_bundle))
+}
+
+pub(crate) fn unneeded_locations<'a>(
+    packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    workspace_paths: &BTreeSet<String>,
+    unneeded: &BTreeSet<&'a str>,
+) -> Result<BTreeSet<&'a str>, (String, String)> {
+    for &loc in unneeded {
+        let parent = parent_resolve_dir(loc);
+        let why = if !is_inside_node_modules(loc) {
+            "the entry is outside `node_modules`"
+        } else if !parent.is_empty() && !packages.contains_key(parent) {
+            "its parent folder has no entry"
+        } else {
+            continue;
+        };
+        return Err((loc.to_owned(), format!("{UNFLAGGED}, and {why}")));
+    }
+    let pruned: BTreeSet<&'a str> = packages
+        .keys()
+        .map(AsRef::as_ref)
+        .filter(|&loc| {
+            std::iter::successors(Some(loc), |loc| Some(parent_resolve_dir(loc)))
+                .take_while(|loc| !loc.is_empty())
+                .any(|loc| unneeded.contains(loc))
+        })
+        .collect();
+    check_prunable(packages, &pruned, workspace_paths)?;
+    let mut candidate = String::new();
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if !entry.in_bundle || pruned.contains(loc) {
+            continue;
+        }
+        for (name, peer_optional) in edges_out(entry, false, false) {
+            if !peer_optional
+                && let Some(target) = resolve_raw(packages, loc, name, &mut candidate)
+                && pruned.contains(target)
+            {
+                return Err((
+                    target.to_owned(),
+                    format!("the bundled package `{loc}` depends on this entry"),
+                ));
+            }
+        }
+    }
+    Ok(pruned)
+}
+
+fn check_prunable(
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    pruned: &BTreeSet<&str>,
+    workspace_paths: &BTreeSet<String>,
+) -> Result<(), (String, String)> {
     for (loc, entry) in packages {
         let loc = loc.as_ref();
         if pruned.contains(loc) && entry.link {
@@ -240,7 +326,7 @@ pub(crate) fn pruned_locations<'a>(
             ));
         }
     }
-    Ok((pruned, orphans))
+    Ok(())
 }
 
 pub(crate) fn is_at_or_below(loc: &str, ancestor: &str) -> bool {

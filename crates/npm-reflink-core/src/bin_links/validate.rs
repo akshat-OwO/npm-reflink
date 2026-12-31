@@ -41,7 +41,7 @@ pub(super) fn validate_relink(bin: &PlannedBinLink) -> Result<(), BinLinksError>
     );
     if !inside_cwd(&bin.bin_dir_rel)
         || !inside_cwd(&bin.node_path)
-        || !inside_cwd(bin.package_rel())
+        || !(inside_cwd(bin.package_rel()) || bin.leads_to_the_project())
         || bin.symlink_target != expected_target
     {
         return Err(BinLinksError::UnsafeTarget {

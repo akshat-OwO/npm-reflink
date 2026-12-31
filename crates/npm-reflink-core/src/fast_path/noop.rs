@@ -20,8 +20,9 @@ use crate::{
         publish::{begin_publication, replace_hidden_lockfile},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{
-            NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON, decide_workspace_script,
-            linked_events_for_install, linked_prepare_script, npm_runs_ignored_prepare,
+            NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON,
+            links::{decide_link_script, linked_events_for_install, linked_prepare_script},
+            npm_runs_ignored_prepare,
             plan::queue_linked_workspace_runs,
             rebuild_order::{assemble_rebuild_ordered_scripts, noop_bin_phases},
             script_package_for_node, unreviewed_in_tree,
@@ -87,7 +88,7 @@ pub(crate) fn build_noop_or_fallback(
                         continue;
                     }
                     let script_pkg = script_package_for_node(node, true);
-                    match decide_workspace_script(policy, npm_major, &script_pkg) {
+                    match decide_link_script(policy, npm_major, &script_pkg, link_target) {
                         Decision::Fallback(reason) => {
                             let elapsed = total_start.elapsed();
                             if opts.debug {

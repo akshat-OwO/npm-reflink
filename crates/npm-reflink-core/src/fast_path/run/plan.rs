@@ -33,7 +33,7 @@ use crate::{
             post_resolve_noop_declines,
         },
         result::{FastPathError, FastPathResult, FastPathStatus},
-        scripts::npm_runs_ignored_prepare,
+        scripts::{links::link_to_the_root_runs_scripts, npm_runs_ignored_prepare},
     },
     hidden_lockfile::{NoopTree, noop_tree_state},
     npm_support::blocked_npm_major,
@@ -422,7 +422,19 @@ pub(super) fn noop_or_in_place(
             return Ok(ControlFlow::Break(res));
         }
         if has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, required_nm_roots) {
-            match plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer) {
+            let runs_link_scripts = link_to_the_root_runs_scripts(
+                &opts.cwd,
+                &ctx.plan,
+                &ctx.manifests,
+                &ctx.policy,
+                ctx.npm_major,
+            );
+            let planned = if runs_link_scripts {
+                Err("the project runs lifecycle scripts through a link to itself".to_owned())
+            } else {
+                plan_in_place(opts, &ctx.plan, &ctx.manifests, materializer)
+            };
+            match planned {
                 Ok(PlannedUpdate {
                     delta,
                     licenses,

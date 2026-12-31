@@ -21,7 +21,7 @@ impl DepFlags {
         peer: true,
         extraneous: true,
     };
-    pub(super) const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         dev: false,
         optional: false,
         dev_optional: false,
