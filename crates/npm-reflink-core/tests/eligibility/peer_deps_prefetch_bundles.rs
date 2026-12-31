@@ -472,3 +472,58 @@ fn linked_bundled_dependencies_stay_inside_their_bundler_store_entry() {
         );
     }
 }
+
+#[test]
+fn npm_10_bundle_load_requires_ancestors_of_non_optional_links() {
+    let dir = TempDir::new().unwrap();
+    let root = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": {"zeta": "1.0.0"},
+    });
+    write_json(&dir.path().join("package.json"), &root);
+    let bundler_entry = reg_entry_extra(
+        "zeta",
+        "1.0.0",
+        json!({
+            "bundleDependencies": ["lambda"],
+            "optionalDependencies": {"lambda": "1.0.0"},
+        }),
+    );
+    let lock = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": root,
+            "node_modules/zeta": bundler_entry,
+            "node_modules/zeta/node_modules/lambda": {
+                "version": "1.0.0",
+                "inBundle": true,
+                "optional": true,
+                "optionalDependencies": {"bad": "1.0.0"},
+            },
+            "node_modules/zeta/node_modules/lambda/node_modules/bad": {
+                "version": "1.0.0",
+                "inBundle": true,
+                "optional": true,
+                "os": ["win32"],
+                "dependencies": {"zeta": "1.0.0"},
+            },
+            "node_modules/zeta/node_modules/lambda/node_modules/bad/node_modules/zeta": {
+                "resolved": "node_modules/zeta",
+                "link": true,
+            },
+        },
+    });
+    write_json(&dir.path().join("package-lock.json"), &lock);
+    let decision = eval_with_npm(dir.path(), "10.9.11", &["ci"]);
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
+        ),
+        "non-optional link inside optional bundle clears optional on its incompatible ancestor: {decision:?}"
+    );
+}

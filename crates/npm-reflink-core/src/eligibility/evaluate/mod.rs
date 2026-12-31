@@ -270,17 +270,18 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
     let optional_sets = OptionalSets::new(graph, &workspace_paths, config);
     let omission = Omission::new(packages, &workspace_paths, &effective.omit, config);
-    let skip_inputs = SkipInputs {
+    let make_skip_inputs = |omission| SkipInputs {
         packages,
         workspace_paths: &workspace_paths,
         optional_sets: &optional_sets,
-        omission: &omission,
+        omission,
         host: (opt_os, opt_cpu, opt_libc),
         known: known.skips,
         effective: &effective,
         kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
         writer: LockfileWriter::new(cmd, &effective, resolved_by_npm, all_packages),
     };
+    let skip_inputs = make_skip_inputs(&omission);
     let (inert, mut unpack_skips) = skipped_packages(sink, &skip_inputs, &mut engine_eval, lookup)?;
 
     let host_checks = HostChecks {
@@ -298,117 +299,73 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &mut engine_eval,
     )?;
 
-    let bundles = index_bundles(sink, &skip_inputs, root_lock, manifests, &inert)?;
-    let context = PlanContext {
+    let deprecations = deprecations_in(packages);
+    let mut built = build_plan_stage(
+        sink,
         cmd,
-        effective: &effective,
+        &skip_inputs,
         config,
         host_checks,
-        packages,
-        workspace_paths: &workspace_paths,
-        graph,
-        optional_sets: &optional_sets,
-        bundles,
-        inert: &inert,
-        missing_from_bundles: &unpack_skips.missing_from_bundles,
-        shadowed: &unpack_skips.shadowed,
-        unread_bundlers: &unpack_skips.unread_bundlers,
-        omission: &omission,
+        root_lock,
         manifests,
+        graph,
+        &inert,
+        &mut unpack_skips,
         cwd,
         lockfile_raw,
-    };
-    let mut builder = PlanBuilder {
-        nodes: Vec::with_capacity(packages.len()),
-        prefetch: BTreeMap::new(),
-        registry_manifests: BTreeMap::new(),
-        integrity_fetches: BTreeMap::new(),
-        omitted: BTreeSet::new(),
-        link_target_bins: BTreeSet::new(),
-        workspace_link_bins: BTreeMap::new(),
-        registry_urls: RegistryUrls::new(&effective),
-        sink,
-        lookup,
-        bin_dir_step: std::cell::OnceCell::new(),
-        skips_omitted_checks: std::cell::OnceCell::new(),
-    };
-    let deprecations = deprecations_in(packages);
-
-    let links = check_links(&context, &mut engine_eval, opt_os, opt_cpu, opt_libc);
-    builder.plan_entries(&context, links, &mut engine_eval)?;
-    let PlanBuilder {
-        nodes,
-        prefetch,
-        registry_manifests,
-        mut integrity_fetches,
-        omitted,
-        link_target_bins,
-        workspace_link_bins,
-        sink,
-        bin_dir_step,
-        ..
-    } = builder;
-    let (read_for_lockfile, nodes) =
-        set_aside_skipped(nodes, &unpack_skips.unread_bundlers, &inert);
-    unpack_skips.read_for_lockfile = read_for_lockfile;
-    let unpacks_first = std::cell::OnceCell::new();
-    let unpacks_before_omitting =
-        || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
-    let mut skipped_parent_dirs = skipped_parent_dirs(
-        &skip_inputs,
-        &unpacks_before_omitting,
-        &inert,
-        &omitted,
-        &nodes,
-    );
-    skipped_parent_dirs.extend(unpack_skips.missing_from_bundles.iter().cloned());
-    let skipped_bundlers = skipped_bundlers(&skip_inputs, &inert);
-    let left_out_in_tree = if cmd == InstallCommand::Install {
-        left_out_in_tree(&skip_inputs, &unpacks_before_omitting, &inert, &omitted)
-    } else {
-        BTreeMap::new()
-    };
-    let (funding, funding_with_listed_skips) = FundingTree::evaluate(
-        packages,
-        &workspace_paths,
-        manifests,
-        &graph.raw_edges,
-        &effective,
-        resolved_by_npm,
-        &inert,
-        &omitted,
-        &omission,
-        config,
-    );
-    if !integrity_fetches.is_empty()
-        && nodes
-            .iter()
-            .any(|node| matches!(node.kind, PlannedNodeKind::Git { .. }))
-    {
-        for fetch in std::mem::take(&mut integrity_fetches).into_values() {
-            sink.report(fetch.reason)?;
-        }
-    }
-
-    let nodes = by_depth(nodes);
-
-    let bins = classify_bins(
-        sink,
-        &context,
-        &nodes,
         all_packages,
         &pruned_set,
         &orphaned_extraneous,
+        resolved_by_npm,
+        &mut engine_eval,
+        lookup,
     )?;
     let skipped_bundles = &unpack_skips.skipped_after_unpacking;
     let loads_bundles = effective.install_strategy != InstallStrategy::Linked
-        && (!skipped_bundles.is_empty() || context.bundles.has_bundlers(packages));
-    let bundled = loads_bundles.then_some((&nodes[..], skipped_bundles, resolved_by_npm));
-    let forgets = forgets_in_tree(cmd, config, &skip_inputs, &inert, &omitted, bundled);
+        && (!skipped_bundles.is_empty() || built.has_bundlers);
+    let bundled = loads_bundles.then_some((&built.nodes[..], skipped_bundles, resolved_by_npm));
+    let forgets = forgets_in_tree(cmd, config, &skip_inputs, &inert, &built.omitted, bundled);
     let loaded = LoadedBundles::new(&flag_graph, bundled, calculated, &recalculation, forgets)
         .with_order(known, &lockfile.package_order, key_orders);
     let mut recomputed = RecomputedFields::new(recorded_packages, recomputed_flags, loaded, config)
         .without(&optional_peers);
+    let post_omission = (resolved_by_npm && effective.install_strategy != InstallStrategy::Linked)
+        .then(|| {
+            omission.after_bundles(
+                packages,
+                &workspace_paths,
+                &effective.omit,
+                config,
+                &recomputed.flags,
+            )
+        })
+        .flatten();
+    let omission = if let Some(post_omission) = post_omission {
+        let post_skip_inputs = make_skip_inputs(&post_omission);
+        built = build_plan_stage(
+            sink,
+            cmd,
+            &post_skip_inputs,
+            config,
+            host_checks,
+            root_lock,
+            manifests,
+            graph,
+            &inert,
+            &mut unpack_skips,
+            cwd,
+            lockfile_raw,
+            all_packages,
+            &pruned_set,
+            &orphaned_extraneous,
+            resolved_by_npm,
+            &mut engine_eval,
+            lookup,
+        )?;
+        post_omission
+    } else {
+        omission
+    };
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }
@@ -435,24 +392,24 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             inert,
             unpack_skips,
             deprecations,
-            funding,
-            funding_with_listed_skips,
+            funding: built.funding,
+            funding_with_listed_skips: built.funding_with_listed_skips,
             supports_dev_engines,
-            bin_dir_step,
-            nodes,
-            prefetch,
-            registry_manifests,
-            integrity_fetches,
-            omitted,
+            bin_dir_step: built.bin_dir_step,
+            nodes: built.nodes,
+            prefetch: built.prefetch,
+            registry_manifests: built.registry_manifests,
+            integrity_fetches: built.integrity_fetches,
+            omitted: built.omitted,
             omission: &omission,
-            skipped_parent_dirs,
-            skipped_bundlers,
-            left_out_in_tree,
-            link_target_bins,
-            workspace_link_bins,
+            skipped_parent_dirs: built.skipped_parent_dirs,
+            skipped_bundlers: built.skipped_bundlers,
+            left_out_in_tree: built.left_out_in_tree,
+            link_target_bins: built.link_target_bins,
+            workspace_link_bins: built.workspace_link_bins,
         },
         effective,
-        bins,
+        built.bins,
         &mut engine_eval,
     )?;
     if audit_requested && !resolved_by_npm {
@@ -487,6 +444,9 @@ use lockfile_view::*;
 
 mod entry;
 use entry::*;
+
+mod stage;
+use stage::*;
 
 mod tarball;
 

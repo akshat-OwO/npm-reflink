@@ -31,6 +31,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
+        skipped_link_targets: Default::default(),
         skipped_parent_dirs: Default::default(),
         missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),
@@ -715,4 +716,42 @@ fn local_link_symlink_bins_follow_target_and_registry_and_store_links_stay_confi
         fix_bin_targets(&project, std::slice::from_ref(&store_bin), umask),
         Err(BinLinksError::UnsafeTarget { .. })
     ));
+}
+
+#[test]
+fn plan_bin_links_skips_targets_of_skipped_links() {
+    let mut beta_bins = BTreeMap::new();
+    beta_bins.insert("alpha".to_owned(), "bin/alpha.js".to_owned());
+    let mut other_bins = BTreeMap::new();
+    other_bins.insert("alpha".to_owned(), "bin/alpha.js".to_owned());
+    let pkg = |path: &str, name: &str, bins| PlannedNode {
+        path: path.to_owned(),
+        name: name.to_owned(),
+        version: Some("1.0.0".to_owned()),
+        kind: PlannedNodeKind::Package {
+            integrity: "sha512-x".to_owned(),
+            resolved: Some(format!(
+                "https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"
+            )),
+            derived: None,
+        },
+        mutable: false,
+        in_bundle: false,
+        has_bundle_dependencies: false,
+        optional: false,
+        dev: false,
+        peer: false,
+        dev_optional: false,
+        optional_set: Vec::new(),
+        bins,
+    };
+    let mut plan = make_plan(vec![
+        pkg("node_modules/beta", "beta", beta_bins),
+        pkg("node_modules/zebra", "zebra", other_bins),
+    ]);
+    plan.skipped_link_targets
+        .insert("node_modules/beta".to_owned());
+    let links = plan_bin_links(&plan).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].symlink_target, "../zebra/bin/alpha.js");
 }

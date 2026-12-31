@@ -221,16 +221,23 @@ pub(in crate::eligibility) fn packages_inside<'a>(
         .take_while(move |(inside, _)| inside.starts_with(folder.as_str()))
 }
 
-pub(super) fn taken_out_with_skipped<'a>(
+pub(super) fn skipped_link_targets<'a>(
     packages: &'a Packages<'a>,
     skipped: &BTreeSet<&'a str>,
-    config: &NpmConfig,
 ) -> BTreeSet<&'a str> {
     let link_target = |loc: &&str| {
         let link = packages.get(*loc).filter(|entry| entry.link)?;
         resolve_link_target(packages, link).filter(|target| is_inside_node_modules(target))
     };
-    let targets: BTreeSet<&str> = skipped.iter().filter_map(link_target).collect();
+    skipped.iter().filter_map(link_target).collect()
+}
+
+pub(super) fn taken_out_with_skipped<'a>(
+    packages: &'a Packages<'a>,
+    skipped: &BTreeSet<&'a str>,
+    config: &NpmConfig,
+) -> BTreeSet<&'a str> {
+    let targets = skipped_link_targets(packages, skipped);
     if targets.is_empty() || config.lists_skipped_packages() {
         return BTreeSet::new();
     }
@@ -429,7 +436,8 @@ pub(super) fn skipped_parent_dirs(
                     .is_some_and(|entry| !entry.link && !entry.in_bundle)
                 && (owner.is_empty()
                     || inputs.workspace_paths.contains(owner)
-                    || planned.contains(owner))
+                    || planned.contains(owner)
+                    || (inputs.omission.installs_inside() && inputs.omission.contains(owner)))
         })
         .filter_map(|loc| loc.rsplit_once('/'))
         .map(|(parent, _)| parent.to_owned())

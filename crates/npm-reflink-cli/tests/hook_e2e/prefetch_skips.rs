@@ -141,6 +141,28 @@ const countingFs = () => {
       const dest = loc === link ? platform.join(root, loc) : platform.join(root, loc, 'node_modules/child');
       assert.throws(() => extract(dest), /hook selected/);
     }
+    let settled = false;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const events = [];
+    const gatedPacote = {};
+    installPacoteExtract({
+      path: platform,
+      pacote: gatedPacote,
+      stats: { bypass: 0 },
+      activeArborist: { idealTree: { path: root, children } },
+      pendingStoreLinks: new Map([[platform.join(root, link), gate.then(() => { settled = true; })]]),
+      originalExtract: (spec, dest) => {
+        events.push(['extract', settled, dest]);
+        return dest;
+      },
+      getFetcher: () => { throw new Error('hook selected'); },
+    });
+    const pendingCall = gatedPacote.extract('child', child, { installStrategy: 'linked', integrity: sri('child') });
+    assert.deepEqual(events, []);
+    release();
+    assert.equal(await pendingCall, child);
+    assert.deepEqual(events, [['extract', true, child]]);
     children.clear();
     assert.throws(() => extract(child), /hook selected/);
   }

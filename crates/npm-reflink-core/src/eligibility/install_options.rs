@@ -172,6 +172,21 @@ pub(crate) fn should_omit(entry: &LockfilePackage<'_>, omit: &BTreeSet<OmitType>
             && omit.contains(&OmitType::Dev))
 }
 
+pub(crate) fn should_omit_flags(
+    flags: crate::ideal_tree::DepFlags,
+    omit: &BTreeSet<OmitType>,
+) -> bool {
+    if omit.is_empty() {
+        return false;
+    }
+    (flags.peer && omit.contains(&OmitType::Peer))
+        || (flags.dev && omit.contains(&OmitType::Dev))
+        || (flags.optional && omit.contains(&OmitType::Optional))
+        || (flags.dev_optional
+            && omit.contains(&OmitType::Optional)
+            && omit.contains(&OmitType::Dev))
+}
+
 pub(super) fn resolve_omit(
     sink: &mut impl ReasonSink,
     config: &NpmConfig,

@@ -264,6 +264,10 @@ pub(super) fn assemble(
             .chain(taken_out_with_skipped(packages, &inert, config))
             .map(str::to_owned)
             .collect(),
+        skipped_link_targets: skipped_link_targets(packages, &inert)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         skipped_parent_dirs,
         missing_from_bundles: std::mem::take(&mut unpack_skips.missing_from_bundles),
         skipped_bundlers,

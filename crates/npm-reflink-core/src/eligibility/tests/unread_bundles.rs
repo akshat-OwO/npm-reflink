@@ -250,3 +250,75 @@ fn npm_removes_packages_that_only_a_skipped_bundle_with_its_own_copy_needs() {
         );
     }
 }
+
+#[test]
+fn after_bundles_handles_11_6_1_bundled_and_non_bundled_omission_flips() {
+    let raw = json!({
+        "lockfileVersion": 3,
+        "name": "app",
+        "version": "1.0.0",
+        "requires": true,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0"},
+            "node_modules/bundler": {"version": "1.0.0", "bundleDependencies": ["extra"]},
+            "node_modules/bundler/node_modules/extra": {"version": "1.0.0", "inBundle": true},
+            "node_modules/alpha": {"version": "1.0.0"},
+            "node_modules/kappa": {"version": "1.0.0", "peer": true},
+        },
+    })
+    .to_string();
+    let lock = Lockfile::parse(&raw).unwrap();
+    let packages = lock.packages.as_ref().unwrap();
+    let workspace_paths = BTreeSet::new();
+    let omit = BTreeSet::from([OmitType::Peer]);
+    let none = crate::ideal_tree::DepFlags {
+        dev: false,
+        optional: false,
+        dev_optional: false,
+        peer: false,
+        extraneous: false,
+    };
+    let bundle_flags = BTreeMap::from([
+        (
+            "node_modules/bundler/node_modules/extra".to_owned(),
+            crate::ideal_tree::DepFlags {
+                extraneous: true,
+                peer: true,
+                ..none
+            },
+        ),
+        (
+            "node_modules/alpha".to_owned(),
+            crate::ideal_tree::DepFlags { peer: true, ..none },
+        ),
+        ("node_modules/kappa".to_owned(), none),
+    ]);
+    let config_for = |npm: &str| {
+        let mut config = NpmConfig::new(Platform::new("linux", "x64", Some("glibc")));
+        config.npm_version = Some(npm.to_owned());
+        config
+    };
+
+    let cfg_1161 = config_for("11.6.1");
+    let before = Omission::new(packages, &workspace_paths, &omit, &cfg_1161);
+    let after = before
+        .after_bundles(packages, &workspace_paths, &omit, &cfg_1161, &bundle_flags)
+        .expect("11.6.1 recomputes post-bundle omission");
+    assert!(!after.contains("node_modules/bundler/node_modules/extra"));
+    assert!(
+        after
+            .unlisted
+            .contains("node_modules/bundler/node_modules/extra")
+    );
+    assert!(after.contains("node_modules/alpha"));
+    assert!(!after.contains("node_modules/kappa"));
+    assert!(after.unlisted.contains("node_modules/kappa"));
+
+    let cfg_10 = config_for("10.9.11");
+    let before_10 = Omission::new(packages, &workspace_paths, &omit, &cfg_10);
+    assert!(
+        before_10
+            .after_bundles(packages, &workspace_paths, &omit, &cfg_10, &bundle_flags)
+            .is_none()
+    );
+}

@@ -304,6 +304,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         integrity_fetches: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
+        skipped_link_targets: Default::default(),
         skipped_parent_dirs: Default::default(),
         missing_from_bundles: Default::default(),
         skipped_bundlers: Default::default(),

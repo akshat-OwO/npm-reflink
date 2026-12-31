@@ -387,6 +387,132 @@ const CASES = [
     files: { 'package.json': manifest({ dependencies: { a: '^1.0.0' } }) },
     steps: [step('install')],
   },
+  {
+    // Removing the override leaves the tree unchanged, yet npm re-extracts the non-bundled `beta`
+    // inside the unchanged bundler `delta` and prints "added 1 package". npm-reflink says "up to date".
+    known: 'added count for an unchanged package inside a bundle',
+    npm: [10, 11, 12],
+    packages: {
+      '@one/kappa': {
+        '1.1.0': { peerDependencies: { beta: '1.0.0' }, peerDependenciesMeta: { beta: { optional: true } } },
+        '1.2.3': {},
+      },
+      delta: {
+        '2.0.0': { dependencies: { alpha: '^1.2.3' }, bundleDependencies: true, $bundled: { alpha: '1.2.3', '@one/kappa': '1.1.0', beta: '1.0.0' } },
+        '2.1.0': { dependencies: { beta: '^1.2.3', alpha: '^1.2.3' } },
+      },
+      beta: {
+        '1.0.0': { dependencies: { alpha: '>=0.3.0' }, peerDependencies: { delta: '~2.0.0' }, peerDependenciesMeta: { delta: { optional: true } } },
+        '1.2.3': {},
+      },
+      alpha: {
+        '1.2.3': { dependencies: { '@one/kappa': '1.1.0', 'delta-alias': 'npm:delta@latest', beta: '^1.0.0' }, bundleDependencies: ['@one/kappa', 'beta'], $bundled: { '@one/kappa': '1.1.0', beta: '1.0.0' } },
+      },
+    },
+    files: { 'package.json': manifest({ dependencies: { delta: '*', '@one/kappa': '^1.1.0' } }) },
+    steps: [
+      step('ci'),
+      step('install', { file: 'package.json', key: ['overrides'], value: { beta: '1.2.3' } }),
+      step('install', set('optionalDependencies', 'beta', '1.x')),
+      step('install', { file: 'package.json', key: ['overrides'], value: null }),
+    ],
+  },
+  {
+    // Removing `a` (which bundled `b`) makes linked npm delete the top-level `node_modules/b` symlink
+    // even though the project still depends on `b`, and leave the skipped bundled `c` in the Hidden Lockfile.
+    known: 'removed bundler drops a required link with linked',
+    npm: [12],
+    npmrc: { 'install-strategy': 'linked' },
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '' }, bundleDependencies: ['b'], $bundled: { b: '2.0.0', c: '1.0.0' } } },
+      b: { '1.0.0': {}, '2.0.0': { optionalDependencies: { c: '1.0.0' }, funding: 'https://example.com/b' } },
+      c: { '1.0.0': { os: ['win32'] } },
+    },
+    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' }, optionalDependencies: { c: '1.0.0' } }) },
+    steps: [
+      step('ci'),
+      step('install', set('dependencies', 'b', '2.0.0'), { remove: 'package-lock.json' }),
+      step('install', set('dependencies', 'a', null)),
+    ],
+  },
+  {
+    // Changing `zeta-js` from an installed version to a skipped optional bundler makes npm 10 crash
+    // with ENOENT in `_loadBundlesAndUpdateTrees`. npm-reflink finishes cleanly.
+    known: 'npm 10 ENOENT loading a skipped optional bundle',
+    npm: [10],
+    packages: {
+      'zeta-js': {
+        '0.3.1': { dependencies: { 'lambda.js': '^2.0.0', nu: '^1.2.3' }, os: ['win32'], bundleDependencies: ['lambda.js', 'nu'], $bundled: { 'lambda.js': '2.0.0', nu: '1.2.3' } },
+        '1.2.3': { dependencies: { 'lambda.js': '1.0.0' } },
+      },
+      nu: { '1.0.0': {}, '1.2.3': { dependencies: { 'lambda.js': '^1.0.0' }, engines: { node: '>=99' } } },
+      '@one/alpha': { '1.1.0': { dependencies: { 'lambda.js': '>=2.0.0' } }, '2.0.0': {} },
+      'lambda.js': { '1.0.0': {}, '2.0.0': {}, '2.1.0': { optionalDependencies: { 'zeta-js': '^0.3.0' } } },
+    },
+    files: { 'package.json': manifest({ dependencies: { nu: '1.0.0', '@one/alpha': '^1.1.0' }, optionalDependencies: { 'zeta-js': '^1.1.0' } }) },
+    steps: [
+      step('ci'),
+      step('install', set('devDependencies', 'lambda.js', '2.1'), set('optionalDependencies', 'zeta-js', '^0.3.1')),
+    ],
+  },
+  {
+    // Arborist crashes in `_moveBackRetiredUnchanged` with ERR_INVALID_ARG_TYPE ("from" received
+    // undefined). npm-reflink completes the install cleanly.
+    known: 'npm rollback crash with ERR_INVALID_ARG_TYPE',
+    npm: [10],
+    publicTarballs: true,
+    packages: {
+      'zeta-js': { '1.0.0': { dependencies: { beta: '*', 'lambda.js': '1.0.0' }, bin: { beta: 'bin/beta.js' } } },
+      alpha: {
+        '2.1.0': { dependencies: { delta: '^0.3.0', 'lambda.js': '~0.3.1', 'mu_1-alias': 'npm:mu_1@1.0.0' }, bin: { run: 'bin/run.js' } },
+      },
+      beta: { '2.1.0': { bin: { beta: 'bin/beta.js', run: 'bin/run.js' } } },
+      '@one/alpha': { '0.3.0': { dependencies: { delta: '^0.3.0', mu_1: '^2.1.0' } }, '2.0.0': {} },
+      mu_1: {
+        '1.0.0': { dependencies: { 'lambda.js': '0.3.1', epsilon: '2.0.0', nu: '0.3' }, bin: 'cli.js', bundleDependencies: ['epsilon'], $bundled: { epsilon: '2.0.0' } },
+        '2.1.0': { dependencies: { delta: '^1.2.3' } },
+      },
+      delta: { '0.3.0': { bin: { tool: 'bin/tool.js', run: 'bin/run.js' } }, '1.2.3': { dependencies: { nu: '^0.3.0', 'lambda.js': '3.0.0-beta.1', epsilon: '^2.0.0' } } },
+      'lambda.js': {
+        '0.3.1': { bin: 'cli.js' },
+        '1.0.0': { peerDependencies: { '@one/alpha': '*', alpha: '>=1 || >=0.3.0' } },
+        '3.0.0-beta.1': { dependencies: { nu: '>=0.3.0 <9' } },
+      },
+      nu: {
+        '0.3.1': { bin: { tool: 'bin/tool.js' } },
+        '2.0.0': { dependencies: { epsilon: '~1.1.0' }, bin: 'cli.js' },
+      },
+      epsilon: { '1.1.0': {}, '2.0.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { 'lambda.js': '3.0.0-beta.1', 'zeta-js': '1.0.0' }, devDependencies: { '@one/alpha': '^2.0.0' } }) },
+    steps: [
+      step('ci --omit=peer'),
+      step('install --omit=peer', set('devDependencies', '@one/alpha', '2.0.0 || 0.3.0'), set('devDependencies', 'nu', '^2.0.0')),
+    ],
+  },
+  {
+    // With `linked` on npm 11, unpacking `@two/beta` beneath the store link `node_modules/nu` races
+    // with replacing `node_modules/nu`. Waiting for the link preserves workspaces and keeps `@two/beta`.
+    known: 'package extracted below a store link with linked',
+    timing: true,
+    npm: [11],
+    except: ['11.0.0', '11.7.0'],
+    npmrc: { 'install-strategy': 'linked' },
+    packages: {
+      nu: { '2.1.0': { optionalDependencies: { '@two/beta': '^1.1.0' } } },
+      '@two/beta': { '1.1.0': { bin: 'cli.js', os: ['linux'], libc: ['musl'] } },
+      delta: { '1.0.0': { dependencies: { epsilon: '1.1.0' }, bundleDependencies: ['epsilon'], $bundled: { epsilon: '1.1.0' } }, '2.1.0': { dependencies: { epsilon: '^2.1.0' } } },
+      epsilon: { '1.1.0': {}, '2.1.0': {} },
+    },
+    files: {
+      'package.json': manifest({ dependencies: { epsilon: '~1.1.0' }, workspaces: ['packages/*'] }),
+      'packages/a/package.json': { name: 'ws-a', version: '1.0.0', dependencies: { delta: '^1.0.0' } },
+    },
+    steps: [
+      step('ci'),
+      step('install', set('dependencies', 'delta', '2.1.0'), set('optionalDependencies', 'nu', '2.1.0'), { remove: 'package-lock.json' }),
+    ],
+  },
 ];
 
 export const KNOWN_CASES = CASES.map(({ known, ...testCase }) => ({

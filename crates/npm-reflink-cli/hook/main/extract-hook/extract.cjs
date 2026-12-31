@@ -1,18 +1,19 @@
 function belowStoreLink(tree, dest, path) {
   if (!tree?.children?.get || typeof dest !== 'string' || !path.isAbsolute(dest)) {
-    return false;
+    return null;
   }
   const location = path.relative(tree.path, dest);
   if (location.startsWith('..' + path.sep) || path.isAbsolute(location)) {
-    return false;
+    return null;
   }
   const nested = path.sep + 'node_modules' + path.sep;
   for (let at = location.indexOf(nested); at >= 0; at = location.indexOf(nested, at + 1)) {
-    if (tree.children.get(location.slice(0, at))?.isStoreLink) {
-      return true;
+    const loc = location.slice(0, at);
+    if (tree.children.get(loc)?.isStoreLink) {
+      return path.join(tree.path, loc);
     }
   }
-  return false;
+  return null;
 }
 
 function installPacoteExtract(x) {
@@ -48,11 +49,16 @@ function installPacoteExtract(x) {
       debugLog(`git prepare already failed, not repeated: ${dest}`);
       return Promise.reject(err);
     }
-    if (
-      opts?.installStrategy === 'linked' &&
-      belowStoreLink(x.activeArborist?.idealTree, dest, path)
-    ) {
+    const storeLink =
+      opts?.installStrategy === 'linked'
+        ? belowStoreLink(x.activeArborist?.idealTree, dest, path)
+        : null;
+    if (storeLink) {
       stats.bypass += 1;
+      const pending = x.pendingStoreLinks?.get(storeLink);
+      if (pending) {
+        return pending.then(() => originalExtract.apply(this, arguments));
+      }
       return originalExtract.apply(this, arguments);
     }
     if (
