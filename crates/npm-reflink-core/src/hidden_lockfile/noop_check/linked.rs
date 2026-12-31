@@ -138,8 +138,7 @@ pub(super) fn is_linked_tree_up_to_date(
         }
         if let Some(manifest) = manifests.workspaces.get(ws_rel)
             && (ws_entry.bin.is_some() || manifest.bin.is_some())
-            && ws_entry.workspace_bins(&ws_meta.name)
-                != manifest.normalized_bins(Some(&ws_meta.name))
+            && ws_entry.workspace_bins(&ws_meta.name) != manifest.normalized_bins()
         {
             return false;
         }

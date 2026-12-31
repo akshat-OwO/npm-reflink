@@ -93,9 +93,20 @@ fn ci_follows_manifests_that_npm_accepts_with_an_older_lockfile() {
     edit(&mut stale_workspace, "package-lock.json", |lock| {
         lock["packages"]["packages/ws"]["dependencies"]["keep"] = json!("undefined1.0.0");
     });
-    let unnamed_workspace = with(&workspace, WS, &|manifest| {
+    let mut unnamed_workspace = with(&workspace, WS, &|manifest| {
         manifest["name"] = json!("");
         manifest["engines"] = json!({ "node": "0.10" });
+        manifest["bin"] = json!("cli.js");
+    });
+    for (path, text) in &mut unnamed_workspace {
+        if path == "package-lock.json" {
+            let workspace_bin = ",\n      \"bin\": {\n        \"ws-tool\": \"cli.js\"\n      }";
+            assert!(text.contains(workspace_bin), "{text}");
+            *text = text.replace(workspace_bin, "");
+        }
+    }
+    let nameless_workspace = with(&unnamed_workspace, WS, &|manifest| {
+        manifest.as_object_mut().unwrap().remove("name");
     });
 
     let without_dev = ["ci", "--omit=dev"];
@@ -117,6 +128,7 @@ fn ci_follows_manifests_that_npm_accepts_with_an_older_lockfile() {
             &unnamed_workspace,
             &["install"],
         ),
+        ("nameless", Strategy::Hoisted, &nameless_workspace, &["ci"]),
         ("linked-moved", Strategy::Linked, &moved, &["ci"]),
         ("linked-stale", Strategy::Linked, &stale_workspace, &["ci"]),
     ] {

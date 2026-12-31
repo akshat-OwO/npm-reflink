@@ -113,15 +113,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
     }
 
-    let locked_root = root_lock;
-    let (followed_lockfile, synced) =
-        sync_with_manifests(cmd, lockfile, manifests, resolved_by_npm)?;
+    let (followed_lockfile, workspace_paths) =
+        sync_with_manifests(sink, cmd, &effective, lockfile, manifests, resolved_by_npm)?;
     let lockfile = followed_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
-    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
-    let workspace_paths = sink.check(synced, || {
-        fallback_workspace_paths(packages, root_lock, manifests)
-    })?;
 
     let host_libc = if platform.os == "linux" {
         platform.libc.as_deref()
@@ -165,7 +160,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
     let root_differs = || {
         root_differs_from_lockfile(
-            locked_root,
+            root_lock,
             manifests,
             &workspace_paths,
             effective.legacy_peer_deps,

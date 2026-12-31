@@ -175,13 +175,14 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                     .or_else(|| name_from_folder(&target))
                     .unwrap_or_else(|| derived_name.clone());
 
-                let lock_bins = target_entry.normalized_bins(Some(&ws_name));
                 let manifest = manifests.workspaces.get(&target);
+                let bin_name = manifest.map_or(Some(ws_name.as_str()), |m| m.name.as_deref());
+                let lock_bins = target_entry.normalized_bins(bin_name);
                 let bins = manifest
                     .and_then(|m| {
                         m.bin
                             .as_ref()
-                            .map(|b| crate::lockfile::normalize_bin_field(b, Some(&ws_name)))
+                            .map(|b| crate::lockfile::normalize_bin_field(b, bin_name))
                     })
                     .unwrap_or_else(|| lock_bins.clone());
                 if let Some(manifest) = manifest {

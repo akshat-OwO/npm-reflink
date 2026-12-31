@@ -3,31 +3,62 @@ use super::*;
 type Synced = Result<BTreeSet<String>, IneligibleReason>;
 
 pub(super) fn sync_with_manifests<'a>(
+    sink: &mut impl ReasonSink,
     cmd: InstallCommand,
+    effective: &EffectiveConfig,
     lockfile: &Lockfile<'a>,
     manifests: &'a ProjectManifests<'a>,
     resolved_by_npm: bool,
-) -> Result<(Option<Lockfile<'a>>, Synced), IneligibleReason> {
-    let synced = check(cmd, lockfile, manifests)?;
+) -> Result<(Option<Lockfile<'a>>, BTreeSet<String>), IneligibleReason> {
+    let mut synced = check(cmd, effective, lockfile, manifests)?;
     let is_behind = matches!(synced, Err(IneligibleReason::ManifestOutOfSync { .. }));
-    if !is_behind || cmd != InstallCommand::Ci || resolved_by_npm {
-        return Ok((None, synced));
+    let followed = (is_behind && cmd == InstallCommand::Ci && !resolved_by_npm)
+        .then(|| follow_manifests(lockfile, manifests))
+        .flatten();
+    if let Some(followed) = &followed {
+        synced = check(cmd, effective, followed, manifests)?;
     }
-    let Some(followed) = follow_manifests(lockfile, manifests) else {
-        return Ok((None, synced));
-    };
-    let synced = check(cmd, &followed, manifests)?;
-    Ok((Some(followed), synced))
+    let packages = packages_of(followed.as_ref().unwrap_or(lockfile))?;
+    let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
+    let workspace_paths = sink.check(synced, || {
+        fallback_workspace_paths(packages, root_lock, manifests)
+    })?;
+    Ok((followed, workspace_paths))
 }
 
 fn check(
     cmd: InstallCommand,
+    effective: &EffectiveConfig,
     lockfile: &Lockfile<'_>,
     manifests: &ProjectManifests<'_>,
 ) -> Result<Synced, IneligibleReason> {
     let packages = packages_of(lockfile)?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
-    Ok(check_manifests_in_sync(cmd, packages, root_lock, manifests))
+    Ok(
+        check_manifests_in_sync(cmd, packages, root_lock, manifests).and_then(|paths| {
+            reject_linked_empty_names(effective, manifests)?;
+            Ok(paths)
+        }),
+    )
+}
+
+fn reject_linked_empty_names(
+    effective: &EffectiveConfig,
+    manifests: &ProjectManifests<'_>,
+) -> Result<(), IneligibleReason> {
+    if effective.install_strategy != InstallStrategy::Linked {
+        return Ok(());
+    }
+    let empty = manifests
+        .workspaces
+        .iter()
+        .find(|(_, manifest)| manifest.name.as_deref() == Some(""));
+    match empty {
+        Some((path, _)) => Err(IneligibleReason::WorkspaceOutOfSync {
+            detail: format!("workspace `{path}` has an empty name, which npm links differently"),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn follow_manifests<'a>(

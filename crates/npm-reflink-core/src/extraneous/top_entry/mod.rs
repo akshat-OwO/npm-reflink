@@ -135,7 +135,7 @@ fn top_entry_meta(
     folder: Option<&str>,
     bin_dir: &BinDir<'_>,
 ) -> Option<Map<String, Value>> {
-    let bin_empty = manifest.normalized_bins(None).is_empty();
+    let bin_empty = manifest.normalized_bins().is_empty();
     let (mut data, bin_from_dir) = normalize_top_manifest(pkg, bin_empty, bin_dir)?;
     let mut meta = Map::new();
     for key in PKG_META_KEYS {
@@ -153,7 +153,7 @@ fn top_entry_meta(
                 Value::Object(bins)
             }
             ("bin", _) => {
-                let bins = manifest.normalized_bins(None);
+                let bins = manifest.normalized_bins();
                 if bins.is_empty() {
                     continue;
                 }

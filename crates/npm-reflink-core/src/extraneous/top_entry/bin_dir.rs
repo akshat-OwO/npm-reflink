@@ -10,7 +10,7 @@ pub(crate) fn workspace_declares_bin(
     text: &str,
     step: &dyn Fn() -> Option<BinDirStep>,
 ) -> Option<bool> {
-    if !manifest.normalized_bins(None).is_empty() {
+    if !manifest.normalized_bins().is_empty() {
         return Some(true);
     }
     if !text.contains("directories") && !text.contains("\\u") {
