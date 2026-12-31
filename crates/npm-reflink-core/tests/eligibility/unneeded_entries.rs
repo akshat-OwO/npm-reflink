@@ -174,3 +174,60 @@ fn an_optional_peer_nothing_else_needs_is_pruned_since_npm_11_6_3() {
         }
     }
 }
+
+#[test]
+fn a_stale_link_between_workspaces_that_stay_is_left_to_npm_when_it_prunes() {
+    for (label, extra) in [
+        ("only the link is stale", json!({})),
+        (
+            "another entry is unneeded",
+            json!({"node_modules/leaf": reg_entry("leaf", "1.0.0")}),
+        ),
+    ] {
+        let dir = TempDir::new().unwrap();
+        for name in ["a", "b"] {
+            write_json(
+                &dir.path().join(format!("packages/{name}/package.json")),
+                &json!({"name": name, "version": "1.0.0"}),
+            );
+        }
+        let root = json!({"name": "root", "version": "1.0.0", "workspaces": ["packages/*"]});
+        write_json(&dir.path().join("package.json"), &root);
+        let mut packages = json!({
+            "": root,
+            "node_modules/a": {"resolved": "packages/a", "link": true},
+            "node_modules/b": {"resolved": "packages/b", "link": true},
+            "packages/a": {"version": "1.0.0"},
+            "packages/a/node_modules/b": {"resolved": "packages/b", "link": true},
+            "packages/b": {"version": "1.0.0"},
+        });
+        packages
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        write_json(
+            &dir.path().join("package-lock.json"),
+            &json!({
+                "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": packages,
+            }),
+        );
+        for (npm, command, prunes) in [
+            ("10.9.11", "ci", false),
+            ("10.9.11", "install", true),
+            ("12.2.3", "ci", true),
+            ("12.2.3", "install", true),
+        ] {
+            let decision = eval_with_npm(dir.path(), npm, &[command]);
+            let is_left_to_npm = matches!(
+                &decision,
+                Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { path, .. })
+                    if path == "packages/a/node_modules/b"
+            );
+            assert_eq!(
+                is_left_to_npm, prunes,
+                "npm {npm} {command}, {label}: {decision:?}"
+            );
+        }
+    }
+}

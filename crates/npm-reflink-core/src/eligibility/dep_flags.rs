@@ -269,7 +269,9 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
             .zip(&calculated)
             .filter_map(|((loc, entry), &flags)| {
                 let loc = loc.as_ref();
-                (!loc.is_empty() && !entry.link && !(entry.in_bundle && flags.extraneous))
+                (!loc.is_empty()
+                    && (flags.extraneous || !entry.link)
+                    && !(entry.in_bundle && flags.extraneous))
                     .then_some((loc, entry, flags))
             })
     };
