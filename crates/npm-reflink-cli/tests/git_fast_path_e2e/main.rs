@@ -25,6 +25,8 @@ mod fixture;
 #[cfg(test)]
 mod git_session;
 #[cfg(test)]
+mod hosted_urls;
+#[cfg(test)]
 mod post_resolve;
 #[cfg(test)]
 mod prepared_after_resolve;

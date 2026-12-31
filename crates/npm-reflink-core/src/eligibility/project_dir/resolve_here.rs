@@ -381,7 +381,7 @@ fn modeled_config(
         && effective.install_strategy == InstallStrategy::Hoisted
         && effective.save == Some(true)
         && !effective.audit_requested
-        && !effective.release_age_filter
+        && effective.release_cutoff == ReleaseCutoff::Unset
         && !effective.timing
         && normalized_replace_registry_host(&effective.replace_registry_host)
             == normalized_replace_registry_host("npmjs")

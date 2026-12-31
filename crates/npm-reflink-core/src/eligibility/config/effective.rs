@@ -24,12 +24,13 @@ pub(in crate::eligibility) struct EffectiveConfig {
     pub(in crate::eligibility) script_shell: Option<String>,
     pub(in crate::eligibility) npm_umask: Umask,
     pub(in crate::eligibility) allow_directory: Option<AllowSourceMode>,
+    pub(in crate::eligibility) allow_file: Option<AllowSourceMode>,
     pub(in crate::eligibility) allow_remote: Option<AllowSourceMode>,
     pub(in crate::eligibility) allow_git: Option<AllowSourceMode>,
     pub(in crate::eligibility) registry: String,
     pub(in crate::eligibility) scoped_registries: BTreeMap<String, String>,
     pub(in crate::eligibility) replace_registry_host: String,
-    pub(in crate::eligibility) release_age_filter: bool,
+    pub(in crate::eligibility) release_cutoff: ReleaseCutoff,
     pub(in crate::eligibility) npm_major: Option<u32>,
     pub(in crate::eligibility) save: Option<bool>,
     pub(in crate::eligibility) lockfile_version: Option<String>,
@@ -321,7 +322,8 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     let allow_directory = resolve_optional_value_in(sink, &layers, "allow-directory", |l| {
         l.allow_directory.as_ref()
     })?;
-    let _ = resolve_optional_value_in(sink, &layers, "allow-file", |l| l.allow_file.as_ref())?;
+    let allow_file =
+        resolve_optional_value_in(sink, &layers, "allow-file", |l| l.allow_file.as_ref())?;
     let allow_git =
         resolve_optional_value_in(sink, &layers, "allow-git", |l| l.allow_git.as_ref())?;
     let allow_remote =
@@ -417,8 +419,8 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         |l| l.replace_registry_host.as_ref(),
         "npmjs".to_owned(),
     )?;
-    let release_age_filter =
-        resolve_release_age_filter(layers.iter().map(|(_, layer)| *layer), config.npm_major);
+    let release_cutoff =
+        resolve_release_cutoff(layers.iter().map(|(_, layer)| *layer), config.npm_major);
 
     Ok(EffectiveConfig {
         install_strategy,
@@ -443,12 +445,13 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         script_shell,
         npm_umask,
         allow_directory,
+        allow_file,
         allow_remote,
         allow_git,
         registry,
         scoped_registries,
         replace_registry_host,
-        release_age_filter,
+        release_cutoff,
         npm_major: config.npm_major,
         save,
         lockfile_version,

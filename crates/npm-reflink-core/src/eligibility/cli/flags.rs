@@ -131,6 +131,8 @@ impl<S: ReasonSink> Deferring<'_, S> {
 }
 
 impl<S: ReasonSink> ReasonSink for Deferring<'_, S> {
+    const STOPS_AT_FIRST: bool = S::STOPS_AT_FIRST;
+
     fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
         if self.reported {
             self.held.push(reason);

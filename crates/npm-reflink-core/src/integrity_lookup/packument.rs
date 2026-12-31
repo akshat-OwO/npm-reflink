@@ -142,9 +142,9 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for PackumentSeed<'_, T> {
     }
 }
 
-struct VersionsSeed<'v, T> {
-    version: &'v str,
-    manifest: PhantomData<T>,
+pub(super) struct VersionsSeed<'v, T> {
+    pub(super) version: &'v str,
+    pub(super) manifest: PhantomData<T>,
 }
 
 impl<'de, T: DeserializeOwned> DeserializeSeed<'de> for VersionsSeed<'_, T> {

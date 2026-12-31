@@ -234,7 +234,7 @@ async function tryPostResolve(x, r, arb, options) {
   };
   x.npmLockfile = lockJson;
   const foretold = postResolveForetold(x, { root: arb.path, lockJson, facts });
-  const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb) : null);
+  const startGit = () => (installsGit && !foretold ? postResolveGitSession(x, arb, tree) : null);
   const downloads = postResolveDownloads(x, arb, pending, fresh);
   const run = () =>
     runPostResolveDownloading(

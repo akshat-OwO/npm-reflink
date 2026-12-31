@@ -1,6 +1,7 @@
 mod lookup;
 mod memo;
 mod packument;
+mod published;
 mod tarball;
 
 use std::{
@@ -24,6 +25,9 @@ pub use packument::{
     PackumentBinTargets, PackumentDist, PackumentMiss, cached_packument_integrity,
     read_packument_bin_targets, read_packument_dist,
 };
+pub use published::ReleaseAgeRequest;
+pub(crate) use published::TooNew;
+use published::{PublishTimes, PublishedVersion};
 use serde::{
     Deserialize as _,
     de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},

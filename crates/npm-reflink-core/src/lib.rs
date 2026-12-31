@@ -17,6 +17,7 @@ pub mod git_cache;
 pub mod hidden_lockfile;
 mod ideal_tree;
 pub mod integrity_lookup;
+mod iso_time;
 mod js_text;
 pub mod json_format;
 #[cfg(unix)]

@@ -274,18 +274,8 @@ pub(super) fn apply_config_entry(
         "replace-registry-host" => {
             layer.replace_registry_host = Some(parse_replace_registry_host_value(&value, env));
         }
-        "before" => layer.before = Some(!is_null_value(&value, env)),
-        "min-release-age" => {
-            layer.min_release_age = if is_null_value(&value, env) {
-                None
-            } else {
-                Some(
-                    parse_non_empty_string(&value, env)
-                        .and_then(|age| age.parse::<f64>().ok())
-                        .is_none_or(|age| age != 0.0),
-                )
-            };
-        }
+        "before" => layer.before = Some(parse_before(&value, env)),
+        "min-release-age" => layer.min_release_age = parse_min_release_age(&value, env),
         "cache" => {
             if let Some(p) = parse_non_empty_string(&value, env) {
                 layer.cache = Some(p);

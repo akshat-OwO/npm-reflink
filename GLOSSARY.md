@@ -18,7 +18,7 @@ Use the terms in the first column in code reviews, issues and documentation.
 | **Hidden Lockfile** | `node_modules/.package-lock.json` describes the installed tree so npm can avoid walking every directory. | dot-lockfile, internal lockfile |
 | **In-Process Resolver** | The part of the Fast-Path that resolves simple projects from fresh cached metadata. Arborist handles unsupported cases. | stage 4, Rust resolver, Arborist replacement |
 | **Ingestion** | Adding a package to the store for reuse. | capture, backfill, caching |
-| **Integrity Memo** | A verified SHA-512 for a lockfile entry with missing or SHA-1 integrity. Lookup uses the tarball URL, packument URL and version, or SHA-1. | integrity cache, sha cache |
+| **Integrity Memo** | A verified SHA-512 for a lockfile entry with missing or SHA-1 integrity, or a version's SHA-512 and publish time. Lookup uses the tarball URL, packument URL and version, or SHA-1. | integrity cache, sha cache |
 | **Materialization** | Building `node_modules` from the store with clones, hardlinks or private copies. | hydration, unpacking, extraction, linking |
 | **Package Store** | The shared directory of unpacked packages. A package's integrity hash identifies its contents. | global cache, cache dir, L2 store, unpacked cache |
 | **Packument Index** | A summary of a cached registry document (packument), keyed by its integrity. It lets npm select versions without parsing the full response. | packument cache, metadata cache, packument digest |

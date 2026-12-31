@@ -44,6 +44,28 @@ impl IntegrityMemo {
         write_record(&self.dir, &key.render(), &value.to_sri())
     }
 
+    pub(super) fn published(&self, packument_url: &str, version: &str) -> Option<PublishedVersion> {
+        let record = read_record(&self.dir, &Self::published_key(packument_url, version))?;
+        serde_json::from_str(&record).ok()
+    }
+
+    pub(super) fn put_published(
+        &self,
+        packument_url: &str,
+        version: &str,
+        published: &PublishedVersion,
+    ) -> io::Result<()> {
+        write_record(
+            &self.dir,
+            &Self::published_key(packument_url, version),
+            &serde_json::to_string(published)?,
+        )
+    }
+
+    fn published_key(packument_url: &str, version: &str) -> String {
+        format!("published:{packument_url}#{version}")
+    }
+
     pub(crate) fn known_sha1s(&self) -> BTreeMap<Integrity, Sha1Digest> {
         let files_in = |dir: &Path| {
             fs::read_dir(dir)

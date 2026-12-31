@@ -16,7 +16,7 @@ fn git_edges_match_the_repository_as_npm_does() {
         let fast_path = case["fastPath"].as_bool().unwrap();
         assert!(!fast_path || npm, "fixture: {case}");
         assert_eq!(
-            check_git_edge(spec, resolved).is_ok(),
+            check_git_edge(spec, resolved, Some("1.0.0")).is_ok(),
             fast_path,
             "{spec} -> {resolved}: {:?} vs {:?}",
             git_repository(spec),

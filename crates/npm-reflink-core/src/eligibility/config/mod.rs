@@ -86,8 +86,8 @@ pub(super) struct ConfigLayer {
     pub(super) registry: Option<String>,
     pub(super) scoped_registries: BTreeMap<String, String>,
     pub(super) replace_registry_host: Option<ConfigValue<String>>,
-    pub(super) before: Option<bool>,
-    pub(super) min_release_age: Option<bool>,
+    pub(super) before: Option<ReleaseCutoff>,
+    pub(super) min_release_age: Option<ReleaseCutoff>,
     pub(super) cache: Option<String>,
     pub(super) userconfig: Option<String>,
     pub(super) globalconfig: Option<String>,
@@ -222,6 +222,9 @@ mod entry;
 use entry::*;
 
 mod values;
-pub(super) use values::*;
+use values::*;
+
+mod release_age;
+pub(super) use release_age::*;
 
 mod load;

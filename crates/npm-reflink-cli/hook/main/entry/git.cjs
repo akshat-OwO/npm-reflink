@@ -117,7 +117,10 @@ function attachGitFastPath(h) {
       if (nodes.length === 0) {
         return { fallback: 'status=git without Git dependencies' };
       }
-      const asked = gitSessionKeys(ctx, npmVersion, nodes, keysStart);
+      const { localPrefix } = ctx.captured?.config ?? {};
+      const asked = gitSessionKeys(ctx, npmVersion, nodes, keysStart, () =>
+        lockfileOrder(fs, path, localPrefix || process.cwd(), npmVersion),
+      );
       if (asked.fallback) {
         return asked;
       }

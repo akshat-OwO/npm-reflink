@@ -37,6 +37,10 @@ pub enum IntegritySource {
 pub trait IntegrityLookup {
     fn lookup(&mut self, req: &IntegrityRequest<'_>) -> Result<FoundIntegrity, String>;
 
+    fn check_release_age(&mut self, _req: &ReleaseAgeRequest<'_>) -> Result<(), String> {
+        Err("npm's cache directory is unknown".to_owned())
+    }
+
     fn fetches_miss(&self) -> bool {
         false
     }
@@ -78,10 +82,11 @@ impl LookupStats {
 #[derive(Debug, Clone)]
 pub struct LocalLookup {
     store: Option<Store>,
-    memo: Option<IntegrityMemo>,
-    cacache_dir: Option<PathBuf>,
-    fetch_misses: bool,
-    fetchable_miss: bool,
+    pub(super) memo: Option<IntegrityMemo>,
+    pub(super) cacache_dir: Option<PathBuf>,
+    pub(super) fetch_misses: bool,
+    pub(super) fetchable_miss: bool,
+    pub(super) publish_times: PublishTimes,
     pub stats: LookupStats,
 }
 
@@ -93,6 +98,7 @@ impl LocalLookup {
             cacache_dir,
             fetch_misses: false,
             fetchable_miss: false,
+            publish_times: PublishTimes::default(),
             stats: LookupStats::default(),
         }
     }
@@ -112,6 +118,9 @@ impl LocalLookup {
         &mut self,
         req: &IntegrityRequest<'_>,
     ) -> Result<(FoundIntegrity, IntegritySource), String> {
+        if let Some(found) = self.publish_times.integrity(req) {
+            return Ok(found);
+        }
         if let Some(sha1) = req.sha1 {
             let key = MemoKey::Sha1(sha1);
             if let Some(found) = self.memo.as_ref().and_then(|m| m.get(&key)) {
@@ -216,6 +225,20 @@ impl LocalLookup {
     }
 }
 
+fn dist_sha1(dist: &PackumentDist) -> Option<Sha1Digest> {
+    dist.shasum.as_deref().and_then(Sha1Digest::from_hex)
+}
+
+pub(super) fn dist_integrity(
+    integrity: Option<&str>,
+    shasum: Option<&str>,
+) -> Option<FoundIntegrity> {
+    Some(FoundIntegrity {
+        sha512: Integrity::parse(integrity?).ok()?,
+        sha1: shasum.and_then(Sha1Digest::from_hex),
+    })
+}
+
 fn packument_integrity(
     cacache_dir: &Path,
     req: &IntegrityRequest<'_>,
@@ -230,14 +253,10 @@ fn packument_integrity(
     }
     let dist = read_packument_dist(cacache_dir, url, version)
         .map_err(|why| (why.to_string(), why != PackumentMiss::Unparseable))?;
-    let shasum = dist.shasum.as_deref().and_then(Sha1Digest::from_hex);
-    if let Some(Ok(sha512)) = dist.integrity.as_deref().map(Integrity::parse) {
-        return Ok(FoundIntegrity {
-            sha512,
-            sha1: shasum,
-        });
+    if let Some(found) = dist_integrity(dist.integrity.as_deref(), dist.shasum.as_deref()) {
+        return Ok(found);
     }
-    let sha1 = shasum.ok_or_else(|| {
+    let sha1 = dist_sha1(&dist).ok_or_else(|| {
         let why = "the cached packument has no dist integrity";
         (why.to_owned(), false)
     })?;
@@ -265,6 +284,14 @@ impl IntegrityLookup for LocalLookup {
             Err(_) => self.stats.miss += 1,
         }
         result.map(|(found, _)| found)
+    }
+
+    fn check_release_age(&mut self, req: &ReleaseAgeRequest<'_>) -> Result<(), String> {
+        let start = Instant::now();
+        self.fetchable_miss = false;
+        let checked = self.is_old_enough(req);
+        self.stats.elapsed += start.elapsed();
+        checked
     }
 
     fn fetches_miss(&self) -> bool {

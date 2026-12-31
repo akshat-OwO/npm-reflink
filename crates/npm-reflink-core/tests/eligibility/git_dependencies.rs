@@ -195,7 +195,7 @@ fn git_entries_npm_might_handle_differently_fall_back() {
         ("other hosted repo", "github:example/other-pkg".into(), GIT_RESOLVED.into(), "11.6.2", &[], "may name another repository"),
         ("other local repo", "git+file:///tmp/repo-b".into(), "git+file:///tmp/repo-a#0123456789abcdef0123456789abcdef01234567".into(), "11.6.2", &[], "may name another repository"),
         ("explicit port", "git+ssh://git@github.com:22/example/my-git-pkg.git".into(), GIT_RESOLVED.into(), "11.6.2", &[], "may name another repository"),
-        ("semver range", "github:example/my-git-pkg#semver:^1.0.0".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
+        ("semver range", "github:example/my-git-pkg#semver:^2.0.0".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
         ("encoded semver range", "github:example/my-git-pkg#semver%3A%5E2".into(), GIT_RESOLVED.into(), "10.9.9", &[], "encoded Git fragment"),
         ("41 hex digits", format!("{GIT_SPEC}0"), GIT_RESOLVED.into(), "11.6.2", &[], "names another commit"),
         ("semver range in a folder", "github:example/my-git-pkg#path:x::semver:^2".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
@@ -224,4 +224,63 @@ fn git_entries_npm_might_handle_differently_fall_back() {
         git_node(&eval_git(dir.path(), "11.6.2", &[])).0,
         sha256_resolved
     );
+}
+
+#[test]
+fn a_repository_page_is_left_to_npm_that_rewrites_its_locked_url() {
+    let https = GIT_RESOLVED.replace("git+ssh://git@", "git+https://");
+    let page = "https://github.com/example/my-git-pkg";
+    for (npm, resolved, is_kept) in [
+        ("10.9.11", GIT_RESOLVED, true),
+        ("11.21.3", GIT_RESOLVED, true),
+        ("12.2.3", GIT_RESOLVED, true),
+        ("10.9.11", &https, false),
+        ("11.21.3", &https, false),
+        ("12.2.3", &https, true),
+        ("12.2.3", &https.replace(".git#", "#"), false),
+        ("11.21.3", &GIT_RESOLVED.replace(".git#", "#"), false),
+        ("11.21.3", &GIT_RESOLVED.replace("//git@", "//"), false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        write_git_project(dir.path(), page, resolved, false);
+        let decision = eval_git(dir.path(), npm, &[("npm_config_allow_git", "all")]);
+        assert_eq!(
+            decision.is_eligible(),
+            is_kept,
+            "{npm} {resolved}: {decision:?}"
+        );
+        if !is_kept {
+            assert!(
+                format!("{decision:?}").contains("npm writes another URL"),
+                "{decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_peer_range_on_a_git_dependency_needs_a_matching_version() {
+    for (peer, is_met) in [("^1.0.0", true), ("^2.0.0", false)] {
+        let dir = TempDir::new().unwrap();
+        let root = json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": {"my-git-pkg": GIT_SPEC, "plugin": "^1.0.0"}
+        });
+        write_json(&dir.path().join("package.json"), &root);
+        write_json(
+            &dir.path().join("package-lock.json"),
+            &json!({
+                "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": {
+                    "": root,
+                    "node_modules/my-git-pkg": {"version": "1.0.0", "resolved": GIT_RESOLVED},
+                    "node_modules/plugin": reg_entry_extra(
+                        "plugin", "1.0.0", json!({"peerDependencies": {"my-git-pkg": peer}})
+                    ),
+                }
+            }),
+        );
+        let decision = eval_git(dir.path(), "11.21.3", &[]);
+        assert_eq!(decision.is_eligible(), is_met, "{peer}: {decision:?}");
+    }
 }

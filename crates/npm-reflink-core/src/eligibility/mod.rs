@@ -44,7 +44,7 @@ use edge_order::*;
 use engines::*;
 pub use evaluate::SkippedBundler;
 use evaluate::*;
-pub(crate) use evaluate::{UnpackSkips, counted_as_bundled};
+pub(crate) use evaluate::{UnpackSkips, counted_as_bundled, local_tarball_path};
 use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;
@@ -93,7 +93,9 @@ pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons
 pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
-pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url, folder_spec_path};
+pub(crate) use registry::{
+    RegistryAccess, dist_tarball_fetch_url, folder_spec_path, is_plain_http_url,
+};
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;
 
@@ -103,7 +105,7 @@ use crate::{
     ideal_tree::LeftOpen,
     integrity_lookup::{
         FoundIntegrity, IntegrityLookup, IntegrityRequest, LocalLookup, LookupStats, NoLookup,
-        Sha1Digest, TarballRewrite,
+        ReleaseAgeRequest, Sha1Digest, TarballRewrite, TooNew,
     },
     lockfile::{
         BinField, BinNormalization, DependencyMap, EnginesField, LegacyDependencies, Lockfile,

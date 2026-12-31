@@ -81,6 +81,7 @@ Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 - `global-style` or `legacy-bundling` is set, even to `false`. npm loads its config and prints its deprecation warning first. The Fast-Path can then still install the packages, unless the layout is `nested`.
 - Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
+- `before` or `min-release-age` is set and npm [may refuse a locked version](how-it-works.md#release-age) whose entry has no `resolved`.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
 - Legacy peer handling would change the tree or the `dev`, `optional` and `peer` flags in the lockfile, or npm's umask clears execute bits.
 
@@ -96,7 +97,7 @@ A missing, v1 or stale lockfile can require resolution. `npm ci` can use the Fas
 
 | Area | Falls back when |
 | --- | --- |
-| Local or remote sources | `file:` packages, remote tarballs, [some packages locked on another registry](how-it-works.md#tarballs-on-another-registry), [some links to local folders](install-details.md#links-to-local-folders), blocked Git sources or Git refs without a full commit. |
+| Local or remote sources | [Some local tarballs](how-it-works.md#tarballs-in-the-project), [some tarballs from a URL](how-it-works.md#tarballs-from-a-url), [some packages locked on another registry](how-it-works.md#tarballs-on-another-registry), [some links to local folders](install-details.md#links-to-local-folders), blocked Git sources or Git refs without a full commit, and [some Git URLs](how-it-works.md#git-dependencies). |
 | Package metadata | A package has its own `npm-shrinkwrap.json` or an entry without a SHA-512 that npm-reflink [can't look up or fetch](how-it-works.md#lockfile-entries-without-a-sha-512). |
 | Bundles | npm must download a bundled copy again because it lacks declared contents. A bundled copy replaces a package the lockfile lists separately, and another package needs the listed one or one of its dependencies. A bundled `directories.bin` folder in which npm versions find different commands. Before 11.6.2, a bundled link can also point to a skipped package after a version conflict. |
 | `package.json` | Root `overrides` that conflict with a direct dependency, or a Git or folder override npm-reflink can't match to the locked package. npm 12 manifest extensions (`packageExtensions`, `.npm-extension`). A workspace glob it doesn't parse. Workspace `bundleDependencies`. A `devEngines` entry that npm rejects, or one that checks the OS version. With `onFail` set to `warn`, npm-reflink prints npm's warning and installs. |

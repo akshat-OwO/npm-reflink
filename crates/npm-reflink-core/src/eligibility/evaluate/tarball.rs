@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    local_tarball::{check_local_tarball, local_tarball_path},
+    *,
+};
 use crate::policy::{EdgeName, version_from_tgz};
 
 pub(super) fn tarball_integrity(
@@ -34,10 +37,19 @@ pub(super) fn tarball_integrity(
     found.ok().map(|found| found.sha512)
 }
 
+const NAMED_BY_DEPENDENTS: &str =
+    "npm names it for `allowScripts` after the packages that depend on it";
+
+struct FetchOnMiss {
+    source: TarballSource,
+    allow_remote_all: bool,
+    is_root: bool,
+}
+
 impl PlanContext<'_> {
     fn leaves_an_alias_unnamed(
         &self,
-        resolved: &str,
+        resolved: Option<&str>,
         is_renamed: bool,
         incoming_specs: Option<&Vec<&str>>,
     ) -> bool {
@@ -48,7 +60,7 @@ impl PlanContext<'_> {
                 .any(|spec| spec.trim().starts_with("npm:"));
         is_aliased
             && self.config.defines_script_policy_keys()
-            && version_from_tgz(resolved).is_none()
+            && resolved.and_then(version_from_tgz).is_none()
     }
 
     fn may_run_scripts(&self, loc: &str, entry: &LockfilePackage<'_>) -> bool {
@@ -65,24 +77,25 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         loc_str: &str,
         folder_name: &str,
         entry: &LockfilePackage<'_>,
-        fetch_on_miss: Option<(TarballSource, bool)>,
+        fetch_on_miss: Option<FetchOnMiss>,
         reason: IneligibleReason,
     ) -> Result<(), IneligibleReason> {
         match (fetch_on_miss, self.lookup.fetches_miss()) {
-            (Some((source, allow_remote_all)), true) => {
+            (Some(fetch), true) => {
                 self.integrity_fetches.insert(
                     loc_str.to_owned(),
                     IntegrityFetch {
                         name: folder_name.to_owned(),
                         package_name: entry.name.as_deref().unwrap_or(folder_name).to_owned(),
                         version: entry.version.as_deref().map(str::to_owned),
-                        source,
+                        source: fetch.source,
                         integrity: entry
                             .integrity
                             .as_deref()
                             .filter(|raw| !raw.is_empty())
                             .map(str::to_owned),
-                        allow_remote_all,
+                        allow_remote_all: fetch.allow_remote_all,
+                        is_root: fetch.is_root,
                         has_install_script: entry.has_install_script,
                         reason,
                     },
@@ -121,17 +134,44 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         } = *ctx;
         let pkg_name = entry.name.as_deref().unwrap_or(&folder_name);
         let lock_integrity = entry.integrity.as_deref().filter(|s| !s.is_empty());
-        let has_sha512_integrity = lock_integrity.is_some_and(|raw| Integrity::parse(raw).is_ok());
+        let is_pinned = lock_integrity.is_some_and(|raw| {
+            Integrity::parse(raw).is_ok() || Sha1Digest::parse_sri_only(raw).is_some()
+        });
 
         let incoming_specs = graph.incoming_specs.get(loc_str);
         let mut registry_fetch = None;
+        let mut age_cutoff = None;
         let resolved: Result<Option<&str>, ()> = match entry.resolved.as_deref() {
+            Some(resolved) if local_tarball_path(resolved).is_some() => {
+                match check_local_tarball(
+                    ctx,
+                    self.lookup,
+                    loc_str,
+                    entry,
+                    resolved,
+                    has_bundle_dependencies,
+                ) {
+                    Ok(()) => {
+                        self.edge_names
+                            .insert(loc_str.to_owned(), EdgeName::NotRegistry);
+                        Ok(Some(resolved))
+                    }
+                    Err(detail) => {
+                        self.sink.report(IneligibleReason::NonRegistryResolved {
+                            path: loc_str.to_owned(),
+                            resolved: Some(resolved.to_owned()),
+                            detail: detail.to_owned(),
+                        })?;
+                        Err(())
+                    }
+                }
+            }
             Some(resolved) => {
                 match validate_registry_resolved(
                     loc_str,
                     pkg_name,
                     resolved,
-                    has_sha512_integrity,
+                    is_pinned,
                     effective,
                     &mut self.registry_urls,
                     workspace_paths,
@@ -142,7 +182,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                         let edge_name = if fetch.is_remote_tarball {
                             EdgeName::NotRegistry
                         } else if ctx.leaves_an_alias_unnamed(
-                            resolved,
+                            Some(resolved),
                             pkg_name != folder_name,
                             incoming_specs,
                         ) {
@@ -157,9 +197,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                             self.sink.report(IneligibleReason::NonRegistryResolved {
                                 path: loc_str.to_owned(),
                                 resolved: Some(resolved.to_owned()),
-                                detail: "npm names it for `allowScripts` after the packages that \
-                                         depend on it"
-                                    .to_owned(),
+                                detail: NAMED_BY_DEPENDENTS.to_owned(),
                             })?;
                             Err(())
                         } else {
@@ -175,11 +213,30 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
             None => match validate_registry_fetch_without_resolved(
                 loc_str,
+                pkg_name,
                 entry.version.as_deref(),
                 effective,
                 incoming_specs,
             ) {
-                Ok(()) => Ok(None),
+                Ok(cutoff) => {
+                    let is_unnamed = cutoff.is_some()
+                        && ctx.leaves_an_alias_unnamed(
+                            None,
+                            pkg_name != folder_name,
+                            incoming_specs,
+                        );
+                    if is_unnamed {
+                        self.edge_names.insert(loc_str.to_owned(), EdgeName::Alias);
+                    }
+                    if is_unnamed && ctx.may_run_scripts(loc_str, entry) {
+                        let detail = release_age_detail(NAMED_BY_DEPENDENTS);
+                        self.sink.report(missing_resolved(loc_str, &detail))?;
+                        Err(())
+                    } else {
+                        age_cutoff = cutoff;
+                        Ok(None)
+                    }
+                }
                 Err(reason) => {
                     self.sink.report(reason)?;
                     Err(())
@@ -189,26 +246,50 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         let fetch_on_miss = || match (resolved, &registry_fetch) {
             _ if blocked => None,
             (Ok(Some(url)), Some(fetch))
-                if !fetch.is_remote_tarball
-                    && configured_registry(pkg_name, effective)
+                if fetch.is_remote_tarball
+                    || configured_registry(pkg_name, effective)
                         == configured_registry(&folder_name, effective) =>
             {
                 let source = TarballSource::Resolved {
                     resolved: url.to_owned(),
                     rewritten: fetch.spec.rewritten()?,
                 };
-                Some((source, fetch.allow_remote_all))
+                Some(FetchOnMiss {
+                    source,
+                    allow_remote_all: fetch.allow_remote_all,
+                    is_root: fetch.is_root,
+                })
             }
             (Ok(None), _) => {
                 let source = TarballSource::Packument {
                     url: packument_url(pkg_name, effective).ok()?,
                     version: entry.version.as_deref()?.to_owned(),
                 };
-                Some((source, false))
+                Some(FetchOnMiss {
+                    source,
+                    allow_remote_all: false,
+                    is_root: false,
+                })
             }
             _ => None,
         };
+        let age = match &age_cutoff {
+            Some((packument_url, cutoff_ms)) => self.lookup.check_release_age(&ReleaseAgeRequest {
+                path: loc_str,
+                packument_url,
+                version: entry.version.as_deref().unwrap_or_default(),
+                integrity: lock_integrity,
+                cutoff_ms: *cutoff_ms,
+            }),
+            None => Ok(()),
+        };
+        let is_old_enough = age.is_ok();
+        if let Err(why) = age {
+            let reason = missing_resolved(loc_str, &release_age_detail(&why));
+            self.miss(loc_str, &folder_name, entry, fetch_on_miss(), reason)?;
+        }
         let parsed_integrity = match lock_integrity {
+            _ if !is_old_enough => None,
             Some(raw_integrity) => match Integrity::parse(raw_integrity) {
                 Ok(parsed) => Some((parsed, None)),
                 Err(err) => match (Sha1Digest::parse_sri_only(raw_integrity), resolved) {

@@ -50,6 +50,8 @@ pub fn group_reasons(reasons: &[IneligibleReason]) -> Vec<ReasonGroup> {
 }
 
 pub(crate) trait ReasonSink {
+    const STOPS_AT_FIRST: bool;
+
     fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason>;
 
     #[inline]
@@ -83,6 +85,8 @@ pub(crate) struct UnplannedScriptEntry {
 pub(crate) struct FirstReason;
 
 impl ReasonSink for FirstReason {
+    const STOPS_AT_FIRST: bool = true;
+
     #[inline(always)]
     fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
         Err(reason)
@@ -96,6 +100,8 @@ pub(crate) struct AllReasons {
 }
 
 impl ReasonSink for AllReasons {
+    const STOPS_AT_FIRST: bool = false;
+
     fn report(&mut self, reason: IneligibleReason) -> Result<(), IneligibleReason> {
         if !self.reasons.contains(&reason) {
             self.reasons.push(reason);

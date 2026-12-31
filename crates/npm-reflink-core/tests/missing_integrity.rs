@@ -430,26 +430,267 @@ fn the_scope_registry_decides_which_packument_is_read() {
     ));
 }
 
+const PUBLISHED: &str = "2024-03-01T00:00:00.000Z";
+const TARBALL: &str = "https://registry.npmjs.org/x/-/x-1.0.0.tgz";
+
+fn put_dated_packuments(p: &Project, rest: &serde_json::Value) {
+    for (url, bytes) in [
+        ("https://registry.npmjs.org/plain", b"plain".as_slice()),
+        ("https://npm.example.com/private/@scope%2fpkg", b"scoped"),
+        ("https://registry.npmjs.org/pinned", b"pinned"),
+    ] {
+        let dist =
+            serde_json::json!({ "tarball": TARBALL, "integrity": sha512_of(bytes).to_sri() });
+        let mut doc = rest.clone();
+        doc["versions"] = serde_json::json!({ "1.0.0": { "version": "1.0.0", "dist": dist } });
+        put_cacache(&p.cacache, url, doc.to_string().as_bytes());
+    }
+}
+
 #[test]
-fn before_and_min_release_age_keep_entries_without_resolved_on_npm() {
-    for npmrc in ["before=2020-01-01\n", "min-release-age=3\n"] {
-        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}"));
+fn a_release_cutoff_admits_the_versions_npm_would_install() {
+    let dated = serde_json::json!({ "time": { "1.0.0": PUBLISHED } });
+    for (npmrc, installs) in [
+        ("before=2024-03-01", true),
+        ("before=2024-03-01T00:00:01Z", true),
+        ("before=2024-02-29T23:59:59.999Z", false),
+        ("before=1 April 2024", false),
+        ("min-release-age=3", true),
+        ("min-release-age=50000", false),
+    ] {
+        let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\n{npmrc}\n"));
         fill_sources(&p);
-        let (decision, lookups) = p.evaluate();
+        put_dated_packuments(&p, &dated);
+        let fetching = IntegrityDirs {
+            fetch_misses: true,
+            ..p.dirs()
+        };
+        for dirs in [&p.dirs(), &fetching] {
+            let decision = p.evaluate_dirs(dirs).0;
+            match (installs, &decision) {
+                (true, Eligibility::Eligible(plan)) => {
+                    assert!(plan.integrity_fetches.is_empty(), "{npmrc}: {plan:?}");
+                }
+                (
+                    false,
+                    Eligibility::Ineligible(IneligibleReason::NonRegistryResolved {
+                        path,
+                        detail,
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(path, "node_modules/@scope/pkg", "{npmrc}");
+                    let why = "missing `resolved` URL with `before` or `min-release-age` set";
+                    assert!(detail.starts_with(why), "{npmrc}: {detail}");
+                }
+                _ => panic!("{npmrc}: {decision:?}"),
+            }
+        }
+        if installs {
+            fs::remove_dir_all(&p.cacache).unwrap();
+            assert!(
+                matches!(p.evaluate().0, Eligibility::Eligible(_)),
+                "{npmrc}: publish times are remembered"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_release_cutoff_leaves_versions_npm_refuses_for_another_reason_to_npm() {
+    let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n");
+    let dated = serde_json::json!({ "time": { "1.0.0": PUBLISHED } });
+    let packument = |dist: serde_json::Value, restricted: &str| {
+        let manifest = serde_json::json!({ "version": "1.0.0", "dist": dist });
+        let mut doc = dated.clone();
+        doc["policyRestrictions"]["versions"][restricted] = manifest.clone();
+        doc["versions"]["1.0.0"] = manifest;
+        doc
+    };
+    let sha512_at = |tarball: &str, bytes: &[u8]| serde_json::json!({ "tarball": tarball, "integrity": sha512_of(bytes).to_sri() });
+    let sha512 = |bytes: &[u8]| sha512_at(TARBALL, bytes);
+    let shasum = serde_json::json!({ "tarball": TARBALL, "shasum": hex(&Sha1::digest(b"other")) });
+    let without_tarball = serde_json::json!({ "integrity": sha512_of(b"pinned").to_sri() });
+    let is_eligible = |p: &Project| matches!(p.evaluate().0, Eligibility::Eligible(_));
+    let dated_project = || {
+        let p = project(&npmrc);
+        fill_sources(&p);
+        put_dated_packuments(&p, &dated);
+        p
+    };
+    for (case, newest, installs) in [
+        (
+            "same integrity",
+            packument(sha512(b"pinned"), "2.0.0"),
+            true,
+        ),
+        ("only a SHA-1", packument(shasum, "2.0.0"), true),
+        ("restricted", packument(sha512(b"pinned"), "1.0.0"), false),
+        ("no tarball", packument(without_tarball, "2.0.0"), false),
+        (
+            "tarball x-1.0.0.tgz",
+            packument(sha512_at("x-1.0.0.tgz", b"pinned"), "2.0.0"),
+            false,
+        ),
+        (
+            "tarball https://",
+            packument(sha512_at("https://", b"pinned"), "2.0.0"),
+            false,
+        ),
+        (
+            "tarball https://bad host/x.tgz",
+            packument(sha512_at("https://bad host/x.tgz", b"pinned"), "2.0.0"),
+            false,
+        ),
+        (
+            "other integrity",
+            packument(sha512(b"other"), "2.0.0"),
+            false,
+        ),
+    ] {
+        let p = dated_project();
+        let url = "https://registry.npmjs.org/pinned";
+        put_cacache(&p.cacache, url, newest.to_string().as_bytes());
+        for run in ["first", "again"] {
+            assert_eq!(is_eligible(&p), installs, "{case}, {run}");
+        }
+    }
+
+    let p = dated_project();
+    assert!(is_eligible(&p));
+    let lock_path = p.dir.join("package-lock.json");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    let pinned = sha512_of(b"pinned").to_sri();
+    fs::write(
+        &lock_path,
+        lock.replace(&pinned, &sha512_of(b"other").to_sri()),
+    )
+    .unwrap();
+    assert!(!is_eligible(&p), "a remembered integrity is compared too");
+}
+
+#[test]
+fn a_release_cutoff_leaves_aliases_with_scripts_to_npm() {
+    let p = project(&format!(
+        "@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n"
+    ));
+    fill_sources(&p);
+    put_dated_packuments(&p, &serde_json::json!({ "time": { "1.0.0": PUBLISHED } }));
+    let edit = |file: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let path = p.dir.join(file);
+        let mut doc = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        change(&mut doc);
+        fs::write(path, doc.to_string()).unwrap();
+    };
+    let spec = "npm:pinned@1.0.0";
+    edit("package.json", &|doc| {
+        doc["dependencies"]["alias"] = spec.into();
+    });
+    let list_alias = |has_script: bool| {
+        edit("package-lock.json", &|doc| {
+            let packages = &mut doc["packages"];
+            packages[""]["dependencies"]["alias"] = spec.into();
+            let mut entry = packages["node_modules/pinned"].clone();
+            entry["name"] = "pinned".into();
+            if has_script {
+                entry["hasInstallScript"] = true.into();
+            }
+            packages["node_modules/alias"] = entry;
+        });
+    };
+    list_alias(false);
+    assert!(matches!(p.evaluate().0, Eligibility::Eligible(_)));
+    list_alias(true);
+    assert!(matches!(
+        p.evaluate().0,
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { ref path, ref detail, .. })
+            if path == "node_modules/alias" && detail.contains("`allowScripts`")
+    ));
+}
+
+#[test]
+fn a_release_cutoff_asks_for_the_publish_times_it_lacks() {
+    let npmrc = format!("@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n");
+    let undated = |rest: serde_json::Value| {
+        let p = project(&npmrc);
+        fill_sources(&p);
+        put_dated_packuments(&p, &rest);
+        p
+    };
+    let without_resolved = ["@scope/pkg", "pinned", "plain"].map(|n| format!("node_modules/{n}"));
+    for (case, p) in [
+        ("empty cache", project(&npmrc)),
+        (
+            "abbreviated packuments",
+            undated(serde_json::json!({ "modified": PUBLISHED })),
+        ),
+    ] {
+        let mut asked = sources_to_fetch(&p);
+        asked.retain(|(_, source)| matches!(source, TarballSource::Packument { .. }));
+        let asked: Vec<String> = asked.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(asked, without_resolved, "{case}");
+    }
+
+    let abbreviated = undated(serde_json::json!({ "time": { "1.0.0": PUBLISHED } }));
+    put_dated_packuments(&abbreviated, &serde_json::json!({ "modified": PUBLISHED }));
+    assert!(
+        matches!(abbreviated.evaluate().0, Eligibility::Eligible(_)),
+        "npm's cache keeps the full packument next to the abbreviated one"
+    );
+
+    for rest in [
+        serde_json::json!({}),
+        serde_json::json!({ "time": {}, "modified": PUBLISHED }),
+        serde_json::json!({ "time": { "1.0.0": "yesterday" } }),
+        serde_json::json!({ "time": null }),
+    ] {
+        let p = undated(rest.clone());
+        let fetching = IntegrityDirs {
+            fetch_misses: true,
+            ..p.dirs()
+        };
         assert!(
             matches!(
-                decision,
-                Eligibility::Ineligible(IneligibleReason::NonRegistryResolved {
-                    ref path,
-                    ref detail,
-                    ..
-                }) if path == "node_modules/@scope/pkg"
-                    && detail == "missing `resolved` URL with `before` or `min-release-age` set"
+                p.evaluate_dirs(&fetching).0,
+                Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { .. })
             ),
-            "{npmrc}: {decision:?}"
+            "{rest}"
         );
-        assert_eq!(lookups, 0, "{npmrc}");
     }
+}
+
+#[test]
+fn a_fallback_for_another_reason_reads_no_publish_times() {
+    let p = project(&format!(
+        "@scope:registry={SCOPED_REGISTRY}\nbefore=2025-01-01\n"
+    ));
+    fill_sources(&p);
+    put_dated_packuments(&p, &serde_json::json!({ "time": { "1.0.0": PUBLISHED } }));
+    let lock_path = p.dir.join("package-lock.json");
+    let sound = fs::read_to_string(&lock_path).unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&sound).unwrap();
+    lock["packages"]["node_modules/plain"]["resolved"] = "ftp://example.com/plain.tgz".into();
+    fs::write(&lock_path, lock.to_string()).unwrap();
+    assert!(matches!(
+        p.evaluate().0,
+        Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { ref path, .. })
+            if path == "node_modules/plain"
+    ));
+    fs::write(&lock_path, sound).unwrap();
+    fs::remove_dir_all(&p.cacache).unwrap();
+    let decision = p.evaluate().0;
+    assert!(
+        matches!(
+            decision,
+            Eligibility::Ineligible(IneligibleReason::NonRegistryResolved { ref path, .. })
+                if path == "node_modules/@scope/pkg"
+        ),
+        "the fallback remembered a publish time: {decision:?}"
+    );
+}
+
+#[test]
+fn a_cleared_release_cutoff_checks_nothing() {
     let p = project(&format!("@scope:registry={SCOPED_REGISTRY}\nbefore=null\n"));
     fill_sources(&p);
     assert!(matches!(p.evaluate().0, Eligibility::Eligible(_)));

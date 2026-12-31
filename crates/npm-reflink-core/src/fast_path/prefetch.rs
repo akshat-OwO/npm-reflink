@@ -129,6 +129,7 @@ pub(crate) fn integrity_fetch_requests(plan: &Plan) -> Vec<PrefetchRequest> {
         let integrity = fetch.integrity.clone().filter(|_| !linked);
         let request = PrefetchRequest {
             allow_remote_all: fetch.allow_remote_all,
+            is_root: fetch.is_root,
             cache_only: true,
             ..PrefetchRequest::new(location, name, &fetch.source, integrity)
         };

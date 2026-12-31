@@ -1,30 +1,69 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use super::*;
 
 #[test]
-fn release_age_cutoff_ignores_min_release_age_on_npm_10() {
-    let layer = |before, min_release_age| ConfigLayer {
-        before,
-        min_release_age,
-        ..ConfigLayer::default()
+fn release_cutoffs_layer_as_npm_flattens_them() {
+    let cutoff = |sources: &[&str], npm_major| {
+        let layers: Vec<ConfigLayer> = sources
+            .iter()
+            .map(|npmrc| parse_npmrc_layer(npmrc, &BTreeMap::new()))
+            .collect();
+        resolve_release_cutoff(&layers, npm_major)
     };
-    let window = [layer(None, Some(true))];
-    assert!(!resolve_release_age_filter(&window, Some(10)));
-    assert!(resolve_release_age_filter(&window, Some(11)));
-    assert!(resolve_release_age_filter(&window, Some(12)));
-    assert!(resolve_release_age_filter(&window, None));
-    let clear = [layer(Some(true), None), layer(None, Some(false))];
-    assert!(resolve_release_age_filter(&clear, Some(10)));
-    assert!(!resolve_release_age_filter(&clear, Some(11)));
-    let same_src = parse_npmrc_layer("before=null\nmin-release-age=7\n", &BTreeMap::new());
-    assert!(!resolve_release_age_filter(&[same_src], Some(11)));
-    assert!(resolve_release_age_filter(
-        &[layer(Some(true), None), layer(None, None)],
-        Some(11)
-    ));
-    assert!(resolve_release_age_filter(
-        &[layer(Some(false), None), layer(None, Some(true))],
-        Some(11)
-    ));
+    let is_set = |sources: &[&str], npm_major| cutoff(sources, npm_major) != ReleaseCutoff::Unset;
+    let window = ["min-release-age=7"];
+    assert!(!is_set(&window, Some(10)));
+    assert!(is_set(&window, Some(11)));
+    assert!(is_set(&window, Some(12)));
+    assert!(is_set(&window, None));
+    let clear = ["before=2024-01-01", "min-release-age=0"];
+    assert!(is_set(&clear, Some(10)));
+    assert!(!is_set(&clear, Some(11)));
+    assert!(!is_set(&["before=null\nmin-release-age=7"], Some(11)));
+    assert!(is_set(&["before=2024-01-01", ""], Some(11)));
+    assert!(is_set(&["before=null", "min-release-age=7"], Some(11)));
+    assert_eq!(
+        cutoff(&["before=2024-01-01", "min-release-age=7"], Some(11)),
+        ReleaseCutoff::Unknown
+    );
+}
+
+#[test]
+fn release_cutoffs_are_read_exactly_or_not_at_all() {
+    let cutoff = |npmrc: &str| {
+        resolve_release_cutoff(&[parse_npmrc_layer(npmrc, &BTreeMap::new())], Some(12))
+    };
+    for (npmrc, ms) in [
+        ("before=2024-03-01", 1_709_251_200_000),
+        ("before=2024-03-01T00:00:00Z", 1_709_251_200_000),
+        ("before=2024-03-01T00:00:01.500Z", 1_709_251_201_500),
+    ] {
+        assert_eq!(cutoff(npmrc), ReleaseCutoff::PublishedBy(ms), "{npmrc}");
+    }
+    for npmrc in [
+        "before=2024-03-01T00:00:00",
+        "before=2024-3-1",
+        "before=1 March 2024",
+        "before=2024",
+        "before=",
+        "min-release-age=0x10",
+        "min-release-age=1e3",
+        "min-release-age=-1",
+        "min-release-age=inf",
+        "min-release-age=999999999",
+    ] {
+        assert_eq!(cutoff(npmrc), ReleaseCutoff::Unknown, "{npmrc}");
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let ReleaseCutoff::PublishedBy(ms) = cutoff("min-release-age=1.5") else {
+        panic!("expected a cutoff");
+    };
+    let age = i64::try_from(now).unwrap() - ms;
+    assert!((129_600_000..129_600_000 + 120_000).contains(&age), "{age}");
 }
 
 #[test]

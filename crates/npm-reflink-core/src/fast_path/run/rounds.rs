@@ -23,7 +23,8 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{LifecycleEvent, edge_name, read_pkg_install_scripts, script_package_for_node},
         store_access::{
-            collect_sha1s, collect_unique_integrities, open_cacache_bridge, store_check_summary,
+            collect_sha1s, collect_unique_integrities, local_tarballs, open_cacache_bridge,
+            store_check_summary,
         },
     },
     git_cache::PackWarning,
@@ -179,13 +180,11 @@ pub(super) fn ensure_store_entries(
             };
             let sha1s = collect_sha1s(&ctx.plan);
             store.note_sha1(&sha1s);
-            let aliases = sha1s
-                .iter()
-                .map(|(integrity, sha1)| {
-                    let blob = sha1_content_path(bridge.cacache_dir(), &sha1.0);
-                    (*integrity, blob)
-                })
-                .collect();
+            let mut aliases = local_tarballs(&ctx.plan, &opts.cwd);
+            aliases.extend(sha1s.iter().map(|(integrity, sha1)| {
+                let blob = sha1_content_path(bridge.cacache_dir(), &sha1.0);
+                (*integrity, blob)
+            }));
             progress::start("Checking store", pending.len());
             let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
             if !store_reported {
