@@ -147,6 +147,7 @@ fn npm_that_checks_engines(version: &str, skips_omitted: bool) -> (TempDir, NpmR
 
 fn warned_engines(plan: &Plan) -> BTreeSet<(&str, &str)> {
     plan.engine_warnings
+        .packages
         .iter()
         .map(|warning| {
             (

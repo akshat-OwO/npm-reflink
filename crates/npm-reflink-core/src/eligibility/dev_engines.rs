@@ -20,14 +20,16 @@ pub(super) fn check_dev_engines_in<S: ReasonSink>(
     platform: &Platform,
     host_libc: Option<&str>,
     engine_eval: &mut EngineEvaluator<'_>,
-) -> Result<(), IneligibleReason> {
+) -> Result<bool, IneligibleReason> {
     let Some(root_map) = wanted.as_object() else {
-        return sink.report(IneligibleReason::IncompatibleDevEngine {
+        sink.report(IneligibleReason::IncompatibleDevEngine {
             engine: String::new(),
             detail: "invalid non-object value for `devEngines`".to_owned(),
-        });
+        })?;
+        return Ok(false);
     };
 
+    let mut npm_warns = false;
     for (engine, raw_entry) in root_map {
         if !DEV_ENGINES_RECOGNIZED_ENGINES.contains(&engine.as_str()) {
             sink.report(IneligibleReason::IncompatibleDevEngine {
@@ -179,7 +181,9 @@ pub(super) fn check_dev_engines_in<S: ReasonSink>(
                 .and_then(|d| d.get("onFail"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("error");
-            if on_fail != "ignore" {
+            if on_fail == "warn" {
+                npm_warns = true;
+            } else if on_fail != "ignore" {
                 let reason_detail =
                     first_error_detail.unwrap_or_else(|| format!("invalid `devEngines.{engine}`"));
                 sink.report(IneligibleReason::IncompatibleDevEngine {
@@ -190,5 +194,5 @@ pub(super) fn check_dev_engines_in<S: ReasonSink>(
         }
     }
 
-    Ok(())
+    Ok(npm_warns)
 }

@@ -84,6 +84,7 @@ function writeWarningsBeforeScripts(h, f) {
     return;
   }
   const write = () => {
+    writeDevEnginesWarnings(h, f, color);
     writeDependencyWarnings(h, f, color);
     flushStoreRepairs((message) => {
       writeNpmWarnings(npmDir, [['npm-reflink', message]], color);
@@ -101,6 +102,7 @@ function writeWarningsBeforeScripts(h, f) {
   f.reifyWarning = null;
   f.peerWarnings = [];
   f.engineWarnings = [];
+  f.devEnginesWarnings = [];
   f.packWarnings = [];
   f.result = { ...f.result, deprecations: [] };
 }

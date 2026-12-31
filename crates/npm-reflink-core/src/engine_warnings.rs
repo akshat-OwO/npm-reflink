@@ -18,6 +18,22 @@ pub struct EngineWarning {
     pub npm: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineWarnings {
+    pub dev_engines: bool,
+    pub packages: Vec<EngineWarning>,
+}
+
+impl EngineWarnings {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.dev_engines && self.packages.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum OrderedJson {
     Null,
