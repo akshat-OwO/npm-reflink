@@ -180,6 +180,55 @@ fn rejects_file_tarball_remote_url_missing_integrity_sha1_and_accepts_custom_reg
 }
 
 #[test]
+fn an_unnamed_workspace_needs_npm_only_when_linked() {
+    let tmp = TempDir::new().unwrap();
+    write_json(
+        &tmp.path().join("package.json"),
+        &j(r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#),
+    );
+    write_json(
+        &tmp.path().join("package-lock.json"),
+        &j(
+            r#"{"name":"root","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{
+            "":{"name":"root","version":"1.0.0","workspaces":["packages/*"]},
+            "node_modules/ws":{"resolved":"packages/ws","link":true},
+            "packages/ws":{"version":"1.0.0"}}}"#,
+        ),
+    );
+    let (_npm, runtime) = modern_linked_npm_runtime("12.2.3");
+    for (manifest, command) in [
+        (r#"{"name":"","version":"1.0.0"}"#, "ci"),
+        (r#"{"name":"","version":"1.0.0"}"#, "install"),
+        (r#"{"version":"1.0.0"}"#, "ci"),
+        (r#"{"version":"1.0.0"}"#, "install"),
+    ] {
+        write_json(&tmp.path().join("packages/ws/package.json"), &j(manifest));
+        let hoisted = eval_dir_rt(
+            tmp.path(),
+            &[command],
+            linux_glibc(),
+            &empty_env(),
+            Some(&runtime),
+        );
+        assert!(hoisted.is_eligible(), "{command} {manifest}: {hoisted:?}");
+        let linked = eval_dir_rt(
+            tmp.path(),
+            &[command, "--install-strategy=linked"],
+            linux_glibc(),
+            &empty_env(),
+            Some(&runtime),
+        );
+        assert!(
+            matches!(
+                linked,
+                Eligibility::Ineligible(IneligibleReason::WorkspaceOutOfSync { .. })
+            ),
+            "{command} {manifest}: {linked:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_workspace_manifest_drift_and_untracked_workspace() {
     let tmp = TempDir::new().unwrap();
     copy_dir_recursive(&fixtures_dir().join("workspace-monorepo"), tmp.path());
@@ -187,8 +236,16 @@ fn rejects_workspace_manifest_drift_and_untracked_workspace() {
 
     let pkg_a = tmp.path().join("packages/pkg-a/package.json");
     let orig = fs::read_to_string(&pkg_a).unwrap();
-    fs::write(&pkg_a, orig.replace("^1.3.0", "^1.4.0")).unwrap();
-    assert_out_of_sync(&eval_ci(tmp.path()), "packages/pkg-a");
+    for unverified in ["^1.4.0", "latest", "github:demo/dep"] {
+        fs::write(&pkg_a, orig.replace("^1.3.0", unverified)).unwrap();
+        assert_out_of_sync(&eval_ci(tmp.path()), "packages/pkg-a");
+    }
+    fs::write(&pkg_a, orig.replace("^1.3.0", "1")).unwrap();
+    assert!(eval_ci(tmp.path()).is_eligible());
+    assert_out_of_sync(
+        &eval_with_npm(tmp.path(), "12.2.3", &["install"]),
+        "packages/pkg-a",
+    );
 
     fs::write(&pkg_a, orig).unwrap();
     write_json(

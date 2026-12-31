@@ -115,18 +115,19 @@ impl<'a> Manifest<'a> {
         serde_json::from_str(input).map_err(|source| LockfileError::Parse { path: None, source })
     }
 
-    pub fn normalized_bins(&self, fallback_pkg_name: Option<&str>) -> BTreeMap<String, String> {
-        match &self.bin {
-            None => BTreeMap::new(),
-            Some(bin) => {
-                let pkg_name = self.name.as_deref().or(fallback_pkg_name);
-                normalize_manifest_bins(bin, pkg_name)
-            }
-        }
+    pub(crate) fn declared_name(&self) -> Option<&str> {
+        self.name.as_deref().filter(|name| !name.is_empty())
     }
 
-    pub(crate) fn bin_link_targets(&self, name: &str) -> BTreeMap<String, String> {
-        let mut bins = self.normalized_bins(Some(name));
+    pub fn normalized_bins(&self) -> BTreeMap<String, String> {
+        self.bin
+            .as_ref()
+            .map(|bin| normalize_manifest_bins(bin, self.name.as_deref()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn bin_link_targets(&self) -> BTreeMap<String, String> {
+        let mut bins = self.normalized_bins();
         for target in bins.values_mut() {
             if target.ends_with('/') {
                 target.pop();
@@ -348,8 +349,7 @@ impl ProjectManifests<'static> {
                 };
                 let manifest = Manifest::parse_with_path(&raw, &ws_pkg_path)?.into_owned();
                 let pkg_name = manifest
-                    .name
-                    .as_deref()
+                    .declared_name()
                     .map(str::to_owned)
                     .or_else(|| name_from_folder(&rel_dir))
                     .unwrap_or_default();

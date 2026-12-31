@@ -1,6 +1,15 @@
 use super::*;
 use crate::hidden_lockfile::en_locale_cmp;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EdgeType {
+    Prod,
+    Dev,
+    Optional,
+    Peer,
+    PeerOptional,
+}
+
 pub(super) struct DeclaredDependencies<'a> {
     peer: &'a DependencyMap<'a>,
     peer_meta: &'a BTreeMap<Cow<'a, str>, PeerDependencyMeta>,
@@ -35,6 +44,31 @@ impl<'a> DeclaredDependencies<'a> {
             dev: is_top.then_some(&entry.dev_dependencies),
             legacy_peer_deps,
         }
+    }
+
+    pub(super) fn typed_edges(self) -> BTreeMap<&'a str, (EdgeType, &'a str)> {
+        let peers = self.peer.iter().filter(|_| !self.legacy_peer_deps);
+        let mut edges: BTreeMap<&str, (EdgeType, &str)> = peers
+            .map(|(name, spec)| {
+                let meta = self.peer_meta.get(name.as_ref());
+                let edge_type = if meta.is_some_and(|meta| meta.optional) {
+                    EdgeType::PeerOptional
+                } else {
+                    EdgeType::Peer
+                };
+                (name.as_ref(), (edge_type, spec.as_ref()))
+            })
+            .collect();
+        for (section, edge_type) in [
+            (Some(self.prod), EdgeType::Prod),
+            (Some(self.optional), EdgeType::Optional),
+            (self.dev, EdgeType::Dev),
+        ] {
+            for (name, spec) in section.into_iter().flatten() {
+                edges.insert(name.as_ref(), (edge_type, spec.as_ref()));
+            }
+        }
+        edges
     }
 
     pub(super) fn in_edge_order(self) -> impl Iterator<Item = &'a str> {
@@ -80,7 +114,7 @@ pub(super) fn workspace_names_in_npm_order<'a>(
         .iter()
         .filter(|(location, _)| workspace_paths.contains(location.as_str()))
         .map(|(location, manifest)| {
-            let name = manifest.name.as_deref();
+            let name = manifest.declared_name();
             (
                 location.as_str(),
                 name.unwrap_or_else(|| location_folder_name(location)),

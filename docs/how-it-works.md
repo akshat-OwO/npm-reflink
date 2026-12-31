@@ -305,7 +305,7 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 
 | `npm-reflink-core` module | What it does |
 | --- | --- |
-| `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync, engines, links, Git and registry entries. |
+| `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync (`followed_manifests.rs` covers an [older lockfile](install-details.md#npm-ci-with-an-older-lockfile)), engines, links, Git and registry entries. |
 | `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. `native_fetch/` downloads tarballs through the `RegistryClient` trait (`registry_client.rs`) and writes them to npm's cache and the Package Store. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `resolver/` | [In-Process Resolver](#in-process-resolver). `eligibility/project_dir/resolve_here.rs` checks config and `fast_path/run/resolve_here.rs` runs it. |

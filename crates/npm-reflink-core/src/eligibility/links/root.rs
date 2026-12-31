@@ -80,7 +80,7 @@ pub(super) fn validate_root_link(
                 .to_owned(),
         });
     }
-    let bins = root.normalized_bins(None);
+    let bins = root.normalized_bins();
     let bin_dir_step = || ctx.config.top_bin_dir_step();
     if bins.is_empty()
         && workspace_declares_bin_at(root, ctx.manifests, ctx.cwd, "", &bin_dir_step) != Some(false)

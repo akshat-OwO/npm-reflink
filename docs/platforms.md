@@ -77,7 +77,7 @@ Run `npm-reflink plan --all-reasons -- ci` to [diagnose your project](usage.md#f
 
 Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 
-- The layout is `nested` or `shallow`. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages and dependencies from outside a bundle into it.
+- The layout is `nested` or `shallow`. Linked installs need npm's modern isolated layout. They exclude legacy peer handling, root bundles, `bundleDependencies: true`, patched packages, workspaces without a name and dependencies from outside a bundle into it.
 - Any of `global`, `dry-run`, `package-lock-only`, `force`, `install-links`, `engine-strict` or `json` is true.
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
@@ -85,7 +85,7 @@ Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 
 #### Lockfiles
 
-A missing, v1 or stale lockfile can require resolution. If only the root name or version changed, `npm ci` can use the Fast-Path and leaves `package-lock.json` unchanged. The [In-Process Resolver](how-it-works.md#in-process-resolver) handles some projects. Missing or incompatible dependencies and changed or unknown [bundled sources](install-details.md#checking-the-source-of-a-bundled-dependency) can require Arborist first.
+A missing, v1 or stale lockfile can require resolution. `npm ci` can use the Fast-Path with a lockfile that npm still accepts, and leaves `package-lock.json` unchanged. The [install details](install-details.md#npm-ci-with-an-older-lockfile) list the differences it allows. The [In-Process Resolver](how-it-works.md#in-process-resolver) handles some projects. Missing or incompatible dependencies and changed or unknown [bundled sources](install-details.md#checking-the-source-of-a-bundled-dependency) can require Arborist first.
 
 - **Format changes.** npm handles v3 to v2 conversion and v2 files missing legacy `dependencies`. Commit the corrected file to avoid repeating the work in fresh checkouts. `lockfile-version=1` always sends saving installs to npm. These rewrites don't affect `npm ci` or `--no-save`.
 - **Invalid settings.** A value such as `lockfile-version=4` sends every command to npm for its warning or error, even if another setting overrides it.

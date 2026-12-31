@@ -46,6 +46,16 @@ npm checks dependencies reachable from the root, including workspaces and linked
 
 Arborist may install peers, change other packages, warn or fail with `ERESOLVE` before touching the tree. Both commands can return to the Fast-Path after resolution. `npm ci` still clears the tree and preserves the project lockfile.
 
+### `npm ci` with an older lockfile
+
+npm takes the dependencies of the root project and workspaces from each `package.json`, then checks that the lockfile has a package for each one. The Fast-Path does the same when only these parts of the lockfile are behind:
+
+- Dependencies removed from `package.json`, or moved to another dependency type.
+- A changed semver range that the locked version satisfies, including when the lockfile holds a malformed range such as `undefined1.0.0`.
+- The version of a workspace, or the name and version of the root project.
+
+`npm ci` never writes these differences back to `package-lock.json`. npm resolves again when a dependency is missing or out of range, when a new spec is a tag, an alias or a Git source, or when `bundleDependencies` changed.
+
 ### Overrides on npm 10 and 11.0–11.1
 
 These versions apply nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.

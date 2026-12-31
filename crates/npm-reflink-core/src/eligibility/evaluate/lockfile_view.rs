@@ -194,7 +194,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     })
 }
 
-pub(super) fn packages_of<'l, 'a>(
+pub(in crate::eligibility) fn packages_of<'l, 'a>(
     lockfile: &'l Lockfile<'a>,
 ) -> Result<&'l Packages<'a>, IneligibleReason> {
     lockfile

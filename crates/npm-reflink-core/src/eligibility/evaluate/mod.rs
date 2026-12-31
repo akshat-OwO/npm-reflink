@@ -113,10 +113,10 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         }
     }
 
-    let workspace_paths = sink.check(
-        check_manifests_in_sync(cmd, packages, root_lock, manifests),
-        || fallback_workspace_paths(packages, root_lock, manifests),
-    )?;
+    let (followed_lockfile, workspace_paths) =
+        sync_with_manifests(sink, cmd, &effective, lockfile, manifests, resolved_by_npm)?;
+    let lockfile = followed_lockfile.as_ref().unwrap_or(lockfile);
+    let packages = packages_of(lockfile)?;
 
     let host_libc = if platform.os == "linux" {
         platform.libc.as_deref()
@@ -164,6 +164,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             manifests,
             &workspace_paths,
             effective.legacy_peer_deps,
+            followed_lockfile.is_some(),
         )
     };
     let recalculation = FlagRecalculation::new(cmd, config, &root_differs, &workspace_paths, known);
@@ -479,7 +480,7 @@ use unpacking::*;
 pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
 
 mod lockfile_view;
-use lockfile_view::*;
+pub(super) use lockfile_view::*;
 
 mod entry;
 use entry::*;

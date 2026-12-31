@@ -92,7 +92,7 @@ pub(super) fn check_manifests_in_sync<'a>(
         let fallback_name = name_from_folder(ws_rel_path);
         check_name_and_version(
             ws_rel_path,
-            ws_manifest.name.as_deref(),
+            ws_manifest.declared_name(),
             ws_manifest.version.as_deref(),
             ws_lock.name.as_deref(),
             ws_lock.version.as_deref(),
@@ -171,8 +171,7 @@ fn workspace_map_from_manifests(
     for (rel_path, manifest) in workspaces {
         let norm = normalize_relpath(rel_path);
         let name = manifest
-            .name
-            .as_deref()
+            .declared_name()
             .map(str::to_owned)
             .or_else(|| name_from_folder(&norm))
             .ok_or_else(|| IneligibleReason::WorkspaceOutOfSync {
