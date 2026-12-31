@@ -431,6 +431,7 @@ fn the_scope_registry_decides_which_packument_is_read() {
 }
 
 const PUBLISHED: &str = "2024-03-01T00:00:00.000Z";
+const TARBALL: &str = "https://registry.npmjs.org/x/-/x-1.0.0.tgz";
 
 fn put_dated_packuments(p: &Project, rest: &serde_json::Value) {
     for (url, bytes) in [
@@ -438,7 +439,8 @@ fn put_dated_packuments(p: &Project, rest: &serde_json::Value) {
         ("https://npm.example.com/private/@scope%2fpkg", b"scoped"),
         ("https://registry.npmjs.org/pinned", b"pinned"),
     ] {
-        let dist = serde_json::json!({ "integrity": sha512_of(bytes).to_sri() });
+        let dist =
+            serde_json::json!({ "tarball": TARBALL, "integrity": sha512_of(bytes).to_sri() });
         let mut doc = rest.clone();
         doc["versions"] = serde_json::json!({ "1.0.0": { "version": "1.0.0", "dist": dist } });
         put_cacache(&p.cacache, url, doc.to_string().as_bytes());
@@ -505,8 +507,10 @@ fn a_release_cutoff_leaves_versions_npm_refuses_for_another_reason_to_npm() {
         doc["versions"]["1.0.0"] = manifest;
         doc
     };
-    let sha512 = |bytes: &[u8]| serde_json::json!({ "integrity": sha512_of(bytes).to_sri() });
-    let shasum = serde_json::json!({ "shasum": hex(&Sha1::digest(b"other")) });
+    let sha512_at = |tarball: &str, bytes: &[u8]| serde_json::json!({ "tarball": tarball, "integrity": sha512_of(bytes).to_sri() });
+    let sha512 = |bytes: &[u8]| sha512_at(TARBALL, bytes);
+    let shasum = serde_json::json!({ "tarball": TARBALL, "shasum": hex(&Sha1::digest(b"other")) });
+    let without_tarball = serde_json::json!({ "integrity": sha512_of(b"pinned").to_sri() });
     let is_eligible = |p: &Project| matches!(p.evaluate().0, Eligibility::Eligible(_));
     let dated_project = || {
         let p = project(&npmrc);
@@ -522,6 +526,12 @@ fn a_release_cutoff_leaves_versions_npm_refuses_for_another_reason_to_npm() {
         ),
         ("only a SHA-1", packument(shasum, "2.0.0"), true),
         ("restricted", packument(sha512(b"pinned"), "1.0.0"), false),
+        ("no tarball", packument(without_tarball, "2.0.0"), false),
+        (
+            "tarball without a URL",
+            packument(sha512_at("x-1.0.0.tgz", b"pinned"), "2.0.0"),
+            false,
+        ),
         (
             "other integrity",
             packument(sha512(b"other"), "2.0.0"),

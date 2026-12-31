@@ -110,7 +110,7 @@ npm-reflink uses a cached packument at any age, where npm would ask the registry
 The Fast-Path makes the same check. It reads the publish time from npm's cached packument, or fetches the packument as npm would, and records it in the integrity memo. This happens last, so an install that falls back for another reason reads no packuments. The install goes to npm when:
 
 - the version is too new, so that npm reports the error;
-- the packument restricts the version, or lists an integrity that contradicts the lockfile;
+- the packument restricts the version, lists no tarball URL for it, or lists an integrity that contradicts the lockfile;
 - npm-reflink can't read the date, or `min-release-age` isn't a plain number of days;
 - the entry is an `npm:` alias that may run scripts, on an npm version with `allowScripts`. npm looks up the name behind the alias from the packages that depend on it;
 - both settings are set. Which one npm follows depends on where each is set and on the npm version;

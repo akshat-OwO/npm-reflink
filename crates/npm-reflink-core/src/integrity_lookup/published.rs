@@ -80,6 +80,7 @@ pub(super) enum PublishTimeMiss {
     VersionMissing,
     NotListed,
     Restricted,
+    NoTarball,
 }
 
 impl fmt::Display for PublishTimeMiss {
@@ -91,6 +92,7 @@ impl fmt::Display for PublishTimeMiss {
             Self::VersionMissing => "the cached packument does not list this version",
             Self::NotListed => "the registry does not say when this version was published",
             Self::Restricted => "the registry restricts this version",
+            Self::NoTarball => "the registry lists no tarball URL for this version",
         })
     }
 }
@@ -297,19 +299,30 @@ fn published_version(bytes: &[u8], version: &str) -> ReadVersion {
         .as_deref()
         .and_then(iso_time_ms)
         .ok_or(PublishTimeMiss::NotListed)?;
-    let (integrity, shasum) = manifest
+    let dist = manifest
         .dist
-        .map_or((None, None), |dist| (dist.integrity, dist.shasum));
+        .filter(|dist| {
+            let tarball = dist.tarball.as_deref().unwrap_or_default();
+            tarball.starts_with("https://") || tarball.starts_with("http://")
+        })
+        .ok_or(PublishTimeMiss::NoTarball)?;
     Ok(PublishedVersion {
         published_ms,
-        integrity,
-        shasum,
+        integrity: dist.integrity,
+        shasum: dist.shasum,
     })
 }
 
 #[derive(serde::Deserialize)]
 struct DatedManifest {
-    dist: Option<PackumentDist>,
+    dist: Option<DatedDist>,
+}
+
+#[derive(serde::Deserialize)]
+struct DatedDist {
+    tarball: Option<String>,
+    integrity: Option<String>,
+    shasum: Option<String>,
 }
 
 #[derive(Default)]
