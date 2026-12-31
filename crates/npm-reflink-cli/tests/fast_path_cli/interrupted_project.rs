@@ -56,6 +56,7 @@ pub(super) const NEW: Generation = Generation {
 pub(super) struct Fixture {
     pub(super) tmp: TempDir,
     pub(super) integrities: BTreeMap<(&'static str, &'static str), String>,
+    links_the_folder: bool,
 }
 
 pub(super) fn discard_project(dir: &Path) {
@@ -95,7 +96,27 @@ impl Fixture {
             write_cacache_blob(&tmp.path().join("cache"), &integrity, &tgz);
             integrities.insert((package.name, package.version), integrity.to_sri());
         }
-        Self { tmp, integrities }
+        Self {
+            tmp,
+            integrities,
+            links_the_folder: false,
+        }
+    }
+
+    pub(super) fn with_linked_folder() -> Self {
+        Self {
+            links_the_folder: true,
+            ..Self::new()
+        }
+    }
+
+    pub(super) fn dot_files(&self) -> &'static [&'static str] {
+        let (in_the_root, _) = DOT_FILES.split_at(2);
+        if self.links_the_folder {
+            in_the_root
+        } else {
+            &DOT_FILES
+        }
     }
 
     pub(super) fn write_generation(&self, dir: &Path, generation: &Generation) {
@@ -125,6 +146,10 @@ impl Fixture {
             "workspaces": ["packages/*"],
             "dependencies": deps,
         });
+        if self.links_the_folder {
+            root.as_object_mut().unwrap().remove("workspaces");
+            root["dependencies"]["ws"] = json!("file:packages/ws");
+        }
         if let Some(skipped) = generation.skipped {
             root["optionalDependencies"] = json!({ skipped: "1.0.0" });
         }

@@ -85,6 +85,8 @@ async function postResolveApplyBundles({
   const rank = (node) => (orderIndex ? (orderIndex.get(postResolveLocation(node)) ?? Infinity) : 0);
   const byOrder = (a, b) => a.node.depth - b.node.depth || rank(a.node) - rank(b.node);
   const placed = postResolvePlaced(result);
+  const replaced = new Set(result.diff?.replaced);
+  const isReplaced = (node) => replaced.has(postResolveLocation(node));
   const shrinkwraps = [];
   const tasks = [];
   const seen = new Set();
@@ -178,7 +180,13 @@ async function postResolveApplyBundles({
       } else {
         const source = result.bundleSources?.[postResolveLocation(node)];
         const dir = source && realStoreEntry(fs, { storeEntry: source });
-        await postResolveLoadBundle(arb, node, dir || node.path, new Set(node.children.keys()));
+        const resolved = new Set(node.children.keys());
+        for (const [name, child] of node.children) {
+          if (isReplaced(child)) {
+            resolved.delete(name);
+          }
+        }
+        await postResolveLoadBundle(arb, node, dir || node.path, resolved);
         unloadedCount += 1;
       }
     }

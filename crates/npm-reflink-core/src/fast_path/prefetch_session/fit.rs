@@ -5,7 +5,9 @@ use crate::{
     fast_path::{
         noop::plan_has_linked_prepare,
         prefetch_session::early_staging::{Parent, StagedNode},
-        scripts::{npm_prepares_links_anyway, read_pkg_install_scripts},
+        scripts::{
+            links::linked_folders_have_scripts, npm_prepares_links_anyway, read_pkg_install_scripts,
+        },
     },
     lockfile::ProjectManifests,
     store::Integrity,
@@ -26,6 +28,7 @@ pub(crate) fn can_stage_early(
         .workspaces
         .iter()
         .all(|(rel, ws)| ws.resolve_install_scripts(&cwd.join(rel), true).is_empty())
+        && !linked_folders_have_scripts(cwd, plan, manifests)
 }
 
 pub(crate) fn staged_under(staged: &StagedNode, npm_umask: Umask) -> bool {

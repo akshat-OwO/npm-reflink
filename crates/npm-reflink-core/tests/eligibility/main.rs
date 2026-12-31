@@ -60,4 +60,6 @@ mod scale;
 #[cfg(test)]
 mod support;
 #[cfg(test)]
+mod unlinked_folders;
+#[cfg(test)]
 mod unneeded_entries;

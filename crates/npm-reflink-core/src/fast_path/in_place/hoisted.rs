@@ -334,6 +334,7 @@ pub(crate) fn publish_in_place(
                 .chain(plan.unpack_skips.registry_copies.keys())
                 .cloned()
                 .collect(),
+            replaced: BTreeSet::new(),
             uncounted: BTreeSet::new(),
             changed: delta
                 .changed

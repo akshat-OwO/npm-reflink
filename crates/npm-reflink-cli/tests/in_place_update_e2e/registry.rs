@@ -113,6 +113,12 @@ const PACKAGES: &[Pkg] = &[
         bin: None,
     },
     Pkg {
+        name: FRAGILE,
+        version: "1.0.0",
+        deps: &[],
+        bin: None,
+    },
+    Pkg {
         name: PREBUILT,
         version: "1.0.0",
         deps: &[],
@@ -221,6 +227,10 @@ const FOREIGN: &str = "foreign-os";
 
 pub(super) const SCRIPTED: &str = "scripted";
 
+pub(super) const FRAGILE: &str = "fragile";
+
+pub(super) const FAIL: &str = "fail.txt";
+
 pub(super) const PREBUILT: &str = "prebuilt";
 
 pub(super) const UNLISTED: &str = "unlisted";
@@ -309,6 +319,12 @@ pub(super) fn start_registry() -> LocalTarballRegistry {
                 manifest["scripts"] = json!({
                     "install": "node -e \"require('fs').writeFileSync('installed.txt', '')\""
                 });
+            }
+            if pkg.name == FRAGILE {
+                let fails = format!(
+                    "node -e \"process.exitCode = require('fs').existsSync(process.env.INIT_CWD + '/{FAIL}') ? 1 : 0\""
+                );
+                manifest["scripts"] = json!({ "postinstall": fails });
             }
             let mut bundled_files: Vec<(String, Vec<u8>)> = Vec::new();
             if let (BUNDLER, [(_, bundled_version)]) = (pkg.name, pkg.deps) {

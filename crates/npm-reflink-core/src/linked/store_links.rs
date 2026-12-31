@@ -55,7 +55,7 @@ impl IsolatedGraph<'_> {
             let store_nm = format!("{container}/node_modules");
             let location = format!("{store_nm}/{}", gnode.package_name);
 
-            if let Some(spec) = hoisted.prefetch.get(&orig.path).copied() {
+            if let Some(spec) = hoisted.prefetch.get(&orig.path).cloned() {
                 new_prefetch.insert(location.clone(), spec);
             }
 
@@ -124,7 +124,7 @@ impl IsolatedGraph<'_> {
             let ws_bins = manifests
                 .workspaces
                 .get(&ws_rel)
-                .map(|m| m.bin_link_targets(&ws_name))
+                .map(Manifest::bin_link_targets)
                 .unwrap_or_default();
 
             if declared_at_root {
@@ -288,7 +288,7 @@ impl EdgeBuilder<'_> {
                 .manifests
                 .workspaces
                 .get(&dep.logical_loc)
-                .map(|m| m.bin_link_targets(&dep.package_name))
+                .map(Manifest::bin_link_targets)
                 .unwrap_or_default();
             (dep.logical_loc.clone(), ws_bins, dep.version.clone())
         };

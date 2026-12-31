@@ -23,6 +23,15 @@ impl<'a> Deref for PeerDependenciesMeta<'a> {
     }
 }
 
+impl<'a> From<Entries<'a>> for PeerDependenciesMeta<'a> {
+    fn from(entries: Entries<'a>) -> Self {
+        Self {
+            entries,
+            is_written_empty: false,
+        }
+    }
+}
+
 impl PartialEq for PeerDependenciesMeta<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.entries == other.entries

@@ -5,6 +5,7 @@ mod dev_engines;
 mod edge_order;
 mod engines;
 mod evaluate;
+mod followed_manifests;
 mod funding;
 mod git;
 mod install_options;
@@ -44,13 +45,15 @@ use engines::*;
 pub use evaluate::SkippedBundler;
 use evaluate::*;
 pub(crate) use evaluate::{UnpackSkips, counted_as_bundled};
+use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;
-pub(crate) use git::github_repository;
 use git::*;
+pub(crate) use git::{git_entry_matches, github_repository, names_git_repository};
 pub(crate) use install_options::should_omit;
 use install_options::*;
 pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};
+pub(crate) use links::resolve_relpath_from;
 use links::*;
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
@@ -59,7 +62,8 @@ pub(crate) use lockfile_graph::{
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{
-    is_inside_node_modules, is_project_root, node_modules_depth, normalize_relpath, rfind_nm_sep,
+    is_inside_node_modules, is_outside_the_project, is_project_root, node_modules_depth,
+    normalize_relpath, rfind_nm_sep,
 };
 use lockfile_save::*;
 use manifest_sync::*;
@@ -68,7 +72,7 @@ use optional_set::*;
 use plan::default_loglevel;
 pub use plan::{
     DerivedIntegrity, Eligibility, IntegrityFetch, LeftOutPackage, LockfileSave, Plan, PlannedNode,
-    PlannedNodeKind, PrefetchSpec, RegistryManifest,
+    PlannedNodeKind, PrefetchSpec, RegistryManifest, TarballSource,
 };
 pub(crate) use plan::{
     EntryTexts, LockfileSaveReason, ResolvedHere, WorkspaceLinkBins, normalizes_bin_on_materialize,
@@ -89,7 +93,7 @@ pub use reason::{GROUP_PATHS_SHOWN, IneligibleReason, ReasonGroup, group_reasons
 pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
-pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url};
+pub(crate) use registry::{RegistryAccess, dist_tarball_fetch_url, folder_spec_path};
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;
 

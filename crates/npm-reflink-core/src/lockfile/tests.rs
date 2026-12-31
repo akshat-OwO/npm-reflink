@@ -49,7 +49,7 @@ fn renamed_manifest_bins_replace_pending_keys_in_declaration_order() {
     )
     .unwrap();
     assert_eq!(
-        manifest.normalized_bins(None),
+        manifest.normalized_bins(),
         BTreeMap::from([
             ("alpha".to_owned(), "second.js".to_owned()),
             ("beta".to_owned(), "bin/first.js".to_owned()),
@@ -76,7 +76,7 @@ fn manifest_bin_targets_use_npm_path_separators() {
         let raw = format!(r#"{{"name":"run","bin":{bin}}}"#);
         let manifest = Manifest::parse(&raw).unwrap();
         assert_eq!(
-            manifest.normalized_bins(None),
+            manifest.normalized_bins(),
             BTreeMap::from([("run".to_owned(), expected.to_owned())]),
             "{bin}"
         );

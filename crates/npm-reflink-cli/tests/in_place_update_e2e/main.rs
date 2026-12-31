@@ -29,7 +29,13 @@ mod foretold;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]
+mod linked_folder_scripts;
+#[cfg(test)]
+mod linked_folders;
+#[cfg(test)]
 mod links_to_the_root;
+#[cfg(test)]
+mod lockfile_drift;
 #[cfg(test)]
 mod post_resolve;
 #[cfg(test)]

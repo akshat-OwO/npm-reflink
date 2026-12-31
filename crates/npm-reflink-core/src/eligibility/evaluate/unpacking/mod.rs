@@ -21,6 +21,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) bundle_sources: BTreeMap<String, PathBuf>,
     pub(crate) registry_copies: BTreeMap<String, crate::store::Integrity>,
     pub(crate) missing_bundlers: BTreeSet<String>,
+    pub(crate) replaced_by_bundles: BTreeSet<String>,
     pub(crate) skipped_after_unpacking: BTreeMap<String, SkippedBundler>,
     pub(super) shadowed: BTreeSet<String>,
     pub(super) unsaved: Option<UnsavedChange>,

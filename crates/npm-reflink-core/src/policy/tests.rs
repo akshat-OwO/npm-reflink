@@ -145,6 +145,7 @@ fn github_rules_match_the_resolved_repository_and_commit() {
     let resolved = |base: &str| format!("{base}#{COMMIT}");
     let ssh = resolved("git+ssh://git@github.com/laverdet/isolated-vm.git");
     let unreviewed = Decision::Skip(SkipReason::Unreviewed);
+    let unsupported = Decision::Fallback("unsupported-allow-scripts-spec".to_owned());
     for (rule, resolved, expected) in [
         (
             format!("github:laverdet/isolated-vm#{COMMIT}"),
@@ -183,15 +184,41 @@ fn github_rules_match_the_resolved_repository_and_commit() {
         ),
         ("isolated-vm".to_owned(), &ssh, unreviewed.clone()),
         (
+            "github:laverdet/isolated-vm".to_owned(),
+            &resolved("git+https://github.com/laverdet/isolated-vm.git"),
+            Decision::Run,
+        ),
+        (
+            "github:laverdet/isolated-vm.git#".to_owned(),
+            &ssh,
+            Decision::Run,
+        ),
+        (
+            "github:Laverdet/isolated-vm".to_owned(),
+            &ssh,
+            unreviewed.clone(),
+        ),
+        (
             "github:laverdet/isolated-vm#v5".to_owned(),
             &ssh,
-            Decision::Fallback("unsupported-allow-scripts-spec".to_owned()),
+            unreviewed.clone(),
+        ),
+        (
+            "github:laverdet/isolated-vm#semver:^5".to_owned(),
+            &ssh,
+            unsupported.clone(),
+        ),
+        (
+            "github:laverdet/isolated-vm#v%35".to_owned(),
+            &ssh,
+            unsupported.clone(),
         ),
         (
             "github:laverdet/isolated-vm".to_owned(),
-            &ssh,
-            Decision::Fallback("unsupported-allow-scripts-spec".to_owned()),
+            &resolved("git+http://github.com/laverdet/isolated-vm.git"),
+            unsupported.clone(),
         ),
+        ("gitlab:laverdet/isolated-vm".to_owned(), &ssh, unsupported),
     ] {
         let root = manifest_with_allow_scripts(&format!("{{\"{rule}\": true}}"));
         let policy = ScriptPolicy::resolve(12, &root, &cfg, &[]);

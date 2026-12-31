@@ -4,6 +4,7 @@ Use this reference when debugging a difference between npm and the [Fast-Path In
 
 - [Updating an existing tree](#updating-an-existing-tree)
 - [When Arborist resolves again](#when-arborist-resolves-again)
+- [Links to local folders](#links-to-local-folders)
 - [Projects that depend on themselves](#projects-that-depend-on-themselves)
 - [Bundled packages](#bundled-packages)
 - [Lockfile fields](#lockfile-fields)
@@ -42,13 +43,28 @@ npm checks dependencies reachable from the root, including workspaces and linked
 | --- | --- |
 | Missing optional dependency | From 11.6.2. On older npm, also check whether the parent bundles a missing or incompatible dependency or a peer in its own `node_modules`. Read `build-ideal-tree.js` first and use the version only if unavailable. |
 | Peer | A required peer is missing, incompatible, nested inside its dependent or has a range npm-reflink can't check, such as `^019.0.0-rc.1`. Missing optional peers stay absent. |
+| Override | npm-reflink can't check a root override, such as a dist-tag or rules that give one package different versions, or the lockfile doesn't satisfy it. |
 | Tag, Git or URL | Only a bundled copy satisfies the request and it lacks `resolved`. npm must check the source again. |
 
 Arborist may install peers, change other packages, warn or fail with `ERESOLVE` before touching the tree. Both commands can return to the Fast-Path after resolution. `npm ci` still clears the tree and preserves the project lockfile.
 
-### Overrides on npm 10 and 11.0–11.1
+### `npm ci` with an older lockfile
 
-These versions apply nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
+npm takes the dependencies of the root project and workspaces from each `package.json`, then checks that the lockfile has a package for each one. The Fast-Path does the same when only these parts of the lockfile are behind:
+
+- Dependencies removed from `package.json`, or moved to another dependency type.
+- A changed semver range that the locked version satisfies, including when the lockfile holds a malformed range such as `undefined1.0.0`.
+- The version of a workspace, or the name and version of the root project.
+
+`npm ci` never writes these differences back to `package-lock.json`. npm resolves again when a dependency is missing or out of range, when a new spec is a tag, an alias or a Git source, or when `bundleDependencies` changed.
+
+### Overrides
+
+npm-reflink compares each overridden dependency with its locked package. It needs no entry for an optional peer npm leaves out. A Git value must name the locked repository, and the locked commit if it has one. A folder value, with or without `file:`, must name the linked folder, which can't have dependencies of its own. Both apply only to rules for every version of a package.
+
+When a rule conflicts with a direct dependency, npm reports `EOVERRIDE`. For other rules npm-reflink can't check, Arborist decides whether the lockfile is right.
+
+On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
 
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 
@@ -62,15 +78,57 @@ With hardlinks disabled, the binary runs again to check for sharing. If the inst
 
 Arborist saves `package-lock.json`. When the tree already matches, for example after a compatible workspace range change, the Fast-Path only refreshes the Hidden Lockfile under the project lock.
 
-On a fresh install the binary stages available packages while Resolution Prefetch finishes. It publishes only after every download succeeds. On failure npm takes over and reports the error. This overlap applies to `npm install`. Set `NPM_REFLINK_POST_RESOLVE=0` to leave the install to npm.
+On a fresh install the binary stages available packages while Resolution Prefetch finishes. It publishes only after every download succeeds. On failure npm takes over and reports the error. Set `NPM_REFLINK_POST_RESOLVE=0` to leave the install to npm.
+
+Resolution Prefetch can miss packages Arborist then picks. The binary lists them before it stages anything, and the hook starts downloading them through npm's pacote. A fresh install stages meanwhile. An existing tree stays as it is until they are stored. If the install still goes to npm, npm waits for the downloads under way instead of requesting those packages again.
 
 npm also finishes the install for:
 
 - Named packages, workspace filters, `--json`, `--long`, `--dry-run` or `--package-lock-only`.
-- Added or replaced packages with install scripts, workspace install scripts, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
+- Added or replaced packages with install scripts, install scripts in a workspace or a linked folder, a root `dependencies` script, or a root `preinstall` script on npm 12 over an existing tree.
+- Packages still to download in a fresh install of workspaces or linked folders with active install scripts. The binary can't stage those early, and npm unpacks while it downloads.
 - Existing linked trees that require npm, or hoisted trees with orphaned `extraneous` entries in the Hidden Lockfile.
 
 For workspace and `file:` commands, npm uses the `bin` value it originally loaded. A manifest edit can take another install to appear. The hook sends the old value when Arborist's new lockfile would link different commands. The binary links those commands and sets their execute bits.
+
+## Links to local folders
+
+A dependency such as `file:./packages/forms` or `./packages/forms` makes npm link the folder into `node_modules` and install the folder's own dependencies. Those that can't be shared with the root go in `packages/forms/node_modules`. The Fast-Path does the same. It publishes the folder's `node_modules` together with the root's, so a failed or interrupted install restores both.
+
+npm leaves other files in that `node_modules` alone, even on `npm ci`. npm-reflink replaces the whole folder, so npm does the install when the folder holds something npm would keep:
+
+- A package, file or command the lockfile doesn't put there, or an empty scope or `.bin` folder.
+- A folder whose permissions differ from the ones npm would give it.
+
+When a script fails, npm leaves the packages that were in the folder before and removes the ones it added. npm does the install if scripts will run and some of the folder's packages are missing.
+
+The folder's `preinstall`, `install`, `postinstall` and `prepare` scripts run as with npm. npm 12 runs them only with `dangerously-allow-all-scripts` or an `allowScripts` entry for the folder; npm does the install when there is such an entry.
+
+A folder outside the project, such as `file:..`, only gets a link. npm doesn't install its dependencies, and neither does npm-reflink. When npm would write to the folder, npm does the install.
+
+`npm-reflink plan` names the condition when a link sends the install to npm:
+
+- The folder is missing, or it has no `package.json` and its lockfile entry isn't empty.
+- The link is optional and the folder's install scripts would run. When one fails, npm removes the link and continues.
+- The folder is outside the project and has commands (`bin`) or install scripts, or the lockfile lists packages inside it.
+- The folder is outside the project and is reached through a symlink, or its lockfile entry has a `name` that npm drops because the folder has the same name.
+- The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
+- The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.
+- A dependency asks for another folder or for a version the folder doesn't have.
+- npm skips the folder's package on this platform or Node version, or the lockfile marks the folder extraneous.
+- `install-strategy=linked`, or an `allow-directory` value that refuses the link.
+
+### Folders nothing links to any more
+
+A lockfile can keep an entry for a folder after the last link to it is gone. npm marks it `extraneous` and installs nothing for it. The Fast-Path saves both lockfiles as the active npm does:
+
+| npm version | Entry |
+| --- | --- |
+| Before 11.15.0 | Kept. |
+| 11.15 and 11.16 | Dropped. |
+| 11.17.0 and later | Dropped, unless the folder lies inside another folder the lockfile lists. |
+
+npm does the install when it would keep packages inside such a folder.
 
 ## Projects that depend on themselves
 
@@ -94,6 +152,12 @@ Arborist learns the full contents of a bundle only after extraction. The Fast-Pa
 
 If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
 
+The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ.
+
+Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
+
+A lockfile can list a bundled package that the tarball lacks. When only the bundle needs it, npm doesn't install or count it and keeps its lockfile entries unchanged. The Fast-Path does the same unless the entry lists an install script or npm would correct its dependency flags.
+
 ### Packages discovered during extraction
 
 A bundled package can depend on a sibling in the bundler's `node_modules`. npm treats the sibling and its exclusive local dependencies as bundled too. If the tarball lacks one, npm leaves an empty folder, marks it `inBundle` in both lockfiles and excludes it from the count.
@@ -103,6 +167,8 @@ The Fast-Path may already have downloaded that package before seeing the bundle.
 A dependency back to the bundler can make npm download other bundled packages again. npm takes over if one declares a missing bundle. Before 11.6.2 it also takes over when resolving an installed bundle whose version a package in this situation rejects. Moving or downloading packages can change bundle membership again.
 
 A tarball can contain a package that npm installs separately. For a copy outside the bundle, the In-Process Resolver can reuse a fresh registry manifest and a matching Store Entry. Otherwise the hook asks npm for the exact registry version. It checks the Package Store and npm cache before downloading the tarball. The Fast-Path replaces the shipped files in the staging directory before publishing `node_modules`. Arborist reads the original manifests from the parent’s Store Entry for the lockfile and audit.
+
+A tarball can also contain a package that the lockfile lists separately under the bundler, often in another version. npm installs the tarball's copy. In the lockfiles it writes, the entry has `inBundle` and no `resolved` or `integrity`. The Fast-Path does this only if the listed package has no bundle, its dependencies are in the tarball or the copy needs them too, and only the bundler and its bundled packages need it. Otherwise npm can leave packages behind that nothing needs, and npm 12 can fail with `EALLOWREMOTE`, so npm handles the install.
 
 If a tarball replaces a skipped package with another version, the hook removes the skipped entry and its exclusive dependencies before Arborist saves. If npm would remove an installed package, npm handles the install.
 

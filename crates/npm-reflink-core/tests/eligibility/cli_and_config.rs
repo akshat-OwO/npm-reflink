@@ -253,6 +253,14 @@ fn config_tree_affecting_options_and_package_lock_ci_vs_install() {
     for (rc, strat) in [
         ("legacy-bundling = true", "nested"),
         ("global-style = true", "shallow"),
+        (
+            "install-strategy = shallow\nglobal-style = false",
+            "shallow",
+        ),
+        (
+            "install-strategy = shallow\nlegacy-bundling = false",
+            "shallow",
+        ),
     ] {
         assert_eq!(
             Eligibility::evaluate("ci", &[], &cfg_rc(rc), &lock, &manifests),

@@ -124,7 +124,10 @@ fn assert_folder_scripts_edit_only_their_project(h: &Harness, old: &Files, cases
         if case.repeated && npm_runs_it {
             run(&vanilla, false);
             let stderr = stderr_str(&run(&hooked, true));
-            assert!(stderr.contains("\"recorded\":true"), "{label}: {stderr}");
+            assert!(
+                stderr.contains("\"recorded\":true") || stderr.contains("own files: recorded"),
+                "{label}: {stderr}"
+            );
             assert_projects_match(&vanilla, &hooked);
         }
     }

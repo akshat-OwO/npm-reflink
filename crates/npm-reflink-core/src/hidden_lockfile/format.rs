@@ -175,6 +175,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
             }
         }
 
+        plan.recomputed.apply(ws_target, &mut entry);
         packages.insert(ws_target.clone(), Value::Object(entry));
     }
 
@@ -199,7 +200,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = root_flags(source_obj);
-    if plan.command == InstallCommand::Ci {
+    if plan.command == InstallCommand::Ci && plan.recomputed.unsaved_root.is_none() {
         for key in ["name", "version"] {
             if let Some(value) = source_obj.get(key) {
                 root.insert(key.to_owned(), value.clone());
@@ -372,12 +373,12 @@ fn format_linked_hidden_lockfile(
         }
     }
 
-    for (ws_rel, ws_meta) in &linked.workspaces {
+    for ws_rel in linked.workspaces.keys() {
         let mut entry = top_entry_or_source(plan, source_packages, ws_rel)?;
         if let Some(ws_manifest) = manifests.workspaces.get(ws_rel)
             && ws_manifest.bin.is_some()
         {
-            let ws_bins = ws_manifest.normalized_bins(Some(&ws_meta.name));
+            let ws_bins = ws_manifest.normalized_bins();
             if ws_bins.is_empty() {
                 entry.remove("bin");
             } else {

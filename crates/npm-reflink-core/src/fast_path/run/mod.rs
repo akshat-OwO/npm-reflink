@@ -14,6 +14,7 @@ use crate::{
         UNWRITABLE_PROJECT_REASON,
         git::GitSession,
         in_place::InPlace,
+        linked_folders::LinkedFolders,
         materializer::PackageMaterializer,
         native_fetch::NativeRun,
         noop::has_existing_tree_to_reconcile,
@@ -31,8 +32,10 @@ use crate::{
 };
 
 mod commit;
+pub(super) mod foreseen_scripts;
 mod plan;
 mod private_files;
+mod recovery;
 mod resolve_here;
 mod rounds;
 mod stage;
@@ -126,9 +129,27 @@ impl RunCtx<'_> {
         self.plan.command == InstallCommand::Install
     }
 
-    fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
+    pub(super) fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
         self.plan.command == InstallCommand::Install
-            && has_existing_tree_to_reconcile(&self.opts.cwd, &self.manifests, required_nm_roots)
+            && has_existing_tree_to_reconcile(
+                &self.opts.cwd,
+                &self.plan,
+                &self.manifests,
+                required_nm_roots,
+                self.materializer.umask(),
+            )
+    }
+
+    pub(super) fn linked_folders<'a>(
+        &'a self,
+        required_nm_roots: &'a BTreeSet<String>,
+    ) -> LinkedFolders<'a> {
+        LinkedFolders::with_trees(
+            &self.opts.cwd,
+            &self.plan,
+            &self.manifests,
+            required_nm_roots,
+        )
     }
 
     pub(super) fn root_nm_abs(&self) -> PathBuf {
@@ -154,7 +175,7 @@ pub fn run_fast_path_with_git_session(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pass {
     First,
-    WithBundles,
+    Again,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +307,7 @@ pub fn take_entries_a_failed_run_used() -> Option<UsedEntries> {
 fn run_passes(
     opts: &FastPathOptions,
     materializer: &dyn PackageMaterializer,
-    mut session: Option<&mut dyn GitSession>,
+    session: Option<&mut dyn GitSession>,
     mut early: Option<&mut EarlyStaging<'_>>,
     mut native: Option<&mut NativeRun<'_>>,
     opened: &mut Option<OpenedStore>,
@@ -294,6 +315,7 @@ fn run_passes(
 ) -> Result<FastPathResult, FastPathError> {
     let mut pass = Pass::First;
     let mut unread_before: BTreeSet<String> = BTreeSet::new();
+    let mut asked = rounds::Rounds::new(opts, session);
     loop {
         let mut ctx = proceed!(plan::evaluate(
             opts,
@@ -302,7 +324,7 @@ fn run_passes(
             pass,
             resolution
         )?);
-        let required_nm_roots = proceed!(plan::preflight(&mut ctx, session.is_some()));
+        let required_nm_roots = proceed!(plan::preflight(&mut ctx, asked.has_session()));
         let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
         ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
         if !ctx.reads_bundles
@@ -335,18 +357,19 @@ fn run_passes(
                 &opened.insert(OpenedStore { store, bridge }).store
             }
         };
-        let mut ensured = proceed!(rounds::ensure_store_entries(
+        let ensured = proceed!(rounds::ensure_store_entries(
             &mut ctx,
+            &mut asked,
             store,
             &required_nm_roots,
             in_place.is_none() && !only_bundlers,
-            match &mut session {
-                Some(session) => Some(&mut **session),
-                None => None,
-            },
             early.as_deref_mut(),
             native.as_deref_mut(),
         )?);
+        let Some(mut ensured) = ensured else {
+            pass = Pass::Again;
+            continue;
+        };
         if ctx.reads_bundles {
             if opts.debug {
                 debug_log(format_args!(
@@ -355,7 +378,7 @@ fn run_passes(
                 ));
             }
             unread_before = unread;
-            pass = Pass::WithBundles;
+            pass = Pass::Again;
             continue;
         }
         let pack_warnings = std::mem::take(&mut ensured.pack_warnings);

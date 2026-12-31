@@ -46,24 +46,21 @@ pub(super) fn check_omitted_link_target_sync(
     target_entry: &LockfilePackage<'_>,
     cwd: Option<&Path>,
 ) -> Result<(), IneligibleReason> {
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: target.to_owned(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, target, detail);
     if is_inside_node_modules(target) {
         return Ok(());
     }
     let Some(cwd) = cwd else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let manifest_path = cwd.join(target).join("package.json");
     let raw_manifest = match std::fs::read_to_string(&manifest_path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(reject()),
+        Err(_) => return Err(reject(UNREADABLE_FOLDER)),
     };
     let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     check_link_target_lock_sync(target, &target_manifest, target_entry)
 }
@@ -111,27 +108,24 @@ pub(super) fn check_link_target_lock_meta(
     if is_inside_node_modules(target) {
         return Ok(());
     }
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: target.to_owned(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, target, detail);
     let Some(cwd) = cwd else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let raw_manifest = match std::fs::read_to_string(cwd.join(target).join("package.json")) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err(reject()),
+        Err(_) => return Err(reject(UNREADABLE_FOLDER)),
     };
     let raw_manifest = raw_manifest
         .strip_prefix('\u{feff}')
         .unwrap_or(&raw_manifest);
     let Ok(disk) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_manifest)
     else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let Some(lock_entry) = lock_entry else {
-        return Err(reject());
+        return Err(reject("the lockfile entry of its folder can't be read"));
     };
     let disk_meta = link_target_lock_meta(&disk);
     let lock_meta = link_target_lock_meta(lock_entry);

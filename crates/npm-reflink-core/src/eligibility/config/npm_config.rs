@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     counters::{self, Counter},
+    extraneous::UnlinkedFolders,
     ideal_tree::FlagWalk,
 };
 
@@ -132,6 +133,21 @@ impl NpmConfig {
         (!trimmed.is_empty()).then_some(trimmed)
     }
 
+    pub(crate) fn override_runtime(
+        &self,
+        overrides_workspaces: bool,
+    ) -> crate::overrides::OverrideRuntime {
+        crate::overrides::OverrideRuntime {
+            conflict_mode: self.override_conflict_mode,
+            matches_raw_spec: self.override_matches_raw_spec,
+            workspace_mode: if overrides_workspaces {
+                self.workspace_override_mode()
+            } else {
+                crate::overrides::WorkspaceOverrideMode::Conservative
+            },
+        }
+    }
+
     pub(crate) fn workspace_override_mode(&self) -> crate::overrides::WorkspaceOverrideMode {
         if let Some(explicit) = self.workspace_override_mode {
             return explicit;
@@ -219,6 +235,17 @@ impl NpmConfig {
             .as_deref()
             .and_then(parse_npm_semver_str)
             .map(|version| version >= (11, 11, 1))
+    }
+
+    pub(crate) fn unlinked_folders(&self) -> Option<UnlinkedFolders> {
+        match self.runtime_probe() {
+            Some(runtime) => runtime.unlinked_folders(),
+            None => self
+                .npm_version
+                .as_deref()
+                .and_then(parse_npm_semver_str)
+                .map(UnlinkedFolders::of_npm),
+        }
     }
 
     pub(crate) fn optional_set_rule(&self) -> OptionalSetRule {

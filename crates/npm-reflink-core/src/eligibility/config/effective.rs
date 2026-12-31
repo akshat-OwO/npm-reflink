@@ -73,7 +73,6 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
     }
 
     let mut install_strategy = InstallStrategy::Hoisted;
-    let mut warns_of_global_style = false;
     for (source, layer) in &layers {
         if let Some(val) = &layer.install_strategy {
             install_strategy = sink.check(
@@ -92,12 +91,14 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
             && sink.check(unwrap_config_value("global-style", *source, val), || false)?
         {
             install_strategy = InstallStrategy::Shallow;
-            warns_of_global_style = true;
         }
     }
+    let npm_warns_of_deprecated_layout = layers
+        .iter()
+        .any(|(_, layer)| layer.global_style.is_some() || layer.legacy_bundling.is_some());
     match install_strategy {
         InstallStrategy::Hoisted => {}
-        InstallStrategy::Shallow if !warns_of_global_style => {}
+        InstallStrategy::Shallow if !npm_warns_of_deprecated_layout => {}
         InstallStrategy::Linked => {
             if !config.supports_modern_linked_layout() {
                 sink.report(IneligibleReason::UnsupportedInstallStrategy {

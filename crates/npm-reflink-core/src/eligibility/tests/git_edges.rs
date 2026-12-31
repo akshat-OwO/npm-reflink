@@ -15,9 +15,8 @@ fn git_edges_match_the_repository_as_npm_does() {
         let npm = case["npm"].as_bool().unwrap();
         let fast_path = case["fastPath"].as_bool().unwrap();
         assert!(!fast_path || npm, "fixture: {case}");
-        let commit = resolved.rsplit_once('#').unwrap().1;
         assert_eq!(
-            check_git_edge(spec, resolved, commit).is_ok(),
+            check_git_edge(spec, resolved).is_ok(),
             fast_path,
             "{spec} -> {resolved}: {:?} vs {:?}",
             git_repository(spec),

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde_json::{Map, Value};
 
@@ -10,7 +10,7 @@ pub(crate) fn workspace_declares_bin(
     text: &str,
     step: &dyn Fn() -> Option<BinDirStep>,
 ) -> Option<bool> {
-    if !manifest.normalized_bins(None).is_empty() {
+    if !manifest.normalized_bins().is_empty() {
         return Some(true);
     }
     if !text.contains("directories") && !text.contains("\\u") {
@@ -50,6 +50,21 @@ pub(crate) enum BinDirStep {
     Glob,
 }
 
+pub(crate) fn bins_every_npm_finds(
+    folder: &Path,
+    dir_bin: &str,
+) -> Option<BTreeMap<String, String>> {
+    let walked = walk_bin_dir(folder, &secure_path(dir_bin, false)?)?;
+    let unixified = dir_bin.replace(['\\', ':'], "/");
+    let globbed = glob_bin_dir(folder, &secure_path(&unixified, true)?)?;
+    (walked == globbed).then(|| {
+        walked
+            .into_iter()
+            .filter_map(|(name, target)| Some((name, target.as_str()?.to_owned())))
+            .collect()
+    })
+}
+
 pub(super) fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
     for segment in raw.split('/') {
@@ -71,6 +86,14 @@ pub(super) fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
     Some(out)
 }
 
+fn insert_command(bins: &mut Map<String, Value>, name: String, target: String) -> Option<()> {
+    let kept_by_a_plain_js_object = name != "__proto__";
+    if kept_by_a_plain_js_object && bins.insert(name, Value::String(target)).is_some() {
+        return None;
+    }
+    Some(())
+}
+
 pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
     let mut bins = Map::new();
     let mut pending = vec![bin_path.to_owned()];
@@ -90,8 +113,8 @@ pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, 
             };
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file() && bins.insert(name, Value::String(path)).is_some() {
-                return None;
+            } else if kind.is_file() {
+                insert_command(&mut bins, name, path)?;
             }
         }
     }
@@ -125,9 +148,7 @@ pub(super) fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, 
             } else {
                 format!("{bin_path}/{path}")
             };
-            if bins.insert(name, Value::String(target)).is_some() {
-                return None;
-            }
+            insert_command(&mut bins, name, target)?;
         }
     }
     Some(bins)

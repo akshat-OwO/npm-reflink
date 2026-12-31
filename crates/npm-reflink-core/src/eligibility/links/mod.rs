@@ -1,4 +1,25 @@
+use std::ops::Bound;
+
 use super::*;
+
+const LINK_OUTSIDE_NODE_MODULES: &str = "the link is outside `node_modules`";
+const LINKED_STRATEGY: &str = "`install-strategy=linked` installs it differently";
+const UNREADABLE_FOLDER: &str = "its folder or `package.json` can't be read";
+const NO_MANIFEST: &str = "its folder has no `package.json`";
+const MISSING_FOLDER: &str = "its folder is missing";
+const LEADS_OUTSIDE: &str = "its folder leads outside the project";
+const OPTIONAL_WITH_SCRIPTS: &str = "it is optional and its folder has install scripts";
+const NO_FOLDER_SPEC: &str = "no dependency names its folder";
+const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
+const BIN_OUT_OF_SYNC: &str = "`bin` in its `package.json` differs from the lockfile";
+
+pub(super) fn rejected_link(loc: &str, target: &str, detail: &str) -> IneligibleReason {
+    IneligibleReason::NonWorkspaceLink {
+        path: loc.to_owned(),
+        target: target.to_owned(),
+        detail: detail.to_owned(),
+    }
+}
 
 pub(super) struct ValidNonWsLink {
     pub(super) bins: BTreeMap<String, String>,
@@ -16,7 +37,7 @@ pub(super) fn resolved_link_target<'a>(
     packages.get(target.as_str())
 }
 
-fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
+pub(crate) fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
     if spec_rel.starts_with('/') || spec_rel.contains('\\') {
         return None;
     }
@@ -42,6 +63,18 @@ fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
+fn has_nested_packages(packages: &Packages<'_>, folder: &str) -> bool {
+    let nested = format!("{folder}/node_modules/");
+    packages
+        .range::<str, _>((Bound::Included(nested.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|(loc, _)| loc.starts_with(&nested))
+}
+
+fn is_at_its_path(cwd: &Path, folder: &str, reached: &Path) -> bool {
+    fs::canonicalize(cwd).is_ok_and(|root| root.join(folder) == reached)
+}
+
 fn check_directory_allowed(
     loc_str: &str,
     target: &str,
@@ -62,7 +95,9 @@ fn check_directory_allowed(
                 });
                 let non_root_dir_edge = edges.zip(specs).is_some_and(|(e_list, s_list)| {
                     e_list.iter().zip(s_list).any(|((from, _), spec)| {
-                        is_file_spec(spec) && !from.is_empty() && !workspace_paths.contains(*from)
+                        folder_spec_path(spec).is_some()
+                            && !from.is_empty()
+                            && !workspace_paths.contains(*from)
                     })
                 });
                 has_root_edge && !non_root_dir_edge
@@ -86,7 +121,7 @@ fn validate_non_workspace_link<'e>(
     loc_str: &str,
     target: &str,
     target_entry: &LockfilePackage<'_>,
-    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    packages: &Packages<'_>,
     workspace_paths: &BTreeSet<String>,
     inert: &BTreeSet<&str>,
     effective: &EffectiveConfig,
@@ -100,48 +135,53 @@ fn validate_non_workspace_link<'e>(
     engine_eval: &mut EngineEvaluator<'e>,
     cwd: Option<&Path>,
 ) -> Result<ValidNonWsLink, IneligibleReason> {
-    let reject = || IneligibleReason::NonWorkspaceLink {
-        path: loc_str.to_owned(),
-        target: target.to_owned(),
-    };
+    let reject = |detail: &str| rejected_link(loc_str, target, detail);
 
-    if !is_inside_node_modules(loc_str)
-        || effective.install_strategy == InstallStrategy::Linked
-        || target.is_empty()
-        || target.split('/').any(|seg| seg == "..")
-        || target_entry.link
-        || target_entry.extraneous
-        || inert.contains(target)
-    {
-        return Err(reject());
+    if !is_inside_node_modules(loc_str) {
+        return Err(reject(LINK_OUTSIDE_NODE_MODULES));
     }
-
-    let nm_prefix = format!("{target}/node_modules/");
-    let has_own_nm = packages
-        .range::<str, _>((
-            std::ops::Bound::Included(nm_prefix.as_str()),
-            std::ops::Bound::Unbounded,
-        ))
-        .next()
-        .is_some_and(|(k, _)| k.starts_with(&nm_prefix));
-    if has_own_nm {
-        return Err(reject());
+    if effective.install_strategy == InstallStrategy::Linked {
+        return Err(reject(LINKED_STRATEGY));
+    }
+    if target_entry.link {
+        return Err(reject("its folder is itself a link"));
+    }
+    if target_entry.extraneous {
+        return Err(reject("its folder is marked extraneous"));
+    }
+    if inert.contains(target) {
+        return Err(reject("npm skips the package in its folder"));
     }
 
     check_directory_allowed(loc_str, target, effective, graph, workspace_paths)?;
 
     let Some(cwd) = cwd else {
-        return Err(reject());
-    };
-    let Some((manifest_path, raw_manifest)) = read_local_manifest(cwd, target) else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
     let folder = cwd.join(target);
-    let Ok(canon_target) = fs::canonicalize(&folder) else {
-        return Err(reject());
+    let is_outside = is_outside_the_project(target);
+    let found = if is_outside {
+        outside::read_manifest(cwd, target, target_entry)
+    } else {
+        read_local_manifest(cwd, target)
     };
+    let has_manifest = !matches!(found, Err(NO_MANIFEST));
+    let (manifest_path, raw_manifest) = match found {
+        Err(NO_MANIFEST) => (folder.join("package.json"), "{}".to_owned()),
+        found => found.map_err(reject)?,
+    };
+    let Ok(canon_target) = fs::canonicalize(&folder) else {
+        return Err(reject(UNREADABLE_FOLDER));
+    };
+    if has_nested_packages(packages, target)
+        && (is_inside_node_modules(target) || !is_at_its_path(cwd, target, &canon_target))
+    {
+        return Err(reject(
+            "its folder has its own packages inside `node_modules` or behind a symlink",
+        ));
+    }
     let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
-        return Err(reject());
+        return Err(reject(UNREADABLE_FOLDER));
     };
 
     if !target_entry.optional {
@@ -195,54 +235,49 @@ fn validate_non_workspace_link<'e>(
             true
         };
         if !platform_ok || !engine_ok {
-            return Err(reject());
+            return Err(reject("npm skips the package in its folder"));
         }
     }
 
     let (Some(edges), Some(specs)) = (graph.edges_in.get(target), graph.incoming_specs.get(target))
     else {
-        return Err(reject());
+        return Err(reject(NO_FOLDER_SPEC));
     };
-    let mut has_dir_edge = false;
+    let mut has_dir_edge = graph.folders_from_overrides.contains(target);
     for (&(from, _), &spec) in edges.iter().zip(specs.iter()) {
-        if let Some(dir_rel) = parse_dir_spec_path(spec) {
-            if resolve_relpath_from(from, dir_rel).as_deref() != Some(target) {
-                return Err(reject());
-            }
-            let req_path = if from.is_empty() {
-                cwd.join(dir_rel)
+        if let Some(dir_rel) = folder_spec_path(spec) {
+            let named = if is_outside {
+                Some(normalize_relpath(&format!("{from}/{dir_rel}")))
             } else {
-                cwd.join(from).join(dir_rel)
+                resolve_relpath_from(from, dir_rel)
             };
-            let Ok(canon_req) = std::fs::canonicalize(&req_path) else {
-                return Err(reject());
-            };
-            if canon_req != canon_target {
-                return Err(reject());
+            let leads_to_the_folder = named.as_deref() == Some(target)
+                && fs::canonicalize(cwd.join(from).join(dir_rel))
+                    .is_ok_and(|reached| reached == canon_target);
+            if !leads_to_the_folder {
+                return Err(reject("a dependency asks for another folder"));
             }
             has_dir_edge = true;
-        } else if is_non_registry_spec(spec) {
-            return Err(reject());
-        } else if spec.trim() != "*" {
-            let Some(ver_raw) = target_manifest.version.as_deref() else {
-                return Err(reject());
-            };
-            let Some(ver) = npm_semver::Version::parse(ver_raw) else {
-                return Err(reject());
-            };
-            let Some(range) = npm_semver::Range::parse(spec) else {
-                return Err(reject());
-            };
-            if !range.test(&ver) {
-                return Err(reject());
-            }
+        } else if !version_satisfies(target_manifest.version.as_deref(), spec) {
+            return Err(reject(UNACCEPTED_VERSION));
         }
     }
     if !has_dir_edge {
-        return Err(reject());
+        return Err(reject(NO_FOLDER_SPEC));
     }
 
-    check_link_target_lock_sync(target, &target_manifest, target_entry)?;
+    if is_outside {
+        outside::check_npm_leaves_it_alone(&target_manifest, &raw_manifest, target_entry, &folder)
+            .map_err(reject)?;
+    } else {
+        check_link_target_lock_sync(target, &target_manifest, target_entry).map_err(|err| {
+            if has_manifest {
+                err
+            } else {
+                reject(NO_MANIFEST)
+            }
+        })?;
+    }
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
         return Err(IneligibleReason::BundledDependency {
             path: target.to_owned(),
@@ -250,15 +285,13 @@ fn validate_non_workspace_link<'e>(
         });
     }
 
-    if !effective.ignore_scripts {
-        let has_manifest_script = crate::lockfile::INSTALL_LIFECYCLE_SCRIPT_EVENTS
-            .iter()
-            .any(|ev| target_manifest.scripts.contains_key(*ev));
-        let has_gyp = folder.join("binding.gyp").is_file()
-            && target_manifest.gypfile != Some(serde_json::Value::Bool(false));
-        if target_entry.has_install_script || has_manifest_script || has_gyp {
-            return Err(reject());
-        }
+    if target_entry.optional
+        && !effective.ignore_scripts
+        && !target_manifest
+            .resolve_install_scripts(&folder, true)
+            .is_empty()
+    {
+        return Err(reject(OPTIONAL_WITH_SCRIPTS));
     }
 
     let pkg_name = target_manifest
@@ -274,7 +307,7 @@ fn validate_non_workspace_link<'e>(
         .as_ref()
         .map(|b| crate::lockfile::normalize_bin_field(b, Some(&pkg_name)));
     if manifest_bins.as_ref().unwrap_or(&BTreeMap::new()) != &lock_bins {
-        return Err(reject());
+        return Err(reject(BIN_OUT_OF_SYNC));
     }
 
     Ok(ValidNonWsLink {
@@ -333,7 +366,8 @@ pub(super) fn check_links<'a>(
         let Some(target_raw) = entry.resolved.as_deref() else {
             continue;
         };
-        if validate_link_target(target_raw, loc_str).is_err() {
+        if !is_outside_the_project(target_raw) && validate_link_target(target_raw, loc_str).is_err()
+        {
             continue;
         }
         let target = normalize_relpath(target_raw);
@@ -403,30 +437,38 @@ pub(super) fn check_links<'a>(
     }
 }
 
+mod outside;
 mod root;
 pub(super) use root::omitted_root_links;
-use root::validate_root_link;
+use root::{validate_root_link, version_satisfies};
 
 mod target_sync;
 pub(super) use target_sync::*;
 
-pub(super) fn read_local_manifest(cwd: &Path, folder: &str) -> Option<(PathBuf, String)> {
-    let canon_root = fs::canonicalize(cwd).ok()?;
-    let is_inside = |path: &Path| fs::canonicalize(path).is_ok_and(|p| p.starts_with(&canon_root));
+pub(super) fn read_local_manifest(
+    cwd: &Path,
+    folder: &str,
+) -> Result<(PathBuf, String), &'static str> {
+    let canon_root = fs::canonicalize(cwd).map_err(|_| UNREADABLE_FOLDER)?;
+    let check_inside = |path: &Path, missing| match fs::canonicalize(path) {
+        Ok(reached) if reached.starts_with(&canon_root) => Ok(()),
+        Ok(_) => Err(LEADS_OUTSIDE),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(missing),
+        Err(_) => Err(UNREADABLE_FOLDER),
+    };
     let mut path = cwd.to_path_buf();
     for segment in folder.split('/') {
         path.push(segment);
-        if !is_inside(&path) {
-            return None;
-        }
+        check_inside(&path, MISSING_FOLDER)?;
     }
     if !path.is_dir() {
-        return None;
+        return Err(MISSING_FOLDER);
     }
     path.push("package.json");
-    if !is_inside(&path) || !path.is_file() {
-        return None;
+    check_inside(&path, NO_MANIFEST)?;
+    if !path.is_file() {
+        return Err(UNREADABLE_FOLDER);
     }
-    let raw = fs::read_to_string(&path).ok()?;
-    Some((path, raw))
+    let raw = fs::read_to_string(&path).map_err(|_| UNREADABLE_FOLDER)?;
+    Ok((path, raw))
 }

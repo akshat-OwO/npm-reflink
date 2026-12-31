@@ -58,7 +58,7 @@ impl OverrideTree {
                     },
                 ) => range,
                 Some(DepSpec::Star | DepSpec::Alias { range: None, .. }) => Range::any(),
-                None => {
+                None | Some(DepSpec::Git(_) | DepSpec::Directory(_)) => {
                     return Err(unsupported(format!(
                         "cannot match override `{}` against the dependency spec `{name}@{raw_spec}`, \
                          which is outside the supported semver subset",
@@ -113,7 +113,9 @@ impl OverrideTree {
                 && match &set.spec {
                     None | Some((_, DepSpec::Star)) => Range::any().test(&version),
                     Some((_, DepSpec::Range(range))) => range.test(&version),
-                    Some((_, DepSpec::Alias { .. })) => false,
+                    Some((_, DepSpec::Alias { .. } | DepSpec::Git(_) | DepSpec::Directory(_))) => {
+                        false
+                    }
                 };
             if key || value {
                 return Some(Some(rule));

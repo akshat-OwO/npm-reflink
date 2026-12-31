@@ -53,7 +53,7 @@ fn parse_allow_scripts_spec(raw: &str) -> Result<AllowMatcher, String> {
     }
 
     if spec.starts_with("github:") {
-        return parse_github_spec(spec).ok_or_else(|| "unsupported-allow-scripts-spec".to_owned());
+        return parse_github_spec(raw).ok_or_else(|| "unsupported-allow-scripts-spec".to_owned());
     }
 
     let lower = spec.to_ascii_lowercase();
@@ -105,13 +105,14 @@ fn parse_allow_scripts_spec(raw: &str) -> Result<AllowMatcher, String> {
 }
 
 fn parse_github_spec(spec: &str) -> Option<AllowMatcher> {
-    let (_, commit_prefix) = spec.split_once('#')?;
-    let is_commit = !commit_prefix.is_empty()
-        && commit_prefix
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let commit_prefix = spec
+        .split_once('#')
+        .map_or("", |(_, committish)| committish);
+    let is_plain = commit_prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b));
     let repository = github_repository(spec).ok()??;
-    is_commit.then(|| AllowMatcher::GitHub {
+    is_plain.then(|| AllowMatcher::GitHub {
         repository,
         commit_prefix: commit_prefix.to_owned(),
     })

@@ -199,20 +199,21 @@ impl NativeRun<'_> {
         let mut jobs = Vec::with_capacity(requests.len());
         for request in requests {
             let from_registry = !request.cache_only
+                && request.spec.is_none()
                 && ctx
                     .plan
                     .prefetch
                     .get(&request.location)
                     .is_some_and(|spec| !spec.is_remote_tarball);
-            let integrity = request
+            let (integrity, resolved, sri) = request
                 .integrity
                 .as_deref()
+                .zip(request.resolved.as_deref())
                 .filter(|_| from_registry)
-                .and_then(|raw| Integrity::parse(raw).ok())
+                .and_then(|(sri, resolved)| Some((Integrity::parse(sri).ok()?, resolved, sri)))
                 .ok_or_else(|| format!("{} is not a registry package", request.location))?;
-            let sri = request.integrity.as_deref().unwrap_or_default();
             let tarball = access
-                .tarball_request(&request.name, &request.resolved, sri)
+                .tarball_request(&request.name, resolved, sri)
                 .map_err(|why| format!("{}: {why}", request.location))?;
             jobs.push(Job {
                 integrity,

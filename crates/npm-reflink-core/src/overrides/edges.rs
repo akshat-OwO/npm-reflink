@@ -79,6 +79,9 @@ pub(super) fn check_overridden_edges<'a>(
         let Some((target, entry)) = resolve_dep_location(packages, from, name)
             .and_then(|target| packages.get(target).map(|entry| (target, entry)))
         else {
+            if npm_may_leave_out(packages, workspace_paths, legacy_peer_deps, from, name) {
+                continue;
+            }
             return Err(unsupported(format!(
                 "an override applies to `{from}`'s dependency `{name}`, which the lockfile does \
                  not lock"
@@ -95,6 +98,22 @@ pub(super) fn check_overridden_edges<'a>(
                 return Err(not_satisfied(from, name, target, entry, raw_spec));
             }
             continue;
+        }
+        if let Some(value) = check_sources(
+            tree,
+            packages,
+            workspace_paths,
+            legacy_peer_deps,
+            &applied,
+            (from, name, raw_spec),
+            (target, entry),
+        )? {
+            verified.sources.push(SourceEdge {
+                from: from.to_owned(),
+                name: name.to_owned(),
+                raw_spec: (*raw_spec).to_owned(),
+                value,
+            });
         }
         if unverified.contains(&(from, name)) {
             let dep_spec = parse_dep_spec(raw_spec).ok_or_else(|| {
@@ -184,6 +203,58 @@ pub(super) fn check_overridden_edges<'a>(
             .insert((from.to_owned(), name.to_owned()));
     }
     Ok(verified)
+}
+
+fn check_sources(
+    tree: &OverrideTree,
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    applied: &[SetId],
+    (from, name, raw_spec): (&str, &str, &str),
+    (target, entry): (&str, &LockfilePackage<'_>),
+) -> Result<Option<String>, IneligibleReason> {
+    let mut source = None;
+    for &id in applied {
+        let Some((value, dep_spec @ (DepSpec::Git(_) | DepSpec::Directory(_)))) =
+            tree.applied_spec(Some(id), name)
+        else {
+            continue;
+        };
+        if from.is_empty() && value == raw_spec {
+            continue;
+        }
+        let links_dependencies = matches!(dep_spec, DepSpec::Directory(_))
+            && has_deps(packages, target, workspace_paths, legacy_peer_deps);
+        if parse_dep_spec(raw_spec).is_none()
+            || links_dependencies
+            || !dep_valid(target, entry, dep_spec)?
+        {
+            return Err(unsupported(format!(
+                "override `{}` value `{value}` can't be matched to locked `{target}`, which \
+                 `{from}` needs as `{name}@{raw_spec}`",
+                tree.describe(id)
+            )));
+        }
+        source = Some(value.to_owned());
+    }
+    Ok(source)
+}
+
+fn npm_may_leave_out(
+    packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
+    from: &str,
+    name: &str,
+) -> bool {
+    packages.get(from).is_some_and(|entry| {
+        let top = crate::eligibility::is_top_node(from, workspace_paths);
+        !crate::ideal_tree::bundles(entry, name)
+            && edge_specs(entry, top, legacy_peer_deps)
+                .get(name)
+                .is_some_and(|&(_, optional)| optional)
+    })
 }
 
 fn is_peer_edge(

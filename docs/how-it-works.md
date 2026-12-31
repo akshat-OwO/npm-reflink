@@ -84,12 +84,22 @@ Set `NPM_REFLINK_PREFETCH=0` to let npm handle missing packages.
 
 ### Lockfile entries without a SHA-512
 
-Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` integrity. The Fast-Path looks up the SHA-512 for those entries on this machine. It never requests a packument to find one.
+Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` integrity. The Fast-Path looks up the SHA-512 for those entries on this machine first. When it isn't there, the Fast-Path Prefetch makes the requests npm itself makes to install the entry, and no others.
 
 - It reads the integrity memo, `<store>/v2/integrity`, and npm's cached packument or tarball for the entry.
 - When npm installs such an entry on its normal path, the Extract Hook records its SHA-512 in the memo. The next install can then take the Fast-Path.
-- If no local source has the SHA-512 and the entry has `resolved`, the Fast-Path Prefetch downloads that tarball, the same request `npm ci` makes for it. pacote writes the tarball to npm's cache. The Fast-Path then checks it against the lockfile's `sha1-` integrity, if there is one, reads the SHA-512 from there, and records it in the memo. This happens on `npm ci`, and on `npm install` when `node_modules` is empty, in projects without Git dependencies.
-- In every other case, the install falls back to npm. That covers entries without `resolved`, `NPM_REFLINK_PREFETCH=0`, and `npm install` over an existing tree.
+- If no local source has the SHA-512, pacote fetches the package with the arguments npm gives it, and writes what it downloads to npm's cache.
+  - **With `resolved`,** pacote requests that tarball. An `http://registry.npmjs.org` URL is requested over `https`, as npm does.
+  - **Without `resolved`,** pacote requests the packument and then the tarball it lists for the locked version. npm makes the same two requests, and packages that share a packument request it once. The hook keeps the locked versions of each packument in memory until npm exits, so a fallback doesn't request it again.
+- The Fast-Path then plans again from npm's cache. It checks the tarball against the lockfile's `sha1-` integrity, if there is one, and records the SHA-512 in the memo.
+
+This happens on `npm ci`, and on `npm install` when `node_modules` is empty, including projects with Git dependencies. It also happens after npm resolves the tree. The install falls back to npm:
+
+- with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
+- in a project with Git dependencies, after npm resolves the tree or with `install-strategy=linked`;
+- with `before` or `min-release-age`, for entries without `resolved`;
+- when `resolved` names another registry than the configured one, and npm would rewrite its host;
+- when the request fails, the packument doesn't list the version, the contents don't match the lockfile's `sha1-` integrity, or the registry's `no-store` keeps the response out of npm's cache.
 
 npm-reflink uses a cached packument at any age, where npm would ask the registry again once it is stale. The result differs only on a private registry that lets you publish a version again with new contents.
 
@@ -154,6 +164,7 @@ When npm has to resolve the dependency graph, Arborist fetches packuments a few 
 - A single `lstat` per entry avoids worker calls for stored packages. Checks stop after 64 consecutive misses and never start for an empty store.
 - With a lockfile, it starts downloading the locked tarballs right away.
 - A wrong guess costs one request. Arborist still resolves on its own and writes the same `package-lock.json`.
+- The [Fast-Path Install that follows](install-details.md#installing-arborists-result) downloads what the walk missed.
 
 Resolution Prefetch is off with `--offline`, `NPM_REFLINK_RESOLVE_PREFETCH=0`, or `NPM_REFLINK_PREFETCH=0`.
 
@@ -294,8 +305,8 @@ Each module is named after the [GLOSSARY.md](../GLOSSARY.md) concept it implemen
 
 | `npm-reflink-core` module | What it does |
 | --- | --- |
-| `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync, engines, links, Git and registry entries. |
-| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. `native_fetch/` downloads tarballs through the `RegistryClient` trait (`registry_client.rs`) and writes them to npm's cache and the Package Store. |
+| `eligibility/` | Decides whether an install can take the Fast-Path Install, gives the reasons when it can't, and builds the plan. It reads npm config and CLI flags, checks lockfile and manifest sync (`followed_manifests.rs` covers an [older lockfile](install-details.md#npm-ci-with-an-older-lockfile)), engines, links, Git and registry entries. |
+| `fast_path/` | Runs the Fast-Path Install: Store Entries for each planned node, staging, scripts, updates in place, publication and rollback. `linked_folders.rs` finds the `node_modules` of [linked folders](install-details.md#links-to-local-folders), and `run/recovery.rs` clears what an interrupted install left in them. `prefetch_session/` stages packages while the Fast-Path Prefetch downloads. `native_fetch/` downloads tarballs through the `RegistryClient` trait (`registry_client.rs`) and writes them to npm's cache and the Package Store. |
 | `lockfile/`, `hidden_lockfile/`, `extraneous/`, `reconcile/` | Reads and writes `package-lock.json` and the Hidden Lockfile, handles `extraneous` entries, and compares an existing tree with the plan. |
 | `resolver/` | [In-Process Resolver](#in-process-resolver). `eligibility/project_dir/resolve_here.rs` checks config and `fast_path/run/resolve_here.rs` runs it. |
 | `resolver/fresh.rs`, `pick.rs`, `read_ahead.rs` | Check cached metadata, select versions and read ahead. |

@@ -10,13 +10,18 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
-        bundled::{BundlePlan, synthesize_omitted_bundles_into_plan},
+        BUNDLED_MISMATCH_REASON, INCOMPLETE_FOLDER_REASON, NO_ROLLBACK_IDENTITY_REASON,
+        POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
+        bundled::{
+            BundlePlan, synthesize_omitted_bundles_into_plan, unshipped::leave_out_unshipped,
+        },
         git::{GitKeyed, resolve_found_git_nodes},
         in_place::InPlace,
         is_unwritable_project_error,
         manifest_bins::registry_manifest_bins,
-        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
+        materialize::{
+            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
+        },
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -109,7 +114,11 @@ pub(super) fn resolve_scripts(
             request.bundle_specs = specs;
             return Ok(ControlFlow::Break(request));
         }
-        BundlePlan::Ready => {}
+        BundlePlan::Ready { replaces_locked } if replaces_locked && in_place.is_some() => {
+            let reason = format!("{BUNDLED_MISMATCH_REASON}: a bundle replaces installed packages");
+            return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
+        }
+        BundlePlan::Ready { .. } => {}
     }
     for integrity in ctx.plan.unpack_skips.registry_copies.values() {
         if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(*integrity) {
@@ -124,23 +133,34 @@ pub(super) fn resolve_scripts(
             slot.insert(entry);
         }
     }
-    let resolved_scripts = match resolve_plan_scripts(
-        &opts.cwd,
-        &ctx.plan,
-        &ctx.lockfile_raw,
-        git_locations,
-        &ctx.manifests,
-        entries,
-        store,
-        &ctx.policy,
-        ctx.npm_major,
-        &|| ctx.config.records_libc(),
-        opts.fallback_on_root_scripts,
-    )? {
-        ScriptPlanOutcome::Ready(resolved) => resolved,
-        ScriptPlanOutcome::Fallback(reason) => {
-            return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
-        }
+    let resolved_scripts = loop {
+        let outcome = resolve_plan_scripts(
+            &opts.cwd,
+            &ctx.plan,
+            &ctx.lockfile_raw,
+            git_locations,
+            &ctx.manifests,
+            entries,
+            store,
+            &ctx.policy,
+            ctx.npm_major,
+            &|| ctx.config.records_libc(),
+            opts.fallback_on_root_scripts,
+        )?;
+        let reason = match outcome {
+            ScriptPlanOutcome::Ready(resolved) => break resolved,
+            ScriptPlanOutcome::BundleMismatch(reason) => {
+                let format = &ctx.manifests.root_format;
+                if in_place.is_none()
+                    && leave_out_unshipped(&mut ctx.plan, &ctx.lockfile_raw, entries, format)?
+                {
+                    continue;
+                }
+                reason
+            }
+            ScriptPlanOutcome::Fallback(reason) => reason,
+        };
+        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason)));
     };
     if !resolved_scripts.gyp.is_empty() {
         let gyp = &resolved_scripts.gyp;
@@ -155,6 +175,15 @@ pub(super) fn resolve_scripts(
     if !ROLLBACK_IDENTITY_SUPPORTED && script_plan_needs_rollback(&resolved_scripts.script_plan) {
         return Ok(ControlFlow::Break(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
+        ));
+    }
+    if resolved_scripts.runs_scripts()
+        && ctx
+            .linked_folders(&collect_top_nm_roots(&ctx.plan))
+            .lack_planned_entries()
+    {
+        return Ok(ControlFlow::Break(
+            ctx.emit_fallback(INCOMPLETE_FOLDER_REASON),
         ));
     }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {

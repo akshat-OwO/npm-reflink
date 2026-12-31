@@ -1,6 +1,7 @@
-function runPostResolve(x, r, input, pending = new Map(), git = null) {
-  const { postResolve, spawn, bin, path, fs, resolvePrefetched } = x;
-  const following = pending.size > 0;
+function runPostResolve(x, r, input, downloads = null, git = null) {
+  const { postResolve, spawn, bin, path, fs } = x;
+  const following = Boolean(downloads && downloads.follows());
+  const asksForMissing = following || Boolean(downloads && downloads.allowed && !git);
   return new Promise((resolve) => {
     const debug = isDebugEnabled();
     const counters = isCountersEnabled();
@@ -39,7 +40,8 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
       0,
       '--staging-tag',
       stagingTag,
-      ...(following ? ['--prefetch-session', '--prefetch'] : []),
+      ...(following ? ['--prefetch-session'] : []),
+      ...(asksForMissing ? ['--prefetch'] : []),
       ...(git ? ['--git-session'] : []),
     );
     const announced = new Set();
@@ -65,7 +67,9 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
         killer = setTimeout(() => child.kill('SIGTERM'), 1000);
       }
     };
-    let opened = false;
+    let opening = following;
+    let awaitsRound = following;
+    const asked = new Set();
     let sessionWhy = null;
     const send = (event) => {
       if (!child.stdin.writableEnded && !child.stdin.destroyed) {
@@ -73,51 +77,49 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
       }
     };
     const followSession = async (line) => {
-      let opening = null;
+      let round = null;
       try {
-        opening = JSON.parse(line);
+        round = JSON.parse(line);
       } catch {
       }
-      noteStoreRepairs(opening);
-      if (!opening || opening.status !== 'prefetch') {
+      noteStoreRepairs(round);
+      if (!round || round.status !== 'prefetch') {
+        awaitsRound = false;
         answerText += `${line}\n`;
         return;
       }
-      const requests = Array.isArray(opening.prefetch) ? opening.prefetch : [];
-      const waits = [];
-      for (const req of requests) {
-        const sha512 = req && !req.cacheOnly ? pickSha512(req.integrity) : null;
-        const inflight = sha512 && pending.get(sha512);
-        if (!inflight) {
-          sessionWhy = `no node_modules and ${req && req.location} is not downloading`;
-          break;
-        }
-        waits.push(
-          inflight.then(() => {
-            if (resolvePrefetched.has(sha512)) {
-              send({ stored: req.integrity });
-            }
-          }),
-        );
-      }
-      if (!sessionWhy && !opening.earlyStaging) {
-        sessionWhy = 'no node_modules and still downloading, without early staging';
-      }
+      const requests = Array.isArray(round.prefetch) ? round.prefetch : [];
+      sessionWhy =
+        postResolveRoundDecline(round, { asked, opening, fresh: true }) ||
+        downloads.start(requests);
+      opening = false;
       if (sessionWhy) {
         end();
         return;
       }
-      if (opening.readsBundles) {
-        waits.push(...pending.values());
-      }
+      const mayNeedMore = Boolean(round.readsBundles) || requests.some((req) => req.cacheOnly);
+      awaitsRound = mayNeedMore;
       const waitStart = Date.now();
       debugLog(
-        `post-resolve fast-path: staging while ${waits.length} of ${pending.size}` +
+        `post-resolve fast-path: staging while ${requests.length} of ${downloads.count()}` +
           ' downloads finish',
       );
-      await Promise.all(waits);
+      gate.pause();
+      sessionWhy = await downloads.stored(requests, (req) => {
+        if (!req.cacheOnly) {
+          send({ stored: req.integrity });
+        }
+      });
+      if (sessionWhy) {
+        end();
+        return;
+      }
+      if (mayNeedMore) {
+        await downloads.all();
+      }
+      gate.resume();
       debugLog(`post-resolve fast-path: downloads finished in ${Date.now() - waitStart}ms`);
-      send({ fetched: true });
+      send(mayNeedMore ? { fetched: true, cacheOnly: true } : { fetched: true });
     };
     const followGitSession = async (line) => {
       let question = null;
@@ -187,8 +189,7 @@ function runPostResolve(x, r, input, pending = new Map(), git = null) {
               `post-resolve fast-path: ignored a staging notice ${JSON.stringify(trimmed)}`,
             );
           }
-        } else if (following && !opened) {
-          opened = true;
+        } else if (awaitsRound) {
           followSession(trimmed);
         } else if (git) {
           followGitSession(trimmed);

@@ -233,9 +233,8 @@ impl Policy {
                     repository,
                     commit_prefix,
                 } => git.is_some_and(|resolved| {
-                    resolved
-                        .split_once('#')
-                        .is_some_and(|(_, commit)| commit.starts_with(commit_prefix.as_str()))
+                    let commit = resolved.split_once('#').map_or("", |(_, commit)| commit);
+                    commit.starts_with(commit_prefix.as_str())
                         && github_repository(resolved)
                             .is_ok_and(|named| named.as_ref() == Some(repository))
                 }),

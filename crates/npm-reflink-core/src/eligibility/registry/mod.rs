@@ -1,15 +1,13 @@
 use super::*;
 
-pub(super) fn parse_dir_spec_path(spec: &str) -> Option<&str> {
-    let inner = spec.trim();
-    inner
-        .get(..5)
+pub(crate) fn folder_spec_path(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    if spec.starts_with('.') {
+        return Some(spec);
+    }
+    spec.get(..5)
         .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
-        .map(|_| &inner[5..])
-}
-
-pub(super) fn is_file_spec(spec: &str) -> bool {
-    parse_dir_spec_path(spec).is_some()
+        .map(|_| &spec[5..])
 }
 
 fn remote_tarball_urls_match(spec_url: &str, resolved: &str) -> bool {
@@ -143,7 +141,7 @@ pub(super) fn validate_registry_resolved<'e>(
         }
 
         return Ok(RegistryFetch {
-            spec_is_resolved: true,
+            spec: FetchSpec::Resolved,
             allow_remote_all: false,
             is_root,
             is_remote_tarball: true,
@@ -200,8 +198,15 @@ pub(super) fn validate_registry_resolved<'e>(
     } else {
         effective_url
     };
+    let spec = match arborist_url {
+        Some(url) if url == resolved_url => FetchSpec::Resolved,
+        Some(url) if url.host == resolved_url.host && !resolved.contains('?') => {
+            request_cache_url(&url).map_or(FetchSpec::Unknown, FetchSpec::Rewritten)
+        }
+        _ => FetchSpec::Unknown,
+    };
     Ok(RegistryFetch {
-        spec_is_resolved: arborist_url.is_some_and(|url| url == resolved_url),
+        spec,
         allow_remote_all: effective.npm_major.is_some_and(|major| major >= 11)
             && has_incoming_edges
             && matches_effective_configured,
@@ -210,9 +215,26 @@ pub(super) fn validate_registry_resolved<'e>(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+pub(super) enum FetchSpec {
+    Resolved,
+    Rewritten(String),
+    Unknown,
+}
+
+impl FetchSpec {
+    pub(super) fn rewritten(&self) -> Option<Option<String>> {
+        match self {
+            Self::Resolved => Some(None),
+            Self::Rewritten(url) => Some(Some(url.clone())),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct RegistryFetch {
-    pub(super) spec_is_resolved: bool,
+    pub(super) spec: FetchSpec,
     pub(super) allow_remote_all: bool,
     pub(super) is_root: bool,
     pub(super) is_remote_tarball: bool,

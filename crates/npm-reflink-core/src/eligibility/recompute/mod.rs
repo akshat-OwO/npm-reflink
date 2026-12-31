@@ -198,6 +198,10 @@ impl RecomputedFields {
             || self.installed_tarballs.contains_key(loc)
     }
 
+    pub(crate) fn changes_flags(&self, loc: &str) -> bool {
+        self.flags.contains_key(loc) || self.changed_by_loading.contains_key(loc)
+    }
+
     fn record_unnormalized(
         &mut self,
         packages: &Packages<'_>,

@@ -2,28 +2,29 @@ use std::{collections::BTreeSet, io, ops::ControlFlow, time::Instant};
 
 use super::{
     LoadedProject, Pass, Resolution, RunCtx,
+    foreseen_scripts::scripts_rule_out_resolving,
     private_files::{
         entries_scripts_may_change, give_own_files_before_scripts, own_files, trees_with_own_files,
     },
+    recovery::recover_interrupted,
     resolve_here::resolve_here,
     unchanged::answer_if_unchanged,
 };
 use crate::{
     eligibility::{
         Eligibility, FirstReason, IneligibleReason, InstallCommand, PlannedNodeKind,
-        evaluate_dir_skipping, written_workspaces,
+        evaluate_dir_skipping,
     },
     fast_path::{
-        HIDDEN_LOCKFILE_FORMAT_REASON, MISSING_BIN_REASON, POST_RESOLVE_LOCKFILE_SAVE_REASON,
-        POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON, SHARED_FILES_REASON,
-        UNSAFE_COMMIT_REASON, existing_tree_reason,
+        HIDDEN_LOCKFILE_FORMAT_REASON, KEPT_FOLDER_FILES_REASON, MISSING_BIN_REASON,
+        POST_RESOLVE_LOCKFILE_SAVE_REASON, POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON,
+        SHARED_FILES_REASON, UNSAFE_COMMIT_REASON, existing_tree_reason,
         in_place::{InPlace, PlannedUpdate, check_kept_commands, plan_in_place},
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
-            NoopLock, build_noop_or_fallback, has_existing_tree_to_reconcile,
-            plan_has_linked_prepare, project_has_any_scripts, publish_noop,
-            root_has_project_scripts, root_scripts_need_npm_in_place,
+            NoopLock, build_noop_or_fallback, plan_has_linked_prepare, project_has_any_scripts,
+            publish_noop, root_has_project_scripts, root_scripts_need_npm_in_place,
         },
         noop_save::npm_would_save_the_same,
         options::{FastPathOptions, PhaseTimings, debug_log, ms},
@@ -40,57 +41,6 @@ use crate::{
     progress,
     reconcile::keeps_package_without_its_bin,
 };
-
-fn recover_interrupted(
-    opts: &FastPathOptions,
-    materializer: &dyn PackageMaterializer,
-    owned: &BTreeSet<String>,
-) {
-    let nested_trees = || {
-        let workspaces = written_workspaces(
-            &opts.cwd,
-            opts.command.as_deref(),
-            &opts.npm_argv,
-            opts.platform.clone(),
-            &opts.env,
-            opts.home.as_deref(),
-            opts.runtime.as_ref(),
-            owned,
-        )?;
-        Some(
-            workspaces
-                .iter()
-                .map(|workspace| opts.cwd.join(workspace).join("node_modules"))
-                .collect(),
-        )
-    };
-    let keep_user_entries =
-        opts.command.as_deref().and_then(InstallCommand::parse) != Some(InstallCommand::Ci);
-    let recovered = materializer.recover_interrupted(
-        &opts.cwd.join("node_modules"),
-        keep_user_entries,
-        &nested_trees,
-    );
-    if !opts.debug {
-        return;
-    }
-    match recovered {
-        Ok(recovery) => {
-            if recovery.cleaned {
-                debug_log(format_args!(
-                    "[npm-reflink] recovery: removed what an interrupted install left behind"
-                ));
-            }
-            for kept in &recovery.kept {
-                debug_log(format_args!(
-                    "[npm-reflink] recovery: kept {}, whose dot entries exist in node_modules too",
-                    kept.display()
-                ));
-            }
-        }
-        Err(err) => debug_log(format_args!("[npm-reflink] recovery failed: {err}")),
-    }
-}
 
 pub(super) fn evaluate<'r>(
     opts: &'r FastPathOptions,
@@ -137,7 +87,7 @@ pub(super) fn evaluate<'r>(
     }
     timings.plan = t_plan.elapsed();
     let lookup = evaluated.integrity_lookup;
-    let resolvable = evaluated.resolvable;
+    let resolvable = evaluated.resolvable && !scripts_rule_out_resolving(opts, &evaluated);
     let rules_out_linked = evaluated.rules_out_linked;
     let installs_if_confirmed = evaluated.installs_if_confirmed;
     if opts.debug
@@ -283,9 +233,7 @@ pub(super) fn preflight(
     let required_nm_roots = collect_top_nm_roots(&ctx.plan);
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
-        && (has_session
-            || (ctx.plan.command == InstallCommand::Install
-                && has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, &required_nm_roots)))
+        && ((opts.post_resolve() && has_session) || ctx.updates_tree(&required_nm_roots))
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())
@@ -302,7 +250,8 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     }
     if !opts.post_resolve()
         && ctx.materializer.hardlinks_enabled()
-        && ((!ctx.plan.ignore_scripts && project_has_any_scripts(&opts.cwd, &ctx.manifests))
+        && ((!ctx.plan.ignore_scripts
+            && project_has_any_scripts(&opts.cwd, &ctx.plan, &ctx.manifests))
             || (npm_runs_ignored_prepare(&ctx.policy, ctx.npm_major)
                 && plan_has_linked_prepare(&opts.cwd, &ctx.plan, &ctx.manifests)))
     {
@@ -424,7 +373,7 @@ pub(super) fn noop_or_in_place(
             }
             return Ok(ControlFlow::Break(res));
         }
-        if has_existing_tree_to_reconcile(&opts.cwd, &ctx.manifests, required_nm_roots) {
+        if ctx.updates_tree(required_nm_roots) {
             let runs_link_scripts = link_to_the_root_runs_scripts(
                 &opts.cwd,
                 &ctx.plan,
@@ -485,8 +434,18 @@ pub(super) fn noop_or_in_place(
         }
     }
 
-    if !can_commit_plan_safely(&opts.cwd, &ctx.plan, &ctx.manifests, required_nm_roots) {
+    let planned = in_place.as_ref().map_or(&ctx.plan, |update| &update.full);
+    if !can_commit_plan_safely(&opts.cwd, planned, &ctx.manifests, required_nm_roots) {
         return Ok(ControlFlow::Break(ctx.emit_fallback(UNSAFE_COMMIT_REASON)));
+    }
+    if in_place.is_none()
+        && ctx
+            .linked_folders(required_nm_roots)
+            .hold_what_npm_keeps(materializer.umask())
+    {
+        return Ok(ControlFlow::Break(
+            ctx.emit_fallback(KEPT_FOLDER_FILES_REASON),
+        ));
     }
     Ok(ControlFlow::Continue(in_place))
 }

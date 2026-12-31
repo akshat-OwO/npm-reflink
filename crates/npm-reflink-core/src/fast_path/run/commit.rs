@@ -17,6 +17,7 @@ use crate::{
         LIFECYCLE_API_UNAVAILABLE_REASON, existing_tree_reason,
         git::build_candidates,
         in_place::{InPlace, hoisted::publish_in_place},
+        linked_folders::{is_tree_of_linked_folder, nested_trees},
         materialize::collect_top_nm_roots,
         materializer::DeferredTrash,
         options::debug_log,
@@ -150,10 +151,10 @@ pub(super) fn commit_publication(
         )? {
             return Ok(ControlFlow::Break(res));
         }
-        published_trees = manifests
-            .workspaces
-            .keys()
-            .map(|ws_rel| format!("{ws_rel}/node_modules"))
+        let nested_trees = nested_trees(manifests, required_nm_roots);
+        published_trees = nested_trees
+            .iter()
+            .cloned()
             .chain(std::iter::once("node_modules".to_owned()))
             .map(|path| {
                 let previous = fs::symlink_metadata(opts.cwd.join(&path));
@@ -170,42 +171,42 @@ pub(super) fn commit_publication(
         staging_guard.ensure_roots_unchanged()?;
         begin_publication(&opts.cwd)?;
 
-        for ws_rel in manifests.workspaces.keys() {
-            let ws_nm_rel = format!("{ws_rel}/node_modules");
-            let ws_nm_abs = opts.cwd.join(&ws_nm_rel);
-            if let Some(staged_ws) = staging_guard.take(&ws_nm_rel) {
-                match materializer.stage_swap(&staged_ws, &ws_nm_abs, preserve_dots, None) {
+        for nm_rel in &nested_trees {
+            let nm_abs = opts.cwd.join(nm_rel);
+            if let Some(staged) = staging_guard.take(nm_rel) {
+                match materializer.stage_swap(&staged, &nm_abs, preserve_dots, None) {
                     Ok(handle) => publish_tx.push(handle),
                     Err(source) => {
-                        staging_guard.track(ws_nm_rel, staged_ws);
+                        staging_guard.track(nm_rel.clone(), staged);
                         return Err(FastPathError::Io {
                             operation: "stage_swap",
-                            path: ws_nm_abs,
+                            path: nm_abs,
                             source,
                         });
                     }
                 }
             } else {
-                let ws_nm_prefix = format!("{ws_nm_rel}/");
-                if plan.nodes.iter().any(|n| n.path.starts_with(&ws_nm_prefix)) {
+                let nm_prefix = format!("{nm_rel}/");
+                if plan.nodes.iter().any(|n| n.path.starts_with(&nm_prefix)) {
                     return Err(FastPathError::Io {
                         operation: "stage_swap",
-                        path: ws_nm_abs,
+                        path: nm_abs,
                         source: io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!(
-                                "refusing to delete live workspace tree `{ws_nm_rel}` that has planned nodes without a staging directory"
+                                "refusing to delete live nested tree `{nm_rel}` that has planned nodes without a staging directory"
                             ),
                         ),
                     });
                 }
-                if let Some(handle) = materializer
-                    .stage_remove(&ws_nm_abs, preserve_dots)
-                    .map_err(|source| FastPathError::Io {
-                        operation: "stage_remove",
-                        path: ws_nm_abs.clone(),
-                        source,
-                    })?
+                if let Some(handle) =
+                    materializer
+                        .stage_remove(&nm_abs, preserve_dots)
+                        .map_err(|source| FastPathError::Io {
+                            operation: "stage_remove",
+                            path: nm_abs.clone(),
+                            source,
+                        })?
                 {
                     publish_tx.push(handle);
                 }
@@ -248,9 +249,8 @@ pub(super) fn commit_publication(
             })
         };
         let _ = materializer.sweep_stale_siblings(&root_nm_abs);
-        for ws_rel in manifests.workspaces.keys() {
-            let ws_nm_abs = opts.cwd.join(ws_rel).join("node_modules");
-            let _ = materializer.sweep_stale_siblings(&ws_nm_abs);
+        for nm_rel in &nested_trees {
+            let _ = materializer.sweep_stale_siblings(&opts.cwd.join(nm_rel));
         }
         if staged_hidden_path.is_some() {
             let _ = touch_file_now(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
@@ -336,6 +336,7 @@ pub(super) fn finish(
             .cloned()
             .collect(),
         uncounted: plan.unpack_skips.missing_bundlers.clone(),
+        replaced: plan.unpack_skips.replaced_by_bundles.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
         ..ResultDiff::default()
     });
@@ -354,6 +355,9 @@ pub(super) fn finish(
     }
     result.diff = diff;
     result.published_trees = published.published_trees;
+    result
+        .published_trees
+        .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     result.build_candidates = build_candidates;

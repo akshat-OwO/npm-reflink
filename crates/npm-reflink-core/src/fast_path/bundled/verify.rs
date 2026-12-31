@@ -6,6 +6,7 @@ use std::{
 
 use crate::{
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
+    extraneous::{bins_every_npm_finds, js_truthy},
     fast_path::{
         BUNDLED_MISMATCH_REASON,
         bundled::{DiskBundledPkg, extract_shrinkwrap_pkg_meta},
@@ -325,31 +326,26 @@ fn inspect_bundled_pkg_dir(
             "bundled package `{child_loc}` package.json lacks `version`"
         ));
     };
-    let bin_is_falsy = match obj.get("bin") {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::Bool(b)) => !b,
-        Some(serde_json::Value::String(s)) => s.is_empty(),
-        Some(serde_json::Value::Number(n)) => n.as_f64() == Some(0.0),
-        Some(_) => false,
-    };
-    if bin_is_falsy
-        && obj
-            .get("directories")
-            .and_then(|d| d.get("bin"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    {
-        return Err(format!(
-            "bundled package `{child_loc}` uses `directories.bin`"
-        ));
-    }
+    let bin_dir = obj
+        .get("directories")
+        .and_then(|d| d.get("bin"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|dir| !dir.is_empty() && !obj.get("bin").is_some_and(js_truthy));
     let manifest = Manifest::parse(&raw)
         .map_err(|err| format!("bundled package `{child_loc}` manifest parse failed: {err}"))?;
-    let bins = manifest
-        .bin
-        .as_ref()
-        .map(|b| crate::lockfile::normalize_bin_field(b, Some(name)))
-        .unwrap_or_default();
+    let bins = match bin_dir {
+        Some(dir) => bins_every_npm_finds(pkg_dir, dir).ok_or_else(|| {
+            format!(
+                "bundled package `{child_loc}` has commands in `directories.bin` that npm \
+                 versions load differently"
+            )
+        })?,
+        None => manifest
+            .bin
+            .as_ref()
+            .map(|b| crate::lockfile::normalize_bin_field(b, Some(name)))
+            .unwrap_or_default(),
+    };
     let has_install_script = obj
         .get("hasInstallScript")
         .and_then(serde_json::Value::as_bool)

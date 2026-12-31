@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) const SHRINKWRAP: &str = "npm-shrinkwrap.json";
 pub(super) const INDEX_JS: &str = "index.js";
+pub(super) const TOOL_JS: &str = "tools/tool.js";
+const TOOL_NPM_IGNORES: &str = "tools/__proto__";
 
 pub(super) struct Published {
     pub(super) name: &'static str,
@@ -35,6 +37,14 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
                 format!("node_modules/{}/package.json", inner.name),
                 manifest_bytes(inner),
             ));
+            if let Some(tool) = inner.fields.get(TOOL_JS) {
+                for path in [TOOL_JS, TOOL_NPM_IGNORES] {
+                    files.push((
+                        format!("node_modules/{}/{path}", inner.name),
+                        tool.as_str().unwrap().as_bytes().to_vec(),
+                    ));
+                }
+            }
         }
         if let Some(shrinkwrap) = package.fields.get(SHRINKWRAP) {
             let shrinkwrap = serde_json::to_vec_pretty(shrinkwrap).unwrap();
@@ -78,7 +88,7 @@ fn manifest(package: &Published) -> Value {
     let fields = package.fields.as_object().unwrap();
     for (key, value) in fields
         .iter()
-        .filter(|(key, _)| ![SHRINKWRAP, INDEX_JS].contains(&key.as_str()))
+        .filter(|(key, _)| ![SHRINKWRAP, INDEX_JS, TOOL_JS].contains(&key.as_str()))
     {
         manifest[key] = value.clone();
     }

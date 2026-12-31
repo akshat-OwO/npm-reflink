@@ -13,8 +13,10 @@ use std::{
 
 use common::*;
 use fixture::*;
+use npm_reflink_core::{integrity_lookup::Sha1Digest, store::Integrity};
 use recovery::*;
 use serde_json::json;
+use sha1::{Digest as _, Sha1};
 use support::*;
 
 #[cfg(test)]

@@ -54,6 +54,13 @@ pub(crate) fn is_project_root(loc: &str) -> bool {
     loc.is_empty()
 }
 
+pub(crate) fn is_outside_the_project(loc: &str) -> bool {
+    let mut inner = loc.split('/').skip_while(|seg| *seg == "..");
+    (loc == ".." || loc.starts_with("../"))
+        && !loc.contains(['\\', '\0'])
+        && inner.all(|seg| !matches!(seg, "" | "." | ".." | "node_modules"))
+}
+
 fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -64,6 +71,7 @@ pub(crate) fn normalize_relpath(raw: &str) -> String {
     for seg in raw.split(['/', '\\']) {
         match seg {
             "" | "." => {}
+            ".." if stack.last().is_none_or(|last| *last == "..") => stack.push(".."),
             ".." => {
                 stack.pop();
             }

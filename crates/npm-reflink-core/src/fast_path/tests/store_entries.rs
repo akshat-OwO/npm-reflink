@@ -254,6 +254,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
     registry_manifests.insert(
         "node_modules/demo".to_owned(),
         RegistryManifest {
+            package_name: "demo".to_owned(),
             packument_url: Ok(url.to_owned()),
             version: version.to_owned(),
         },

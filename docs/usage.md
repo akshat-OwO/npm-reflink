@@ -169,6 +169,7 @@ Not eligible for the Fast-Path Install (18 reasons):
 - `--cwd <dir>` checks another project.
 - Without `--all-reasons`, `plan` prints only the first reason, as JSON.
 - `plan` doesn't check the Package Store, npm's cache, or an existing `node_modules`. An install can still fall back for those, with `cache-miss` or `existing-tree: <what npm has to change>`.
+- `plan` makes no requests. It lists `missing integrity` for entries whose SHA-512 isn't on this machine, even where an install would [fetch it](how-it-works.md#lockfile-entries-without-a-sha-512).
 - `plan` is hidden from `npm-reflink --help`.
 
 `NPM_REFLINK_DEBUG=1` on a real install prints the fallback reason. When the project has more than one reason, it also prints the exact `plan` command for that install.

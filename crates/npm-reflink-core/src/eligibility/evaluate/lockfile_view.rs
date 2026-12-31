@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    extraneous::{Unflagged, is_at_or_below},
+    extraneous::{
+        Unflagged, UnlinkedFolders, is_at_or_below, is_unlinked_folder, without_packages,
+    },
     ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
 
@@ -25,7 +27,20 @@ pub(super) fn prune_lockfile<'a>(
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
     if let Some(first) = first_extraneous(packages) {
+        let folder = packages
+            .iter()
+            .find(|(loc, entry)| is_unlinked_folder(loc, entry))
+            .map(|(loc, _)| loc.as_ref());
+        let folders = config.unlinked_folders();
+        let unknown = folders.is_none();
+        let folders = folders.unwrap_or(UnlinkedFolders::Kept);
         let decided = match recalculation.happens() {
+            _ if folder.is_some() && unknown => Err((
+                folder.unwrap_or(first).to_owned(),
+                "npm's version is unknown: it keeps entries of folders nothing links to before \
+                 npm 11.15.0 and drops them since"
+                    .to_owned(),
+            )),
             None => Err((
                 first.to_owned(),
                 "npm's version is unknown: `npm ci` installs extraneous entries before npm \
@@ -35,7 +50,14 @@ pub(super) fn prune_lockfile<'a>(
             Some(false) => {
                 let is_final = recalculation.is_final_tree();
                 check_kept_extraneous(sink, packages, effective.install_strategy, is_final)?;
-                crate::extraneous::orphaned(packages).map(|orphans| (BTreeSet::new(), orphans))
+                crate::extraneous::orphaned(packages).map(|mut orphans| {
+                    let (kept, dropped): (BTreeSet<&str>, BTreeSet<&str>) =
+                        without_packages(packages, workspace_paths)
+                            .into_iter()
+                            .partition(|loc| folders.keeps(packages, loc));
+                    orphans.extend(kept);
+                    (dropped, orphans)
+                })
             }
             Some(true) => crate::extraneous::pruned_locations(
                 packages,
@@ -50,6 +72,7 @@ pub(super) fn prune_lockfile<'a>(
                 } else {
                     Unflagged::LeftToNpm
                 },
+                folders,
             ),
         };
         match decided {
@@ -103,6 +126,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     let crate::overrides::VerifiedOverrides {
         overridden,
         resolved_again,
+        ..
     } = overrides.unwrap_or_default();
     let mut recomputed_flags: BTreeMap<String, DepFlags> = BTreeMap::new();
     let mut calculated = None;
@@ -194,7 +218,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     })
 }
 
-pub(super) fn packages_of<'l, 'a>(
+pub(in crate::eligibility) fn packages_of<'l, 'a>(
     lockfile: &'l Lockfile<'a>,
 ) -> Result<&'l Packages<'a>, IneligibleReason> {
     lockfile
@@ -257,4 +281,79 @@ pub(super) fn undepended_packages(
         })
         .map(|(loc, _)| loc.to_string())
         .collect()
+}
+
+fn is_outside_target(packages: &Packages<'_>, loc: &str) -> bool {
+    let nested = format!("{loc}/node_modules/");
+    is_outside_the_project(loc)
+        && packages.get(loc).is_some_and(|entry| !entry.link)
+        && !packages.keys().any(|other| other.starts_with(&nested))
+}
+
+pub(super) fn check_locations<'a>(
+    sink: &mut impl ReasonSink,
+    packages: &'a Packages<'_>,
+) -> Result<BTreeSet<&'a str>, IneligibleReason> {
+    let mut outside = BTreeSet::new();
+    for (loc, entry) in packages {
+        if !entry.link {
+            continue;
+        }
+        let Some(target) = entry.resolved.as_deref() else {
+            sink.report(IneligibleReason::MissingLinkTarget {
+                path: loc.to_string(),
+                target: String::new(),
+            })?;
+            continue;
+        };
+        if is_outside_target(packages, target) {
+            outside.insert(target);
+        } else if let Err(reason) = validate_link_target(target, loc) {
+            sink.report(reason)?;
+        }
+    }
+    for (loc, entry) in packages {
+        let loc = loc.as_ref();
+        if !loc.is_empty()
+            && !outside.contains(loc)
+            && !(is_outside_the_project(loc) && is_unlinked_folder(loc, entry))
+            && let Err(reason) = validate_contained_relpath(loc, loc)
+        {
+            sink.report(reason)?;
+        }
+    }
+    Ok(outside)
+}
+
+pub(super) fn without_dependencies_of<'a>(
+    lockfile: &Lockfile<'a>,
+    packages: &Packages<'a>,
+    folders: &BTreeSet<&str>,
+) -> Lockfile<'a> {
+    let mut lockfile = without_entries(lockfile, packages, &BTreeSet::new());
+    for (loc, entry) in lockfile.packages.iter_mut().flatten() {
+        if folders.contains(loc.as_ref()) {
+            entry.dependencies = Default::default();
+            entry.dev_dependencies = Default::default();
+            entry.optional_dependencies = Default::default();
+            entry.peer_dependencies = Default::default();
+            entry.peer_dependencies_meta = Default::default();
+        }
+    }
+    lockfile
+}
+
+pub(super) fn check_unlinked_folders(
+    sink: &mut impl ReasonSink,
+    packages: &Packages<'_>,
+) -> Result<(), IneligibleReason> {
+    for (loc, entry) in packages {
+        if is_outside_the_project(loc)
+            && is_unlinked_folder(loc, entry)
+            && let Err(reason) = validate_contained_relpath(loc, loc)
+        {
+            sink.report(reason)?;
+        }
+    }
+    Ok(())
 }
