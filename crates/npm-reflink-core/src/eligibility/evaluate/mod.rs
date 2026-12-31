@@ -474,6 +474,9 @@ use stage::*;
 
 mod tarball;
 
+mod local_tarball;
+pub(crate) use local_tarball::local_tarball_path;
+
 mod bins;
 use bins::*;
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::overrides::{parse_loose_range, registry_spec_valid};
 
 pub(super) fn is_git_resolved(resolved: &str) -> bool {
     resolved.starts_with("git+") || resolved.starts_with("git://")
@@ -6,6 +7,7 @@ pub(super) fn is_git_resolved(resolved: &str) -> bool {
 
 fn validate_git_entry(
     loc: &str,
+    entry: &LockfilePackage<'_>,
     resolved: &str,
     root_dependency: bool,
     effective: &EffectiveConfig,
@@ -55,11 +57,23 @@ fn validate_git_entry(
             path: Some(loc.to_owned()),
         });
     }
+    let mut unnamed_source = None;
+    let mut names_source = false;
     for &spec in incoming_specs.into_iter().flatten() {
-        check_git_edge(spec, resolved)
+        if registry_spec_valid(loc, entry, spec) == Some(true) {
+            unnamed_source = Some(spec);
+            continue;
+        }
+        check_git_edge(spec, resolved, entry.version.as_deref())
             .map_err(|why| reject(format!("incoming dependency spec `{spec}` {why}")))?;
+        names_source = true;
     }
-    Ok(())
+    match unnamed_source {
+        Some(spec) if !names_source => Err(reject(format!(
+            "incoming dependency spec `{spec}` is not a Git spec"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn names_git_repository(spec: &str) -> bool {
@@ -68,19 +82,27 @@ pub(crate) fn names_git_repository(spec: &str) -> bool {
 }
 
 pub(crate) fn git_entry_matches(spec: &str, resolved: &str) -> bool {
-    is_git_resolved(resolved) && resolved.contains('#') && check_git_edge(spec, resolved).is_ok()
+    is_git_resolved(resolved)
+        && resolved.contains('#')
+        && check_git_edge(spec, resolved, None).is_ok()
 }
 
-pub(super) fn check_git_edge(spec: &str, resolved: &str) -> Result<(), &'static str> {
+pub(super) fn check_git_edge(
+    spec: &str,
+    resolved: &str,
+    version: Option<&str>,
+) -> Result<(), &'static str> {
     let committish = git_spec_committish(spec).ok_or("is not a Git spec")?;
     if committish.contains(|c: char| c == '%' || c.is_ascii_control()) {
         return Err("has an encoded Git fragment");
     }
     let mut named_ref = None;
+    let mut range = None;
     let mut names_folder = false;
     for part in committish.split("::") {
         match part.split_once(':') {
-            Some(("semver", _)) => return Err("is a Git semver range"),
+            Some(("semver", _)) if range.is_some() => return Err("names more than one range"),
+            Some(("semver", wanted)) => range = Some(wanted),
             Some(("path", _)) if names_folder => return Err("names more than one folder"),
             Some(("path", _)) => names_folder = true,
             Some(_) => return Err("has a Git fragment npm warns about"),
@@ -88,9 +110,15 @@ pub(super) fn check_git_edge(spec: &str, resolved: &str) -> Result<(), &'static 
             None => named_ref = Some(part),
         }
     }
+    if named_ref.is_some() && range.is_some() {
+        return Err("names a Git ref and a range");
+    }
     let named_ref = named_ref.unwrap_or_default();
     if !same_git_repository(spec, resolved) {
         return Err("may name another repository");
+    }
+    if range.is_some_and(|range| !version_in_range(version, range)) {
+        return Err("is a Git semver range the locked version may not satisfy");
     }
     let names_commit =
         matches!(named_ref.len(), 40..=64) && named_ref.bytes().all(|b| b.is_ascii_hexdigit());
@@ -100,11 +128,23 @@ pub(super) fn check_git_edge(spec: &str, resolved: &str) -> Result<(), &'static 
     Ok(())
 }
 
+fn version_in_range(version: Option<&str>, range: &str) -> bool {
+    let range = (!range.is_empty() && !range.contains(':'))
+        .then(|| npm_semver::Range::parse(range).or_else(|| parse_loose_range(range)))
+        .flatten();
+    version
+        .and_then(npm_semver::Version::parse)
+        .zip(range)
+        .is_some_and(|(version, range)| range.test(&version))
+}
+
+const GIST_HOST: &str = "gist.github.com";
+
 const GIT_HOSTS: [&str; 5] = [
     "github.com",
     "gitlab.com",
     "bitbucket.org",
-    "gist.github.com",
+    GIST_HOST,
     "git.sr.ht",
 ];
 
@@ -154,44 +194,92 @@ pub(super) fn git_repository(spec: &str) -> GitRepository<'_> {
         ("github:", "github.com"),
         ("gitlab:", "gitlab.com"),
         ("bitbucket:", "bitbucket.org"),
+        ("gist:", GIST_HOST),
     ] {
         if let Some(path) = base.strip_prefix(shortcut) {
             return hosted_repository(host, path);
         }
     }
+    if base.matches('@').count() > 1 {
+        return GitRepository::Unknown;
+    }
     let Some((scheme, rest)) = base.split_once("://") else {
-        if !base.contains([':', '@']) && !base.starts_with('.') && base.matches('/').count() == 1 {
+        if base.contains('@') {
+            return hosted_url("git+ssh", base);
+        }
+        if !base.contains(':') && !base.starts_with('.') && base.matches('/').count() == 1 {
             return hosted_repository("github.com", base);
         }
         return GitRepository::Unknown;
     };
-    if !matches!(
-        scheme,
-        "git+ssh" | "git+https" | "git+http" | "git+file" | "git+rsync" | "git+ftp" | "git"
-    ) {
-        return GitRepository::Unknown;
+    match scheme {
+        "git+ssh" | "git+https" | "git+http" | "git+file" | "git+rsync" | "git+ftp" | "git" => {
+            let (_, host, _) = authority_parts(rest);
+            if is_git_host(host) {
+                hosted_url(scheme, rest)
+            } else {
+                GitRepository::Url(base)
+            }
+        }
+        "ssh" | "https" | "http" => hosted_url(scheme, rest),
+        _ => GitRepository::Unknown,
     }
-    if base.matches('@').count() > 1 {
-        return GitRepository::Unknown;
+}
+
+pub(super) fn names_repository_page(url: &ParsedHttpUrl) -> bool {
+    let host = url.host.strip_prefix("www.").unwrap_or(&url.host);
+    let mut segments = url.path.split('/').skip(1);
+    let mut next = || segments.next().unwrap_or_default();
+    let (user, project, third) = (next(), next(), next());
+    let names_project = !user.is_empty() && !project.is_empty();
+    match host {
+        "github.com" => names_project && matches!(third, "" | "tree"),
+        "gitlab.com" => {
+            names_project && !url.path.contains("/-/") && !url.path.contains("/archive.tar.gz")
+        }
+        "bitbucket.org" => names_project && third != "get",
+        "git.sr.ht" => names_project && third != "archive",
+        GIST_HOST => !user.is_empty() && third != "raw",
+        _ => false,
     }
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+}
+
+fn is_git_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    GIT_HOSTS.contains(&lower.strip_prefix("www.").unwrap_or(&lower))
+}
+
+fn authority_parts(rest: &str) -> (&str, &str, &str) {
+    let authority = rest.split('/').next().unwrap_or_default();
     let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    (userinfo, host, port)
+}
+
+fn hosted_url(scheme: &str, rest: &str) -> GitRepository<'static> {
+    let (userinfo, host, port) = authority_parts(rest);
+    let path = &rest[rest.find('/').unwrap_or(rest.len())..];
     let lower = host.to_ascii_lowercase();
-    if !GIT_HOSTS.contains(&lower.strip_prefix("www.").unwrap_or(&lower)) {
-        return GitRepository::Url(base);
-    }
-    let host = match (host, scheme) {
-        ("github.com" | "www.github.com", "git+ssh" | "git+https" | "git") => "github.com",
-        ("gitlab.com" | "www.gitlab.com", "git+ssh" | "git+https") => "gitlab.com",
-        ("bitbucket.org" | "www.bitbucket.org", "git+ssh" | "git+https") => "bitbucket.org",
+    let host = if matches!(scheme, "https" | "http") {
+        lower.as_str()
+    } else {
+        host
+    };
+    let host = match (host.strip_prefix("www.").unwrap_or(host), scheme) {
+        ("github.com", "git+ssh" | "git+https" | "git" | "ssh" | "https" | "http") => "github.com",
+        ("gitlab.com", "git+ssh" | "git+https" | "ssh" | "https") => "gitlab.com",
+        ("bitbucket.org", "git+ssh" | "git+https" | "ssh" | "https") => "bitbucket.org",
+        (GIST_HOST, "git+ssh" | "git+https" | "git" | "ssh" | "https") => GIST_HOST,
         _ => return GitRepository::Unknown,
     };
     match port {
         "" => path
             .strip_prefix('/')
-            .map_or(GitRepository::Unknown, |path| hosted_repository(host, path)),
-        owner if scheme == "git+ssh" && !userinfo.is_empty() => {
+            .map_or(GitRepository::Unknown, |path| {
+                let kept = path.strip_suffix('/').filter(|_| host != "gitlab.com");
+                hosted_repository(host, kept.unwrap_or(path))
+            }),
+        owner if matches!(scheme, "git+ssh" | "ssh") && !userinfo.is_empty() => {
             if owner.bytes().all(|b| b.is_ascii_digit()) {
                 return GitRepository::Unknown;
             }
@@ -210,6 +298,7 @@ fn hosted_repository(host: &'static str, path: &str) -> GitRepository<'static> {
     };
     let shape_ok = match host {
         "gitlab.com" => segments.len() >= 2 && !path.contains("archive.tar.gz"),
+        GIST_HOST => segments.len() <= 2,
         _ => segments.len() == 2,
     };
     let Some((last, owner)) = segments.split_last() else {
@@ -221,32 +310,37 @@ fn hosted_repository(host: &'static str, path: &str) -> GitRepository<'static> {
     }
     GitRepository::Hosted {
         host,
-        user: owner.join("/"),
+        user: if host == GIST_HOST {
+            String::new()
+        } else {
+            owner.join("/")
+        },
         project: project.to_owned(),
     }
 }
 
 fn git_spec_committish(spec: &str) -> Option<&str> {
     let spec = spec.trim();
-    let lower = spec.to_ascii_lowercase();
-    let is_git = lower.starts_with("git+")
-        || lower.starts_with("git://")
-        || lower.starts_with("github:")
-        || lower.starts_with("gitlab:")
-        || lower.starts_with("bitbucket:")
+    let base = spec.split_once('#').map_or(spec, |(base, _)| base);
+    let lower = base.to_ascii_lowercase();
+    let is_git = [
+        "git+",
+        "git://",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+        "gist:",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || matches!(git_repository(spec), GitRepository::Hosted { .. })
         || (!spec.starts_with(['@', '.', '/', '\\', '~'])
             && !lower.contains(':')
-            && spec
-                .split('#')
-                .next()
-                .is_some_and(|repo| repo.contains('/')));
-    if !is_git {
-        return None;
-    }
-    Some(
+            && base.contains('/'));
+    is_git.then(|| {
         spec.split_once('#')
-            .map_or("", |(_, committish)| committish),
-    )
+            .map_or("", |(_, committish)| committish)
+    })
 }
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
@@ -276,6 +370,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         });
         let checked = validate_git_entry(
             loc_str,
+            entry,
             resolved,
             root_dependency,
             effective,

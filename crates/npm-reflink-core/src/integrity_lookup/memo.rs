@@ -44,6 +44,26 @@ impl IntegrityMemo {
         write_record(&self.dir, &key.render(), &value.to_sri())
     }
 
+    pub fn publish_time(&self, packument_url: &str, version: &str) -> Option<i64> {
+        read_record(&self.dir, &Self::publish_time_key(packument_url, version))?
+            .parse()
+            .ok()
+    }
+
+    pub fn put_publish_time(
+        &self,
+        packument_url: &str,
+        version: &str,
+        published_ms: i64,
+    ) -> io::Result<()> {
+        let key = Self::publish_time_key(packument_url, version);
+        write_record(&self.dir, &key, &published_ms.to_string())
+    }
+
+    fn publish_time_key(packument_url: &str, version: &str) -> String {
+        format!("published:{packument_url}#{version}")
+    }
+
     pub(crate) fn known_sha1s(&self) -> BTreeMap<Integrity, Sha1Digest> {
         let files_in = |dir: &Path| {
             fs::read_dir(dir)

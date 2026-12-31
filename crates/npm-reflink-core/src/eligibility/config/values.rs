@@ -169,20 +169,6 @@ pub(super) fn is_null_value(val: &IniValue, env: &BTreeMap<String, String>) -> b
     }
 }
 
-pub(in crate::eligibility) fn resolve_release_age_filter<'l>(
-    layers: impl IntoIterator<Item = &'l ConfigLayer>,
-    npm_major: Option<u32>,
-) -> bool {
-    let defines_min_release_age = npm_major.is_none_or(|major| major >= 11);
-    layers.into_iter().fold(false, |cutoff, layer| {
-        match (layer.before, layer.min_release_age) {
-            (Some(before), _) => before,
-            (None, Some(age)) if defines_min_release_age => age,
-            _ => cutoff,
-        }
-    })
-}
-
 pub(super) fn parse_non_empty_string(
     val: &IniValue,
     env: &BTreeMap<String, String>,

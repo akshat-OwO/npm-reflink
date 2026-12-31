@@ -21,7 +21,7 @@ fn is_https_remote_tarball_spec(spec: &str) -> Option<&str> {
         return None;
     }
     let parsed = ParsedHttpUrl::parse(inner)?;
-    if parsed.path.ends_with(".git") {
+    if parsed.path.ends_with(".git") || names_repository_page(&parsed) {
         return None;
     }
     Some(inner)
@@ -32,7 +32,7 @@ pub(super) fn validate_registry_resolved<'e>(
     loc: &str,
     pkg_name: &str,
     resolved: &str,
-    has_sha512_integrity: bool,
+    is_pinned: bool,
     effective: &'e EffectiveConfig,
     urls: &mut RegistryUrls<'e>,
     workspace_paths: &BTreeSet<String>,
@@ -96,11 +96,11 @@ pub(super) fn validate_registry_resolved<'e>(
                 detail: "remote tarball URL must use https://".to_owned(),
             });
         }
-        if !has_sha512_integrity {
+        if !is_pinned {
             return Err(IneligibleReason::NonRegistryResolved {
                 path: loc.to_owned(),
                 resolved: Some(resolved.to_owned()),
-                detail: "remote tarball URL requires a SHA-512 integrity".to_owned(),
+                detail: "remote tarball URL requires an integrity".to_owned(),
             });
         }
         if effective_url.as_ref() != Some(&resolved_url) {
@@ -257,22 +257,21 @@ fn check_incoming_registry_specs(
     Ok(())
 }
 
-pub(super) fn validate_registry_fetch_without_resolved(
-    loc: &str,
-    version: Option<&str>,
-    effective: &EffectiveConfig,
-    incoming_specs: Option<&Vec<&str>>,
-) -> Result<(), IneligibleReason> {
-    let missing = |detail: &str| IneligibleReason::NonRegistryResolved {
+pub(super) fn missing_resolved(loc: &str, detail: &str) -> IneligibleReason {
+    IneligibleReason::NonRegistryResolved {
         path: loc.to_owned(),
         resolved: None,
         detail: format!("missing `resolved` URL {detail}"),
-    };
-    if version.is_none_or(str::is_empty) {
-        return Err(missing("and `version`"));
     }
-    if effective.release_age_filter {
-        return Err(missing("with `before` or `min-release-age` set"));
+}
+
+pub(super) fn validate_registry_fetch_without_resolved(
+    loc: &str,
+    version: Option<&str>,
+    incoming_specs: Option<&Vec<&str>>,
+) -> Result<(), IneligibleReason> {
+    if version.is_none_or(str::is_empty) {
+        return Err(missing_resolved(loc, "and `version`"));
     }
     check_incoming_registry_specs(loc, None, incoming_specs)
 }

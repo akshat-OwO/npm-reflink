@@ -428,7 +428,7 @@ fn golden_out_of_sync_and_v1_lockfile_are_ineligible() {
 }
 
 fn multi_blocker_reasons() -> Vec<IneligibleReason> {
-    let git = "git+https://github.com/example/my-git-pkg.git#semver:^1.0.0";
+    let git = "git+https://github.com/example/my-git-pkg.git#semver:^2.0.0";
     let mut expected = vec![
         IneligibleReason::UnsupportedConfigOption {
             key: "bin-links".to_owned(),
@@ -444,7 +444,7 @@ fn multi_blocker_reasons() -> Vec<IneligibleReason> {
         IneligibleReason::NonRegistryResolved {
             path: "node_modules/my-git-pkg".to_owned(),
             resolved: Some("git+ssh://git@github.com/example/my-git-pkg.git#0123456789abcdef0123456789abcdef01234567".to_owned()),
-            detail: format!("incoming dependency spec `{git}` is a Git semver range"),
+            detail: format!("incoming dependency spec `{git}` is a Git semver range the locked version may not satisfy"),
         },
     ];
     for c in 'a'..='g' {
@@ -534,7 +534,7 @@ fn group_reasons_counts_lockfile_paths_and_keeps_report_order() {
         [
             "unsupported config `bin-links=false`: `bin-links=false` disables executable linking",
             "override `1.1.0` for `left-pad@^1.3.0` conflicts with a direct dependency (npm `EOVERRIDE`)",
-            "non-registry resolved: incoming dependency spec `git+https://github.com/example/my-git-pkg.git#semver:^1.0.0` is a Git semver range: 1 lockfile entry: node_modules/my-git-pkg",
+            "non-registry resolved: incoming dependency spec `git+https://github.com/example/my-git-pkg.git#semver:^2.0.0` is a Git semver range the locked version may not satisfy: 1 lockfile entry: node_modules/my-git-pkg",
             "missing integrity: no integrity memo, and npm's cache directory is unknown: 7 lockfile entries: node_modules/no-meta-a, node_modules/no-meta-b, node_modules/no-meta-c, node_modules/no-meta-d, node_modules/no-meta-e, and 2 more",
         ]
     );

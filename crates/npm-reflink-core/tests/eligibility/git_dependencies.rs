@@ -195,7 +195,7 @@ fn git_entries_npm_might_handle_differently_fall_back() {
         ("other hosted repo", "github:example/other-pkg".into(), GIT_RESOLVED.into(), "11.6.2", &[], "may name another repository"),
         ("other local repo", "git+file:///tmp/repo-b".into(), "git+file:///tmp/repo-a#0123456789abcdef0123456789abcdef01234567".into(), "11.6.2", &[], "may name another repository"),
         ("explicit port", "git+ssh://git@github.com:22/example/my-git-pkg.git".into(), GIT_RESOLVED.into(), "11.6.2", &[], "may name another repository"),
-        ("semver range", "github:example/my-git-pkg#semver:^1.0.0".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
+        ("semver range", "github:example/my-git-pkg#semver:^2.0.0".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),
         ("encoded semver range", "github:example/my-git-pkg#semver%3A%5E2".into(), GIT_RESOLVED.into(), "10.9.9", &[], "encoded Git fragment"),
         ("41 hex digits", format!("{GIT_SPEC}0"), GIT_RESOLVED.into(), "11.6.2", &[], "names another commit"),
         ("semver range in a folder", "github:example/my-git-pkg#path:x::semver:^2".into(), GIT_RESOLVED.into(), "11.6.2", &[], "semver range"),

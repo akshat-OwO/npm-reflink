@@ -88,6 +88,7 @@ function attachPrefetch(h) {
           resolved: req.resolved,
           integrity: req.integrity || null,
           ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
+          ...(req.isRoot ? { _isRoot: true } : {}),
           retry: { ...ctx.opts.retry, retries: 0 },
         });
       } catch (err) {

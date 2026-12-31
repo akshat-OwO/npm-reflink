@@ -169,13 +169,13 @@ pub(super) fn ensure_store_entries(
             };
             let sha1s = collect_sha1s(&ctx.plan);
             store.note_sha1(&sha1s);
-            let aliases = sha1s
+            let mut aliases = local_tarballs(&ctx.plan, &opts.cwd);
+            aliases.extend(sha1s
                 .iter()
                 .map(|(integrity, sha1)| {
                     let blob = sha1_content_path(bridge.cacache_dir(), &sha1.0);
                     (*integrity, blob)
-                })
-                .collect();
+                }));
             progress::start("Checking store", pending.len());
             let report = bridge.ensure_all_with_aliases(&pending, &aliases)?;
             if !store_reported {

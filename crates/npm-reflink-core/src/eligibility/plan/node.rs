@@ -15,6 +15,7 @@ pub struct IntegrityFetch {
     pub source: TarballSource,
     pub integrity: Option<String>,
     pub allow_remote_all: bool,
+    pub is_root: bool,
     pub has_install_script: bool,
     pub reason: IneligibleReason,
 }

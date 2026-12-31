@@ -57,6 +57,24 @@ pub(crate) fn collect_unique_integrities(plan: &Plan) -> Result<Vec<Integrity>, 
     Ok(set.into_iter().collect())
 }
 
+pub(crate) fn local_tarballs(plan: &Plan, cwd: &Path) -> BTreeMap<Integrity, PathBuf> {
+    plan.nodes
+        .iter()
+        .filter_map(|node| {
+            let PlannedNodeKind::Package {
+                integrity,
+                resolved: Some(resolved),
+                ..
+            } = &node.kind
+            else {
+                return None;
+            };
+            let file = cwd.join(local_tarball_path(resolved)?);
+            Some((Integrity::parse(integrity).ok()?, file))
+        })
+        .collect()
+}
+
 pub(crate) fn collect_sha1s(plan: &Plan) -> BTreeMap<Integrity, Sha1Digest> {
     let mut found = BTreeMap::new();
     for node in &plan.nodes {
