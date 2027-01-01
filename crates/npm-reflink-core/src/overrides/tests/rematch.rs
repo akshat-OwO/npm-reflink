@@ -77,18 +77,69 @@ fn before_11_2_a_reloaded_edge_matches_the_value_its_last_override_gave_it() {
     }
 }
 
+const LINKED: &str = r#", "node_modules/l": { "resolved": "outside", "link": true },
+    "outside": { "version": "1.0.0" }"#;
+const AWAY: &str = r#", "node_modules/l": { "resolved": "../away", "link": true },
+    "../away": { "version": "1.0.0" }"#;
+const NESTED_LINKS: &str = r#", "node_modules/l": { "resolved": "outside", "link": true },
+    "outside": { "version": "1.0.0" },
+    "node_modules/m": { "resolved": "outside/m", "link": true },
+    "outside/m": { "version": "1.0.0" }"#;
+
 #[test]
-fn rules_another_value_may_match_go_to_npm_when_the_load_order_is_unknown() {
-    let linked = r#", "node_modules/l": { "resolved": "outside", "link": true },
-        "outside": { "version": "1.0.0" }"#;
-    let verify =
-        |overrides| verify_shared_host(LOADED_THROUGH_A_FIRST, linked, overrides, BEFORE_11_2);
+fn links_to_folders_keep_the_load_order_known_unless_they_are_nested() {
+    let another_value = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "1.5.0" } }"#;
+    for linked in [LINKED, AWAY] {
+        let verify = |order, overrides| verify_shared_host(order, linked, overrides, BEFORE_11_2);
+        assert_eq!(verify(LOADED_THROUGH_A_FIRST, another_value), Ok(()));
+        let rejected = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "3.0.0" } }"#;
+        assert_eq!(
+            not_satisfied_at(verify(LOADED_THROUGH_A_FIRST, rejected)),
+            ("node_modules/b".to_owned(), "d@3.0.0".to_owned())
+        );
+        for order in OTHER_ORDERS {
+            assert_eq!(verify(order, rejected), Ok(()), "{order:?}");
+        }
+    }
+    let verify = |overrides| {
+        verify_shared_host(LOADED_THROUGH_A_FIRST, NESTED_LINKS, overrides, BEFORE_11_2)
+    };
     assert_eq!(
         verify(r#"{ "a": { "d": ">=1.0.0" }, "c": { "d": "1.5.0" } }"#),
         Ok(())
     );
     assert_unsupported(
-        verify(r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "1.5.0" } }"#),
+        verify(another_value),
         "by the value another override gave it",
     );
+}
+
+#[test]
+fn a_package_with_one_dependent_context_also_matches_its_own_value() {
+    for linked in [LINKED, AWAY, NESTED_LINKS] {
+        let verify =
+            |overrides| verify_shared_host(LOADED_THROUGH_A_FIRST, linked, overrides, BEFORE_11_2);
+        assert_eq!(
+            not_satisfied_at(verify(
+                r#"{ "b": { "d@>=2.0.0": "2.5.0", "d": ">=1.0.0" } }"#
+            )),
+            ("node_modules/b".to_owned(), "d@2.5.0".to_owned()),
+            "{linked}"
+        );
+        let lost_rule = r#"{ "b": { "d@>=1.6.0": "1.5.0" } }"#;
+        assert_eq!(verify(lost_rule), Ok(()), "{linked}");
+
+        let packages = format!(
+            r#"{{ "": {{ "dependencies": {{ "d": "^1.0.0" }} }},
+                "node_modules/d": {{ "version": "1.5.0" }}{linked} }}"#
+        );
+        let from_the_root = r#"{ "d@>=2.0.0": "2.5.0", "d": ">=1.0.0" }"#;
+        assert!(
+            matches!(
+                verify_raw_with_runtime(&packages, from_the_root, &[], BEFORE_11_2),
+                Err(IneligibleReason::OverrideConflict { .. })
+            ),
+            "{linked}"
+        );
+    }
 }

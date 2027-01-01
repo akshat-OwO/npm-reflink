@@ -2,8 +2,7 @@ use super::*;
 
 pub(crate) struct CheckedEdges<'a> {
     packages: &'a Packages<'a>,
-    queued: BTreeSet<&'a str>,
-    reached: Vec<bool>,
+    checked: BTreeSet<&'a str>,
     legacy_peer_deps: bool,
 }
 
@@ -14,10 +13,17 @@ impl<'a> CheckedEdges<'a> {
         workspace_paths: &BTreeSet<String>,
         legacy_peer_deps: bool,
     ) -> Self {
+        let reached = init_tree_walk(packages, &graph.raw_edges);
+        let mut checked = projects_npm_queues(packages, workspace_paths, legacy_peer_deps);
+        checked.extend(
+            packages
+                .keys()
+                .zip(reached)
+                .filter_map(|(loc, is_reached)| is_reached.then_some(loc.as_ref())),
+        );
         Self {
             packages,
-            queued: projects_npm_queues(packages, workspace_paths, legacy_peer_deps),
-            reached: init_tree_walk(packages, &graph.raw_edges),
+            checked,
             legacy_peer_deps,
         }
     }
@@ -31,14 +37,7 @@ impl<'a> CheckedEdges<'a> {
         let Some(entry) = self.packages.get(from) else {
             return false;
         };
-        let is_queued = self.queued.contains(from);
-        let is_reached = || {
-            self.packages
-                .keys()
-                .position(|loc| loc == from)
-                .is_some_and(|at| self.reached[at])
-        };
-        if !is_queued && !is_reached() {
+        if !self.checked.contains(from) {
             return false;
         }
         let is_peer_optional = !self.legacy_peer_deps

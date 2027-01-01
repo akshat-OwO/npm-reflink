@@ -51,12 +51,7 @@ pub(super) fn npm10_load_contexts<'a>(
     if package_order.len() != packages.len() {
         return None;
     }
-    if workspace_paths
-        .iter()
-        .any(|ws| has_workspace_ancestor(ws, workspace_paths))
-    {
-        return None;
-    }
+    let folders = folders_npm_loads(packages, workspace_paths)?;
     let (root_loc, root_entry) = packages.get_key_value("")?;
     let mut nodes: Vec<LoadedNode<'a>> = Vec::with_capacity(packages.len());
     let mut index: BTreeMap<&'a str, usize> = BTreeMap::new();
@@ -88,15 +83,20 @@ pub(super) fn npm10_load_contexts<'a>(
         let (loc, entry) = packages.get_key_value(loc)?;
         let loc = loc.as_ref();
         if entry.link {
-            let target = resolve_link_target(packages, entry)?;
-            if !loc.starts_with("node_modules/") || !workspace_paths.contains(target) {
+            if !loc.starts_with("node_modules/") {
                 return None;
             }
             links.push(loc);
             continue;
         }
-        let fs_child = workspace_paths.contains(loc);
-        if !fs_child && !loc.starts_with("node_modules/") && !in_workspace(loc, workspace_paths) {
+        if is_outside_the_project(loc) {
+            if has_deps(packages, loc, workspace_paths, legacy_peer_deps) {
+                return None;
+            }
+            continue;
+        }
+        let fs_child = folders.contains(loc);
+        if !fs_child && !loc.starts_with("node_modules/") && !is_in_folder(loc, &folders) {
             return None;
         }
         let parent = *index.get(crate::eligibility::parent_resolve_dir(loc))?;
@@ -153,10 +153,11 @@ pub(super) fn npm10_load_contexts<'a>(
         npm10_reload_named(tree, &mut nodes, &index, &named, id, name)?;
     }
 
+    let workspaces = workspace_paths.iter().map(String::as_str).collect();
     let mut out = EdgeContexts::new();
     for node in nodes
         .iter()
-        .filter(|node| !in_workspace(node.loc, workspace_paths))
+        .filter(|node| !is_in_folder(node.loc, &workspaces))
     {
         for edge in &node.edges {
             out.insert(
@@ -166,18 +167,6 @@ pub(super) fn npm10_load_contexts<'a>(
         }
     }
     Some(out)
-}
-
-fn has_workspace_ancestor(ws: &str, workspace_paths: &BTreeSet<String>) -> bool {
-    ws.match_indices('/')
-        .any(|(at, _)| workspace_paths.contains(&ws[..at]))
-}
-
-fn in_workspace(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
-    workspace_paths.contains(loc)
-        || loc.match_indices('/').any(|(at, _)| {
-            loc[at..].starts_with("/node_modules/") && workspace_paths.contains(&loc[..at])
-        })
 }
 
 fn npm10_reload_named(

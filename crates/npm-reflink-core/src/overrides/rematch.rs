@@ -47,13 +47,13 @@ pub(super) fn add_contexts_matched_by_other_values<'a>(
         }
         let sources: BTreeSet<Context> =
             contexts.get(from).into_iter().flatten().copied().collect();
-        if sources.len() < 2 {
-            continue;
-        }
         let target = resolve_dep_location(packages, from, name);
         let passes_contexts_on =
             target.is_some_and(|to| has_deps(packages, to, workspace_paths, legacy_peer_deps));
         for ctx in contexts_by_value(tree, &sources, name, raw_spec)? {
+            if sources.len() == 1 && tree.applied_spec(ctx, name).is_none() {
+                continue;
+            }
             let is_known = target
                 .and_then(|to| contexts.get(to))
                 .is_some_and(|known| known.contains(&ctx));
