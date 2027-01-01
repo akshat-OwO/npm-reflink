@@ -206,15 +206,14 @@ async function finishFastPath(h, f, api, served = null) {
       if (ui && scriptsToRun > 0) {
         ui.start('Running scripts', { total: scriptsToRun });
       }
-      const projectBeforeScripts = scriptPlan.some((item) => item.cwdRel === '')
-        ? await readRootPackage(h.npmDir, where)
-        : null;
+      const packages = await packagesBeforeScripts(
+        h,
+        where,
+        scriptPlan.filter((item) => !isBuilt(item)),
+      );
       const runDependencyScript = async (item) => {
         const pkgDir = path.resolve(where, item.cwdRel);
-        let pkg = item.cwdRel === '' ? projectBeforeScripts : null;
-        pkg ??= item.bundledManifestDir
-          ? await readLinkedPackage(h, item.bundledManifestDir)
-          : await packageForScript(h, item, pkgDir);
+        const pkg = packages.get(item.cwdRel);
         log.info(
           'run',
           pkg._id,

@@ -166,8 +166,25 @@ async function readLinkedPackage(h, dir) {
   }
 }
 
-function packageForScript(h, item, pkgDir) {
-  const { fs, path } = h;
+async function packagesBeforeScripts(h, where, items) {
+  const packages = new Map();
+  for (const item of items) {
+    if (!packages.has(item.cwdRel)) {
+      packages.set(item.cwdRel, await packageForScript(h, item, where));
+    }
+  }
+  return packages;
+}
+
+function packageForScript(h, item, where) {
+  const { fs, path, npmDir } = h;
+  if (item.bundledManifestDir) {
+    return readLinkedPackage(h, item.bundledManifestDir);
+  }
+  if (item.cwdRel === '') {
+    return readRootPackage(npmDir, where);
+  }
+  const pkgDir = path.resolve(where, item.cwdRel);
   if (!item.manifest) {
     return readLinkedPackage(h, pkgDir);
   }

@@ -479,6 +479,50 @@ fn a_link_to_the_project_runs_the_scripts_from_before_the_first_one_changed_them
 }
 
 #[test]
+fn every_script_gets_the_package_from_before_the_first_script() {
+    let mut project = Project::new();
+    let seen = "echo $npm_package_version $npm_package_bin_early $npm_package_bin_late >> ../log";
+    let changes = "cp ../changed/package.json . && cp ../changed/package.json ../other \
+                   && touch tools/late";
+    let changed = json!({
+        "name": "changed", "version": "2.0.0", "directories": { "bin": "tools" },
+        "scripts": { "postinstall": "echo changed >> ../log" },
+    });
+    project.package("changed", changed);
+    for name in ["own", "other"] {
+        let manifest = json!({
+            "name": name, "version": "1.0.0", "directories": { "bin": "tools" }, "scripts": {},
+        });
+        project.package(name, manifest);
+        let tools = project.dir.path().join(name).join("tools");
+        fs::create_dir(&tools).unwrap();
+        fs::write(tools.join("early"), "").unwrap();
+    }
+    let workspace = json!({ "isWorkspace": true });
+    let installed = json!({ "manifest": { "name": "dep", "version": "1.0.0" } });
+    project.script("own", "prepare", changes, workspace.clone());
+    for name in ["own", "other"] {
+        project.script(name, "postinstall", seen, workspace.clone());
+    }
+    project.script(
+        "dep",
+        "prepare",
+        "cp ../changed/package.json .",
+        installed.clone(),
+    );
+    project.script("dep", "postinstall", seen, installed);
+    project
+        .scripts
+        .sort_by_key(|script| script["event"] != "prepare");
+    let job = project.job(json!({ "concurrency": 1 }));
+    run(&job, &RecordingHost::default()).unwrap();
+    assert_eq!(
+        project.log(),
+        ["1.0.0 tools/early", "1.0.0 tools/early", "1.0.0"]
+    );
+}
+
+#[test]
 fn the_search_path_starts_at_the_package_and_keeps_every_spelling() {
     let base = BaseEnvironment::from_variables(pairs(&[
         ("Path", "/one:/two:/one"),
