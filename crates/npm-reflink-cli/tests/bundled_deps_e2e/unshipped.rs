@@ -173,3 +173,75 @@ fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() 
         assert_saves_match(case, &vanilla, &hooked);
     }
 }
+
+#[test]
+fn a_skipped_package_changes_the_marks_of_what_the_project_bundles() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let registry = start_registry(&[
+        package(
+            "outer",
+            "1.0.0",
+            json!({ "optionalDependencies": { "skipped": "1.0.0" } }),
+        ),
+        package(
+            "skipped",
+            "1.0.0",
+            json!({ "os": ["npm-reflink-nowhere"], "dependencies": { "leaf": "1.0.0" } }),
+        ),
+        package(
+            "leaf",
+            "1.0.0",
+            json!({ "dependencies": { "twig": "1.0.0" } }),
+        ),
+        package("twig", "1.0.0", json!({})),
+    ]);
+    let work = TempDir::new().unwrap();
+    let scratch = work.path().join("scratch");
+    let home = work.path().join("home");
+    let store = work.path().join("store");
+    let vanilla_cache = work.path().join("vanilla-cache");
+    let hooked_cache = work.path().join("hooked-cache");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let hook = write_isolated_hook(&home);
+    let manifest = json!({
+        "name": "project",
+        "version": "1.0.0",
+        "dependencies": { "outer": "1.0.0", "leaf": "1.0.0" },
+        "bundleDependencies": ["outer"],
+    });
+    let [vanilla, hooked] = ["vanilla", "hooked"]
+        .map(|name| make_project(&work.path().join(name), &registry, &manifest));
+
+    for (case, command, path) in [
+        ("without a lockfile", "install", "fast-path: status=done"),
+        ("npm ci", "ci", "fast-path status=done"),
+        ("a repeated install", "install", "fast-path status=noop"),
+    ] {
+        let out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+            .arg(command)
+            .output()
+            .unwrap();
+        assert_ok(&out, case);
+        let out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+            .arg(command)
+            .output()
+            .unwrap();
+        assert_ok(&out, case);
+        assert!(
+            stderr_str(&out).contains(path),
+            "{case}: {}",
+            stderr_str(&out)
+        );
+        assert_saves_match(case, &vanilla, &hooked);
+        let marked = |file: &str| {
+            let lockfile = fs::read_to_string(vanilla.join(file)).unwrap();
+            let lockfile: Value = serde_json::from_str(&lockfile).unwrap();
+            lockfile["packages"]["node_modules/leaf"]["inBundle"] == json!(true)
+        };
+        assert!(marked("package-lock.json"), "{case}");
+        assert!(!marked("node_modules/.package-lock.json"), "{case}");
+    }
+}

@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { normalizeOutput } from '../nightly-parity/compare.mjs';
 import { editManifest } from './generate.mjs';
+import { publishedManifest } from './registry.mjs';
 
 const ACCEPTED = 'docs/platforms.md, "Small differences from npm"';
 
@@ -372,10 +373,17 @@ export const RULES = [
     docs: ACCEPTED,
     explains({ found, plain, npmMajor, testCase }) {
       if (npmMajor !== 10) return [];
-      // npm can drop the skipped package from package-lock.json too, so this goes by the folders.
-      const publishes = (at, test) => Object.values(testCase.packages[packageName(at)] ?? {}).some(test);
-      const skipped = [...plain.tree.matchAll(/^f (\S+)\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)\/package\.json /gm)]
-        .filter(([, at, bundler]) => at.includes('node_modules/') && !isInstalled(plain, at) && publishes(at, isForOtherPlatform) && publishes(`node_modules/${bundler}`, (manifest) => manifest.bundleDependencies))
+      // npm can drop both packages from package-lock.json too, so this goes by the folders: by the manifest
+      // that is really in the bundler's folder, and by every version of the absent package that needs it.
+      const bundles = (name, sha256) => publishedManifest(testCase.packages, name, sha256)?.bundleDependencies?.length > 0;
+      const isSkipped = (at, bundler) => {
+        const needing = Object.values(testCase.packages[packageName(at)] ?? {}).filter(
+          ({ dependencies, optionalDependencies }) => bundler in { ...dependencies, ...optionalDependencies },
+        );
+        return !isInstalled(plain, at) && needing.length > 0 && needing.every(isForOtherPlatform);
+      };
+      const skipped = [...plain.tree.matchAll(/^f (\S*node_modules\/\S+)\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)\/package\.json \S+ \S+ ([0-9a-f]{64}) /gm)]
+        .filter(([, at, bundler, sha256]) => isSkipped(at, bundler) && bundles(bundler, sha256))
         .map(([, at]) => at);
       const leftBehind = (file) => skipped.some((at) => file === at || file.startsWith(`${at}/node_modules`));
       return keysOf(

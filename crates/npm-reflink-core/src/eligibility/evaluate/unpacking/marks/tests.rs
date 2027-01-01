@@ -122,7 +122,53 @@ fn a_left_out_package_matters_only_when_an_installed_one_can_reach_it() {
         let listed = listed.as_object().unwrap();
         let mut installed = listed.clone();
         installed.retain(|loc, _| !loc.is_empty() && !loc.starts_with(left_out));
-        assert_eq!(left_out_moves_edges(listed, &installed), matters, "{case}");
+        let moved = packages_with_moved_edges(listed, &installed);
+        assert_eq!(!moved.is_empty(), matters, "{case}");
+    }
+}
+
+#[test]
+fn a_left_out_package_changes_the_marks_below_the_project_and_its_workspaces() {
+    let listed = |project: &str| {
+        let folder = |name: &str| format!("{project}node_modules/{name}");
+        let top = project.trim_end_matches('/');
+        let mut packages = json!({ "": {} });
+        packages[top] = json!({
+            "dependencies": { "host": "1.0.0", "leaf": "1.0.0", "other": "1.0.0" },
+            "bundleDependencies": ["host"],
+        });
+        packages[folder("host")] = json!({
+            "inBundle": true,
+            "dependencies": { "kept": "1.0.0" },
+            "optionalDependencies": { "skipped": "1.0.0" },
+        });
+        packages[folder("skipped")] = json!({
+            "inBundle": true,
+            "dependencies": { "leaf": "1.0.0", "kept": "1.0.0" },
+        });
+        packages[folder("leaf")] = json!({
+            "inBundle": true,
+            "dependencies": { "twig": "1.0.0" },
+        });
+        packages[folder("twig")] = json!({ "inBundle": true });
+        packages[folder("kept")] = json!({ "inBundle": true });
+        packages[folder("other")] = json!({});
+        packages
+    };
+    for project in ["", "member/"] {
+        let listed = listed(project);
+        let listed = listed.as_object().unwrap();
+        let mut installed = listed.clone();
+        installed.remove("");
+        installed.remove(&format!("{project}node_modules/skipped"));
+        assert_eq!(
+            marks_changed_by_left_out(listed, &installed, false),
+            BTreeMap::from([
+                (format!("{project}node_modules/leaf"), false),
+                (format!("{project}node_modules/twig"), false),
+            ]),
+            "below `{project}`"
+        );
     }
 }
 

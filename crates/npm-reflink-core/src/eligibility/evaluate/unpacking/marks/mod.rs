@@ -1,3 +1,5 @@
+use std::ops::Bound;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -9,18 +11,29 @@ pub(crate) fn marks_changed_by_left_out(
     installed: &Map<String, Value>,
     legacy_peer_deps: bool,
 ) -> BTreeMap<String, bool> {
-    if !installed.values().any(has_bundle) || !left_out_moves_edges(listed, installed) {
+    let bundles = listed
+        .get("")
+        .into_iter()
+        .chain(installed.values())
+        .any(has_bundle);
+    if !bundles {
+        return BTreeMap::new();
+    }
+    let moved = packages_with_moved_edges(listed, installed);
+    if moved.is_empty() {
         return BTreeMap::new();
     }
     let Some(packages) = with_root(installed, listed.get("")) else {
         return BTreeMap::new();
     };
     let packages = &packages;
-    let inside_bundlers = packages
-        .iter()
-        .filter(|(loc, entry)| !entry.link && is_inside_bundler(packages, loc))
-        .map(|(loc, _)| loc.as_ref());
-    settled_marks(packages, legacy_peer_deps, inside_bundlers)
+    let no_workspaces = BTreeSet::new();
+    let graph = build_lockfile_graph(packages, &no_workspaces, legacy_peer_deps);
+    let affected = reached_from(packages, &graph.edges_out, &moved);
+    let inside_bundlers = affected
+        .into_iter()
+        .filter(|loc| !packages[*loc].link && is_inside_bundler(packages, loc));
+    settled_marks(packages, &graph, inside_bundlers)
         .into_iter()
         .filter(|(loc, marked)| packages[*loc].in_bundle != *marked)
         .map(|(loc, marked)| (loc.to_owned(), marked))
@@ -71,12 +84,12 @@ pub(crate) fn mark_bundles_as_planned(installed: &mut Packages<'_>, plan: &Plan)
         return;
     }
     let current = with_project_bundles(installed, &plan.unpack_skips.project_bundles);
-    let explained: Vec<String> =
-        settled_marks(&current, plan.legacy_peer_deps, differing.into_iter())
-            .into_iter()
-            .filter(|(loc, marked)| installed[*loc].in_bundle == *marked)
-            .map(|(loc, _)| loc.to_owned())
-            .collect();
+    let graph = build_lockfile_graph(&current, &BTreeSet::new(), plan.legacy_peer_deps);
+    let explained: Vec<String> = settled_marks(&current, &graph, differing.into_iter())
+        .into_iter()
+        .filter(|(loc, marked)| installed[*loc].in_bundle == *marked)
+        .map(|(loc, _)| loc.to_owned())
+        .collect();
     for loc in explained {
         if let Some(entry) = installed.get_mut(loc.as_str()) {
             entry.in_bundle = !entry.in_bundle;
@@ -114,11 +127,23 @@ fn with_project_bundles<'p>(
 
 fn settled_marks<'l>(
     packages: &Packages<'_>,
-    legacy_peer_deps: bool,
+    graph: &LockfileGraph<'_>,
     locs: impl Iterator<Item = &'l str>,
 ) -> Vec<(&'l str, bool)> {
     let no_workspaces = BTreeSet::new();
-    let edges_in = build_lockfile_graph(packages, &no_workspaces, legacy_peer_deps).edges_in;
+    let listed = packages.iter().flat_map(|(loc, entry)| {
+        let names = entry.normalized_bundle_dependencies();
+        names.into_iter().map(|name| location_in(loc, &name))
+    });
+    let maybe_bundled = reached_from(packages, &graph.edges_out, &listed.collect());
+    let edges_in: EdgeMap<'_> = maybe_bundled
+        .iter()
+        .filter_map(|loc| {
+            let mut from = graph.edges_in.get(loc)?.clone();
+            from.retain(|(from, _)| maybe_bundled.contains(from));
+            Some((*loc, from))
+        })
+        .collect();
     let mut reversed = edges_in.clone();
     for from in reversed.values_mut() {
         from.reverse();
@@ -134,69 +159,102 @@ fn settled_marks<'l>(
         .is_some()
     };
     locs.filter_map(|loc| {
+        if !maybe_bundled.contains(loc) {
+            return Some((loc, false));
+        }
         let marked = is_marked(&edges_in, loc);
         (is_marked(&reversed, loc) == marked).then_some((loc, marked))
     })
     .collect()
 }
 
+fn reached_from<'p>(
+    packages: &'p Packages<'_>,
+    edges_out: &EdgeMap<'p>,
+    starts: &BTreeSet<String>,
+) -> BTreeSet<&'p str> {
+    let key_of = |loc: &str| packages.get_key_value(loc).map(|(loc, _)| loc.as_ref());
+    let mut queue: Vec<&'p str> = starts.iter().filter_map(|loc| key_of(loc)).collect();
+    let mut reached: BTreeSet<&'p str> = queue.iter().copied().collect();
+    while let Some(loc) = queue.pop() {
+        let folder = format!("{loc}/node_modules/");
+        let inside = packages
+            .range::<str, _>((Bound::Included(folder.as_str()), Bound::Unbounded))
+            .map(|(inner, _)| inner.as_ref())
+            .take_while(|inner| inner.starts_with(&folder));
+        let needed = edges_out.get(loc).into_iter().flatten().map(|(to, _)| *to);
+        let linked = packages
+            .get(loc)
+            .filter(|entry| entry.link)
+            .and_then(|entry| key_of(entry.resolved.as_deref()?));
+        for next in inside.chain(needed).chain(linked) {
+            if reached.insert(next) {
+                queue.push(next);
+            }
+        }
+    }
+    reached
+}
+
 fn is_inside_bundler(packages: &Packages<'_>, loc: &str) -> bool {
-    let mut parent = parent_resolve_dir(loc);
-    while !parent.is_empty() {
+    let mut folder = loc;
+    while is_inside_node_modules(folder) {
+        folder = parent_resolve_dir(folder);
         if packages
-            .get(parent)
+            .get(folder)
             .is_some_and(LockfilePackage::has_bundle_dependencies)
         {
             return true;
         }
-        parent = parent_resolve_dir(parent);
     }
     false
 }
 
-fn left_out_moves_edges(listed: &Map<String, Value>, installed: &Map<String, Value>) -> bool {
-    listed
-        .iter()
-        .filter(|(loc, _)| is_inside_node_modules(loc) && !installed.contains_key(*loc))
-        .any(|(loc, entry)| {
-            hides_an_installed_copy(installed, loc)
-                || (is_marked_bundled(entry)
-                    && !has_edges_only_in_left_out_bundle(listed, installed, loc, entry))
-        })
+fn packages_with_moved_edges(
+    listed: &Map<String, Value>,
+    installed: &Map<String, Value>,
+) -> BTreeSet<String> {
+    let mut moved = BTreeSet::new();
+    for (loc, entry) in listed {
+        if !is_inside_node_modules(loc) || installed.contains_key(loc) {
+            continue;
+        }
+        moved.extend(installed_copy_it_hides(installed, loc));
+        if is_marked_bundled(entry) {
+            moved.extend(installed_packages_it_needs(listed, installed, loc, entry));
+        }
+    }
+    moved
 }
 
-fn has_edges_only_in_left_out_bundle(
+fn installed_packages_it_needs(
     listed: &Map<String, Value>,
     installed: &Map<String, Value>,
     loc: &str,
     entry: &Value,
-) -> bool {
-    let mut bundler = loc;
-    while listed.get(bundler).is_some_and(is_marked_bundled) {
-        bundler = parent_resolve_dir(bundler);
-    }
-    if bundler == loc || bundler.is_empty() || installed.contains_key(bundler) {
-        return false;
-    }
+) -> impl Iterator<Item = String> {
     ["dependencies", "optionalDependencies", "peerDependencies"]
         .into_iter()
         .filter_map(|section| entry.get(section)?.as_object())
         .flat_map(Map::keys)
-        .filter_map(|name| {
+        .filter_map(move |name| {
             std::iter::once(loc)
                 .chain(folders_above(loc))
                 .map(|folder| location_in(folder, name))
                 .find(|dependency| listed.contains_key(dependency))
         })
-        .all(|dependency| is_at_or_below(&dependency, bundler))
+        .filter(|dependency| installed.contains_key(dependency))
 }
 
-fn hides_an_installed_copy(installed: &Map<String, Value>, loc: &str) -> bool {
+fn installed_copy_it_hides(installed: &Map<String, Value>, loc: &str) -> Option<String> {
     let name = location_folder_name(loc);
-    installed.contains_key(parent_resolve_dir(loc))
-        && folders_above(loc)
-            .skip(1)
-            .any(|folder| installed.contains_key(&location_in(folder, name)))
+    if !installed.contains_key(parent_resolve_dir(loc)) {
+        return None;
+    }
+    folders_above(loc)
+        .skip(1)
+        .map(|folder| location_in(folder, name))
+        .find(|copy| installed.contains_key(copy))
 }
 
 fn folders_above(loc: &str) -> impl Iterator<Item = &str> {
