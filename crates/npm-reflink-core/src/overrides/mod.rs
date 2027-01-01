@@ -16,6 +16,7 @@ mod contexts;
 mod edges;
 mod npm10;
 mod override_tree;
+mod rematch;
 mod spec;
 
 use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
@@ -25,6 +26,7 @@ use npm10::{
     npm10_toggle_ends_applied,
 };
 use override_tree::{Context, OverrideTree, ROOT, SetId};
+use rematch::{add_contexts_matched_by_other_values, rule_of_new_edge, rule_of_reloaded_edge};
 use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, parse_source_value, resolve_reference};
 pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 
@@ -181,6 +183,14 @@ pub(crate) fn verify_root_overrides<'a>(
                         unverified.insert((from, name));
                     }
                 }
+                add_contexts_matched_by_other_values(
+                    &tree,
+                    packages,
+                    workspace_paths,
+                    legacy_peer_deps,
+                    &contexts,
+                    &mut edges,
+                )?;
             }
         }
     }

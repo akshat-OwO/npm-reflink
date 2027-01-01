@@ -144,6 +144,9 @@ pub(super) fn check_overridden_edges<'a>(
                 (_, Some(spec)) => verified
                     .rejected
                     .push(not_satisfied(from, name, target, entry, spec)),
+                (false, None) if may_lose_its_rule(tree, &applied) => verified
+                    .rejected
+                    .push(not_satisfied(from, name, target, entry, raw_spec)),
                 (false, None) => {
                     if !is_peer_edge(packages, workspace_paths, from, name) {
                         let version = entry.version.as_deref().unwrap_or("no version");
@@ -174,9 +177,7 @@ pub(super) fn check_overridden_edges<'a>(
             .any(|&ctx| tree.applied_spec(ctx, name).is_none());
         let npm10_may_drop = !runtime.matches_raw_spec
             && !unoverridden_context
-            && applied
-                .iter()
-                .any(|&id| !is_idempotent_under_npm10(tree, id))
+            && may_lose_its_rule(tree, &applied)
             && !npm10_toggle_ends_applied(
                 tree,
                 packages,
@@ -211,6 +212,12 @@ pub(super) fn check_overridden_edges<'a>(
             .insert((from.to_owned(), name.to_owned()));
     }
     Ok(verified)
+}
+
+fn may_lose_its_rule(tree: &OverrideTree, applied: &[SetId]) -> bool {
+    applied
+        .iter()
+        .any(|&id| !is_idempotent_under_npm10(tree, id))
 }
 
 fn first_unsatisfied<'t>(

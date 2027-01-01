@@ -1,4 +1,5 @@
 mod left_out;
+mod rematch;
 mod sources;
 mod support;
 
@@ -415,7 +416,7 @@ fn name_range_major_bump_tracks_npm_10_reload_parity_and_npm_11_raw_spec() {
             )),
             (
                 "node_modules/pkg-c/node_modules/pkg-a".to_owned(),
-                "pkg-c@^0.5.0".to_owned()
+                "pkg-c@2.0.0".to_owned()
             )
         );
     }

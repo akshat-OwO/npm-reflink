@@ -71,7 +71,7 @@ pub(super) fn npm10_load_contexts<'a>(
         root.edges.push(LoadedEdge {
             name,
             raw_spec,
-            ctx: tree.edge_rule(Some(ROOT), name, raw_spec).ok()?,
+            ctx: rule_of_new_edge(tree, Some(ROOT), name, raw_spec)?,
             to: None,
         });
         named.entry(name).or_default().push(0);
@@ -123,7 +123,7 @@ pub(super) fn npm10_load_contexts<'a>(
         let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
         let mut edges = Vec::new();
         for (dep, (raw_spec, _)) in edge_specs(entry, is_top, legacy_peer_deps) {
-            let edge_ctx = tree.edge_rule(ctx, dep, raw_spec).ok()?;
+            let edge_ctx = rule_of_new_edge(tree, ctx, dep, raw_spec)?;
             let to = loaded_resolve(&index, loc, dep);
             if let (Some(to), Some(_)) = (to, edge_ctx) {
                 nodes[to].ctx = edge_ctx;
@@ -207,9 +207,8 @@ fn npm10_reload_named(
         if to == nodes[at].edges[pos].to {
             continue;
         }
-        let ctx = tree
-            .edge_rule(nodes[at].ctx, name, nodes[at].edges[pos].raw_spec)
-            .ok()?;
+        let edge = &nodes[at].edges[pos];
+        let ctx = rule_of_reloaded_edge(tree, nodes[at].ctx, edge.ctx, name, edge.raw_spec)?;
         nodes[at].edges[pos].ctx = ctx;
         nodes[at].edges[pos].to = to;
         if to == Some(id) && ctx.is_some() {
