@@ -25,7 +25,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
       const verified = await fetchIntoCache(x.getFetcher, spec, cacheOpts);
       onDownloaded();
       if (!leftToNpm) {
-        await unpackFromCache(ensureClient(opts), spec, verified);
+        await unpackFromCache(ensureClient(opts), req.location, verified);
       }
       return;
     }

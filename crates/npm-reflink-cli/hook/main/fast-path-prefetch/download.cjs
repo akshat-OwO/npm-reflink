@@ -142,7 +142,7 @@ async function fetchIntoCache(getFetcher, spec, opts) {
   return fetcher.integrity && String(fetcher.integrity);
 }
 
-async function unpackFromCache(worker, spec, verified) {
+async function unpackFromCache(worker, location, verified) {
   const sha512 = pickSha512(verified);
   const sha1 = sha512 ? null : sha1OnlyIntegrity(verified);
   if (!sha512 && !sha1) {
@@ -153,7 +153,7 @@ async function unpackFromCache(worker, spec, verified) {
   );
   if (!res || !res.ok || res.ingested === 'not-cached') {
     debugLog(
-      `prefetch: ${spec} not unpacked yet` +
+      `prefetch: ${location} not unpacked yet` +
         ` (${res ? res.error || res.ingested : 'worker unavailable'})`,
     );
   }

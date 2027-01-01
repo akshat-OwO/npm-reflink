@@ -79,6 +79,29 @@ fn cold_install_fetches_entries_without_a_sha512() {
     assert!(tarball_requests(&f.take_requests()).is_empty());
 }
 
+#[cfg(test)]
+fn bin_that_declines_worker_requests(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let wrapper = dir.join("npm-reflink-declines");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = worker ]; then
+  while read -r request; do
+    id="${{request#*\"id\":}}"
+    printf '{{"id":%s,"ok":false,"error":"declined"}}\n' "${{id%%,*}}"
+  done
+  exit 0
+fi
+exec '{}' "$@"
+"#,
+        bin_path().display()
+    );
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
 #[test]
 fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
     if !assert_npm_available() {
@@ -145,26 +168,31 @@ fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
     assert_eq!(hooked_requests, sorted_requests(&f), "{log}");
     assert_same_install(&vanilla, &project);
 
-    let without_worker = project_at("without-worker");
+    let declined = project_at("declined");
     let store = f.dir("other-store");
+    let bin = bin_that_declines_worker_requests(f.scratch.path());
     let out = f
         .hooked(
-            &without_worker,
+            &declined,
             &f.dir("other-cache"),
             &store,
             CI,
-            &[("NPM_REFLINK_WORKER_TIMEOUT_MS", "1")],
+            &[("NPM_REFLINK_BIN", bin.to_str().unwrap())],
         )
         .output()
         .unwrap();
     assert_ok(&out, "npm ci when the worker unpacks nothing");
     let log = stderr_str(&out);
-    assert!(log.contains("not unpacked yet"), "{log}");
+    assert_eq!(
+        log.matches("not unpacked yet (declined)").count(),
+        4,
+        "{log}"
+    );
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(sorted_requests(&f), hooked_requests, "{log}");
     assert_eq!(store_entry_dirs(&store).len(), 4, "{log}");
-    assert_same_install(&vanilla, &without_worker);
+    assert_same_install(&vanilla, &declined);
 }
 
 #[test]

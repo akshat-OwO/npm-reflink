@@ -100,7 +100,7 @@ function attachPrefetch(h) {
       } finally {
         onDownloaded();
       }
-      await unpackFromCache(worker, spec, verified);
+      await unpackFromCache(worker, req.location, verified);
       noteTimeline('lastStored');
       return false;
     }

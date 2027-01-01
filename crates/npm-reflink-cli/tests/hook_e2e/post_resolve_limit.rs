@@ -181,10 +181,13 @@ const { postResolveDownloads } = require(process.argv[1]);
 const SHA512 = `sha512-${Buffer.alloc(64, 1).toString('base64')}`;
 const SHA1 = `sha1-${Buffer.alloc(20, 1).toString('base64')}`;
 const verified = { bare: SHA512, old: SHA1, slow: SHA512 };
+const logged = [];
+process.env.NPM_REFLINK_DEBUG = '1';
+process.stderr.write = (text) => logged.push(String(text));
 const requests = Object.keys(verified).map((name) => ({
   name,
   location: `node_modules/${name}`,
-  resolved: `https://registry.example.test/${name}.tgz`,
+  resolved: `https://registry.example.test/${name}.tgz?token=sample`,
   cacheOnly: true,
 }));
 const turn = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -234,6 +237,9 @@ process.exitCode = 1;
   assert.deepEqual(failing.asked, early, 'nothing is unpacked before the last download');
   failing.finishSlow();
   assert.equal(await failing.downloads.stored(requests), null, 'a failed unpack fails a download');
+  for (const { location } of requests) {
+    assert.ok(logged.join('').includes(`${location} not unpacked yet`), logged.join(''));
+  }
 
   const stuck = start(() => new Promise(() => {}));
   await turn();
@@ -241,9 +247,10 @@ process.exitCode = 1;
   stuck.finishSlow();
   await leaving;
   assert.deepEqual(stuck.asked, early, 'a tarball left to npm is unpacked');
+  assert.ok(!logged.join('').includes('sample'), `a URL is logged: ${logged.join('')}`);
   process.exitCode = 0;
 })().catch((err) => {
-  console.error(err);
+  console.log(err);
   process.exit(1);
 });
 "#;
