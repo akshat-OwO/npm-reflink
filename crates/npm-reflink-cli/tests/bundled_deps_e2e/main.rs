@@ -37,4 +37,6 @@ mod shapes;
 #[cfg(test)]
 mod support;
 #[cfg(test)]
+mod unneeded;
+#[cfg(test)]
 mod unshipped;

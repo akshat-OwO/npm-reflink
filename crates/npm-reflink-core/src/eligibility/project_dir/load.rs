@@ -1,13 +1,14 @@
 use super::*;
 
 fn bundle_that_loses_a_package<'p>(plan: &'p Plan, lockfile: &Lockfile<'_>) -> Option<&'p str> {
+    let skips = &plan.unpack_skips;
     let mut lost: BTreeMap<&str, &str> = lockfile
         .packages
         .iter()
         .flatten()
         .filter(|(_, entry)| entry.extraneous && entry.in_bundle)
         .filter_map(|(path, _)| Some((path.as_ref(), path.rsplit_once("/node_modules/")?.0)))
-        .filter(|(path, _)| !plan.unpack_skips.bundled.contains(*path))
+        .filter(|(path, _)| !skips.bundled.contains(*path) && !skips.unread_copies.contains(*path))
         .collect();
     if lost.is_empty() || plan.is_linked() {
         return None;
