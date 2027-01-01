@@ -1,3 +1,5 @@
+use std::os::unix::fs::PermissionsExt as _;
+
 use super::*;
 
 const FOLDER: &str = "packages/ws";
@@ -13,6 +15,11 @@ const where = path.relative(root, process.cwd());
 const name = process.env.npm_package_name;
 fs.appendFileSync(path.join(root, 'events.log'), `${event} ${where} ${name} ${seen}\\n`);
 if (event === 'postinstall' && fs.existsSync(path.join(root, 'fail'))) process.exit(3);
+";
+
+const RECORDING_SHELL: &str = "\
+#!/bin/sh
+echo \"$npm_lifecycle_event $npm_package_name $2\" >> \"$INIT_CWD/events.log\"
 ";
 
 struct Step {
@@ -181,4 +188,106 @@ fn a_linked_folders_failing_script_ends_as_with_npm() {
         },
     ];
     run_as_npm_does(&h, "failing", &files, &steps);
+}
+
+fn project_with_gyp_folders(h: &Harness) -> Files {
+    let shell = h.tmp.path().join("recording-shell");
+    fs::write(&shell, RECORDING_SHELL).unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+    let npmrc = format!(
+        "registry={}/\nscript-shell={}\n",
+        h.registry.url(""),
+        shell.display()
+    );
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "keep": "^1.0.0", "tested": "file:tools/tested", "bare": "file:tools/bare", "off": "file:tools/off" },
+    });
+    let scripts = json!({ "test": "node test.js" });
+    let folders = [
+        (FOLDER, json!({ "name": "ws", "scripts": scripts })),
+        (
+            "tools/tested",
+            json!({ "name": "tested", "scripts": scripts }),
+        ),
+        ("tools/bare", json!({ "name": "bare" })),
+        (
+            "tools/off",
+            json!({ "name": "off", "scripts": scripts, "gypfile": false }),
+        ),
+    ];
+    let mut files: Files = vec![
+        (".npmrc".to_owned(), npmrc),
+        ("package.json".to_owned(), manifest.to_string()),
+    ];
+    for (folder, mut manifest) in folders {
+        manifest["version"] = json!("1.0.0");
+        files.push((format!("{folder}/package.json"), manifest.to_string()));
+        files.push((format!("{folder}/binding.gyp"), "{}\n".to_owned()));
+    }
+    let dir = h.dir("gyp");
+    write_project(&dir, &files);
+    h.npm(&dir, false, &["install", "--package-lock-only"]);
+    let lockfile = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    files.push(("package-lock.json".to_owned(), lockfile));
+    files
+}
+
+#[test]
+fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let files = project_with_gyp_folders(&h);
+    let keep: fn(&Path) = |_| {};
+    let steps = [
+        Step {
+            label: "fresh",
+            before: |dir| {
+                let path = dir.join("package-lock.json");
+                let mut lockfile: Value =
+                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                for (_, entry) in lockfile["packages"].as_object_mut().unwrap() {
+                    entry.as_object_mut().unwrap().remove("hasInstallScript");
+                }
+                fs::write(
+                    path,
+                    serde_json::to_string_pretty(&lockfile).unwrap() + "\n",
+                )
+                .unwrap();
+            },
+            command: &["ci"],
+            path: "done",
+        },
+        Step {
+            label: "saved by an install",
+            before: keep,
+            command: &["install"],
+            path: "noop",
+        },
+        Step {
+            label: "without a lockfile, ignored",
+            before: |dir| {
+                fs::remove_dir_all(dir.join("node_modules")).unwrap();
+                fs::remove_file(dir.join("package-lock.json")).unwrap();
+            },
+            command: &["install", "--ignore-scripts"],
+            path: "done-after-resolve",
+        },
+    ];
+    let events = run_as_npm_does(&h, "gyp", &files, &steps);
+    if npm_major_version().is_some_and(|major| major < 12) {
+        assert!(
+            events.contains("install tested node-gyp rebuild"),
+            "{events}"
+        );
+    }
+    let saved = fs::read_to_string(h.tmp.path().join("gyp-hooked/package-lock.json")).unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    let marked = |folder: &str| saved["packages"][folder]["hasInstallScript"] == json!(true);
+    assert!(marked("tools/tested") && marked("tools/bare") && marked(FOLDER));
+    assert!(!marked("tools/off"));
 }

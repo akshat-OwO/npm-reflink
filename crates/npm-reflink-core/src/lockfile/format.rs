@@ -9,6 +9,36 @@ use serde::{
 pub(crate) struct LockfileFormat {
     pub(crate) requires: bool,
     pub(crate) legacy_dependencies: LegacyDependencies,
+    pub(crate) root_flags: RootFlags,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RootFlags {
+    #[serde(deserialize_with = "is_true")]
+    pub(super) dev: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) optional: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) dev_optional: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) peer: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) extraneous: bool,
+}
+
+impl RootFlags {
+    pub(crate) fn names(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.dev, "dev"),
+            (self.optional, "optional"),
+            (self.dev_optional, "devOptional"),
+            (self.peer, "peer"),
+            (self.extraneous, "extraneous"),
+        ]
+        .into_iter()
+        .filter_map(|(is_set, name)| is_set.then_some(name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

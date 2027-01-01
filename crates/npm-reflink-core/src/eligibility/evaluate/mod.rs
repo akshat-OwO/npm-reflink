@@ -23,6 +23,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) lockfile_raw: Option<&'a str>,
+    pub(super) resolved_by_npm: bool,
 }
 
 pub(super) struct PlanBuilder<'a, 's, S> {
@@ -436,6 +437,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             left_out_in_tree: built.left_out_in_tree,
             link_target_bins: built.link_target_bins,
             workspace_link_bins: built.workspace_link_bins,
+            linked_folders: built.linked_folders,
         },
         effective,
         built.bins,

@@ -360,7 +360,11 @@ fn names_the_saved_root(
     manifests: &ProjectManifests<'_>,
 ) -> bool {
     plan.recomputed.agreed_root.as_ref().is_none_or(|locked| {
-        let locked = (locked.name.as_deref(), locked.version.as_deref());
-        saved_root(locked, plan, manifests) == (hidden.name.as_deref(), hidden.version.as_deref())
+        let unsaved = plan.recomputed.unsaved_root.as_ref();
+        let flags = unsaved.map_or(locked.flags, |original| original.flags);
+        let name_and_version = (locked.name.as_deref(), locked.version.as_deref());
+        saved_root(name_and_version, plan, manifests)
+            == (hidden.name.as_deref(), hidden.version.as_deref())
+            && flags == hidden.format.root_flags
     })
 }

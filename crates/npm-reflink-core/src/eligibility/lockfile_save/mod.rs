@@ -63,6 +63,7 @@ pub(super) fn outdated_format(
     let LockfileFormat {
         requires,
         legacy_dependencies: legacy,
+        ..
     } = lockfile.format;
     let lists_legacy = saved < 3
         && packages

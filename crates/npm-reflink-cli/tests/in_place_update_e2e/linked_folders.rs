@@ -486,3 +486,52 @@ fn a_folder_outside_the_project_stays_as_with_npm() {
         }
     }
 }
+
+#[test]
+fn an_omitted_folder_loses_its_redundant_name_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let mut files = project_with_folders(&h, "named", &json!({ "shared": "^1.0.0" }));
+    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
+    let moved = manifest["dependencies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ws")
+        .unwrap();
+    manifest["devDependencies"]["ws"] = moved;
+    files[0].1 = manifest.to_string();
+    files.retain(|(file, _)| file != "package-lock.json");
+    let files = locked(&h, "named", files);
+    let named = files.iter().cloned().map(|(file, text)| {
+        if file != "package-lock.json" {
+            return (file, text);
+        }
+        let mut lockfile: Value = serde_json::from_str(&text).unwrap();
+        let entry = lockfile["packages"][FOLDER].as_object_mut().unwrap();
+        assert!(!entry.contains_key("name"));
+        entry.insert("name".to_owned(), json!("ws"));
+        let text = serde_json::to_string_pretty(&lockfile).unwrap() + "\n";
+        (file, text)
+    });
+    let named: Files = named.collect();
+    let [vanilla, hooked] = ["named-vanilla", "named-hooked"].map(|side| h.dir(side));
+    for (args, path) in [
+        (["ci", "--omit=dev"], "done"),
+        (["install", "--omit=dev"], "noop"),
+    ] {
+        for dir in [&vanilla, &hooked] {
+            write_project(dir, &named);
+        }
+        let plain = h.npm(&vanilla, false, &args);
+        let fast = h.npm(&hooked, true, &args);
+        let stderr = stderr_str(&fast);
+        assert!(
+            stderr.contains(&format!("fast-path status={path}")),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{args:?}");
+        assert_projects_match(&vanilla, &hooked);
+    }
+}

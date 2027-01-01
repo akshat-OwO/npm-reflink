@@ -217,6 +217,7 @@ pub(crate) fn top_entry_from_disk(
     manifest: &Manifest<'_>,
     folder: Option<&str>,
     bin_dir: &BinDir<'_>,
+    built_with_gyp: bool,
     lock_entry: &Map<String, Value>,
 ) -> TopEntry {
     let modeled = |key: &str| {
@@ -231,6 +232,9 @@ pub(crate) fn top_entry_from_disk(
     let Some(mut entry) = top_entry_meta(pkg, manifest, folder, bin_dir) else {
         return TopEntry::Unmodeled;
     };
+    if built_with_gyp {
+        entry.insert("hasInstallScript".to_owned(), Value::Bool(true));
+    }
     for key in DEP_FLAG_KEYS {
         if let Some(flag) = lock_entry.get(key) {
             entry.insert(key.to_owned(), flag.clone());

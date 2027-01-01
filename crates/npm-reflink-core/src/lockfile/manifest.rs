@@ -234,8 +234,33 @@ impl<'a> Manifest<'a> {
         {
             return true;
         }
+        self.allows_gyp_build(package_dir)
+    }
+
+    fn allows_gyp_build(&self, package_dir: &Path) -> bool {
         !matches!(self.gypfile, Some(serde_json::Value::Bool(false)))
             && package_dir.join("binding.gyp").is_file()
+    }
+
+    fn has_script(&self, event: &str) -> bool {
+        self.scripts.get(event).is_some_and(|cmd| !cmd.is_empty())
+    }
+
+    pub(crate) fn needs_gyp_build(&self, package_dir: &Path) -> bool {
+        !self.has_script("preinstall")
+            && !self.has_script("install")
+            && self.allows_gyp_build(package_dir)
+    }
+
+    pub(crate) fn npm_builds_folder_with_gyp(&self, folder: &Path) -> bool {
+        self.needs_gyp_build(folder) && (!self.scripts.is_empty() || declares_scripts(folder))
+    }
+
+    pub(crate) fn folder_install_scripts(
+        &self,
+        built_with_gyp: bool,
+    ) -> Vec<(&'static str, String)> {
+        self.install_scripts(built_with_gyp, true)
     }
 
     pub fn resolve_install_scripts(
@@ -243,49 +268,44 @@ impl<'a> Manifest<'a> {
         package_dir: &Path,
         include_prepare: bool,
     ) -> Vec<(&'static str, String)> {
+        self.install_scripts(self.needs_gyp_build(package_dir), include_prepare)
+    }
+
+    fn install_scripts(
+        &self,
+        built_with_gyp: bool,
+        include_prepare: bool,
+    ) -> Vec<(&'static str, String)> {
         let mut out: Vec<(&'static str, String)> = Vec::new();
-        let has_preinstall = self
-            .scripts
-            .get("preinstall")
-            .filter(|cmd| !cmd.is_empty())
-            .map(|cmd| {
-                out.push(("preinstall", cmd.as_ref().to_owned()));
-            })
-            .is_some();
-
-        let has_install = self
-            .scripts
-            .get("install")
-            .filter(|cmd| !cmd.is_empty())
-            .map(|cmd| {
-                out.push(("install", cmd.as_ref().to_owned()));
-            })
-            .is_some();
-
-        if !has_preinstall
-            && !has_install
-            && !matches!(self.gypfile, Some(serde_json::Value::Bool(false)))
-            && package_dir.join("binding.gyp").is_file()
-        {
-            out.push(("install", "node-gyp rebuild".to_owned()));
+        for event in ["preinstall", "install", "postinstall", "prepare"] {
+            if event == "prepare" && !include_prepare {
+                continue;
+            }
+            match self.scripts.get(event).filter(|cmd| !cmd.is_empty()) {
+                Some(cmd) => out.push((event, cmd.as_ref().to_owned())),
+                None if event == "install" && built_with_gyp => {
+                    out.push((event, "node-gyp rebuild".to_owned()));
+                }
+                None => {}
+            }
         }
-
-        if let Some(cmd) = self
-            .scripts
-            .get("postinstall")
-            .filter(|cmd| !cmd.is_empty())
-        {
-            out.push(("postinstall", cmd.as_ref().to_owned()));
-        }
-
-        if include_prepare
-            && let Some(cmd) = self.scripts.get("prepare").filter(|cmd| !cmd.is_empty())
-        {
-            out.push(("prepare", cmd.as_ref().to_owned()));
-        }
-
         out
     }
+}
+
+fn declares_scripts(folder: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Declared {
+        scripts: Option<serde_json::Value>,
+    }
+
+    fs::read_to_string(folder.join("package.json"))
+        .ok()
+        .and_then(|text| {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            serde_json::from_str::<Declared>(text).ok()
+        })
+        .is_some_and(|manifest| manifest.scripts.is_some_and(|scripts| scripts.is_object()))
 }
 
 pub(super) fn own_cow_map(

@@ -333,6 +333,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     }
 }
 
@@ -385,8 +386,7 @@ fn digest(
     entries: &[(&str, &[&str], &[&str])],
     runs: &[&str],
 ) -> Option<String> {
-    let plan = plan(nodes);
-    let packages = packages(entries);
+    let (plan, packages) = (plan(nodes), packages(entries));
     let scripts: Vec<_> = runs.iter().map(|loc| script(loc)).collect();
     plan_build_candidates(&plan, &packages, &scripts, &[], Path::new("/nonexistent"))
         .into_iter()

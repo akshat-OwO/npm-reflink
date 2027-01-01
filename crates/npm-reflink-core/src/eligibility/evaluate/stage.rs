@@ -17,6 +17,7 @@ pub(super) struct BuiltPlanStage {
     pub(super) funding_with_listed_skips: Option<FundingCount>,
     pub(super) bins: BinEdits,
     pub(super) has_bundlers: bool,
+    pub(super) linked_folders: LinkedFolders,
 }
 
 #[allow(
@@ -66,6 +67,7 @@ pub(super) fn build_plan_stage<'a>(
         manifests,
         cwd,
         lockfile_raw,
+        resolved_by_npm,
     };
     let mut builder = PlanBuilder {
         nodes: Vec::with_capacity(packages.len()),
@@ -83,7 +85,10 @@ pub(super) fn build_plan_stage<'a>(
         skips_omitted_checks: std::cell::OnceCell::new(),
     };
     let (opt_os, opt_cpu, opt_libc) = skip_inputs.host;
-    let links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
+    let mut links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
+    let mut linked_folders = std::mem::take(&mut links.folders);
+    linked_folders.unlinked_workspaces =
+        workspaces_without_a_link(effective.install_strategy, workspace_paths, graph);
     builder.plan_entries(&context, links, engine_eval)?;
     let PlanBuilder {
         nodes,
@@ -165,5 +170,6 @@ pub(super) fn build_plan_stage<'a>(
         funding_with_listed_skips,
         bins,
         has_bundlers,
+        linked_folders,
     })
 }

@@ -104,6 +104,8 @@ When a script fails, npm leaves the packages that were in the folder before and 
 
 The folder's `preinstall`, `install`, `postinstall` and `prepare` scripts run as with npm. npm 12 runs them only with `dangerously-allow-all-scripts` or an `allowScripts` entry for the folder; npm does the install when there is such an entry.
 
+A lockfile entry can repeat the folder's own name in `name`. npm drops it when it next saves the entry, also for a folder that `--omit` leaves out.
+
 A folder outside the project, such as `file:..`, only gets a link. npm doesn't install its dependencies, and neither does npm-reflink. When npm would write to the folder, npm does the install.
 
 `npm-reflink plan` names the condition when a link sends the install to npm:
@@ -119,6 +121,14 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 - A dependency asks for another folder or for a version the folder doesn't have.
 - npm skips the folder's package on this platform or Node version, or the lockfile marks the folder extraneous.
 - `install-strategy=linked`, or an `allow-directory` value that refuses the link.
+
+### Folders npm builds with node-gyp
+
+npm adds `install: node-gyp rebuild` to a linked folder or workspace that has a `binding.gyp`, no `preinstall` or `install` script and no `"gypfile": false`. It does so while it collects the scripts to run, also with `--ignore-scripts` or when it then refuses to run them, and saves `hasInstallScript` in both lockfiles.
+
+- When the folder comes from the lockfile, npm does this only if its `package.json` has a `scripts` object, even an empty one. Without a lockfile a hoisted install needs no `scripts`.
+- npm skips folders that `--omit` leaves out.
+- With `install-strategy=linked` npm also marks the project itself, and skips workspaces that have no link in `node_modules`.
 
 ### Folders nothing links to any more
 
@@ -188,7 +198,8 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 
 - npm moves duplicate dependencies to `optionalDependencies`, wraps a funding string in `{"url": …}`, uses the `type` of a license object and drops empty fields.
 - Before 11.11.0 npm omits `libc` even inside bundles.
-- Building a package with `binding.gyp` and no install script sets `hasInstallScript`.
+- Building a package with `binding.gyp` and no install script sets `hasInstallScript`. [Linked folders](#folders-npm-builds-with-node-gyp) have their own rule.
+- `npm install` saves the root's `dev`, `optional`, `devOptional`, `peer` and `extraneous` flags in both lockfiles. With `--no-save` the Hidden Lockfile keeps the flags npm loaded, even when it calculated new ones.
 - The root name comes from `package.json` or, if absent, the directory name.
 
 ### Dependency flags

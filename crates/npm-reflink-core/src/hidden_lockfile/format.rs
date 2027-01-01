@@ -199,7 +199,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
 
     packages.remove("");
 
-    let mut root = root_flags(source_obj);
+    let mut root = root_flags(source_obj, plan);
     if plan.command == InstallCommand::Ci && plan.recomputed.unsaved_root.is_none() {
         for key in ["name", "version"] {
             if let Some(value) = source_obj.get(key) {
@@ -240,8 +240,15 @@ pub(super) fn saved_root<'t>(
     )
 }
 
-fn root_flags(source: &Map<String, Value>) -> Map<String, Value> {
+fn root_flags(source: &Map<String, Value>, plan: &Plan) -> Map<String, Value> {
     const DEP_FLAGS: [&str; 5] = ["dev", "optional", "devOptional", "peer", "extraneous"];
+    if let Some(original) = &plan.recomputed.unsaved_root {
+        return original
+            .flags
+            .names()
+            .map(|name| (name.to_owned(), Value::Bool(true)))
+            .collect();
+    }
     source
         .iter()
         .filter(|(key, _)| DEP_FLAGS.contains(&key.as_str()))

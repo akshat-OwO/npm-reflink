@@ -171,9 +171,17 @@ pub struct Plan {
     pub(crate) top_entries: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
     pub(crate) workspace_entry_text: EntryTexts,
+    #[serde(skip)]
+    pub(crate) built_with_gyp: BTreeSet<String>,
 }
 
 impl Plan {
+    pub(crate) fn installs_at_root(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.path.starts_with("node_modules/"))
+    }
+
     pub(crate) fn rebuilds(&self, node: &PlannedNode) -> bool {
         self.rebuild_bundle || !node.installed_from_bundle()
     }
@@ -471,8 +479,7 @@ impl Plan {
         self.linked
             .as_ref()
             .and_then(|l| l.source_lockfile_paths.get(node_path))
-            .map(String::as_str)
-            .unwrap_or(node_path)
+            .map_or(node_path, String::as_str)
     }
 
     pub fn is_store_link(&self, node_path: &str) -> bool {

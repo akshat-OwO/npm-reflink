@@ -71,6 +71,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             non_ws_link_outcomes,
             handled_non_ws_link_targets,
             mut omitted_link_errors,
+            ..
         } = links;
         for (loc, entry) in packages {
             let loc_str = loc.as_ref();

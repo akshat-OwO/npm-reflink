@@ -28,12 +28,17 @@ pub use self::{
     noop_check::is_tree_up_to_date,
     rewrite::{HiddenLockfileRewrite, rewrite_hidden_lockfile_format},
 };
-use crate::eligibility::{Plan, normalizes_bin_on_materialize, rfind_nm_sep};
+use crate::{
+    eligibility::{Plan, normalizes_bin_on_materialize, rfind_nm_sep},
+    lockfile::RootFlags,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct RootHeader {
     pub(crate) name: Option<String>,
     pub(crate) version: Option<String>,
+    #[serde(flatten)]
+    pub(crate) flags: RootFlags,
 }
 
 pub const HIDDEN_LOCKFILE_REL: &str = "node_modules/.package-lock.json";

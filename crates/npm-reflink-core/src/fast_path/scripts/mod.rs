@@ -287,19 +287,22 @@ pub(crate) struct NodeScriptInfo<'a> {
     pub(crate) events: Vec<(LifecycleEvent, String)>,
 }
 
-pub(crate) fn read_pkg_install_scripts(
-    dir: &Path,
-    include_prepare: bool,
-) -> Vec<(LifecycleEvent, String)> {
-    let manifest = fs::read(dir.join("package.json"))
+pub(crate) fn read_pkg_manifest(dir: &Path) -> Manifest<'static> {
+    fs::read(dir.join("package.json"))
         .ok()
         .and_then(|bytes| {
             let text = String::from_utf8_lossy(&bytes);
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             Manifest::parse(text).ok().map(Manifest::into_owned)
         })
-        .unwrap_or_default();
-    manifest
+        .unwrap_or_default()
+}
+
+pub(crate) fn read_pkg_install_scripts(
+    dir: &Path,
+    include_prepare: bool,
+) -> Vec<(LifecycleEvent, String)> {
+    read_pkg_manifest(dir)
         .resolve_install_scripts(dir, include_prepare)
         .into_iter()
         .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
