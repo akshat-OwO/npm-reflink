@@ -127,7 +127,9 @@ npm adds `install: node-gyp rebuild` to a linked folder or workspace that has a 
 
 - When the folder comes from the lockfile, npm does this only if its `package.json` has a `scripts` object, even an empty one. Without a lockfile a hoisted install needs no `scripts`.
 - npm skips folders that `--omit` leaves out.
-- With `install-strategy=linked` npm also marks the project itself, and skips workspaces that have no link in `node_modules`.
+- With `install-strategy=linked` npm also marks the project itself, and only the workspaces it links:
+  - those the root project lists under their own name in a dependency section that `--omit` doesn't name
+  - those a workspace or an installed package needs as a dependency that isn't optional or omitted
 
 ### Folders nothing links to any more
 

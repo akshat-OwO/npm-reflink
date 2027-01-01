@@ -18,6 +18,8 @@ function npmAddsGypInstall(manifest, folder, sharesManifest) {
 
 function manifestsBuiltWithGyp(tree, options) {
   const linked = options.installStrategy === 'linked';
+  const omit = new Set(options.omit);
+  const rootDependencies = linked ? linkedRootDependencies(tree.package, omit) : null;
   let absent = null;
   const isAbsent = (node) => {
     absent ||= new Set([...omittedPackages(tree, options), ...packagesMarkedSkipped(tree)]);
@@ -29,7 +31,7 @@ function manifestsBuiltWithGyp(tree, options) {
   }
   for (const node of tree.inventory.values()) {
     const manifest = node.isLink && node.target ? node.target.package : null;
-    if (!manifest || (linked && !isOtherPackagesDependency(node, tree))) {
+    if (!manifest || (linked && !isLinkedByNpm(node, rootDependencies, omit))) {
       continue;
     }
     const sharesManifest = !linked && node.package === manifest;
@@ -40,16 +42,33 @@ function manifestsBuiltWithGyp(tree, options) {
   return built;
 }
 
-function isOtherPackagesDependency(link, tree) {
-  return [...link.edgesIn].some(
-    ({ type, from, name }) =>
-      from !== link.target && (type !== 'workspace' || declaresDependency(tree.package, name)),
+function linkedRootDependencies(manifest, omit) {
+  const sections = {
+    ...manifest.dependencies,
+    ...(omit.has('dev') ? null : manifest.devDependencies),
+    ...(omit.has('optional') ? null : manifest.optionalDependencies),
+    ...(omit.has('peer') ? null : manifest.peerDependencies),
+  };
+  return new Set(Object.keys(sections));
+}
+
+function isLinkedByNpm({ target, edgesIn }, rootDependencies, omit) {
+  return (
+    rootDependencies.has(target.packageName || target.name) ||
+    [...edgesIn].some((edge) => isLinkedFor(edge, target, omit))
   );
 }
 
-function declaresDependency(manifest, name) {
-  const sections = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
-  return sections.some((section) => name in Object(manifest[section]));
+function isLinkedFor(edge, target, omit) {
+  const { from } = edge;
+  if (edge.optional || edge.bundled || from.extraneous) {
+    return false;
+  }
+  if (!from.isProjectRoot && !from.isWorkspace) {
+    return !from.inert && !from.shouldOmit(omit);
+  }
+  const isOmitted = (edge.dev && omit.has('dev')) || (edge.peer && omit.has('peer'));
+  return !isOmitted && !(from.isProjectRoot && target.isWorkspace);
 }
 
 function withInstallScriptMarks(manifests, save) {

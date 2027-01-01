@@ -87,8 +87,7 @@ pub(super) fn build_plan_stage<'a>(
     let (opt_os, opt_cpu, opt_libc) = skip_inputs.host;
     let mut links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
     let mut linked_folders = std::mem::take(&mut links.folders);
-    linked_folders.unlinked_workspaces =
-        workspaces_without_a_link(effective.install_strategy, workspace_paths, graph);
+    linked_folders.unlinked_workspaces = workspaces_without_a_link(&context);
     builder.plan_entries(&context, links, engine_eval)?;
     let PlanBuilder {
         nodes,

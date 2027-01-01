@@ -15,22 +15,59 @@ pub(super) fn real_folder(cwd: &Path, target: &str) -> Option<PathBuf> {
     Some(folder)
 }
 
-pub(in crate::eligibility) fn workspaces_without_a_link(
-    strategy: InstallStrategy,
-    workspaces: &BTreeSet<String>,
-    graph: &LockfileGraph<'_>,
-) -> BTreeSet<String> {
-    if strategy != InstallStrategy::Linked {
+pub(in crate::eligibility) fn workspaces_without_a_link(ctx: &PlanContext<'_>) -> BTreeSet<String> {
+    let PlanContext {
+        packages,
+        graph,
+        manifests,
+        effective,
+        ..
+    } = ctx;
+    if effective.install_strategy != InstallStrategy::Linked {
         return BTreeSet::new();
     }
-    let is_dependency = |loc: &str| {
-        let dependents = graph.edges_in.get(loc);
-        dependents.is_some_and(|dependents| dependents.iter().any(|(from, _)| *from != loc))
+    let omits = |kind| effective.omit.contains(&kind);
+    let root = &manifests.root;
+    let root_sections = [
+        (&root.dependencies, false),
+        (&root.dev_dependencies, omits(OmitType::Dev)),
+        (&root.optional_dependencies, omits(OmitType::Optional)),
+        (&root.peer_dependencies, omits(OmitType::Peer)),
+    ];
+    let entries: Vec<_> = packages.iter().collect();
+    let mut linked: BTreeSet<&str> = BTreeSet::new();
+    for ((loc, entry), edges) in entries.iter().zip(&graph.raw_edges) {
+        let is_workspace = manifests.workspaces.contains_key(loc.as_ref());
+        let is_installed = is_workspace
+            || !(ctx.omission.contains(loc.as_ref()) || ctx.inert.contains(loc.as_ref()));
+        if is_project_root(loc) || !is_installed {
+            continue;
+        }
+        let bundled = entry.normalized_bundle_dependencies();
+        let leaves_out = |edge: &RawEdge<'_>| {
+            (edge.dev && omits(OmitType::Dev)) || (edge.peer && omits(OmitType::Peer))
+        };
+        linked.extend(
+            edges
+                .iter()
+                .filter(|edge| !edge.optional && !bundled.contains(edge.name))
+                .filter(|edge| !(is_workspace && leaves_out(edge)))
+                .filter_map(|edge| resolve_link_target(packages, entries[edge.to].1)),
+        );
+    }
+    let is_root_dependency = |loc: &str, manifest: &Manifest<'_>| {
+        let name = crate::linked::name_from_folder(manifest.declared_name().unwrap_or(loc));
+        root_sections
+            .iter()
+            .any(|(section, omitted)| !omitted && section.contains_key(name.as_str()))
     };
-    workspaces
+    manifests
+        .workspaces
         .iter()
-        .filter(|loc| !is_dependency(loc))
-        .cloned()
+        .filter(|(loc, manifest)| {
+            !linked.contains(loc.as_str()) && !is_root_dependency(loc, manifest)
+        })
+        .map(|(loc, _)| loc.clone())
         .collect()
 }
 

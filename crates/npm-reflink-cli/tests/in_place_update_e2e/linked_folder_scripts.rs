@@ -43,17 +43,12 @@ fn project(h: &Harness, name: &str, scripts: &Value) -> Files {
         "bin": { "ws-tool": "record.js" },
         "dependencies": { "shared": "^1.0.0" },
     });
-    let mut files: Files = vec![
+    let files: Files = vec![
         ("package.json".to_owned(), manifest.to_string()),
         (format!("{FOLDER}/package.json"), folder.to_string()),
         (format!("{FOLDER}/record.js"), RECORD.to_owned()),
     ];
-    let dir = h.dir(name);
-    write_project(&dir, &files);
-    h.npm(&dir, false, &["install", "--package-lock-only"]);
-    let lockfile = fs::read_to_string(dir.join("package-lock.json")).unwrap();
-    files.push(("package-lock.json".to_owned(), lockfile));
-    files
+    with_lockfile(h, name, files)
 }
 
 fn run_as_npm_does(h: &Harness, name: &str, files: &Files, steps: &[Step]) -> String {
@@ -194,15 +189,19 @@ fn a_linked_folders_failing_script_ends_as_with_npm() {
     run_as_npm_does(&h, "failing", &files, &steps);
 }
 
-fn project_with_gyp_folders(h: &Harness) -> Files {
+fn npmrc_with_recording_shell(h: &Harness) -> String {
     let shell = h.tmp.path().join("recording-shell");
     fs::write(&shell, RECORDING_SHELL).unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
-    let npmrc = format!(
+    format!(
         "registry={}/\nscript-shell={}\n",
         h.registry.url(""),
         shell.display()
-    );
+    )
+}
+
+fn project_with_gyp_folders(h: &Harness) -> Files {
+    let npmrc = npmrc_with_recording_shell(h);
     let manifest = json!({
         "name": "in-place",
         "version": "1.0.0",
@@ -226,12 +225,24 @@ fn project_with_gyp_folders(h: &Harness) -> Files {
         (".npmrc".to_owned(), npmrc),
         ("package.json".to_owned(), manifest.to_string()),
     ];
+    add_gyp_folders(&mut files, folders);
+    with_lockfile(h, "gyp", files)
+}
+
+fn add_gyp_folders<F: Into<String>>(
+    files: &mut Files,
+    folders: impl IntoIterator<Item = (F, Value)>,
+) {
     for (folder, mut manifest) in folders {
+        let folder = folder.into();
         manifest["version"] = json!("1.0.0");
         files.push((format!("{folder}/package.json"), manifest.to_string()));
         files.push((format!("{folder}/binding.gyp"), "{}\n".to_owned()));
     }
-    let dir = h.dir("gyp");
+}
+
+fn with_lockfile(h: &Harness, name: &str, mut files: Files) -> Files {
+    let dir = h.dir(name);
     write_project(&dir, &files);
     h.npm(&dir, false, &["install", "--package-lock-only"]);
     let lockfile = fs::read_to_string(dir.join("package-lock.json")).unwrap();
@@ -297,4 +308,121 @@ fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
     }
     let lockfile = lockfile_of(&h.tmp.path().join("gyp-hooked"));
     assert!(is_marked(&lockfile, "tools/tested") && !is_marked(&lockfile, "tools/bare"));
+}
+
+fn project_with_gyp_workspaces(h: &Harness) -> Files {
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "keep": "^1.0.0", "prod": "1.0.0", "other": "file:packages/aliased" },
+        "devDependencies": { "dev": "1.0.0" },
+        "optionalDependencies": { "optional": "1.0.0" },
+        "peerDependencies": { "peer": "1.0.0" },
+    });
+    let user = json!({
+        "name": "user",
+        "version": "1.0.0",
+        "dependencies": { "ws": "1.0.0" },
+        "devDependencies": { "ws-dev": "1.0.0" },
+        "optionalDependencies": { "ws-optional": "1.0.0" },
+    });
+    let mut files: Files = vec![
+        (
+            ".npmrc".to_owned(),
+            npmrc_with_recording_shell(h) + "install-strategy=linked\n",
+        ),
+        ("package.json".to_owned(), manifest.to_string()),
+        ("packages/user/package.json".to_owned(), user.to_string()),
+    ];
+    let names = [
+        "alone",
+        "constructor",
+        "prod",
+        "dev",
+        "optional",
+        "peer",
+        "aliased",
+        "ws",
+        "ws-dev",
+        "ws-optional",
+    ];
+    let folders = names.map(|name| {
+        let manifest = json!({ "name": name, "scripts": { "test": "node test.js" } });
+        (format!("packages/{name}"), manifest)
+    });
+    add_gyp_folders(&mut files, folders);
+    with_lockfile(h, "gyp-workspaces", files)
+}
+
+fn marked_workspaces(dir: &Path) -> Vec<String> {
+    let lockfile = lockfile_of(dir);
+    let folders = lockfile["packages"].as_object().unwrap().keys();
+    folders
+        .filter(|folder| is_marked(&lockfile, folder))
+        .filter_map(|folder| folder.strip_prefix("packages/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn remove_trees_and_lockfile(dir: &Path) {
+    let packages = fs::read_dir(dir.join("packages")).unwrap();
+    for folder in packages
+        .map(|entry| entry.unwrap().path())
+        .chain([dir.to_owned()])
+    {
+        let tree = folder.join("node_modules");
+        if tree.exists() {
+            fs::remove_dir_all(tree).unwrap();
+        }
+    }
+    fs::remove_file(dir.join("package-lock.json")).unwrap();
+}
+
+#[test]
+fn workspaces_npm_builds_with_node_gyp_are_those_it_links() {
+    if !assert_npm_available() || !active_npm_supports_modern_linked_layout() {
+        return;
+    }
+    let h = Harness::new();
+    let files = project_with_gyp_workspaces(&h);
+    let keep: fn(&Path) = |_| {};
+    let steps = [
+        Step {
+            label: "fresh",
+            before: keep,
+            command: &["ci"],
+            path: "done",
+        },
+        Step {
+            label: "without a lockfile",
+            before: remove_trees_and_lockfile,
+            command: &["install", "--ignore-scripts"],
+            path: AFTER_RESOLVE,
+        },
+        Step {
+            label: "omitting",
+            before: |dir| {
+                let marked = ["dev", "optional", "peer", "prod", "ws", "ws-dev"];
+                assert_eq!(marked_workspaces(dir), marked);
+            },
+            command: &["ci", "--omit=dev", "--omit=optional", "--omit=peer"],
+            path: "done",
+        },
+        Step {
+            label: "omitting without a lockfile",
+            before: remove_trees_and_lockfile,
+            command: &[
+                "install",
+                "--ignore-scripts",
+                "--omit=dev",
+                "--omit=optional",
+                "--omit=peer",
+            ],
+            path: AFTER_RESOLVE,
+        },
+    ];
+    run_as_npm_does(&h, "gyp-workspaces", &files, &steps);
+    let marked = marked_workspaces(&h.tmp.path().join("gyp-workspaces-hooked"));
+    assert_eq!(marked, ["prod", "ws"]);
 }
