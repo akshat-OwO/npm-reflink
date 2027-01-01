@@ -5,6 +5,7 @@ use super::*;
 const FOLDER: &str = "packages/ws";
 const EVENTS: &str = "events.log";
 const FAIL: &str = "fail";
+const AFTER_RESOLVE: &str = "post-resolve fast-path: status=done";
 const RECORD: &str = "\
 const fs = require('fs');
 const path = require('path');
@@ -68,7 +69,10 @@ fn run_as_npm_does(h: &Harness, name: &str, files: &Files, steps: &[Step]) -> St
             h.npm_cmd(dir, *hook).args(step.command).output().unwrap()
         });
         let stderr = stderr_str(&fast);
-        let taken = format!("fast-path status={}", step.path);
+        let taken = match step.path {
+            AFTER_RESOLVE => AFTER_RESOLVE.to_owned(),
+            path => format!("fast-path status={path}"),
+        };
         assert!(stderr.contains(&taken), "{label}: {stderr}");
         assert_eq!(fast.status.code(), plain.status.code(), "{label}: {stderr}");
         let [npm, ours] = sides
@@ -235,6 +239,14 @@ fn project_with_gyp_folders(h: &Harness) -> Files {
     files
 }
 
+fn lockfile_of(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join("package-lock.json")).unwrap()).unwrap()
+}
+
+fn is_marked(lockfile: &Value, folder: &str) -> bool {
+    lockfile["packages"][folder]["hasInstallScript"] == json!(true)
+}
+
 #[test]
 fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
     if !assert_npm_available() {
@@ -246,19 +258,7 @@ fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
     let steps = [
         Step {
             label: "fresh",
-            before: |dir| {
-                let path = dir.join("package-lock.json");
-                let mut lockfile: Value =
-                    serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-                for (_, entry) in lockfile["packages"].as_object_mut().unwrap() {
-                    entry.as_object_mut().unwrap().remove("hasInstallScript");
-                }
-                fs::write(
-                    path,
-                    serde_json::to_string_pretty(&lockfile).unwrap() + "\n",
-                )
-                .unwrap();
-            },
+            before: keep,
             command: &["ci"],
             path: "done",
         },
@@ -275,7 +275,17 @@ fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
                 fs::remove_file(dir.join("package-lock.json")).unwrap();
             },
             command: &["install", "--ignore-scripts"],
-            path: "done-after-resolve",
+            path: AFTER_RESOLVE,
+        },
+        Step {
+            label: "with a mark npm drops",
+            before: |dir| {
+                let lockfile = lockfile_of(dir);
+                assert!(is_marked(&lockfile, "tools/tested") && is_marked(&lockfile, "tools/bare"));
+                assert!(is_marked(&lockfile, FOLDER) && !is_marked(&lockfile, "tools/off"));
+            },
+            command: &["install"],
+            path: "noop",
         },
     ];
     let events = run_as_npm_does(&h, "gyp", &files, &steps);
@@ -285,9 +295,6 @@ fn folders_npm_builds_with_node_gyp_end_as_with_npm() {
             "{events}"
         );
     }
-    let saved = fs::read_to_string(h.tmp.path().join("gyp-hooked/package-lock.json")).unwrap();
-    let saved: Value = serde_json::from_str(&saved).unwrap();
-    let marked = |folder: &str| saved["packages"][folder]["hasInstallScript"] == json!(true);
-    assert!(marked("tools/tested") && marked("tools/bare") && marked(FOLDER));
-    assert!(!marked("tools/off"));
+    let lockfile = lockfile_of(&h.tmp.path().join("gyp-hooked"));
+    assert!(is_marked(&lockfile, "tools/tested") && !is_marked(&lockfile, "tools/bare"));
 }

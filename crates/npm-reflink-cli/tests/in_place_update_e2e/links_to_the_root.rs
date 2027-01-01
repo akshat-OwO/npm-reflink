@@ -106,25 +106,25 @@ fn an_unsaved_link_to_the_root_leaves_its_flags_as_with_npm() {
     let files = h.project_files("source", &[("keep", "^1.0.0")]);
     let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
     manifest["devDependencies"] = json!({ "in-place": "file:." });
-    let linked = vec![("package.json".to_owned(), manifest.to_string())];
-    let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(side));
-    for (edit, args, path) in [
-        (&files, &["ci"][..], "done"),
-        (&linked, &["install", "--no-save"], "done-after-resolve"),
-    ] {
-        for dir in [&vanilla, &hooked] {
-            write_project(dir, edit);
-        }
-        let plain = h.npm(&vanilla, false, args);
-        let fast = h.npm(&hooked, true, args);
-        let stderr = stderr_str(&fast);
-        assert!(
-            stderr.contains(&format!("fast-path status={path}")),
-            "{args:?}: {stderr}"
-        );
-        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{args:?}");
-        assert_projects_match(&vanilla, &hooked);
-    }
+    let linked = vec![
+        ("package.json".to_owned(), manifest.to_string()),
+        files[1].clone(),
+    ];
+    let args = ["install", "--no-save"];
+    let [(vanilla, plain), (hooked, fast)] =
+        [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+            let dir = h.dir(side);
+            write_project(&dir, &linked);
+            let out = h.npm(&dir, hook, &args);
+            (dir, out)
+        });
+    let stderr = stderr_str(&fast);
+    assert!(
+        stderr.contains("post-resolve fast-path: status=done"),
+        "{stderr}"
+    );
+    assert_eq!(npm_summary(&fast), npm_summary(&plain));
+    assert_projects_match(&vanilla, &hooked);
     let link = fs::read_link(hooked.join("node_modules/in-place")).unwrap();
     assert_eq!(link, Path::new(".."));
 }

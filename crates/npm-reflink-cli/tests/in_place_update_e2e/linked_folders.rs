@@ -493,29 +493,27 @@ fn an_omitted_folder_loses_its_redundant_name_as_with_npm() {
         return;
     }
     let h = Harness::new();
-    let mut files = project_with_folders(&h, "named", &json!({ "shared": "^1.0.0" }));
-    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
-    let moved = manifest["dependencies"]
-        .as_object_mut()
-        .unwrap()
-        .remove("ws")
-        .unwrap();
-    manifest["devDependencies"]["ws"] = moved;
-    files[0].1 = manifest.to_string();
-    files.retain(|(file, _)| file != "package-lock.json");
-    let files = locked(&h, "named", files);
-    let named = files.iter().cloned().map(|(file, text)| {
-        if file != "package-lock.json" {
-            return (file, text);
-        }
-        let mut lockfile: Value = serde_json::from_str(&text).unwrap();
-        let entry = lockfile["packages"][FOLDER].as_object_mut().unwrap();
-        assert!(!entry.contains_key("name"));
-        entry.insert("name".to_owned(), json!("ws"));
-        let text = serde_json::to_string_pretty(&lockfile).unwrap() + "\n";
-        (file, text)
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "dependencies": { "keep": "^1.0.0" },
+        "devDependencies": { "ws": format!("file:{FOLDER}") },
     });
-    let named: Files = named.collect();
+    let folder = json!({ "name": "ws", "version": "1.0.0" });
+    let files = vec![
+        ("package.json".to_owned(), manifest.to_string()),
+        (format!("{FOLDER}/package.json"), folder.to_string()),
+    ];
+    let files = locked(&h, "named", files);
+    let unnamed = format!("\"{FOLDER}\": {{\n");
+    let named: Files = files
+        .into_iter()
+        .map(|(file, text)| {
+            let with_name = text.replace(&unnamed, &format!("{unnamed}      \"name\": \"ws\",\n"));
+            assert_eq!(with_name != text, file == "package-lock.json", "{text}");
+            (file, with_name)
+        })
+        .collect();
     let [vanilla, hooked] = ["named-vanilla", "named-hooked"].map(|side| h.dir(side));
     for (args, path) in [
         (["ci", "--omit=dev"], "done"),

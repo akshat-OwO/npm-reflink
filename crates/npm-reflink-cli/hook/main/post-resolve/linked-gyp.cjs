@@ -18,17 +18,22 @@ function npmAddsGypInstall(manifest, folder, sharesManifest) {
 
 function manifestsBuiltWithGyp(tree, options) {
   const linked = options.installStrategy === 'linked';
-  const absent = new Set([...omittedPackages(tree, options), ...packagesMarkedSkipped(tree)]);
+  let absent = null;
+  const isAbsent = (node) => {
+    absent ||= new Set([...omittedPackages(tree, options), ...packagesMarkedSkipped(tree)]);
+    return absent.has(node);
+  };
   const built = new Set();
   if (linked && npmAddsGypInstall(tree.package, tree.path, false)) {
     built.add(tree.package);
   }
   for (const node of tree.inventory.values()) {
     const manifest = node.isLink && node.target ? node.target.package : null;
-    if (!manifest || absent.has(node) || (linked && !isOtherPackagesDependency(node))) {
+    if (!manifest || (linked && !isOtherPackagesDependency(node))) {
       continue;
     }
-    if (npmAddsGypInstall(manifest, node.realpath, !linked && node.package === manifest)) {
+    const sharesManifest = !linked && node.package === manifest;
+    if (npmAddsGypInstall(manifest, node.realpath, sharesManifest) && !isAbsent(node)) {
       built.add(manifest);
     }
   }
