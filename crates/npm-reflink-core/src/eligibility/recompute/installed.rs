@@ -167,7 +167,7 @@ impl Plan {
                 .and_then(|all| all.get(loc.as_str()));
             locked.map(TarballFields::of_entry).as_ref() != Some(&*installed)
         });
-        if writes_later && self.recomputed.repeats_lockfile(&lockfile, lockfile_raw) {
+        if writes_later && self.recomputed.repeats_lockfile(&lockfile) {
             self.save_planned(lockfile_raw);
         }
         if let Some((removed, unmarked)) = edits {
@@ -293,7 +293,6 @@ impl Plan {
             && self.writes_lockfile_later()
             && self.recomputed.only_repeats(&[], &BTreeMap::new())
             && self.lists_installed_packages(hidden_raw, lockfile_raw)
-            && has_lines_as_by_npm(lockfile_raw)
     }
 
     fn lists_installed_packages(&self, hidden_raw: &str, lockfile_raw: &str) -> bool {

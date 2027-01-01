@@ -1,4 +1,8 @@
+mod npm_lines;
+
 use serde::{Deserialize, Serialize};
+
+pub(crate) use self::npm_lines::TextMismatch;
 
 const MAX_INDENT_CHARS: usize = 10;
 
@@ -40,83 +44,6 @@ impl JsonFormat {
 
     pub fn newline(&self) -> &str {
         &self.newline
-    }
-
-    pub(crate) fn matches_text(&self, text: &str) -> bool {
-        let nl = self.newline().as_bytes();
-        if nl.is_empty() || self.indent.contains('\n') {
-            return false;
-        }
-        let bytes = text.as_bytes();
-        if !bytes.starts_with(b"{") || !bytes[1..].starts_with(nl) {
-            return false;
-        }
-        let indent = self.indent.as_bytes();
-        let uniform = indent
-            .first()
-            .copied()
-            .filter(|&b| matches!(b, b' ' | b'\t') && indent.iter().all(|&c| c == b));
-        let mut pos = 1 + nl.len();
-        let mut depth: usize = 1;
-        let mut saw_requires = false;
-        let mut saw_body_line = false;
-        while pos < bytes.len() {
-            let Some(off) = memchr::memchr2(b'\n', b'\r', &bytes[pos..]) else {
-                return false;
-            };
-            let line_end = pos + off;
-            if !bytes[line_end..].starts_with(nl) {
-                return false;
-            }
-            let line = &bytes[pos..line_end];
-            let (level, rest) = match uniform {
-                Some(b) => {
-                    let run = line.iter().take_while(|&&c| c == b).count();
-                    if run % indent.len() != 0 {
-                        return false;
-                    }
-                    (run / indent.len(), &line[run..])
-                }
-                None => {
-                    let mut rest = line;
-                    let mut level = 0usize;
-                    while let Some(after) = rest.strip_prefix(indent) {
-                        level += 1;
-                        rest = after;
-                    }
-                    (level, rest)
-                }
-            };
-            let Some(&first) = rest.first() else {
-                return false;
-            };
-            if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
-                return false;
-            }
-            if matches!(first, b'}' | b']') {
-                let Some(next) = depth.checked_sub(1) else {
-                    return false;
-                };
-                depth = next;
-            } else {
-                if depth == 1 {
-                    if rest.starts_with(b"\"requires\"") {
-                        saw_requires = true;
-                    } else if saw_requires && rest.starts_with(b"\"lockfileVersion\"") {
-                        return false;
-                    }
-                }
-                saw_body_line = true;
-            }
-            if level != depth {
-                return false;
-            }
-            if matches!(rest.last(), Some(b'{' | b'[')) {
-                depth += 1;
-            }
-            pos = line_end + nl.len();
-        }
-        saw_body_line && depth == 0
     }
 }
 

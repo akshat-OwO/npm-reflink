@@ -19,8 +19,8 @@ pub(crate) use self::{
     noop_check::{HiddenEntries, NoopTree, SkipEntries, noop_tree_state},
     rewrite::keep_listed_skips,
     stringify::{
-        en_locale_cmp, js_array_index, stringify_nice, stringify_nice_nested, sw_entry_cmp,
-        sw_key_cmp,
+        SortKey, en_locale_cmp, js_array_index, stringify_nice, stringify_nice_nested,
+        sw_entry_cmp, sw_key_cmp,
     },
 };
 pub use self::{

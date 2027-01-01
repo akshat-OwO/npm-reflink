@@ -50,9 +50,10 @@ fn saved_lockfiles_describe_kept_packages(cwd: &Path, hidden: &Packages<'_>, pla
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return false,
         };
-        let Ok(saved) = Lockfile::parse(&raw) else {
+        let Ok(mut saved) = Lockfile::parse(&raw) else {
             return false;
         };
+        saved.read_git_urls_as_npm(plan.recomputed.npm_major);
         let Some(saved) = saved.packages.as_ref() else {
             return false;
         };

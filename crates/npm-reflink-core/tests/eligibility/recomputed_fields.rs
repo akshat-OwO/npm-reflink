@@ -233,11 +233,36 @@ fn the_root_name_and_version_come_from_package_json() {
 
     project.lock["version"] = Value::Null;
     project.write_lockfile();
-    let decision = eval_with_npm(project.dir.path(), NPM_12, &["install"]);
-    assert!(
-        matches!(&decision, Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { detail }) if detail.contains("npm rewrites the lockfile's `version`")),
-        "{decision:?}"
-    );
+    let plan = project.plan(NPM_12, &["install"]);
+    let saved = j(&plan.lockfile_save.unwrap().contents);
+    assert_eq!(saved["name"], folder);
+    assert_eq!(saved.get("version"), Some(&Value::Null));
+}
+
+#[test]
+fn an_outdated_version_at_the_top_is_saved_from_package_json() {
+    let mut project = Project::new(root_with(json!({})), json!({}));
+    for version in [json!("0.9.0"), json!(""), Value::Null] {
+        set_or_remove(&mut project.lock, "version", &version);
+        project.write_lockfile();
+        for npm in ["10.9.11", "11.21.3", NPM_12] {
+            let plan = project.plan(npm, &["install"]);
+            for save in [&plan.lockfile_save, &plan.noop_lockfile_save] {
+                let saved = j(&save.as_ref().unwrap().contents);
+                assert_eq!(saved["version"], "1.0.0", "{npm} {version}");
+            }
+            assert_eq!(project.hidden(npm, &["install"])["version"], "1.0.0");
+            for kept in [&["ci"][..], &["install", "--no-save"]] {
+                assert!(project.plan(npm, kept).lockfile_save.is_none());
+                let hidden = project.hidden(npm, kept);
+                assert_eq!(
+                    hidden.get("version"),
+                    Some(&version).filter(|v| !v.is_null()),
+                    "{npm} {kept:?}"
+                );
+            }
+        }
+    }
 }
 
 fn project_with_a_dependency_reached_twice(root: Value) -> Project {

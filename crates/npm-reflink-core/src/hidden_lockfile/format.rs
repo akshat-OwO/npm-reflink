@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNodeKind, is_project_root},
+    eligibility::{Plan, PlannedNodeKind, RecomputedFields, is_project_root},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, SW_KEY_ORDER, stringify_nice,
     },
@@ -200,19 +200,17 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     packages.remove("");
 
     let mut root = root_flags(source_obj);
-    if plan.command == InstallCommand::Ci && plan.recomputed.unsaved_root.is_none() {
-        for key in ["name", "version"] {
-            if let Some(value) = source_obj.get(key) {
-                root.insert(key.to_owned(), value.clone());
-            }
-        }
-    } else {
-        let text = |key: &str| source_obj.get(key).and_then(Value::as_str);
-        let (name, version) = saved_root((text("name"), text("version")), plan, manifests);
-        for (key, value) in [("name", name), ("version", version)] {
-            if let Some(value) = value {
-                root.insert(key.to_owned(), Value::String(value.to_owned()));
-            }
+    let text = |key: &str| source_obj.get(key).and_then(Value::as_str);
+    let locked = (text("name"), text("version"));
+    let (name, version) = saved_root(locked, &plan.recomputed);
+    for (key, saved, locked) in [("name", name, locked.0), ("version", version, locked.1)] {
+        let value = if saved == locked && plan.recomputed.unsaved_root.is_none() {
+            source_obj.get(key).cloned()
+        } else {
+            saved.map(Value::from)
+        };
+        if let Some(value) = value {
+            root.insert(key.to_owned(), value);
         }
     }
     root.insert("lockfileVersion".to_owned(), Value::from(3u32));
@@ -226,17 +224,14 @@ type RootNameAndVersion<'t> = (Option<&'t str>, Option<&'t str>);
 
 pub(super) fn saved_root<'t>(
     (locked_name, locked_version): RootNameAndVersion<'t>,
-    plan: &'t Plan,
-    manifests: &'t ProjectManifests<'_>,
+    recomputed: &'t RecomputedFields,
 ) -> RootNameAndVersion<'t> {
-    if let Some(original) = &plan.recomputed.unsaved_root {
+    if let Some(original) = &recomputed.unsaved_root {
         return (original.name.as_deref(), original.version.as_deref());
     }
-    let name = plan.recomputed.root_name.as_deref();
-    let version = locked_version.or(manifests.root.version.as_deref());
     (
-        name.or(locked_name).or(manifests.root.name.as_deref()),
-        version.filter(|version| !version.is_empty()),
+        recomputed.root_name.as_deref().or(locked_name),
+        recomputed.root_version.as_deref().or(locked_version),
     )
 }
 

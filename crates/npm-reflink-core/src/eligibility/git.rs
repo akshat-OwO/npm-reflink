@@ -1,4 +1,4 @@
-use super::*;
+use super::{saved_git_url::url_npm_saves, *};
 use crate::overrides::{parse_loose_range, registry_spec_valid};
 
 pub(super) fn is_git_resolved(resolved: &str) -> bool {
@@ -176,7 +176,7 @@ fn version_in_range(version: Option<&str>, range: &str) -> bool {
         .is_some_and(|(version, range)| range.test(&version))
 }
 
-const GIST_HOST: &str = "gist.github.com";
+pub(super) const GIST_HOST: &str = "gist.github.com";
 
 const GIT_HOSTS: [&str; 5] = [
     "github.com",
@@ -287,7 +287,7 @@ fn is_git_host(host: &str) -> bool {
     GIT_HOSTS.contains(&lower.strip_prefix("www.").unwrap_or(&lower))
 }
 
-fn authority_parts(rest: &str) -> (&str, &str, &str) {
+pub(super) fn authority_parts(rest: &str) -> (&str, &str, &str) {
     let authority = rest.split('/').next().unwrap_or_default();
     let (userinfo, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
@@ -402,6 +402,8 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             effective,
             ..
         } = *ctx;
+        let saved = url_npm_saves(resolved, effective.npm_major);
+        let resolved = saved.as_deref().unwrap_or(resolved);
         let root_dependency = graph.edges_in.get(loc_str).is_some_and(|from| {
             from.iter()
                 .any(|(from, _)| from.is_empty() || workspace_paths.contains(*from))

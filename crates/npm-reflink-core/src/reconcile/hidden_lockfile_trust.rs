@@ -30,12 +30,14 @@ pub(super) fn read_hidden_lockfile(cwd: &Path) -> Result<(String, SystemTime), S
 
 pub(super) fn installed_packages(
     raw: &str,
+    npm_major: Option<u32>,
 ) -> Result<BTreeMap<std::borrow::Cow<'_, str>, LockfilePackage<'_>>, String> {
-    let hidden =
+    let mut hidden =
         Lockfile::parse(raw).map_err(|_| "the Hidden Lockfile can't be parsed".to_owned())?;
     if hidden.lockfile_version.is_none_or(|v| v < 3) {
         return Err("the Hidden Lockfile is older than lockfileVersion 3".to_owned());
     }
+    hidden.read_git_urls_as_npm(npm_major);
     let packages = hidden
         .packages
         .ok_or_else(|| "the Hidden Lockfile has no packages".to_owned())?;

@@ -188,7 +188,9 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 - npm moves duplicate dependencies to `optionalDependencies`, wraps a funding string in `{"url": …}`, uses the `type` of a license object and drops empty fields.
 - Before 11.11.0 npm omits `libc` even inside bundles.
 - Building a package with `binding.gyp` and no install script sets `hasInstallScript`.
-- The root name comes from `package.json` or, if absent, the directory name.
+- The root name comes from `package.json` or, if absent, the directory name. The version at the top comes from `package.json` too, and stays as it is when `package.json` has none. `npm ci` and `--no-save` copy the old name and version to the Hidden Lockfile.
+- Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. It leaves a file in another order to npm if a key isn't plain ASCII, because only npm's collation knows where that key belongs.
+- Git URLs of known hosts are rewritten. npm 10 and 11 save `git+ssh://` unless the URL has a login. npm 12 keeps `git+https://`. An install that reads a Hidden Lockfile treats the forms as equal.
 
 ### Dependency flags
 

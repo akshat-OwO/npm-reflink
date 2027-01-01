@@ -9,6 +9,7 @@ use crate::{
 };
 
 pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = without_shared_start(a, b);
     let mut ai = a.chars();
     let mut bi = b.chars();
     let mut first_case_diff: Option<Ordering> = None;
@@ -34,6 +35,12 @@ pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
             }
         }
     }
+}
+
+fn without_shared_start<'t>(a: &'t str, b: &'t str) -> (&'t str, &'t str) {
+    let shared = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let start = a.floor_char_boundary(shared);
+    (&a[start..], &b[start..])
 }
 
 const ASCII_EN_PRIMARY: [u16; 128] = build_ascii_en_primary();
@@ -209,26 +216,45 @@ fn nice_entry_cmp(
     b_is_obj: bool,
     pref_keys: &[&str],
 ) -> Ordering {
-    match (js_array_index(ak), js_array_index(bk)) {
-        (Some(ai), Some(bi)) => ai.cmp(&bi),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => match (a_is_obj, b_is_obj) {
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            _ => compare_keys(ak, bk, pref_keys),
-        },
+    SortKey::new(ak, a_is_obj, pref_keys).cmp(&SortKey::new(bk, b_is_obj, pref_keys))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SortKey<'t> {
+    Index(u32),
+    Name {
+        is_object: bool,
+        preference: usize,
+        name: Collated<'t>,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Collated<'t>(&'t str);
+
+impl<'t> SortKey<'t> {
+    pub(crate) fn new(name: &'t str, is_object: bool, pref_keys: &[&str]) -> Self {
+        if let Some(index) = js_array_index(name) {
+            return Self::Index(index);
+        }
+        let preference = pref_keys.iter().position(|&key| key == name);
+        Self::Name {
+            is_object,
+            preference: preference.unwrap_or(pref_keys.len()),
+            name: Collated(name),
+        }
     }
 }
 
-fn compare_keys(a: &str, b: &str, pref_keys: &[&str]) -> Ordering {
-    let ai = pref_keys.iter().position(|&k| k == a);
-    let bi = pref_keys.iter().position(|&k| k == b);
-    match (ai, bi) {
-        (Some(i), Some(j)) => i.cmp(&j),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => en_locale_cmp(a, b),
+impl Ord for Collated<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        en_locale_cmp(self.0, other.0)
+    }
+}
+
+impl PartialOrd for Collated<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 

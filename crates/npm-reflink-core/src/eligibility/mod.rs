@@ -22,6 +22,7 @@ mod project_dir;
 mod reason;
 mod recompute;
 mod registry;
+mod saved_git_url;
 mod unpruned_flags;
 
 #[cfg(test)]
