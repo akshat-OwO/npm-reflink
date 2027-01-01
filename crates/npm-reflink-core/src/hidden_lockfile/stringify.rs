@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 use serde_json::Value;
 
@@ -189,11 +189,11 @@ fn write_nice_value(
             let child_depth = depth + 1;
             for (idx, (key, v)) in entries.iter().enumerate() {
                 push_indent(out, style.indent, child_depth);
-                let key_json = serde_json::to_string(key.name)
+                let key_json = serde_json::to_string(&key.name)
                     .map_err(|source| HiddenLockfileError::Serialize { source })?;
                 out.push_str(&key_json);
                 out.push_str(": ");
-                let inner = order.and_then(|order| order.inner(key.name));
+                let inner = order.and_then(|order| order.inner(&key.name));
                 write_nice_value(out, v, style, inner, child_depth)?;
                 if idx + 1 < entries.len() {
                     out.push(',');
@@ -240,14 +240,15 @@ pub(crate) struct SortKey<'t> {
     index: Option<u32>,
     preference: usize,
     pub(super) is_object: bool,
-    pub(crate) name: &'t str,
+    pub(crate) name: Cow<'t, str>,
 }
 
 impl<'t> SortKey<'t> {
-    pub(crate) fn new(name: &'t str, is_object: bool, pref_keys: &[&str]) -> Self {
+    pub(crate) fn new(name: impl Into<Cow<'t, str>>, is_object: bool, pref_keys: &[&str]) -> Self {
+        let name = name.into();
         let preference = pref_keys.iter().position(|&key| key == name);
         Self {
-            index: js_array_index(name),
+            index: js_array_index(&name),
             preference: preference.unwrap_or(pref_keys.len()),
             is_object,
             name,
@@ -265,7 +266,7 @@ impl Ord for SortKey<'_> {
                 .is_object
                 .cmp(&other.is_object)
                 .then(self.preference.cmp(&other.preference))
-                .then_with(|| en_locale_cmp(self.name, other.name)),
+                .then_with(|| en_locale_cmp(&self.name, &other.name)),
         }
     }
 }

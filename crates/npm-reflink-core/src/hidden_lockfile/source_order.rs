@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, HashMap, VecDeque},
 };
@@ -76,7 +77,7 @@ impl SourceOrder {
             .collect();
         let (mut listed, mut added) = (Vec::new(), Vec::new());
         for entry in entries {
-            match positions.get(&(entry.0.name, entry.0.is_object)) {
+            match positions.get(&(entry.0.name.as_ref(), entry.0.is_object)) {
                 Some(&at) => listed.push((at, entry)),
                 None => added.push(entry),
             }
@@ -96,7 +97,7 @@ fn merge<'v, T>(
     for entry in added {
         let mut before = 0;
         for (at, (key, _)) in listed.iter().enumerate() {
-            if !has_known_order(key.name) {
+            if !has_known_order(&key.name) {
                 continue;
             }
             if key.cmp(&entry.0) != Ordering::Less {
@@ -114,11 +115,11 @@ fn merge<'v, T>(
 }
 
 pub(crate) fn has_uncertain_order(text: &str, pref_keys: &[&str]) -> bool {
-    has_unusual_names(text.as_bytes()) && !has_ordered_known_names(text, pref_keys)
-}
-
-fn has_ordered_known_names(text: &str, pref_keys: &[&str]) -> bool {
     let bytes = text.as_bytes();
+    if !has_unusual_names(bytes) {
+        return false;
+    }
+    let (mut has_unusual, mut is_ordered) = (false, true);
     let mut open: Vec<Option<SortKey<'_>>> = Vec::new();
     let mut at = 0;
     while let Some(byte) = bytes.get(at) {
@@ -127,20 +128,24 @@ fn has_ordered_known_names(text: &str, pref_keys: &[&str]) -> bool {
             b'}' | b']' => drop(open.pop()),
             b'"' => {
                 let Ok(end) = scan_string(bytes, at) else {
-                    return true;
+                    break;
                 };
-                let name = &text[at + 1..end - 1];
                 let colon = skip_ws(bytes, end);
-                if bytes.get(colon) == Some(&b':')
-                    && has_known_order(name)
-                    && let Some(last) = open.last_mut()
-                {
-                    let is_object = bytes.get(skip_ws(bytes, colon + 1)) == Some(&b'{');
-                    let key = SortKey::new(name, is_object, pref_keys);
-                    if last.as_ref().is_some_and(|last| *last >= key) {
-                        return false;
+                if bytes.get(colon) == Some(&b':') {
+                    match decoded_name(&text[at..end]).filter(|name| has_known_order(name)) {
+                        Some(name) => {
+                            let is_object = bytes.get(skip_ws(bytes, colon + 1)) == Some(&b'{');
+                            let key = SortKey::new(name, is_object, pref_keys);
+                            if let Some(last) = open.last_mut() {
+                                is_ordered &= last.as_ref().is_none_or(|last| *last < key);
+                                *last = Some(key);
+                            }
+                        }
+                        None => has_unusual = true,
                     }
-                    *last = Some(key);
+                    if has_unusual && !is_ordered {
+                        return true;
+                    }
                 }
                 at = end;
                 continue;
@@ -149,11 +154,18 @@ fn has_ordered_known_names(text: &str, pref_keys: &[&str]) -> bool {
         }
         at += 1;
     }
-    true
+    false
+}
+
+pub(crate) fn decoded_name(quoted: &str) -> Option<Cow<'_, str>> {
+    if quoted.contains('\\') {
+        return serde_json::from_str(quoted).ok().map(Cow::Owned);
+    }
+    quoted.get(1..quoted.len() - 1).map(Cow::Borrowed)
 }
 
 pub(crate) fn has_known_order(name: &str) -> bool {
-    name.bytes().all(|b| is_usual(b) && !b.is_ascii_control())
+    name.bytes().all(|b| matches!(b, b' '..=b'~'))
 }
 
 fn is_usual(byte: u8) -> bool {

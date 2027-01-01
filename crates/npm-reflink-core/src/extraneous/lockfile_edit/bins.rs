@@ -224,7 +224,7 @@ fn format_bin_object(
     for (idx, (k, v)) in entries.iter().enumerate() {
         out.push_str(member_indent);
         out.push_str(unit);
-        let key_json = serde_json::to_string(k.name)
+        let key_json = serde_json::to_string(&k.name)
             .map_err(|e| format!("failed to serialize bin key: {e}"))?;
         let val_json =
             serde_json::to_string(v).map_err(|e| format!("failed to serialize bin value: {e}"))?;

@@ -146,3 +146,58 @@ fn keys_without_a_known_order_stay_where_the_source_has_them() {
     ];
     assert_eq!(names(&nested), expected);
 }
+
+#[test]
+fn an_escaped_lockfile_is_judged_and_saved_like_its_unescaped_twin() {
+    let write = |source: &str| {
+        let value = serde_json::from_str(source).unwrap();
+        stringify_nice_like(source, &value, SW_KEY_ORDER, &JsonFormat::default()).unwrap()
+    };
+    let document = |names: &[&str]| {
+        let member = |name: &&str| format!("    {}: \"v/v\"", serde_json::to_string(name).unwrap());
+        let members: Vec<_> = names.iter().map(member).collect();
+        format!(
+            "{{\n  \"name\": \"app\",\n  \"packages\": {{\n{}\n  }}\n}}\n",
+            members.join(",\n")
+        )
+    };
+    let uncertain = Some(TextMismatch::OrderAmongUnusualKeys);
+    for (in_npm_order, from, to, when_reversed) in [
+        (["a", "node_modules/x", "z"], "s/x", r"s\/x", None),
+        (["a", "b", "c"], "\"a\"", r#""\u0061""#, None),
+        (["a", "b", "c"], "v/v", r"v\/v", None),
+        (["b-b", "b\"b", "b/b"], r#"b\"b"#, r"b\u0022b", None),
+        (["b/b", "b\\b", "b1"], r"b\\b", r"b\u005cb", None),
+        (["a", "x/\u{e9}", "x/z"], "x/", r"x\/", uncertain),
+        (["a", "x/\u{e9}", "x/z"], "\u{e9}", r"\u00e9", uncertain),
+        (["a", "x/\u{e9}", "x/z"], "v/v", r"v\/v", uncertain),
+        (
+            ["\u{1f600}", "a", "z"],
+            "\u{1f600}",
+            r"\ud83d\ude00",
+            uncertain,
+        ),
+    ] {
+        let mut reversed = in_npm_order;
+        reversed.reverse();
+        let by_npm = document(&in_npm_order);
+        for (names, expected) in [(in_npm_order, None), (reversed, when_reversed)] {
+            let lines = document(&names);
+            let one_line = lines.replace('\n', "");
+            let is_by_npm = names == in_npm_order;
+            for (twin, is_rewritten) in [(lines, !is_by_npm), (one_line, true)] {
+                let escaped = twin.replace(from, to);
+                assert_ne!(escaped, twin, "{from}");
+                let rewritten = expected.or(Some(TextMismatch::Rewritable));
+                let format = JsonFormat::default();
+                let twin_mismatch = rewritten.filter(|_| is_rewritten);
+                assert_eq!(format.mismatch(&twin), twin_mismatch, "{twin}");
+                assert_eq!(format.mismatch(&escaped), rewritten, "{escaped}");
+                assert_eq!(write(&escaped), write(&twin), "{escaped}");
+                if expected.is_none() {
+                    assert_eq!(write(&escaped), by_npm, "{escaped}");
+                }
+            }
+        }
+    }
+}

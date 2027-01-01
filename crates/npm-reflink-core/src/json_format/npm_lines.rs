@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+
 use serde_json::{Number, Value};
 
 use super::JsonFormat;
 use crate::{
-    hidden_lockfile::{SW_KEY_ORDER, SortKey, has_known_order, has_uncertain_order},
+    hidden_lockfile::{SW_KEY_ORDER, SortKey, decoded_name, has_known_order, has_uncertain_order},
     js_text::js_number,
 };
 
@@ -64,7 +66,7 @@ impl JsonFormat {
                 parent.is_empty = false;
                 if let Some(name) = reader.name()? {
                     let is_object = reader.rest.starts_with('{');
-                    if reader.is_plain || has_known_order(name) {
+                    if reader.is_plain || has_known_order(&name) {
                         let key = SortKey::new(name, is_object, SW_KEY_ORDER);
                         if parent.last.as_ref().is_some_and(|last| last >= &key) {
                             return None;
@@ -114,29 +116,33 @@ impl<'t> Reader<'t> {
             .is_some_and(|rest| rest.starts_with(newline))
     }
 
-    fn name(&mut self) -> Option<Option<&'t str>> {
+    fn name(&mut self) -> Option<Option<Cow<'t, str>>> {
         let start = self.rest;
         if !start.starts_with('"') {
             return Some(None);
         }
-        let name = self.string()?;
+        let quoted = self.string()?;
         if !self.rest.starts_with(':') {
             self.rest = start;
             return Some(None);
         }
         self.take(": ")?;
+        let name = if self.is_plain {
+            Cow::Borrowed(&quoted[1..quoted.len() - 1])
+        } else {
+            decoded_name(quoted)?
+        };
         Some(Some(name))
     }
 
     fn string(&mut self) -> Option<&'t str> {
         let end = closing_quote(&self.rest[1..], self.is_plain)?;
         let (string, rest) = self.rest.split_at(end + 2);
-        let text = &string[1..=end];
-        if !self.is_plain && text.contains('\\') && !is_escaped_as_by_npm(string) {
+        if !self.is_plain && string.contains('\\') && !is_escaped_as_by_npm(string) {
             return None;
         }
         self.rest = rest;
-        Some(text)
+        Some(string)
     }
 
     fn value(&mut self) -> Option<()> {
