@@ -1,23 +1,42 @@
 use super::*;
 use crate::fast_path::Deprecation;
 
-pub(super) fn deprecations_in(packages: &Packages<'_>) -> BTreeMap<String, Deprecation> {
-    packages
+pub(super) fn deprecations_in(
+    packages: &Packages<'_>,
+    root: &Manifest<'_>,
+) -> BTreeMap<String, Deprecation> {
+    let locked = packages
         .iter()
+        .filter(|(loc, _)| !is_project_root(loc))
         .filter_map(|(loc, entry)| {
-            let message = entry.deprecated.message()?;
-            let id = match &entry.version {
-                Some(version) => {
-                    let name = entry.name.as_deref();
-                    let name = name.unwrap_or_else(|| location_folder_name(loc));
-                    format!("{name}@{version}")
-                }
-                None => "undefined".to_owned(),
+            let message = entry.deprecated.message()?.to_owned();
+            let name = entry.name.as_deref();
+            let deprecation = Deprecation {
+                id: package_id(
+                    Some(name.unwrap_or_else(|| location_folder_name(loc))),
+                    entry.version.as_deref(),
+                ),
+                message,
+                bundle_depth: entry.has_bundle_dependencies().then_some(0),
             };
-            let message = message.to_owned();
-            Some((loc.as_ref().to_owned(), Deprecation { id, message }))
-        })
-        .collect()
+            Some((loc.as_ref().to_owned(), deprecation))
+        });
+    let project = root.deprecated.message().map(|message| {
+        let deprecation = Deprecation {
+            id: package_id(root.name.as_deref(), root.version.as_deref()),
+            message: message.to_owned(),
+            bundle_depth: root.has_bundle_dependencies().then_some(0),
+        };
+        (String::new(), deprecation)
+    });
+    locked.chain(project).collect()
+}
+
+fn package_id(name: Option<&str>, version: Option<&str>) -> String {
+    match (name, version) {
+        (Some(name), Some(version)) => format!("{name}@{version}"),
+        _ => "undefined".to_owned(),
+    }
 }
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {

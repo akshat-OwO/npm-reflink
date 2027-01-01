@@ -289,8 +289,7 @@ async function tryPostResolve(x, r, arb, options) {
     require(require.resolve('proc-log', { paths: [npmDir] })).log.warn(...args);
   };
   const warnings = [
-    ...(git ? git.warnings().map((message) => [message]) : []),
-    ...resultDeprecations(result).map(({ id, message }) => ['deprecated', `${id}: ${message}`]),
+    ...unpackWarnings(git ? git.warnings() : [], resultDeprecations(result)),
     ...packWarningsOf(result),
   ];
   for (const args of warnings) {

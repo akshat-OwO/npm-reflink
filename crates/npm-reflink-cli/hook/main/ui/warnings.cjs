@@ -200,13 +200,43 @@ function resultConfigWarnings(result, env = process.env) {
     conf[key] = true;
   }
   const envOrder = new Map(Object.keys(conf).map((key, idx) => [key, idx]));
-  const envWarnings = warnings
-    .filter((w) => w.source === 'env')
-    .sort(
-      (a, b) =>
-        (envOrder.get(a.key) ?? envOrder.size) - (envOrder.get(b.key) ?? envOrder.size),
-    );
-  return warnings.map((w) => (w.source === 'env' ? envWarnings.shift() : w));
+  const inEnvOrder = (group) => {
+    const envWarnings = group
+      .filter((w) => w.source === 'env')
+      .sort(
+        (a, b) =>
+          (envOrder.get(a.key) ?? envOrder.size) - (envOrder.get(b.key) ?? envOrder.size),
+      );
+    return group.map((w) => (w.source === 'env' ? envWarnings.shift() : w));
+  };
+  return [
+    ...inEnvOrder(warnings.filter(isDeprecatedSetting)),
+    ...inEnvOrder(warnings.filter((w) => !isDeprecatedSetting(w))),
+  ];
+}
+
+function isDeprecatedSetting(warning) {
+  return warning.deprecated === true && typeof warning.key === 'string';
+}
+
+function writeConfigWarnings(npmDir, warnings, color) {
+  const args = warnings.map((w) =>
+    isDeprecatedSetting(w) ? ['config', w.key, w.message] : [w.message],
+  );
+  writeNpmWarnings(npmDir, args, color);
+}
+
+function unpackWarnings(gitWarnings, deprecations) {
+  const phase = ({ bundleDepth }) => bundleDepth ?? Number.MAX_SAFE_INTEGER;
+  return [
+    ...gitWarnings.map((w) => ({ phase: phase(w), args: [w.message] })),
+    ...deprecations.map((d) => ({
+      phase: phase(d),
+      args: ['deprecated', `${d.id}: ${d.message}`],
+    })),
+  ]
+    .sort((a, b) => a.phase - b.phase)
+    .map(({ args }) => args);
 }
 
 function writeEngineWarnings(npmDir, warnings, color) {

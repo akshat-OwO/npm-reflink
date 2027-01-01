@@ -1,3 +1,4 @@
+mod deprecated_settings;
 mod failures;
 mod signals;
 mod terminate;

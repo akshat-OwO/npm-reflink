@@ -16,6 +16,13 @@ impl DeprecatedField<'_> {
         self.message.as_deref()
     }
 
+    pub(super) fn into_owned(self) -> DeprecatedField<'static> {
+        DeprecatedField {
+            message: self.message.map(|text| Cow::Owned(text.into_owned())),
+            removed_on_save: self.removed_on_save,
+        }
+    }
+
     pub(crate) fn needs_normalizing(&self) -> bool {
         self.removed_on_save
     }

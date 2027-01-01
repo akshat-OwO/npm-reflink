@@ -133,20 +133,13 @@ async function finishFastPath(h, f, api, served = null) {
         }
       }
       writeDependencyWarnings(h, f, npm.color, log);
-      for (const message of gitWarnings) {
-        log.warn(message);
-      }
       flushStoreRepairs((message) => log.warn('npm-reflink', message));
       const npmColor = typeof npm.color === 'boolean' ? npm.color : result.color !== false;
       const uiShowsWarnings = Boolean(
         installUiMode({ silent: Boolean(npm.silent), color: npmColor }),
       );
-      if (!uiShowsWarnings) {
-        for (const { id, message } of resultDeprecations(result)) {
-          log.warn('deprecated', `${id}: ${message}`);
-        }
-      }
-      for (const args of packWarnings) {
+      const deprecations = uiShowsWarnings ? [] : resultDeprecations(result);
+      for (const args of [...unpackWarnings(gitWarnings, deprecations), ...packWarnings]) {
         log.warn(...args);
       }
       const where = npm.prefix || cwd;

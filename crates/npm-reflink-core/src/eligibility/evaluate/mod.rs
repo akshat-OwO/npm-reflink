@@ -315,7 +315,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &mut engine_eval,
     )?;
 
-    let deprecations = deprecations_in(packages);
+    let deprecations = deprecations_in(packages, &manifests.root);
     let mut built = build_plan_stage(
         sink,
         cmd,
