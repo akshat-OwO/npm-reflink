@@ -32,6 +32,9 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     prefetch: BTreeMap<String, PrefetchSpec>,
     registry_manifests: BTreeMap<String, RegistryManifest>,
     integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    without_sha512: BTreeMap<String, IneligibleReason>,
+    mixed_integrity: BTreeMap<String, String>,
+    updates_hoisted_tree: std::cell::OnceCell<bool>,
     edge_names: BTreeMap<String, EdgeName>,
     script_manifests: BTreeMap<String, ScriptManifest>,
     omitted: BTreeSet<String>,
@@ -119,7 +122,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let packages = packages_of(lockfile)?;
 
     let host_libc = platform.libc.as_deref().filter(|_| platform.os == "linux");
-
     let mut engine_eval = EngineEvaluator::new(config);
 
     let supports_dev_engines =
@@ -429,6 +431,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             prefetch: built.prefetch,
             registry_manifests: built.registry_manifests,
             integrity_fetches: built.integrity_fetches,
+            without_sha512: built.without_sha512,
+            mixed_integrity: built.mixed_integrity,
             edge_names: built.edge_names,
             script_manifests: built.script_manifests,
             omitted: built.omitted,
@@ -445,12 +449,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &mut engine_eval,
     )?;
     if audit_requested && !resolved_by_npm {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: "audit".to_owned(),
-            value: "true".to_owned(),
-            detail: "npm has to install to run the audit this setting asks for".to_owned(),
-            path: None,
-        })?;
+        report_audit(sink)?;
     }
     Ok(plan)
 }
@@ -487,6 +486,7 @@ use stage::*;
 
 mod dependent_names;
 mod tarball;
+mod without_sha512;
 
 mod local_tarball;
 pub(crate) use local_tarball::local_tarball_path;

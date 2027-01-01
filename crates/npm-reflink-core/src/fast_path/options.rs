@@ -3,7 +3,7 @@ use std::{
     io,
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use serde::Deserialize;
@@ -48,6 +48,20 @@ pub struct ResolvedLockfile {
     pub bundle_order: Arc<Vec<String>>,
     pub link_bins: Arc<BTreeMap<String, BTreeMap<String, String>>>,
     pub extraneous: Arc<ExtraneousFlags>,
+    pub installed_tree: Option<Arc<NpmTree>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NpmTree {
+    pub lockfile: String,
+    pub read_at_ms: u64,
+}
+
+impl NpmTree {
+    pub(crate) fn read_at(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(self.read_at_ms)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +86,7 @@ struct ResolvedTreeFacts<'a> {
     link_bins: BTreeMap<String, BinField<'a>>,
     #[serde(default)]
     extraneous: ExtraneousFlags,
+    installed_tree: Option<NpmTree>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +119,7 @@ impl ResolvedLockfile {
             bundle_order: Arc::new(facts.bundle_order),
             link_bins: Arc::new(link_bins),
             extraneous: Arc::new(facts.extraneous),
+            installed_tree: facts.installed_tree.map(Arc::new),
         })
     }
 }

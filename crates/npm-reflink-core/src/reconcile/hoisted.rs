@@ -14,6 +14,7 @@ use crate::{
     bin_links::plan_bin_links,
     counters::{self, Counter},
     eligibility::{Plan, PlannedNode, PlannedNodeKind, is_project_root, mark_bundles_as_planned},
+    fast_path::NpmTree,
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
 };
@@ -92,12 +93,13 @@ fn has_ancestor_in(loc: &str, set: &BTreeSet<&str>) -> bool {
 }
 
 pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
-    plan_reconcile_with_licenses(cwd, plan).map(|(delta, _)| delta)
+    plan_reconcile_with_licenses(cwd, plan, None).map(|(delta, _)| delta)
 }
 
 pub(crate) fn plan_reconcile_with_licenses(
     cwd: &Path,
     plan: &Plan,
+    npm_tree: Option<&NpmTree>,
 ) -> Result<(Reconcile, super::BundleLicenses), String> {
     check_plan_supported(plan)?;
     if plan.is_linked() {
@@ -108,10 +110,21 @@ pub(crate) fn plan_reconcile_with_licenses(
         return Err("node_modules is not a folder".to_owned());
     }
 
-    let (raw, deadline) = read_hidden_lockfile(cwd)?;
+    let (raw, deadline) = match npm_tree {
+        Some(tree) => (tree.lockfile.clone(), tree.read_at()),
+        None => read_hidden_lockfile(cwd)?,
+    };
     let mut old = installed_packages(&raw, plan.recomputed.npm_major)?;
     mark_bundles_as_planned(&mut old, plan);
     let old = &old;
+    if npm_tree.is_some()
+        && let Some(loc) = old.keys().find(|loc| {
+            let loc: &str = loc.as_ref();
+            plan.unpack_skips.unsupported.contains(loc) || plan.left_out_in_tree.contains_key(loc)
+        })
+    {
+        return Err(format!("npm leaves out `{loc}`, which is installed"));
+    }
     let desired: BTreeMap<&str, &PlannedNode> = plan
         .nodes
         .iter()
@@ -199,7 +212,7 @@ pub(crate) fn plan_reconcile_with_licenses(
             continue;
         };
         counters::inc(Counter::KeptPkgCheck);
-        if is_unchanged(entry, node)
+        if is_unchanged(entry, node, plan.mixed_integrity.get(&node.path))
             && bins_in_place(cwd, plan, node)
             && !linked_folders.npm_relinks(node)
         {
@@ -301,6 +314,12 @@ pub(crate) fn plan_reconcile_with_licenses(
         }
     }
 
+    if npm_tree.is_some() {
+        return match tree_trust(cwd, old, deadline) {
+            TreeTrust::Trusted => Ok((delta, BTreeMap::new())),
+            _ => Err("node_modules changed after npm read it".to_owned()),
+        };
+    }
     if delta.added.is_empty()
         && delta.added_listed_skips.is_empty()
         && delta.changed.is_empty()
@@ -385,7 +404,10 @@ pub(super) fn relink_in_place(
 ) -> Result<Relink, String> {
     let loc = node.path.as_str();
     let changes = || format!("link `{loc}` changes");
-    if !old.get(loc).is_some_and(|entry| is_unchanged(entry, node)) {
+    if !old
+        .get(loc)
+        .is_some_and(|entry| is_unchanged(entry, node, None))
+    {
         return Err(changes());
     }
     let Some((nm_dir, name)) = split_nm_dir_and_entry(loc) else {

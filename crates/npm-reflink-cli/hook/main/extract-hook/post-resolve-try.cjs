@@ -249,8 +249,39 @@ async function tryPostResolve(x, r, arb, options) {
       { downloads, fresh },
       git,
     );
+  const hasNoBundlers = Object.values(bundlers).every((found) => found.length === 0);
+  const readsTree = !fresh && !linked && !foretold && hasNoBundlers;
+  const readInstalledTree = async () => {
+    try {
+      if (!hasInstalledPackages(fs, path.join(arb.path, 'node_modules'))) {
+        return undefined;
+      }
+      const context = { options: opts, facts, arboristLib };
+      const { why, installedTree } = await postResolveInstalledTree(arb, tree, context);
+      facts.installedTree = installedTree;
+      return why;
+    } catch (err) {
+      return `npm can't load the installed tree: ${err && err.message}`;
+    }
+  };
+  if (readsTree && lacksCurrentHiddenLockfile(hiddenText)) {
+    const why = await readInstalledTree();
+    if (why) {
+      return declineAfterAudit(why);
+    }
+  }
   let git = startGit();
   let answer = foretold ? { result: foretold } : await run();
+  if (readsTree && !facts.installedTree && postResolveNeedsInstalledTree(answer.result)) {
+    const why = await readInstalledTree();
+    if (why) {
+      return declineAfterAudit(why);
+    }
+    if (facts.installedTree) {
+      git = startGit();
+      answer = await run();
+    }
+  }
   if (answer.result && answer.result.reason === 'shared-files') {
     if (await x.giveOwnFilesOnce(arb.path, opts)) {
       git = startGit();

@@ -46,6 +46,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
     try {
       if (req.cacheOnly) {
         if (leftToNpm) {
+          pending.delete(key);
           return;
         }
         caching.add(
@@ -69,6 +70,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
   };
 
   const start = (requests) => {
+    leftToNpm = false;
     const jobs = [];
     const queued = new Set();
     for (const req of requests) {

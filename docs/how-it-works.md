@@ -94,9 +94,14 @@ Old lockfiles can leave out `integrity` or `resolved`, or record only a `sha1-` 
 - As soon as npm's cache has such a tarball, a worker unpacks it into the Package Store while the others still download. An unpack that fails doesn't fail the install: the Fast-Path unpacks what is missing later.
 - The Fast-Path then plans again from npm's cache. It checks the tarball against the lockfile's `sha1-` integrity, if there is one, and records the SHA-512 in the memo.
 
-This happens on `npm ci`, and on `npm install` when `node_modules` is empty, including projects with Git dependencies. It also happens after npm resolves the tree. The install falls back to npm:
+This happens on `npm ci` and `npm install`, including projects with Git dependencies. It also happens after npm resolves the tree.
 
-- with `NPM_REFLINK_PREFETCH=0`, or on `npm install` over an existing tree;
+On `npm install` over an existing tree, a package npm keeps needs no SHA-512, and nothing is downloaded for it. npm keeps a package when its version and integrity match the Hidden Lockfile and its bin links exist. If neither side has an integrity, `resolved` has to match. If only one side has an integrity, npm replaces the package. Only added and replaced packages are fetched.
+
+The install falls back to npm:
+
+- with `NPM_REFLINK_PREFETCH=0`, when npm adds or replaces such a package;
+- on `npm install` over an existing tree with `install-strategy=linked`, or when a bundle has to be read first;
 - in a project with Git dependencies, after npm resolves the tree or with `install-strategy=linked`;
 - with `before` or `min-release-age`, for entries without `resolved` that [npm may refuse](#release-age);
 - when npm may rewrite the host of `resolved` and the result isn't certain: the URL has a query or a login, or `replace-registry-host` is a full URL on npm 11;

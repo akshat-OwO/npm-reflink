@@ -8,8 +8,9 @@ use crate::{
     },
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
-    store::Integrity,
 };
+
+const HASHES_BY_STRENGTH: [&str; 6] = ["sha512", "sha384", "sha256", "sha224", "sha1", "md5"];
 
 pub(super) fn check_plan_supported(plan: &Plan) -> Result<(), String> {
     if !cfg!(unix) {
@@ -33,7 +34,11 @@ pub(super) fn touches_bundle(node: &PlannedNode) -> bool {
         || matches!(node.kind, PlannedNodeKind::Bundled { .. })
 }
 
-pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> bool {
+pub(super) fn is_unchanged(
+    entry: &LockfilePackage<'_>,
+    node: &PlannedNode,
+    mixed_integrity: Option<&String>,
+) -> bool {
     if entry.in_bundle != node.in_bundle || entry.ideally_inert {
         return false;
     }
@@ -52,7 +57,7 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
         } => {
             let ideal_integrity = match derived {
                 Some(derived) => derived.lockfile.as_deref(),
-                None => Some(integrity.as_str()),
+                None => mixed_integrity.or(Some(integrity)).map(String::as_str),
             };
             !entry.link
                 && entry.version.as_deref() == node.version.as_deref()
@@ -151,6 +156,8 @@ fn same_bits(
     ideal_resolved: Option<&str>,
     actual_resolved: Option<&str>,
 ) -> bool {
+    let ideal_integrity = ideal_integrity.filter(|raw| !raw.is_empty());
+    let actual_integrity = actual_integrity.filter(|raw| !raw.is_empty());
     if ideal_integrity.is_none() && actual_integrity.is_none() {
         return match (ideal_resolved, actual_resolved) {
             (None, None) => true,
@@ -161,13 +168,22 @@ fn same_bits(
     let (Some(ideal), Some(actual)) = (ideal_integrity, actual_integrity) else {
         return false;
     };
-    if ideal == actual {
-        return true;
-    }
-    match (Integrity::parse(ideal), Integrity::parse(actual)) {
-        (Ok(ideal), Ok(actual)) => ideal == actual,
-        _ => false,
-    }
+    ideal == actual || matches_as_ssri(ideal, actual)
+}
+
+fn matches_as_ssri(ideal: &str, actual: &str) -> bool {
+    HASHES_BY_STRENGTH
+        .iter()
+        .map(|algorithm| (digests(ideal, algorithm), digests(actual, algorithm)))
+        .find(|(ideal, actual)| !ideal.is_empty() && !actual.is_empty())
+        .is_some_and(|(ideal, actual)| !ideal.is_disjoint(&actual))
+}
+
+fn digests<'s>(sri: &'s str, algorithm: &str) -> BTreeSet<&'s str> {
+    sri.split_whitespace()
+        .filter_map(|hash| hash.strip_prefix(algorithm)?.strip_prefix('-'))
+        .map(|digest| digest.split_once('?').map_or(digest, |(digest, _)| digest))
+        .collect()
 }
 
 pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {

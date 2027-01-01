@@ -30,6 +30,8 @@ pub(super) struct Assembly<'a> {
     pub(super) prefetch: BTreeMap<String, PrefetchSpec>,
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    pub(super) without_sha512: BTreeMap<String, IneligibleReason>,
+    pub(super) mixed_integrity: BTreeMap<String, String>,
     pub(super) edge_names: BTreeMap<String, EdgeName>,
     pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
@@ -78,6 +80,8 @@ pub(super) fn assemble(
         prefetch,
         registry_manifests,
         integrity_fetches,
+        without_sha512,
+        mixed_integrity,
         edge_names,
         script_manifests,
         omitted,
@@ -283,6 +287,8 @@ pub(super) fn assemble(
         prefetch,
         registry_manifests,
         integrity_fetches,
+        without_sha512,
+        mixed_integrity,
         edge_names,
         script_manifests,
         omitted,
@@ -432,4 +438,13 @@ pub(super) fn by_depth(nodes: Vec<PlannedNode>) -> Vec<PlannedNode> {
         a_depth.cmp(b_depth).then_with(|| a.path.cmp(&b.path))
     });
     by_depth.into_iter().map(|(_, node)| node).collect()
+}
+
+pub(super) fn report_audit<S: ReasonSink>(sink: &mut S) -> Result<(), IneligibleReason> {
+    sink.report(IneligibleReason::UnsupportedConfigOption {
+        key: "audit".to_owned(),
+        value: "true".to_owned(),
+        detail: "npm has to install to run the audit this setting asks for".to_owned(),
+        path: None,
+    })
 }

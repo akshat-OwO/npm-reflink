@@ -15,6 +15,8 @@ use crate::{
     lockfile::{Lockfile, Manifest, ProjectManifests},
 };
 
+mod npm_tree;
+
 mod linked {
     use std::os::unix::fs::symlink;
 
@@ -53,7 +55,7 @@ mod linked {
         }
     }
 
-    fn package(path: &str, bin_names: &[&str]) -> PlannedNode {
+    pub(super) fn package(path: &str, bin_names: &[&str]) -> PlannedNode {
         node(
             path,
             PlannedNodeKind::Package {
@@ -75,7 +77,7 @@ mod linked {
         )
     }
 
-    fn plan() -> Plan {
+    pub(super) fn plan() -> Plan {
         let nodes = vec![
             package(A, &["a"]),
             package(B, &[]),
@@ -141,6 +143,8 @@ mod linked {
             prefetch: BTreeMap::new(),
             registry_manifests: BTreeMap::new(),
             integrity_fetches: BTreeMap::new(),
+            without_sha512: BTreeMap::new(),
+            mixed_integrity: BTreeMap::new(),
             edge_names: BTreeMap::new(),
             script_manifests: BTreeMap::new(),
             omitted: Default::default(),
@@ -177,7 +181,7 @@ mod linked {
         }
     }
 
-    fn write_package(dir: &Path, rel: &str) {
+    pub(super) fn write_package(dir: &Path, rel: &str) {
         let pkg = dir.join(rel);
         fs::create_dir_all(&pkg).unwrap();
         fs::write(pkg.join("package.json"), "{}").unwrap();
@@ -208,7 +212,7 @@ mod linked {
         );
     }
 
-    fn strings(items: &[&str]) -> BTreeSet<String> {
+    pub(super) fn strings(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
     }
 

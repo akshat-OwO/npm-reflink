@@ -226,6 +226,8 @@ pub(super) fn linked_fixture(
         prefetch: BTreeMap::new(),
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
+        without_sha512: BTreeMap::new(),
+        mixed_integrity: BTreeMap::new(),
         edge_names: BTreeMap::new(),
         script_manifests: BTreeMap::new(),
         omitted: Default::default(),

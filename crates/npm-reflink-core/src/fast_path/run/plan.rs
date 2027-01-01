@@ -194,10 +194,7 @@ pub(super) fn evaluate<'r>(
     Ok(ControlFlow::Continue(ctx))
 }
 
-pub(super) fn preflight(
-    ctx: &mut RunCtx<'_>,
-    has_session: bool,
-) -> ControlFlow<FastPathResult, BTreeSet<String>> {
+pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTreeSet<String>> {
     let opts = ctx.opts;
     if opts.post_resolve() && ctx.plan.noop_lockfile_save.is_some() {
         return ControlFlow::Break(ctx.emit_fallback(POST_RESOLVE_LOCKFILE_SAVE_REASON));
@@ -236,12 +233,17 @@ pub(super) fn preflight(
     }
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
-        && ((opts.post_resolve() && has_session) || ctx.updates_tree(&required_nm_roots))
+        && !ctx.plan.plans_what_it_fetches()
+        && ctx.updates_tree(&required_nm_roots)
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())
                 .with_all_reasons(opts, &ctx.owned),
         );
+    }
+    let reads_store_first = ctx.plan_only || !ctx.plan.unpack_skips.unread_bundlers.is_empty();
+    if reads_store_first && let Some(reason) = ctx.plan.without_sha512.values().next() {
+        return ControlFlow::Break(ctx.emit_fallback(&reason.to_string()));
     }
     ControlFlow::Continue(required_nm_roots)
 }
@@ -286,16 +288,21 @@ fn npm_changes_unchanged_tree(ctx: &RunCtx<'_>, tree: &NoopTree) -> Option<&'sta
 pub(super) fn noop_or_in_place(
     ctx: &mut RunCtx<'_>,
     required_nm_roots: &BTreeSet<String>,
+    has_session: bool,
 ) -> Result<ControlFlow<FastPathResult, Option<InPlace>>, FastPathError> {
     let opts = ctx.opts;
     let materializer = ctx.materializer;
     let mut in_place: Option<InPlace> = None;
 
     let checks_tree = ctx.plan.command == InstallCommand::Install
-        && ctx.plan.integrity_fetches.is_empty()
+        && ctx.plan.plans_what_it_fetches()
         && !ctx.plan_only;
     let mut tree_state = None;
-    if checks_tree {
+    let npm_read_tree = opts
+        .resolved_lockfile
+        .as_ref()
+        .is_some_and(|resolved| resolved.installed_tree.is_some());
+    if checks_tree && !npm_read_tree {
         let t_noop = Instant::now();
         tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
         ctx.timings.noop_check = t_noop.elapsed();
@@ -426,9 +433,10 @@ pub(super) fn noop_or_in_place(
                     }
                     let all_mutable = !ctx.plan.ignore_scripts
                         && root_has_project_scripts(&ctx.manifests.root, &opts.cwd);
-                    ctx.plan
-                        .nodes
-                        .retain(|node| keep.contains(node.path.as_str()));
+                    if let Err(reason) = ctx.plan.stage_only(&keep) {
+                        drop(lock);
+                        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason.to_string())));
+                    }
                     ctx.plan.skipped_parent_dirs.clear();
                     in_place = Some(InPlace {
                         full,
@@ -443,6 +451,19 @@ pub(super) fn noop_or_in_place(
         }
     }
 
+    if in_place.is_none()
+        && let Some(reason) = ctx.plan.without_sha512.values().next()
+    {
+        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason.to_string())));
+    }
+    if opts.post_resolve()
+        && has_session
+        && let Some(fetch) = ctx.plan.integrity_fetches.values().next()
+    {
+        return Ok(ControlFlow::Break(
+            ctx.emit_fallback(&fetch.reason.to_string()),
+        ));
+    }
     let planned = in_place.as_ref().map_or(&ctx.plan, |update| &update.full);
     if !can_commit_plan_safely(&opts.cwd, planned, &ctx.manifests, required_nm_roots) {
         return Ok(ControlFlow::Break(ctx.emit_fallback(UNSAFE_COMMIT_REASON)));

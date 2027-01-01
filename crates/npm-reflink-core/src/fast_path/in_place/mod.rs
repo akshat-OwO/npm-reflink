@@ -164,8 +164,17 @@ pub(crate) fn plan_in_place(
             Default::default(),
         )
     } else {
-        let (delta, licenses) = crate::reconcile::plan_reconcile_with_licenses(&opts.cwd, plan)?;
-        (InPlaceDelta::Hoisted(delta), licenses)
+        let npm_tree = opts
+            .resolved_lockfile
+            .as_ref()
+            .and_then(|resolved| resolved.installed_tree.as_deref());
+        let (delta, licenses) =
+            crate::reconcile::plan_reconcile_with_licenses(&opts.cwd, plan, npm_tree)?;
+        let delta = InPlaceDelta::Hoisted(delta);
+        if npm_tree.is_some() && delta.keeps_bundles(plan, &delta.staged()) {
+            return Err("npm's tree has bundled packages".to_owned());
+        }
+        (delta, licenses)
     };
     Ok(PlannedUpdate {
         delta,

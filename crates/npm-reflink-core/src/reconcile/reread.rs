@@ -76,13 +76,14 @@ fn saved_lockfiles_describe_kept_packages(cwd: &Path, hidden: &Packages<'_>, pla
                 return true;
             };
             let is_link = matches!(node.kind, PlannedNodeKind::Link { .. });
+            let mixed = plan.mixed_integrity.get(&node.path);
             if !is_link && entry.version.as_deref() != node.version.as_deref() {
                 return true;
             }
-            is_unchanged(entry, node)
+            is_unchanged(entry, node, mixed)
                 && saved
                     .get(node.path.as_str())
-                    .is_some_and(|entry| is_unchanged(entry, node))
+                    .is_some_and(|entry| is_unchanged(entry, node, mixed))
         });
         if !kept_match {
             return false;

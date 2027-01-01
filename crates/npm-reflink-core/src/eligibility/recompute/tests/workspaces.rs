@@ -126,7 +126,7 @@ fn a_newer_workspace_refreshes_bundled_licenses_in_both_lockfiles() {
         }
         if add {
             let (delta, licenses) =
-                crate::reconcile::plan_reconcile_with_licenses(dir, &plan).unwrap();
+                crate::reconcile::plan_reconcile_with_licenses(dir, &plan, None).unwrap();
             let staged = delta.staged();
             assert!(staged.contains("node_modules/extra"));
             plan.use_reread_licenses(&licenses, Some(&staged));

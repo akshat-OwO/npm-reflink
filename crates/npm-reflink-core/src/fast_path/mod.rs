@@ -42,7 +42,10 @@ pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle,
 pub use native_fetch::{
     NativeFetch, run_fast_path_offering_native_fetch, run_fast_path_with_native_fetch,
 };
-pub use options::{FastPathOptions, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in};
+pub(crate) use noop::dir_has_existing_tree;
+pub use options::{
+    FastPathOptions, NpmTree, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in,
+};
 pub use own_files::{Checked, CopiedAhead, Given, KeptOriginal, OwnFiles, note_entries_in_use};
 pub use prefetch::PrefetchRequest;
 pub use prefetch_session::{
