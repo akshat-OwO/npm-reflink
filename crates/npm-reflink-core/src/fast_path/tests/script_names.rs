@@ -308,31 +308,44 @@ fn unreviewed_scripts_are_listed_under_the_names_npm_shows() {
     }
 }
 
+const HOISTED: &str = "node_modules/foo";
+const NESTED: &str = "node_modules/a/node_modules/foo";
+const LINKED: &str = "install-strategy=linked";
+const BAR: &str = "npm:bar@1.0.0";
+const PLAIN: &str = "^1.0.0";
+
+type AliasCase<'a> = (
+    &'a str,
+    &'a str,
+    [&'a str; 3],
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+);
+
 #[test]
 fn an_alias_without_a_url_is_named_after_the_dependent_npm_loads_first() {
-    const HOISTED: &str = "node_modules/foo";
-    const NESTED: &str = "node_modules/a/node_modules/foo";
-    const LINKED: &str = "install-strategy=linked";
-    const BAR: &str = "npm:bar@1.0.0";
-    const PLAIN: &str = "^1.0.0";
-    for (case, npmrc, [root, a, b], overridden, location, named) in [
+    assert_names_and_follows_the_rule(&[
         ("the project", "", [BAR, "", ""], "", HOISTED, Some("bar")),
         ("before a", "", [BAR, PLAIN, ""], "", HOISTED, Some("bar")),
         ("plain", "", [PLAIN, BAR, ""], "", HOISTED, Some("foo")),
         ("agreed", "", ["", BAR, BAR], "", HOISTED, Some("bar")),
         ("disagreed", "", ["", BAR, PLAIN], "", HOISTED, None),
         ("nested", "", [PLAIN, BAR, ""], "", NESTED, Some("bar")),
-        ("linked", LINKED, [BAR, BAR, ""], "", HOISTED, Some("bar")),
-        (
-            "linked, disagreed",
-            LINKED,
-            [BAR, PLAIN, ""],
-            "",
-            HOISTED,
-            None,
-        ),
         ("override", "", ["", PLAIN, ""], BAR, HOISTED, Some("bar")),
-    ] {
+    ]);
+}
+
+#[test]
+fn a_linked_install_follows_the_rule_that_npm_ignores_without_a_url() {
+    assert_names_and_follows_the_rule(&[
+        ("agreed", LINKED, [BAR, BAR, ""], "", HOISTED, Some("bar")),
+        ("disagreed", LINKED, [BAR, PLAIN, ""], "", HOISTED, None),
+    ]);
+}
+
+fn assert_names_and_follows_the_rule(cases: &[AliasCase<'_>]) {
+    for &(case, npmrc, [root, a, b], overridden, location, named) in cases {
         let depends_on_foo = |spec: &str| match spec {
             "" => json!({}),
             spec => json!({"foo": spec}),
