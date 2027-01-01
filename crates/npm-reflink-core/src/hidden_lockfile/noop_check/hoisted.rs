@@ -2,13 +2,16 @@ use std::{collections::BTreeMap, fs, io, path::Path, time::SystemTime};
 
 use super::{
     ExpectedEntry, HiddenEntries, NoopTree, has_any_non_dot_entry, integrity_matches,
-    is_empty_tree_up_to_date, listed_skips::ListedSkips, mtime_not_newer, raw_bin_diff_paths_exist,
-    verify_nm_dir_entries,
+    is_empty_dir_in_place, is_empty_tree_up_to_date, listed_skips::ListedSkips, mtime_not_newer,
+    raw_bin_diff_paths_exist, unshipped::Unshipped, verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     counters::{self, Counter},
-    eligibility::{Plan, PlannedNodeKind, RecomputedFields, is_project_root, normalize_relpath},
+    eligibility::{
+        Plan, PlannedNodeKind, RecomputedFields, is_project_root, mark_bundles_as_planned,
+        normalize_relpath,
+    },
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, RootHeader, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
     reconcile::reread_installed_tree,
@@ -60,6 +63,9 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
     let mut stale_entries = hidden.read_git_urls_as_npm(plan.recomputed.npm_major);
+    if let Some(hidden_pkgs) = hidden.packages.as_mut() {
+        mark_bundles_as_planned(hidden_pkgs, plan);
+    }
     let Some(hidden_pkgs) = hidden.packages.as_ref() else {
         return false;
     };
@@ -231,28 +237,23 @@ pub(super) fn is_hoisted_tree_up_to_date(
         }
     }
 
+    let mut unshipped = None;
     for (nm_rel, expected_entries) in &expected_by_nm_dir {
         let nm_abs = cwd.join(nm_rel);
-        if expected_entries.is_empty() {
-            match fs::symlink_metadata(&nm_abs) {
-                Ok(meta) => {
-                    if !meta.file_type().is_dir() || !mtime_not_newer(&meta, lock_deadline) {
-                        return false;
-                    }
-                    if has_any_non_dot_entry(&nm_abs).unwrap_or(true) {
-                        return false;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return false,
-            }
-            continue;
-        }
-
-        if !verify_nm_dir_entries(&nm_abs, expected_entries, lock_deadline) {
+        let in_place = if expected_entries.is_empty() {
+            is_empty_dir_in_place(&nm_abs, lock_deadline)
+        } else {
+            verify_nm_dir_entries(&nm_abs, expected_entries, lock_deadline)
+        };
+        if !in_place
+            && !unshipped
+                .get_or_insert_with(|| Unshipped::find(cwd, plan, hidden_pkgs))
+                .explain(nm_rel, &nm_abs, expected_entries, lock_deadline)
+        {
             return false;
         }
     }
+    let unshipped = unshipped.unwrap_or_default();
 
     for node in &plan.nodes {
         if matches!(
@@ -320,8 +321,13 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
 
-    let bundle_licenses = if newer_workspace || listed_skips.npm_rereads_the_tree() {
-        let Some(licenses) = reread_installed_tree(cwd, hidden_pkgs, plan) else {
+    let lacks_unshipped = !unshipped.locs.is_empty();
+    if lacks_unshipped && !unshipped.bundled_manifests_unedited(cwd, plan, lock_deadline) {
+        return false;
+    }
+    let rereads = newer_workspace || lacks_unshipped || listed_skips.npm_rereads_the_tree();
+    let bundle_licenses = if rereads {
+        let Some(licenses) = reread_installed_tree(cwd, hidden_pkgs, plan, &unshipped.locs) else {
             return false;
         };
         licenses
