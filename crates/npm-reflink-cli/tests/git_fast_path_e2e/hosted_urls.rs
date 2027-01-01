@@ -21,15 +21,12 @@ fn github_urls_take_the_fast_path() {
     let (before, listed) = locked.split_once("\"resolved\": \"git+").unwrap();
     let (_, after) = listed.split_once('#').unwrap();
 
-    let mut cases = vec![("ssh", "git+ssh://git@github.com/fixture/hosted.git", "ci")];
-    if npm_major_version().unwrap_or(0) >= 12 {
-        cases.push((
-            "https",
-            "git+https://github.com/fixture/hosted.git",
-            "install",
-        ));
-    }
-    for (case, resolved, command) in cases {
+    let https = "git+https://github.com/fixture/hosted.git";
+    for (case, resolved, command) in [
+        ("ssh", "git+ssh://git@github.com/fixture/hosted.git", "ci"),
+        ("https-ci", https, "ci"),
+        ("https", https, "install"),
+    ] {
         let project = |label: &str| {
             let dir = f.project(&format!("{case}-{label}"), true);
             let lock = format!("{before}\"resolved\": \"{resolved}#{after}");

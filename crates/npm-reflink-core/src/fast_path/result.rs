@@ -12,10 +12,9 @@ use crate::{
     bin_links::BinLinksError,
     build_cache::BuildCandidate,
     cacache::{CacacheError, UsedEntries},
-    eligibility::{
-        FundingCount, LockfileSave, Plan, PlannedNodeKind, SkippedBundler, group_reasons,
-    },
+    eligibility::{FundingCount, LockfileSave, Plan, SkippedBundler, group_reasons},
     fast_path::{
+        deprecations::{Deprecation, repeated_deprecations},
         git::{GitNodeRequest, GitPrepareRequest, GitProbeRequest},
         materializer::DeferredTrash,
         options::FastPathOptions,
@@ -103,31 +102,6 @@ pub enum FastPathStatus {
     FetchBundles,
     Prefetch,
     Interrupted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Deprecation {
-    pub id: String,
-    pub message: String,
-}
-
-pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
-    if plan.deprecations.is_empty() {
-        return Vec::new();
-    }
-    plan.nodes
-        .iter()
-        .filter(|node| {
-            matches!(
-                node.kind,
-                PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-            ) && !node.in_bundle
-        })
-        .filter_map(|node| {
-            let entry = plan.source_lockfile_path(&node.path);
-            plan.deprecations.get(entry).cloned()
-        })
-        .collect()
 }
 
 fn default_progress() -> bool {
@@ -365,7 +339,7 @@ impl FastPathResult {
             runs_dependencies_scripts: false,
             bin_phases: Vec::new(),
             unreviewed_scripts,
-            deprecations: Vec::new(),
+            deprecations: repeated_deprecations(plan).collect(),
             pack_warnings: Vec::new(),
             funding: plan.funding.clone(),
             engine_warnings: plan.engine_warnings.packages.clone(),

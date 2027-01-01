@@ -1,9 +1,13 @@
+mod npm_json;
+
 use std::{
     fs, io,
     path::Path,
     thread,
     time::{Duration, Instant},
 };
+
+pub use npm_json::{npm_json_text, npm_lockfile_text};
 
 const BACKGROUND_WORK_LIMIT: Duration = Duration::from_secs(10);
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);

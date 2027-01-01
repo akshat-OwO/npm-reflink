@@ -94,8 +94,40 @@ pub(super) fn start_registry(deprecated: Option<&str>) -> LocalTarballRegistry {
             "dist-tags": { "latest": "1.0.0" },
             "versions": { "1.0.0": version },
         });
+        let bundler = json!({
+            "name": "bundler",
+            "version": "1.0.0",
+            "license": "MIT",
+            "dependencies": { "inner": "1.0.0" },
+            "bundleDependencies": ["inner"],
+        });
+        let (bundler_tgz, integrity) = build_tgz(&[
+            ("package.json", bundler.to_string().as_bytes(), 0o644),
+            (
+                "node_modules/inner/package.json",
+                br#"{"name":"inner","version":"1.0.0"}"#,
+                0o644,
+            ),
+        ]);
+        let bundler_tarball = "/bundler/-/bundler-1.0.0.tgz";
+        let mut version = bundler;
+        version["dist"] = json!({
+            "tarball": format!("{base}{bundler_tarball}"),
+            "integrity": integrity.to_sri(),
+        });
+        version["deprecated"] = json!("use another bundler");
+        let bundler_packument = json!({
+            "name": "bundler",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": { "1.0.0": version },
+        });
         BTreeMap::from([
             (tarball.to_owned(), tgz),
+            (bundler_tarball.to_owned(), bundler_tgz),
+            (
+                "/bundler".to_owned(),
+                serde_json::to_vec(&bundler_packument).unwrap(),
+            ),
             (
                 "/reg-dep".to_owned(),
                 serde_json::to_vec(&packument).unwrap(),

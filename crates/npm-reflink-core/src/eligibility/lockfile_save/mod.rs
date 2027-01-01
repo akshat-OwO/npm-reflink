@@ -1,5 +1,3 @@
-use serde_json::value::RawValue;
-
 use super::*;
 use crate::extraneous::SavedHeader;
 
@@ -63,6 +61,7 @@ pub(super) fn outdated_format(
     let LockfileFormat {
         requires,
         legacy_dependencies: legacy,
+        ..
     } = lockfile.format;
     let lists_legacy = saved < 3
         && packages
@@ -87,7 +86,6 @@ pub(super) fn outdated_format(
 
 pub(super) struct SaveInputs<'s> {
     pub(super) raw: Option<&'s str>,
-    pub(super) version: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,
     pub(super) manifests: &'s ProjectManifests<'s>,
     pub(super) needs_format: bool,
@@ -202,53 +200,6 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             "saves `package-lock.json`"
         }
     };
-    let rewrite = || -> Option<(String, String)> {
-        let raw = inputs.raw?;
-        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let version = match inputs.version {
-            Some(version) => Some(serde_json::Value::from(version)),
-            None if !raw.contains("null") => None,
-            None => match serde_json::from_str::<BTreeMap<String, &RawValue>>(raw) {
-                Ok(lock) => lock
-                    .get("version")
-                    .and_then(|raw| serde_json::from_str(raw.get()).ok()),
-                Err(err) => {
-                    return Some((
-                        String::new(),
-                        format!("the lockfile could not be parsed: {err}"),
-                    ));
-                }
-            },
-        };
-        if let Some(loc) = inputs.unmodeled.first() {
-            return Some((
-                loc.clone(),
-                "npm rewrites this entry from `package.json` when it saves the lockfile, in a \
-                 form the Fast-Path doesn't model"
-                    .to_owned(),
-            ));
-        }
-        let cwd = inputs.cwd?;
-        let read;
-        let root_text = match inputs.manifests.raw_text.get("") {
-            Some(text) => Some(text.as_str()),
-            None => {
-                read = fs::read_to_string(cwd.join("package.json")).ok();
-                read.as_deref()
-            }
-        };
-        let root_pkg = root_text.and_then(|text| {
-            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            serde_json::from_str::<serde_json::Value>(text).ok()
-        });
-        let Some(root_pkg) = root_pkg else {
-            return Some((String::new(), "its `package.json` can't be read".to_owned()));
-        };
-        if let Some(why) = crate::extraneous::root_header_rewrite(version.as_ref(), &root_pkg) {
-            return Some((String::new(), why));
-        }
-        None
-    };
     if effective.save != Some(false) {
         if let Some(why) = inputs.left_to_npm() {
             sink.report(make_reason(format!(
@@ -260,14 +211,15 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             sink.report(make_reason(format!("`npm install` {action_desc}")))?;
             return Ok(LockfileSaves::default());
         }
-        if let Some((loc, why)) = rewrite() {
+        if let Some(loc) = inputs.unmodeled.first().filter(|_| inputs.raw.is_some()) {
             let shown = if loc.is_empty() {
                 "the root"
             } else {
                 loc.as_str()
             };
             sink.report(make_reason(format!(
-                "`npm install` {action_desc}, and at {shown}: {why}"
+                "`npm install` {action_desc}, and at {shown}: npm rewrites this entry from \
+                 `package.json` when it saves the lockfile, in a form the Fast-Path doesn't model"
             )))?;
             return Ok(LockfileSaves::default());
         }

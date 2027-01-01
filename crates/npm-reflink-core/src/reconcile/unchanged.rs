@@ -114,6 +114,7 @@ pub(crate) fn left_out_links_exist(cwd: &Path, loc: &str, left_out: &LeftOutPack
 pub(crate) fn unchanged_in_tree<'l>(
     cwd: &Path,
     locs: &[&'l str],
+    npm_major: Option<u32>,
     locked: impl Fn(&str) -> Option<LeftOutPackage>,
 ) -> BTreeSet<&'l str> {
     let present: Vec<&str> = locs
@@ -130,7 +131,7 @@ pub(crate) fn unchanged_in_tree<'l>(
     let Ok((raw, _)) = read_hidden_lockfile(cwd) else {
         return BTreeSet::new();
     };
-    let Ok(installed) = installed_packages(&raw) else {
+    let Ok(installed) = installed_packages(&raw, npm_major) else {
         return BTreeSet::new();
     };
     present

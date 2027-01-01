@@ -1,11 +1,11 @@
-pub(super) struct Member {
-    pub(super) key: String,
-    pub(super) key_start: usize,
-    pub(super) value_start: usize,
-    pub(super) value_end: usize,
+pub(crate) struct Member {
+    pub(crate) key: String,
+    pub(crate) key_start: usize,
+    pub(crate) value_start: usize,
+    pub(crate) value_end: usize,
 }
 
-pub(super) fn skip_ws(b: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while b
         .get(i)
         .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
@@ -15,7 +15,7 @@ pub(super) fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
+pub(crate) fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
     let mut j = i + 1;
     while let Some(&c) = b.get(j) {
         match c {
@@ -62,7 +62,7 @@ fn scan_value(b: &[u8], i: usize) -> Result<usize, String> {
     }
 }
 
-pub(super) fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize), String> {
+pub(crate) fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize), String> {
     let mut members = Vec::new();
     let mut j = skip_ws(b, i + 1);
     if b.get(j) == Some(&b'}') {

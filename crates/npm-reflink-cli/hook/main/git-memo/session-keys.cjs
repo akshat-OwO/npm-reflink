@@ -99,12 +99,14 @@ function gitSessionKeys(ctx, npmVersion, nodes, startedAt, siblingOrder = () => 
     };
     fetchers.set(node.location, { fetcher, tarballUrl: facts.tarballUrl });
     if (node.hasIntegrity) {
-      unchecked.push({ location: node.location, spec: fetcher.spec.fetchSpec });
+      unchecked.push({
+        location: node.location,
+        bundleDepth: node.bundleDepth,
+        message: `skipping integrity check for git dependency ${fetcher.spec.fetchSpec}`,
+      });
     }
   }
-  const warnings = inNpmUnpackOrder(unchecked, siblingOrder).map(
-    ({ spec }) => `skipping integrity check for git dependency ${spec}`,
-  );
+  const warnings = inNpmUnpackOrder(unchecked, siblingOrder);
   debugLog(`git keys: ${nodes.length} in ${Date.now() - startedAt}ms`);
   return { keys, fetchers, warnings };
 }

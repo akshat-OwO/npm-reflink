@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use npm_reflink_testing::npm_lockfile_text;
 use serde_json::{Map, Value};
 
 use super::{
@@ -8,7 +9,7 @@ use super::{
 };
 use crate::{
     hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
-    json_format::JsonFormat,
+    json_format::{JsonFormat, TextMismatch},
     lockfile::{Lockfile, Manifest},
 };
 
@@ -238,12 +239,8 @@ fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
         &BTreeMap::new(),
         lock.packages.as_ref().unwrap(),
         &format,
-        (!format.matches_text(raw)).then_some(V3),
+        format.mismatch(raw).map(|_| V3),
     )
-}
-
-fn npm_text(value: &serde_json::Value) -> String {
-    format!("{}\n", serde_json::to_string_pretty(value).unwrap())
 }
 
 #[test]
@@ -283,14 +280,14 @@ fn prunes_the_legacy_tree_and_drops_emptied_dependencies() {
         expected["packages"].as_object_mut().unwrap().remove(loc);
     }
     let out = prune(
-        &npm_text(&full),
+        &npm_lockfile_text(&full),
         &[
             "node_modules/is-number/node_modules/odd",
             "packages/a/node_modules/even",
         ],
     )
     .unwrap();
-    assert_eq!(out, npm_text(&expected));
+    assert_eq!(out, npm_lockfile_text(&expected));
 }
 
 #[test]
@@ -317,7 +314,7 @@ fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
         &BTreeMap::new(),
         lock.packages.as_ref().unwrap(),
         &sp2,
-        (!sp2.matches_text(raw)).then_some(V3),
+        sp2.mismatch(raw).map(|_| V3),
     )
     .unwrap();
     let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
@@ -343,8 +340,9 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
         },
     });
     let plain = stringify_nice(&lock, SW_KEY_ORDER, &JsonFormat::default()).unwrap();
-    assert!(has_lines_as_by_npm(&plain), "{plain}");
-    assert!(has_lines_as_by_npm(&plain.replace('\n', "\r\n")));
+    let is_as_by_npm = |text: &str| JsonFormat::detect(text).mismatch(text).is_none();
+    assert!(is_as_by_npm(&plain), "{plain}");
+    assert!(is_as_by_npm(&plain.replace('\n', "\r\n")));
 
     let entry = "    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"b\": \"b.js\"\n      }\n    }";
     let moved = plain.replace(&format!(",\n{entry}"), "").replace(
@@ -401,6 +399,8 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
         ),
         ("an escaped letter", "\"b.js\"", "\"\\u0062.js\""),
         ("an escaped slash", "https://f", "https:\\/\\/f"),
+        ("an escaped name", "\"os\"", "\"\\u006fs\""),
+        ("an open list", "\"engines\": {}", "\"engines\": {\n      }"),
     ] {
         let changed = plain.replacen(from, to, 1);
         assert_ne!(changed, plain, "{change}");
@@ -409,11 +409,48 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
             serde_json::from_str::<Value>(&plain).unwrap(),
             "{change}"
         );
-        assert!(!has_lines_as_by_npm(&changed), "{change}");
+        assert!(!is_as_by_npm(&changed), "{change}");
     }
     assert_eq!(
         serde_json::from_str::<Value>(&moved).unwrap()["packages"],
         serde_json::from_str::<Value>(&plain).unwrap()["packages"]
     );
-    assert!(moved != plain && !has_lines_as_by_npm(&moved), "{moved}");
+    assert!(moved != plain && !is_as_by_npm(&moved), "{moved}");
+
+    let named = |first: &str, second: &str| {
+        plain.replace(
+            "\"b\": \">=1, <2\",\n        \"c\": \"3\"",
+            &format!("\"{first}\": \"1\",\n        \"{second}\": \"3\""),
+        )
+    };
+    for (first, second, expected) in [
+        ("b", "B", None),
+        ("B", "b", Some(TextMismatch::Rewritable)),
+        ("b-c", "b.c", None),
+        ("b.c", "b-c", Some(TextMismatch::Rewritable)),
+        ("zed", "\u{e9}", None),
+        ("\u{e9}", "zed", None),
+    ] {
+        let text = named(first, second);
+        assert_eq!(
+            JsonFormat::default().mismatch(&text),
+            expected,
+            "{first} {second}"
+        );
+    }
+    let in_another_object =
+        named("b", "\u{e9}").replace("\"b.js\"", "\"b.js\",\n        \"a\": \"a.js\"");
+    let in_the_same_object = named("zed", "\u{e9}\": \"1\",\n        \"b");
+    let with_other_indent = named("zed", "\u{e9}").replace("  ", "    ");
+    for (text, expected) in [
+        (with_other_indent, TextMismatch::Rewritable),
+        (in_another_object, TextMismatch::OrderAmongUnusualKeys),
+        (in_the_same_object, TextMismatch::OrderAmongUnusualKeys),
+    ] {
+        let one_line = text.replace('\n', "");
+        for text in [text, one_line] {
+            let mismatch = JsonFormat::default().mismatch(&text);
+            assert_eq!(mismatch, Some(expected), "{text}");
+        }
+    }
 }

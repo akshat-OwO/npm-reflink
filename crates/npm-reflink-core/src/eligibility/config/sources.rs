@@ -30,6 +30,7 @@ pub(in crate::eligibility) fn parse_npmrc_layer(
         }
     }
     layer.raw_keys = keys;
+    layer.note_replaced_keys(env);
     layer
 }
 
@@ -158,6 +159,7 @@ pub(super) fn parse_env_layer(env: &BTreeMap<String, String>) -> ConfigLayer {
         apply_config_entry(&mut layer, &key_expanded, IniValue::String(raw_val), env);
     }
     layer.raw_keys = raw_keys.into_iter().collect();
+    layer.note_replaced_keys(env);
     for (key, values) in alias_values {
         let Some((first, rest)) = values.split_first() else {
             continue;

@@ -5,7 +5,7 @@ mod support;
 mod without_skipped;
 mod workspaces;
 
-use npm_reflink_testing::TempDir;
+use npm_reflink_testing::{TempDir, npm_lockfile_text};
 use serde_json::json;
 use support::*;
 
@@ -38,7 +38,7 @@ struct Case {
 fn write(dir: &Path, rel: &str, value: &Value) {
     let path = dir.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
+    fs::write(path, npm_lockfile_text(value)).unwrap();
 }
 
 fn with_flags(mut entry: Value, flags: &[&str]) -> Value {

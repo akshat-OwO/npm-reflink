@@ -1,5 +1,5 @@
 use super::*;
-use crate::{extraneous::has_lines_as_by_npm, fast_path::Deprecation, hidden_lockfile::RootHeader};
+use crate::{fast_path::Deprecation, hidden_lockfile::RootHeader, json_format::TextMismatch};
 
 pub(super) struct Assembly<'a> {
     pub(super) cmd: InstallCommand,
@@ -115,11 +115,10 @@ pub(super) fn assemble(
     pruned_set.retain(|loc| !unpack_skips.reads_back(loc));
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
-    let needs_format = saves_lockfile
-        && lockfile_raw.is_some_and(|raw| {
-            !manifests.root_format.matches_text(raw)
-                || (has_extraneous_prune && !has_lines_as_by_npm(raw))
-        });
+    let mismatch = lockfile_raw
+        .filter(|_| saves_lockfile)
+        .and_then(|raw| manifests.root_format.mismatch(raw));
+    let needs_format = mismatch.is_some();
     let TopEntryRewrites {
         rewritten: mut top_entries,
         unmodeled,
@@ -134,11 +133,7 @@ pub(super) fn assemble(
         ),
         TopEntryRewrites::default,
     )?;
-    let entry_version = packages.get("").and_then(|entry| entry.version.as_deref());
-    recomputed.agreed_root = (lockfile.version.as_deref() == entry_version).then(|| RootHeader {
-        name: lockfile.name.as_deref().map(str::to_owned),
-        version: entry_version.map(str::to_owned),
-    });
+    recomputed.locked_root = Some(RootHeader::of(lockfile));
     if saves_lockfile && !resolved_by_npm {
         recomputed.skipped_registry_bundle = recomputed.bundle_walk.is_some()
             && !inert.is_empty()
@@ -153,6 +148,7 @@ pub(super) fn assemble(
                 })
             });
         recomputed.root_name = rewritten_root_name(lockfile, manifests, cwd);
+        recomputed.root_version = rewritten_root_version(lockfile, manifests);
     }
     let recomputes = saves_lockfile && !resolved_by_npm && !recomputed.is_empty();
     let entry_edits = if saves_lockfile {
@@ -165,7 +161,11 @@ pub(super) fn assemble(
             detail: format!("npm doesn't accept `lockfile-version={version}`"),
         })?;
     }
-    let outdated_format = if saves_lockfile && !resolved_by_npm {
+    let outdated_format = if mismatch == Some(TextMismatch::OrderAmongUnusualKeys) {
+        Some(OutdatedFormat::LeftToNpm(
+            "sorts keys that aren't plain ASCII".to_owned(),
+        ))
+    } else if saves_lockfile && !resolved_by_npm {
         outdated_format(
             lockfile,
             lockfile_version,
@@ -178,7 +178,6 @@ pub(super) fn assemble(
     };
     let save_inputs = || SaveInputs {
         raw: lockfile_raw,
-        version: lockfile.version.as_deref(),
         cwd,
         manifests,
         needs_format,
@@ -381,6 +380,18 @@ fn rewritten_root_name(
         None => Cow::Owned(crate::extraneous::name_from_folder(cwd?)?),
     };
     (lockfile.name.as_deref() != Some(name.as_ref())).then(|| name.into_owned())
+}
+
+fn rewritten_root_version(
+    lockfile: &Lockfile<'_>,
+    manifests: &ProjectManifests<'_>,
+) -> Option<String> {
+    let declared = manifests
+        .root
+        .version
+        .as_deref()
+        .filter(|v| !v.is_empty())?;
+    (lockfile.version.as_deref() != Some(declared)).then(|| declared.to_owned())
 }
 
 pub(super) fn by_depth(nodes: Vec<PlannedNode>) -> Vec<PlannedNode> {

@@ -146,12 +146,12 @@ function startFinish(
       ui.close();
     }
     if (!warnedByNpm && showsWarnings(result.loglevel || 'notice')) {
-      const followsDevEngines = (w) => npmMajor >= 12 && w.source !== 'env';
-      const writeConfigWarnings = (warnings) =>
-        writeNpmWarnings(npmDir, warnings.map((w) => [w.message]), colorNow);
-      writeConfigWarnings(configWarnings.filter((w) => !followsDevEngines(w)));
+      const followsDevEngines = (w) =>
+        npmMajor >= 12 && w.source !== 'env' && !isDeprecatedSetting(w);
+      const beforeDevEngines = configWarnings.filter((w) => !followsDevEngines(w));
+      writeConfigWarnings(npmDir, beforeDevEngines, colorNow);
       writeDevEnginesWarnings(h, f, colorNow);
-      writeConfigWarnings(configWarnings.filter(followsDevEngines));
+      writeConfigWarnings(npmDir, configWarnings.filter(followsDevEngines), colorNow);
       writeDependencyWarnings(h, f, colorNow);
       flushStoreRepairs((message) => {
         writeNpmWarnings(npmDir, [['npm-reflink', message]], colorNow);

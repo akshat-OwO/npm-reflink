@@ -14,7 +14,9 @@ use super::{
 use crate::{
     eligibility::PlannedNodeKind,
     fast_path::{
-        LIFECYCLE_API_UNAVAILABLE_REASON, existing_tree_reason,
+        LIFECYCLE_API_UNAVAILABLE_REASON,
+        deprecations::plan_deprecations,
+        existing_tree_reason,
         git::build_candidates,
         in_place::{InPlace, hoisted::publish_in_place},
         linked_folders::{is_tree_of_linked_folder, nested_trees},
@@ -28,7 +30,7 @@ use crate::{
             rollback::{PublishedTree, fs_identity},
             transaction::{PublishTransaction, StagingGuard},
         },
-        result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
+        result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         scripts::{ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, unreviewed_in_tree},
         store_access::{touch_file_now, touch_store_entries},
     },

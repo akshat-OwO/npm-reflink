@@ -119,7 +119,7 @@ impl ConfigDefinitions {
     }
 }
 
-fn parse_js_quoted_literal(s: &str) -> Option<String> {
+pub(super) fn parse_js_quoted_literal(s: &str) -> Option<String> {
     let mut chars = s.chars();
     let quote = match chars.next()? {
         '\'' => '\'',
@@ -214,6 +214,7 @@ fn format_unknown_config_warning(
         message: format!(
             "Unknown {source_name} config {key_display}. This will {lifecycle}.{hint}"
         ),
+        deprecated: false,
     }
 }
 

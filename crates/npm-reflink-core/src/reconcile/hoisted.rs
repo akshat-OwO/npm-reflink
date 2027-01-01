@@ -109,7 +109,7 @@ pub(crate) fn plan_reconcile_with_licenses(
     }
 
     let (raw, deadline) = read_hidden_lockfile(cwd)?;
-    let mut old = installed_packages(&raw)?;
+    let mut old = installed_packages(&raw, plan.recomputed.npm_major)?;
     mark_bundles_as_planned(&mut old, plan);
     let old = &old;
     let desired: BTreeMap<&str, &PlannedNode> = plan
