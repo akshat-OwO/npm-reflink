@@ -39,6 +39,7 @@ pub(super) struct Assembly<'a> {
     pub(super) left_out_in_tree: BTreeMap<String, LeftOutPackage>,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
+    pub(super) linked_folders: LinkedFolders,
 }
 
 pub(super) fn assemble(
@@ -86,6 +87,7 @@ pub(super) fn assemble(
         left_out_in_tree,
         link_target_bins,
         workspace_link_bins,
+        linked_folders,
     } = inputs;
     let BinEdits {
         fresh_bin_edits,
@@ -121,20 +123,28 @@ pub(super) fn assemble(
         .filter(|_| saves_lockfile)
         .and_then(|raw| manifests.root_format.mismatch(raw));
     let needs_format = mismatch.is_some();
+    let bin_dir_step = || *bin_dir_step.get_or_init(|| config.top_bin_dir_step());
+    let mut top_folders = cwd.map(|cwd| TopFolders {
+        cwd,
+        manifests,
+        workspaces: workspace_paths,
+        linked: linked_folders,
+        built: folders_npm_builds(&nodes, &effective),
+        resolved_by_npm,
+        bin_dir_step: &bin_dir_step,
+    });
+    let built_with_gyp = top_folders
+        .as_mut()
+        .map(|folders| folders.built_with_gyp(lockfile))
+        .unwrap_or_default();
+    let rewrites = top_folders.map_or_else(
+        || Ok(TopEntryRewrites::default()),
+        |folders| folders.rewrites(lockfile, &built_with_gyp, saves_lockfile),
+    );
     let TopEntryRewrites {
         rewritten: mut top_entries,
         unmodeled,
-    } = sink.check(
-        top_entry_rewrites(
-            lockfile,
-            cwd,
-            workspace_paths,
-            manifests,
-            saves_lockfile,
-            &|| *bin_dir_step.get_or_init(|| config.top_bin_dir_step()),
-        ),
-        TopEntryRewrites::default,
-    )?;
+    } = sink.check(rewrites, TopEntryRewrites::default)?;
     recomputed.locked_root = Some(RootHeader::of(lockfile));
     if saves_lockfile && !resolved_by_npm {
         recomputed.skipped_registry_bundle = recomputed.bundle_walk.is_some()
@@ -214,7 +224,10 @@ pub(super) fn assemble(
     top_entries.remove("");
     let mut workspace_entry_text = EntryTexts::default();
     if cmd == InstallCommand::Install {
-        for loc in workspace_paths {
+        let linked_folders = built_with_gyp
+            .iter()
+            .filter(|loc| !is_project_root(loc) && !workspace_paths.contains(*loc));
+        for loc in workspace_paths.iter().chain(linked_folders) {
             if let Some(text) = lockfile.top_entry_text.get(loc.as_str())
                 && !top_entries.contains_key(loc.as_str())
             {
@@ -322,6 +335,7 @@ pub(super) fn assemble(
         recomputed,
         top_entries,
         workspace_entry_text,
+        built_with_gyp,
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(
@@ -370,6 +384,18 @@ pub(super) fn assemble(
     } else {
         Ok(plan)
     }
+}
+
+fn folders_npm_builds<'n>(
+    nodes: &'n [PlannedNode],
+    effective: &EffectiveConfig,
+) -> BTreeSet<&'n str> {
+    let builds_the_root = effective.install_strategy == InstallStrategy::Linked;
+    let links = nodes.iter().filter_map(|node| match &node.kind {
+        PlannedNodeKind::Link { link_target } => Some(link_target.as_str()),
+        _ => None,
+    });
+    links.chain(builds_the_root.then_some("")).collect()
 }
 
 fn rewritten_root_name(

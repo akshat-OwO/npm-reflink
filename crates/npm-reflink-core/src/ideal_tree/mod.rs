@@ -1,3 +1,4 @@
+mod checked;
 mod depth_flags;
 mod flags;
 mod left_open;
@@ -8,13 +9,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+pub(crate) use checked::CheckedEdges;
 pub(crate) use flags::{DepFlags, FlagGraph, FlagWalk, LazyFlagGraph};
 pub(crate) use left_open::{LeftOpen, OpenEdges};
 
 use crate::{
     eligibility::{
-        LockfileGraph, MissingDependency, RawEdge, edge_specs, is_top_node, normalize_relpath,
-        parent_resolve_dir, resolve_link_target, resolve_raw_dep_location,
+        LockfileGraph, MissingDependency, RawEdge, edge_specs, is_inside_node_modules, is_top_node,
+        normalize_relpath, parent_resolve_dir, resolve_link_target, resolve_raw_dep_location,
     },
     lockfile::{BundleDependencies, LockfilePackage},
     npm_semver::plainly_satisfies,

@@ -39,7 +39,7 @@ pub use self::{
     ordered_json::OrderedJson,
 };
 pub(crate) use self::{
-    format::{LegacyDependencies, LockfileFormat},
+    format::{LegacyDependencies, LockfileFormat, RootFlags},
     manifest::location_folder_name,
     workspaces::{
         matches_workspace_patterns, parse_workspace_patterns, workspace_pattern_supported,
@@ -125,6 +125,21 @@ struct LockfileWire<'a> {
 
     #[serde(default)]
     dependencies: LegacyDependencies,
+
+    #[serde(default, deserialize_with = "format::is_true")]
+    dev: bool,
+
+    #[serde(default, deserialize_with = "format::is_true")]
+    optional: bool,
+
+    #[serde(default, rename = "devOptional", deserialize_with = "format::is_true")]
+    dev_optional: bool,
+
+    #[serde(default, deserialize_with = "format::is_true")]
+    peer: bool,
+
+    #[serde(default, deserialize_with = "format::is_true")]
+    extraneous: bool,
 }
 
 impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
@@ -139,6 +154,13 @@ impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
                 has_null_name: wire.name == Some(None),
                 has_null_version: wire.version == Some(None),
                 legacy_dependencies: wire.dependencies,
+                root_flags: RootFlags {
+                    dev: wire.dev,
+                    optional: wire.optional,
+                    dev_optional: wire.dev_optional,
+                    peer: wire.peer,
+                    extraneous: wire.extraneous,
+                },
             },
             name: wire.name.flatten(),
             version: wire.version.flatten(),

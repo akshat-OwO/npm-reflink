@@ -83,7 +83,7 @@ Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - `before` or `min-release-age` is set and npm [may refuse a locked version](how-it-works.md#release-age) whose entry has no `resolved`.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
-- Legacy peer handling would change the tree or the `dev`, `optional` and `peer` flags in the lockfile, or npm's umask clears execute bits.
+- npm's umask clears execute bits.
 
 #### Lockfiles
 
@@ -91,7 +91,7 @@ A missing, v1 or stale lockfile can require resolution. `npm ci` can use the Fas
 
 - **Format changes.** npm handles v3 to v2 conversion and v2 files missing legacy `dependencies`. Commit the corrected file to avoid repeating the work in fresh checkouts. `lockfile-version=1` always sends saving installs to npm. These rewrites don't affect `npm ci` or `--no-save`.
 - **Invalid settings.** A value such as `lockfile-version=4` sends every command to npm for its warning or error, even if another setting overrides it.
-- **Extraneous entries.** npm handles entries marked `extraneous` that a package still depends on, except retained bundles. It also handles unneeded entries on unknown npm versions, with `legacy-peer-deps`, or when one is a link, a folder outside `node_modules` or needed by a retained bundle. Pruning that requires manifest refreshes or can't save the file goes to npm too.
+- **Extraneous entries.** npm handles entries marked `extraneous` that a package still depends on, except retained bundles. It also handles unneeded entries on unknown npm versions, or when one is a link, a folder outside `node_modules` or needed by a retained bundle. Pruning that requires manifest refreshes or can't save the file goes to npm too.
 
 #### Packages and scripts
 
