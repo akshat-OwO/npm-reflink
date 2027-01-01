@@ -54,12 +54,7 @@ fn npm_install_fetches_only_what_npm_replaces_without_a_sha512() {
         assert_ok(&out, "plain npm ci");
         fs::write(project.join("node_modules/sha1-kept/built"), "kept\n").unwrap();
         fs::remove_file(project.join("node_modules/.bin/sha1-unlinked")).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(project.join("node_modules/.package-lock.json"))
-            .unwrap()
-            .set_modified(std::time::SystemTime::now())
-            .unwrap();
+        set_hidden_lockfile_time(&project, std::time::SystemTime::now());
         let sha1 = f.pkg("sha1-added").sha1().to_sri();
         set_lock_integrity(&project, "sha1-added", Some(sha1));
         set_lock_integrity(&project, "sha1-removed", None);
@@ -148,19 +143,31 @@ fn save_old_hidden_lockfile(project: &Path) {
     edit_json(&hidden_lockfile(project), |hidden| {
         hidden["lockfileVersion"] = 2.into();
     });
+    make_folders_newer(project);
+}
+
+fn make_folders_newer(project: &Path) {
+    set_hidden_lockfile_time(
+        project,
+        std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+    );
+}
+
+fn set_hidden_lockfile_time(project: &Path, time: std::time::SystemTime) {
     fs::File::options()
         .write(true)
         .open(hidden_lockfile(project))
         .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .set_modified(time)
         .unwrap();
 }
 
 #[test]
 fn npm_install_updates_a_tree_whose_hidden_lockfile_npm_ignores() {
     type Prepare = fn(&Path);
-    let cases: [(&str, bool, Prepare); 4] = [
+    let cases: [(&str, bool, Prepare); 5] = [
         ("old", true, save_old_hidden_lockfile),
+        ("newer-folders", true, make_folders_newer),
         ("no-lockfiles", true, |project| {
             fs::remove_file(hidden_lockfile(project)).unwrap();
             fs::remove_file(project.join("package-lock.json")).unwrap();
@@ -336,5 +343,57 @@ fn npm_installs_a_replaced_package_with_scripts_without_a_second_plan() {
         );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{missing}");
         assert_same_install(&vanilla, &hooked);
+    }
+}
+
+#[test]
+fn npm_install_keeps_a_package_that_shares_one_of_several_hashes() {
+    if !assert_npm_available() {
+        return;
+    }
+    let names = ["tree-has-more", "lock-has-more", "none-shared", "added"];
+    let f = Fixture::new(names.map(Pkg::plain).into(), &[]);
+    let base = f.project("base");
+    let out = f.npm(&base, &f.dir("base-cache"), CI).output().unwrap();
+    assert_ok(&out, "plain npm ci");
+    fs::remove_dir_all(base.join("node_modules/added")).unwrap();
+    let sha1 = |name: &str| f.pkg(name).sha1().to_sri();
+    let mixed = |name: &str| format!("{} {}", sha1(name), f.pkg(name).integrity.to_sri());
+    for (name, locked, installed) in [
+        ("tree-has-more", sha1(names[0]), mixed(names[0])),
+        ("lock-has-more", mixed(names[1]), sha1(names[1])),
+        ("none-shared", mixed(names[2]), Sha1Digest([0; 20]).to_sri()),
+    ] {
+        fs::write(base.join("node_modules").join(name).join("built"), "kept\n").unwrap();
+        set_lock_integrity(&base, name, Some(locked));
+        edit_json(&hidden_lockfile(&base), |hidden| {
+            hidden["packages"][format!("node_modules/{name}")]["integrity"] = installed.into();
+        });
+    }
+    edit_json(&hidden_lockfile(&base), |hidden| {
+        let packages = hidden["packages"].as_object_mut().unwrap();
+        packages.remove("node_modules/added");
+    });
+    let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| {
+        let project = f.scratch.path().join(format!("{kind}/app"));
+        copy_dir_recursive(&base, &project);
+        set_hidden_lockfile_time(&project, std::time::SystemTime::now());
+        project
+    });
+    let plain = f.npm(&vanilla, &f.dir("npm-cache"), INSTALL).output();
+    let plain = plain.unwrap();
+    assert_ok(&plain, "plain npm install");
+    let fast = f
+        .hooked(&hooked, &f.dir("cache"), &f.dir("store"), INSTALL, &[])
+        .output()
+        .unwrap();
+    assert_ok(&fast, "hooked npm install");
+    let log = stderr_str(&fast);
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert_eq!(npm_summary(&fast), npm_summary(&plain), "{log}");
+    assert_same_install(&vanilla, &hooked);
+    for (name, is_kept) in [(names[0], true), (names[1], true), (names[2], false)] {
+        let built = vanilla.join("node_modules").join(name).join("built");
+        assert_eq!(built.exists(), is_kept, "{name}");
     }
 }

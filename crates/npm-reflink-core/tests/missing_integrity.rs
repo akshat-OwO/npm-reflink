@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -314,10 +314,17 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
 
 #[test]
 fn an_install_replaces_what_npm_replaces_without_a_sha512() {
-    const LISTED: [&str; 4] = ["@scope/pkg", "bare", "old", "plain"];
+    const ADDED: &str = "node_modules/@scope/pkg";
     let p = project("");
-    let lock = fs::read_to_string(p.dir.join("package-lock.json")).unwrap();
-    for name in LISTED.iter().chain(&["pinned"]) {
+    let sha1 = Sha1Digest([0; 20]).to_sri();
+    let old = Sha1Digest(Sha1::digest(b"old tarball").into()).to_sri();
+    let mixed = format!("{old} {}", sha512_of(b"pinned").to_sri());
+    let lock_path = p.dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+    lock["packages"]["node_modules/pinned"]["integrity"] = mixed.as_str().into();
+    fs::write(&lock_path, lock.to_string()).unwrap();
+    for name in ["bare", "old", "plain", "pinned"] {
         fs::create_dir_all(p.dir.join("node_modules").join(name)).unwrap();
     }
     assert!(matches!(p.evaluate().0, Eligibility::Ineligible(_)));
@@ -325,44 +332,36 @@ fn an_install_replaces_what_npm_replaces_without_a_sha512() {
     let Eligibility::Eligible(plan) = decision else {
         panic!("expected eligible, got {decision:?}");
     };
-    let listed = LISTED.map(|name| format!("node_modules/{name}"));
-    assert!(plan.without_sha512.keys().eq(&listed));
+    assert_eq!(plan.without_sha512.len(), 4);
+    assert!(!plan.without_sha512.contains_key("node_modules/pinned"));
 
-    let sha1 = Sha1Digest([0; 20]).to_sri();
-    let sha1 = Some(sha1.as_str());
-    let old = Sha1Digest(Sha1::digest(b"old tarball").into()).to_sri();
-    let with_sha512 = format!("{old} {}", sha512_of(b"old tarball").to_sri());
-    let with_sha512 = Some(with_sha512.as_str());
+    let [old, mixed, sha1] = [&old, &mixed, &sha1].map(|integrity| Some(integrity.as_str()));
     for (case, name, field, value) in [
-        ("kept: a shared hash", "old", "integrity", with_sha512),
+        ("kept: the tree has more", "old", "integrity", mixed),
+        ("kept: the lockfile has more", "pinned", "integrity", old),
         ("only the tree has one", "bare", "integrity", sha1),
         ("only the lockfile has one", "old", "integrity", None),
         ("another integrity", "old", "integrity", sha1),
+        ("none shared", "pinned", "integrity", sha1),
         ("another version", "plain", "version", Some("0.9.0")),
-        (
-            "another URL",
-            "bare",
-            "resolved",
-            Some("https://a.test/b.tgz"),
-        ),
+        ("another URL", "bare", "resolved", Some("https://a.test/b")),
         ("only the lockfile has a URL", "bare", "resolved", None),
     ] {
-        let mut hidden: serde_json::Value = serde_json::from_str(&lock).unwrap();
-        hidden["packages"].as_object_mut().unwrap().remove("");
+        let mut hidden = lock.clone();
+        let packages = hidden["packages"].as_object_mut().unwrap();
+        packages.retain(|path, _| !path.is_empty() && path != ADDED);
         let path = format!("node_modules/{name}");
-        let entry = hidden["packages"][&path].as_object_mut().unwrap();
+        let entry = packages[&path].as_object_mut().unwrap();
         match value {
             Some(value) => entry.insert(field.to_owned(), value.into()),
             None => entry.remove(field),
         };
         let hidden_lockfile = p.dir.join("node_modules/.package-lock.json");
         fs::write(hidden_lockfile, hidden.to_string()).unwrap();
-        let changed = plan_reconcile(&p.dir, &plan).map_or_else(|_| BTreeSet::new(), |d| d.changed);
-        let is_kept = case.starts_with("kept");
-        assert!(
-            changed.iter().eq((!is_kept).then_some(&path)),
-            "{case}: {changed:?}"
-        );
+        let delta = plan_reconcile(&p.dir, &plan).unwrap();
+        assert!(delta.added.iter().eq([ADDED]), "{case}");
+        let replaced = (!case.starts_with("kept")).then_some(&path);
+        assert!(delta.changed.iter().eq(replaced), "{case}: {delta:?}");
     }
 }
 

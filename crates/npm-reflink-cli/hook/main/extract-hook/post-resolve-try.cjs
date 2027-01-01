@@ -249,12 +249,31 @@ async function tryPostResolve(x, r, arb, options) {
       { downloads, fresh },
       git,
     );
+  const hasNoBundlers = Object.values(bundlers).every((found) => found.length === 0);
+  const readsTree = !fresh && !linked && !foretold && hasNoBundlers;
+  const readInstalledTree = async () => {
+    const context = { options: opts, facts, arboristLib };
+    const { why, installedTree } = await postResolveInstalledTree(arb, tree, context);
+    facts.installedTree = installedTree;
+    return why;
+  };
+  const npmReadsFolders =
+    readsTree &&
+    lacksCurrentHiddenLockfile(hiddenText) &&
+    hasInstalledPackages(fs, path.join(arb.path, 'node_modules'));
+  if (npmReadsFolders) {
+    const why = await readInstalledTree();
+    if (why) {
+      return declineAfterAudit(why);
+    }
+  }
   let git = startGit();
   let answer = foretold ? { result: foretold } : await run();
-  const hasNoBundlers = Object.values(bundlers).every((found) => found.length === 0);
-  if (!fresh && !linked && hasNoBundlers && postResolveNeedsInstalledTree(answer.result)) {
-    const installedTree = await postResolveInstalledTree(arb, tree, { options: opts, facts });
-    facts.installedTree = installedTree || undefined;
+  if (readsTree && !facts.installedTree && postResolveNeedsInstalledTree(answer.result)) {
+    const why = await readInstalledTree();
+    if (why) {
+      return declineAfterAudit(why);
+    }
     if (facts.installedTree) {
       git = startGit();
       answer = await run();

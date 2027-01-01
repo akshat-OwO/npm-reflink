@@ -113,6 +113,8 @@ pub struct Plan {
     #[serde(skip)]
     pub without_sha512: BTreeMap<String, IneligibleReason>,
     #[serde(skip)]
+    pub mixed_integrity: BTreeMap<String, String>,
+    #[serde(skip)]
     pub(crate) edge_names: BTreeMap<String, EdgeName>,
     #[serde(skip)]
     pub(crate) script_manifests: BTreeMap<String, ScriptManifest>,

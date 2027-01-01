@@ -211,7 +211,9 @@ pub(crate) fn plan_reconcile_with_licenses(
             continue;
         };
         counters::inc(Counter::KeptPkgCheck);
-        if is_unchanged(entry, node) && bins_in_place(cwd, plan, node) {
+        if is_unchanged(entry, node, plan.mixed_integrity.get(&node.path))
+            && bins_in_place(cwd, plan, node)
+        {
             kept.insert(loc);
         } else {
             delta.changed.insert((*loc).to_owned());
@@ -385,7 +387,10 @@ pub(super) fn relink_in_place(
 ) -> Result<Relink, String> {
     let loc = node.path.as_str();
     let changes = || format!("link `{loc}` changes");
-    if !old.get(loc).is_some_and(|entry| is_unchanged(entry, node)) {
+    if !old
+        .get(loc)
+        .is_some_and(|entry| is_unchanged(entry, node, None))
+    {
         return Err(changes());
     }
     let Some((nm_dir, name)) = split_nm_dir_and_entry(loc) else {

@@ -326,6 +326,13 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             return Ok(());
         };
 
+        if derived.is_none()
+            && let Some(raw) = lock_integrity.filter(|raw| *raw != integrity)
+        {
+            self.mixed_integrity
+                .insert(loc_str.to_owned(), raw.to_owned());
+        }
+
         let bins = entry.normalized_bins(Some(&folder_name));
         let optional_set = if entry.optional {
             self.collect_optional_set(ctx, loc_str)

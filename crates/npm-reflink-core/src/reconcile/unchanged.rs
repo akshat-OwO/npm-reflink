@@ -34,7 +34,11 @@ pub(super) fn touches_bundle(node: &PlannedNode) -> bool {
         || matches!(node.kind, PlannedNodeKind::Bundled { .. })
 }
 
-pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> bool {
+pub(super) fn is_unchanged(
+    entry: &LockfilePackage<'_>,
+    node: &PlannedNode,
+    mixed_integrity: Option<&String>,
+) -> bool {
     if entry.in_bundle != node.in_bundle || entry.ideally_inert {
         return false;
     }
@@ -53,7 +57,7 @@ pub(super) fn is_unchanged(entry: &LockfilePackage<'_>, node: &PlannedNode) -> b
         } => {
             let ideal_integrity = match derived {
                 Some(derived) => derived.lockfile.as_deref(),
-                None => Some(integrity.as_str()),
+                None => mixed_integrity.or(Some(integrity)).map(String::as_str),
             };
             !entry.link
                 && entry.version.as_deref() == node.version.as_deref()
