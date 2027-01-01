@@ -137,7 +137,7 @@ impl Mirrored {
     }
 }
 
-fn allow_remote_tarballs() -> &'static str {
+pub(super) fn allow_remote_tarballs() -> &'static str {
     if npm_major_version().is_some_and(|major| major >= 12) {
         "allow-remote=all\n"
     } else {

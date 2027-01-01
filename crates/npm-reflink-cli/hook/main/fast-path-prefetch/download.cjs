@@ -126,9 +126,9 @@ async function downloadIntoStore({
   return res.ingested;
 }
 
-async function fetchIntoCache(pacote, spec, opts) {
-  await pacote.tarball.stream(
-    spec,
+async function fetchIntoCache(getFetcher, spec, opts) {
+  const fetcher = getFetcher(spec, opts);
+  await fetcher.tarballStream(
     (stream) =>
       new Promise((resolve, reject) => {
         stream.on('end', () => {
@@ -138,8 +138,25 @@ async function fetchIntoCache(pacote, spec, opts) {
         stream.on('error', reject);
         stream.resume();
       }),
-    opts,
   );
+  return fetcher.integrity && String(fetcher.integrity);
+}
+
+async function unpackFromCache(worker, location, verified) {
+  const sha512 = pickSha512(verified);
+  const sha1 = sha512 ? null : sha1OnlyIntegrity(verified);
+  if (!sha512 && !sha1) {
+    return;
+  }
+  const res = await worker.request(
+    sha512 ? { op: 'ingest-cached', integrity: sha512 } : { op: 'bridge', integrity: sha1 },
+  );
+  if (!res || !res.ok || res.ingested === 'not-cached') {
+    debugLog(
+      `prefetch: ${location} not unpacked yet` +
+        ` (${res ? res.error || res.ingested : 'worker unavailable'})`,
+    );
+  }
 }
 
 async function withProcessEnv(env, fn) {

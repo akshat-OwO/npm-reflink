@@ -140,6 +140,7 @@ const leave = async (requests, failed) => {
     resolvePrefetched: new Set(),
     ensureClient: () => ({}),
     pacote: { tarball: { stream } },
+    getFetcher: (spec) => ({ tarballStream: () => stream(spec) }),
   };
   const downloads = postResolveDownloads(x, { options: { maxSockets: 1 } }, new Map(), true);
   assert.equal(downloads.start(requests), null);
@@ -168,6 +169,88 @@ process.exitCode = 1;
   process.exitCode = 0;
 })().catch((err) => {
   console.error(err);
+  process.exit(1);
+});
+"#;
+
+const UNPACKED_EARLY: &str = r#"
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { postResolveDownloads } = require(process.argv[1]);
+
+const SHA512 = `sha512-${Buffer.alloc(64, 1).toString('base64')}`;
+const SHA1 = `sha1-${Buffer.alloc(20, 1).toString('base64')}`;
+const verified = { bare: SHA512, old: SHA1, slow: SHA512 };
+const logged = [];
+process.env.NPM_REFLINK_DEBUG = '1';
+process.stderr.write = (text) => logged.push(String(text));
+const requests = Object.keys(verified).map((name) => ({
+  name,
+  location: `node_modules/${name}`,
+  resolved: `https://registry.example.test/${name}.tgz?token=sample`,
+  cacheOnly: true,
+}));
+const turn = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+const start = (answer) => {
+  const asked = [];
+  let finishSlow;
+  const getFetcher = (spec) => ({
+    integrity: null,
+    async tarballStream(handler) {
+      const name = spec.split('@')[0];
+      if (name === 'slow') {
+        await new Promise((resolve) => {
+          finishSlow = resolve;
+        });
+      }
+      const tarball = Object.assign(new EventEmitter(), { resume() {} });
+      const handled = handler(tarball);
+      this.integrity = verified[name];
+      tarball.emit('end');
+      return handled;
+    },
+  });
+  const request = (msg) => {
+    asked.push(msg);
+    return answer();
+  };
+  const x = {
+    resolveInflight: new Map(),
+    resolvePrefetched: new Set(),
+    ensureClient: () => ({ request }),
+    getFetcher,
+  };
+  const downloads = postResolveDownloads(x, { options: {} }, new Map(), true);
+  assert.equal(downloads.start(requests), null);
+  return { asked, downloads, finishSlow: () => finishSlow() };
+};
+
+process.exitCode = 1;
+(async () => {
+  const early = [
+    { op: 'ingest-cached', integrity: SHA512 },
+    { op: 'bridge', integrity: SHA1 },
+  ];
+  const failing = start(async () => null);
+  await turn();
+  assert.deepEqual(failing.asked, early, 'nothing is unpacked before the last download');
+  failing.finishSlow();
+  assert.equal(await failing.downloads.stored(requests), null, 'a failed unpack fails a download');
+  for (const { location } of requests) {
+    assert.ok(logged.join('').includes(`${location} not unpacked yet`), logged.join(''));
+  }
+
+  const stuck = start(() => new Promise(() => {}));
+  await turn();
+  const leaving = stuck.downloads.leaveToNpm();
+  stuck.finishSlow();
+  await leaving;
+  assert.deepEqual(stuck.asked, early, 'a tarball left to npm is unpacked');
+  assert.ok(!logged.join('').includes('sample'), `a URL is logged: ${logged.join('')}`);
+  process.exitCode = 0;
+})().catch((err) => {
+  console.log(err);
   process.exit(1);
 });
 "#;
@@ -236,6 +319,11 @@ fn waiting_for_the_network_does_not_use_up_the_time_limit() {
 #[test]
 fn an_install_left_to_npm_waits_only_for_downloads_that_started() {
     run_script(LEFT_TO_NPM);
+}
+
+#[test]
+fn a_tarball_without_a_sha512_is_unpacked_while_others_still_download() {
+    run_script(UNPACKED_EARLY);
 }
 
 #[test]
