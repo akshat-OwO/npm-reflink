@@ -1,8 +1,14 @@
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
 use crate::{
     counters::{self, Counter},
     eligibility::{Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules},
+    lockfile::LockfilePackage,
 };
 
 pub(super) fn is_missing(cwd: &Path, folder: &str) -> bool {
@@ -45,8 +51,16 @@ impl<'a> LinkedFolders<'a> {
         self.npm_always_rereads
     }
 
-    pub(super) fn npm_relinks(&self, node: &PlannedNode) -> bool {
-        self.npm_always_rereads && self.are_unread(node)
+    pub(super) fn npm_relinks(
+        &self,
+        node: &PlannedNode,
+        installed: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
+    ) -> bool {
+        let lacks_version = || {
+            matches!(&node.kind, PlannedNodeKind::Link { link_target }
+                if installed.get(link_target.as_str()).is_some_and(|entry| entry.version.is_none()))
+        };
+        (self.npm_always_rereads || lacks_version()) && self.are_unread(node)
     }
 
     pub(super) fn are_unread(&self, node: &PlannedNode) -> bool {

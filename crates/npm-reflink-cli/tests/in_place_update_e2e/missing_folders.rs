@@ -44,6 +44,18 @@ fn checkout_without(
     files
 }
 
+fn forget_a_package_and_the_version(dir: &Path) {
+    let path = dir.join("node_modules/.package-lock.json");
+    let mut hidden: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    hidden["packages"][FOLDER] = json!({});
+    hidden["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/keep");
+    fs::remove_dir_all(dir.join("node_modules/keep")).unwrap();
+    fs::write(path, hidden.to_string()).unwrap();
+}
+
 #[test]
 fn workspaces_missing_from_the_checkout_install_as_with_npm() {
     if !assert_npm_available() {
@@ -53,15 +65,25 @@ fn workspaces_missing_from_the_checkout_install_as_with_npm() {
     let nested = json!({ "keep": "^1.0.0", "shared": "^2.0.0", "ws": format!("file:{FOLDER}") });
     let bin = json!({ "ws-tool": "cli.js" });
     let packages = json!({ "changer": "^1.0.0", "shared": "^1.0.0" });
-    for (name, folder, root_deps, bin, repeated) in [
-        ("nested", FOLDER, &nested, &json!({}), "noop"),
-        ("commands", FOLDER, &nested, &bin, "done"),
-        ("hoisted", FOLDER, &json!({ "ws": "*" }), &bin, "done"),
+    let keep: fn(&Path) = |_| {};
+    for (name, folder, root_deps, bin, before, repeated) in [
+        ("nested", FOLDER, &nested, &json!({}), keep, "noop"),
+        (
+            "unversioned",
+            FOLDER,
+            &nested,
+            &json!({}),
+            forget_a_package_and_the_version,
+            "done",
+        ),
+        ("commands", FOLDER, &nested, &bin, keep, "done"),
+        ("hoisted", FOLDER, &json!({ "ws": "*" }), &bin, keep, "done"),
         (
             "unneeded",
             FOLDER,
             &json!({ "shared": "^2.0.0" }),
             &bin,
+            keep,
             "noop",
         ),
         (
@@ -69,20 +91,21 @@ fn workspaces_missing_from_the_checkout_install_as_with_npm() {
             OUTSIDE,
             &json!({ "keep": "^1.0.0", "ws": format!("file:{OUTSIDE}") }),
             &bin,
+            keep,
             "done",
         ),
     ] {
         let files = checkout_without(&h, name, folder, root_deps, bin, &packages);
-        let step = |label, command, path| Step {
+        let step = |label, before, command, path| Step {
             label,
             files: &files,
-            before: |_| {},
+            before,
             command,
             path,
         };
         let steps = [
-            step("fresh", "ci", "done"),
-            step("repeated", "install", repeated),
+            step("fresh", keep, "ci", "done"),
+            step("repeated", before, "install", repeated),
         ];
         run_as_npm_does(&h, name, &steps);
     }
