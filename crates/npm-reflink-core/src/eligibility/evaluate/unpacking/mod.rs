@@ -19,6 +19,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) marked_at_times: BTreeSet<String>,
     pub(crate) leaves_a_bundle: bool,
     pub(crate) unread_bundlers: BTreeSet<String>,
+    pub(crate) unread_copies: BTreeSet<String>,
     pub(crate) unread_shrinkwrap: Option<String>,
     pub(crate) read_for_lockfile: Vec<PlannedNode>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
@@ -70,6 +71,14 @@ pub struct SkippedBundler {
 }
 
 impl UnpackSkips {
+    pub(super) fn read_bundlers_of(&mut self, unread_copies: BTreeSet<String>) {
+        let bundlers = unread_copies
+            .iter()
+            .map(|loc| parent_resolve_dir(loc).to_owned());
+        self.unread_bundlers.extend(bundlers);
+        self.unread_copies = unread_copies;
+    }
+
     pub(super) fn reads_back(&self, loc: &str) -> bool {
         self.skipped_after_unpacking
             .iter()

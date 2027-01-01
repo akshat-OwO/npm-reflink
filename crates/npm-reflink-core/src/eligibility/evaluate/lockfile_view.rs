@@ -11,7 +11,7 @@ pub(super) struct PrunedView<'a> {
     pub(super) pruned_set: BTreeSet<&'a str>,
     pub(super) left_out: BTreeSet<&'a str>,
     pub(super) orphaned_extraneous: Vec<String>,
-    pub(super) unread_bundlers: BTreeSet<String>,
+    pub(super) unread_copies: BTreeSet<String>,
 }
 
 #[allow(
@@ -34,7 +34,7 @@ pub(super) fn prune_lockfile<'a>(
     let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
-    let mut unread_bundlers = BTreeSet::new();
+    let mut unread_copies = BTreeSet::new();
     if let Some(first) = first_extraneous(packages) {
         let folder = packages
             .iter()
@@ -94,7 +94,7 @@ pub(super) fn prune_lockfile<'a>(
                         lookup,
                     );
                     pruned.retain(|loc| !copies.kept.contains(loc));
-                    unread_bundlers = copies.unread_bundlers;
+                    unread_copies = copies.unread;
                 }
                 (pruned, orphans)
             }),
@@ -117,7 +117,7 @@ pub(super) fn prune_lockfile<'a>(
         pruned_set,
         left_out,
         orphaned_extraneous,
-        unread_bundlers,
+        unread_copies,
     })
 }
 

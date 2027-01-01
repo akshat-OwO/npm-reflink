@@ -11,7 +11,7 @@ type RawEntry = serde_json::Map<String, serde_json::Value>;
 #[derive(Default)]
 pub(super) struct ShippedCopies<'a> {
     pub(super) kept: BTreeSet<&'a str>,
-    pub(super) unread_bundlers: BTreeSet<String>,
+    pub(super) unread: BTreeSet<String>,
 }
 
 enum Unpacked {
@@ -45,7 +45,7 @@ impl<'a> ShippedCopies<'a> {
                 }
                 Unpacked::At(_) | Unpacked::Unknown => {}
                 Unpacked::Unread => {
-                    copies.unread_bundlers.insert(bundler.to_owned());
+                    copies.unread.insert(loc.to_owned());
                 }
             }
         }

@@ -37,6 +37,40 @@ fn a_bundled_package_nothing_needs_is_installed_as_npm_does() {
 }
 
 #[test]
+fn a_cold_install_with_a_release_age_keeps_a_package_nothing_needs() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let published = [
+        Published {
+            bundled: &[("unneeded", "1.0.0")],
+            ..package(
+                "outer",
+                "1.0.0",
+                json!({ "bundleDependencies": ["unneeded"] }),
+            )
+        },
+        package("unneeded", "1.0.0", json!({})),
+    ];
+    assert_installs_match_npm(
+        "an unlocked bundler and a release age",
+        &published,
+        &[
+            (Step::CiOfOldPackages(unlock_outer), "status=done"),
+            (Step::Repeat, "status=noop"),
+        ],
+    );
+}
+
+fn unlock_outer(packages: &mut Value) {
+    let outer = packages["node_modules/outer"].as_object_mut().unwrap();
+    outer.remove("resolved").unwrap();
+    outer.remove("integrity").unwrap();
+    let unneeded = &packages["node_modules/outer/node_modules/unneeded"];
+    assert_eq!(unneeded["extraneous"], true);
+}
+
+#[test]
 fn a_package_nothing_needs_that_npm_reads_differently_is_saved_as_npm_does() {
     if !assert_npm_available() || !active_npm_has_lifecycle_api() {
         return;

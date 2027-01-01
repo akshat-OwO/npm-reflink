@@ -160,7 +160,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         mut pruned_set,
         left_out,
         orphaned_extraneous,
-        unread_bundlers,
+        unread_copies,
     } = prune_lockfile(
         sink,
         config,
@@ -400,7 +400,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }
-    unpack_skips.unread_bundlers.extend(unread_bundlers);
+    unpack_skips.read_bundlers_of(unread_copies);
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
