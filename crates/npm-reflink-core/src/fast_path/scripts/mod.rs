@@ -263,12 +263,12 @@ pub(crate) struct ResolvedPlanScripts {
 }
 
 impl ResolvedPlanScripts {
-    pub(crate) fn links_after_scripts(&self, plan: &Plan, bin: &PlannedBinLink) -> bool {
-        (bin.in_links_pass(plan) || bin.leads_to_the_project())
-            && self
-                .bin_phases
-                .iter()
-                .any(|phase| phase.links.contains(bin))
+    pub(crate) fn bins_linked_after_scripts(&self, plan: &Plan) -> BTreeSet<&PlannedBinLink> {
+        self.bin_phases
+            .iter()
+            .flat_map(|phase| &phase.links)
+            .filter(|bin| bin.in_links_pass(plan) || bin.leads_to_the_project())
+            .collect()
     }
 
     pub(crate) fn runs_scripts(&self) -> bool {
