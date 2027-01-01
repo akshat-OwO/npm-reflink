@@ -214,7 +214,7 @@ pub(crate) fn plan_reconcile_with_licenses(
         counters::inc(Counter::KeptPkgCheck);
         if is_unchanged(entry, node, plan.mixed_integrity.get(&node.path))
             && bins_in_place(cwd, plan, node)
-            && !linked_folders.npm_relinks(node)
+            && !linked_folders.npm_relinks(node, old)
         {
             kept.insert(loc);
         } else {
@@ -231,7 +231,7 @@ pub(crate) fn plan_reconcile_with_licenses(
         }
         if delta.changed.contains(loc) {
             let relink = relink_in_place(cwd, old, node, link_target)?;
-            if !linked_folders.npm_relinks(node) {
+            if !linked_folders.npm_relinks(node, old) {
                 delta.retired_bins.extend(relink.retired_bins);
             }
             if relink.rewrite {
