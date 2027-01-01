@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use super::*;
-use crate::hidden_lockfile::en_locale_cmp;
+use crate::hidden_lockfile::{SW_KEY_ORDER, en_locale_cmp, stringify_nice_like};
 
 fn matches(format: &JsonFormat, text: &str) -> bool {
     format.mismatch(text).is_none()
@@ -106,4 +106,43 @@ fn en_locale_cmp_matches_intl_collator_en_for_package_names() {
         en_locale_cmp("node_modules/@a/foo", "node_modules/a"),
         Ordering::Less
     );
+}
+
+#[test]
+fn keys_without_a_known_order_stay_where_the_source_has_them() {
+    let write = |source: &str, value: serde_json::Value| {
+        stringify_nice_like(source, &value, SW_KEY_ORDER, &JsonFormat::default()).unwrap()
+    };
+    let names = |text: &str| -> Vec<String> {
+        text.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let value = || serde_json::json!({ "a": 1, "c": 1, "z": 1, "\u{e9}": 1, "0": 1 });
+    for (source, expected) in [
+        ("", ["0", "a", "c", "z", "\u{e9}"]),
+        (
+            r#"{"0":1,"a":1,"c":1,"é":1,"z":1}"#,
+            ["0", "a", "c", "\u{e9}", "z"],
+        ),
+        (
+            r#"{"0":1,"a":1,"c":1,"\u00e9":1,"z":1}"#,
+            ["0", "a", "c", "\u{e9}", "z"],
+        ),
+        (r#"{"é":1,"z":1}"#, ["0", "a", "c", "\u{e9}", "z"]),
+        (r#"{"a":1,"é":1}"#, ["0", "a", "c", "z", "\u{e9}"]),
+        (r#"{"z":1,"é":1,"a":1}"#, ["0", "a", "c", "z", "\u{e9}"]),
+    ] {
+        assert_eq!(names(&write(source, value())), expected, "{source}");
+    }
+    let nested = write(
+        r#"{"x":{"é":1,"z":"it\u0027s"}}"#,
+        serde_json::json!({ "x": value(), "y": value() }),
+    );
+    let expected = [
+        "x", "0", "a", "c", "\u{e9}", "z", "y", "0", "a", "c", "z", "\u{e9}",
+    ];
+    assert_eq!(names(&nested), expected);
 }

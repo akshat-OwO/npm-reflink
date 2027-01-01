@@ -11,8 +11,9 @@ use std::{
 
 pub(crate) use top_entry::raw::json_tokens_eq;
 
-use self::json_scan::{Member, object_members, skip_ws};
+use self::json_scan::Member;
 pub(crate) use self::{
+    json_scan::{object_members, skip_ws},
     lockfile_edit::{SavedHeader, edit_lockfile_bins, edit_lockfile_entries, name_from_folder},
     top_entry::{
         BinDir, BinDirStep, TopEntry, bins_every_npm_finds, js_truthy, top_entry_from_disk,

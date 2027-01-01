@@ -9,9 +9,7 @@ use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     counters::{self, Counter},
     eligibility::{Plan, PlannedNodeKind, RecomputedFields, is_project_root, normalize_relpath},
-    hidden_lockfile::{
-        HIDDEN_LOCKFILE_NAME, MTIME_JITTER, format::saved_root, split_nm_dir_and_entry,
-    },
+    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, RootHeader, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
     reconcile::reread_installed_tree,
 };
@@ -355,8 +353,8 @@ pub(super) fn is_hoisted_tree_up_to_date(
 }
 
 fn names_the_saved_root(hidden: &Lockfile<'_>, recomputed: &RecomputedFields) -> bool {
-    recomputed.locked_root.as_ref().is_none_or(|locked| {
-        let locked = (locked.name.as_deref(), locked.version.as_deref());
-        saved_root(locked, recomputed) == (hidden.name.as_deref(), hidden.version.as_deref())
-    })
+    recomputed
+        .locked_root
+        .as_ref()
+        .is_none_or(|locked| locked.clone().saved(recomputed) == RootHeader::of(hidden))
 }

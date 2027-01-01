@@ -265,6 +265,45 @@ fn an_outdated_version_at_the_top_is_saved_from_package_json() {
     }
 }
 
+#[test]
+fn a_saved_version_leaves_folder_names_where_npm_sorts_them() {
+    let member = |name: &str| json!({"name": name, "version": "1.0.0"});
+    let link = |folder: &str| json!({"resolved": folder, "link": true});
+    let project = Project::new(
+        root_with(json!({"workspaces": ["packages/*"]})),
+        json!({
+            "node_modules/accent": link("packages/ea"),
+            "node_modules/zed": link("packages/z"),
+            "packages/ea": member("accent"),
+            "packages/z": member("zed"),
+        }),
+    );
+    let lockfile = project.dir.path().join("package-lock.json");
+    let by_npm = fs::read_to_string(&lockfile)
+        .unwrap()
+        .replace("packages/ea", "packages/\u{e9}");
+    for (folder, name) in [("\u{e9}", "accent"), ("z", "zed")] {
+        let manifest = project.dir.path().join("packages").join(folder);
+        write_json(&manifest.join("package.json"), &member(name));
+    }
+    let outdated = by_npm.replacen("1.0.0", "0.9.0", 1);
+    fs::write(&lockfile, &outdated).unwrap();
+    let manifests = ProjectManifests::load_from_dir(project.dir.path()).unwrap();
+    for npm in [NPM_10, "11.21.3", NPM_12] {
+        let plan = project.plan(npm, &["install"]);
+        for save in [&plan.lockfile_save, &plan.noop_lockfile_save] {
+            assert_eq!(save.as_ref().unwrap().contents, by_npm, "{npm}");
+        }
+        for command in ["install", "ci"] {
+            let plan = project.plan(npm, &[command]);
+            let hidden = format_hidden_lockfile(&outdated, &plan, &manifests).unwrap();
+            let at = |folder: &str| hidden.find(&format!("\"packages/{folder}\": {{"));
+            assert!(at("\u{e9}") < at("z"), "{npm} {command}: {hidden}");
+            assert!(at("\u{e9}").is_some(), "{npm} {command}: {hidden}");
+        }
+    }
+}
+
 fn project_with_a_dependency_reached_twice(root: Value) -> Project {
     let mut fields = json!({"dependencies": {"b": "1.0.0"}, "devDependencies": {"a": "1.0.0"}});
     fields

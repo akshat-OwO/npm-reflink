@@ -425,9 +425,9 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
     };
     for (first, second, expected) in [
         ("b", "B", None),
-        ("B", "b", Some(TextMismatch::Order)),
+        ("B", "b", Some(TextMismatch::Rewritable)),
         ("b-c", "b.c", None),
-        ("b.c", "b-c", Some(TextMismatch::Order)),
+        ("b.c", "b-c", Some(TextMismatch::Rewritable)),
         ("zed", "\u{e9}", None),
         ("\u{e9}", "zed", None),
     ] {
@@ -438,9 +438,14 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
             "{first} {second}"
         );
     }
-    let unusual = named("b", "\u{e9}").replace("\"b.js\"", "\"b.js\",\n        \"a\": \"a.js\"");
-    assert_eq!(
-        JsonFormat::default().mismatch(&unusual),
-        Some(TextMismatch::OrderAmongUnusualKeys)
-    );
+    let in_another_object =
+        named("b", "\u{e9}").replace("\"b.js\"", "\"b.js\",\n        \"a\": \"a.js\"");
+    let in_the_same_object = named("zed", "\u{e9}\": \"1\",\n        \"b");
+    for (text, expected) in [
+        (in_another_object, TextMismatch::Rewritable),
+        (in_the_same_object, TextMismatch::OrderAmongUnusualKeys),
+    ] {
+        let mismatch = JsonFormat::default().mismatch(&text);
+        assert_eq!(mismatch, Some(expected), "{text}");
+    }
 }

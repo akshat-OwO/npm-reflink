@@ -2,14 +2,13 @@ use serde_json::{Number, Value};
 
 use super::JsonFormat;
 use crate::{
-    hidden_lockfile::{SW_KEY_ORDER, SortKey},
+    hidden_lockfile::{SW_KEY_ORDER, SortKey, SourceOrder, has_known_order},
     js_text::js_number,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextMismatch {
-    Layout,
-    Order,
+    Rewritable,
     OrderAmongUnusualKeys,
 }
 
@@ -25,21 +24,27 @@ struct Reader<'t> {
 
 impl JsonFormat {
     pub(crate) fn mismatch(&self, text: &str) -> Option<TextMismatch> {
-        if self.newline().is_empty() || self.indent().contains('\n') {
-            return Some(TextMismatch::Layout);
+        if self.is_written_by_npm(text) {
+            return None;
         }
-        match self.follows_key_order(text) {
-            None => Some(TextMismatch::Layout),
-            Some(false) => Some(order_mismatch(text)),
-            Some(true) => None,
-        }
+        Some(if SourceOrder::of(text, SW_KEY_ORDER).has_unknown() {
+            TextMismatch::OrderAmongUnusualKeys
+        } else {
+            TextMismatch::Rewritable
+        })
     }
 
-    fn follows_key_order(&self, text: &str) -> Option<bool> {
+    fn is_written_by_npm(&self, text: &str) -> bool {
+        !self.newline().is_empty()
+            && !self.indent().contains('\n')
+            && self.compare_lines(text).is_some()
+    }
+
+    fn compare_lines(&self, text: &str) -> Option<()> {
         let (newline, indent) = (self.newline(), self.indent());
         let mut reader = Reader {
             rest: text,
-            is_plain: has_known_order(text),
+            is_plain: is_plain(text),
         };
         reader.take("{")?;
         reader.take(newline)?;
@@ -62,7 +67,7 @@ impl JsonFormat {
                     if reader.is_plain || has_known_order(name) {
                         let key = SortKey::new(name, is_object, SW_KEY_ORDER);
                         if parent.last.as_ref().is_some_and(|last| last >= &key) {
-                            return Some(false);
+                            return None;
                         }
                         parent.last = Some(key);
                     }
@@ -80,7 +85,7 @@ impl JsonFormat {
             }
             reader.take(newline)?;
         }
-        reader.rest.is_empty().then_some(true)
+        reader.rest.is_empty().then_some(())
     }
 }
 
@@ -168,24 +173,6 @@ fn is_escaped_as_by_npm(text: &str) -> bool {
         .is_ok_and(|written| written == text)
 }
 
-fn has_known_order(text: &str) -> bool {
+fn is_plain(text: &str) -> bool {
     text.is_ascii() && memchr::memchr2(b'\\', 0x7f, text.as_bytes()).is_none()
-}
-
-fn order_mismatch(text: &str) -> TextMismatch {
-    let names_are_known = text.lines().all(|line| {
-        let member = line.trim_start().strip_prefix('"');
-        member.is_none_or(|member| {
-            let name = closing_quote(member, false).and_then(|end| {
-                let is_name = member[end + 1..].starts_with(':');
-                is_name.then_some(&member[..end])
-            });
-            name.is_none_or(has_known_order)
-        })
-    });
-    if names_are_known {
-        TextMismatch::Order
-    } else {
-        TextMismatch::OrderAmongUnusualKeys
-    }
 }

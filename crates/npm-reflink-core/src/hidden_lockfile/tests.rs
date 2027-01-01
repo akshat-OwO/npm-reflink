@@ -223,12 +223,15 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
                 serde_json::from_str(&format_hidden_lockfile(&lock, &plan, &manifests).unwrap())
                     .unwrap();
             assert_eq!(rewritten.get("version"), Some(saved), "{argv:?} {lock}");
-            for kept in [&json!("1.0.0"), &disagreeing] {
+            for kept in [Some(&json!("1.0.0")), Some(&disagreeing), None] {
                 let mut old: serde_json::Value = serde_json::from_str(&hidden).unwrap();
-                old["version"] = kept.clone();
+                match kept {
+                    Some(kept) => old["version"] = kept.clone(),
+                    None => drop(old.as_object_mut().unwrap().remove("version")),
+                }
                 fs::write(nm.join(HIDDEN_LOCKFILE_NAME), old.to_string()).unwrap();
                 let entries = noop_tree_state(dir, &plan, &manifests).unwrap().entries;
-                let expected = if kept == saved {
+                let expected = if kept == Some(saved) {
                     HiddenEntries::Current
                 } else {
                     HiddenEntries::Stale

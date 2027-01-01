@@ -133,10 +133,7 @@ pub(super) fn assemble(
         ),
         TopEntryRewrites::default,
     )?;
-    recomputed.locked_root = Some(RootHeader {
-        name: lockfile.name.as_deref().map(str::to_owned),
-        version: lockfile.version.as_deref().map(str::to_owned),
-    });
+    recomputed.locked_root = Some(RootHeader::of(lockfile));
     if saves_lockfile && !resolved_by_npm {
         recomputed.skipped_registry_bundle = recomputed.bundle_walk.is_some()
             && !inert.is_empty()

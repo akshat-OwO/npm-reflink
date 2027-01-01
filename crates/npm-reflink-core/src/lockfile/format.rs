@@ -8,6 +8,8 @@ use serde::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LockfileFormat {
     pub(crate) requires: bool,
+    pub(crate) has_null_name: bool,
+    pub(crate) has_null_version: bool,
     pub(crate) legacy_dependencies: LegacyDependencies,
 }
 
