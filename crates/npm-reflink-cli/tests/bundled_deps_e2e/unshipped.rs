@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use super::{
     pruned::{Step, assert_installs_match_npm, assert_saves_match},
     remembered::package,
@@ -94,6 +96,33 @@ fn a_skipped_package_changes_which_packages_npm_marks_as_bundled() {
     );
 }
 
+struct Work {
+    dir: TempDir,
+    hook: PathBuf,
+}
+
+impl Work {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        for name in ["scratch", "home"] {
+            fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let hook = write_isolated_hook(&dir.path().join("home"));
+        Self { dir, hook }
+    }
+
+    fn vanilla(&self, project: &Path) -> Command {
+        let [scratch, cache] = ["scratch", "vanilla-cache"].map(|name| self.dir.path().join(name));
+        isolated_npm_cmd(project, &scratch, &cache)
+    }
+
+    fn hooked(&self, project: &Path) -> Command {
+        let [scratch, cache, store] =
+            ["scratch", "hooked-cache", "store"].map(|name| self.dir.path().join(name));
+        hooked_npm_cmd(project, &scratch, &cache, &store, &self.hook, true)
+    }
+}
+
 #[test]
 fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() {
     if !assert_npm_available() || !active_npm_has_lifecycle_api() {
@@ -107,15 +136,7 @@ fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() 
         ),
         package("inner", "1.0.0", json!({})),
     ]);
-    let work = TempDir::new().unwrap();
-    let scratch = work.path().join("scratch");
-    let home = work.path().join("home");
-    let store = work.path().join("store");
-    let vanilla_cache = work.path().join("vanilla-cache");
-    let hooked_cache = work.path().join("hooked-cache");
-    fs::create_dir_all(&scratch).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    let hook = write_isolated_hook(&home);
+    let work = Work::new();
     let bundling = |names: &[&str]| {
         json!({
             "name": "project",
@@ -125,7 +146,7 @@ fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() 
         })
     };
     let [vanilla, hooked, elsewhere] = ["vanilla", "hooked", "elsewhere"]
-        .map(|name| make_project(&work.path().join(name), &registry, &bundling(&[])));
+        .map(|name| make_project(&work.dir.path().join(name), &registry, &bundling(&[])));
 
     for (case, bundled, path) in [
         ("nothing is bundled", &[][..], "fast-path status=done"),
@@ -143,7 +164,8 @@ fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() 
         for project in [&vanilla, &hooked, &elsewhere] {
             fs::write(project.join("package.json"), bundling(bundled).to_string()).unwrap();
         }
-        let out = isolated_npm_cmd(&elsewhere, &scratch, &vanilla_cache)
+        let out = work
+            .vanilla(&elsewhere)
             .args(["install", "--package-lock-only"])
             .output()
             .unwrap();
@@ -155,15 +177,9 @@ fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() 
             )
             .unwrap();
         }
-        let out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
-            .arg("install")
-            .output()
-            .unwrap();
+        let out = work.vanilla(&vanilla).arg("install").output().unwrap();
         assert_ok(&out, case);
-        let out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
-            .arg("install")
-            .output()
-            .unwrap();
+        let out = work.hooked(&hooked).arg("install").output().unwrap();
         assert_ok(&out, case);
         assert!(
             stderr_str(&out).contains(path),
@@ -197,15 +213,7 @@ fn a_skipped_package_changes_the_marks_of_what_the_project_bundles() {
         ),
         package("twig", "1.0.0", json!({})),
     ]);
-    let work = TempDir::new().unwrap();
-    let scratch = work.path().join("scratch");
-    let home = work.path().join("home");
-    let store = work.path().join("store");
-    let vanilla_cache = work.path().join("vanilla-cache");
-    let hooked_cache = work.path().join("hooked-cache");
-    fs::create_dir_all(&scratch).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    let hook = write_isolated_hook(&home);
+    let work = Work::new();
     let manifest = json!({
         "name": "project",
         "version": "1.0.0",
@@ -213,22 +221,16 @@ fn a_skipped_package_changes_the_marks_of_what_the_project_bundles() {
         "bundleDependencies": ["outer"],
     });
     let [vanilla, hooked] = ["vanilla", "hooked"]
-        .map(|name| make_project(&work.path().join(name), &registry, &manifest));
+        .map(|name| make_project(&work.dir.path().join(name), &registry, &manifest));
 
     for (case, command, path) in [
         ("without a lockfile", "install", "fast-path: status=done"),
         ("npm ci", "ci", "fast-path status=done"),
         ("a repeated install", "install", "fast-path status=noop"),
     ] {
-        let out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
-            .arg(command)
-            .output()
-            .unwrap();
+        let out = work.vanilla(&vanilla).arg(command).output().unwrap();
         assert_ok(&out, case);
-        let out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
-            .arg(command)
-            .output()
-            .unwrap();
+        let out = work.hooked(&hooked).arg(command).output().unwrap();
         assert_ok(&out, case);
         assert!(
             stderr_str(&out).contains(path),
