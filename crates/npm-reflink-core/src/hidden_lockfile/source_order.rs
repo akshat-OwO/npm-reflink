@@ -4,13 +4,12 @@ use std::{
 };
 
 use super::stringify::SortKey;
-use crate::extraneous::{object_members, skip_ws};
+use crate::extraneous::{object_members, scan_string, skip_ws};
 
 #[derive(Debug, Default)]
 pub(crate) struct SourceOrder {
     names: Vec<(String, bool)>,
     inner: BTreeMap<String, SourceOrder>,
-    is_unknown: bool,
 }
 
 impl SourceOrder {
@@ -25,7 +24,7 @@ impl SourceOrder {
             return Self::default();
         };
         let mut order = Self::default();
-        let mut has_unusual = false;
+        let (mut has_unusual, mut is_ordered) = (false, true);
         let mut last = None;
         for member in &members {
             let value = &text[member.value_start..member.value_end];
@@ -41,11 +40,10 @@ impl SourceOrder {
                 continue;
             }
             let key = SortKey::new(&member.key, is_object, pref_keys);
-            order.is_unknown |= last.is_some_and(|last| last >= key);
+            is_ordered &= last.is_none_or(|last| last < key);
             last = Some(key);
         }
-        order.is_unknown &= has_unusual;
-        if has_unusual && !order.is_unknown {
+        if has_unusual && is_ordered {
             order.names = members
                 .into_iter()
                 .map(|member| (member.key, bytes[member.value_start] == b'{'))
@@ -55,11 +53,7 @@ impl SourceOrder {
     }
 
     fn is_empty(&self) -> bool {
-        !self.is_unknown && self.names.is_empty() && self.inner.is_empty()
-    }
-
-    pub(crate) fn has_unknown(&self) -> bool {
-        self.is_unknown || self.inner.values().any(Self::has_unknown)
+        self.names.is_empty() && self.inner.is_empty()
     }
 
     pub(super) fn inner(&self, name: &str) -> Option<&Self> {
@@ -117,6 +111,45 @@ fn merge<'v, T>(
     }
     merged.extend(listed);
     merged
+}
+
+pub(crate) fn has_uncertain_order(text: &str, pref_keys: &[&str]) -> bool {
+    has_unusual_names(text.as_bytes()) && !has_ordered_known_names(text, pref_keys)
+}
+
+fn has_ordered_known_names(text: &str, pref_keys: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    let mut open: Vec<Option<SortKey<'_>>> = Vec::new();
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        match byte {
+            b'{' | b'[' => open.push(None),
+            b'}' | b']' => drop(open.pop()),
+            b'"' => {
+                let Ok(end) = scan_string(bytes, at) else {
+                    return true;
+                };
+                let name = &text[at + 1..end - 1];
+                let colon = skip_ws(bytes, end);
+                if bytes.get(colon) == Some(&b':')
+                    && has_known_order(name)
+                    && let Some(last) = open.last_mut()
+                {
+                    let is_object = bytes.get(skip_ws(bytes, colon + 1)) == Some(&b'{');
+                    let key = SortKey::new(name, is_object, pref_keys);
+                    if last.as_ref().is_some_and(|last| *last >= key) {
+                        return false;
+                    }
+                    *last = Some(key);
+                }
+                at = end;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    true
 }
 
 pub(crate) fn has_known_order(name: &str) -> bool {

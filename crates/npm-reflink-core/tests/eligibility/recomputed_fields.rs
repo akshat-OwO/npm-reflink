@@ -302,6 +302,19 @@ fn a_saved_version_leaves_folder_names_where_npm_sorts_them() {
             assert!(at("\u{e9}").is_some(), "{npm} {command}: {hidden}");
         }
     }
+
+    let sorted_by_another_tool = serde_json::to_string_pretty(&j(&by_npm)).unwrap();
+    let at = |name: &str| sorted_by_another_tool.find(&format!("\n{name}"));
+    assert!(at("  \"lockfileVersion\"") < at("  \"name\""));
+    assert!(at("    \"packages/z\"") < at("    \"packages/\u{e9}\""));
+    fs::write(&lockfile, &sorted_by_another_tool).unwrap();
+    for npm in [NPM_10, "11.21.3", NPM_12] {
+        assert!(matches!(
+            eval_with_npm(project.dir.path(), npm, &["install"]),
+            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { .. })
+        ));
+        assert!(project.plan(npm, &["ci"]).lockfile_save.is_none());
+    }
 }
 
 fn project_with_a_dependency_reached_twice(root: Value) -> Project {

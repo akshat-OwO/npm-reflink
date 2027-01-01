@@ -15,7 +15,7 @@ pub(crate) fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
+pub(crate) fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
     let mut j = i + 1;
     while let Some(&c) = b.get(j) {
         match c {

@@ -2,7 +2,7 @@ use serde_json::{Number, Value};
 
 use super::JsonFormat;
 use crate::{
-    hidden_lockfile::{SW_KEY_ORDER, SortKey, SourceOrder, has_known_order},
+    hidden_lockfile::{SW_KEY_ORDER, SortKey, has_known_order, has_uncertain_order},
     js_text::js_number,
 };
 
@@ -27,7 +27,7 @@ impl JsonFormat {
         if self.is_written_by_npm(text) {
             return None;
         }
-        Some(if SourceOrder::of(text, SW_KEY_ORDER).has_unknown() {
+        Some(if has_uncertain_order(text, SW_KEY_ORDER) {
             TextMismatch::OrderAmongUnusualKeys
         } else {
             TextMismatch::Rewritable

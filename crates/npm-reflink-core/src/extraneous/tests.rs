@@ -441,11 +441,16 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
     let in_another_object =
         named("b", "\u{e9}").replace("\"b.js\"", "\"b.js\",\n        \"a\": \"a.js\"");
     let in_the_same_object = named("zed", "\u{e9}\": \"1\",\n        \"b");
+    let with_other_indent = named("zed", "\u{e9}").replace("  ", "    ");
     for (text, expected) in [
-        (in_another_object, TextMismatch::Rewritable),
+        (with_other_indent, TextMismatch::Rewritable),
+        (in_another_object, TextMismatch::OrderAmongUnusualKeys),
         (in_the_same_object, TextMismatch::OrderAmongUnusualKeys),
     ] {
-        let mismatch = JsonFormat::default().mismatch(&text);
-        assert_eq!(mismatch, Some(expected), "{text}");
+        let one_line = text.replace('\n', "");
+        for text in [text, one_line] {
+            let mismatch = JsonFormat::default().mismatch(&text);
+            assert_eq!(mismatch, Some(expected), "{text}");
+        }
     }
 }
