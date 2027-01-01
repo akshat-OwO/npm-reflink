@@ -32,7 +32,7 @@ fn write_extraneous_project(dir: &Path, extra_npmrc: &str) {
         },
         "requires": true, "version": "1.0.0"
     });
-    let text = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    let text = npm_lockfile_text(&lock);
     fs::write(dir.join("package-lock.json"), text).unwrap();
 }
 
@@ -493,7 +493,14 @@ fn unnormalized_bin_plans_fresh_vs_noop_saves_and_falls_back_on_unmodeled_shapes
     let make_dir = |bin_json: &str, root_extra: &str| {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("package.json"), format!(r#"{{"name":"bin-app","version":"1.0.0"{root_extra},"dependencies":{{"vitest":"1.0.0"}}}}"#)).unwrap();
-        fs::write(dir.path().join("package-lock.json"), format!("{{\n  \"name\": \"bin-app\",\n  \"version\": \"1.0.0\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {{\n    \"\": {{\n      \"name\": \"bin-app\",\n      \"version\": \"1.0.0\",\n      \"dependencies\": {{\n        \"vitest\": \"1.0.0\"\n      }}\n    }},\n    \"node_modules/vitest\": {{\n      \"version\": \"1.0.0\",\n      \"resolved\": \"https://registry.npmjs.org/vitest/-/vitest-1.0.0.tgz\",\n      \"integrity\": \"{ZERO_SRI}\",\n      \"bin\": {bin_json}\n    }}\n  }}\n}}\n")).unwrap();
+        let lock = json!({
+            "name": "bin-app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {"name": "bin-app", "version": "1.0.0", "dependencies": {"vitest": "1.0.0"}},
+                "node_modules/vitest": reg_entry_extra("vitest", "1.0.0", json!({"bin": j(bin_json)})),
+            },
+        });
+        write_json(&dir.path().join("package-lock.json"), &lock);
         dir
     };
     let eval = |d: &Path, args: &[&str]| eval_dir_rt(d, args, darwin(), &empty_env(), Some(&rt));

@@ -817,6 +817,7 @@ dependencies = [
 name = "npm-reflink-testing"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "tempfile",
 ]
 

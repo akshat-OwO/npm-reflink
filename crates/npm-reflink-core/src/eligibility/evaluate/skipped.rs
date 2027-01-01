@@ -134,8 +134,12 @@ pub(super) fn skipped_packages<'a>(
         }
     }
     if let Some(cwd) = kept_tree.filter(|_| effective.install_strategy != InstallStrategy::Linked) {
-        let kept = unchanged_in_tree(cwd, &unsupported, |loc| {
-            Some(left_out_package(loc, packages.get(loc)?))
+        let kept = unchanged_in_tree(cwd, &unsupported, effective.npm_major, |loc| {
+            Some(left_out_package(
+                loc,
+                packages.get(loc)?,
+                effective.npm_major,
+            ))
         });
         unsupported.retain(|loc| !kept.contains(loc));
     }
@@ -367,20 +371,27 @@ pub(super) fn left_out_in_tree(
     if !omitted.is_empty() && unpacks_before_omitting() {
         left_out.extend(omitted.iter().map(String::as_str));
     }
+    let npm_major = inputs.effective.npm_major;
     left_out
         .into_iter()
         .filter_map(|loc| {
             let entry = inputs.packages.get(loc)?;
-            Some((loc.to_owned(), left_out_package(loc, entry)))
+            Some((loc.to_owned(), left_out_package(loc, entry, npm_major)))
         })
         .collect()
 }
 
-fn left_out_package(loc: &str, entry: &LockfilePackage<'_>) -> LeftOutPackage {
+fn left_out_package(
+    loc: &str,
+    entry: &LockfilePackage<'_>,
+    npm_major: Option<u32>,
+) -> LeftOutPackage {
     LeftOutPackage {
         version: entry.version.as_deref().map(str::to_owned),
         integrity: entry.integrity.as_deref().map(str::to_owned),
-        resolved: entry.resolved.as_deref().map(str::to_owned),
+        resolved: entry
+            .git_url_npm_rewrites(npm_major)
+            .or_else(|| entry.resolved.as_deref().map(str::to_owned)),
         bins: entry
             .normalized_bins(
                 crate::hidden_lockfile::split_nm_dir_and_entry(loc).map(|(_, name)| name),

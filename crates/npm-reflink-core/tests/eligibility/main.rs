@@ -21,7 +21,7 @@ use npm_reflink_core::{
     lockfile::{Lockfile, Manifest, ProjectManifests},
     store::Integrity,
 };
-use npm_reflink_testing::TempDir;
+use npm_reflink_testing::{TempDir, npm_lockfile_text};
 use serde_json::{Value, json};
 use support::*;
 

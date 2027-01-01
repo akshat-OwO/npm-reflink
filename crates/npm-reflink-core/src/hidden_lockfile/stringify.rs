@@ -1,14 +1,15 @@
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 use serde_json::Value;
 
 use crate::{
-    hidden_lockfile::{HiddenLockfileError, SW_KEY_ORDER},
+    hidden_lockfile::{HiddenLockfileError, SW_KEY_ORDER, SourceOrder},
     js_text::js_number,
     json_format::JsonFormat,
 };
 
 pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = without_shared_start(a, b);
     let mut ai = a.chars();
     let mut bi = b.chars();
     let mut first_case_diff: Option<Ordering> = None;
@@ -34,6 +35,12 @@ pub(crate) fn en_locale_cmp(a: &str, b: &str) -> Ordering {
             }
         }
     }
+}
+
+fn without_shared_start<'t>(a: &'t str, b: &'t str) -> (&'t str, &'t str) {
+    let shared = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let start = a.floor_char_boundary(shared);
+    (&a[start..], &b[start..])
 }
 
 const ASCII_EN_PRIMARY: [u16; 128] = build_ascii_en_primary();
@@ -76,6 +83,15 @@ pub(crate) fn stringify_nice(
     pref_keys: &[&str],
     format: &JsonFormat,
 ) -> Result<String, HiddenLockfileError> {
+    stringify_nice_like("", value, pref_keys, format)
+}
+
+pub(crate) fn stringify_nice_like(
+    source: &str,
+    value: &Value,
+    pref_keys: &[&str],
+    format: &JsonFormat,
+) -> Result<String, HiddenLockfileError> {
     let newline = format.newline();
     let indent = format.indent().replace('\n', newline);
     let mut out = String::with_capacity(4096);
@@ -84,12 +100,14 @@ pub(crate) fn stringify_nice(
         newline,
         pref_keys,
     };
-    write_nice_value(&mut out, value, &style, 0)?;
+    let order = SourceOrder::of(source, pref_keys);
+    write_nice_value(&mut out, value, &style, Some(&order), 0)?;
     out.push_str(newline);
     Ok(out)
 }
 
 pub(crate) fn stringify_nice_nested(
+    source: &str,
     value: &Value,
     pref_keys: &[&str],
     format: &JsonFormat,
@@ -103,7 +121,8 @@ pub(crate) fn stringify_nice_nested(
         newline,
         pref_keys,
     };
-    write_nice_value(&mut out, value, &style, depth)?;
+    let order = SourceOrder::of(source, pref_keys);
+    write_nice_value(&mut out, value, &style, Some(&order), depth)?;
     Ok(out)
 }
 
@@ -117,6 +136,7 @@ fn write_nice_value(
     out: &mut String,
     value: &Value,
     style: &Style<'_>,
+    order: Option<&SourceOrder>,
     depth: usize,
 ) -> Result<(), HiddenLockfileError> {
     match value {
@@ -140,7 +160,7 @@ fn write_nice_value(
             let child_depth = depth + 1;
             for (idx, item) in items.iter().enumerate() {
                 push_indent(out, style.indent, child_depth);
-                write_nice_value(out, item, style, child_depth)?;
+                write_nice_value(out, item, style, None, child_depth)?;
                 if idx + 1 < items.len() {
                     out.push(',');
                 }
@@ -155,22 +175,26 @@ fn write_nice_value(
                 out.push_str("{}");
                 return Ok(());
             }
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            entries.sort_by(|&(ak, av), &(bk, bv)| {
-                nice_entry_cmp(ak, av.is_object(), bk, bv.is_object(), style.pref_keys)
-            });
+            let mut entries: Vec<(SortKey<'_>, &Value)> = map
+                .iter()
+                .map(|(k, v)| (SortKey::new(k, v.is_object(), style.pref_keys), v))
+                .collect();
+            match order {
+                Some(order) => entries = order.arrange(entries),
+                None => entries.sort_by(|(a, _), (b, _)| a.cmp(b)),
+            }
 
             out.push('{');
             out.push_str(style.newline);
             let child_depth = depth + 1;
-            for (idx, (k, v)) in entries.iter().enumerate() {
+            for (idx, (key, v)) in entries.iter().enumerate() {
                 push_indent(out, style.indent, child_depth);
-                let key_json = serde_json::to_string(k)
+                let key_json = serde_json::to_string(&key.name)
                     .map_err(|source| HiddenLockfileError::Serialize { source })?;
                 out.push_str(&key_json);
                 out.push_str(": ");
-                write_nice_value(out, v, style, child_depth)?;
+                let inner = order.and_then(|order| order.inner(&key.name));
+                write_nice_value(out, v, style, inner, child_depth)?;
                 if idx + 1 < entries.len() {
                     out.push(',');
                 }
@@ -209,28 +233,57 @@ fn nice_entry_cmp(
     b_is_obj: bool,
     pref_keys: &[&str],
 ) -> Ordering {
-    match (js_array_index(ak), js_array_index(bk)) {
-        (Some(ai), Some(bi)) => ai.cmp(&bi),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => match (a_is_obj, b_is_obj) {
-            (false, true) => Ordering::Less,
-            (true, false) => Ordering::Greater,
-            _ => compare_keys(ak, bk, pref_keys),
-        },
+    SortKey::new(ak, a_is_obj, pref_keys).cmp(&SortKey::new(bk, b_is_obj, pref_keys))
+}
+
+pub(crate) struct SortKey<'t> {
+    index: Option<u32>,
+    preference: usize,
+    pub(super) is_object: bool,
+    pub(crate) name: Cow<'t, str>,
+}
+
+impl<'t> SortKey<'t> {
+    pub(crate) fn new(name: impl Into<Cow<'t, str>>, is_object: bool, pref_keys: &[&str]) -> Self {
+        let name = name.into();
+        let preference = pref_keys.iter().position(|&key| key == name);
+        Self {
+            index: js_array_index(&name),
+            preference: preference.unwrap_or(pref_keys.len()),
+            is_object,
+            name,
+        }
     }
 }
 
-fn compare_keys(a: &str, b: &str, pref_keys: &[&str]) -> Ordering {
-    let ai = pref_keys.iter().position(|&k| k == a);
-    let bi = pref_keys.iter().position(|&k| k == b);
-    match (ai, bi) {
-        (Some(i), Some(j)) => i.cmp(&j),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => en_locale_cmp(a, b),
+impl Ord for SortKey<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.index, other.index) {
+            (Some(index), Some(other)) => index.cmp(&other),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => self
+                .is_object
+                .cmp(&other.is_object)
+                .then(self.preference.cmp(&other.preference))
+                .then_with(|| en_locale_cmp(&self.name, &other.name)),
+        }
     }
 }
+
+impl PartialOrd for SortKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SortKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for SortKey<'_> {}
 
 fn push_indent(out: &mut String, indent: &str, depth: usize) {
     for _ in 0..depth {

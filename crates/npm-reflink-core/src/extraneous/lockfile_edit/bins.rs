@@ -1,7 +1,7 @@
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
 
 use super::{Edit, Member, object_members, prune::removal_edits, skip_ws};
-use crate::hidden_lockfile::{sw_entry_cmp, sw_key_cmp};
+use crate::hidden_lockfile::{SW_KEY_ORDER, SortKey, SourceOrder, sw_entry_cmp};
 
 pub(crate) fn edit_lockfile_bins(
     text: &str,
@@ -97,7 +97,13 @@ pub(super) fn apply_entry_bin_edit(
                 entry_member.key
             )
         })?;
-    let formatted_obj = format_bin_object(bins, member_indent, unit, nl)?;
+    let formatted_obj = format_bin_object(
+        &raw[bin_member.value_start..bin_member.value_end],
+        bins,
+        member_indent,
+        unit,
+        nl,
+    )?;
 
     if b.get(bin_member.value_start) == Some(&b'{') {
         let field_refs: Vec<&Member> = fields.iter().collect();
@@ -200,14 +206,17 @@ fn line_indent(raw: &str, offset: usize) -> Result<&str, String> {
 }
 
 fn format_bin_object(
+    source: &str,
     bins: &BTreeMap<String, String>,
     member_indent: &str,
     unit: &str,
     nl: &str,
 ) -> Result<String, String> {
-    let mut entries: Vec<(&str, &str)> =
-        bins.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    entries.sort_by(|&(ak, _), &(bk, _)| sw_key_cmp(ak, bk));
+    let entries = bins
+        .iter()
+        .map(|(name, target)| (SortKey::new(name, false, SW_KEY_ORDER), target))
+        .collect();
+    let entries = SourceOrder::of(source, SW_KEY_ORDER).arrange(entries);
 
     let mut out = String::new();
     out.push('{');
@@ -215,8 +224,8 @@ fn format_bin_object(
     for (idx, (k, v)) in entries.iter().enumerate() {
         out.push_str(member_indent);
         out.push_str(unit);
-        let key_json =
-            serde_json::to_string(k).map_err(|e| format!("failed to serialize bin key: {e}"))?;
+        let key_json = serde_json::to_string(&k.name)
+            .map_err(|e| format!("failed to serialize bin key: {e}"))?;
         let val_json =
             serde_json::to_string(v).map_err(|e| format!("failed to serialize bin value: {e}"))?;
         out.push_str(&key_json);

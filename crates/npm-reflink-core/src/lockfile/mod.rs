@@ -108,11 +108,11 @@ type PackagesWire<'a> = (
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "'de: 'a"))]
 struct LockfileWire<'a> {
-    #[serde(default, deserialize_with = "borrowed::opt_cow")]
-    name: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "borrowed::present_cow")]
+    name: Option<Option<Cow<'a, str>>>,
 
-    #[serde(default, deserialize_with = "borrowed::opt_cow")]
-    version: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "borrowed::present_cow")]
+    version: Option<Option<Cow<'a, str>>>,
 
     #[serde(default, rename = "lockfileVersion")]
     lockfile_version: Option<u32>,
@@ -134,16 +134,18 @@ impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
             None => (None, Vec::new(), BTreeMap::new()),
         };
         Self {
-            name: wire.name,
-            version: wire.version,
+            format: LockfileFormat {
+                requires: wire.requires,
+                has_null_name: wire.name == Some(None),
+                has_null_version: wire.version == Some(None),
+                legacy_dependencies: wire.dependencies,
+            },
+            name: wire.name.flatten(),
+            version: wire.version.flatten(),
             lockfile_version: wire.lockfile_version,
             packages,
             package_order,
             top_entry_text,
-            format: LockfileFormat {
-                requires: wire.requires,
-                legacy_dependencies: wire.dependencies,
-            },
         }
     }
 }
