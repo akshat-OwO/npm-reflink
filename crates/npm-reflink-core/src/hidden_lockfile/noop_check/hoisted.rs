@@ -329,6 +329,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     if (rereads || lists_unlinked_folder(plan))
         && workspace_targets
             .iter()
+            .filter(|(folder, _)| !manifests.workspaces.contains_key(**folder))
             .any(|(folder, version)| has_unread_version(cwd, folder, *version))
     {
         return false;

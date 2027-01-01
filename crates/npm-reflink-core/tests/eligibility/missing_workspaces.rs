@@ -193,8 +193,11 @@ fn only_a_folder_that_is_really_missing_counts_as_missing() {
             true,
         ),
         (
-            "empty folder",
-            |cwd| fs::create_dir_all(cwd.join("packages/ws")).unwrap(),
+            "files without a manifest",
+            |cwd| {
+                fs::create_dir_all(cwd.join("packages/ws")).unwrap();
+                fs::write(cwd.join("packages/ws/readme.md"), "kept").unwrap();
+            },
             true,
         ),
         (
