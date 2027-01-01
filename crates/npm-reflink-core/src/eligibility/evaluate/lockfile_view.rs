@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     extraneous::{
-        Unflagged, UnlinkedFolders, is_at_or_below, is_unlinked_folder, without_packages,
+        Unflagged, UnlinkedFolders, comes_back_with_its_bundler, is_at_or_below,
+        is_unlinked_folder, without_packages,
     },
     ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
@@ -73,7 +74,15 @@ pub(super) fn prune_lockfile<'a>(
                     Unflagged::LeftToNpm
                 },
                 folders,
-            ),
+            )
+            .map(|(mut pruned, orphans)| {
+                let unpacks_bundles = !resolved_by_npm
+                    && effective.omit.is_empty()
+                    && effective.install_strategy != InstallStrategy::Linked;
+                pruned
+                    .retain(|loc| !(unpacks_bundles && comes_back_with_its_bundler(packages, loc)));
+                (pruned, orphans)
+            }),
         };
         match decided {
             Err((path, detail)) => {
