@@ -21,7 +21,12 @@ function postResolveDownloads(x, arb, pending, fresh) {
     };
     await askOncePerPackument(packuments, req);
     if (req.cacheOnly) {
-      await fetchIntoCache(pacote, spec, { ...requestOpts, integrity: req.integrity || null });
+      const cacheOpts = { ...requestOpts, integrity: req.integrity || null };
+      const verified = await fetchIntoCache(pacote, spec, cacheOpts);
+      onDownloaded();
+      if (!leftToNpm) {
+        await unpackFromCache(ensureClient(opts), spec, verified);
+      }
       return;
     }
     await downloadIntoStore({
@@ -36,20 +41,29 @@ function postResolveDownloads(x, arb, pending, fresh) {
     });
   };
 
-  const run = async ({ req, key, done, finish }, release) => {
+  const run = async ({ req, key, finish }, release) => {
+    let downloaded = release;
     try {
       if (req.cacheOnly) {
         if (leftToNpm) {
           return;
         }
-        caching.add(done);
+        caching.add(
+          new Promise((resolve) => {
+            downloaded = () => {
+              release();
+              resolve();
+            };
+          }),
+        );
       }
-      await download(req, release);
+      await download(req, downloaded);
       (req.cacheOnly ? cached : resolvePrefetched).add(key);
     } catch (err) {
       fastPathFailed.add(key);
       debugLog(`post-resolve fast-path: ${req.location}: ${err && (err.code || err.message)}`);
     } finally {
+      downloaded();
       finish();
     }
   };

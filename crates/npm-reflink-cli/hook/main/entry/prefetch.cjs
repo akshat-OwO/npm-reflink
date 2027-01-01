@@ -81,9 +81,10 @@ function attachPrefetch(h) {
   const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
     const spec = req.spec || `${req.name}@${req.resolved}`;
     if (req.cacheOnly) {
+      let verified;
       try {
         await askOncePerPackument(ctx, req);
-        await fetchIntoCache(ctx.pacote, spec, {
+        verified = await fetchIntoCache(ctx.pacote, spec, {
           ...ctx.opts,
           resolved: req.resolved,
           integrity: req.integrity || null,
@@ -99,6 +100,7 @@ function attachPrefetch(h) {
       } finally {
         onDownloaded();
       }
+      await unpackFromCache(worker, spec, verified);
       noteTimeline('lastStored');
       return false;
     }

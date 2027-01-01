@@ -80,6 +80,74 @@ fn cold_install_fetches_entries_without_a_sha512() {
 }
 
 #[test]
+fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
+    if !assert_npm_available() {
+        return;
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    let packages = vec![
+        Pkg::plain("old-pkg").with_lock_integrity(LockIntegrity::Sha1),
+        Pkg::plain("bare-pkg").with_lock_integrity(LockIntegrity::Absent),
+        Pkg::plain("only-version")
+            .with_lock_integrity(LockIntegrity::Absent)
+            .with_lock_resolved(LockResolved::Absent),
+    ];
+    let held = Serve::Held(Arc::clone(&released));
+    let f = Fixture::new(packages, &[("only-version", held)]);
+    let project = f.project("hooked");
+    let store = f.dir("store");
+    let stderr = f.scratch.path().join("stderr");
+    let mut child = f
+        .hooked(&project, &f.dir("cache"), &store, CI, &[])
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mut unpacked = 0;
+    while unpacked < 2 && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+        unpacked = store_entry_dirs(&store).len();
+    }
+    released.store(true, Ordering::Relaxed);
+    let status = child.wait().unwrap();
+    let log = fs::read_to_string(&stderr).unwrap();
+    assert_eq!(unpacked, 2, "{log}");
+    assert!(status.success(), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(store_entry_dirs(&store).len(), 3, "{log}");
+    let hooked_requests = sorted_requests(&f);
+
+    let vanilla = f.project("vanilla");
+    let out = f.npm(&vanilla, &f.dir("vanilla-cache"), CI).output();
+    assert_ok(&out.unwrap(), "vanilla npm ci");
+    assert_eq!(hooked_requests, sorted_requests(&f), "{log}");
+    assert_same_install(&vanilla, &project);
+
+    let without_worker = f.project("without-worker");
+    let store = f.dir("other-store");
+    let out = f
+        .hooked(
+            &without_worker,
+            &f.dir("other-cache"),
+            &store,
+            CI,
+            &[("NPM_REFLINK_WORKER_TIMEOUT_MS", "1")],
+        )
+        .output()
+        .unwrap();
+    assert_ok(&out, "npm ci when the worker unpacks nothing");
+    let log = stderr_str(&out);
+    assert!(log.contains("not unpacked yet"), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(sorted_requests(&f), hooked_requests, "{log}");
+    assert_eq!(store_entry_dirs(&store).len(), 3, "{log}");
+    assert_same_install(&vanilla, &without_worker);
+}
+
+#[test]
 fn linked_install_fetches_what_only_an_entry_without_a_sha512_depends_on() {
     if !assert_npm_available() || !active_npm_supports_modern_linked_layout() {
         return;

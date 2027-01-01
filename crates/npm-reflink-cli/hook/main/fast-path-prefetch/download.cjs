@@ -127,19 +127,40 @@ async function downloadIntoStore({
 }
 
 async function fetchIntoCache(pacote, spec, opts) {
-  await pacote.tarball.stream(
+  return pacote.tarball.stream(
     spec,
     (stream) =>
       new Promise((resolve, reject) => {
+        let verified = null;
+        stream.on('integrity', (integrity) => {
+          verified = String(integrity);
+        });
         stream.on('end', () => {
           noteTimeline('lastByte');
-          resolve();
+          resolve(verified);
         });
         stream.on('error', reject);
         stream.resume();
       }),
     opts,
   );
+}
+
+async function unpackFromCache(worker, spec, verified) {
+  const sha512 = pickSha512(verified);
+  const sha1 = sha512 ? null : sha1OnlyIntegrity(verified);
+  if (!sha512 && !sha1) {
+    return;
+  }
+  const res = await worker.request(
+    sha512 ? { op: 'ingest-cached', integrity: sha512 } : { op: 'bridge', integrity: sha1 },
+  );
+  if (!res || !res.ok || res.ingested === 'not-cached') {
+    debugLog(
+      `prefetch: ${spec} not unpacked yet` +
+        ` (${res ? res.error || res.ingested : 'worker unavailable'})`,
+    );
+  }
 }
 
 async function withProcessEnv(env, fn) {
