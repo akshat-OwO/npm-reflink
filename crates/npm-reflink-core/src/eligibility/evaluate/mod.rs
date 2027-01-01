@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     ideal_tree::{DepFlags, FlagGraph, LazyFlagGraph},
+    lifecycle::ScriptManifest,
     policy::EdgeName,
 };
 
@@ -32,6 +33,7 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     registry_manifests: BTreeMap<String, RegistryManifest>,
     integrity_fetches: BTreeMap<String, IntegrityFetch>,
     edge_names: BTreeMap<String, EdgeName>,
+    script_manifests: BTreeMap<String, ScriptManifest>,
     omitted: BTreeSet<String>,
     link_target_bins: BTreeSet<String>,
     workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
@@ -430,6 +432,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             registry_manifests: built.registry_manifests,
             integrity_fetches: built.integrity_fetches,
             edge_names: built.edge_names,
+            script_manifests: built.script_manifests,
             omitted: built.omitted,
             omission: &omission,
             skipped_parent_dirs: built.skipped_parent_dirs,
@@ -468,7 +471,9 @@ pub(crate) use skipped::{KnownPackages, KnownSkips};
 mod unpacking;
 pub use unpacking::SkippedBundler;
 use unpacking::*;
-pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
+pub(crate) use unpacking::{
+    UnpackSkips, counted_as_bundled, mark_bundles_as_planned, marks_changed_by_left_out,
+};
 
 mod lockfile_view;
 pub(super) use lockfile_view::*;
@@ -479,6 +484,7 @@ use entry::*;
 mod stage;
 use stage::*;
 
+mod dependent_names;
 mod tarball;
 
 mod local_tarball;

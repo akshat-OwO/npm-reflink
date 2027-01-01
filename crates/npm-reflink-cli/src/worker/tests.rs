@@ -275,6 +275,7 @@ fn build_extract_aborts_before_swap_on_broken_pipe() {
         "dev": false,
         "peer": false,
         "devOptional": false,
+        "manifest": { "name": "pkg", "version": "1.0.0" },
         "subtree": "a".repeat(64),
         "npmVersion": "11.6.2",
         "nodeVersion": "22.11.0",

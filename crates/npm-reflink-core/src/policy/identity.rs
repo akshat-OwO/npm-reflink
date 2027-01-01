@@ -12,8 +12,13 @@ pub fn trusted_registry_identity(pkg: &ScriptPackage<'_>) -> Option<TrustedIdent
             version: Some(version),
         });
     }
-    (pkg.edge_name == EdgeName::Folder && !pkg.name.is_empty()).then(|| TrustedIdentity {
-        name: pkg.name.to_owned(),
+    let name = match &pkg.edge_name {
+        EdgeName::Package(name) => name,
+        EdgeName::Folder if !pkg.name.is_empty() => pkg.name,
+        EdgeName::Folder | EdgeName::Unknown | EdgeName::NotRegistry => return None,
+    };
+    Some(TrustedIdentity {
+        name: name.to_owned(),
         version: None,
     })
 }
@@ -22,10 +27,10 @@ pub fn trusted_display_identity(pkg: &ScriptPackage<'_>) -> (String, Option<Stri
     if let Some((name, version)) = pkg.resolved.and_then(version_from_tgz) {
         return (name, Some(version));
     }
-    let name = if pkg.name.is_empty() {
-        "<unknown>"
-    } else {
-        pkg.name
+    let name = match &pkg.edge_name {
+        EdgeName::Package(name) => name,
+        _ if pkg.name.is_empty() => "<unknown>",
+        _ => pkg.name,
     };
     let version = pkg.version.filter(|version| !version.is_empty());
     (name.to_owned(), version.map(str::to_owned))

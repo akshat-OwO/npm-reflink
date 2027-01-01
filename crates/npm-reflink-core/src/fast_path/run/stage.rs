@@ -144,7 +144,7 @@ pub(super) fn resolve_scripts(
             store,
             &ctx.policy,
             ctx.npm_major,
-            &|| ctx.config.records_libc(),
+            &ctx.config,
             opts.fallback_on_root_scripts,
         )?;
         let reason = match outcome {
@@ -228,7 +228,7 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
         store,
         &ctx.policy,
         ctx.npm_major,
-        &|| ctx.config.records_libc(),
+        &ctx.config,
         ctx.opts.fallback_on_root_scripts,
     )?;
     Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
@@ -429,7 +429,8 @@ pub(super) fn stage_and_materialize<'r>(
         .map(String::as_str)
         .collect();
     let mut staged_bins = plan_bin_links(plan)?;
-    staged_bins.retain(|bin| !resolved_scripts.links_after_scripts(bin));
+    let linked_after_scripts = resolved_scripts.bins_linked_after_scripts(plan);
+    staged_bins.retain(|bin| !linked_after_scripts.contains(bin));
     stage_bin_links(
         &opts.cwd,
         staged_bins,

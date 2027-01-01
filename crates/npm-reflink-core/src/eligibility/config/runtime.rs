@@ -17,7 +17,7 @@ pub(crate) fn parse_npm_semver_str(version: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-pub(super) fn top_bin_dir_step_of(version: (u32, u32, u32)) -> BinDirStep {
+pub(crate) fn top_bin_dir_step_of(version: (u32, u32, u32)) -> BinDirStep {
     if version >= (11, 6, 1) {
         BinDirStep::Glob
     } else {

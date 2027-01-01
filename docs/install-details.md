@@ -165,7 +165,11 @@ Arborist learns the full contents of a bundle only after extraction. The Fast-Pa
 
 If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
 
-The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ.
+The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ. When the package also has a `bin` without any command in it, such as `{}`, npm before 11.6.1 still reads the folder and later versions don't. The Fast-Path does what your npm version does.
+
+A lockfile can list a package in a bundle that the tarball never shipped. npm leaves such a package out and keeps its lockfile entry. A repeated `npm install` then changes nothing, so the Fast-Path finishes without npm after it has reread the installed manifests. It hands the install to npm when a folder or a bundled `package.json` changed since the last install, or when something else is missing.
+
+npm decides again which packages a bundle holds after it has left out skipped optional packages. An `inBundle` mark can therefore differ between `package-lock.json` and the Hidden Lockfile. The Fast-Path computes the marks of the Hidden Lockfile the same way.
 
 Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
 
@@ -274,7 +278,9 @@ The [native runner](adr/0019-run-lifecycle-scripts-without-npm.md) follows npm's
 1. Run dependency `preinstall` scripts.
 2. Refresh `.bin` links. The new tree already has links, but scripts may create commands or replace files that need execute bits. Leave older links alone.
 3. Run `install` and then `postinstall`.
-4. Repeat for workspaces and linked folders, adding `prepare` before linking.
+4. Repeat for workspaces and linked folders, adding `prepare` before linking. If any of them has a `preinstall` or `prepare` script, none of their commands are linked earlier, because a script in one folder can create a command of another.
+
+The `npm_package_*` variables come from the manifest npm has loaded, not from the installed `package.json`. For a dependency that is its lockfile entry, which has no `config`. Packages resolved without a lockfile use the packument, which does. Workspaces and linked folders use their `package.json` with `bin` and `directories.bin` normalized. Each manifest is read once, before the first script, so a script that changes a `package.json` or adds a command file doesn't affect the scripts after it. Only the root project's own scripts read their `package.json` again for each event. The variables are part of the Build Cache key.
 
 Concurrency is one less than the CPU count, or one with `--foreground-scripts`. Restored builds use no slot. Optional failures remove the package and cancel its remaining scripts. Required failures stop new work, wait for running scripts and roll back. npm reports the first error. The hook lists any others below it.
 

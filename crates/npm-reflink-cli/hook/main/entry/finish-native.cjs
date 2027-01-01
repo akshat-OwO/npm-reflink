@@ -41,7 +41,7 @@ function nativeScriptJob(
   f,
   { config, where, built, savesBuilds, isolateDirs = [], isolateUmask },
 ) {
-  const { path, npmDir, npmMajor, lifecycleEvents } = h;
+  const { path, npmDir, npmMajor, npmVersion, lifecycleEvents } = h;
   const { result, scriptPlan, binPhases, runsDependenciesScripts, needsRootLifecycle } = f;
   const foreground = Boolean(config.get('foreground-scripts'));
   const scriptShell = config.get('script-shell') || null;
@@ -61,6 +61,7 @@ function nativeScriptJob(
     project: where,
     concurrency: npmScriptConcurrency(path, npmDir, foreground),
     npmMajor,
+    npmVersion,
     foreground,
     scriptShell,
     nodeGyp: tools.nodeGyp,

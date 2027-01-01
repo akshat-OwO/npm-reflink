@@ -142,6 +142,7 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
                 let rel = node.path.strip_prefix(bundler)?.strip_prefix('/')?;
                 Some(crate::hidden_lockfile::join_posix(source, rel))
             }),
+            manifest: info.manifest.clone(),
             event,
             is_workspace: info.is_workspace,
             links_pass,
@@ -246,21 +247,19 @@ pub(crate) fn fresh_bin_phases(
         owners
     }
     let deps = owners(plan, dep_runs, &[LifecycleEvent::Preinstall]);
-    let links = owners(
-        plan,
-        link_runs,
-        &[LifecycleEvent::Preinstall, LifecycleEvent::Prepare],
-    );
+    let scripts_precede_links = link_runs
+        .iter()
+        .flat_map(|info| &info.events)
+        .any(|(event, _)| matches!(event, LifecycleEvent::Preinstall | LifecycleEvent::Prepare));
     let bins = planned_bins
         .iter()
         .filter(|bin| {
-            let owners = if bin.in_links_pass(plan) {
-                &links
+            let waits_for_scripts = if bin.in_links_pass(plan) {
+                scripts_precede_links
             } else {
-                &deps
+                deps.contains(bin.node_path.as_str())
             };
-            owners.contains(bin.node_path.as_str())
-                || (slots.links > 0 && bin.leads_to_the_project())
+            waits_for_scripts || (slots.links > 0 && bin.leads_to_the_project())
         })
         .cloned()
         .collect();

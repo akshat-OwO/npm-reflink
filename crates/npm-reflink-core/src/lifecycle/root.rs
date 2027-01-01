@@ -36,8 +36,9 @@ pub(super) fn run_root_scripts<H: LifecycleHost>(
     runner: &Runner<'_, H>,
 ) -> Result<(), LifecycleError> {
     let project = &runner.job.project;
+    let bin_dir = runner.job.root_bin_dir_step();
     for event in &runner.job.root_events {
-        let package = ScriptPackage::of_project(project)?;
+        let package = ScriptPackage::of_project(project, bin_dir)?;
         runner.run(ScriptRun {
             package: &package,
             dir: project,

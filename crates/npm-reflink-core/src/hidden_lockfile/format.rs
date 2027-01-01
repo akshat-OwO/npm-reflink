@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{Plan, PlannedNodeKind, is_project_root},
+    eligibility::{Plan, PlannedNodeKind, is_project_root, marks_changed_by_left_out},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, RootHeader, SW_KEY_ORDER,
         stringify_nice_like,
@@ -206,6 +206,18 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     }
 
     packages.remove("");
+    for (loc, marked) in
+        marks_changed_by_left_out(source_packages, &packages, plan.legacy_peer_deps)
+    {
+        let Some(entry) = packages.get_mut(&loc).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if marked {
+            entry.insert("inBundle".to_owned(), Value::Bool(true));
+        } else {
+            entry.remove("inBundle");
+        }
+    }
 
     let mut root = match plan.recomputed.unsaved_root {
         Some(_) => Map::new(),

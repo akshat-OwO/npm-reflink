@@ -16,7 +16,12 @@ mod saved;
 mod tree;
 mod wanted;
 
-use std::{collections::BTreeSet, io, path::Path, thread};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+    thread,
+};
 
 pub(crate) use dependencies::{DeclaredNames, PeerRules};
 use explain::Explanations;
@@ -82,6 +87,7 @@ pub(crate) struct Project<'a> {
 pub(crate) struct Resolved {
     pub(crate) lockfile: String,
     pub(crate) extraneous: ExtraneousFlags,
+    pub(crate) configs: BTreeMap<String, Value>,
     pub(crate) open_edges: OpenEdges,
     pub(crate) overridden_peers: Vec<Value>,
     pub(crate) locations_in_npms_order: Vec<String>,

@@ -58,6 +58,13 @@ fn events_by_package(log: &Path) -> Vec<String> {
     events
 }
 
+fn edit_json(dir: &Path, file: &str, field: &str, value: Value) {
+    let path = dir.join(file);
+    let mut json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json[field] = value;
+    fs::write(path, json.to_string()).unwrap();
+}
+
 fn run_as_npm_does(h: &Harness, name: &str, files: &Files, steps: &[Step]) -> String {
     let sides = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
         let dir = h.dir(&format!("{name}-{side}"));
@@ -194,6 +201,65 @@ fn a_linked_folders_failing_script_ends_as_with_npm() {
         },
     ];
     run_as_npm_does(&h, "failing", &files, &steps);
+}
+
+#[test]
+fn a_prepare_script_finds_the_commands_of_the_last_install() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "shared": "^2.0.0" },
+    });
+    let ws = json!({ "name": "ws", "version": "1.0.0" });
+    let tool = json!({ "name": "tool", "version": "1.0.0", "bin": { "ws-tool": "tool.js" } });
+    let log = "require('fs').appendFileSync(`${__dirname}/../../events.log`, 'tool ran\\n');\n";
+    let mut files: Files = vec![
+        ("package.json".to_owned(), manifest.to_string()),
+        (format!("{FOLDER}/package.json"), ws.to_string()),
+        ("packages/tool/package.json".to_owned(), tool.to_string()),
+        (
+            "packages/tool/tool.js".to_owned(),
+            format!("#!/usr/bin/env node\n{log}"),
+        ),
+    ];
+    let dir = h.dir("found");
+    write_project(&dir, &files);
+    h.npm(&dir, false, &["install", "--package-lock-only"]);
+    let lockfile = fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    files.push(("package-lock.json".to_owned(), lockfile));
+    let steps = [
+        Step {
+            label: "no scripts yet",
+            before: |_| {},
+            command: &["ci"],
+            path: "done",
+        },
+        Step {
+            label: "unchanged packages",
+            before: |dir| {
+                let scripts = json!({ "prepare": "ws-tool" });
+                edit_json(dir, "packages/ws/package.json", "scripts", scripts);
+            },
+            command: &["install"],
+            path: "noop",
+        },
+        Step {
+            label: "an added package",
+            before: |dir| {
+                let dependencies = json!({ "keep": "^1.0.0", "shared": "^2.0.0" });
+                edit_json(dir, "package.json", "dependencies", dependencies);
+            },
+            command: &["install"],
+            path: "fallback",
+        },
+    ];
+    let events = run_as_npm_does(&h, "found", &files, &steps);
+    assert_eq!(events, "tool ran\ntool ran\n");
 }
 
 fn npmrc_with_recording_shell(h: &Harness) -> String {

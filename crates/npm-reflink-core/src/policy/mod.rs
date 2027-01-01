@@ -41,11 +41,12 @@ pub struct ScriptPackage<'a> {
     pub edge_name: EdgeName,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum EdgeName {
     #[default]
     Folder,
-    Alias,
+    Package(String),
+    Unknown,
     NotRegistry,
 }
 

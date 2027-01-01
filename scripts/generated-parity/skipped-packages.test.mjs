@@ -2,6 +2,7 @@
 // They start no npm. Run: node --test scripts/generated-parity/skipped-packages.test.mjs
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { known } from './known-run.mjs';
 
@@ -74,4 +75,26 @@ test('knows the target of a link in a skipped package that npm forgets', () => {
   assert.equal(known({ ...npm, tree: missing }, { ...ours, tree: missing })[1], 3, 'not on disk');
   const installed = `${tree}f node_modules/b/node_modules/skip/package.json 0644 1 ${'a'.repeat(64)} links=1\n`;
   assert.deepEqual(known({ ...npm, tree: installed }, { ...ours, tree: installed })[0], [], 'nothing is skipped');
+});
+
+test('knows what npm 10 leaves of a bundler only when that version is installed', () => {
+  const sha256 = (manifest) => createHash('sha256').update(`${JSON.stringify(manifest, null, 2)}\n`).digest('hex');
+  const file = (at, manifest) => `f ${at}/package.json 0644 1 ${sha256(manifest)} links=1\n`;
+  const b = { '1.0.0': {}, '2.0.0': { bundleDependencies: ['c'] } };
+  const a = { '1.0.0': { dependencies: { b: '*' }, os: ['win32'] }, '2.0.0': {} };
+  const left = (version, { packages = { a, b }, more = '', ...options } = {}) => {
+    const rest = file('node_modules/c', { name: 'c', version: '1.0.0' }) + more;
+    const bundler = file('node_modules/a/node_modules/b', { name: 'b', version, ...b[version] });
+    return known({ tree: rest + bundler }, { tree: rest }, { npmMajor: 10, packages, ...options });
+  };
+  const rule = 'nested bundler of a skipped package';
+  assert.deepEqual(left('2.0.0').slice(0, 2), [[rule], 0]);
+
+  assert.deepEqual(left('1.0.0').slice(0, 2), [[], 1], 'only another version has a bundle');
+  assert.deepEqual(left('2.0.0', { npmMajor: 11 }).slice(0, 2), [[], 1], 'npm 11');
+  assert.deepEqual(left('2.0.0', { packages: { a, b: {} } }).slice(0, 2), [[], 1], 'an unknown version');
+  const either = { ...a, '2.0.0': { dependencies: { b: '*' } } };
+  assert.deepEqual(left('2.0.0', { packages: { a: either, b } }).slice(0, 2), [[], 1], 'a version for this platform needs it too');
+  const installed = file('node_modules/a', { name: 'a', version: '1.0.0' });
+  assert.deepEqual(left('2.0.0', { more: installed }).slice(0, 2), [[], 1], 'nothing is skipped');
 });

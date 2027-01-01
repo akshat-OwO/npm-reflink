@@ -45,7 +45,10 @@ use edge_order::*;
 use engines::*;
 pub use evaluate::SkippedBundler;
 use evaluate::*;
-pub(crate) use evaluate::{UnpackSkips, counted_as_bundled, local_tarball_path};
+pub(crate) use evaluate::{
+    UnpackSkips, counted_as_bundled, local_tarball_path, mark_bundles_as_planned,
+    marks_changed_by_left_out,
+};
 use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;
@@ -95,7 +98,8 @@ pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
 pub(crate) use registry::{
-    RegistryAccess, dist_tarball_fetch_url, folder_spec_path, is_plain_http_url,
+    RegistryAccess, UNSURE_ALIAS, alias_target, dist_tarball_fetch_url, folder_spec_path,
+    is_plain_http_url,
 };
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;

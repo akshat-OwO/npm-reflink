@@ -13,7 +13,7 @@ use super::{
 use crate::{
     bin_links::plan_bin_links,
     counters::{self, Counter},
-    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_project_root},
+    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_project_root, mark_bundles_as_planned},
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
 };
@@ -109,7 +109,9 @@ pub(crate) fn plan_reconcile_with_licenses(
     }
 
     let (raw, deadline) = read_hidden_lockfile(cwd)?;
-    let old = &installed_packages(&raw, plan.recomputed.npm_major)?;
+    let mut old = installed_packages(&raw, plan.recomputed.npm_major)?;
+    mark_bundles_as_planned(&mut old, plan);
+    let old = &old;
     let desired: BTreeMap<&str, &PlannedNode> = plan
         .nodes
         .iter()
@@ -304,7 +306,7 @@ pub(crate) fn plan_reconcile_with_licenses(
     match tree_trust(cwd, old, deadline) {
         TreeTrust::Trusted => Ok((delta, BTreeMap::new())),
         TreeTrust::NewerLinkedFolder => {
-            let licenses = reread_installed_tree(cwd, old, plan).ok_or_else(|| {
+            let licenses = reread_installed_tree(cwd, old, plan, &BTreeSet::new()).ok_or_else(|| {
                 "a workspace folder is newer than the Hidden Lockfile, and an installed package \
                  differs from it"
                     .to_owned()

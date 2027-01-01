@@ -4,6 +4,7 @@ mod package;
 mod phases;
 mod process;
 mod root;
+mod script_manifest;
 
 #[allow(
     unsafe_code,
@@ -25,10 +26,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use self::script_manifest::ScriptManifest;
 use self::{environment::BaseEnvironment, package::ScriptPackage, phases::PlanProgress};
 use crate::{
     bin_links::BinLinksError,
     counters::{self, Counter},
+    eligibility::{parse_npm_semver_str, top_bin_dir_step_of},
+    extraneous::BinDirStep,
     fast_path::{BinPhase, PlannedScript},
     umask::Umask,
 };
@@ -39,6 +43,8 @@ pub struct LifecycleJob {
     pub project: PathBuf,
     pub concurrency: NonZeroUsize,
     pub npm_major: u32,
+    #[serde(default)]
+    pub npm_version: Option<String>,
     #[serde(default)]
     pub foreground: bool,
     #[serde(default)]
@@ -61,6 +67,17 @@ pub struct LifecycleJob {
     pub isolate_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub isolate_umask: Option<u32>,
+}
+
+impl LifecycleJob {
+    fn bin_dir_step(&self) -> BinDirStep {
+        let version = self.npm_version.as_deref().and_then(parse_npm_semver_str);
+        top_bin_dir_step_of(version.unwrap_or((self.npm_major, 0, 0)))
+    }
+
+    fn root_bin_dir_step(&self) -> Option<BinDirStep> {
+        Some(self.bin_dir_step()).filter(|step| *step == BinDirStep::Glob)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -217,7 +234,7 @@ fn run_with_progress(
     };
     let root = job
         .runs_dependencies_scripts
-        .then(|| ScriptPackage::of_project(&job.project))
+        .then(|| ScriptPackage::of_project(&job.project, job.root_bin_dir_step()))
         .transpose()?;
     let ran = phases::run_plan(&runner, progress)?;
     let finished = LifecycleNotice::PlanFinished { ran };

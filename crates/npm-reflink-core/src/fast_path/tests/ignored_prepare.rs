@@ -227,6 +227,7 @@ pub(super) fn linked_fixture(
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -325,7 +326,7 @@ fn resolve_plan_scripts_runs_only_workspace_prepare_under_ignore_scripts_on_npm_
         &store,
         &policy_10,
         10,
-        &|| true,
+        &config,
         false,
     )
     .unwrap();
@@ -349,7 +350,7 @@ fn resolve_plan_scripts_runs_only_workspace_prepare_under_ignore_scripts_on_npm_
         &store,
         &policy_11,
         11,
-        &|| true,
+        &config,
         false,
     )
     .unwrap();
@@ -496,7 +497,7 @@ fn non_workspace_file_link_prepare_follows_npm_10_rules_everywhere() {
         &store,
         &policy_10,
         10,
-        &|| true,
+        &config,
         false,
     )
     .unwrap();
@@ -521,7 +522,7 @@ fn non_workspace_file_link_prepare_follows_npm_10_rules_everywhere() {
         &store,
         &policy_11,
         11,
-        &|| true,
+        &config,
         false,
     )
     .unwrap();

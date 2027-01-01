@@ -110,3 +110,12 @@ pub struct DerivedIntegrity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha1: Option<String>,
 }
+
+pub(crate) fn normalizes_bin_on_materialize(node: &PlannedNode) -> bool {
+    matches!(
+        node.kind,
+        PlannedNodeKind::Package { .. }
+            | PlannedNodeKind::Git { .. }
+            | PlannedNodeKind::Bundled { .. }
+    )
+}

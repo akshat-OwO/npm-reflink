@@ -73,12 +73,21 @@ function manifestOf(name, version, definition) {
   };
 }
 
+const manifestText = (manifest) => `${JSON.stringify(manifest, null, 2)}\n`;
+
+/** The published version of `name` whose `package.json` has this SHA-256, with what it says. */
+export function publishedManifest(packages, name, sha256) {
+  return Object.entries(packages[name] ?? {})
+    .map(([version, definition]) => manifestOf(name, version, definition).manifest)
+    .find((manifest) => createHash('sha256').update(manifestText(manifest)).digest('hex') === sha256);
+}
+
 function addFiles(files, folder, packages, name, version, marked = false) {
   const { manifest, bindingGyp, bundled, binMode, markBundled, omitBins, extraFiles } =
     manifestOf(name, version, packages[name][version]);
   if (bindingGyp) files.push([`${folder}/binding.gyp`, '{}\n', 0o644]);
   if (marked) manifest.license = 'MIT';
-  files.push([`${folder}/package.json`, `${JSON.stringify(manifest, null, 2)}\n`, 0o644]);
+  files.push([`${folder}/package.json`, manifestText(manifest), 0o644]);
   files.push([`${folder}/index.js`, `module.exports = '${name}@${version}${marked ? ' bundled' : ''}';\n`, 0o644]);
   if (!omitBins) {
     const bins = typeof manifest.bin === 'string' ? [manifest.bin] : Object.values(manifest.bin ?? {});

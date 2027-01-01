@@ -720,13 +720,7 @@ pub(super) fn assert_saves_match(case: &str, vanilla: &Path, hooked: &Path) {
     );
     let saved = |project: &Path| fs::read_to_string(project.join("package-lock.json")).unwrap();
     assert_eq!(saved(hooked), saved(vanilla), "{case}");
-    let hidden = |project: &Path| {
-        let raw = fs::read(project.join("node_modules/.package-lock.json")).unwrap();
-        let mut lock: Value = serde_json::from_slice(&raw).unwrap();
-        for entry in lock["packages"].as_object_mut().unwrap().values_mut() {
-            entry.as_object_mut().unwrap().remove("inBundle");
-        }
-        serde_json::to_vec_pretty(&lock).unwrap()
-    };
+    let hidden =
+        |project: &Path| fs::read(project.join("node_modules/.package-lock.json")).unwrap();
     assert_hidden_lockfiles_match_npm(&hidden(vanilla), &hidden(hooked), case);
 }

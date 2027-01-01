@@ -73,6 +73,7 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
         lockfile_raw,
         &bundler_dirs,
         opts.post_resolve() || plan.is_resolved_here(),
+        config,
     ) {
         Synthesis::Unchanged => {
             return Ok(BundlePlan::Ready {

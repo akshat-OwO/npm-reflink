@@ -152,12 +152,12 @@ impl Fixture {
             "nodeModules": if self.layout == Layout::Nested { vec!["dep"] } else { Vec::new() },
             "key": {
                 "integrity": sri(PACKAGE).to_sri(),
+                "manifest": { "name": "pkg", "version": "1.0.0" },
                 "subtree": "a".repeat(64),
                 "npmVersion": "11.6.2",
                 "nodeVersion": "22.11.0",
                 "nodeAbi": "127",
-                "platform": "linux",
-                "arch": "x64",
+                "platform": "linux", "arch": "x64",
                 "config": {
                     "default":{},"builtin":{},"global":{},"user":{},"project":{},"env":{},"cli":{},
                     "rawEnv":{},
