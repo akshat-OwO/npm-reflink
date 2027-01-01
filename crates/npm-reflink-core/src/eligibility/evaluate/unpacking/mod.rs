@@ -2,6 +2,7 @@ use super::*;
 use crate::extraneous::is_at_or_below;
 
 mod bundles;
+pub(super) use bundles::is_installed_as_listed;
 use bundles::*;
 mod marks;
 pub(super) use marks::project_bundles;

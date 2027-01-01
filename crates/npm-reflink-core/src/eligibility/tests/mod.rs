@@ -24,6 +24,7 @@ mod platform;
 mod registry_access;
 mod registry_urls;
 #[cfg(test)]
-mod support;
+mod shipped_copies;
 #[cfg(test)]
+mod support;
 mod unread_bundles;

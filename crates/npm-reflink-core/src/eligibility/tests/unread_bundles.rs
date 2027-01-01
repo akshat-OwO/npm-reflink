@@ -4,11 +4,15 @@ use super::*;
 use crate::store::{Integrity, Store};
 
 fn npm_10(dir: &Path) -> NpmRuntime {
+    npm_at(dir, "10.9.11")
+}
+
+pub(super) fn npm_at(dir: &Path, version: &str) -> NpmRuntime {
     let npm_dir = dir.join("npm");
     fs::create_dir_all(&npm_dir).unwrap();
     fs::write(
         npm_dir.join("package.json"),
-        r#"{"name":"npm","version":"10.9.11"}"#,
+        json!({ "name": "npm", "version": version }).to_string(),
     )
     .unwrap();
     NpmRuntime {

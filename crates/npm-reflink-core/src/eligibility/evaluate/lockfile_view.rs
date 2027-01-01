@@ -1,8 +1,7 @@
 use super::*;
 use crate::{
     extraneous::{
-        Unflagged, UnlinkedFolders, comes_back_with_its_bundler, is_at_or_below,
-        is_unlinked_folder, without_packages,
+        Unflagged, UnlinkedFolders, is_at_or_below, is_unlinked_folder, without_packages,
     },
     ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
@@ -12,8 +11,13 @@ pub(super) struct PrunedView<'a> {
     pub(super) pruned_set: BTreeSet<&'a str>,
     pub(super) left_out: BTreeSet<&'a str>,
     pub(super) orphaned_extraneous: Vec<String>,
+    pub(super) unread_bundlers: BTreeSet<String>,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what a bundler ships depends on the installed tree and the Package Store"
+)]
 pub(super) fn prune_lockfile<'a>(
     sink: &mut impl ReasonSink,
     config: &NpmConfig,
@@ -22,11 +26,15 @@ pub(super) fn prune_lockfile<'a>(
     workspace_paths: &BTreeSet<String>,
     recalculation: &FlagRecalculation<'_>,
     resolved_by_npm: bool,
+    kept_tree: Option<&Path>,
+    lockfile_raw: Option<&str>,
+    lookup: &mut dyn IntegrityLookup,
 ) -> Result<PrunedView<'a>, IneligibleReason> {
     let packages = packages_of(lockfile)?;
     let mut pruned_set: BTreeSet<&str> = BTreeSet::new();
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
+    let mut unread_bundlers = BTreeSet::new();
     if let Some(first) = first_extraneous(packages) {
         let folder = packages
             .iter()
@@ -76,17 +84,17 @@ pub(super) fn prune_lockfile<'a>(
                 folders,
             )
             .map(|(mut pruned, orphans)| {
-                let unpacks_bundles = !resolved_by_npm
-                    && effective.omit.is_empty()
-                    && effective.install_strategy != InstallStrategy::Linked;
-                if unpacks_bundles {
-                    let kept: Vec<&str> = pruned
-                        .iter()
-                        .copied()
-                        .filter(|loc| !pruned.contains(parent_resolve_dir(loc)))
-                        .filter(|loc| comes_back_with_its_bundler(packages, loc))
-                        .collect();
-                    pruned.retain(|loc| !kept.contains(loc));
+                if !resolved_by_npm {
+                    let copies = ShippedCopies::among(
+                        &pruned,
+                        packages,
+                        effective,
+                        kept_tree,
+                        lockfile_raw,
+                        lookup,
+                    );
+                    pruned.retain(|loc| !copies.kept.contains(loc));
+                    unread_bundlers = copies.unread_bundlers;
                 }
                 (pruned, orphans)
             }),
@@ -109,6 +117,7 @@ pub(super) fn prune_lockfile<'a>(
         pruned_set,
         left_out,
         orphaned_extraneous,
+        unread_bundlers,
     })
 }
 

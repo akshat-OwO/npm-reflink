@@ -666,7 +666,9 @@ pub(super) fn assert_installs_match_npm(
             stderr_str(&h_out)
         );
         assert!(
-            !matches!(step, Step::Repeat) || !stderr_str(&h_out).contains("hook fallback:"),
+            !matches!(step, Step::Repeat)
+                || *path == "status=fallback"
+                || !stderr_str(&h_out).contains("hook fallback:"),
             "{case} let npm resolve again: {}",
             stderr_str(&h_out)
         );
