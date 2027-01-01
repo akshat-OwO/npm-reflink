@@ -29,7 +29,7 @@ function manifestsBuiltWithGyp(tree, options) {
   }
   for (const node of tree.inventory.values()) {
     const manifest = node.isLink && node.target ? node.target.package : null;
-    if (!manifest || (linked && !isOtherPackagesDependency(node))) {
+    if (!manifest || (linked && !isOtherPackagesDependency(node, tree))) {
       continue;
     }
     const sharesManifest = !linked && node.package === manifest;
@@ -40,8 +40,16 @@ function manifestsBuiltWithGyp(tree, options) {
   return built;
 }
 
-function isOtherPackagesDependency(link) {
-  return [...link.edgesIn].some(({ type, from }) => type !== 'workspace' && from !== link.target);
+function isOtherPackagesDependency(link, tree) {
+  return [...link.edgesIn].some(
+    ({ type, from, name }) =>
+      from !== link.target && (type !== 'workspace' || declaresDependency(tree.package, name)),
+  );
+}
+
+function declaresDependency(manifest, name) {
+  const sections = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+  return sections.some((section) => name in Object(manifest[section]));
 }
 
 function withInstallScriptMarks(manifests, save) {
