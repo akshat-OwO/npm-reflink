@@ -54,9 +54,8 @@ pub(crate) fn bins_every_npm_finds(
     folder: &Path,
     dir_bin: &str,
 ) -> Option<BTreeMap<String, String>> {
-    let walked = walk_bin_dir(folder, &secure_path(dir_bin, false)?)?;
-    let unixified = dir_bin.replace(['\\', ':'], "/");
-    let globbed = glob_bin_dir(folder, &secure_path(&unixified, true)?)?;
+    let walked = commands_in_bin_dir(folder, dir_bin, BinDirStep::Walk)?;
+    let globbed = commands_in_bin_dir(folder, dir_bin, BinDirStep::Glob)?;
     (walked == globbed).then(|| {
         walked
             .into_iter()
@@ -65,7 +64,46 @@ pub(crate) fn bins_every_npm_finds(
     })
 }
 
-pub(super) fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
+pub(crate) fn bins_of_an_empty_bin_field(
+    folder: &Path,
+    dir_bin: &str,
+    step: Option<BinDirStep>,
+) -> Option<BTreeMap<String, String>> {
+    if step == Some(BinDirStep::Glob) {
+        return Some(BTreeMap::new());
+    }
+    let Some(bin_path) = secure_path(dir_bin, false) else {
+        return Some(BTreeMap::new());
+    };
+    let walked = walk_bin_dir(folder, &bin_path)?;
+    let is_certain = walked.is_empty() || step == Some(BinDirStep::Walk);
+    if !is_certain {
+        return None;
+    }
+    walked
+        .into_iter()
+        .map(|(name, target)| {
+            let target = target.as_str()?;
+            (!target.contains(['\\', ':'])).then(|| (name, target.to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn commands_in_bin_dir(
+    folder: &Path,
+    dir_bin: &str,
+    step: BinDirStep,
+) -> Option<Map<String, Value>> {
+    match step {
+        BinDirStep::Walk => walk_bin_dir(folder, &secure_path(dir_bin, false)?),
+        BinDirStep::Glob => {
+            let unixified = dir_bin.replace(['\\', ':'], "/");
+            glob_bin_dir(folder, &secure_path(&unixified, true)?)
+        }
+    }
+}
+
+fn secure_path(raw: &str, keep_trailing: bool) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
     for segment in raw.split('/') {
         match segment {
@@ -94,7 +132,7 @@ fn insert_command(bins: &mut Map<String, Value>, name: String, target: String) -
     Some(())
 }
 
-pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
+fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
     let mut bins = Map::new();
     let mut pending = vec![bin_path.to_owned()];
     while let Some(rel) = pending.pop() {
@@ -121,7 +159,7 @@ pub(super) fn walk_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, 
     Some(bins)
 }
 
-pub(super) fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
+fn glob_bin_dir(folder: &Path, bin_path: &str) -> Option<Map<String, Value>> {
     let mut bins = Map::new();
     let mut pending = vec![(folder.join(bin_path), String::new())];
     while let Some((dir, rel)) = pending.pop() {

@@ -146,6 +146,54 @@ function dependencyScriptEnv(item, pkgDir, where, path) {
   return env;
 }
 
+function requireManifestReader(npmDir) {
+  const from = { paths: [npmDir] };
+  try {
+    const readJson = require(require.resolve('read-package-json-fast', from));
+    return (path, dir) => readJson(path.join(dir, 'package.json'));
+  } catch {
+    const PackageJson = require(require.resolve('@npmcli/package-json', from));
+    return async (path, dir) => (await PackageJson.normalize(dir)).content;
+  }
+}
+
+async function readLinkedPackage(h, dir) {
+  const { fs, path, npmDir } = h;
+  try {
+    return await requireManifestReader(npmDir)(path, dir);
+  } catch {
+    return readScriptPackage(fs, path, dir);
+  }
+}
+
+async function packagesBeforeScripts(h, where, items) {
+  const packages = new Map();
+  for (const item of items) {
+    if (!packages.has(item.cwdRel)) {
+      packages.set(item.cwdRel, await packageForScript(h, item, where));
+    }
+  }
+  return packages;
+}
+
+function packageForScript(h, item, where) {
+  const { fs, path, npmDir } = h;
+  if (item.bundledManifestDir) {
+    return readLinkedPackage(h, item.bundledManifestDir);
+  }
+  if (item.cwdRel === '') {
+    return readRootPackage(npmDir, where);
+  }
+  const pkgDir = path.resolve(where, item.cwdRel);
+  if (!item.manifest) {
+    return readLinkedPackage(h, pkgDir);
+  }
+  const { scripts, gypfile } = readScriptPackage(fs, path, pkgDir);
+  const { name, version } = item.manifest;
+  const id = name && version ? { _id: `${name}@${version}` } : {};
+  return { ...item.manifest, ...id, scripts, gypfile };
+}
+
 function readScriptPackage(fs, path, pkgDir) {
   let pkg;
   try {

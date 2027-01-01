@@ -1,6 +1,7 @@
 mod hoisted;
 mod linked;
 mod listed_skips;
+mod unshipped;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -142,6 +143,17 @@ pub(super) fn has_any_non_dot_entry(dir: &Path) -> io::Result<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+pub(super) fn is_empty_dir_in_place(dir: &Path, lock_deadline: SystemTime) -> bool {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            meta.file_type().is_dir()
+                && mtime_not_newer(&meta, lock_deadline)
+                && !has_any_non_dot_entry(dir).unwrap_or(true)
+        }
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 pub(super) fn verify_nm_dir_entries(

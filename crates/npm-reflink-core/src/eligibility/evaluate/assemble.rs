@@ -32,6 +32,7 @@ pub(super) struct Assembly<'a> {
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
     pub(super) without_sha512: BTreeMap<String, IneligibleReason>,
     pub(super) edge_names: BTreeMap<String, EdgeName>,
+    pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) skipped_parent_dirs: BTreeSet<String>,
@@ -79,6 +80,7 @@ pub(super) fn assemble(
         integrity_fetches,
         without_sha512,
         edge_names,
+        script_manifests,
         omitted,
         omission,
         skipped_parent_dirs,
@@ -246,6 +248,7 @@ pub(super) fn assemble(
                 && !omission.contains(loc)
                 && !unpack_skips.bundled.contains(*loc)
         });
+    unpack_skips.project_bundles = project_bundles(packages);
     let plan = Plan {
         command: cmd,
         lockfile_version,
@@ -271,6 +274,7 @@ pub(super) fn assemble(
         integrity_fetches,
         without_sha512,
         edge_names,
+        script_manifests,
         omitted,
         unlisted: omission
             .unlisted

@@ -144,9 +144,19 @@ Where `allow-remote` isn't `all`, which is the default on npm 12, these entries 
 
 On any registry, a tarball URL with a query, or one that isn't `<name>-<version>.tgz` under `/-/`, doesn't tell npm which package it is. GitHub Packages, GitLab and `/download/` mirrors have such URLs. npm and the Fast-Path then match `allowScripts` by the name the dependents use, without a version: `"foo": true` allows the scripts, `"foo@1.0.0": true` doesn't, and either key denies them with `false`. If the package is installed under an `npm:` alias and has install scripts, the install goes to npm.
 
+An entry without `resolved` has no URL to name the package either, so the same name rules apply. Under an alias, the name is the one behind `npm:`. If some dependents use the alias and others a plain range, npm takes the name from the dependent it loads first, which is the package the folder belongs to. Without such a dependent, an install where the names differ goes to npm if the package has install scripts.
+
 ### Registry checks and timing
 
 With `--prefer-online`, npm still revalidates packuments when it resolves dependencies. Neither the Fast-Path nor the Extract Hook revalidates a tarball it can reuse locally. The lockfile integrity pins the contents. If the registry would return an error for that tarball, for example because you lost access or the package was removed, npm-reflink can install it where plain npm would fail.
+
+The same goes for a lockfile entry without `resolved`, such as the ones `omit-lockfile-registry-resolved` writes. npm asks the registry about that version on every install. When the Package Store or npm's cache has the package, the Fast-Path doesn't ask. It then installs a package that npm refuses when:
+
+- the registry lists the version in `policyRestrictions.versions`, which npm reports as `E403`;
+- the integrity in the registry's packument differs from the one in the lockfile, which npm reports as `EINTEGRITY`;
+- the packument has no tarball URL for the version, which npm reports as `Invalid package manifest: no dist.tarball field`.
+
+The lockfile integrity still pins the contents. The [release age](#release-age) is still checked, and while it is, so are these three cases.
 
 With `--timing`, npm writes its usual `*-timing.json` file in the logs directory and prints timing lines to stderr. The timer names and durations reflect the steps npm runs during a Fast-Path Install. Phases npm-reflink replaces, such as `reify:unpack`, have no npm timer.
 

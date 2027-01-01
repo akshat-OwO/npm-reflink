@@ -3,7 +3,6 @@ use super::{
     without_sha512::{FetchOnMiss, unplanned_script},
     *,
 };
-use crate::policy::{EdgeName, version_from_tgz};
 
 pub(super) fn tarball_integrity(
     entry: &LockfilePackage<'_>,
@@ -40,31 +39,6 @@ pub(super) fn tarball_integrity(
 
 const NAMED_BY_DEPENDENTS: &str =
     "npm names it for `allowScripts` after the packages that depend on it";
-
-impl PlanContext<'_> {
-    fn leaves_an_alias_unnamed(
-        &self,
-        resolved: Option<&str>,
-        is_renamed: bool,
-        incoming_specs: Option<&Vec<&str>>,
-    ) -> bool {
-        let is_aliased = is_renamed
-            || incoming_specs
-                .into_iter()
-                .flatten()
-                .any(|spec| spec.trim().starts_with("npm:"));
-        is_aliased
-            && self.config.defines_script_policy_keys()
-            && resolved.and_then(version_from_tgz).is_none()
-    }
-
-    fn may_run_scripts(&self, loc: &str, entry: &LockfilePackage<'_>) -> bool {
-        entry.has_install_script
-            || self
-                .cwd
-                .is_some_and(|cwd| cwd.join(loc).join("binding.gyp").is_file())
-    }
-}
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
     pub(in crate::eligibility) fn derived(
@@ -148,14 +122,15 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                             pkg_name != folder_name,
                             incoming_specs,
                         ) {
-                            EdgeName::Alias
+                            EdgeName::Unknown
                         } else {
                             EdgeName::Folder
                         };
+                        let is_unnamed = edge_name == EdgeName::Unknown;
                         if edge_name != EdgeName::Folder {
                             self.edge_names.insert(loc_str.to_owned(), edge_name);
                         }
-                        if edge_name == EdgeName::Alias && ctx.may_run_scripts(loc_str, entry) {
+                        if is_unnamed && ctx.may_run_scripts(loc_str, entry) {
                             self.sink.report(IneligibleReason::NonRegistryResolved {
                                 path: loc_str.to_owned(),
                                 resolved: Some(resolved.to_owned()),
@@ -181,17 +156,26 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 incoming_specs,
             ) {
                 Ok(cutoff) => {
-                    let is_unnamed = cutoff.is_some()
-                        && ctx.leaves_an_alias_unnamed(
-                            None,
-                            pkg_name != folder_name,
-                            incoming_specs,
-                        );
-                    if is_unnamed {
-                        self.edge_names.insert(loc_str.to_owned(), EdgeName::Alias);
+                    let edge_name = if !ctx.leaves_an_alias_unnamed(
+                        None,
+                        pkg_name != folder_name,
+                        incoming_specs,
+                    ) {
+                        EdgeName::Folder
+                    } else if cutoff.is_some() {
+                        EdgeName::Unknown
+                    } else {
+                        ctx.name_from_dependents(loc_str, &folder_name)
+                    };
+                    let is_unnamed = edge_name == EdgeName::Unknown;
+                    if edge_name != EdgeName::Folder {
+                        self.edge_names.insert(loc_str.to_owned(), edge_name);
                     }
                     if is_unnamed && ctx.may_run_scripts(loc_str, entry) {
-                        let detail = release_age_detail(NAMED_BY_DEPENDENTS);
+                        let detail = match &cutoff {
+                            Some(_) => release_age_detail(NAMED_BY_DEPENDENTS),
+                            None => format!("and {NAMED_BY_DEPENDENTS}, which don't agree"),
+                        };
                         self.sink.report(missing_resolved(loc_str, &detail))?;
                         Err(())
                     } else {

@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNode, PlannedNodeKind, Platform},
+    eligibility::{InstallCommand, NpmConfig, Plan, PlannedNode, PlannedNodeKind, Platform},
     fast_path::{
         BUNDLED_MISMATCH_REASON, bundled::verify::verify_bundled_store_entries,
         manifest_bins::registry_manifest_bins,
@@ -115,6 +115,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         integrity_fetches: BTreeMap::new(),
         without_sha512: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -150,13 +151,16 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
     let mut entry_by_path = BTreeMap::new();
     entry_by_path.insert("node_modules/host", &entry);
 
+    let npm = |version: &str| {
+        NpmConfig::new(Platform::new("linux", "x64", Some("glibc"))).with_npm_version(version)
+    };
     let mut extra_mutable = BTreeSet::new();
     let res = verify_bundled_store_entries(
         &make_plan("2.0.0"),
         lockfile_raw,
         &entry_by_path,
         &mut extra_mutable,
-        &|| false,
+        &npm("10.9.11"),
     );
     assert!(res.is_none(), "expected match, got: {res:?}");
     assert!(
@@ -170,7 +174,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         lockfile_raw,
         &entry_by_path,
         &mut extra_mutable_2,
-        &|| false,
+        &npm("10.9.11"),
     )
     .expect("expected version mismatch fallback");
     assert!(
@@ -188,7 +192,7 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
         &stale_meta_lockfile,
         &entry_by_path,
         &mut extra_mutable_3,
-        &|| false,
+        &npm("10.9.11"),
     )
     .expect("expected metadata mismatch fallback");
     assert!(
@@ -197,20 +201,21 @@ fn verify_bundled_store_entries_marks_bundlers_mutable_and_detects_mismatches() 
     );
 
     let plan = make_plan("2.0.0");
-    let differs = |lockfile: &str, npm_records_libc: bool| {
+    let differs = |lockfile: &str, version: &str| {
         let mut mutable = BTreeSet::new();
-        verify_bundled_store_entries(&plan, lockfile, &entry_by_path, &mut mutable, &|| {
-            npm_records_libc
-        })
-        .is_some()
+        verify_bundled_store_entries(&plan, lockfile, &entry_by_path, &mut mutable, &npm(version))
+            .is_some()
     };
     let with_libc = lockfile_raw.replace(
         r#""inBundle": true"#,
         r#""inBundle": true, "libc": ["glibc"]"#,
     );
-    assert!(!differs(&with_libc, true), "the same `libc`");
-    assert!(differs(lockfile_raw, true), "npm would add `libc`");
-    assert!(!differs(lockfile_raw, false), "npm doesn't write `libc`");
+    assert!(!differs(&with_libc, "12.2.3"), "the same `libc`");
+    assert!(differs(lockfile_raw, "12.2.3"), "npm would add `libc`");
+    assert!(
+        !differs(lockfile_raw, "10.9.11"),
+        "npm doesn't write `libc`"
+    );
 }
 
 #[test]
@@ -304,6 +309,7 @@ fn registry_manifest_bins_reuse_the_memo_only_for_the_packument_it_was_read_from
         integrity_fetches: BTreeMap::new(),
         without_sha512: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),

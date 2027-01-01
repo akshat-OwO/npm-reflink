@@ -5,8 +5,8 @@ use std::{
 };
 
 use crate::{
-    eligibility::{Plan, PlannedNode, PlannedNodeKind},
-    extraneous::{bins_every_npm_finds, js_truthy},
+    eligibility::{NpmConfig, Plan, PlannedNode, PlannedNodeKind},
+    extraneous::{BinDirStep, bins_every_npm_finds, bins_of_an_empty_bin_field, js_truthy},
     fast_path::{
         BUNDLED_MISMATCH_REASON,
         bundled::{DiskBundledPkg, extract_shrinkwrap_pkg_meta},
@@ -20,7 +20,7 @@ pub(crate) fn verify_bundled_store_entries(
     lockfile_raw: &str,
     entry_by_path: &BTreeMap<&str, &StoreEntry>,
     mutable_paths: &mut BTreeSet<String>,
-    npm_records_libc: &dyn Fn() -> bool,
+    config: &NpmConfig,
 ) -> Option<String> {
     let mut expected_by_bundler: BTreeMap<&str, BTreeMap<&str, &PlannedNode>> = BTreeMap::new();
     let mut non_bundled_nested_parents: BTreeSet<&str> = BTreeSet::new();
@@ -68,6 +68,7 @@ pub(crate) fn verify_bundled_store_entries(
         .and_then(|v| v.get("packages"))
         .and_then(serde_json::Value::as_object);
 
+    let bin_dir_step = || config.top_bin_dir_step();
     for node in &plan.nodes {
         if !matches!(node.kind, PlannedNodeKind::Package { .. }) {
             continue;
@@ -109,7 +110,7 @@ pub(crate) fn verify_bundled_store_entries(
             continue;
         }
 
-        let mut actual = match discover_bundled_packages(&node.path, entry_dir) {
+        let mut actual = match discover_bundled_packages(&node.path, entry_dir, &bin_dir_step) {
             Ok(map) => map,
             Err(detail) => return Some(format!("{BUNDLED_MISMATCH_REASON}: {detail}")),
         };
@@ -174,7 +175,7 @@ pub(crate) fn verify_bundled_store_entries(
             let lock_meta = extract_shrinkwrap_pkg_meta(lock_entry_obj);
             let npm_drops_libc = disk.meta.contains_key("libc")
                 && !lock_meta.contains_key("libc")
-                && !npm_records_libc();
+                && !config.records_libc();
             let recorded = disk
                 .meta
                 .iter()
@@ -193,6 +194,7 @@ pub(crate) fn verify_bundled_store_entries(
 pub(crate) fn discover_bundled_packages(
     bundler_loc: &str,
     entry_dir: &Path,
+    bin_dir_step: &dyn Fn() -> Option<BinDirStep>,
 ) -> Result<BTreeMap<String, DiskBundledPkg>, String> {
     let mut out = BTreeMap::new();
     let nm_dir = entry_dir.join("node_modules");
@@ -211,13 +213,14 @@ pub(crate) fn discover_bundled_packages(
             }
         }
     }
-    walk_bundled_nm_dir(bundler_loc, &nm_dir, &mut out)?;
+    walk_bundled_nm_dir(bundler_loc, &nm_dir, bin_dir_step, &mut out)?;
     Ok(out)
 }
 
 fn walk_bundled_nm_dir(
     parent_loc: &str,
     nm_dir: &Path,
+    bin_dir_step: &dyn Fn() -> Option<BinDirStep>,
     out: &mut BTreeMap<String, DiskBundledPkg>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(nm_dir)
@@ -274,7 +277,7 @@ fn walk_bundled_nm_dir(
                     ));
                 }
                 let child_loc = format!("{parent_loc}/node_modules/{name}/{pkg_name}");
-                inspect_bundled_pkg_dir(&child_loc, &pkg_path, out)?;
+                inspect_bundled_pkg_dir(&child_loc, &pkg_path, bin_dir_step, out)?;
                 count += 1;
             }
             if count == 0 {
@@ -284,7 +287,7 @@ fn walk_bundled_nm_dir(
             }
         } else {
             let child_loc = format!("{parent_loc}/node_modules/{name}");
-            inspect_bundled_pkg_dir(&child_loc, &path, out)?;
+            inspect_bundled_pkg_dir(&child_loc, &path, bin_dir_step, out)?;
         }
     }
     Ok(())
@@ -293,6 +296,7 @@ fn walk_bundled_nm_dir(
 fn inspect_bundled_pkg_dir(
     child_loc: &str,
     pkg_dir: &Path,
+    bin_dir_step: &dyn Fn() -> Option<BinDirStep>,
     out: &mut BTreeMap<String, DiskBundledPkg>,
 ) -> Result<(), String> {
     if fs::symlink_metadata(pkg_dir.join("npm-shrinkwrap.json")).is_ok() {
@@ -330,22 +334,26 @@ fn inspect_bundled_pkg_dir(
         .get("directories")
         .and_then(|d| d.get("bin"))
         .and_then(serde_json::Value::as_str)
-        .filter(|dir| !dir.is_empty() && !obj.get("bin").is_some_and(js_truthy));
+        .filter(|dir| !dir.is_empty());
+    let has_bin_field = obj.get("bin").is_some_and(js_truthy);
     let manifest = Manifest::parse(&raw)
         .map_err(|err| format!("bundled package `{child_loc}` manifest parse failed: {err}"))?;
+    let listed = manifest
+        .bin
+        .as_ref()
+        .map(|b| crate::lockfile::normalize_bin_field(b, Some(name)))
+        .unwrap_or_default();
     let bins = match bin_dir {
-        Some(dir) => bins_every_npm_finds(pkg_dir, dir).ok_or_else(|| {
-            format!(
-                "bundled package `{child_loc}` has commands in `directories.bin` that npm \
-                 versions load differently"
-            )
-        })?,
-        None => manifest
-            .bin
-            .as_ref()
-            .map(|b| crate::lockfile::normalize_bin_field(b, Some(name)))
-            .unwrap_or_default(),
-    };
+        Some(dir) if !has_bin_field => bins_every_npm_finds(pkg_dir, dir),
+        Some(dir) if listed.is_empty() => bins_of_an_empty_bin_field(pkg_dir, dir, bin_dir_step()),
+        _ => Some(listed),
+    }
+    .ok_or_else(|| {
+        format!(
+            "bundled package `{child_loc}` has commands in `directories.bin` that npm versions \
+             load differently"
+        )
+    })?;
     let has_install_script = obj
         .get("hasInstallScript")
         .and_then(serde_json::Value::as_bool)
@@ -372,7 +380,7 @@ fn inspect_bundled_pkg_dir(
                     "`{child_loc}/node_modules` in Store Entry is not a directory"
                 ));
             }
-            walk_bundled_nm_dir(child_loc, &nested_nm, out)
+            walk_bundled_nm_dir(child_loc, &nested_nm, bin_dir_step, out)
         }
     }
 }
