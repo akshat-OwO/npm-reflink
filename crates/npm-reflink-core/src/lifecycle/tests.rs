@@ -14,6 +14,7 @@ use npm_reflink_testing::TempDir;
 use serde_json::{Value, json};
 
 use super::{environment::BaseEnvironment, package::ScriptPackage, *};
+use crate::lockfile::LockfilePackage;
 
 #[derive(Default)]
 struct RecordingHost {
@@ -367,13 +368,82 @@ fn project_manifests_are_normalized_as_npm_does() {
     let text = "\u{feff}{\"name\":\"@s/p\",\"version\":\"1.0.0\",\"_id\":\"kept?\",\
                 \"bin\":\"./cli.js\",\"scripts\":{\"install\":\"x\",\"prepare\":1}}";
     fs::write(dir.path().join("package.json"), text).unwrap();
-    let package = ScriptPackage::of_project(dir.path()).unwrap();
+    let package = ScriptPackage::of_project(dir.path(), None).unwrap();
     assert_eq!(package.id(), Some("@s/p@1.0.0"));
     assert!(package.declares("install") && !package.declares("prepare"));
     let bin = ("npm_package_bin_p".to_owned(), "cli.js".to_owned());
     assert_eq!(package.variables().last(), Some(&bin));
     fs::write(dir.path().join("package.json"), "{").unwrap();
-    assert!(ScriptPackage::of_project(dir.path()).is_err());
+    assert!(ScriptPackage::of_project(dir.path(), None).is_err());
+}
+
+#[test]
+fn scripts_see_the_fields_npm_normalized() {
+    let mut project = Project::new();
+    let log = project.dir.path().join("log");
+    let command = format!(
+        "echo \"[$npm_package_bin][$npm_package_bin_p][$npm_package_config_a]\" >> '{}'",
+        log.display()
+    );
+    let on_disk = json!({
+        "name": "@s/p", "version": "1.0.0", "bin": "./cli.js", "config": {"a": "disk"},
+        "scripts": {"install": command},
+    });
+    let entry = |extra: Value| {
+        let mut entry = json!({"version": "1.0.0", "bin": {"p": "cli.js"}});
+        for (field, value) in extra.as_object().unwrap() {
+            entry[field] = value.clone();
+        }
+        let text = entry.to_string();
+        let entry: LockfilePackage<'_> = serde_json::from_str(&text).unwrap();
+        ScriptManifest::of_entry("@s/p", &entry, || true)
+    };
+    let of_packument = entry(json!({})).with_config(Some(&json!({"a": "packument"})));
+    for (location, manifest, expected) in [
+        ("node_modules/@s/p", Some(entry(json!({}))), "[][cli.js][]"),
+        (
+            "node_modules/@s/q",
+            Some(entry(json!({"bin": "./cli.js"}))),
+            "[][cli.js][]",
+        ),
+        (
+            "node_modules/@s/r",
+            Some(of_packument),
+            "[][cli.js][packument]",
+        ),
+        ("packages/p", None, "[][cli.js][disk]"),
+    ] {
+        project.scripts.clear();
+        project.package(location, on_disk.clone());
+        project.scripts.push(json!({
+            "location": location, "cwdRel": location, "event": "install", "manifest": manifest,
+        }));
+        let job = project.job(json!({"npmVersion": "11.21.3"}));
+        run(&job, &RecordingHost::default()).unwrap();
+        assert_eq!(project.log().last().unwrap(), expected, "{location}");
+    }
+}
+
+#[test]
+fn a_folder_of_commands_is_expanded_as_each_npm_does() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir(dir.path().join("tools")).unwrap();
+    fs::write(dir.path().join("tools/run.js"), "").unwrap();
+    let bins = |manifest: Value, step: Option<BinDirStep>| {
+        fs::write(dir.path().join("package.json"), manifest.to_string()).unwrap();
+        let package = ScriptPackage::of_project(dir.path(), step).unwrap();
+        let mut variables = package.variables();
+        variables.retain(|(name, _)| name.starts_with("npm_package_bin"));
+        variables
+    };
+    let folder = || json!({"name": "p", "directories": {"bin": "./tools"}});
+    let found = [(
+        "npm_package_bin_run.js".to_owned(),
+        "tools/run.js".to_owned(),
+    )];
+    assert_eq!(bins(folder(), Some(BinDirStep::Walk)), found);
+    assert_eq!(bins(folder(), Some(BinDirStep::Glob)), found);
+    assert_eq!(bins(folder(), None), []);
 }
 
 #[test]
@@ -406,6 +476,50 @@ fn a_link_to_the_project_runs_the_scripts_from_before_the_first_one_changed_them
     let job = project.job(json!({ "rootEvents": ["install"] }));
     run(&job, &RecordingHost::default()).unwrap();
     assert_eq!(project.log(), ["original", "changed"]);
+}
+
+#[test]
+fn every_script_gets_the_package_from_before_the_first_script() {
+    let mut project = Project::new();
+    let seen = "echo $npm_package_version $npm_package_bin_early $npm_package_bin_late >> ../log";
+    let changes = "cp ../changed/package.json . && cp ../changed/package.json ../other \
+                   && touch tools/late";
+    let changed = json!({
+        "name": "changed", "version": "2.0.0", "directories": { "bin": "tools" },
+        "scripts": { "postinstall": "echo changed >> ../log" },
+    });
+    project.package("changed", changed);
+    for name in ["own", "other"] {
+        let manifest = json!({
+            "name": name, "version": "1.0.0", "directories": { "bin": "tools" }, "scripts": {},
+        });
+        project.package(name, manifest);
+        let tools = project.dir.path().join(name).join("tools");
+        fs::create_dir(&tools).unwrap();
+        fs::write(tools.join("early"), "").unwrap();
+    }
+    let workspace = json!({ "isWorkspace": true });
+    let installed = json!({ "manifest": { "name": "dep", "version": "1.0.0" } });
+    project.script("own", "prepare", changes, workspace.clone());
+    for name in ["own", "other"] {
+        project.script(name, "postinstall", seen, workspace.clone());
+    }
+    project.script(
+        "dep",
+        "prepare",
+        "cp ../changed/package.json .",
+        installed.clone(),
+    );
+    project.script("dep", "postinstall", seen, installed);
+    project
+        .scripts
+        .sort_by_key(|script| script["event"] != "prepare");
+    let job = project.job(json!({ "concurrency": 1 }));
+    run(&job, &RecordingHost::default()).unwrap();
+    assert_eq!(
+        project.log(),
+        ["1.0.0 tools/early", "1.0.0 tools/early", "1.0.0"]
+    );
 }
 
 #[test]
@@ -527,7 +641,7 @@ fn manifests_handle_boms_invalid_utf8_and_array_index_keys() {
     dep.clear();
     let root = b"\xef\xbb\xbf{\"name\":\"r\",\"version\":\"1.0.0\",\"bin\":{\"a\":\"./a.js\",\"./0\":\"./z.js\"}}";
     fs::write(dir.path().join("package.json"), root).unwrap();
-    let proj = ScriptPackage::of_project(dir.path()).unwrap();
+    let proj = ScriptPackage::of_project(dir.path(), None).unwrap();
     let bins: Vec<_> = proj
         .variables()
         .into_iter()

@@ -107,7 +107,9 @@ pub(super) fn check_overridden_edges<'a>(
             &applied,
             (from, name, raw_spec),
             (target, entry),
-        )? {
+        )?
+        .or_else(|| changed_alias(tree, edge_contexts, name, raw_spec))
+        {
             verified.sources.push(SourceEdge {
                 from: from.to_owned(),
                 name: name.to_owned(),
@@ -239,6 +241,24 @@ fn check_sources(
         source = Some(value.to_owned());
     }
     Ok(source)
+}
+
+fn changed_alias(
+    tree: &OverrideTree,
+    contexts: &BTreeSet<Context>,
+    name: &str,
+    raw_spec: &str,
+) -> Option<String> {
+    let target = |spec| alias_target(spec).unwrap_or(name);
+    let mut specs = contexts.iter().map(|&context| {
+        tree.applied_spec(context, name)
+            .map_or(raw_spec, |(spec, _)| spec)
+    });
+    let spec = specs.next()?;
+    if specs.any(|other| target(other) != target(spec)) {
+        return Some(UNSURE_ALIAS.to_owned());
+    }
+    (target(spec) != target(raw_spec)).then(|| spec.to_owned())
 }
 
 fn npm_may_leave_out(

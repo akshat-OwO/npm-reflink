@@ -265,7 +265,9 @@ The [native runner](adr/0019-run-lifecycle-scripts-without-npm.md) follows npm's
 1. Run dependency `preinstall` scripts.
 2. Refresh `.bin` links. The new tree already has links, but scripts may create commands or replace files that need execute bits. Leave older links alone.
 3. Run `install` and then `postinstall`.
-4. Repeat for workspaces and linked folders, adding `prepare` before linking.
+4. Repeat for workspaces and linked folders, adding `prepare` before linking. If any of them has a `preinstall` or `prepare` script, none of their commands are linked earlier, because a script in one folder can create a command of another.
+
+The `npm_package_*` variables come from the manifest npm has loaded, not from the installed `package.json`. For a dependency that is its lockfile entry, which has no `config`. Packages resolved without a lockfile use the packument, which does. Workspaces and linked folders use their `package.json` with `bin` and `directories.bin` normalized. Each manifest is read once, before the first script, so a script that changes a `package.json` or adds a command file doesn't affect the scripts after it. Only the root project's own scripts read their `package.json` again for each event. The variables are part of the Build Cache key.
 
 Concurrency is one less than the CPU count, or one with `--foreground-scripts`. Restored builds use no slot. Optional failures remove the package and cancel its remaining scripts. Required failures stop new work, wait for running scripts and roll back. npm reports the first error. The hook lists any others below it.
 

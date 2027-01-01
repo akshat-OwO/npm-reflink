@@ -237,6 +237,18 @@ fn is_canonical_or_named_host(host: &str) -> bool {
         })
 }
 
+pub(crate) const UNSURE_ALIAS: &str = "npm:";
+
+pub(crate) fn alias_target(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    let prefix = spec
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("npm:"))?;
+    let target = &spec[prefix.len()..];
+    let end = target.get(1..).and_then(|rest| rest.find('@'));
+    Some(end.map_or(target, |at| &target[..=at]))
+}
+
 pub(in crate::eligibility) fn is_non_registry_spec(spec: &str) -> bool {
     let trimmed = spec.trim();
     let inner = if let Some(rest) = trimmed.strip_prefix("npm:") {

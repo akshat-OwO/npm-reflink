@@ -146,6 +146,7 @@ pub(super) fn write(
     let prunes_extraneous = project.lockfile.is_some();
     let mut packages = Map::new();
     let mut extraneous = ExtraneousFlags::default();
+    let mut configs = BTreeMap::new();
     let mut open_edges = OpenEdges::default();
     packages.insert(String::new(), Value::Object(project.root_entry));
     for id in tree.installed() {
@@ -177,6 +178,9 @@ pub(super) fn write(
                 open_edges.record(&node.location, &edge.dependency.name);
             }
         }
+        if let Some(config) = &package.config {
+            configs.insert(node.location.clone(), config.clone());
+        }
         let mut entry = package.entry.clone();
         if package.name != node.name {
             entry.insert("name".to_owned(), Value::from(&*package.name));
@@ -197,6 +201,7 @@ pub(super) fn write(
     Ok(Resolved {
         lockfile,
         extraneous,
+        configs,
         open_edges,
         overridden_peers,
         locations_in_npms_order: locations.collect(),

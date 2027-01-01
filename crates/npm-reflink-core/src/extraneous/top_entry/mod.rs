@@ -3,10 +3,9 @@ pub(super) mod raw;
 
 use serde_json::{Map, Value};
 
-use self::bin_dir::{glob_bin_dir, secure_path, walk_bin_dir};
 pub(crate) use self::{
     bin_dir::{
-        BinDir, BinDirStep, bins_every_npm_finds, bins_of_an_empty_bin_field,
+        BinDir, BinDirStep, bins_every_npm_finds, bins_of_an_empty_bin_field, commands_in_bin_dir,
         workspace_declares_bin,
     },
     raw::top_entry_unchanged,
@@ -115,16 +114,10 @@ fn normalize_top_manifest(
         .filter(|v| js_truthy(v))
         && (!raw_bin || bin_empty)
     {
-        let bins = match (bin_dir.step)()? {
-            BinDirStep::Glob if raw_bin => return Some((data, false)),
-            BinDirStep::Glob => {
-                let bin_path = secure_path(&dir_bin.as_str()?.replace(['\\', ':'], "/"), true)?;
-                glob_bin_dir(bin_dir.dir, &bin_path)?
-            }
-            BinDirStep::Walk => match dir_bin.as_str() {
-                Some(raw) => walk_bin_dir(bin_dir.dir, &secure_path(raw, false)?)?,
-                None => return Some((data, false)),
-            },
+        let bins = match ((bin_dir.step)()?, dir_bin.as_str()) {
+            (BinDirStep::Glob, _) if raw_bin => return Some((data, false)),
+            (BinDirStep::Walk, None) => return Some((data, false)),
+            (step, raw) => commands_in_bin_dir(bin_dir.dir, raw?, step)?,
         };
         data.insert("bin".to_owned(), Value::Object(bins));
         return Some((data, true));

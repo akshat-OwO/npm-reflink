@@ -35,6 +35,7 @@ pub(super) struct Package {
     pub(super) is_in_bundle: bool,
     pub(super) dependencies: Rc<Dependencies>,
     pub(super) entry: Map<String, Value>,
+    pub(super) config: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +66,10 @@ impl Package {
         if let Some(bundled) = bundled(manifest, names)? {
             entry.insert("bundleDependencies".to_owned(), bundled);
         }
-        Self::with_entry(name, entry, names, peers)
+        Ok(Self {
+            config: manifest.get("config").cloned(),
+            ..Self::with_entry(name, entry, names, peers)?
+        })
     }
 
     pub(super) fn from_lockfile(
@@ -143,6 +147,7 @@ impl Package {
             is_in_bundle: entry.contains_key("inBundle"),
             dependencies: Rc::new(Dependencies::declared(&entry, names, peers, false)?),
             entry,
+            config: None,
         })
     }
 

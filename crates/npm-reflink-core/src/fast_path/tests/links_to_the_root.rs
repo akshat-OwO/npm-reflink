@@ -105,6 +105,7 @@ fn commands_of_the_project_are_linked_after_every_script_that_can_create_them() 
         let [bin] = bins.as_slice() else {
             panic!("{bins:?}");
         };
-        assert_eq!(resolved.links_after_scripts(bin), other_script);
+        let linked_after_scripts = resolved.bins_linked_after_scripts(&plan);
+        assert_eq!(linked_after_scripts.contains(bin), other_script);
     }
 }
