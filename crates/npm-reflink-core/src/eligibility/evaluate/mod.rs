@@ -166,6 +166,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         lockfile: pruned_lockfile,
         mut pruned_set,
         mut orphaned_extraneous,
+        unread_copies,
     } = prune_lockfile(
         sink,
         config,
@@ -174,6 +175,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         workspace_paths,
         &recalculation,
         resolved_by_npm,
+        cwd.filter(|_| cmd == InstallCommand::Install),
+        lockfile_raw,
+        lookup,
     )?;
     let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
@@ -259,11 +263,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
 
     let opt_os = effective.os.as_deref().unwrap_or(&platform.os);
     let opt_cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
-    let opt_libc = match effective.libc.as_deref() {
-        Some(l) => Some(l),
-        None if opt_os == "linux" => platform.libc.as_deref(),
-        None => None,
-    };
+    let own_libc = platform.libc.as_deref().filter(|_| opt_os == "linux");
+    let opt_libc = effective.libc.as_deref().or(own_libc);
 
     let optional_sets = OptionalSets::new(graph, workspace_paths, config);
     let omitted_root_links = sink.check(
@@ -395,6 +396,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }
+    unpack_skips.read_bundlers_of(unread_copies);
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
@@ -470,6 +472,9 @@ use unpacking::*;
 pub(crate) use unpacking::{
     UnpackSkips, counted_as_bundled, mark_bundles_as_planned, marks_changed_by_left_out,
 };
+
+mod shipped_copies;
+use shipped_copies::*;
 
 mod lockfile_view;
 pub(super) use lockfile_view::*;

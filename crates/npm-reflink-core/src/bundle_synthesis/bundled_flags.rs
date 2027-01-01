@@ -123,13 +123,13 @@ pub(super) type Packages<'a> = BTreeMap<std::borrow::Cow<'a, str>, LockfilePacka
 pub(super) fn calc_bundled_flags<'a>(
     packages: &'a Packages<'a>,
     synth: &BTreeSet<&'a str>,
-    bundlers: &BTreeSet<&'a str>,
+    starts: &BTreeSet<&'a str>,
     legacy_peer_deps: bool,
 ) -> Result<BTreeMap<&'a str, DepFlags>, String> {
     let mut flags: BTreeMap<&str, DepFlags> =
         synth.iter().map(|loc| (*loc, DepFlags::NEW)).collect();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    let mut queue: Vec<&str> = bundlers.iter().copied().collect();
+    let mut queue: Vec<&str> = starts.iter().copied().collect();
     let flags_of = |flags: &BTreeMap<&str, DepFlags>, loc: &str| -> Option<DepFlags> {
         flags.get(loc).copied().or_else(|| {
             packages

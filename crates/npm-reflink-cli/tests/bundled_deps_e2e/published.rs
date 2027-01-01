@@ -72,6 +72,7 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
             .or_insert_with(|| json!({ "name": name, "versions": {} }));
         packument["dist-tags"] = json!({ "latest": version });
         packument["versions"][version] = meta;
+        packument["time"][version] = json!("2024-01-01T00:00:00.000Z");
     }
     for (name, packument) in packuments {
         routes.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());

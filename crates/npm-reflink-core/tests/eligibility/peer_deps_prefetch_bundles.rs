@@ -548,10 +548,11 @@ fn publish_times_are_not_asked_for_when_npm_removes_a_bundled_package() {
     };
     write_json(&dir.path().join("package.json"), &root);
     fs::write(dir.path().join(".npmrc"), "before=2025-01-01\n").unwrap();
-    for (npm, extraneous, is_asked) in [
-        ("11.21.3", true, false),
-        ("11.21.3", false, true),
-        ("10.9.11", true, true),
+    for (npm, extraneous, has_script, is_asked) in [
+        ("11.21.3", true, true, false),
+        ("11.21.3", true, false, true),
+        ("11.21.3", false, false, true),
+        ("10.9.11", true, false, true),
     ] {
         let mut inner = json!({"version": "1.0.0", "inBundle": true, "license": "MIT"});
         let mut bundler = json!({"version": "1.0.0", "bundleDependencies": ["inner"]});
@@ -559,6 +560,9 @@ fn publish_times_are_not_asked_for_when_npm_removes_a_bundled_package() {
             inner["extraneous"] = json!(true);
         } else {
             bundler["dependencies"] = json!({"inner": "^1.0.0"});
+        }
+        if has_script {
+            inner["hasInstallScript"] = json!(true);
         }
         write_json(
             &dir.path().join("package-lock.json"),
@@ -594,7 +598,7 @@ fn publish_times_are_not_asked_for_when_npm_removes_a_bundled_package() {
                     "{reason}"
                 );
             }
-            _ => panic!("npm {npm}, extraneous {extraneous}: {decision:?}"),
+            _ => panic!("npm {npm}, extraneous {extraneous}, script {has_script}: {decision:?}"),
         }
     }
 }

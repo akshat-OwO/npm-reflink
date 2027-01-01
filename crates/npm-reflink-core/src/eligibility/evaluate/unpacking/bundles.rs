@@ -94,8 +94,7 @@ fn read_bundle(
 ) -> Bundle {
     if let Some(cwd) = inputs.kept_tree {
         let dir = cwd.join(loc);
-        if entry.version.is_some() && installed_version(&dir).as_deref() == entry.version.as_deref()
-        {
+        if is_installed_as_listed(&dir, entry) {
             return match bundled_lockfile(loc, &dir, |found| !inputs.packages.contains_key(found)) {
                 Some(json) => Bundle::OnDisk(json),
                 None => Bundle::Unknown,
@@ -112,6 +111,13 @@ fn read_bundle(
             dir,
         },
     }
+}
+
+pub(in crate::eligibility::evaluate) fn is_installed_as_listed(
+    dir: &Path,
+    entry: &LockfilePackage<'_>,
+) -> bool {
+    entry.version.is_some() && installed_version(dir).as_deref() == entry.version.as_deref()
 }
 
 fn installed_version(dir: &Path) -> Option<String> {
