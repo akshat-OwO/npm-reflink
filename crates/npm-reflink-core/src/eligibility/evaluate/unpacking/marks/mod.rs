@@ -1,6 +1,8 @@
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::*;
+use crate::lockfile::BundleDependencies;
 
 pub(crate) fn marks_changed_by_left_out(
     listed: &Map<String, Value>,
@@ -10,17 +12,10 @@ pub(crate) fn marks_changed_by_left_out(
     if !installed.values().any(has_bundle) || !left_out_moves_edges(listed, installed) {
         return BTreeMap::new();
     }
-    let mut tree = installed.clone();
-    if let Some(root) = listed.get("") {
-        tree.insert(String::new(), root.clone());
-    }
-    let tree = serde_json::json!({ "packages": tree }).to_string();
-    let Ok(tree) = Lockfile::parse(&tree) else {
+    let Some(packages) = with_root(installed, listed.get("")) else {
         return BTreeMap::new();
     };
-    let Some(packages) = &tree.packages else {
-        return BTreeMap::new();
-    };
+    let packages = &packages;
     let inside_bundlers = packages
         .iter()
         .filter(|(loc, entry)| !entry.link && is_inside_bundler(packages, loc))
@@ -29,6 +24,23 @@ pub(crate) fn marks_changed_by_left_out(
         .into_iter()
         .filter(|(loc, marked)| packages[*loc].in_bundle != *marked)
         .map(|(loc, marked)| (loc.to_owned(), marked))
+        .collect()
+}
+
+fn with_root<'v>(
+    installed: &'v Map<String, Value>,
+    root: Option<&'v Value>,
+) -> Option<Packages<'v>> {
+    let root = root.map(|root| ("", root));
+    let inside = installed.iter().map(|(loc, entry)| (loc.as_str(), entry));
+    root.into_iter()
+        .chain(inside)
+        .map(|(loc, entry)| {
+            Some((
+                Cow::Borrowed(loc),
+                LockfilePackage::deserialize(entry).ok()?,
+            ))
+        })
         .collect()
 }
 
@@ -58,8 +70,9 @@ pub(crate) fn mark_bundles_as_planned(installed: &mut Packages<'_>, plan: &Plan)
     if differing.is_empty() {
         return;
     }
+    let current = with_project_bundles(installed, &plan.unpack_skips.project_bundles);
     let explained: Vec<String> =
-        settled_marks(installed, plan.legacy_peer_deps, differing.into_iter())
+        settled_marks(&current, plan.legacy_peer_deps, differing.into_iter())
             .into_iter()
             .filter(|(loc, marked)| installed[*loc].in_bundle == *marked)
             .map(|(loc, _)| loc.to_owned())
@@ -69,6 +82,34 @@ pub(crate) fn mark_bundles_as_planned(installed: &mut Packages<'_>, plan: &Plan)
             entry.in_bundle = !entry.in_bundle;
         }
     }
+}
+
+pub(in crate::eligibility::evaluate) fn project_bundles(
+    packages: &Packages<'_>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    packages
+        .iter()
+        .filter(|(loc, entry)| {
+            entry.has_bundle_dependencies() && !entry.link && !is_inside_node_modules(loc)
+        })
+        .map(|(loc, entry)| (loc.to_string(), entry.normalized_bundle_dependencies()))
+        .collect()
+}
+
+fn with_project_bundles<'p>(
+    installed: &Packages<'p>,
+    project_bundles: &BTreeMap<String, BTreeSet<String>>,
+) -> Packages<'p> {
+    let mut packages = installed.clone();
+    packages.entry(Cow::Borrowed("")).or_default();
+    for (loc, entry) in &mut packages {
+        if !is_inside_node_modules(loc) {
+            entry.bundle_dependencies = project_bundles.get(loc.as_ref()).map(|names| {
+                BundleDependencies::List(names.iter().cloned().map(Cow::Owned).collect())
+            });
+        }
+    }
+    packages
 }
 
 fn settled_marks<'l>(
@@ -118,25 +159,63 @@ fn left_out_moves_edges(listed: &Map<String, Value>, installed: &Map<String, Val
         .iter()
         .filter(|(loc, _)| is_inside_node_modules(loc) && !installed.contains_key(*loc))
         .any(|(loc, entry)| {
-            entry.get("inBundle") == Some(&Value::Bool(true)) || has_same_name_above(installed, loc)
+            hides_an_installed_copy(installed, loc)
+                || (is_marked_bundled(entry)
+                    && !has_edges_only_in_left_out_bundle(listed, installed, loc, entry))
         })
 }
 
-fn has_same_name_above(installed: &Map<String, Value>, loc: &str) -> bool {
-    let name = location_folder_name(loc);
-    let mut parent = parent_resolve_dir(loc);
-    while !parent.is_empty() {
-        parent = parent_resolve_dir(parent);
-        let above = if parent.is_empty() {
-            format!("node_modules/{name}")
-        } else {
-            format!("{parent}/node_modules/{name}")
-        };
-        if installed.contains_key(&above) {
-            return true;
-        }
+fn has_edges_only_in_left_out_bundle(
+    listed: &Map<String, Value>,
+    installed: &Map<String, Value>,
+    loc: &str,
+    entry: &Value,
+) -> bool {
+    let mut bundler = loc;
+    while listed.get(bundler).is_some_and(is_marked_bundled) {
+        bundler = parent_resolve_dir(bundler);
     }
-    false
+    if bundler == loc || bundler.is_empty() || installed.contains_key(bundler) {
+        return false;
+    }
+    ["dependencies", "optionalDependencies", "peerDependencies"]
+        .into_iter()
+        .filter_map(|section| entry.get(section)?.as_object())
+        .flat_map(Map::keys)
+        .filter_map(|name| {
+            std::iter::once(loc)
+                .chain(folders_above(loc))
+                .map(|folder| location_in(folder, name))
+                .find(|dependency| listed.contains_key(dependency))
+        })
+        .all(|dependency| is_at_or_below(&dependency, bundler))
+}
+
+fn hides_an_installed_copy(installed: &Map<String, Value>, loc: &str) -> bool {
+    let name = location_folder_name(loc);
+    installed.contains_key(parent_resolve_dir(loc))
+        && folders_above(loc)
+            .skip(1)
+            .any(|folder| installed.contains_key(&location_in(folder, name)))
+}
+
+fn folders_above(loc: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(loc), |folder| {
+        (!folder.is_empty()).then(|| parent_resolve_dir(folder))
+    })
+    .skip(1)
+}
+
+fn location_in(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        format!("node_modules/{name}")
+    } else {
+        format!("{folder}/node_modules/{name}")
+    }
+}
+
+fn is_marked_bundled(entry: &Value) -> bool {
+    entry.get("inBundle") == Some(&Value::Bool(true))
 }
 
 fn has_bundle(entry: &Value) -> bool {
@@ -145,3 +224,6 @@ fn has_bundle(entry: &Value) -> bool {
         .or_else(|| entry.get("bundledDependencies"))
         .is_some()
 }
+
+#[cfg(test)]
+mod tests;

@@ -245,6 +245,7 @@ pub(super) fn assemble(
                 && !omission.contains(loc)
                 && !unpack_skips.bundled.contains(*loc)
         });
+    unpack_skips.project_bundles = project_bundles(packages);
     let plan = Plan {
         command: cmd,
         lockfile_version,

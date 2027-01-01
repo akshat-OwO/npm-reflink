@@ -1,5 +1,5 @@
 use super::{
-    pruned::{Step, assert_installs_match_npm},
+    pruned::{Step, assert_installs_match_npm, assert_saves_match},
     remembered::package,
     *,
 };
@@ -92,4 +92,84 @@ fn a_skipped_package_changes_which_packages_npm_marks_as_bundled() {
             (Step::Repeat, "status=noop"),
         ],
     );
+}
+
+#[test]
+fn a_project_that_bundles_other_installed_packages_gets_their_marks_as_in_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let registry = start_registry(&[
+        package(
+            "outer",
+            "1.0.0",
+            json!({ "dependencies": { "inner": "1.0.0" } }),
+        ),
+        package("inner", "1.0.0", json!({})),
+    ]);
+    let work = TempDir::new().unwrap();
+    let scratch = work.path().join("scratch");
+    let home = work.path().join("home");
+    let store = work.path().join("store");
+    let vanilla_cache = work.path().join("vanilla-cache");
+    let hooked_cache = work.path().join("hooked-cache");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let hook = write_isolated_hook(&home);
+    let bundling = |names: &[&str]| {
+        json!({
+            "name": "project",
+            "version": "1.0.0",
+            "dependencies": { "outer": "1.0.0" },
+            "bundleDependencies": names,
+        })
+    };
+    let [vanilla, hooked, elsewhere] = ["vanilla", "hooked", "elsewhere"]
+        .map(|name| make_project(&work.path().join(name), &registry, &bundling(&[])));
+
+    for (case, bundled, path) in [
+        ("nothing is bundled", &[][..], "fast-path status=done"),
+        (
+            "the project bundles a package",
+            &["outer"],
+            "fast-path status=fallback reason=\"existing-tree: bundled dependency",
+        ),
+        (
+            "the project bundles nothing again",
+            &[],
+            "fast-path status=fallback reason=\"existing-tree: bundled dependency",
+        ),
+    ] {
+        for project in [&vanilla, &hooked, &elsewhere] {
+            fs::write(project.join("package.json"), bundling(bundled).to_string()).unwrap();
+        }
+        let out = isolated_npm_cmd(&elsewhere, &scratch, &vanilla_cache)
+            .args(["install", "--package-lock-only"])
+            .output()
+            .unwrap();
+        assert_ok(&out, case);
+        for project in [&vanilla, &hooked] {
+            fs::copy(
+                elsewhere.join("package-lock.json"),
+                project.join("package-lock.json"),
+            )
+            .unwrap();
+        }
+        let out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+            .arg("install")
+            .output()
+            .unwrap();
+        assert_ok(&out, case);
+        let out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+            .arg("install")
+            .output()
+            .unwrap();
+        assert_ok(&out, case);
+        assert!(
+            stderr_str(&out).contains(path),
+            "{case}: {}",
+            stderr_str(&out)
+        );
+        assert_saves_match(case, &vanilla, &hooked);
+    }
 }

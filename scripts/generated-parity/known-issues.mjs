@@ -370,12 +370,13 @@ export const RULES = [
     // the bundler's files behind.
     known: 'nested bundler of a skipped package',
     docs: ACCEPTED,
-    explains({ found, plain, npmMajor }) {
+    explains({ found, plain, npmMajor, testCase }) {
       if (npmMajor !== 10) return [];
-      const packages = lockedPackages(plain);
-      const skipped = excludedPackages(plain).filter((at) =>
-        Object.keys(packages).some((inside) => inside.startsWith(`${at}/node_modules/`) && packages[inside].bundleDependencies && isInstalled(plain, inside)),
-      );
+      // npm can drop the skipped package from package-lock.json too, so this goes by the folders.
+      const publishes = (at, test) => Object.values(testCase.packages[packageName(at)] ?? {}).some(test);
+      const skipped = [...plain.tree.matchAll(/^f (\S+)\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)\/package\.json /gm)]
+        .filter(([, at, bundler]) => at.includes('node_modules/') && !isInstalled(plain, at) && publishes(at, isForOtherPlatform) && publishes(`node_modules/${bundler}`, (manifest) => manifest.bundleDependencies))
+        .map(([, at]) => at);
       const leftBehind = (file) => skipped.some((at) => file === at || file.startsWith(`${at}/node_modules`));
       return keysOf(
         entriesOf(found, 'node_modules', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
