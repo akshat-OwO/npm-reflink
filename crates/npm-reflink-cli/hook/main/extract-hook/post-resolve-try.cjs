@@ -133,12 +133,14 @@ async function tryPostResolve(x, r, arb, options) {
     const saveFormat =
       arb.options.formatPackageLock && format ? format : arb.options.formatPackageLock;
     const unsaved = (options.save === false || ci) && !linked ? tree.meta.data : null;
+    const builtWithGyp = manifestsBuiltWithGyp(tree, opts);
     let lockJson;
     try {
       if (unsaved) {
         tree.meta.data = { ...unsaved };
       }
-      lockJson = tree.meta.toString({ format: saveFormat });
+      const serialize = () => tree.meta.toString({ format: saveFormat });
+      lockJson = withInstallScriptMarks(builtWithGyp, serialize);
     } catch (err) {
       return why_(`lockfile: ${err && err.message}`);
     } finally {
@@ -164,7 +166,8 @@ async function tryPostResolve(x, r, arb, options) {
       path,
     });
     if (unsaved) {
-      facts.unsavedRoot = { name: unsaved.name, version: unsaved.version };
+      const { name, version, dev, optional, devOptional, peer, extraneous } = unsaved;
+      facts.unsavedRoot = { name, version, dev, optional, devOptional, peer, extraneous };
     }
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {
@@ -194,6 +197,7 @@ async function tryPostResolve(x, r, arb, options) {
       facts,
       lockJson,
       saveFormat,
+      builtWithGyp,
       audit,
       AuditReport,
       bundlers,
@@ -217,6 +221,7 @@ async function tryPostResolve(x, r, arb, options) {
     facts,
     lockJson,
     saveFormat,
+    builtWithGyp,
     AuditReport,
     bundlers,
     belowBundled,
@@ -306,6 +311,7 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const binsChanged = normalizeBin ? postResolveNormalizeBins(result, tree, normalizeBin) : false;
   const gypMarked = postResolveMarkGyp(result, tree);
+  addGypInstallScripts(builtWithGyp);
   const bundlesPruned = postResolveDropBelowBundled({
     belowBundled,
     installed,

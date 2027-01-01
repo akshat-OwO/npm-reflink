@@ -461,7 +461,7 @@ fn install_from_store(
             .as_ref()
             .is_none_or(|linked| linked.workspaces.is_empty())
     {
-        return stage::publish_empty_plan(ctx, store, required_nm_roots);
+        return stage::publish_empty_plan(ctx, store, required_nm_roots, resolved_scripts);
     }
 
     tell_used_entries_listener(bridge.as_ref());

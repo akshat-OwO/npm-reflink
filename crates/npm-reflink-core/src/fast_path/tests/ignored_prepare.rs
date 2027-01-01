@@ -259,6 +259,7 @@ pub(super) fn linked_fixture(
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     };
 
     (plan, manifests, store, entries)

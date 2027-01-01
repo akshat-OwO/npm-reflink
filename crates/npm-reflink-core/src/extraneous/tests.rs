@@ -161,7 +161,7 @@ fn raw_top_entry_check_never_claims_an_entry_npm_rewrites() {
             dir: Path::new("/nonexistent"),
             step: &|| Some(BinDirStep::Glob),
         };
-        top_entry_from_disk(pkg, &manifest, folder, &bin_dir, &lock)
+        top_entry_from_disk(pkg, &manifest, folder, &bin_dir, false, &lock)
     };
     for (pkg, lock, folder) in unchanged {
         assert!(top_entry_unchanged(pkg, lock, folder), "{pkg}");
@@ -187,6 +187,7 @@ fn raw_top_entry_check_defers_every_slot_the_full_check_rewrites() {
             &manifest,
             Some("a"),
             &bin_dir,
+            false,
             &lock,
         ))
     };

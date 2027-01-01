@@ -96,3 +96,35 @@ fn a_project_that_depends_on_itself_installs_as_with_npm() {
         }
     }
 }
+
+#[test]
+fn an_unsaved_link_to_the_root_leaves_its_flags_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let files = h.project_files("source", &[("keep", "^1.0.0")]);
+    let mut manifest: Value = serde_json::from_str(&files[0].1).unwrap();
+    manifest["devDependencies"] = json!({ "in-place": "file:." });
+    let linked = vec![
+        ("package.json".to_owned(), manifest.to_string()),
+        files[1].clone(),
+    ];
+    let args = ["install", "--no-save"];
+    let [(vanilla, plain), (hooked, fast)] =
+        [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+            let dir = h.dir(side);
+            write_project(&dir, &linked);
+            let out = h.npm(&dir, hook, &args);
+            (dir, out)
+        });
+    let stderr = stderr_str(&fast);
+    assert!(
+        stderr.contains("post-resolve fast-path: status=done"),
+        "{stderr}"
+    );
+    assert_eq!(npm_summary(&fast), npm_summary(&plain));
+    assert_projects_match(&vanilla, &hooked);
+    let link = fs::read_link(hooked.join("node_modules/in-place")).unwrap();
+    assert_eq!(link, Path::new(".."));
+}

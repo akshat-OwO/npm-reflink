@@ -432,7 +432,14 @@ fn root_entry(
         dir: cwd,
         step: &|| config.top_bin_dir_step(),
     };
-    match top_entry_from_disk(manifest, &manifests.root, None, &bin_dir, &Map::new()) {
+    match top_entry_from_disk(
+        manifest,
+        &manifests.root,
+        None,
+        &bin_dir,
+        false,
+        &Map::new(),
+    ) {
         TopEntry::Rewritten(entry) => Ok((entry, names)),
         TopEntry::Same | TopEntry::Unmodeled => Err(unusual()),
     }

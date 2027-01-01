@@ -38,6 +38,10 @@ pub(super) fn resolved_link_target<'a>(
     packages.get(target.as_str())
 }
 
+pub(crate) fn linked_folder_name(cwd: &Path, target: &str) -> Option<String> {
+    crate::extraneous::name_from_folder(&real_folder(cwd, target)?)
+}
+
 pub(crate) fn resolve_relpath_from(from: &str, spec_rel: &str) -> Option<String> {
     if spec_rel.starts_with('/') || spec_rel.contains('\\') {
         return None;
@@ -338,6 +342,14 @@ pub(super) struct LinkChecks<'a> {
     pub(super) non_ws_link_outcomes: BTreeMap<&'a str, Result<ValidNonWsLink, IneligibleReason>>,
     pub(super) handled_non_ws_link_targets: BTreeSet<&'a str>,
     pub(super) omitted_link_errors: BTreeMap<&'a str, IneligibleReason>,
+    pub(super) folders: LinkedFolders,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::eligibility) struct LinkedFolders {
+    pub(in crate::eligibility) built_with_gyp: BTreeSet<String>,
+    pub(in crate::eligibility) changed_entries: BTreeSet<String>,
+    pub(in crate::eligibility) unlinked_workspaces: BTreeSet<String>,
 }
 
 pub(super) fn check_links<'a>(
@@ -371,6 +383,7 @@ pub(super) fn check_links<'a>(
     let mut handled_non_ws_link_targets: BTreeSet<&str> = BTreeSet::new();
     let mut omitted_link_errors: BTreeMap<&str, IneligibleReason> = BTreeMap::new();
     let mut meta_checks: Vec<(&str, String, bool)> = Vec::new();
+    let mut folders = LinkedFolders::default();
     for (loc, entry) in packages {
         let loc_str = loc.as_ref();
         if !entry.link
@@ -437,12 +450,24 @@ pub(super) fn check_links<'a>(
     if !meta_checks.is_empty() {
         let wanted: BTreeSet<&str> = meta_checks.iter().map(|(_, t, _)| t.as_str()).collect();
         let lock_entries = lockfile_raw.and_then(|raw| raw_lockfile_entries(raw, &wanted));
-        for (loc_str, target, omitted) in &meta_checks {
+        for (loc_str, target, omitted) in meta_checks {
             let lock_entry = lock_entries.as_ref().and_then(|m| m.get(target.as_str()));
-            if let Err(reason) = check_link_target_lock_meta(loc_str, target, lock_entry, cwd) {
-                if *omitted {
+            match check_link_target_lock_meta(ctx, loc_str, &target, lock_entry, omitted) {
+                Ok(EntryCheck {
+                    built_with_gyp,
+                    changed,
+                }) => {
+                    if changed {
+                        folders.changed_entries.insert(target.clone());
+                    }
+                    if built_with_gyp {
+                        folders.built_with_gyp.insert(target);
+                    }
+                }
+                Err(reason) if omitted => {
                     omitted_link_errors.insert(loc_str, reason);
-                } else {
+                }
+                Err(reason) => {
                     non_ws_link_outcomes.insert(loc_str, Err(reason));
                 }
             }
@@ -452,6 +477,7 @@ pub(super) fn check_links<'a>(
         non_ws_link_outcomes,
         handled_non_ws_link_targets,
         omitted_link_errors,
+        folders,
     }
 }
 
@@ -462,31 +488,3 @@ use root::{validate_root_link, version_satisfies};
 
 mod target_sync;
 pub(super) use target_sync::*;
-
-pub(super) fn read_local_manifest(
-    cwd: &Path,
-    folder: &str,
-) -> Result<(PathBuf, String), &'static str> {
-    let canon_root = fs::canonicalize(cwd).map_err(|_| UNREADABLE_FOLDER)?;
-    let check_inside = |path: &Path, missing| match fs::canonicalize(path) {
-        Ok(reached) if reached.starts_with(&canon_root) => Ok(()),
-        Ok(_) => Err(LEADS_OUTSIDE),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(missing),
-        Err(_) => Err(UNREADABLE_FOLDER),
-    };
-    let mut path = cwd.to_path_buf();
-    for segment in folder.split('/') {
-        path.push(segment);
-        check_inside(&path, MISSING_FOLDER)?;
-    }
-    if !path.is_dir() {
-        return Err(MISSING_FOLDER);
-    }
-    path.push("package.json");
-    check_inside(&path, NO_MANIFEST)?;
-    if !path.is_file() {
-        return Err(UNREADABLE_FOLDER);
-    }
-    let raw = fs::read_to_string(&path).map_err(|_| UNREADABLE_FOLDER)?;
-    Ok((path, raw))
-}

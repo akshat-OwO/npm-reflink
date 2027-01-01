@@ -10,7 +10,7 @@ use crate::{
         stringify_nice_like,
     },
     json_format::JsonFormat,
-    lockfile::ProjectManifests,
+    lockfile::{ProjectManifests, RootFlags},
 };
 
 pub fn format_hidden_lockfile(
@@ -219,7 +219,10 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         }
     }
 
-    let mut root = root_flags(source_obj);
+    let mut root = match plan.recomputed.unsaved_root {
+        Some(_) => Map::new(),
+        None => root_flags(source_obj),
+    };
     RootHeader::of_json(source_obj)
         .saved(&plan.recomputed)
         .write_to(&mut root);
@@ -236,10 +239,9 @@ pub(crate) fn format_hidden_lockfile_with_mode(
 }
 
 fn root_flags(source: &Map<String, Value>) -> Map<String, Value> {
-    const DEP_FLAGS: [&str; 5] = ["dev", "optional", "devOptional", "peer", "extraneous"];
     source
         .iter()
-        .filter(|(key, _)| DEP_FLAGS.contains(&key.as_str()))
+        .filter(|(key, _)| RootFlags::NAMES.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }

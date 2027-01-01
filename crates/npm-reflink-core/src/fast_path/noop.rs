@@ -84,6 +84,7 @@ pub(crate) fn build_noop_or_fallback(
                     }
                     let events = linked_events_for_install(
                         &opts.cwd,
+                        plan,
                         link_target,
                         manifests,
                         policy,

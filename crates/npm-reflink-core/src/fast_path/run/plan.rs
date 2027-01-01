@@ -227,7 +227,10 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
         return ControlFlow::Break(ctx.emit_fallback(&code).with_all_reasons(opts, &ctx.owned));
     }
 
-    let required_nm_roots = collect_top_nm_roots(&ctx.plan);
+    let mut required_nm_roots = collect_top_nm_roots(&ctx.plan);
+    if npm_creates_no_root_tree(ctx) {
+        required_nm_roots.remove("node_modules");
+    }
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
         && !ctx.plan.plans_what_it_fetches()
@@ -243,6 +246,12 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
         return ControlFlow::Break(ctx.emit_fallback(&reason.to_string()));
     }
     ControlFlow::Continue(required_nm_roots)
+}
+
+fn npm_creates_no_root_tree(ctx: &RunCtx<'_>) -> bool {
+    ctx.plan.is_linked()
+        && !ctx.plan.installs_at_root()
+        && std::fs::symlink_metadata(ctx.root_nm_abs()).is_err()
 }
 
 fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {

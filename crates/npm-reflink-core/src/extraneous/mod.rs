@@ -326,6 +326,7 @@ fn has_unbundled_ancestor_in(
 pub(crate) fn unneeded_locations<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
+    legacy_peer_deps: bool,
     unneeded: &BTreeSet<&'a str>,
 ) -> Result<BTreeSet<&'a str>, (String, String)> {
     for &loc in unneeded {
@@ -355,7 +356,7 @@ pub(crate) fn unneeded_locations<'a>(
         if !entry.in_bundle || pruned.contains(loc) {
             continue;
         }
-        for (name, peer_optional) in edges_out(entry, false, false) {
+        for (name, peer_optional) in edges_out(entry, false, legacy_peer_deps) {
             if !peer_optional
                 && let Some(target) = resolve_raw(packages, loc, name, &mut candidate)
                 && pruned.contains(target)

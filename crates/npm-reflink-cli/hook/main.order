@@ -47,6 +47,7 @@ post-resolve/bundled-entries.cjs
 post-resolve/kept-bundles.cjs
 post-resolve/installed-tree.cjs
 post-resolve/skipped-packages.cjs
+post-resolve/linked-gyp.cjs
 post-resolve/skipped-bundlers.cjs
 post-resolve/foretold.cjs
 post-resolve/npm-questions.cjs
