@@ -131,7 +131,7 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 
 A lockfile can list workspaces and linked folders that aren't on disk, for example Git submodules that weren't checked out or `../` folders of another repository. npm takes the folder's dependencies from the lockfile, and the Fast-Path does the same:
 
-- **Something depends on the folder.** npm creates the link, which then points at nothing, and installs the folder's packages. Packages that can't be shared with the root go in the folder's own `node_modules`, which creates the folder. When a script fails, npm removes the folders it created. npm skips the folder's commands.
+- **Something depends on the folder.** npm creates the link, which then points at nothing, and installs the folder's packages. Packages that can't be shared with the root go in the folder's own `node_modules`, which creates the folder. When a script fails, npm removes the folders it created for packages, and keeps a folder that only got links. npm skips the folder's commands.
 - **Nothing depends on it.** A missing workspace isn't a workspace to npm. npm leaves out its link and the packages only it needs, and treats its entry like one of a folder nothing links to.
 
 npm can't trust the Hidden Lockfile while a link points at nothing. It makes the link again on every install and reports `changed 1 package` for each. npm also counts a link as changed while the lockfile lists commands for it that the folder lacks. The Fast-Path does the same.

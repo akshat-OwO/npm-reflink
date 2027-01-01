@@ -273,6 +273,7 @@ pub(super) fn commit_publication(
             }
         }
         published_trees.extend(PublishedTree::of_created(&opts.cwd, &created_folders));
+        PublishedTree::keep_what_npm_keeps(&mut published_trees, plan);
     }
     ctx.timings.swap = t_swap.elapsed();
     Ok(ControlFlow::Continue(Published {

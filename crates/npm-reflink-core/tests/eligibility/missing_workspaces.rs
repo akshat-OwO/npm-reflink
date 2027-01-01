@@ -240,3 +240,36 @@ fn only_a_folder_that_is_really_missing_counts_as_missing() {
         }
     }
 }
+
+#[test]
+fn an_empty_entry_stands_in_for_the_manifest_only_when_npm_keeps_it() {
+    let gyp = Some("binding.gyp");
+    let funding = json!({"funding": "https://x.test"});
+    for (label, entry, file, args, eligible) in [
+        ("empty", json!({}), Some("readme.md"), &["ci"][..], true),
+        ("built with node-gyp", json!({}), gyp, &["ci"], false),
+        (
+            "marked as built",
+            json!({}),
+            gyp,
+            &["ci", "--ignore-scripts"],
+            false,
+        ),
+        ("funding npm rewrites", funding, None, &["ci"], false),
+    ] {
+        let checkout = Checkout::new("packages/ws", needs("file:packages/ws"), entry, json!({}));
+        if let Some(file) = file {
+            let folder = checkout.cwd().join("packages/ws");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(file), "{}").unwrap();
+        }
+        for npm in NPM {
+            let decision = checkout.eval(npm, args);
+            assert_eq!(
+                decision.is_eligible(),
+                eligible,
+                "{label}, npm {npm}: {decision:?}"
+            );
+        }
+    }
+}

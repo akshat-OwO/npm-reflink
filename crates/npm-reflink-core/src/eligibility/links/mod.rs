@@ -280,7 +280,7 @@ fn validate_non_workspace_link<'e>(
                 resolve_relpath_from(from, dir_rel)
             };
             let leads_to_the_folder = named.as_deref() == Some(target)
-                && folder_reached_from(cwd, from, dir_rel, unread)
+                && folder_reached_from(cwd, from, dir_rel)
                     .is_some_and(|reached| reached == canon_target);
             if !leads_to_the_folder {
                 return Err(reject("a dependency asks for another folder"));

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -6,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    eligibility::InstallCommand,
+    eligibility::{InstallCommand, Plan, PlannedNodeKind, rfind_nm_sep},
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
     fault,
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
@@ -51,6 +52,38 @@ impl PublishedTree {
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn keep_what_npm_keeps(trees: &mut Vec<Self>, plan: &Plan) {
+        if trees.iter().all(|tree| tree.path == "node_modules") {
+            return;
+        }
+        let outside_root = || {
+            plan.nodes
+                .iter()
+                .filter(|node| !node.path.starts_with("node_modules/"))
+        };
+        let parents: BTreeSet<&str> = outside_root()
+            .filter_map(|node| Some(&node.path[..rfind_nm_sep(&node.path)?]))
+            .collect();
+        let made_for_packages: BTreeSet<&str> = outside_root()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+            .filter(|node| !parents.contains(node.path.as_str()))
+            .filter_map(|node| node.path.split_once("/node_modules/"))
+            .map(|(folder, _)| folder)
+            .collect();
+        trees.retain(|tree| {
+            tree.path == "node_modules"
+                || made_for_packages
+                    .iter()
+                    .any(|folder| Path::new(folder).starts_with(tree.folder()))
+        });
+    }
+
+    fn folder(&self) -> &str {
+        self.path
+            .strip_suffix("/node_modules")
+            .unwrap_or(&self.path)
     }
 }
 

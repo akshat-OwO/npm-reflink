@@ -4,6 +4,7 @@ use super::{
 };
 
 const OUTSIDE: &str = "../beside/ws";
+const LINKED: &str = "tools/shared";
 
 fn checkout_without(
     h: &Harness,
@@ -11,6 +12,7 @@ fn checkout_without(
     folder: &str,
     root_deps: &Value,
     bin: &Value,
+    dependencies: &Value,
 ) -> Files {
     let manifest = json!({
         "name": "in-place",
@@ -23,7 +25,7 @@ fn checkout_without(
         "name": "ws",
         "version": "1.0.0",
         "bin": bin,
-        "dependencies": { "changer": "^1.0.0", "shared": "^1.0.0" },
+        "dependencies": dependencies,
     });
     let mut files = locked(
         h,
@@ -31,6 +33,10 @@ fn checkout_without(
         vec![
             ("package.json".to_owned(), manifest.to_string()),
             (format!("{folder}/package.json"), workspace.to_string()),
+            (
+                format!("{LINKED}/package.json"),
+                json!({ "name": "shared", "version": "1.0.0" }).to_string(),
+            ),
         ],
     );
     fs::remove_dir_all(h.dir(name).join(folder).parent().unwrap()).unwrap();
@@ -46,6 +52,7 @@ fn workspaces_missing_from_the_checkout_install_as_with_npm() {
     let h = Harness::new();
     let nested = json!({ "keep": "^1.0.0", "shared": "^2.0.0", "ws": format!("file:{FOLDER}") });
     let bin = json!({ "ws-tool": "cli.js" });
+    let packages = json!({ "changer": "^1.0.0", "shared": "^1.0.0" });
     for (name, folder, root_deps, bin, repeated) in [
         ("nested", FOLDER, &nested, &json!({}), "noop"),
         ("commands", FOLDER, &nested, &bin, "done"),
@@ -65,7 +72,7 @@ fn workspaces_missing_from_the_checkout_install_as_with_npm() {
             "done",
         ),
     ] {
-        let files = checkout_without(&h, name, folder, root_deps, bin);
+        let files = checkout_without(&h, name, folder, root_deps, bin, &packages);
         let step = |label, command, path| Step {
             label,
             files: &files,
@@ -82,40 +89,49 @@ fn workspaces_missing_from_the_checkout_install_as_with_npm() {
 }
 
 #[test]
-fn a_failing_script_removes_the_folders_an_install_created() {
+fn a_failing_script_leaves_missing_folders_as_with_npm() {
     if !assert_npm_available() {
         return;
     }
     let h = Harness::new();
     let root_deps =
         json!({ FRAGILE: "^1.0.0", "shared": "^2.0.0", "ws": format!("file:{FOLDER}") });
-    let files = checkout_without(&h, "locked", FOLDER, &root_deps, &json!({}));
-    for (name, had_parent) in [("nothing", false), ("parent", true)] {
-        let [plain, fast] = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
-            let dir = h.dir(&format!("{name}-{side}"));
-            write_project(&dir, &files);
-            fs::write(dir.join(FAIL), "").unwrap();
-            if had_parent {
-                fs::create_dir(dir.join("packages")).unwrap();
-            }
-            let out = h
-                .npm_cmd(&dir, hook)
-                .env("NPM_REFLINK_BUILD_CACHE", "0")
-                .arg("ci")
-                .output()
-                .unwrap();
-            let left = ["node_modules", "packages", FOLDER].map(|path| dir.join(path).exists());
-            (out, left)
-        });
-        let stderr = stderr_str(&fast.0);
+    let package = json!({ "shared": "^1.0.0" });
+    let link = json!({ "shared": format!("file:../../{LINKED}") });
+    for (name, had_parent, dependencies, keeps) in [
+        ("nothing", false, &package, false),
+        ("parent", true, &package, false),
+        ("link", false, &link, true),
+    ] {
+        let locked = format!("{name}-locked");
+        let files = checkout_without(&h, &locked, FOLDER, &root_deps, &json!({}), dependencies);
+        let [(npm, plain), (fast, ours)] =
+            [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+                let dir = h.dir(&format!("{name}-{side}"));
+                write_project(&dir, &files);
+                fs::write(dir.join(FAIL), "").unwrap();
+                if had_parent {
+                    fs::create_dir(dir.join("packages")).unwrap();
+                }
+                let out = h
+                    .npm_cmd(&dir, hook)
+                    .env("NPM_REFLINK_BUILD_CACHE", "0")
+                    .arg("ci")
+                    .output()
+                    .unwrap();
+                (out, dir)
+            });
+        let stderr = stderr_str(&fast);
         assert!(stderr.contains("fast-path status=done"), "{name}: {stderr}");
-        assert!(!plain.0.status.success(), "{name}");
-        assert_eq!(
-            fast.0.status.code(),
-            plain.0.status.code(),
-            "{name}: {stderr}"
+        assert!(!npm.status.success(), "{name}");
+        assert_eq!(fast.status.code(), npm.status.code(), "{name}: {stderr}");
+        let left =
+            |dir: &Path| ["node_modules", "packages", FOLDER].map(|path| dir.join(path).exists());
+        assert_eq!(left(&plain), [false, had_parent || keeps, keeps], "{name}");
+        assert_eq!(left(&ours), left(&plain), "{name}: {stderr}");
+        assert_trees_match_npm(
+            &snapshot_tree(&plain.join("packages")),
+            &snapshot_tree(&ours.join("packages")),
         );
-        assert_eq!(fast.1, plain.1, "{name}: {stderr}");
-        assert_eq!(plain.1, [false, had_parent, false], "{name}");
     }
 }

@@ -50,16 +50,10 @@ fn missing_folder(cwd: &Path, target: &str) -> Result<PathBuf, &'static str> {
     }
 }
 
-pub(super) fn folder_reached_from(
-    cwd: &Path,
-    from: &str,
-    spec: &str,
-    unread: Option<UnreadFolder>,
-) -> Option<PathBuf> {
+pub(super) fn folder_reached_from(cwd: &Path, from: &str, spec: &str) -> Option<PathBuf> {
     if let Ok(reached) = fs::canonicalize(cwd.join(from).join(spec)) {
         return Some(reached);
     }
-    unread?;
     let from = fs::canonicalize(cwd.join(from))
         .ok()
         .or_else(|| real_folder(cwd, from))?;
@@ -88,9 +82,6 @@ pub(super) fn locked_manifest<'a>(
         engines: entry.engines.clone(),
         ..Manifest::default()
     };
-    if manifest == Manifest::default() {
-        return Ok(manifest);
-    }
     if entry.has_install_script && !effective.ignore_scripts || folder.join("binding.gyp").exists()
     {
         return Err(SCRIPTS);
