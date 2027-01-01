@@ -94,7 +94,8 @@ pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
 pub(crate) use registry::{
-    RegistryAccess, dist_tarball_fetch_url, folder_spec_path, is_plain_http_url,
+    RegistryAccess, UNSURE_ALIAS, alias_target, dist_tarball_fetch_url, folder_spec_path,
+    is_plain_http_url,
 };
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;

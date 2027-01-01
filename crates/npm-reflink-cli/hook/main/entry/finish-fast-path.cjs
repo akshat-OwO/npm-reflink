@@ -213,8 +213,8 @@ async function finishFastPath(h, f, api, served = null) {
         const pkgDir = path.resolve(where, item.cwdRel);
         let pkg = item.cwdRel === '' ? projectBeforeScripts : null;
         pkg ??= item.bundledManifestDir
-          ? await readRootPackage(h.npmDir, item.bundledManifestDir)
-          : readScriptPackage(fs, path, pkgDir);
+          ? await readLinkedPackage(h, item.bundledManifestDir)
+          : await packageForScript(h, item, pkgDir);
         log.info(
           'run',
           pkg._id,

@@ -391,3 +391,71 @@ fn allowed_scripts_match_as_in_npm_when_the_url_names_no_package() {
         assert_eq!(messages(&log), messages(&stderr_str(&npm)), "{label}");
     }
 }
+
+#[test]
+fn allowed_scripts_match_as_in_npm_when_an_alias_has_no_url() {
+    if !assert_npm_available() || !active_npm_has_script_policy() {
+        return;
+    }
+    let scripted = Pkg::new(
+        "scripted-pkg",
+        &[(
+            "package.json",
+            br#"{"name":"scripted-pkg","version":"1.0.0","license":"MIT","scripts":{"postinstall":"node -e \"require('fs').writeFileSync('built.txt', '')\""}}"#,
+            0o644,
+        )],
+    );
+    let f = Fixture::new(vec![scripted.with_lock_resolved(LockResolved::Absent)], &[]);
+    let dependencies = serde_json::json!({ "alias-pkg": "npm:scripted-pkg@1.0.0" });
+    let project = |label: &str, allow_scripts: &serde_json::Value| {
+        let dir = f.project(label);
+        let edit = |file: &str, change: &dyn Fn(&mut serde_json::Value)| {
+            let path = dir.join(file);
+            let mut json = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            change(&mut json);
+            write_json_file(&path, &json);
+        };
+        edit("package.json", &|json| {
+            json["dependencies"] = dependencies.clone();
+            json["allowScripts"] = allow_scripts.clone();
+        });
+        edit("package-lock.json", &|json| {
+            let packages = json["packages"].as_object_mut().unwrap();
+            let mut entry = packages.remove("node_modules/scripted-pkg").unwrap();
+            entry["name"] = "scripted-pkg".into();
+            entry["hasInstallScript"] = true.into();
+            packages.insert("node_modules/alias-pkg".to_owned(), entry);
+            packages[""]["dependencies"] = dependencies.clone();
+        });
+        dir
+    };
+    for (label, allow_scripts) in [
+        ("denied", serde_json::json!({ "scripted-pkg": false })),
+        ("denied-folder", serde_json::json!({ "alias-pkg": false })),
+    ] {
+        let vanilla = project(&format!("{label}-vanilla"), &allow_scripts);
+        let npm = f
+            .npm(&vanilla, &f.dir("vanilla-cache"), WITH_SCRIPTS)
+            .output()
+            .unwrap();
+        assert_ok(&npm, "vanilla npm ci");
+        let hooked = project(&format!("{label}-hooked"), &allow_scripts);
+        let out = f
+            .hooked(
+                &hooked,
+                &f.dir("cache"),
+                &f.dir("store"),
+                WITH_SCRIPTS,
+                NATIVE,
+            )
+            .output()
+            .unwrap();
+        assert_ok(&out, "hooked npm ci");
+        let log = stderr_str(&out);
+        assert!(log.contains("fast-path status=done"), "{label}: {log}");
+        let built = |dir: &Path| dir.join("node_modules/alias-pkg/built.txt").exists();
+        assert_eq!(built(&hooked), built(&vanilla), "{label}: {log}");
+        assert_same_install(&vanilla, &hooked, label);
+        assert_eq!(messages(&log), messages(&stderr_str(&npm)), "{label}");
+    }
+}

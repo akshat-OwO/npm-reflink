@@ -1,4 +1,5 @@
 use super::*;
+use crate::lifecycle::ScriptManifest;
 
 pub fn plan_build_candidates(
     plan: &Plan,
@@ -12,11 +13,12 @@ pub fn plan_build_candidates(
         .iter()
         .map(|node| (node.path.as_str(), node))
         .collect();
-    let runs: BTreeSet<&str> = script_plan
+    let manifests: BTreeMap<&str, Option<&ScriptManifest>> = script_plan
         .iter()
         .filter(|script| !script.is_workspace)
-        .map(|script| script.location.as_str())
+        .map(|script| (script.location.as_str(), script.manifest.as_ref()))
         .collect();
+    let runs: BTreeSet<&str> = manifests.keys().copied().collect();
     let after_workspace: BTreeSet<&str> = script_plan
         .iter()
         .skip_while(|script| !script.is_workspace)
@@ -25,10 +27,13 @@ pub fn plan_build_candidates(
         .collect();
 
     let mut candidates = Vec::with_capacity(runs.len());
-    for &location in &runs {
+    for (&location, manifest) in &manifests {
         if after_workspace.contains(location) {
             continue;
         }
+        let Some(manifest) = *manifest else {
+            continue;
+        };
         let Some(node) = nodes.get(location) else {
             continue;
         };
@@ -72,6 +77,7 @@ pub fn plan_build_candidates(
                 peer: node.peer,
                 dev_optional: node.dev_optional && !node.dev && !node.optional,
                 unlinked_bins: unlinked_bins(plan, node, &direct, &nodes, planned_bins),
+                manifest: manifest.clone(),
                 subtree,
             },
             node_modules: nested_node_modules(location, plan, planned_bins),

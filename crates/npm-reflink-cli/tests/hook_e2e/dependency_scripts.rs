@@ -417,9 +417,14 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
         );
         fs::write(
             dir.join("packages/ws/make.js"),
-            "const fs = require('node:fs');\nfs.writeFileSync('ws.js', \"#!/usr/bin/env node\\nconsole.log('ws')\\n\");\nfs.rmSync('kept.js');\nfs.writeFileSync('kept.js', '#!/usr/bin/env node\\n');\n",
+            "const fs = require('node:fs');\nfs.writeFileSync('ws.js', \"#!/usr/bin/env node\\nconsole.log('ws')\\n\");\nfs.rmSync('kept.js');\nfs.writeFileSync('kept.js', '#!/usr/bin/env node\\n');\nfs.writeFileSync('../other/made.js', '#!/usr/bin/env node\\n');\n",
         )
         .unwrap();
+        fs::create_dir_all(dir.join("packages/other")).unwrap();
+        write_json_file(
+            &dir.join("packages/other/package.json"),
+            &serde_json::json!({ "name": "other", "version": "1.0.0", "bin": { "other-tool": "made.js" } }),
+        );
         fs::write(dir.join("packages/ws/kept.js"), "#!/usr/bin/env node\n").unwrap();
         write_json_file(
             &dir.join("package.json"),
@@ -454,7 +459,13 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
                         "license": "MIT",
                         "bin": { "gen-tool": "gen.js", "kept-tool": "kept.js" }
                     },
+                    "node_modules/other": { "resolved": "packages/other", "link": true },
                     "node_modules/ws": { "resolved": "packages/ws", "link": true },
+                    "packages/other": {
+                        "name": "other",
+                        "version": "1.0.0",
+                        "bin": { "other-tool": "made.js" }
+                    },
                     "packages/ws": {
                         "name": "ws",
                         "version": "1.0.0",
@@ -512,7 +523,7 @@ fn hook_links_bins_generated_by_dep_preinstall_and_workspace_prepare() {
         fs::read_to_string(h_proj.path().join("root-ws.txt")).unwrap(),
         "ws\n"
     );
-    for bin in ["gen-tool", "kept-tool", "ws-tool", "ws-kept"] {
+    for bin in ["gen-tool", "kept-tool", "ws-tool", "ws-kept", "other-tool"] {
         let rel = format!("node_modules/.bin/{bin}");
         #[cfg(unix)]
         {

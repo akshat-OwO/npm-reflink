@@ -337,6 +337,75 @@ fn native_scripts_see_what_npm_gives_them() {
 }
 
 #[test]
+fn scripts_see_commands_as_npm_normalizes_them() {
+    if skip("scripts_see_commands_as_npm_normalizes_them") {
+        return;
+    }
+    let mut dep = package("dep", json!({ "install": "node see.js" }));
+    dep["bin"] = json!("./see.js");
+    dep["config"] = json!({ "port": "1" });
+    let lab = Lab::new(&[(dep, false)], json!({ "workspaces": ["packages/*"] }));
+    let dir = lab.project.path();
+    let lockfile = dir.join("package-lock.json");
+    let mut lock: Value = serde_json::from_slice(&fs::read(&lockfile).unwrap()).unwrap();
+    lock["packages"][""]["workspaces"] = json!(["packages/*"]);
+    lock["packages"]["node_modules/dep"]["bin"] = json!({ "dep": "see.js" });
+    for (name, commands) in [
+        ("text", json!({ "bin": "./see.js" })),
+        ("folder", json!({ "directories": { "bin": "./tools" } })),
+    ] {
+        let mut manifest = package(
+            &format!("@lab/{name}"),
+            json!({ "postinstall": "node ../../see.js" }),
+        );
+        for (field, value) in commands.as_object().unwrap() {
+            manifest[field] = value.clone();
+        }
+        let workspace = dir.join("packages").join(name);
+        fs::create_dir_all(workspace.join("tools")).unwrap();
+        fs::write(workspace.join("see.js"), "").unwrap();
+        fs::write(workspace.join("tools/run.js"), "").unwrap();
+        write_json_file(&workspace.join("package.json"), &manifest);
+        let mut entry = json!({
+            "name": format!("@lab/{name}"),
+            "version": "1.0.0",
+            "hasInstallScript": true,
+            "license": "MIT",
+        });
+        if name == "text" {
+            entry["bin"] = json!({ "text": "see.js" });
+        }
+        lock["packages"][format!("packages/{name}")] = entry;
+        lock["packages"][format!("node_modules/@lab/{name}")] =
+            json!({ "resolved": format!("packages/{name}"), "link": true });
+    }
+    write_json_file(&lockfile, &lock);
+    let ended = lab.assert_native_parity(&[], &[]);
+    let variables = |ended: &Ended| -> Vec<(String, Vec<(String, Value)>)> {
+        let scripts = ended.seen.iter().map(|(script, seen)| {
+            let env = seen["env"].as_object().unwrap().iter();
+            let of_package = env.filter(|(name, _)| name.starts_with("npm_package_"));
+            let of_package = of_package.map(|(name, value)| (name.clone(), value.clone()));
+            (script.clone(), of_package.collect())
+        });
+        scripts.collect()
+    };
+    let native = variables(&ended);
+    let shown = format!("{native:?}");
+    for name in ["dep", "text", "run.js"] {
+        assert!(
+            shown.contains(&format!("npm_package_bin_{name}")),
+            "{shown}"
+        );
+    }
+    let in_npm = lab.install(lab.hooked(), &[], &[("NPM_REFLINK_NATIVE_SCRIPTS", "0")]);
+    let debug = &in_npm.debug;
+    assert!(debug.contains("fast-path status=done"), "{debug}");
+    assert!(debug.contains("scripts: npm runs them"), "{debug}");
+    assert_eq!(variables(&in_npm), native);
+}
+
+#[test]
 fn native_script_failures_end_the_install_as_npm_does() {
     if skip("native_script_failures_end_the_install_as_npm_does") {
         return;

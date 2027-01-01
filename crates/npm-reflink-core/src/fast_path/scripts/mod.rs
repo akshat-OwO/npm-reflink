@@ -11,7 +11,8 @@ use crate::{
     bin_links::PlannedBinLink,
     eligibility::{Plan, PlannedNode, PlannedNodeKind},
     fast_path::result::FastPathError,
-    lockfile::Manifest,
+    lifecycle::ScriptManifest,
+    lockfile::{Lockfile, Manifest},
     policy::{Decision, EdgeName, Policy, ScriptPackage, SkipReason, trusted_display_identity},
     store::{Integrity, Store, StoreEntry},
 };
@@ -58,6 +59,8 @@ pub struct PlannedScript {
     pub cwd_rel: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundled_manifest_dir: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ScriptManifest>,
     pub event: LifecycleEvent,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_workspace: bool,
@@ -227,7 +230,7 @@ fn unpacked_has_install_script(scripts: Option<&serde_json::Value>) -> bool {
 
 pub(crate) fn edge_name(plan: &Plan, path: &str) -> EdgeName {
     let location = plan.source_lockfile_path(path);
-    plan.edge_names.get(location).copied().unwrap_or_default()
+    plan.edge_names.get(location).cloned().unwrap_or_default()
 }
 
 pub(crate) fn script_package_for_node<'n>(plan: &Plan, node: &'n PlannedNode) -> ScriptPackage<'n> {
@@ -260,8 +263,8 @@ pub(crate) struct ResolvedPlanScripts {
 }
 
 impl ResolvedPlanScripts {
-    pub(crate) fn links_after_scripts(&self, bin: &PlannedBinLink) -> bool {
-        bin.leads_to_the_project()
+    pub(crate) fn links_after_scripts(&self, plan: &Plan, bin: &PlannedBinLink) -> bool {
+        (bin.in_links_pass(plan) || bin.leads_to_the_project())
             && self
                 .bin_phases
                 .iter()
@@ -283,6 +286,7 @@ pub(crate) struct NodeScriptInfo<'a> {
     pub(crate) location: String,
     pub(crate) node: Option<&'a PlannedNode>,
     pub(crate) cwd_rel: String,
+    pub(crate) manifest: Option<ScriptManifest>,
     pub(crate) is_workspace: bool,
     pub(crate) events: Vec<(LifecycleEvent, String)>,
 }
@@ -304,6 +308,22 @@ pub(crate) fn read_pkg_install_scripts(
         .into_iter()
         .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
         .collect()
+}
+
+fn script_manifest(plan: &Plan, node: &PlannedNode, lockfile_raw: &str) -> Option<ScriptManifest> {
+    let location = plan.source_lockfile_path(&node.path);
+    let unflagged = || {
+        let lockfile = Lockfile::parse(lockfile_raw).ok()?;
+        let entry = lockfile.packages.as_ref()?.get(location)?;
+        let normalizes_bin = || plan.node_constructor_normalizes_bin;
+        Some(ScriptManifest::of_entry(&node.name, entry, normalizes_bin))
+    };
+    let known = plan.script_manifests.get(location).cloned();
+    let config = plan
+        .resolved_here
+        .as_ref()
+        .and_then(|resolved| resolved.configs.get(location));
+    Some(known.or_else(unflagged)?.with_config(config))
 }
 
 pub(crate) const STRICT_ALLOW_SCRIPTS_REASON: &str = "strict-allow-scripts";

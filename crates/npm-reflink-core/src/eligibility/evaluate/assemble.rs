@@ -31,6 +31,7 @@ pub(super) struct Assembly<'a> {
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
     pub(super) edge_names: BTreeMap<String, EdgeName>,
+    pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) skipped_parent_dirs: BTreeSet<String>,
@@ -77,6 +78,7 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         edge_names,
+        script_manifests,
         omitted,
         omission,
         skipped_parent_dirs,
@@ -269,6 +271,7 @@ pub(super) fn assemble(
         registry_manifests,
         integrity_fetches,
         edge_names,
+        script_manifests,
         omitted,
         unlisted: omission
             .unlisted

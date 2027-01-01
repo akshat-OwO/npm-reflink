@@ -28,7 +28,10 @@ pub(super) fn run_plan<H: LifecycleHost>(
     if job.scripts.iter().any(|s| is_project_root(&s.cwd_rel)) {
         let _ = progress
             .project_before_scripts
-            .set(ScriptPackage::of_project(&job.project)?);
+            .set(ScriptPackage::of_project(
+                &job.project,
+                Some(job.bin_dir_step()),
+            )?);
     }
     let mut bin_phases = job.bin_phases.iter().peekable();
     let mut saves_builds = job.saves_builds;
@@ -288,10 +291,17 @@ fn start_planned_script<H: LifecycleHost>(
         .project_before_scripts
         .get()
         .filter(|_| is_project_root(&script.cwd_rel));
-    let package = match (&script.bundled_manifest_dir, of_project) {
-        (Some(source), _) => Cow::Owned(ScriptPackage::of_project(source)?),
-        (None, Some(project)) => Cow::Borrowed(project),
-        (None, None) => Cow::Owned(ScriptPackage::installed(&dir)),
+    let bin_dir = Some(runner.job.bin_dir_step());
+    let package = match (&script.bundled_manifest_dir, of_project, &script.manifest) {
+        (Some(source), _, _) => Cow::Owned(ScriptPackage::of_project(source, bin_dir)?),
+        (None, Some(project), _) => Cow::Borrowed(project),
+        (None, None, Some(manifest)) => {
+            Cow::Owned(ScriptPackage::installed(&dir).with_manifest(manifest))
+        }
+        (None, None, None) => Cow::Owned(
+            ScriptPackage::of_project(&dir, bin_dir)
+                .unwrap_or_else(|_| ScriptPackage::installed(&dir)),
+        ),
     };
     crate::fault::point("run-scripts-before-started");
     runner.tell(&LifecycleNotice::Started {

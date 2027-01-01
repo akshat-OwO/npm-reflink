@@ -146,6 +146,37 @@ function dependencyScriptEnv(item, pkgDir, where, path) {
   return env;
 }
 
+function requireManifestReader(npmDir) {
+  const from = { paths: [npmDir] };
+  try {
+    const readJson = require(require.resolve('read-package-json-fast', from));
+    return (path, dir) => readJson(path.join(dir, 'package.json'));
+  } catch {
+    const PackageJson = require(require.resolve('@npmcli/package-json', from));
+    return async (path, dir) => (await PackageJson.normalize(dir)).content;
+  }
+}
+
+async function readLinkedPackage(h, dir) {
+  const { fs, path, npmDir } = h;
+  try {
+    return await requireManifestReader(npmDir)(path, dir);
+  } catch {
+    return readScriptPackage(fs, path, dir);
+  }
+}
+
+function packageForScript(h, item, pkgDir) {
+  const { fs, path } = h;
+  if (!item.manifest) {
+    return readLinkedPackage(h, pkgDir);
+  }
+  const { scripts, gypfile } = readScriptPackage(fs, path, pkgDir);
+  const { name, version } = item.manifest;
+  const id = name && version ? { _id: `${name}@${version}` } : {};
+  return { ...item.manifest, ...id, scripts, gypfile };
+}
+
 function readScriptPackage(fs, path, pkgDir) {
   let pkg;
   try {

@@ -3,10 +3,11 @@ use std::{borrow::Cow, fs, path::Path};
 use serde_json::Value;
 
 use super::{
-    LifecycleError,
+    LifecycleError, ScriptManifest,
     manifest::{Field, Fields},
 };
 use crate::{
+    extraneous::{BinDirStep, commands_in_bin_dir},
     js_text::js_number,
     lockfile::{BinField, normalize_bin_field},
 };
@@ -30,7 +31,22 @@ impl ScriptPackage {
         Self { id, fields }
     }
 
-    pub(super) fn of_project(dir: &Path) -> Result<Self, LifecycleError> {
+    pub(super) fn with_manifest(mut self, manifest: &ScriptManifest) -> Self {
+        self.fields
+            .retain(|name, _| ["scripts", "gypfile"].contains(&name));
+        for (name, field) in manifest.fields().iter() {
+            self.fields.set(name, field.clone());
+        }
+        Self {
+            id: id_of(&self.fields),
+            ..self
+        }
+    }
+
+    pub(super) fn of_project(
+        dir: &Path,
+        bin_dir: Option<BinDirStep>,
+    ) -> Result<Self, LifecycleError> {
         let path = dir.join("package.json");
         let mut fields = read_project_manifest(&path)
             .map_err(|reason| LifecycleError::UnreadableManifest { path, reason })?;
@@ -43,7 +59,11 @@ impl ScriptPackage {
             }
             _ => None,
         };
-        let bin = normalized_bin(&fields);
+        let declares_bin = fields.truthy("bin").is_some();
+        let bin = normalized_bin(&fields).or_else(|| {
+            let step = bin_dir.filter(|step| *step == BinDirStep::Walk || !declares_bin)?;
+            bins_in_directory(dir, &fields, step)
+        });
         for (name, field) in [("scripts", scripts), ("bin", bin)] {
             match field {
                 Some(field) => fields.set(name, field),
@@ -83,13 +103,7 @@ impl ScriptPackage {
     }
 
     pub(super) fn variables(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for name in ["name", "version", "config", "engines", "bin"] {
-            if let Some(field) = self.fields.get(name) {
-                add_variables(format!("npm_package_{name}"), field, &mut out);
-            }
-        }
-        out
+        package_variables(&self.fields)
     }
 
     fn scripts(&self) -> Option<&Fields> {
@@ -98,6 +112,16 @@ impl ScriptPackage {
             _ => None,
         }
     }
+}
+
+pub(super) fn package_variables(fields: &Fields) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for name in ["name", "version", "config", "engines", "bin"] {
+        if let Some(field) = fields.get(name) {
+            add_variables(format!("npm_package_{name}"), field, &mut out);
+        }
+    }
+    out
 }
 
 fn add_variables(name: String, field: &Field, out: &mut Vec<(String, String)>) {
@@ -127,6 +151,19 @@ fn read_project_manifest(path: &Path) -> Result<Fields, String> {
     let text = String::from_utf8_lossy(&bytes);
     let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(&text);
     serde_json::from_str(text).map_err(|err| err.to_string())
+}
+
+fn bins_in_directory(dir: &Path, fields: &Fields, step: BinDirStep) -> Option<Field> {
+    let Some(Field::Object(directories)) = fields.get("directories") else {
+        return None;
+    };
+    let commands = commands_in_bin_dir(dir, directories.truthy("bin")?.as_str()?, step)?;
+    let mut bins = Fields::default();
+    for (name, target) in commands {
+        bins.set(&name, Field::Plain(target));
+    }
+    bins.put_array_indexes_first();
+    (!bins.is_empty()).then_some(Field::Object(bins))
 }
 
 fn normalized_bin(fields: &Fields) -> Option<Field> {

@@ -151,7 +151,7 @@ impl Policy {
             };
         }
 
-        if pkg.edge_name == EdgeName::Alias {
+        if pkg.edge_name == EdgeName::Unknown {
             return Decision::Fallback("aliased-package-name".to_owned());
         }
 
