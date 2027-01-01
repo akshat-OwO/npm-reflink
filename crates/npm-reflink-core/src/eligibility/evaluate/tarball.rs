@@ -1,6 +1,6 @@
 use super::{
     local_tarball::{check_local_tarball, local_tarball_path},
-    without_sha512::{FetchOnMiss, WithoutSha512, unplanned_script},
+    without_sha512::{FetchOnMiss, unplanned_script},
     *,
 };
 use crate::policy::{EdgeName, version_from_tgz};
@@ -311,18 +311,22 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 }
             }
         };
-        let mut without_sha512 = None;
+        let mut is_without_sha512 = false;
         if let Some(reason) = missed {
             let fetch = self.fetch_of(&folder_name, entry, fetch_on_miss(), &reason);
             if !blocked && resolved.is_ok() && self.updates_hoisted_tree(ctx) {
-                without_sha512 = Some((reason, fetch));
+                is_without_sha512 = true;
+                self.without_sha512.insert(loc_str.to_owned(), reason);
+                if let Some(fetch) = fetch {
+                    self.integrity_fetches.insert(loc_str.to_owned(), fetch);
+                }
             } else {
                 self.fetch_or_report(loc_str, fetch, reason)?;
             }
         }
         let bits = match parsed_integrity {
             Some((sha512, derived)) => Some((sha512.to_sri(), derived)),
-            None => without_sha512.is_some().then(|| {
+            None => is_without_sha512.then(|| {
                 let derived = DerivedIntegrity {
                     lockfile: lock_integrity.map(str::to_owned),
                     sha1: None,
@@ -376,7 +380,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             );
         }
 
-        let node = PlannedNode {
+        self.nodes.push(PlannedNode {
             path: loc_str.to_owned(),
             name: folder_name,
             version: entry.version.as_deref().map(str::to_owned),
@@ -394,15 +398,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             dev_optional: entry.dev_optional,
             optional_set,
             bins,
-        };
-        match without_sha512 {
-            Some((reason, fetch)) => self.without_sha512.push(WithoutSha512 {
-                node,
-                reason,
-                fetch,
-            }),
-            None => self.nodes.push(node),
-        }
+        });
         Ok(())
     }
 }

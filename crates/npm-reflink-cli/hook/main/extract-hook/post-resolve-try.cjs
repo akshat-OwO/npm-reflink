@@ -246,6 +246,14 @@ async function tryPostResolve(x, r, arb, options) {
     );
   let git = startGit();
   let answer = foretold ? { result: foretold } : await run();
+  const hasNoBundlers = Object.values(bundlers).every((found) => found.length === 0);
+  if (!fresh && !linked && hasNoBundlers && postResolveNeedsInstalledTree(answer.result)) {
+    facts.installedTree = (await postResolveInstalledTree(arb)) || undefined;
+    if (facts.installedTree) {
+      git = startGit();
+      answer = await run();
+    }
+  }
   if (answer.result && answer.result.reason === 'shared-files') {
     if (await x.giveOwnFilesOnce(arb.path, opts)) {
       git = startGit();

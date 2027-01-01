@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -14,6 +14,7 @@ use npm_reflink_core::{
         Plan, PlannedNodeKind, Platform, TarballSource, evaluate_dir_with_integrity_dirs,
     },
     integrity_lookup::{FoundIntegrity, IntegrityMemo, MemoKey, Sha1Digest},
+    reconcile::plan_reconcile,
     store::Integrity,
 };
 use npm_reflink_testing::TempDir;
@@ -312,33 +313,28 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
 }
 
 #[test]
-fn an_install_needs_no_sha512_for_what_npm_keeps() {
-    const KEPT: [&str; 4] = ["@scope/pkg", "bare", "old", "plain"];
+fn an_install_replaces_what_npm_replaces_without_a_sha512() {
+    const LISTED: [&str; 4] = ["@scope/pkg", "bare", "old", "plain"];
     let p = project("");
     let lock = fs::read_to_string(p.dir.join("package-lock.json")).unwrap();
-    let hidden_lockfile = p.dir.join("node_modules/.package-lock.json");
-    let install = |command: &str, edit: &dyn Fn(&mut serde_json::Value)| {
-        let mut hidden: serde_json::Value = serde_json::from_str(&lock).unwrap();
-        hidden["packages"].as_object_mut().unwrap().remove("");
-        edit(&mut hidden["packages"]);
-        fs::write(&hidden_lockfile, hidden.to_string()).unwrap();
-        p.evaluate_command(command, &p.dirs()).0
-    };
-    for name in KEPT {
+    for name in LISTED.iter().chain(&["pinned"]) {
         fs::create_dir_all(p.dir.join("node_modules").join(name)).unwrap();
     }
-
-    let Eligibility::Eligible(plan) = install("install", &|_| {}) else {
-        panic!("expected eligible");
+    assert!(matches!(p.evaluate().0, Eligibility::Ineligible(_)));
+    let (decision, _) = p.evaluate_command("install", &p.dirs());
+    let Eligibility::Eligible(plan) = decision else {
+        panic!("expected eligible, got {decision:?}");
     };
-    let kept = KEPT.map(|name| format!("node_modules/{name}"));
-    assert!(plan.without_sha512.keys().eq(&kept));
-    assert!(plan.integrity_fetches.is_empty());
-    assert!(matches!(install("ci", &|_| {}), Eligibility::Ineligible(_)));
+    let listed = LISTED.map(|name| format!("node_modules/{name}"));
+    assert!(plan.without_sha512.keys().eq(&listed));
 
     let sha1 = Sha1Digest([0; 20]).to_sri();
     let sha1 = Some(sha1.as_str());
+    let old = Sha1Digest(Sha1::digest(b"old tarball").into()).to_sri();
+    let with_sha512 = format!("{old} {}", sha512_of(b"old tarball").to_sri());
+    let with_sha512 = Some(with_sha512.as_str());
     for (case, name, field, value) in [
+        ("kept: a shared hash", "old", "integrity", with_sha512),
         ("only the tree has one", "bare", "integrity", sha1),
         ("only the lockfile has one", "old", "integrity", None),
         ("another integrity", "old", "integrity", sha1),
@@ -351,18 +347,22 @@ fn an_install_needs_no_sha512_for_what_npm_keeps() {
         ),
         ("only the lockfile has a URL", "bare", "resolved", None),
     ] {
+        let mut hidden: serde_json::Value = serde_json::from_str(&lock).unwrap();
+        hidden["packages"].as_object_mut().unwrap().remove("");
         let path = format!("node_modules/{name}");
-        let decision = install("install", &|packages| {
-            let entry = packages[path.as_str()].as_object_mut().unwrap();
-            match value {
-                Some(value) => entry.insert(field.to_owned(), value.into()),
-                None => entry.remove(field),
-            };
-        });
-        let Eligibility::Ineligible(reason) = decision else {
-            panic!("{case}: expected ineligible");
+        let entry = hidden["packages"][&path].as_object_mut().unwrap();
+        match value {
+            Some(value) => entry.insert(field.to_owned(), value.into()),
+            None => entry.remove(field),
         };
-        assert!(reason.to_string().contains(&path), "{case}: {reason}");
+        let hidden_lockfile = p.dir.join("node_modules/.package-lock.json");
+        fs::write(hidden_lockfile, hidden.to_string()).unwrap();
+        let changed = plan_reconcile(&p.dir, &plan).map_or_else(|_| BTreeSet::new(), |d| d.changed);
+        let is_kept = case.starts_with("kept");
+        assert!(
+            changed.iter().eq((!is_kept).then_some(&path)),
+            "{case}: {changed:?}"
+        );
     }
 }
 

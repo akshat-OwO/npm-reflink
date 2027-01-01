@@ -30,7 +30,7 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     prefetch: BTreeMap<String, PrefetchSpec>,
     registry_manifests: BTreeMap<String, RegistryManifest>,
     integrity_fetches: BTreeMap<String, IntegrityFetch>,
-    without_sha512: Vec<WithoutSha512>,
+    without_sha512: BTreeMap<String, IneligibleReason>,
     updates_hoisted_tree: std::cell::OnceCell<bool>,
     edge_names: BTreeMap<String, EdgeName>,
     omitted: BTreeSet<String>,
@@ -483,7 +483,6 @@ use stage::*;
 mod tarball;
 
 mod without_sha512;
-use without_sha512::WithoutSha512;
 
 mod local_tarball;
 pub(crate) use local_tarball::local_tarball_path;

@@ -22,17 +22,15 @@ fn with_bin(name: &str, lock_integrity: LockIntegrity) -> Pkg {
 }
 
 fn set_lock_integrity(project: &Path, name: &str, integrity: Option<String>) {
-    let path = project.join("package-lock.json");
-    let mut lock: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let entry = lock["packages"][format!("node_modules/{name}")]
-        .as_object_mut()
-        .unwrap();
-    match integrity {
-        Some(integrity) => entry.insert("integrity".to_owned(), integrity.into()),
-        None => entry.remove("integrity"),
-    };
-    fs::write(path, serde_json::to_string_pretty(&lock).unwrap() + "\n").unwrap();
+    edit_json(&project.join("package-lock.json"), |lock| {
+        let entry = lock["packages"][format!("node_modules/{name}")]
+            .as_object_mut()
+            .unwrap();
+        match integrity {
+            Some(integrity) => entry.insert("integrity".to_owned(), integrity.into()),
+            None => entry.remove("integrity"),
+        };
+    });
 }
 
 #[test]
@@ -134,4 +132,149 @@ fn npm_install_fetches_only_what_npm_replaces_without_a_sha512() {
     assert_eq!(fast.status.code(), plain.status.code());
     assert_eq!(npm_errors(&fast), npm_errors(&plain));
     assert_same_install(vanilla, hooked);
+}
+
+fn hidden_lockfile(project: &Path) -> PathBuf {
+    project.join("node_modules/.package-lock.json")
+}
+
+fn edit_json(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut json = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    edit(&mut json);
+    fs::write(path, serde_json::to_string_pretty(&json).unwrap() + "\n").unwrap();
+}
+
+fn save_old_hidden_lockfile(project: &Path) {
+    edit_json(&hidden_lockfile(project), |hidden| {
+        hidden["lockfileVersion"] = 2.into();
+    });
+    fs::File::options()
+        .write(true)
+        .open(hidden_lockfile(project))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+}
+
+#[test]
+fn npm_install_updates_a_tree_whose_hidden_lockfile_npm_ignores() {
+    type Prepare = fn(&Path);
+    let cases: [(&str, bool, Prepare); 4] = [
+        ("old", true, save_old_hidden_lockfile),
+        ("no-lockfiles", true, |project| {
+            fs::remove_file(hidden_lockfile(project)).unwrap();
+            fs::remove_file(project.join("package-lock.json")).unwrap();
+        }),
+        ("missing-package", true, |project| {
+            fs::remove_file(hidden_lockfile(project)).unwrap();
+            fs::remove_dir_all(project.join("node_modules/sha1")).unwrap();
+        }),
+        ("extraneous", false, |project| {
+            fs::remove_file(hidden_lockfile(project)).unwrap();
+            let extra = project.join("node_modules/extra");
+            fs::create_dir(&extra).unwrap();
+            fs::write(
+                extra.join("package.json"),
+                r#"{"name":"extra","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        }),
+    ];
+    if !assert_npm_available() {
+        return;
+    }
+    let mut packages = basic_packages();
+    packages.extend([
+        with_bin("sha1", LockIntegrity::Sha1),
+        with_bin("none", LockIntegrity::Absent),
+    ]);
+    let f = Fixture::new(packages, &[]);
+    let base = f.project("base");
+    let out = f.npm(&base, &f.dir("base-cache"), CI).output().unwrap();
+    assert_ok(&out, "plain npm ci");
+    let store = f.dir("store");
+    for (case, is_fast, prepare) in cases {
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| {
+            let project = f.scratch.path().join(format!("{case}-{kind}/app"));
+            copy_dir_recursive(&base, &project);
+            prepare(&project);
+            edit_json(&project.join("package.json"), |manifest| {
+                manifest["version"] = "1.1.0".into();
+            });
+            project
+        });
+        sorted_requests(&f);
+        let plain = f
+            .npm(&vanilla, &f.dir(&format!("{case}-npm")), INSTALL)
+            .output()
+            .unwrap();
+        assert_ok(&plain, case);
+        let expected_requests = sorted_requests(&f);
+        let fast = f
+            .hooked(
+                &hooked,
+                &f.dir(&format!("{case}-cache")),
+                &store,
+                INSTALL,
+                &[],
+            )
+            .output()
+            .unwrap();
+        assert_ok(&fast, case);
+        let log = stderr_str(&fast);
+        assert_eq!(
+            log.contains("fast-path status=done"),
+            is_fast,
+            "{case}: {log}"
+        );
+        let mut requests = sorted_requests(&f);
+        requests.retain(|(path, _)| path.ends_with(".tgz"));
+        assert_eq!(requests, expected_requests, "{case}: {log}");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{case}");
+        assert_same_install(&vanilla, &hooked);
+    }
+}
+
+#[test]
+fn npm_install_adds_a_package_without_a_sha512_to_an_empty_tree() {
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(vec![with_bin("sha1", LockIntegrity::Sha1)], &[]);
+    let store = f.dir("store");
+    for (left, is_fast) in [(".package-lock.json", true), (".bin", false)] {
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| {
+            let project = f.project(&format!("{kind}{left}"));
+            fs::create_dir_all(project.join("node_modules/.bin")).unwrap();
+            if left == ".package-lock.json" {
+                let empty = r#"{"name":"prefetch-fixture","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{}}"#;
+                fs::write(hidden_lockfile(&project), empty).unwrap();
+            }
+            project
+        });
+        let plain = f
+            .npm(&vanilla, &f.dir(&format!("npm{left}")), INSTALL)
+            .output()
+            .unwrap();
+        assert_ok(&plain, left);
+        let fast = f
+            .hooked(
+                &hooked,
+                &f.dir(&format!("cache{left}")),
+                &store,
+                INSTALL,
+                &[],
+            )
+            .output()
+            .unwrap();
+        assert_ok(&fast, left);
+        let log = stderr_str(&fast);
+        assert_eq!(
+            log.contains("fast-path status=done"),
+            is_fast,
+            "{left}: {log}"
+        );
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{left}");
+        assert_same_install(&vanilla, &hooked);
+    }
 }

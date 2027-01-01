@@ -130,7 +130,7 @@ pub(super) fn answer_if_unchanged(
 
     let mut ctx = RunCtx::new(&opts, materializer, project, plan);
     if ctx.plan.is_linked()
-        || !ctx.plan.integrity_fetches.is_empty()
+        || !ctx.plan.plans_what_it_fetches()
         || !ctx.plan.unpack_skips.unread_bundlers.is_empty()
         || (confirmable && npm_says_or_saves_more(&ctx.plan))
     {
@@ -138,7 +138,7 @@ pub(super) fn answer_if_unchanged(
     }
     ctx.plan.engine_warnings.clear();
     ctx.plan.config_warnings.clear();
-    let ControlFlow::Continue(_) = preflight(&mut ctx, false) else {
+    let ControlFlow::Continue(_) = preflight(&mut ctx) else {
         return None;
     };
     let skips = NpmSkips::planned_as(&ctx)?;

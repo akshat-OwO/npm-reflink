@@ -48,6 +48,7 @@ pub struct ResolvedLockfile {
     pub bundle_order: Arc<Vec<String>>,
     pub link_bins: Arc<BTreeMap<String, BTreeMap<String, String>>>,
     pub extraneous: Arc<ExtraneousFlags>,
+    pub installed_tree: Option<Arc<str>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +73,7 @@ struct ResolvedTreeFacts<'a> {
     link_bins: BTreeMap<String, BinField<'a>>,
     #[serde(default)]
     extraneous: ExtraneousFlags,
+    installed_tree: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +106,7 @@ impl ResolvedLockfile {
             bundle_order: Arc::new(facts.bundle_order),
             link_bins: Arc::new(link_bins),
             extraneous: Arc::new(facts.extraneous),
+            installed_tree: facts.installed_tree.map(Arc::from),
         })
     }
 }

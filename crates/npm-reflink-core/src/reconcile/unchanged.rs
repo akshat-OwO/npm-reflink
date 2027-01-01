@@ -8,8 +8,9 @@ use crate::{
     },
     hidden_lockfile::split_nm_dir_and_entry,
     lockfile::LockfilePackage,
-    store::Integrity,
 };
+
+const HASHES_BY_STRENGTH: [&str; 6] = ["sha512", "sha384", "sha256", "sha224", "sha1", "md5"];
 
 pub(super) fn check_plan_supported(plan: &Plan) -> Result<(), String> {
     if !cfg!(unix) {
@@ -163,13 +164,22 @@ fn same_bits(
     let (Some(ideal), Some(actual)) = (ideal_integrity, actual_integrity) else {
         return false;
     };
-    if ideal == actual {
-        return true;
-    }
-    match (Integrity::parse(ideal), Integrity::parse(actual)) {
-        (Ok(ideal), Ok(actual)) => ideal == actual,
-        _ => false,
-    }
+    ideal == actual || matches_as_ssri(ideal, actual)
+}
+
+fn matches_as_ssri(ideal: &str, actual: &str) -> bool {
+    HASHES_BY_STRENGTH
+        .iter()
+        .map(|algorithm| (digests(ideal, algorithm), digests(actual, algorithm)))
+        .find(|(ideal, actual)| !ideal.is_empty() && !actual.is_empty())
+        .is_some_and(|(ideal, actual)| !ideal.is_disjoint(&actual))
+}
+
+fn digests<'s>(sri: &'s str, algorithm: &str) -> BTreeSet<&'s str> {
+    sri.split_whitespace()
+        .filter_map(|hash| hash.strip_prefix(algorithm)?.strip_prefix('-'))
+        .map(|digest| digest.split_once('?').map_or(digest, |(digest, _)| digest))
+        .collect()
 }
 
 pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {

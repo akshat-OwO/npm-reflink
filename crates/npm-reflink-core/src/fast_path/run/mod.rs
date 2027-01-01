@@ -324,7 +324,7 @@ fn run_passes(
             pass,
             resolution
         )?);
-        let required_nm_roots = proceed!(plan::preflight(&mut ctx, asked.has_session()));
+        let required_nm_roots = proceed!(plan::preflight(&mut ctx));
         let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
         ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
         if !ctx.reads_bundles
@@ -339,7 +339,7 @@ fn run_passes(
             ctx.plan.nodes.retain(|node| unread.contains(&node.path));
             None
         } else {
-            match plan::noop_or_in_place(&mut ctx, &required_nm_roots)? {
+            match plan::noop_or_in_place(&mut ctx, &required_nm_roots, asked.has_session())? {
                 ControlFlow::Continue(in_place) => in_place,
                 ControlFlow::Break(result) => return Ok(finished(&ctx, result)),
             }

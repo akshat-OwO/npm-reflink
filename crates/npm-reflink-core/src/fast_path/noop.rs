@@ -410,7 +410,7 @@ pub(crate) fn has_existing_tree_to_reconcile(
             .hold_what_npm_keeps(umask)
 }
 
-fn dir_has_existing_tree(nm_abs: &Path) -> bool {
+pub(crate) fn dir_has_existing_tree(nm_abs: &Path) -> bool {
     let meta = match fs::symlink_metadata(nm_abs) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return false,

@@ -381,7 +381,7 @@ pub(super) fn left_out_in_tree(
         .collect()
 }
 
-pub(super) fn left_out_package(
+fn left_out_package(
     loc: &str,
     entry: &LockfilePackage<'_>,
     npm_major: Option<u32>,

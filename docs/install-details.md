@@ -18,6 +18,8 @@ Suppose `git pull` changes one dependency. If the Hidden Lockfile still describe
 
 Adding or replacing a file in a workspace can make the directory newer than the Hidden Lockfile. For hoisted installs, npm-reflink then rereads the installed manifests. Names and versions must match the Hidden Lockfile, and `package-lock.json` must describe the same packages.
 
+npm ignores a Hidden Lockfile that is missing, older than a package folder, or from before `lockfileVersion` 3, and reads the installed packages from disk instead. When a hoisted tree has one and npm has to resolve it, the hook loads the installed tree with npm's own `loadActual()` and the Fast-Path updates that. npm uses the same loaded tree if the Fast-Path declines. npm handles the update when that tree has links, bundles, extraneous packages or packages with their own shrinkwrap.
+
 npm handles the update itself in these cases:
 
 - Workspace lifecycle scripts, root `dependencies` scripts, or a root `preinstall` script on npm 12 are enabled, or a new or replaced package has install scripts.

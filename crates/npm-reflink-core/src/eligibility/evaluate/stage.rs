@@ -73,7 +73,7 @@ pub(super) fn build_plan_stage<'a>(
         prefetch: BTreeMap::new(),
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
-        without_sha512: Vec::new(),
+        without_sha512: BTreeMap::new(),
         updates_hoisted_tree: std::cell::OnceCell::new(),
         edge_names: BTreeMap::new(),
         omitted: BTreeSet::new(),
@@ -88,12 +88,12 @@ pub(super) fn build_plan_stage<'a>(
     let (opt_os, opt_cpu, opt_libc) = skip_inputs.host;
     let links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
     builder.plan_entries(&context, links, engine_eval)?;
-    let without_sha512 = builder.settle_without_sha512(&context)?;
     let PlanBuilder {
         nodes,
         prefetch,
         registry_manifests,
         mut integrity_fetches,
+        without_sha512,
         edge_names,
         omitted,
         link_target_bins,

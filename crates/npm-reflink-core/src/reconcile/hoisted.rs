@@ -92,12 +92,13 @@ fn has_ancestor_in(loc: &str, set: &BTreeSet<&str>) -> bool {
 }
 
 pub fn plan_reconcile(cwd: &Path, plan: &Plan) -> Result<Reconcile, String> {
-    plan_reconcile_with_licenses(cwd, plan).map(|(delta, _)| delta)
+    plan_reconcile_with_licenses(cwd, plan, None).map(|(delta, _)| delta)
 }
 
 pub(crate) fn plan_reconcile_with_licenses(
     cwd: &Path,
     plan: &Plan,
+    npm_tree: Option<&str>,
 ) -> Result<(Reconcile, super::BundleLicenses), String> {
     check_plan_supported(plan)?;
     if plan.is_linked() {
@@ -108,8 +109,22 @@ pub(crate) fn plan_reconcile_with_licenses(
         return Err("node_modules is not a folder".to_owned());
     }
 
-    let (raw, deadline) = read_hidden_lockfile(cwd)?;
+    let (raw, deadline) = match npm_tree {
+        Some(raw) => (raw.to_owned(), None),
+        None => {
+            let (raw, deadline) = read_hidden_lockfile(cwd)?;
+            (raw, Some(deadline))
+        }
+    };
     let old = &installed_packages(&raw, plan.recomputed.npm_major)?;
+    if deadline.is_none()
+        && let Some(loc) = old.keys().find(|loc| {
+            let loc: &str = loc.as_ref();
+            plan.unpack_skips.unsupported.contains(loc) || plan.left_out_in_tree.contains_key(loc)
+        })
+    {
+        return Err(format!("npm leaves out `{loc}`, which is installed"));
+    }
     let desired: BTreeMap<&str, &PlannedNode> = plan
         .nodes
         .iter()
@@ -293,6 +308,9 @@ pub(crate) fn plan_reconcile_with_licenses(
         }
     }
 
+    let Some(deadline) = deadline else {
+        return Ok((delta, BTreeMap::new()));
+    };
     if delta.added.is_empty()
         && delta.added_listed_skips.is_empty()
         && delta.changed.is_empty()
