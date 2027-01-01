@@ -366,6 +366,27 @@ export const RULES = [
     },
   },
   {
+    // npm 10 unpacks a bundler nested in an optional package before it skips that package, and can leave
+    // the bundler's files behind.
+    known: 'nested bundler of a skipped package',
+    docs: ACCEPTED,
+    explains({ found, plain, npmMajor }) {
+      if (npmMajor !== 10) return [];
+      const packages = lockedPackages(plain);
+      const skipped = excludedPackages(plain).filter((at) =>
+        Object.keys(packages).some((inside) => inside.startsWith(`${at}/node_modules/`) && packages[inside].bundleDependencies && isInstalled(plain, inside)),
+      );
+      const leftBehind = (file) => skipped.some((at) => file === at || file.startsWith(`${at}/node_modules`));
+      return keysOf(
+        entriesOf(found, 'node_modules', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
+          if (kind === 'node_modules') return text.startsWith('- ') && leftBehind(file);
+          const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+          return Boolean(location) && leftBehind(location) && text.endsWith(' -> (absent)');
+        }),
+      );
+    },
+  },
+  {
     // When npm 11.6.1 replaces a package, it moves back what was in the old folder's `node_modules`. It
     // takes a package that `--omit` leaves out for one of those, and creates its folder.
     known: 'empty folder of an omitted package',

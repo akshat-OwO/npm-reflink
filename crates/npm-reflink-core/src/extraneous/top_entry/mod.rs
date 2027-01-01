@@ -5,7 +5,10 @@ use serde_json::{Map, Value};
 
 use self::bin_dir::{glob_bin_dir, secure_path, walk_bin_dir};
 pub(crate) use self::{
-    bin_dir::{BinDir, BinDirStep, bins_every_npm_finds, workspace_declares_bin},
+    bin_dir::{
+        BinDir, BinDirStep, bins_every_npm_finds, bins_of_an_empty_bin_field,
+        workspace_declares_bin,
+    },
     raw::top_entry_unchanged,
 };
 use crate::lockfile::Manifest;

@@ -77,7 +77,7 @@ fn scripts_are_foreseen_as_the_install_later_plans_them() {
             &store,
             &policy,
             npm_major,
-            &|| true,
+            &config,
             false,
         )
         .unwrap();

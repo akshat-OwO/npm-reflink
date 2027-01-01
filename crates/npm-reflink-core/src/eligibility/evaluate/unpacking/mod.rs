@@ -3,6 +3,8 @@ use crate::extraneous::is_at_or_below;
 
 mod bundles;
 use bundles::*;
+mod marks;
+pub(crate) use marks::{mark_bundles_as_planned, marks_changed_by_left_out};
 mod tree;
 use tree::*;
 

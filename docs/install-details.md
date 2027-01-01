@@ -154,7 +154,11 @@ Arborist learns the full contents of a bundle only after extraction. The Fast-Pa
 
 If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
 
-The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ.
+The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ. When the package also has a `bin` without any command in it, such as `{}`, npm before 11.6.1 still reads the folder and later versions don't. The Fast-Path does what your npm version does.
+
+A lockfile can list a package in a bundle that the tarball never shipped. npm leaves such a package out and keeps its lockfile entry. A repeated `npm install` then changes nothing, so the Fast-Path finishes without npm after it has reread the installed manifests. It hands the install to npm when a folder or a bundled `package.json` changed since the last install, or when something else is missing.
+
+npm decides again which packages a bundle holds after it has left out skipped optional packages. An `inBundle` mark can therefore differ between `package-lock.json` and the Hidden Lockfile. The Fast-Path computes the marks of the Hidden Lockfile the same way.
 
 Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
 

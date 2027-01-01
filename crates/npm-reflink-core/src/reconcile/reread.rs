@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap, fs, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -22,13 +27,14 @@ pub(crate) fn reread_installed_tree(
     cwd: &Path,
     hidden: &Packages<'_>,
     plan: &Plan,
+    absent: &BTreeSet<&str>,
 ) -> Option<BundleLicenses> {
     if !only_linked_folders_outside_node_modules(hidden)
         || !saved_lockfiles_describe_kept_packages(cwd, hidden, plan)
     {
         return None;
     }
-    read_matching_packages(cwd, hidden, plan)
+    read_matching_packages(cwd, hidden, plan, absent)
 }
 
 fn only_linked_folders_outside_node_modules(hidden: &Packages<'_>) -> bool {
@@ -91,12 +97,14 @@ fn read_matching_packages(
     cwd: &Path,
     hidden: &Packages<'_>,
     plan: &Plan,
+    absent: &BTreeSet<&str>,
 ) -> Option<BundleLicenses> {
     hidden
         .par_iter()
         .filter(|(loc, entry)| {
             !entry.link
                 && is_inside_node_modules(loc)
+                && !absent.contains(loc.as_ref())
                 && !(plan.listed_skips.contains(loc.as_ref()) && {
                     counters::inc(Counter::FsStat);
                     !cwd.join(loc.as_ref()).exists()

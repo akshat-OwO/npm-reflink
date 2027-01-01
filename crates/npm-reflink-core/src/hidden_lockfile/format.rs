@@ -4,7 +4,9 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNodeKind, is_project_root},
+    eligibility::{
+        InstallCommand, Plan, PlannedNodeKind, is_project_root, marks_changed_by_left_out,
+    },
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, SW_KEY_ORDER, stringify_nice,
     },
@@ -198,6 +200,18 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     }
 
     packages.remove("");
+    for (loc, marked) in
+        marks_changed_by_left_out(source_packages, &packages, plan.legacy_peer_deps)
+    {
+        let Some(entry) = packages.get_mut(&loc).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if marked {
+            entry.insert("inBundle".to_owned(), Value::Bool(true));
+        } else {
+            entry.remove("inBundle");
+        }
+    }
 
     let mut root = root_flags(source_obj);
     if plan.command == InstallCommand::Ci && plan.recomputed.unsaved_root.is_none() {

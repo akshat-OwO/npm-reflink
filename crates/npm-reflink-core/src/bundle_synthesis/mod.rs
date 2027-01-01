@@ -15,8 +15,10 @@ use serde_json::Value;
 
 use crate::{
     eligibility::{
-        InstallCommand, Plan, PlannedNodeKind, parent_resolve_dir, resolve_raw_dep_location,
+        InstallCommand, NpmConfig, Plan, PlannedNodeKind, parent_resolve_dir,
+        resolve_raw_dep_location,
     },
+    extraneous::BinDirStep,
     fast_path::{BUNDLED_MISMATCH_REASON, DiskBundledPkg, discover_bundled_packages},
     lockfile::{Lockfile, LockfilePackage, name_from_folder},
 };
@@ -39,6 +41,7 @@ pub(crate) fn synthesize_omitted_bundles(
     lockfile_raw: &str,
     bundler_dirs: &BTreeMap<&str, &Path>,
     arborist_saves_lockfile: bool,
+    config: &NpmConfig,
 ) -> Synthesis {
     if plan.command != InstallCommand::Ci && !arborist_saves_lockfile {
         return Synthesis::Unchanged;
@@ -75,7 +78,8 @@ pub(crate) fn synthesize_omitted_bundles(
         if fs::symlink_metadata(dir.join("npm-shrinkwrap.json")).is_ok() {
             return Synthesis::Unchanged;
         }
-        let Ok(discovered) = discover_bundled_packages(&node.path, dir) else {
+        let bin_dir_step = || config.top_bin_dir_step();
+        let Ok(discovered) = discover_bundled_packages(&node.path, dir, &bin_dir_step) else {
             return Synthesis::Unchanged;
         };
         for (loc, pkg) in discovered {
@@ -235,20 +239,22 @@ pub(crate) fn bundled_lockfile(
     if fs::symlink_metadata(dir.join("npm-shrinkwrap.json")).is_ok() {
         return None;
     }
-    let packages: serde_json::Map<String, Value> = discover_bundled_packages(bundler, dir)
-        .ok()?
-        .into_iter()
-        .filter(|(loc, _)| is_bundled(loc))
-        .map(|(loc, pkg)| {
-            let discovered = Discovered {
-                bundler: bundler.to_owned(),
-                pkg,
-                manifest: ManifestFacts::default(),
-            };
-            let entry = entry_json(&loc, &discovered, None);
-            (loc, entry)
-        })
-        .collect();
+    let step_when_commands_are_unused = || Some(BinDirStep::Glob);
+    let packages: serde_json::Map<String, Value> =
+        discover_bundled_packages(bundler, dir, &step_when_commands_are_unused)
+            .ok()?
+            .into_iter()
+            .filter(|(loc, _)| is_bundled(loc))
+            .map(|(loc, pkg)| {
+                let discovered = Discovered {
+                    bundler: bundler.to_owned(),
+                    pkg,
+                    manifest: ManifestFacts::default(),
+                };
+                let entry = entry_json(&loc, &discovered, None);
+                (loc, entry)
+            })
+            .collect();
     serde_json::to_string(&serde_json::json!({ "lockfileVersion": 3, "packages": packages })).ok()
 }
 
