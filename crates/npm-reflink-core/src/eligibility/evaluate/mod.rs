@@ -162,6 +162,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         lockfile: pruned_lockfile,
         mut pruned_set,
         orphaned_extraneous,
+        unread_copies,
     } = prune_lockfile(
         sink,
         config,
@@ -170,6 +171,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &workspace_paths,
         &recalculation,
         resolved_by_npm,
+        cwd.filter(|_| cmd == InstallCommand::Install),
+        lockfile_raw,
+        lookup,
     )?;
     let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
@@ -393,6 +397,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     if let Some(kept) = kept_graph.as_ref().filter(|_| lockfile_version == 2) {
         recomputed.undepended = undepended_packages(packages, kept);
     }
+    unpack_skips.read_bundlers_of(unread_copies);
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
@@ -468,6 +473,9 @@ use unpacking::*;
 pub(crate) use unpacking::{
     UnpackSkips, counted_as_bundled, mark_bundles_as_planned, marks_changed_by_left_out,
 };
+
+mod shipped_copies;
+use shipped_copies::*;
 
 mod lockfile_view;
 pub(super) use lockfile_view::*;
