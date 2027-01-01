@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs, io,
     path::Path,
 };
 
@@ -201,7 +202,7 @@ pub(crate) fn can_commit_plan_safely(
         let is_linked = nm_rel.strip_suffix("/node_modules").is_some_and(|folder| {
             is_safe_workspace_rel(folder)
                 && is_linked_folder(plan, folder)
-                && cwd.join(folder).is_dir()
+                && is_folder_or_missing(&cwd.join(folder))
         });
         if !is_linked {
             return false;
@@ -222,6 +223,15 @@ pub(crate) fn can_commit_plan_safely(
     }
 
     true
+}
+
+fn is_folder_or_missing(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(_) => {
+            fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        }
+    }
 }
 
 fn is_safe_workspace_rel(rel: &str) -> bool {

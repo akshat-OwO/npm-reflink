@@ -156,6 +156,15 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                             if valid.has_manifest_bin {
                                 self.link_target_bins.insert(target.clone());
                             }
+                            let mut bins = valid.bins.clone();
+                            if valid.has_no_commands_on_disk && !bins.is_empty() {
+                                let unlinked = WorkspaceLinkBins {
+                                    bins: std::mem::take(&mut bins),
+                                    linked: false,
+                                };
+                                self.workspace_link_bins
+                                    .insert(loc_str.to_owned(), unlinked);
+                            }
                             let derived_name = name_from_folder(loc_str).unwrap_or_default();
                             self.nodes.push(PlannedNode {
                                 path: loc_str.to_owned(),
@@ -172,7 +181,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                                 peer: target_entry.peer,
                                 dev_optional: target_entry.dev_optional,
                                 optional_set: Vec::new(),
-                                bins: valid.bins.clone(),
+                                bins,
                             });
                         }
                         Some(Err(reason)) => {

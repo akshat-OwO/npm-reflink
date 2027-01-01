@@ -25,6 +25,7 @@ pub(super) fn rejected_link(loc: &str, target: &str, detail: &str) -> Ineligible
 pub(super) struct ValidNonWsLink {
     pub(super) bins: BTreeMap<String, String>,
     pub(super) has_manifest_bin: bool,
+    pub(super) has_no_commands_on_disk: bool,
 }
 
 pub(super) fn resolved_link_target<'a>(
@@ -150,6 +151,7 @@ fn validate_non_workspace_link<'e>(
     packages: &Packages<'_>,
     workspace_paths: &BTreeSet<String>,
     inert: &BTreeSet<&str>,
+    config: &NpmConfig,
     effective: &EffectiveConfig,
     graph: &LockfileGraph<'_>,
     platform: &Platform,
@@ -191,14 +193,12 @@ fn validate_non_workspace_link<'e>(
     } else {
         read_local_manifest(cwd, target)
     };
-    let has_manifest = !matches!(found, Err(NO_MANIFEST));
+    let unread = UnreadFolder::of(found.as_ref().err().copied());
     let (manifest_path, raw_manifest) = match found {
-        Err(NO_MANIFEST) => (folder.join("package.json"), "{}".to_owned()),
+        Err(_) if unread.is_some() => <_>::default(),
         found => found.map_err(reject)?,
     };
-    let Ok(canon_target) = fs::canonicalize(&folder) else {
-        return Err(reject(UNREADABLE_FOLDER));
-    };
+    let canon_target = reached_folder(cwd, target, unread).map_err(reject)?;
     if has_nested_packages(packages, target)
         && (is_inside_node_modules(target) || !is_at_its_path(cwd, target, &canon_target))
     {
@@ -206,8 +206,10 @@ fn validate_non_workspace_link<'e>(
             "its folder has its own packages inside `node_modules` or behind a symlink",
         ));
     }
-    let Ok(target_manifest) = Manifest::parse_with_path(&raw_manifest, &manifest_path) else {
-        return Err(reject(UNREADABLE_FOLDER));
+    let target_manifest = match unread {
+        Some(_) => locked_manifest(config, effective, &folder, target_entry).map_err(reject)?,
+        None => Manifest::parse_with_path(&raw_manifest, &manifest_path)
+            .map_err(|_| reject(UNREADABLE_FOLDER))?,
     };
 
     if !target_entry.optional {
@@ -278,8 +280,8 @@ fn validate_non_workspace_link<'e>(
                 resolve_relpath_from(from, dir_rel)
             };
             let leads_to_the_folder = named.as_deref() == Some(target)
-                && fs::canonicalize(cwd.join(from).join(dir_rel))
-                    .is_ok_and(|reached| reached == canon_target);
+                && folder_reached_from(cwd, from, dir_rel)
+                    .is_some_and(|reached| reached == canon_target);
             if !leads_to_the_folder {
                 return Err(reject("a dependency asks for another folder"));
             }
@@ -288,21 +290,20 @@ fn validate_non_workspace_link<'e>(
             return Err(reject(UNACCEPTED_VERSION));
         }
     }
-    if !has_dir_edge {
+    if !has_dir_edge && (unread.is_none() || target_manifest.version.is_none()) {
         return Err(reject(NO_FOLDER_SPEC));
     }
 
-    if is_outside {
-        outside::check_npm_leaves_it_alone(&target_manifest, &raw_manifest, target_entry, &folder)
-            .map_err(reject)?;
-    } else {
-        check_link_target_lock_sync(target, &target_manifest, target_entry).map_err(|err| {
-            if has_manifest {
-                err
-            } else {
-                reject(NO_MANIFEST)
-            }
-        })?;
+    match unread {
+        Some(_) => {}
+        None if is_outside => outside::check_npm_leaves_it_alone(
+            &target_manifest,
+            &raw_manifest,
+            target_entry,
+            &folder,
+        )
+        .map_err(reject)?,
+        None => check_link_target_lock_sync(target, &target_manifest, target_entry)?,
     }
     check_saved_name(cwd, target, &target_manifest, target_entry).map_err(reject)?;
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
@@ -334,7 +335,8 @@ fn validate_non_workspace_link<'e>(
 
     Ok(ValidNonWsLink {
         bins: lock_bins,
-        has_manifest_bin: target_manifest.bin.is_some(),
+        has_manifest_bin: unread.is_none() && target_manifest.bin.is_some(),
+        has_no_commands_on_disk: unread.is_some(),
     })
 }
 
@@ -364,6 +366,7 @@ pub(super) fn check_links<'a>(
         workspace_paths,
         inert,
         omission,
+        config,
         effective,
         graph,
         host_checks:
@@ -431,6 +434,7 @@ pub(super) fn check_links<'a>(
             packages,
             workspace_paths,
             inert,
+            config,
             effective,
             graph,
             platform,
@@ -482,6 +486,8 @@ pub(super) fn check_links<'a>(
 }
 
 mod outside;
+mod unread;
+use unread::{UnreadFolder, folder_reached_from, locked_manifest, reached_folder};
 mod root;
 pub(super) use root::omitted_root_links;
 use root::{validate_root_link, version_satisfies};

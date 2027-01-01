@@ -133,6 +133,15 @@ impl RecomputedFields {
         self
     }
 
+    pub(in crate::eligibility) fn with_unlinked_folders(
+        mut self,
+        folders: &BTreeSet<&str>,
+    ) -> Self {
+        let flags = |loc: &&str| ((*loc).to_owned(), DepFlags::EXTRANEOUS);
+        self.flags.extend(folders.iter().map(flags));
+        self
+    }
+
     pub(crate) fn add_bundled(&mut self, replanned: Self) {
         self.changed_by_loading.retain(|loc, before| {
             self.flags.remove(loc);
@@ -346,7 +355,10 @@ fn legacy_entry<'v>(lock: &'v mut Value, loc: &str) -> Option<&'v mut Map<String
     Some(at)
 }
 
-fn needs_normalizing(entry: &LockfilePackage<'_>, npm_records_libc: &dyn Fn() -> bool) -> bool {
+pub(super) fn needs_normalizing(
+    entry: &LockfilePackage<'_>,
+    npm_records_libc: &dyn Fn() -> bool,
+) -> bool {
     entry.has_empty_field()
         || entry.funding.needs_normalizing()
         || entry.deprecated.needs_normalizing()

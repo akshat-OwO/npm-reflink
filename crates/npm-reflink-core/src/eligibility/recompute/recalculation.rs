@@ -92,21 +92,22 @@ impl<'c> FlagRecalculation<'c> {
 pub(in crate::eligibility) fn root_differs_from_lockfile(
     root_lock: &LockfilePackage<'_>,
     manifests: &ProjectManifests<'_>,
-    workspace_paths: &BTreeSet<String>,
+    workspaces: &Workspaces,
     legacy_peer_deps: bool,
     follows_manifests: bool,
 ) -> bool {
+    let workspace_paths = &workspaces.on_disk;
     if follows_manifests
         && root_edges_differ(root_lock, manifests, workspace_paths, legacy_peer_deps)
     {
         return true;
     }
-    let workspaces = workspace_names_in_npm_order(manifests, workspace_paths);
+    let names = workspace_names_in_npm_order(manifests, workspace_paths);
     let optional = &root_lock.optional_dependencies;
     let dev = &root_lock.dev_dependencies;
     let prod = &root_lock.dependencies;
     let peer = &root_lock.peer_dependencies;
-    let is_workspace = |name: &str| workspaces.contains(&name);
+    let is_workspace = |name: &str| names.contains(&name);
     if (legacy_peer_deps && !peer.is_empty())
         || dev.keys().any(|name| is_workspace(name))
         || optional
@@ -129,7 +130,7 @@ pub(in crate::eligibility) fn root_differs_from_lockfile(
     };
     let closed = |pattern: &str| pattern.ends_with('/') && !pattern.starts_with('!');
     let raw: Vec<&str> = field.patterns().iter().map(Cow::as_ref).collect();
-    if !raw.iter().any(|pattern| closed(pattern)) {
+    if workspaces.missing.is_empty() && !raw.iter().any(|pattern| closed(pattern)) {
         return false;
     }
     let open: Vec<&str> = raw.into_iter().filter(|p| !closed(p)).collect();
@@ -137,4 +138,8 @@ pub(in crate::eligibility) fn root_differs_from_lockfile(
     workspace_paths
         .iter()
         .any(|path| !matches_workspace_patterns(&patterns, path))
+        || workspaces
+            .missing
+            .iter()
+            .any(|path| matches_workspace_patterns(&patterns, path))
 }

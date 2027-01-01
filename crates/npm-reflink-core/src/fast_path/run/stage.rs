@@ -370,6 +370,14 @@ pub(super) fn stage_and_materialize<'r>(
             continue;
         }
         let target_nm = opts.cwd.join(nm_rel);
+        match staging_guard.create_parent(&target_nm) {
+            Err(FastPathError::Io { source, .. }) if is_unwritable_project_error(&source) => {
+                return Ok(ControlFlow::Break(
+                    ctx.emit_fallback(UNWRITABLE_PROJECT_REASON),
+                ));
+            }
+            created => created?,
+        }
         let staged = match materializer.create_staging(&target_nm) {
             Ok(staged) => staged,
             Err(source) if is_unwritable_project_error(&source) => {
