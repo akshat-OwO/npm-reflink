@@ -84,7 +84,7 @@ function attachPrefetch(h) {
       let verified;
       try {
         await askOncePerPackument(ctx, req);
-        verified = await fetchIntoCache(ctx.pacote, spec, {
+        verified = await fetchIntoCache(ctx.getFetcher, spec, {
           ...ctx.opts,
           resolved: req.resolved,
           integrity: req.integrity || null,

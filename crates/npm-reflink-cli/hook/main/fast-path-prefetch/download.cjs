@@ -126,24 +126,20 @@ async function downloadIntoStore({
   return res.ingested;
 }
 
-async function fetchIntoCache(pacote, spec, opts) {
-  return pacote.tarball.stream(
-    spec,
+async function fetchIntoCache(getFetcher, spec, opts) {
+  const fetcher = getFetcher(spec, opts);
+  await fetcher.tarballStream(
     (stream) =>
       new Promise((resolve, reject) => {
-        let verified = null;
-        stream.on('integrity', (integrity) => {
-          verified = String(integrity);
-        });
         stream.on('end', () => {
           noteTimeline('lastByte');
-          resolve(verified);
+          resolve();
         });
         stream.on('error', reject);
         stream.resume();
       }),
-    opts,
   );
+  return fetcher.integrity && String(fetcher.integrity);
 }
 
 async function unpackFromCache(worker, spec, verified) {

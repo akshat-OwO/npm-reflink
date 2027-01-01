@@ -140,6 +140,7 @@ const leave = async (requests, failed) => {
     resolvePrefetched: new Set(),
     ensureClient: () => ({}),
     pacote: { tarball: { stream } },
+    getFetcher: (spec) => ({ tarballStream: () => stream(spec) }),
   };
   const downloads = postResolveDownloads(x, { options: { maxSockets: 1 } }, new Map(), true);
   assert.equal(downloads.start(requests), null);
@@ -191,19 +192,22 @@ const turn = () => new Promise((resolve) => setTimeout(resolve, 20));
 const start = (answer) => {
   const asked = [];
   let finishSlow;
-  const stream = async (spec, handler) => {
-    const name = spec.split('@')[0];
-    if (name === 'slow') {
-      await new Promise((resolve) => {
-        finishSlow = resolve;
-      });
-    }
-    const tarball = Object.assign(new EventEmitter(), { resume() {} });
-    const handled = handler(tarball);
-    tarball.emit('integrity', verified[name]);
-    tarball.emit('end');
-    return handled;
-  };
+  const getFetcher = (spec) => ({
+    integrity: null,
+    async tarballStream(handler) {
+      const name = spec.split('@')[0];
+      if (name === 'slow') {
+        await new Promise((resolve) => {
+          finishSlow = resolve;
+        });
+      }
+      const tarball = Object.assign(new EventEmitter(), { resume() {} });
+      const handled = handler(tarball);
+      this.integrity = verified[name];
+      tarball.emit('end');
+      return handled;
+    },
+  });
   const request = (msg) => {
     asked.push(msg);
     return answer();
@@ -212,7 +216,7 @@ const start = (answer) => {
     resolveInflight: new Map(),
     resolvePrefetched: new Set(),
     ensureClient: () => ({ request }),
-    pacote: { tarball: { stream } },
+    getFetcher,
   };
   const downloads = postResolveDownloads(x, { options: {} }, new Map(), true);
   assert.equal(downloads.start(requests), null);

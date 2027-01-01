@@ -1,4 +1,4 @@
-use super::*;
+use super::{other_registry::allow_remote_tarballs, *};
 
 fn packages_without_sha512() -> Vec<Pkg> {
     let mut packages = basic_packages();
@@ -91,10 +91,30 @@ fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
         Pkg::plain("only-version")
             .with_lock_integrity(LockIntegrity::Absent)
             .with_lock_resolved(LockResolved::Absent),
+        Pkg::plain("slow-pkg").with_lock_integrity(LockIntegrity::Sha1),
     ];
-    let held = Serve::Held(Arc::clone(&released));
-    let f = Fixture::new(packages, &[("only-version", held)]);
-    let project = f.project("hooked");
+    let f = Fixture::new(packages, &[]);
+    let (slow, release) = (f.pkg("slow-pkg").tgz.clone(), Arc::clone(&released));
+    let slow_host = LocalTarballRegistry::serve_http(move |_| {
+        move |_: &str, _: &str| {
+            let start = Instant::now();
+            while !release.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some(HttpReply::ok("application/octet-stream", slow.clone()))
+        }
+    });
+    let project_at = |label: &str| {
+        let dir = project_with(&f, label, allow_remote_tarballs());
+        let lockfile = dir.join("package-lock.json");
+        let lock = fs::read_to_string(&lockfile).unwrap();
+        let path = f.pkg("slow-pkg").tarball_path();
+        let moved = lock.replace(&f.registry.url(&path), &slow_host.url(&path));
+        assert_ne!(moved, lock);
+        fs::write(&lockfile, moved).unwrap();
+        dir
+    };
+    let project = project_at("hooked");
     let store = f.dir("store");
     let stderr = f.scratch.path().join("stderr");
     let mut child = f
@@ -105,27 +125,27 @@ fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
         .unwrap();
     let start = Instant::now();
     let mut unpacked = 0;
-    while unpacked < 2 && start.elapsed() < Duration::from_secs(30) {
+    while unpacked < 3 && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
         unpacked = store_entry_dirs(&store).len();
     }
     released.store(true, Ordering::Relaxed);
     let status = child.wait().unwrap();
     let log = fs::read_to_string(&stderr).unwrap();
-    assert_eq!(unpacked, 2, "{log}");
+    assert_eq!(unpacked, 3, "{log}");
     assert!(status.success(), "{log}");
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
-    assert_eq!(store_entry_dirs(&store).len(), 3, "{log}");
+    assert_eq!(store_entry_dirs(&store).len(), 4, "{log}");
     let hooked_requests = sorted_requests(&f);
 
-    let vanilla = f.project("vanilla");
+    let vanilla = project_at("vanilla");
     let out = f.npm(&vanilla, &f.dir("vanilla-cache"), CI).output();
     assert_ok(&out.unwrap(), "vanilla npm ci");
     assert_eq!(hooked_requests, sorted_requests(&f), "{log}");
     assert_same_install(&vanilla, &project);
 
-    let without_worker = f.project("without-worker");
+    let without_worker = project_at("without-worker");
     let store = f.dir("other-store");
     let out = f
         .hooked(
@@ -143,7 +163,7 @@ fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("hook fallback"), "{log}");
     assert_eq!(sorted_requests(&f), hooked_requests, "{log}");
-    assert_eq!(store_entry_dirs(&store).len(), 3, "{log}");
+    assert_eq!(store_entry_dirs(&store).len(), 4, "{log}");
     assert_same_install(&vanilla, &without_worker);
 }
 
