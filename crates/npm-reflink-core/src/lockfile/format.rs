@@ -11,6 +11,52 @@ pub(crate) struct LockfileFormat {
     pub(crate) has_null_name: bool,
     pub(crate) has_null_version: bool,
     pub(crate) legacy_dependencies: LegacyDependencies,
+    pub(crate) root_flags: RootFlags,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct RootFlags {
+    #[serde(deserialize_with = "is_true")]
+    pub(super) dev: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) optional: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) dev_optional: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) peer: bool,
+    #[serde(deserialize_with = "is_true")]
+    pub(super) extraneous: bool,
+}
+
+impl RootFlags {
+    pub(crate) const NAMES: [&'static str; 5] =
+        ["dev", "optional", "devOptional", "peer", "extraneous"];
+
+    pub(crate) fn of_json(source: &serde_json::Map<String, serde_json::Value>) -> Self {
+        let is_set = |name| source.get(name) == Some(&serde_json::Value::Bool(true));
+        Self {
+            dev: is_set("dev"),
+            optional: is_set("optional"),
+            dev_optional: is_set("devOptional"),
+            peer: is_set("peer"),
+            extraneous: is_set("extraneous"),
+        }
+    }
+
+    pub(crate) fn names(self) -> impl Iterator<Item = &'static str> {
+        let set = [
+            self.dev,
+            self.optional,
+            self.dev_optional,
+            self.peer,
+            self.extraneous,
+        ];
+        Self::NAMES
+            .into_iter()
+            .zip(set)
+            .filter_map(|(name, is_set)| is_set.then_some(name))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

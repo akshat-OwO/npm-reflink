@@ -436,6 +436,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             left_out_in_tree: built.left_out_in_tree,
             link_target_bins: built.link_target_bins,
             workspace_link_bins: built.workspace_link_bins,
+            linked_folders: built.linked_folders,
         },
         effective,
         built.bins,

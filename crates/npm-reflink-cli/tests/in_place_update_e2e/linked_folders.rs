@@ -1,6 +1,6 @@
 use std::os::unix::fs::MetadataExt as _;
 
-use super::*;
+use super::{linked_folder_scripts::npmrc_with_recording_shell, *};
 
 const CLI: &str = "#!/usr/bin/env node\n";
 pub(super) const FOLDER: &str = "packages/ws";
@@ -488,6 +488,53 @@ fn a_folder_outside_the_project_stays_as_with_npm() {
 }
 
 #[test]
+fn an_omitted_folder_loses_its_redundant_name_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let manifest = json!({
+        "name": "in-place",
+        "version": "1.0.0",
+        "dependencies": { "keep": "^1.0.0" },
+        "devDependencies": { "ws": format!("file:{FOLDER}") },
+    });
+    let folder = json!({ "name": "ws", "version": "1.0.0" });
+    let files = vec![
+        ("package.json".to_owned(), manifest.to_string()),
+        (format!("{FOLDER}/package.json"), folder.to_string()),
+    ];
+    let files = locked(&h, "named", files);
+    let unnamed = format!("\"{FOLDER}\": {{\n");
+    let named: Files = files
+        .into_iter()
+        .map(|(file, text)| {
+            let with_name = text.replace(&unnamed, &format!("{unnamed}      \"name\": \"ws\",\n"));
+            assert_eq!(with_name != text, file == "package-lock.json", "{text}");
+            (file, with_name)
+        })
+        .collect();
+    let [vanilla, hooked] = ["named-vanilla", "named-hooked"].map(|side| h.dir(side));
+    for (args, path) in [
+        (["ci", "--omit=dev"], "done"),
+        (["install", "--omit=dev"], "noop"),
+    ] {
+        for dir in [&vanilla, &hooked] {
+            write_project(dir, &named);
+        }
+        let plain = h.npm(&vanilla, false, &args);
+        let fast = h.npm(&hooked, true, &args);
+        let stderr = stderr_str(&fast);
+        assert!(
+            stderr.contains(&format!("fast-path status={path}")),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{args:?}");
+        assert_projects_match(&vanilla, &hooked);
+    }
+}
+
+#[test]
 fn deprecated_folders_and_workspaces_warn_as_with_npm() {
     if !assert_npm_available() {
         return;
@@ -567,6 +614,62 @@ fn deprecated_folders_and_workspaces_warn_as_with_npm() {
             Strategy::Linked,
             linked.concat(),
             &[("ci", "done", 1), ("install", "noop", 1)],
+        );
+    }
+}
+
+#[test]
+fn folders_with_unreviewed_scripts_warn_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let folder = json!({
+        "name": "@demo/tool",
+        "version": "1.0.0",
+        "scripts": { "postinstall": "node -e 0", "prepare": "node -e 1" },
+    });
+    let links = json!({ "first": "file:tools/dir", "second": "file:tools/dir" });
+    let project = |name: &str, section: &str| {
+        let manifest = json!({ "name": "in-place", "version": "1.0.0", section: links });
+        let files = vec![
+            (".npmrc".to_owned(), npmrc_with_recording_shell(&h)),
+            ("package.json".to_owned(), manifest.to_string()),
+            ("tools/dir/package.json".to_owned(), folder.to_string()),
+            ("tools/dir/binding.gyp".to_owned(), "{}\n".to_owned()),
+        ];
+        locked(&h, name, files)
+    };
+    for (name, files, args, scripts) in [
+        (
+            "linked",
+            project("linked", "dependencies"),
+            vec!["ci"],
+            "install: node-gyp rebuild; postinstall: node -e 0; prepare: node -e 1",
+        ),
+        (
+            "omitted",
+            project("omitted", "devDependencies"),
+            vec!["ci", "--omit=dev"],
+            "postinstall: node -e 0; prepare: node -e 1; install: node-gyp rebuild",
+        ),
+    ] {
+        let [plain, fast] = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+            let dir = h.dir(&format!("{name}-{side}"));
+            write_project(&dir, &files);
+            h.npm(&dir, hook, &args)
+        });
+        let stderr = stderr_str(&fast);
+        assert!(stderr.contains("fast-path status=done"), "{name}: {stderr}");
+        assert_eq!(
+            scripts_to_review(&fast),
+            scripts_to_review(&plain),
+            "{name}"
+        );
+        assert_eq!(
+            stderr.contains(&format!("dir@1.0.0 ({scripts})")),
+            active_npm_has_script_policy(),
+            "{name}: {stderr}"
         );
     }
 }

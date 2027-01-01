@@ -238,6 +238,7 @@ pub(super) fn publish_empty_plan(
     ctx: &mut RunCtx<'_>,
     store: &Store,
     required_nm_roots: &BTreeSet<String>,
+    resolved_scripts: ResolvedPlanScripts,
 ) -> Result<FastPathResult, FastPathError> {
     let opts = ctx.opts;
     let materializer = ctx.materializer;
@@ -307,8 +308,14 @@ pub(super) fn publish_empty_plan(
     if opts.debug {
         ctx.timings.emit_debug(FastPathStatus::Done, None, elapsed);
     }
-    let mut result =
-        FastPathResult::done(&ctx.plan, 0, elapsed, Vec::new(), Vec::new(), Vec::new());
+    let mut result = FastPathResult::done(
+        &ctx.plan,
+        0,
+        elapsed,
+        Vec::new(),
+        Vec::new(),
+        resolved_scripts.unreviewed_scripts,
+    );
     result.diff = opts.post_resolve().then(ResultDiff::default);
     if !parked.is_empty() {
         result.deferred_trash = Some(DeferredTrash {

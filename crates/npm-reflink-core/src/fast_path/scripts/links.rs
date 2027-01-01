@@ -1,13 +1,16 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use crate::{
-    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_project_root},
+    eligibility::{
+        Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules, is_project_root,
+        linked_folder_name,
+    },
     fast_path::scripts::{
         LifecycleEvent, UnreviewedScript, decide_linked_workspace, decide_workspace_script,
         make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
-        workspace_events_for_install,
+        read_pkg_manifest, workspace_events_for_install,
     },
-    lockfile::{Manifest, ProjectManifests},
+    lockfile::{Manifest, ProjectManifests, location_folder_name},
     policy::{Decision, EdgeName, Policy, ScriptPackage},
 };
 
@@ -55,23 +58,30 @@ fn folder_prepare_script(cwd: &Path, folder: &str) -> Option<String> {
 
 pub(crate) fn linked_events_for_install(
     cwd: &Path,
+    plan: &Plan,
     link_target: &str,
     manifests: &ProjectManifests<'_>,
     policy: &Policy,
     npm_major: u32,
 ) -> Vec<(LifecycleEvent, String)> {
-    if let Some(manifest) = linked_project_manifest(manifests, link_target) {
-        return workspace_events_for_install(
-            policy,
-            npm_major,
-            manifest
-                .resolve_install_scripts(&cwd.join(link_target), true)
-                .into_iter()
-                .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
-                .collect(),
-        );
-    }
-    workspace_events_for_install(policy, npm_major, folder_scripts(cwd, link_target))
+    let events = |manifest: &Manifest<'_>| folder_events(plan, link_target, manifest);
+    let events = match linked_project_manifest(manifests, link_target) {
+        Some(manifest) => events(manifest),
+        None => events(&read_pkg_manifest(&cwd.join(link_target))),
+    };
+    workspace_events_for_install(policy, npm_major, events)
+}
+
+pub(crate) fn folder_events(
+    plan: &Plan,
+    folder: &str,
+    manifest: &Manifest<'_>,
+) -> Vec<(LifecycleEvent, String)> {
+    manifest
+        .folder_install_scripts(plan.built_with_gyp.contains(folder))
+        .into_iter()
+        .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+        .collect()
 }
 
 fn folder_scripts(cwd: &Path, folder: &str) -> Vec<(LifecycleEvent, String)> {
@@ -100,6 +110,15 @@ pub(crate) fn linked_folders_have_scripts(
     linked_folders(plan, manifests).any(|(_, folder)| !folder_scripts(cwd, folder).is_empty())
 }
 
+fn omitted_folders<'p>(
+    plan: &'p Plan,
+    manifests: &'p ProjectManifests<'_>,
+) -> impl Iterator<Item = &'p str> {
+    plan.omitted.iter().map(String::as_str).filter(|loc| {
+        !is_inside_node_modules(loc) && linked_project_manifest(manifests, loc).is_none()
+    })
+}
+
 pub(crate) fn unreviewed_folders(
     cwd: &Path,
     plan: &Plan,
@@ -109,15 +128,33 @@ pub(crate) fn unreviewed_folders(
     if policy.ignore_scripts() || !policy.has_script_policy() {
         return Vec::new();
     }
-    linked_folders(plan, manifests)
-        .filter(|(node, folder)| policy.is_unreviewed(&unnamed_folder(node, folder)))
-        .filter_map(|(node, folder)| {
-            let scripts = folder_scripts(cwd, folder);
+    let folders: BTreeSet<&str> = linked_folders(plan, manifests)
+        .map(|(_, folder)| folder)
+        .chain(omitted_folders(plan, manifests))
+        .collect();
+    folders
+        .into_iter()
+        .filter_map(|folder| {
+            let mut scripts = folder_scripts(cwd, folder);
+            if scripts.is_empty() {
+                return None;
+            }
+            let path = cwd.join(folder);
+            let manifest = read_pkg_manifest(&path);
+            if !plan.built_with_gyp.contains(folder) && manifest.needs_gyp_build(&path) {
+                scripts.sort_by_key(|(event, _)| *event == LifecycleEvent::Install);
+            }
+            let package = unnamed_folder(folder, manifest.version.as_deref());
+            if !policy.is_unreviewed(&package) {
+                return None;
+            }
+            let name = linked_folder_name(cwd, folder)
+                .unwrap_or_else(|| location_folder_name(folder).to_owned());
             let package = ScriptPackage {
-                name: &node.name,
-                ..unnamed_folder(node, folder)
+                name: &name,
+                ..package
             };
-            (!scripts.is_empty()).then(|| make_unreviewed_entry(&package, &scripts))
+            Some(make_unreviewed_entry(&package, &scripts))
         })
         .collect()
 }
@@ -135,12 +172,16 @@ fn link_package(node: &PlannedNode) -> ScriptPackage<'_> {
     }
 }
 
-fn unnamed_folder<'n>(node: &'n PlannedNode, folder: &'n str) -> ScriptPackage<'n> {
+fn unnamed_folder<'n>(path: &'n str, version: Option<&'n str>) -> ScriptPackage<'n> {
     ScriptPackage {
-        path: folder,
+        path,
         name: "",
+        version,
+        resolved: None,
         is_workspace: false,
-        ..link_package(node)
+        in_bundle: false,
+        has_install_script: true,
+        edge_name: EdgeName::NotRegistry,
     }
 }
 
@@ -157,7 +198,7 @@ pub(crate) fn decide_link_script(
     } else if linked_project_manifest(manifests, link_target).is_none()
         && !npm_runs_ignored_prepare(policy, npm_major)
     {
-        policy.decide(&unnamed_folder(node, link_target))
+        policy.decide(&unnamed_folder(link_target, node.version.as_deref()))
     } else {
         decide_workspace_script(policy, npm_major, pkg)
     }
@@ -176,7 +217,7 @@ pub(crate) fn link_to_the_root_runs_scripts(
                 return false;
             };
             is_project_root(link_target)
-                && !linked_events_for_install(cwd, link_target, manifests, policy, npm_major)
+                && !linked_events_for_install(cwd, plan, link_target, manifests, policy, npm_major)
                     .is_empty()
                 && !matches!(
                     decide_link_script(policy, npm_major, node, link_target, manifests),

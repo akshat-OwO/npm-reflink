@@ -47,6 +47,7 @@ pub(in crate::fast_path) fn a_new_tree_runs_scripts(
                 if !plan.is_linked()
                     && !linked_events_for_install(
                         cwd,
+                        plan,
                         link_target,
                         manifests,
                         policy,

@@ -110,6 +110,8 @@ When a script fails, npm leaves the packages that were in the folder before and 
 
 The folder's `preinstall`, `install`, `postinstall` and `prepare` scripts run as with npm. npm 12 runs them only with `dangerously-allow-all-scripts` or an `allowScripts` entry for the folder; npm does the install when there is such an entry.
 
+A lockfile entry can repeat the folder's own name in `name`. npm drops it when it next saves the entry, also for a folder that `--omit` leaves out.
+
 A folder outside the project, such as `file:..`, only gets a link. npm doesn't install its dependencies, and neither does npm-reflink. When npm would write to the folder, npm does the install.
 
 `npm-reflink plan` names the condition when a link sends the install to npm:
@@ -132,16 +134,26 @@ A lockfile can list workspaces and linked folders that aren't on disk, for examp
 - **Something depends on the folder.** npm creates the link, which then points at nothing, and installs the folder's packages. Packages that can't be shared with the root go in the folder's own `node_modules`, which creates the folder. When a script fails, npm removes the folders it created. npm skips the folder's commands.
 - **Nothing depends on it.** A missing workspace isn't a workspace to npm. npm leaves out its link and the packages only it needs, and treats its entry like one of a folder nothing links to.
 
-npm can't trust the Hidden Lockfile while a link points at nothing. It makes the link again on every install and reports `changed 1 package` for each. The Fast-Path does too, so these installs aren't up-to-date installs.
+npm can't trust the Hidden Lockfile while a link points at nothing. It makes the link again on every install and reports `changed 1 package` for each. npm also counts a link as changed while the lockfile lists commands for it that the folder lacks. The Fast-Path does the same.
 
 npm does the install in these cases:
 
 - The lockfile entry has an install script and scripts can run.
 - A symlink or a file is in the folder's path.
-- The folder exists without a `package.json`, lies outside the project or holds a command from its lockfile entry.
+- The folder exists without a `package.json`, and it is outside the project or contains a `binding.gyp` or a command from its lockfile entry.
 - npm would save another entry for the folder.
 - `install-strategy=linked`.
 - An existing `node_modules` lacks the link, or has packages of a folder that is no longer needed.
+
+### Folders npm builds with node-gyp
+
+npm adds `install: node-gyp rebuild` to a linked folder or workspace that has a `binding.gyp`, no `preinstall` or `install` script and no `"gypfile": false`. It does so while it collects the scripts to run, also with `--ignore-scripts` or when it then refuses to run them, and saves `hasInstallScript` in both lockfiles.
+
+- When the folder comes from the lockfile, npm does this only if its `package.json` has a `scripts` object, even an empty one. Without a lockfile a hoisted install needs no `scripts`.
+- npm skips folders that `--omit` leaves out.
+- With `install-strategy=linked` npm also marks the project itself, and only the workspaces it links:
+  - those the root project lists under their own name in a dependency section that `--omit` doesn't name
+  - those a workspace or an installed package needs as a dependency that isn't optional or omitted
 
 ### Folders nothing links to any more
 
@@ -215,7 +227,8 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 
 - npm moves duplicate dependencies to `optionalDependencies`, wraps a funding string in `{"url": …}`, uses the `type` of a license object and drops empty fields.
 - Before 11.11.0 npm omits `libc` even inside bundles.
-- Building a package with `binding.gyp` and no install script sets `hasInstallScript`.
+- Building a package with `binding.gyp` and no install script sets `hasInstallScript`. [Linked folders](#folders-npm-builds-with-node-gyp) have their own rule.
+- `npm install` saves the root's `dev`, `optional`, `devOptional`, `peer` and `extraneous` flags in both lockfiles. With `--no-save` the Hidden Lockfile keeps the flags npm loaded, even when it calculated new ones.
 - The root name comes from `package.json` or, if absent, the directory name. The version at the top comes from `package.json` too, and stays as it is when `package.json` has none. `npm ci` and `--no-save` copy the old name and version to the Hidden Lockfile.
 - Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Only npm's collation knows where a key that isn't plain ASCII belongs, such as the folder name `packages/é`. Both lockfiles keep such a key where the source lockfile has it. If the file has such a key and other keys anywhere in it are out of order, another tool may have sorted it, so `npm install` leaves the file to npm.
 - Git URLs of known hosts are rewritten. npm 10 and 11 save `git+ssh://` unless the URL has a login. npm 12 keeps `git+https://`. An install that reads a Hidden Lockfile treats the forms as equal.
