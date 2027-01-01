@@ -617,3 +617,52 @@ fn deprecated_folders_and_workspaces_warn_as_with_npm() {
         );
     }
 }
+
+#[test]
+fn folders_with_unreviewed_scripts_warn_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let folder = json!({
+        "name": "@demo/tool",
+        "version": "1.0.0",
+        "scripts": { "postinstall": "node -e 0" },
+    });
+    let links = json!({ "first": "file:tools/dir", "second": "file:tools/dir" });
+    let project = |name: &str, section: &str| {
+        let manifest = json!({ "name": "in-place", "version": "1.0.0", section: links });
+        let files = vec![
+            ("package.json".to_owned(), manifest.to_string()),
+            ("tools/dir/package.json".to_owned(), folder.to_string()),
+        ];
+        locked(&h, name, files)
+    };
+    for (name, files, args) in [
+        ("linked", project("linked", "dependencies"), vec!["ci"]),
+        (
+            "omitted",
+            project("omitted", "devDependencies"),
+            vec!["ci", "--omit=dev"],
+        ),
+    ] {
+        let [plain, fast] = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
+            let dir = h.dir(&format!("{name}-{side}"));
+            write_project(&dir, &files);
+            h.npm(&dir, hook, &args)
+        });
+        let stderr = stderr_str(&fast);
+        assert!(stderr.contains("fast-path status=done"), "{name}: {stderr}");
+        assert_eq!(
+            scripts_to_review(&fast),
+            scripts_to_review(&plain),
+            "{name}"
+        );
+        let warns = npm_major_version().is_some_and(|major| major > 10);
+        assert_eq!(
+            stderr.contains("dir@1.0.0 (postinstall"),
+            warns,
+            "{name}: {stderr}"
+        );
+    }
+}

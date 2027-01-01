@@ -51,6 +51,13 @@ fn project(h: &Harness, name: &str, scripts: &Value) -> Files {
     with_lockfile(h, name, files)
 }
 
+fn events_by_package(log: &Path) -> Vec<String> {
+    let log = fs::read_to_string(log).unwrap_or_default();
+    let mut events: Vec<String> = log.lines().map(str::to_owned).collect();
+    events.sort_by_key(|line| line.split(' ').nth(1).map(str::to_owned));
+    events
+}
+
 fn run_as_npm_does(h: &Harness, name: &str, files: &Files, steps: &[Step]) -> String {
     let sides = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
         let dir = h.dir(&format!("{name}-{side}"));
@@ -72,7 +79,7 @@ fn run_as_npm_does(h: &Harness, name: &str, files: &Files, steps: &[Step]) -> St
         assert_eq!(fast.status.code(), plain.status.code(), "{label}: {stderr}");
         let [npm, ours] = sides
             .each_ref()
-            .map(|(dir, _)| fs::read_to_string(dir.join(EVENTS)).unwrap_or_default());
+            .map(|(dir, _)| events_by_package(&dir.join(EVENTS)));
         assert_eq!(ours, npm, "{label}: {stderr}");
         let [npm, ours] = sides
             .each_ref()

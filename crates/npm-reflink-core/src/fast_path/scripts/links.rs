@@ -1,7 +1,10 @@
-use std::{borrow::Cow, fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use crate::{
-    eligibility::{Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules, is_project_root},
+    eligibility::{
+        Plan, PlannedNode, PlannedNodeKind, is_inside_node_modules, is_project_root,
+        linked_folder_name,
+    },
     fast_path::scripts::{
         LifecycleEvent, UnreviewedScript, decide_linked_workspace, decide_workspace_script,
         make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
@@ -107,32 +110,13 @@ pub(crate) fn linked_folders_have_scripts(
     linked_folders(plan, manifests).any(|(_, folder)| !folder_scripts(cwd, folder).is_empty())
 }
 
-struct Folder<'p> {
-    path: &'p str,
-    name: Cow<'p, str>,
-    version: Option<Cow<'p, str>>,
-}
-
 fn omitted_folders<'p>(
-    cwd: &'p Path,
     plan: &'p Plan,
     manifests: &'p ProjectManifests<'_>,
-) -> impl Iterator<Item = Folder<'p>> {
-    plan.omitted
-        .iter()
-        .filter(|loc| {
-            !is_inside_node_modules(loc) && linked_project_manifest(manifests, loc).is_none()
-        })
-        .map(|path| {
-            let manifest = read_pkg_manifest(&cwd.join(path));
-            Folder {
-                path,
-                name: manifest
-                    .name
-                    .unwrap_or_else(|| Cow::Borrowed(location_folder_name(path))),
-                version: manifest.version,
-            }
-        })
+) -> impl Iterator<Item = &'p str> {
+    plan.omitted.iter().map(String::as_str).filter(|loc| {
+        !is_inside_node_modules(loc) && linked_project_manifest(manifests, loc).is_none()
+    })
 }
 
 pub(crate) fn unreviewed_folders(
@@ -144,23 +128,29 @@ pub(crate) fn unreviewed_folders(
     if policy.ignore_scripts() || !policy.has_script_policy() {
         return Vec::new();
     }
-    linked_folders(plan, manifests)
-        .map(|(node, path)| Folder {
-            path,
-            name: Cow::Borrowed(&node.name),
-            version: node.version.as_deref().map(Cow::Borrowed),
-        })
-        .chain(omitted_folders(cwd, plan, manifests))
-        .filter(|folder| {
-            policy.is_unreviewed(&unnamed_folder(folder.path, folder.version.as_deref()))
-        })
+    let folders: BTreeSet<&str> = linked_folders(plan, manifests)
+        .map(|(_, folder)| folder)
+        .chain(omitted_folders(plan, manifests))
+        .collect();
+    folders
+        .into_iter()
         .filter_map(|folder| {
-            let scripts = folder_scripts(cwd, folder.path);
+            let scripts = folder_scripts(cwd, folder);
+            if scripts.is_empty() {
+                return None;
+            }
+            let manifest = read_pkg_manifest(&cwd.join(folder));
+            let package = unnamed_folder(folder, manifest.version.as_deref());
+            if !policy.is_unreviewed(&package) {
+                return None;
+            }
+            let name = linked_folder_name(cwd, folder)
+                .unwrap_or_else(|| location_folder_name(folder).to_owned());
             let package = ScriptPackage {
-                name: &folder.name,
-                ..unnamed_folder(folder.path, folder.version.as_deref())
+                name: &name,
+                ..package
             };
-            (!scripts.is_empty()).then(|| make_unreviewed_entry(&package, &scripts))
+            Some(make_unreviewed_entry(&package, &scripts))
         })
         .collect()
 }
