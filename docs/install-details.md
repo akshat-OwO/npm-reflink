@@ -43,7 +43,7 @@ npm checks dependencies reachable from the root, including workspaces and linked
 | --- | --- |
 | Missing optional dependency | From 11.6.2. On older npm, also check whether the parent bundles a missing or incompatible dependency or a peer in its own `node_modules`. Read `build-ideal-tree.js` first and use the version only if unavailable. |
 | Peer | A required peer is missing, incompatible, nested inside its dependent or has a range npm-reflink can't check, such as `^019.0.0-rc.1`. Missing optional peers stay absent. |
-| Override | npm-reflink can't check a root override, such as a dist-tag or rules that give one package different versions, or the lockfile doesn't satisfy it. |
+| Override | npm-reflink can't check a root override, such as a dist-tag or rules that give one package different versions, or a package npm checks doesn't satisfy it. |
 | Tag, Git or URL | Only a bundled copy satisfies the request and it lacks `resolved`. npm must check the source again. |
 
 Arborist may install peers, change other packages, warn or fail with `ERESOLVE` before touching the tree. Both commands can return to the Fast-Path after resolution. `npm ci` still clears the tree and preserves the project lockfile.
@@ -64,7 +64,13 @@ npm-reflink compares each overridden dependency with its locked package. It need
 
 When a rule conflicts with a direct dependency, npm reports `EOVERRIDE`. For other rules npm-reflink can't check, Arborist decides whether the lockfile is right.
 
-On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
+npm accepts some lockfiles that don't match their overrides, and the Fast-Path installs them as locked:
+
+- npm checks workspaces and linked folders, but not the packages only they need. One of those can keep a version its override doesn't allow.
+- Since npm 11.2, a rule such as `"part@<1.0.3": "1.0.3"` leaves a locked `1.2.0` alone, because that version is outside the rule's range.
+- Before npm 11.2, npm doesn't compare the rules that reach one package. Later versions resolve again when they conflict, and so does npm-reflink.
+
+On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer, and npm compares the range in a rule such as `"part@^2"` with the value an earlier rule gave the dependency. npm-reflink follows the same order through workspaces and linked folders, including a linked folder inside another.
 
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 
@@ -104,6 +110,8 @@ When a script fails, npm leaves the packages that were in the folder before and 
 
 The folder's `preinstall`, `install`, `postinstall` and `prepare` scripts run as with npm. npm 12 runs them only with `dangerously-allow-all-scripts` or an `allowScripts` entry for the folder; npm does the install when there is such an entry.
 
+A lockfile entry can repeat the folder's own name in `name`. npm drops it when it next saves the entry, also for a folder that `--omit` leaves out.
+
 A folder outside the project, such as `file:..`, only gets a link. npm doesn't install its dependencies, and neither does npm-reflink. When npm would write to the folder, npm does the install.
 
 `npm-reflink plan` names the condition when a link sends the install to npm:
@@ -118,6 +126,16 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 - A dependency asks for another folder or for a version the folder doesn't have.
 - npm skips the folder's package on this platform or Node version, or the lockfile marks the folder extraneous.
 - `install-strategy=linked`, or an `allow-directory` value that refuses the link.
+
+### Folders npm builds with node-gyp
+
+npm adds `install: node-gyp rebuild` to a linked folder or workspace that has a `binding.gyp`, no `preinstall` or `install` script and no `"gypfile": false`. It does so while it collects the scripts to run, also with `--ignore-scripts` or when it then refuses to run them, and saves `hasInstallScript` in both lockfiles.
+
+- When the folder comes from the lockfile, npm does this only if its `package.json` has a `scripts` object, even an empty one. Without a lockfile a hoisted install needs no `scripts`.
+- npm skips folders that `--omit` leaves out.
+- With `install-strategy=linked` npm also marks the project itself, and only the workspaces it links:
+  - those the root project lists under their own name in a dependency section that `--omit` doesn't name
+  - those a workspace or an installed package needs as a dependency that isn't optional or omitted
 
 ### Folders nothing links to any more
 
@@ -191,7 +209,8 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 
 - npm moves duplicate dependencies to `optionalDependencies`, wraps a funding string in `{"url": …}`, uses the `type` of a license object and drops empty fields.
 - Before 11.11.0 npm omits `libc` even inside bundles.
-- Building a package with `binding.gyp` and no install script sets `hasInstallScript`.
+- Building a package with `binding.gyp` and no install script sets `hasInstallScript`. [Linked folders](#folders-npm-builds-with-node-gyp) have their own rule.
+- `npm install` saves the root's `dev`, `optional`, `devOptional`, `peer` and `extraneous` flags in both lockfiles. With `--no-save` the Hidden Lockfile keeps the flags npm loaded, even when it calculated new ones.
 - The root name comes from `package.json` or, if absent, the directory name. The version at the top comes from `package.json` too, and stays as it is when `package.json` has none. `npm ci` and `--no-save` copy the old name and version to the Hidden Lockfile.
 - Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Only npm's collation knows where a key that isn't plain ASCII belongs, such as the folder name `packages/é`. Both lockfiles keep such a key where the source lockfile has it. If the file has such a key and other keys anywhere in it are out of order, another tool may have sorted it, so `npm install` leaves the file to npm.
 - Git URLs of known hosts are rewritten. npm 10 and 11 save `git+ssh://` unless the URL has a login. npm 12 keeps `git+https://`. An install that reads a Hidden Lockfile treats the forms as equal.
@@ -266,7 +285,9 @@ The [native runner](adr/0019-run-lifecycle-scripts-without-npm.md) follows npm's
 1. Run dependency `preinstall` scripts.
 2. Refresh `.bin` links. The new tree already has links, but scripts may create commands or replace files that need execute bits. Leave older links alone.
 3. Run `install` and then `postinstall`.
-4. Repeat for workspaces and linked folders, adding `prepare` before linking.
+4. Repeat for workspaces and linked folders, adding `prepare` before linking. If any of them has a `preinstall` or `prepare` script, none of their commands are linked earlier, because a script in one folder can create a command of another.
+
+The `npm_package_*` variables come from the manifest npm has loaded, not from the installed `package.json`. For a dependency that is its lockfile entry, which has no `config`. Packages resolved without a lockfile use the packument, which does. Workspaces and linked folders use their `package.json` with `bin` and `directories.bin` normalized. Each manifest is read once, before the first script, so a script that changes a `package.json` or adds a command file doesn't affect the scripts after it. Only the root project's own scripts read their `package.json` again for each event. The variables are part of the Build Cache key.
 
 Concurrency is one less than the CPU count, or one with `--foreground-scripts`. Restored builds use no slot. Optional failures remove the package and cancel its remaining scripts. Required failures stop new work, wait for running scripts and roll back. npm reports the first error. The hook lists any others below it.
 

@@ -163,6 +163,7 @@ pub(crate) fn evaluate_resolving_here(
     let Resolved {
         lockfile: resolved,
         extraneous,
+        configs,
         open_edges,
         overridden_peers,
         locations_in_npms_order,
@@ -269,6 +270,7 @@ pub(crate) fn evaluate_resolving_here(
     }
     plan.resolved_here = Some(Box::new(ResolvedHere {
         extraneous,
+        configs,
         overridden_peers,
         locations_in_npms_order,
     }));
@@ -430,7 +432,14 @@ fn root_entry(
         dir: cwd,
         step: &|| config.top_bin_dir_step(),
     };
-    match top_entry_from_disk(manifest, &manifests.root, None, &bin_dir, &Map::new()) {
+    match top_entry_from_disk(
+        manifest,
+        &manifests.root,
+        None,
+        &bin_dir,
+        false,
+        &Map::new(),
+    ) {
         TopEntry::Rewritten(entry) => Ok((entry, names)),
         TopEntry::Same | TopEntry::Unmodeled => Err(unusual()),
     }

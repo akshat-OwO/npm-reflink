@@ -355,6 +355,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
           ...unlinkedBins(node, ''),
           ...sub.direct.flatMap(([name, dep]) => unlinkedBins(dep, name)),
         ].sort(utf8Compare),
+        manifest: scriptManifest(node.package),
         subtree: sub.digest,
         config,
       },
@@ -367,6 +368,10 @@ function planExtractHookBuild(arb, nodes, ctx) {
     });
   }
   return candidates.length > 0 ? candidates : null;
+}
+
+function scriptManifest({ name, version, config, engines, bin }) {
+  return { name, version, config, engines, bin };
 }
 
 function commandsMadeExecutable({ fs, path, binMap, relinks }) {

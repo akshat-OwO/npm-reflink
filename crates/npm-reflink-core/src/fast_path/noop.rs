@@ -84,6 +84,7 @@ pub(crate) fn build_noop_or_fallback(
                     }
                     let events = linked_events_for_install(
                         &opts.cwd,
+                        plan,
                         link_target,
                         manifests,
                         policy,
@@ -109,6 +110,7 @@ pub(crate) fn build_noop_or_fallback(
                                 location: node.path.clone(),
                                 node: Some(node),
                                 cwd_rel: link_target.clone(),
+                                manifest: None,
                                 is_workspace: true,
                                 events,
                             });

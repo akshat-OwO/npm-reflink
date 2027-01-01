@@ -112,7 +112,7 @@ fn legacy_peer_deps_validates_flags_pruning_overrides_and_optional_set() {
             "node_modules/peer-host": reg_entry_extra("peer-host", "1.0.0", j(r#"{"peerDependencies":{"peer-lib":"^1.0.0"}}"#)),
             "node_modules/peer-lib": reg_entry_extra("peer-lib", "1.0.0", j(r#"{"peer":true}"#)),
         })),
-        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, ref detail, .. }) if key == "legacy-peer-deps" && detail.contains("prunes")
+        Eligibility::Ineligible(IneligibleReason::ExtraneousPackage { ref path, .. }) if path == "node_modules/peer-lib"
     ));
     assert!(matches!(
         eval_lock("ci", &[], &rc_cfg, &j(r#"{"name":"c4","version":"1.0.0","dependencies":{"prod-a":"1.0.0"},"devDependencies":{"dev-b":"1.0.0"}}"#), json!({
@@ -120,7 +120,7 @@ fn legacy_peer_deps_validates_flags_pruning_overrides_and_optional_set() {
             "node_modules/dev-b": reg_entry_extra("dev-b", "1.0.0", j(r#"{"dev":true,"dependencies":{"shared":"^1.0.0"}}"#)),
             "node_modules/shared": reg_entry("shared", "1.0.0"),
         })),
-        Eligibility::Ineligible(IneligibleReason::UnsupportedConfigOption { ref key, ref detail, .. }) if key == "legacy-peer-deps" && detail.contains("dependency flags")
+        Eligibility::Ineligible(IneligibleReason::DependencyFlags { ref path, .. }) if path == "node_modules/shared"
     ));
 
     assert!(eval_lock("ci", &[], &rc_cfg, &j(r#"{"name":"c5","version":"1.0.0","devDependencies":{"dev-b":"1.0.0"},"optionalDependencies":{"opt-c":"1.0.0"}}"#), json!({
@@ -356,8 +356,7 @@ fn workspace_override_forwarding_tracks_arborist_runtime_and_clears_gutenberg_ov
     ));
 
     let gutenberg_dir = fixtures_dir().join("gutenberg");
-    assert!(eval_all(&gutenberg_dir, &["ci"], Some(&npm_runtime_with_version("10.9.11").1)).iter().any(|r| matches!(r, IneligibleReason::OverrideNotSatisfied { from, .. } if from == "node_modules/eslint-plugin-import")));
-    for ver in ["11.21.3", "12.2.3"] {
+    for ver in ["10.9.11", "11.21.3", "12.2.3"] {
         assert!(
             !eval_all(
                 &gutenberg_dir,

@@ -60,7 +60,7 @@ pub(super) fn check_overridden_edges<'a>(
     edges: &EdgeContexts<'a>,
     unverified: &BTreeSet<(&str, &str)>,
     legacy_peer_deps: bool,
-    matches_raw_spec: bool,
+    runtime: OverrideRuntime,
     resolved_by_npm: bool,
 ) -> Result<VerifiedOverrides, IneligibleReason> {
     let mut verified = VerifiedOverrides::default();
@@ -95,7 +95,9 @@ pub(super) fn check_overridden_edges<'a>(
                 ))
             })?;
             if !dep_valid(target, entry, &dep_spec)? {
-                return Err(not_satisfied(from, name, target, entry, raw_spec));
+                verified
+                    .rejected
+                    .push(not_satisfied(from, name, target, entry, raw_spec));
             }
             continue;
         }
@@ -107,7 +109,9 @@ pub(super) fn check_overridden_edges<'a>(
             &applied,
             (from, name, raw_spec),
             (target, entry),
-        )? {
+        )?
+        .or_else(|| changed_alias(tree, edge_contexts, name, raw_spec))
+        {
             verified.sources.push(SourceEdge {
                 from: from.to_owned(),
                 name: name.to_owned(),
@@ -139,7 +143,12 @@ pub(super) fn check_overridden_edges<'a>(
                         .insert((from.to_owned(), name.to_owned()));
                 }
                 (true, Some(_)) if resolved_by_npm => {}
-                (_, Some(spec)) => return Err(not_satisfied(from, name, target, entry, spec)),
+                (_, Some(spec)) => verified
+                    .rejected
+                    .push(not_satisfied(from, name, target, entry, spec)),
+                (false, None) if may_lose_its_rule(tree, &applied) => verified
+                    .rejected
+                    .push(not_satisfied(from, name, target, entry, raw_spec)),
                 (false, None) => {
                     if !is_peer_edge(packages, workspace_paths, from, name) {
                         let version = entry.version.as_deref().unwrap_or("no version");
@@ -157,21 +166,20 @@ pub(super) fn check_overridden_edges<'a>(
             }
             continue;
         }
-        for &id in &applied {
-            if let Some((spec, dep_spec)) = tree.applied_spec(Some(id), name)
-                && !dep_valid(target, entry, dep_spec)?
-            {
-                return Err(not_satisfied(from, name, target, entry, spec));
-            }
+        if let Some(spec) =
+            first_unsatisfied(tree, runtime, &applied, (name, raw_spec), (target, entry))?
+        {
+            verified
+                .rejected
+                .push(not_satisfied(from, name, target, entry, spec));
+            continue;
         }
         let unoverridden_context = edge_contexts
             .iter()
             .any(|&ctx| tree.applied_spec(ctx, name).is_none());
-        let npm10_may_drop = !matches_raw_spec
+        let npm10_may_drop = !runtime.matches_raw_spec
             && !unoverridden_context
-            && applied
-                .iter()
-                .any(|&id| !is_idempotent_under_npm10(tree, id))
+            && may_lose_its_rule(tree, &applied)
             && !npm10_toggle_ends_applied(
                 tree,
                 packages,
@@ -195,7 +203,10 @@ pub(super) fn check_overridden_edges<'a>(
                 ))
             })?;
             if !dep_valid(target, entry, &dep_spec)? {
-                return Err(not_satisfied(from, name, target, entry, raw_spec));
+                verified
+                    .rejected
+                    .push(not_satisfied(from, name, target, entry, raw_spec));
+                continue;
             }
         }
         verified
@@ -203,6 +214,61 @@ pub(super) fn check_overridden_edges<'a>(
             .insert((from.to_owned(), name.to_owned()));
     }
     Ok(verified)
+}
+
+fn may_lose_its_rule(tree: &OverrideTree, applied: &[SetId]) -> bool {
+    applied
+        .iter()
+        .any(|&id| !is_idempotent_under_npm10(tree, id))
+}
+
+fn first_unsatisfied<'t>(
+    tree: &'t OverrideTree,
+    runtime: OverrideRuntime,
+    applied: &[SetId],
+    (name, raw_spec): (&str, &str),
+    (target, entry): (&str, &LockfilePackage<'_>),
+) -> Result<Option<&'t str>, IneligibleReason> {
+    for &id in applied {
+        let Some((spec, dep_spec)) = tree.applied_spec(Some(id), name) else {
+            continue;
+        };
+        if dep_valid(target, entry, dep_spec)? {
+            continue;
+        }
+        let satisfies_the_original = || match parse_dep_spec(raw_spec) {
+            Some(original) => dep_valid(target, entry, &original),
+            None => Ok(false),
+        };
+        if !runtime.accepts_versions_outside_the_key()
+            || !is_outside_every_key(tree, name, (target, entry))?
+            || !satisfies_the_original()?
+        {
+            return Ok(Some(spec));
+        }
+    }
+    Ok(None)
+}
+
+fn is_outside_every_key(
+    tree: &OverrideTree,
+    name: &str,
+    (target, entry): (&str, &LockfilePackage<'_>),
+) -> Result<bool, IneligibleReason> {
+    for set in tree.sets.iter().filter(|set| set.name == name) {
+        let satisfies_value = match &set.spec {
+            Some((_, value)) => dep_valid(target, entry, value)?,
+            None => false,
+        };
+        let is_outside = match &set.key_range {
+            Some(key) => !dep_valid(target, entry, &DepSpec::Range(key.clone()))?,
+            None => false,
+        };
+        if !satisfies_value && !is_outside {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn check_sources(
@@ -239,6 +305,24 @@ fn check_sources(
         source = Some(value.to_owned());
     }
     Ok(source)
+}
+
+fn changed_alias(
+    tree: &OverrideTree,
+    contexts: &BTreeSet<Context>,
+    name: &str,
+    raw_spec: &str,
+) -> Option<String> {
+    let target = |spec| alias_target(spec).unwrap_or(name);
+    let mut specs = contexts.iter().map(|&context| {
+        tree.applied_spec(context, name)
+            .map_or(raw_spec, |(spec, _)| spec)
+    });
+    let spec = specs.next()?;
+    if specs.any(|other| target(other) != target(spec)) {
+        return Some(UNSURE_ALIAS.to_owned());
+    }
+    (target(spec) != target(raw_spec)).then(|| spec.to_owned())
 }
 
 fn npm_may_leave_out(

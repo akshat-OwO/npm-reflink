@@ -3,13 +3,18 @@ use std::borrow::Cow;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use crate::{eligibility::RecomputedFields, lockfile::Lockfile};
+use crate::{
+    eligibility::RecomputedFields,
+    lockfile::{Lockfile, RootFlags},
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct RootHeader {
     pub(crate) name: HeaderField,
     pub(crate) version: HeaderField,
+    #[serde(flatten)]
+    pub(crate) flags: RootFlags,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,6 +31,7 @@ impl RootHeader {
         Self {
             name: HeaderField::new(lockfile.name.as_ref(), format.has_null_name),
             version: HeaderField::new(lockfile.version.as_ref(), format.has_null_version),
+            flags: format.root_flags,
         }
     }
 
@@ -38,6 +44,7 @@ impl RootHeader {
         Self {
             name: field("name"),
             version: field("version"),
+            flags: RootFlags::of_json(lockfile),
         }
     }
 
@@ -49,6 +56,7 @@ impl RootHeader {
         Self {
             name: saved(&recomputed.root_name, self.name),
             version: saved(&recomputed.root_version, self.version),
+            flags: self.flags,
         }
     }
 
@@ -60,6 +68,9 @@ impl RootHeader {
                 HeaderField::Text(text) => Value::String(text),
             };
             lockfile.insert(key.to_owned(), value);
+        }
+        for name in self.flags.names() {
+            lockfile.insert(name.to_owned(), Value::Bool(true));
         }
     }
 }

@@ -57,8 +57,8 @@ pub(crate) use git::{git_entry_matches, github_repository, names_git_repository}
 pub(crate) use install_options::should_omit;
 use install_options::*;
 pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};
-pub(crate) use links::resolve_relpath_from;
 use links::*;
+pub(crate) use links::{linked_folder_name, resolve_relpath_from};
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
     LockfileGraph, MissingDependency, RawEdge, build_lockfile_graph, edge_specs, is_top_node,
@@ -98,7 +98,8 @@ pub(crate) use recompute::RecomputedFields;
 use recompute::*;
 use registry::*;
 pub(crate) use registry::{
-    RegistryAccess, dist_tarball_fetch_url, folder_spec_path, is_plain_http_url,
+    RegistryAccess, UNSURE_ALIAS, alias_target, dist_tarball_fetch_url, folder_spec_path,
+    is_plain_http_url,
 };
 use serde::{Deserialize, Serialize};
 use unpruned_flags::UnprunedFlags;

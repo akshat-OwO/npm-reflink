@@ -80,6 +80,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -110,11 +111,13 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     };
     let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
         location: location.to_owned(),
         node: None,
         cwd_rel: cwd_rel.to_owned(),
+        manifest: None,
         is_workspace: true,
         events: events.iter().map(|ev| (*ev, "true".to_owned())).collect(),
     };
@@ -616,6 +619,7 @@ fn publish_noop_switches_funding_only_when_listed_skips_stay_in_hidden_lockfile(
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -652,6 +656,7 @@ fn publish_noop_switches_funding_only_when_listed_skips_stay_in_hidden_lockfile(
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     };
     plan.listed_skips.insert("node_modules/skipped".to_owned());
 

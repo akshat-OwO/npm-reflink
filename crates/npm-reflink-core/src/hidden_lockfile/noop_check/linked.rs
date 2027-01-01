@@ -29,7 +29,13 @@ pub(super) fn is_linked_tree_up_to_date(
 
     let root_nm = cwd.join("node_modules");
     let Ok(nm_meta) = fs::symlink_metadata(&root_nm) else {
-        return false;
+        let installs_only_links = plan
+            .nodes
+            .iter()
+            .all(|node| matches!(node.kind, PlannedNodeKind::Link { .. }));
+        return !plan.installs_at_root()
+            && installs_only_links
+            && installed_entries_match(cwd, plan, linked, manifests, SystemTime::now());
     };
     if !nm_meta.file_type().is_dir() {
         return false;
@@ -161,6 +167,20 @@ pub(super) fn is_linked_tree_up_to_date(
         return false;
     }
 
+    if !installed_entries_match(cwd, plan, linked, manifests, lock_deadline) {
+        return false;
+    }
+    *entries = HiddenEntries::new(&hidden, plan, reads_other_urls);
+    true
+}
+
+fn installed_entries_match(
+    cwd: &Path,
+    plan: &Plan,
+    linked: &crate::linked::LinkedPlanMeta,
+    manifests: &ProjectManifests<'_>,
+    lock_deadline: SystemTime,
+) -> bool {
     let mut expected_by_nm_dir: BTreeMap<String, BTreeMap<String, ExpectedEntry>> = BTreeMap::new();
     expected_by_nm_dir.insert("node_modules".to_owned(), BTreeMap::new());
     for ws_rel in manifests.workspaces.keys() {
@@ -242,12 +262,7 @@ pub(super) fn is_linked_tree_up_to_date(
         }
     }
 
-    if !raw_bin_diff_paths_exist(cwd, &plan.raw_bin_diff_checks, true) {
-        return false;
-    }
-
-    *entries = HiddenEntries::new(&hidden, plan, reads_other_urls);
-    true
+    raw_bin_diff_paths_exist(cwd, &plan.raw_bin_diff_checks, true)
 }
 
 fn verify_linked_store_containers(

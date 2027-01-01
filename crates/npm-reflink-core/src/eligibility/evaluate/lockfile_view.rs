@@ -3,13 +3,12 @@ use crate::{
     extraneous::{
         Unflagged, UnlinkedFolders, is_at_or_below, is_unlinked_folder, without_packages,
     },
-    ideal_tree::{DepFlags, LazyFlagGraph, UncheckedSpecs},
+    ideal_tree::{CheckedEdges, DepFlags, LazyFlagGraph, UncheckedSpecs},
 };
 
 pub(super) struct PrunedView<'a> {
     pub(super) lockfile: Option<Lockfile<'a>>,
     pub(super) pruned_set: BTreeSet<&'a str>,
-    pub(super) left_out: BTreeSet<&'a str>,
     pub(super) orphaned_extraneous: Vec<String>,
     pub(super) unread_copies: BTreeSet<String>,
 }
@@ -73,10 +72,7 @@ pub(super) fn prune_lockfile<'a>(
                 workspace_paths,
                 effective.legacy_peer_deps,
                 &config.peer_optional_rules(),
-                if recalculation.prunes_unflagged()
-                    && !effective.legacy_peer_deps
-                    && !resolved_by_npm
-                {
+                if recalculation.prunes_unflagged() && !resolved_by_npm {
                     Unflagged::PrunedByFlags
                 } else {
                     Unflagged::LeftToNpm
@@ -115,7 +111,6 @@ pub(super) fn prune_lockfile<'a>(
     Ok(PrunedView {
         lockfile,
         pruned_set,
-        left_out,
         orphaned_extraneous,
         unread_copies,
     })
@@ -142,14 +137,14 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     flag_graph: &LazyFlagGraph<'g, 'p>,
     unpruned: &UnprunedFlags<'_>,
     recalculation: &FlagRecalculation<'_>,
-    left_out: &BTreeSet<&str>,
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
     known: KnownPackages<'_>,
 ) -> Result<FlaggedView<'p>, IneligibleReason> {
-    let verified = overrides.is_some();
+    let mut verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
         overridden,
+        rejected,
         resolved_again,
         ..
     } = overrides.unwrap_or_default();
@@ -160,6 +155,24 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
         let mut trusts_peer_optional =
             || cmd == InstallCommand::Ci && config.ci_skips_invalid_peer_optional() == Some(true);
         let adds_missing_optional = || config.adds_missing_optional() != Some(false);
+        let checked = (!rejected.is_empty() || !resolved_again.is_empty()).then(|| {
+            CheckedEdges::new(packages, graph, workspace_paths, effective.legacy_peer_deps)
+        });
+        let mut npm_checks = |from: &str, name: &str| {
+            checked
+                .as_ref()
+                .is_some_and(|edges| edges.contain(from, name, &mut trusts_peer_optional))
+        };
+        let rejected = rejected
+            .into_iter()
+            .find(|edge| npm_checks(&edge.from, &edge.name));
+        let resolved_again = resolved_again
+            .into_iter()
+            .find(|edge| npm_checks(&edge.from, &edge.name));
+        if let Some(edge) = rejected {
+            verified = false;
+            sink.report(edge.reason)?;
+        }
         let problem = if known.left_open.is_anything() {
             None
         } else {
@@ -190,10 +203,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
             } else {
                 IneligibleReason::ManifestOutOfSync { path, detail }
             })?;
-        } else if let Some(edge) = resolved_again
-            .into_iter()
-            .find(|edge| !left_out.contains(edge.from.as_str()))
-        {
+        } else if let Some(edge) = resolved_again {
             sink.report(IneligibleReason::ManifestOutOfSync {
                 path: edge.from,
                 detail: format!(
@@ -203,28 +213,27 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
                 ),
             })?;
         }
-        if !effective.legacy_peer_deps {
-            let GraphFlags {
-                changed,
-                calculated: all,
-                unneeded: extraneous,
-            } = recompute_dep_flags(
-                sink,
-                packages,
-                workspace_paths,
-                flag_graph,
-                unpruned,
-                recalculation,
-            )?;
-            unneeded = pruned_optional_peers(config, recalculation, packages, all.as_deref());
-            unneeded.extend(extraneous);
-            calculated = all;
-            recomputed_flags = changed
-                .into_iter()
-                .filter(|(loc, _)| !unneeded.contains(loc))
-                .map(|(loc, flags)| (loc.to_owned(), flags))
-                .collect();
-        }
+        let GraphFlags {
+            changed,
+            calculated: all,
+            unneeded: extraneous,
+        } = recompute_dep_flags(
+            sink,
+            packages,
+            workspace_paths,
+            effective.legacy_peer_deps,
+            flag_graph,
+            unpruned,
+            recalculation,
+        )?;
+        unneeded = pruned_optional_peers(config, recalculation, packages, all.as_deref());
+        unneeded.extend(extraneous);
+        calculated = all;
+        recomputed_flags = changed
+            .into_iter()
+            .filter(|(loc, _)| !unneeded.contains(loc))
+            .map(|(loc, flags)| (loc.to_owned(), flags))
+            .collect();
     }
     if !unneeded.is_empty()
         && let Some(all) = calculated.as_mut()

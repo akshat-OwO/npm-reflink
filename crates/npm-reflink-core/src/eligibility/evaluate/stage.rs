@@ -6,6 +6,7 @@ pub(super) struct BuiltPlanStage {
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
     pub(super) edge_names: BTreeMap<String, EdgeName>,
+    pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
@@ -17,6 +18,7 @@ pub(super) struct BuiltPlanStage {
     pub(super) funding_with_listed_skips: Option<FundingCount>,
     pub(super) bins: BinEdits,
     pub(super) has_bundlers: bool,
+    pub(super) linked_folders: LinkedFolders,
 }
 
 #[allow(
@@ -66,6 +68,7 @@ pub(super) fn build_plan_stage<'a>(
         manifests,
         cwd,
         lockfile_raw,
+        resolved_by_npm,
     };
     let mut builder = PlanBuilder {
         nodes: Vec::with_capacity(packages.len()),
@@ -73,6 +76,7 @@ pub(super) fn build_plan_stage<'a>(
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: BTreeSet::new(),
         link_target_bins: BTreeSet::new(),
         workspace_link_bins: BTreeMap::new(),
@@ -83,7 +87,9 @@ pub(super) fn build_plan_stage<'a>(
         skips_omitted_checks: std::cell::OnceCell::new(),
     };
     let (opt_os, opt_cpu, opt_libc) = skip_inputs.host;
-    let links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
+    let mut links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
+    let mut linked_folders = std::mem::take(&mut links.folders);
+    linked_folders.unlinked_workspaces = workspaces_without_a_link(&context);
     builder.plan_entries(&context, links, engine_eval)?;
     let PlanBuilder {
         nodes,
@@ -91,6 +97,7 @@ pub(super) fn build_plan_stage<'a>(
         registry_manifests,
         mut integrity_fetches,
         edge_names,
+        script_manifests,
         omitted,
         link_target_bins,
         workspace_link_bins,
@@ -154,6 +161,7 @@ pub(super) fn build_plan_stage<'a>(
         registry_manifests,
         integrity_fetches,
         edge_names,
+        script_manifests,
         omitted,
         link_target_bins,
         workspace_link_bins,
@@ -165,5 +173,6 @@ pub(super) fn build_plan_stage<'a>(
         funding_with_listed_skips,
         bins,
         has_bundlers,
+        linked_folders,
     })
 }

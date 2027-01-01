@@ -90,6 +90,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             non_ws_link_outcomes,
             handled_non_ws_link_targets,
             mut omitted_link_errors,
+            ..
         } = links;
         for (loc, entry) in packages {
             let loc_str = loc.as_ref();
@@ -335,6 +336,13 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             let has_bundle_dependencies =
                 entry.has_bundle_dependencies() || bundled_children_of.contains_key(loc_str);
 
+            if entry.has_install_script {
+                let normalizes_bin = || config.node_constructor_normalizes_bin() != Some(false);
+                self.script_manifests.insert(
+                    loc_str.to_owned(),
+                    ScriptManifest::of_entry(&folder_name, entry, normalizes_bin),
+                );
+            }
             if let Some(resolved) = entry.resolved.as_deref().filter(|r| is_git_resolved(r)) {
                 self.plan_git(
                     ctx,

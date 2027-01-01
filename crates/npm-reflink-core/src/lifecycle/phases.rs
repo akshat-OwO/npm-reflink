@@ -1,9 +1,9 @@
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
+    rc::Rc,
     sync::{
-        Mutex, OnceLock, PoisonError,
+        Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::{
-    LifecycleError, LifecycleHost, LifecycleNotice, LoggedRun, Runner, RunningScript,
+    LifecycleError, LifecycleHost, LifecycleJob, LifecycleNotice, LoggedRun, Runner, RunningScript,
     ScriptFailure, ScriptRun, package::ScriptPackage, resolve_path,
 };
 use crate::{
@@ -25,11 +25,7 @@ pub(super) fn run_plan<H: LifecycleHost>(
     progress: &PlanProgress,
 ) -> Result<usize, LifecycleError> {
     let job = runner.job;
-    if job.scripts.iter().any(|s| is_project_root(&s.cwd_rel)) {
-        let _ = progress
-            .project_before_scripts
-            .set(ScriptPackage::of_project(&job.project)?);
-    }
+    let packages = packages_before_scripts(job)?;
     let mut bin_phases = job.bin_phases.iter().peekable();
     let mut saves_builds = job.saves_builds;
     for batch in script_batches(&job.scripts, &job.bin_phases) {
@@ -48,7 +44,7 @@ pub(super) fn run_plan<H: LifecycleHost>(
             );
             runner.ask(&LifecycleNotice::SaveBuilds { skip })?;
         }
-        run_batch(runner, batch, progress)?;
+        run_batch(runner, &packages, batch, progress)?;
     }
     for phase in bin_phases {
         link_bins(runner, phase, progress)?;
@@ -58,7 +54,6 @@ pub(super) fn run_plan<H: LifecycleHost>(
 
 #[derive(Default)]
 pub(super) struct PlanProgress {
-    project_before_scripts: OnceLock<ScriptPackage>,
     trashed: Mutex<BTreeSet<String>>,
     ran: AtomicUsize,
     log: Mutex<Vec<LoggedRun>>,
@@ -171,22 +166,58 @@ fn link_bins<H: LifecycleHost>(
     Ok(())
 }
 
+fn packages_before_scripts(
+    job: &LifecycleJob,
+) -> Result<BTreeMap<usize, Rc<ScriptPackage>>, LifecycleError> {
+    let mut by_dir: BTreeMap<&str, Rc<ScriptPackage>> = BTreeMap::new();
+    let mut by_script = BTreeMap::new();
+    for (index, script) in job.scripts.iter().enumerate() {
+        if !script.is_workspace && job.built.contains(&script.location) {
+            continue;
+        }
+        let package = match by_dir.get(script.cwd_rel.as_str()) {
+            Some(package) => Rc::clone(package),
+            None => {
+                let package = Rc::new(package_of(job, script)?);
+                by_dir.insert(&script.cwd_rel, Rc::clone(&package));
+                package
+            }
+        };
+        by_script.insert(index, package);
+    }
+    Ok(by_script)
+}
+
+fn package_of(job: &LifecycleJob, script: &PlannedScript) -> Result<ScriptPackage, LifecycleError> {
+    let bin_dir = Some(job.bin_dir_step());
+    if let Some(source) = &script.bundled_manifest_dir {
+        return ScriptPackage::of_project(source, bin_dir);
+    }
+    let dir = resolve_path(&job.project, &script.cwd_rel);
+    if is_project_root(&script.cwd_rel) {
+        return ScriptPackage::of_project(&dir, bin_dir);
+    }
+    Ok(match &script.manifest {
+        Some(manifest) => ScriptPackage::installed(&dir).with_manifest(manifest),
+        None => ScriptPackage::of_project(&dir, bin_dir)
+            .unwrap_or_else(|_| ScriptPackage::installed(&dir)),
+    })
+}
+
 fn run_batch<H: LifecycleHost>(
     runner: &Runner<'_, H>,
+    packages: &BTreeMap<usize, Rc<ScriptPackage>>,
     batch: Range<usize>,
     progress: &PlanProgress,
 ) -> Result<(), LifecycleError> {
-    let job = runner.job;
-    let queue: Vec<usize> = batch
-        .filter(|&index| {
-            let script = &job.scripts[index];
-            script.is_workspace || !job.built.contains(&script.location)
-        })
+    let queue: Vec<(usize, &ScriptPackage)> = packages
+        .range(batch)
+        .map(|(&index, package)| (index, package.as_ref()))
         .collect();
-    let limit = job.concurrency.get();
+    let limit = runner.job.concurrency.get();
     if limit <= 1 || queue.len() <= 1 {
-        for index in queue {
-            match start_planned_script(runner, index, progress)? {
+        for (index, package) in queue {
+            match start_planned_script(runner, package, index, progress)? {
                 StartedScript::Done => {}
                 StartedScript::Running(running) => {
                     let (ended, failure, inherits) = running.wait();
@@ -204,10 +235,10 @@ fn run_batch<H: LifecycleHost>(
         let mut said_failing = false;
         loop {
             while failures.first.is_none() && in_flight < limit {
-                let Some(index) = pending.next() else {
+                let Some((index, package)) = pending.next() else {
                     break;
                 };
-                match start_planned_script(runner, index, progress) {
+                match start_planned_script(runner, package, index, progress) {
                     Ok(StartedScript::Done) => {}
                     Ok(StartedScript::Running(running)) => {
                         in_flight += 1;
@@ -274,6 +305,7 @@ enum StartedScript {
 
 fn start_planned_script<H: LifecycleHost>(
     runner: &Runner<'_, H>,
+    package: &ScriptPackage,
     index: usize,
     progress: &PlanProgress,
 ) -> Result<StartedScript, LifecycleError> {
@@ -284,15 +316,6 @@ fn start_planned_script<H: LifecycleHost>(
     }
     let project = &runner.job.project;
     let dir = resolve_path(project, &script.cwd_rel);
-    let of_project = progress
-        .project_before_scripts
-        .get()
-        .filter(|_| is_project_root(&script.cwd_rel));
-    let package = match (&script.bundled_manifest_dir, of_project) {
-        (Some(source), _) => Cow::Owned(ScriptPackage::of_project(source)?),
-        (None, Some(project)) => Cow::Borrowed(project),
-        (None, None) => Cow::Owned(ScriptPackage::installed(&dir)),
-    };
     crate::fault::point("run-scripts-before-started");
     runner.tell(&LifecycleNotice::Started {
         script: index,
@@ -300,7 +323,7 @@ fn start_planned_script<H: LifecycleHost>(
     })?;
     progress.ran.fetch_add(1, Ordering::Relaxed);
     match runner.start(ScriptRun {
-        package: &package,
+        package,
         dir: &dir,
         event: script.event.name(),
         marks: runner.base.dependency_marks(script, project),

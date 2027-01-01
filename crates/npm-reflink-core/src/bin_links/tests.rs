@@ -30,6 +30,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -60,6 +61,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     }
 }
 

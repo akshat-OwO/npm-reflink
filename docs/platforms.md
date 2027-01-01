@@ -83,7 +83,7 @@ Check flags, `.npmrc` and `npm_config_*`. npm takes over when:
 - You explicitly enable audit. npm's default doesn't count. Normal precedence applies, so `--no-audit` or a project override can cancel a user setting.
 - `before` or `min-release-age` is set and npm [may refuse a locked version](how-it-works.md#release-age) whose entry has no `resolved`.
 - You select a workspace, disable workspaces or bin links, or disable the package lock for `npm install`.
-- Legacy peer handling would change the tree or the `dev`, `optional` and `peer` flags in the lockfile, or npm's umask clears execute bits.
+- npm's umask clears execute bits.
 
 #### Lockfiles
 
@@ -91,7 +91,7 @@ A missing, v1 or stale lockfile can require resolution. `npm ci` can use the Fas
 
 - **Format changes.** npm handles v3 to v2 conversion and v2 files missing legacy `dependencies`. Commit the corrected file to avoid repeating the work in fresh checkouts. `lockfile-version=1` always sends saving installs to npm. These rewrites don't affect `npm ci` or `--no-save`.
 - **Invalid settings.** A value such as `lockfile-version=4` sends every command to npm for its warning or error, even if another setting overrides it.
-- **Extraneous entries.** npm handles entries marked `extraneous` that a package still depends on, except retained bundles. It also handles unneeded entries on unknown npm versions, with `legacy-peer-deps`, or when one is a link, a folder outside `node_modules` or needed by a retained bundle. Pruning that requires manifest refreshes or can't save the file goes to npm too.
+- **Extraneous entries.** npm handles entries marked `extraneous` that a package still depends on, except retained bundles. It also handles unneeded entries on unknown npm versions, or when one is a link, a folder outside `node_modules` or needed by a retained bundle. Pruning that requires manifest refreshes or can't save the file goes to npm too.
 
 #### Packages and scripts
 
@@ -181,6 +181,7 @@ Use your npm version to find known differences in package counts, warnings, link
 | 11 and later | With `install-strategy=linked`, npm can count a package it didn't add in "added N packages", when your project has a skipped optional package. npm-reflink counts only what it added. |
 | 11 and later | With `install-strategy=linked`, `node_modules/.package-lock.json` can differ in two ways. npm can add the `integrity` of a package when nothing has to be installed, and leave it out again in the next install. It can also keep listing a package with `bundleDependencies` that it has removed. npm-reflink does neither. |
 | 12 and later | With `install-strategy=linked`, removing a package with `bundleDependencies` can make npm delete the top-level link of a package your project still depends on, and keep an absent bundled entry in `node_modules/.package-lock.json`. npm-reflink keeps the link and omits the absent entry. |
+| 11.18.0 and later | With `install-strategy=linked`, npm ignores an `allowScripts` rule for a package whose `package-lock.json` entry has no `resolved`, because it can't tell the package's name. npm 11 runs a script that the rule denies, and npm 12 doesn't run one that it allows. npm-reflink finds the rule by the package's name and follows it, except when npm takes over the install. |
 | 11 and later | With `install-strategy=linked`, npm can unpack a nested optional dependency beneath a top-level store link while replacing that link, which can fail on a warm cache and delete workspace folders. When npm takes over, npm-reflink waits for the store link before unpacking beneath it, keeping workspaces intact and leaving the unpacked package in `.store`. |
 | 11 and later | `npm ci` can reject a `package-lock.json` that npm wrote itself with "Missing: … from lock file", such as with an `overrides` rule for a package that another one needs as a peer dependency. npm-reflink installs what the lockfile lists. |
 | All | When an unchanged package with `bundleDependencies` also has a non-bundled package inside its `node_modules`, a no-op `npm install` can re-extract that child and print "added N packages". npm-reflink leaves the tree untouched and says `up to date`. |

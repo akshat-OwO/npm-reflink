@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     ideal_tree::{DepFlags, FlagGraph, LazyFlagGraph},
+    lifecycle::ScriptManifest,
     policy::EdgeName,
 };
 
@@ -23,6 +24,7 @@ pub(super) struct PlanContext<'a> {
     pub(super) manifests: &'a ProjectManifests<'a>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) lockfile_raw: Option<&'a str>,
+    pub(super) resolved_by_npm: bool,
 }
 
 pub(super) struct PlanBuilder<'a, 's, S> {
@@ -31,6 +33,7 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     registry_manifests: BTreeMap<String, RegistryManifest>,
     integrity_fetches: BTreeMap<String, IntegrityFetch>,
     edge_names: BTreeMap<String, EdgeName>,
+    script_manifests: BTreeMap<String, ScriptManifest>,
     omitted: BTreeSet<String>,
     link_target_bins: BTreeSet<String>,
     workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
@@ -158,7 +161,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let PrunedView {
         lockfile: pruned_lockfile,
         mut pruned_set,
-        left_out,
         orphaned_extraneous,
         unread_copies,
     } = prune_lockfile(
@@ -176,10 +178,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
     check_unlinked_folders(sink, packages)?;
-
-    if effective.legacy_peer_deps {
-        verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
-    }
 
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps)
         .with_overridden_sources(packages, &sources, effective.allow_directory);
@@ -218,7 +216,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &flag_graph,
         &UnprunedFlags::new(all_packages, &pruned_set, &edge_names),
         &recalculation,
-        &left_out,
         overrides,
         resolved_by_npm,
         known,
@@ -434,6 +431,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             registry_manifests: built.registry_manifests,
             integrity_fetches: built.integrity_fetches,
             edge_names: built.edge_names,
+            script_manifests: built.script_manifests,
             omitted: built.omitted,
             omission: &omission,
             skipped_parent_dirs: built.skipped_parent_dirs,
@@ -441,6 +439,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             left_out_in_tree: built.left_out_in_tree,
             link_target_bins: built.link_target_bins,
             workspace_link_bins: built.workspace_link_bins,
+            linked_folders: built.linked_folders,
         },
         effective,
         built.bins,
@@ -487,6 +486,7 @@ use entry::*;
 mod stage;
 use stage::*;
 
+mod dependent_names;
 mod tarball;
 
 mod local_tarball;

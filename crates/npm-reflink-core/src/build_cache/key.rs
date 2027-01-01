@@ -1,6 +1,7 @@
 use super::*;
+use crate::lifecycle::ScriptManifest;
 
-const BUILD_KEY_VERSION: u32 = 3;
+const BUILD_KEY_VERSION: u32 = 4;
 
 const ENTRY_DOMAIN: &[u8] = b"npm-reflink built store entry\0";
 
@@ -63,6 +64,7 @@ pub struct BuildPackageKey {
     pub dev_optional: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked_bins: Vec<String>,
+    pub manifest: ScriptManifest,
     pub subtree: String,
 }
 
@@ -130,6 +132,7 @@ impl BuildKeyInputs {
         fields.insert("integrity", integrity.to_sri().into());
         fields.insert("subtree", subtree.clone().into());
         fields.insert("nodeVersion", self.toolchain.node_version.clone().into());
+        fields.insert("variables", json!(self.package.manifest.variables()));
         fields.insert("optional", self.package.optional.into());
         fields.insert("dev", self.package.dev.into());
         fields.insert("peer", self.package.peer.into());

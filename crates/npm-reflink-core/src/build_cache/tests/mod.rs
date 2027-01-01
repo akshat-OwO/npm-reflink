@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     eligibility::{InstallCommand, Platform},
     fast_path::LifecycleEvent,
+    lifecycle::ScriptManifest,
 };
 
 fn secret() -> KeySecret {
@@ -39,6 +40,10 @@ fn config() -> Value {
     })
 }
 
+fn manifest(fields: Value) -> ScriptManifest {
+    serde_json::from_value(fields).unwrap()
+}
+
 fn inputs() -> BuildKeyInputs {
     BuildKeyInputs {
         package: BuildPackageKey {
@@ -50,6 +55,9 @@ fn inputs() -> BuildKeyInputs {
             peer: false,
             dev_optional: false,
             unlinked_bins: Vec::new(),
+            manifest: manifest(
+                json!({"name": "pkg", "version": "1.0.0", "bin": {"pkg": "cli.js"}}),
+            ),
             subtree: "a".repeat(64),
         },
         toolchain: Toolchain {
@@ -86,9 +94,9 @@ fn saved_builds_keep_their_store_addresses() {
             key.lost_link_note_integrity(&secret).to_sri(),
         ],
         [
-            "sha512-L4julej+UB11CTELzh9BxtX9z7WmJDDW4NB5lhdjDvepGdrChhPv9P0ZAQdqsv4fx8ArzqKD6bnL7PHrdChQlQ==",
-            "sha512-FftODsdi+AkNwq7I8VXoOwqtcVA1H1o6Yxl85GGSmBhSG+dUOu4L+HWf9RKgdrIoskyD6iNIlJSE9GK5tgtCiA==",
-            "sha512-PxsWddSzybLKEinHqWi54obELW9afN6ThmmIa/Vx6oVQ2VlF7sNIdymY6FrGxuyr9VfqocREkhrBU5E+bZ6N5g==",
+            "sha512-BWsn+t/RHWkFNjN/DYN7QFun9YBttuBqk+5+wKpCxaThtVrLrIz39sLf/KEiGgfWgcqV+LIdD1gokh5EpW2xAw==",
+            "sha512-M584pdKJbWIECVDAojE2AXaI0lUKzNl1d0p29b5PKuGriTAsLxWxlQZm+BvHaPusA3JLyMS3qn/nSHFRUTWBww==",
+            "sha512-LpdWpvYfexUlxe9yspGdbkeGHS1IQJ4rLlDS9mDKFKIZvc2GMnG1apRcftJdctHAJdvg7+HHuwB1AJ8tIAj9LQ==",
         ]
     );
 }
@@ -303,6 +311,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
         edge_names: BTreeMap::new(),
+        script_manifests: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
@@ -333,6 +342,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     }
 }
 
@@ -363,6 +373,7 @@ fn script(location: &str) -> PlannedScript {
         location: location.to_owned(),
         cwd_rel: location.to_owned(),
         bundled_manifest_dir: None,
+        manifest: Some(ScriptManifest::default()),
         event: LifecycleEvent::Install,
         is_workspace: false,
         links_pass: false,
@@ -385,8 +396,7 @@ fn digest(
     entries: &[(&str, &[&str], &[&str])],
     runs: &[&str],
 ) -> Option<String> {
-    let plan = plan(nodes);
-    let packages = packages(entries);
+    let (plan, packages) = (plan(nodes), packages(entries));
     let scripts: Vec<_> = runs.iter().map(|loc| script(loc)).collect();
     plan_build_candidates(&plan, &packages, &scripts, &[], Path::new("/nonexistent"))
         .into_iter()
@@ -760,41 +770,9 @@ fn dev_optional_is_normalized_when_dev_or_optional_is_set() {
     assert!(!c_opt.key.dev_optional && c_opt.key.optional);
 }
 
-#[test]
-fn the_key_secret_is_created_by_one_thread_per_store() {
-    let dir = npm_reflink_testing::TempDir::new().unwrap();
-    let store = Store::new(dir.path());
-    let creating = secret::start_creating_secret(&store).unwrap();
-    assert!(secret::start_creating_secret(&store.clone()).is_none());
-    let saved_with = secret::secret_or_create(&store).unwrap();
-    creating.join().unwrap();
-    let kept = GitMemo::new(store.root()).secret().unwrap();
-    assert_eq!(kept, Some(saved_with));
-}
-
-#[test]
-fn a_half_written_key_secret_is_waited_for() {
-    let dir = npm_reflink_testing::TempDir::new().unwrap();
-    let store = Store::new(dir.path());
-    let path = dir.path().join("v2/git/hmac-key");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, [7; 16]).unwrap();
-    let writing = store.secret_creation.running.lock().unwrap();
-    let read = std::thread::scope(|scope| {
-        let read = scope.spawn(|| secret::secret_or_create(&store));
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        fs::write(&path, [7; 32]).unwrap();
-        drop(writing);
-        read.join().unwrap()
-    });
-    assert_eq!(read.unwrap(), secret());
-
-    fs::write(&path, [7; 16]).unwrap();
-    let broken = secret::secret_or_create(&store).unwrap_err();
-    assert_eq!(broken.kind(), io::ErrorKind::InvalidData);
-}
-
 #[cfg(unix)]
 mod hardlink_mutation;
+mod key_secret;
 #[cfg(unix)]
 mod repair;
+mod script_variables;

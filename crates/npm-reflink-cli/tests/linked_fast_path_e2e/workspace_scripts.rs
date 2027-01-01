@@ -477,3 +477,48 @@ fn repeat_install_relinks_bins_between_scripts_like_vanilla() {
         "expected scripts to observe bin switch between preinstall and install: {seen:?}"
     );
 }
+
+#[test]
+fn workspaces_without_packages_get_a_tree_only_where_npm_makes_one() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = LinkedHarness::new();
+    let template = h.path("nothing-template");
+    h.write_npmrc_at(&template, "install-strategy=linked\n");
+    write_json_file(
+        &template.join("package.json"),
+        &json!({ "name": "nothing", "version": "1.0.0", "workspaces": ["packages/*"] }),
+    );
+    write_json_file(
+        &template.join("packages/alone/package.json"),
+        &json!({ "name": "alone", "version": "1.0.0" }),
+    );
+    let lock_only = ["install", "--package-lock-only", "--no-audit", "--no-fund"];
+    h.vanilla(&template, &lock_only);
+    let [vanilla, hooked] = ["nothing-vanilla", "nothing-hooked"].map(|side| h.path(side));
+    for dir in [&vanilla, &hooked] {
+        copy_dir_recursive(&template, dir);
+    }
+    for (command, path) in [("ci", "done"), ("install", "noop")] {
+        let args = [command, "--no-audit", "--no-fund"];
+        let plain = h.vanilla(&vanilla, &args);
+        let fast = h.hooked_output(&hooked, &args);
+        assert_ok(&fast, command);
+        let stderr = String::from_utf8_lossy(&fast.stderr);
+        if active_npm_supports_modern_linked_layout() {
+            assert!(
+                stderr.contains(&format!("fast-path status={path}")),
+                "{command}: {stderr}"
+            );
+            assert!(!vanilla.join("node_modules").exists(), "{command}");
+        }
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{command}");
+        assert_eq!(
+            hooked.join("node_modules").exists(),
+            vanilla.join("node_modules").exists(),
+            "{command}"
+        );
+        assert_dir_parity(&vanilla, &hooked, command);
+    }
+}
