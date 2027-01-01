@@ -96,6 +96,7 @@ pub(super) struct ConfigLayer {
     pub(super) strict_npmrc: Option<ConfigValue<bool>>,
     pub(super) network: BTreeMap<String, NetworkValue>,
     pub(super) raw_keys: Vec<String>,
+    pub(super) replaced_keys: BTreeMap<String, String>,
 }
 
 pub(super) const SCRIPT_POLICY_KEYS: [&str; 5] = [
@@ -112,6 +113,21 @@ impl ConfigLayer {
             self.raw_keys.push(key.to_owned());
         }
     }
+
+    pub(super) fn note_replaced_keys(&mut self, env: &BTreeMap<String, String>) {
+        self.replaced_keys = self
+            .raw_keys
+            .iter()
+            .filter(|key| key.contains("${"))
+            .map(|key| (key.clone(), env_replace(key, env)))
+            .collect();
+    }
+
+    pub(super) fn npm_keys(&self) -> impl Iterator<Item = &str> {
+        self.raw_keys
+            .iter()
+            .map(|key| self.replaced_keys.get(key).unwrap_or(key).as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +136,8 @@ pub struct ConfigWarning {
     pub source: String,
     pub key: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deprecated: bool,
 }
 
 pub(super) fn unwrap_config_value<T: Clone>(
@@ -202,6 +220,9 @@ pub use npm_config::*;
 
 mod network;
 pub(super) use network::*;
+
+mod deprecated_keys;
+pub(super) use deprecated_keys::*;
 
 mod known_keys;
 pub(super) use known_keys::*;

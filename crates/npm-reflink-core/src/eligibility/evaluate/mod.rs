@@ -318,7 +318,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &mut engine_eval,
     )?;
 
-    let deprecations = deprecations_in(packages);
+    let deprecations = deprecations_in(packages, &manifests.root);
     let mut built = build_plan_stage(
         sink,
         cmd,
@@ -470,7 +470,9 @@ pub(crate) use skipped::{KnownPackages, KnownSkips};
 mod unpacking;
 pub use unpacking::SkippedBundler;
 use unpacking::*;
-pub(crate) use unpacking::{UnpackSkips, counted_as_bundled};
+pub(crate) use unpacking::{
+    UnpackSkips, counted_as_bundled, mark_bundles_as_planned, marks_changed_by_left_out,
+};
 
 mod lockfile_view;
 pub(super) use lockfile_view::*;

@@ -25,7 +25,7 @@ fn write_dev_flag_project(dir: &Path, is_odd_spec: &str, root_extra: Value) -> S
         },
         "requires": true, "version": "1.0.0"
     });
-    let text = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    let text = npm_lockfile_text(&lock);
     fs::write(dir.join("package-lock.json"), &text).unwrap();
     text
 }

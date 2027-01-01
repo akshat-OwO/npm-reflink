@@ -388,6 +388,22 @@ const CASES = [
     steps: [step('install')],
   },
   {
+    // npm skips `a`, and leaves `node_modules/a/node_modules/b` with its bundle.
+    known: 'nested bundler of a skipped package',
+    npm: [10],
+    packages: {
+      a: { '1.0.0': { dependencies: { b: '>=2.1.0' }, optionalDependencies: { d: '>=2.1.0' }, os: ['win32'] }, '2.0.0': {} },
+      b: {
+        '0.3.1': {},
+        '2.1.0': { optionalDependencies: { d: '1.2.3' }, bundleDependencies: ['c'], $bundled: { a: '2.0.0', c: '2.0.0', d: '2.1.0' } },
+      },
+      c: { '2.0.0': { optionalDependencies: { a: '2.0.0' } } },
+      d: { '1.2.3': { optionalDependencies: { a: '1.x' } }, '2.1.0': {} },
+    },
+    files: { 'package.json': manifest({ dependencies: { b: '^0.3.1' }, optionalDependencies: { a: '~1.0.0' } }) },
+    steps: [step('install')],
+  },
+  {
     // Removing the override leaves the tree unchanged, yet npm re-extracts the non-bundled `beta`
     // inside the unchanged bundler `delta` and prints "added 1 package". npm-reflink says "up to date".
     known: 'added count for an unchanged package inside a bundle',

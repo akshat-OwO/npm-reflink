@@ -8,9 +8,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BinField, BundleDependencies, DependencyMap, EnginesField, FundingField, LockfileError,
-    OrderedJson, PeerDependencyMeta, StringOrList, WorkspacesField, bin::normalize_manifest_bins,
-    borrowed, workspaces::discover_workspace_dirs,
+    BinField, BundleDependencies, DependencyMap, DeprecatedField, EnginesField, FundingField,
+    LockfileError, OrderedJson, PeerDependencyMeta, StringOrList, WorkspacesField,
+    bin::normalize_manifest_bins, borrowed, workspaces::discover_workspace_dirs,
 };
 use crate::json_format::JsonFormat;
 
@@ -50,6 +50,9 @@ pub struct Manifest<'a> {
 
     #[serde(default, skip_serializing)]
     pub funding: FundingField,
+
+    #[serde(default, skip_serializing)]
+    pub deprecated: DeprecatedField<'a>,
 
     #[serde(default, rename = "bundleDependencies", alias = "bundledDependencies")]
     pub bundle_dependencies: Option<BundleDependencies<'a>>,
@@ -188,6 +191,7 @@ impl<'a> Manifest<'a> {
                 .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
                 .collect(),
             funding: self.funding,
+            deprecated: self.deprecated.into_owned(),
             bundle_dependencies: self.bundle_dependencies.map(BundleDependencies::into_owned),
             overrides: self.overrides,
             package_extensions: self.package_extensions,

@@ -10,7 +10,6 @@ const NO_MANIFEST: &str = "its folder has no `package.json`";
 const MISSING_FOLDER: &str = "its folder is missing";
 const LEADS_OUTSIDE: &str = "its folder leads outside the project";
 const OPTIONAL_WITH_SCRIPTS: &str = "it is optional and its folder has install scripts";
-const DEPRECATED: &str = "npm warns that the package in its folder is deprecated";
 const NO_FOLDER_SPEC: &str = "no dependency names its folder";
 const UNACCEPTED_VERSION: &str = "a dependency doesn't accept its version";
 const BIN_OUT_OF_SYNC: &str = "`bin` in its `package.json` differs from the lockfile";
@@ -302,9 +301,6 @@ fn validate_non_workspace_link<'e>(
         })?;
     }
     check_saved_name(cwd, target, &target_manifest, target_entry).map_err(reject)?;
-    if target_entry.deprecated.message().is_some() {
-        return Err(reject(DEPRECATED));
-    }
     if target_manifest.has_bundle_dependencies() || target_entry.has_bundle_dependencies() {
         return Err(IneligibleReason::BundledDependency {
             path: target.to_owned(),

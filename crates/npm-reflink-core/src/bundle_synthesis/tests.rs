@@ -7,6 +7,10 @@ use crate::eligibility::{PlannedNode, Platform};
 
 const BUNDLER: &str = "node_modules/host";
 
+fn npm(version: &str) -> NpmConfig {
+    NpmConfig::new(Platform::new("linux", "x64", Some("glibc"))).with_npm_version(version)
+}
+
 fn write_pkg(dir: &Path, rel: &str, manifest: &Value) {
     let pkg_dir = if rel.is_empty() {
         dir.to_path_buf()
@@ -164,7 +168,13 @@ fn plan(command: InstallCommand, lockfile_raw: &str) -> Plan {
 
 fn run(command: InstallCommand, lockfile_raw: &str, entry: &Path) -> Synthesis {
     let dirs = BTreeMap::from([(BUNDLER, entry)]);
-    synthesize_omitted_bundles(&plan(command, lockfile_raw), lockfile_raw, &dirs, false)
+    synthesize_omitted_bundles(
+        &plan(command, lockfile_raw),
+        lockfile_raw,
+        &dirs,
+        false,
+        &npm("11.21.3"),
+    )
 }
 
 fn synthesized_packages(out: Synthesis) -> serde_json::Map<String, Value> {
@@ -206,8 +216,13 @@ fn bundles_are_synthesized_only_where_the_lockfile_stays_or_arborist_saves_it() 
             true,
         ),
     ] {
-        let out =
-            synthesize_omitted_bundles(&plan(command, &raw), &raw, &dirs, arborist_saves_lockfile);
+        let out = synthesize_omitted_bundles(
+            &plan(command, &raw),
+            &raw,
+            &dirs,
+            arborist_saves_lockfile,
+            &npm("11.21.3"),
+        );
         assert_eq!(
             matches!(out, Synthesis::Lockfile { .. }),
             synthesizes,
@@ -250,6 +265,7 @@ fn shared_shadowed_packages_stay_and_orphaned_ones_fall_back() {
         &inert_raw,
         &dirs,
         false,
+        &npm("11.21.3"),
     ));
     assert!(packages.contains_key("node_modules/host/node_modules/inner"));
 
@@ -421,16 +437,49 @@ fn folder_commands_are_read_only_where_all_npm_versions_agree() {
     ] {
         let tmp = npm_reflink_testing::TempDir::new().unwrap();
         let entry = folder_commands_entry(tmp.path(), folder, &bin, file);
-        let found = discover_bundled_packages(BUNDLER, &entry).unwrap();
+        let found = discover_bundled_packages(BUNDLER, &entry, &|| None).unwrap();
         let expected = commands.map(|target| ("run".to_owned(), target.to_owned()));
         assert_eq!(found[deep].bins, expected.into_iter().collect(), "{label}");
     }
     let tmp = npm_reflink_testing::TempDir::new().unwrap();
     let entry = folder_commands_entry(tmp.path(), "tools", &json!(null), "tools/nested/run");
-    let Err(reason) = discover_bundled_packages(BUNDLER, &entry) else {
+    let Err(reason) = discover_bundled_packages(BUNDLER, &entry, &|| None) else {
         panic!("npm 11.6.1 and later also link `nested`");
     };
     assert!(reason.contains("npm versions load differently"), "{reason}");
+}
+
+#[test]
+fn an_empty_bin_field_hides_folder_commands_only_since_npm_11_6_1() {
+    let deep = "node_modules/host/node_modules/inner/node_modules/deep";
+    for bin in [
+        json!({}),
+        json!([]),
+        json!({ "run": "" }),
+        json!({ "run": 1 }),
+    ] {
+        for (version, commands) in [
+            ("10.9.11", Some(vec![("run", "tools/nested/run")])),
+            ("11.6.0", Some(vec![("run", "tools/nested/run")])),
+            ("11.6.1", Some(vec![])),
+            ("12.2.3", Some(vec![])),
+            ("unknown", None),
+        ] {
+            let tmp = npm_reflink_testing::TempDir::new().unwrap();
+            let entry = folder_commands_entry(tmp.path(), "./tools", &bin, "tools/nested/run");
+            let config = npm(version);
+            let step = || config.top_bin_dir_step();
+            let found = discover_bundled_packages(BUNDLER, &entry, &step);
+            let bins = found.ok().map(|found| found[deep].bins.clone());
+            let expected = commands.map(|commands| {
+                commands
+                    .into_iter()
+                    .map(|(name, target)| (name.to_owned(), target.to_owned()))
+                    .collect()
+            });
+            assert_eq!(bins, expected, "npm {version}, bin {bin}");
+        }
+    }
 }
 
 fn folder_commands_entry(tmp: &Path, folder: &str, bin: &Value, file: &str) -> PathBuf {
@@ -554,7 +603,13 @@ fn resolved_bundle_saves_preserve_ci_lockfiles_and_expand_installs() {
         };
         assert!(plan.is_resolved_here());
         let resolved = result.lockfile_raw.unwrap();
-        let out = synthesize_omitted_bundles(&plan, &resolved, &dirs, plan.is_resolved_here());
+        let out = synthesize_omitted_bundles(
+            &plan,
+            &resolved,
+            &dirs,
+            plan.is_resolved_here(),
+            &npm("11.21.3"),
+        );
         let Synthesis::Lockfile { raw: expanded, .. } = out else {
             panic!("{out:?}")
         };

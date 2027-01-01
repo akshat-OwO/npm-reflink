@@ -22,6 +22,7 @@ mod project_dir;
 mod reason;
 mod recompute;
 mod registry;
+mod saved_git_url;
 mod unpruned_flags;
 
 #[cfg(test)]
@@ -44,7 +45,10 @@ use edge_order::*;
 use engines::*;
 pub use evaluate::SkippedBundler;
 use evaluate::*;
-pub(crate) use evaluate::{UnpackSkips, counted_as_bundled, local_tarball_path};
+pub(crate) use evaluate::{
+    UnpackSkips, counted_as_bundled, local_tarball_path, mark_bundles_as_planned,
+    marks_changed_by_left_out,
+};
 use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;

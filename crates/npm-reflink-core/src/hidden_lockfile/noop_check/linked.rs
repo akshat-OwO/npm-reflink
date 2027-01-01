@@ -53,9 +53,10 @@ pub(super) fn is_linked_tree_up_to_date(
     let Ok(raw_hidden) = fs::read_to_string(&hidden_path) else {
         return false;
     };
-    let Ok(hidden) = Lockfile::parse(&raw_hidden) else {
+    let Ok(mut hidden) = Lockfile::parse(&raw_hidden) else {
         return false;
     };
+    let reads_other_urls = hidden.read_git_urls_as_npm(plan.recomputed.npm_major);
     if hidden.lockfile_version != Some(3) {
         return false;
     }
@@ -245,7 +246,7 @@ pub(super) fn is_linked_tree_up_to_date(
         return false;
     }
 
-    *entries = HiddenEntries::new(&hidden, plan, false);
+    *entries = HiddenEntries::new(&hidden, plan, reads_other_urls);
     true
 }
 

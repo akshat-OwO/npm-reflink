@@ -64,6 +64,31 @@ pub(crate) fn bins_every_npm_finds(
     })
 }
 
+pub(crate) fn bins_of_an_empty_bin_field(
+    folder: &Path,
+    dir_bin: &str,
+    step: Option<BinDirStep>,
+) -> Option<BTreeMap<String, String>> {
+    if step == Some(BinDirStep::Glob) {
+        return Some(BTreeMap::new());
+    }
+    let Some(bin_path) = secure_path(dir_bin, false) else {
+        return Some(BTreeMap::new());
+    };
+    let walked = walk_bin_dir(folder, &bin_path)?;
+    let is_certain = walked.is_empty() || step == Some(BinDirStep::Walk);
+    if !is_certain {
+        return None;
+    }
+    walked
+        .into_iter()
+        .map(|(name, target)| {
+            let target = target.as_str()?;
+            (!target.contains(['\\', ':'])).then(|| (name, target.to_owned()))
+        })
+        .collect()
+}
+
 pub(crate) fn commands_in_bin_dir(
     folder: &Path,
     dir_bin: &str,

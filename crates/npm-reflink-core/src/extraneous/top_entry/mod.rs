@@ -5,7 +5,8 @@ use serde_json::{Map, Value};
 
 pub(crate) use self::{
     bin_dir::{
-        BinDir, BinDirStep, bins_every_npm_finds, commands_in_bin_dir, workspace_declares_bin,
+        BinDir, BinDirStep, bins_every_npm_finds, bins_of_an_empty_bin_field, commands_in_bin_dir,
+        workspace_declares_bin,
     },
     raw::top_entry_unchanged,
 };

@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { normalizeOutput } from '../nightly-parity/compare.mjs';
 import { editManifest } from './generate.mjs';
+import { publishedManifest } from './registry.mjs';
 
 const ACCEPTED = 'docs/platforms.md, "Small differences from npm"';
 
@@ -363,6 +364,35 @@ export const RULES = [
         growsBy(after.removed, before.removed, deleted.length) &&
         growsBy(before.audited, after.audited, deleted.length);
       return keysOf([...kept, ...(explained ? entriesOf(found, 'stdout') : [])]);
+    },
+  },
+  {
+    // npm 10 unpacks a bundler nested in an optional package before it skips that package, and can leave
+    // the bundler's files behind.
+    known: 'nested bundler of a skipped package',
+    docs: ACCEPTED,
+    explains({ found, plain, npmMajor, testCase }) {
+      if (npmMajor !== 10) return [];
+      // npm can drop both packages from package-lock.json too, so this goes by the folders: by the manifest
+      // that is really in the bundler's folder, and by every version of the absent package that needs it.
+      const bundles = (name, sha256) => publishedManifest(testCase.packages, name, sha256)?.bundleDependencies?.length > 0;
+      const isSkipped = (at, bundler) => {
+        const needing = Object.values(testCase.packages[packageName(at)] ?? {}).filter(
+          ({ dependencies, optionalDependencies }) => bundler in { ...dependencies, ...optionalDependencies },
+        );
+        return !isInstalled(plain, at) && needing.length > 0 && needing.every(isForOtherPlatform);
+      };
+      const skipped = [...plain.tree.matchAll(/^f (\S*node_modules\/\S+)\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)\/package\.json \S+ \S+ ([0-9a-f]{64}) /gm)]
+        .filter(([, at, bundler, sha256]) => isSkipped(at, bundler) && bundles(bundler, sha256))
+        .map(([, at]) => at);
+      const leftBehind = (file) => skipped.some((at) => file === at || file.startsWith(`${at}/node_modules`));
+      return keysOf(
+        entriesOf(found, 'node_modules', 'hidden-lockfile').filter(([, { kind, path: file, at, text }]) => {
+          if (kind === 'node_modules') return text.startsWith('- ') && leftBehind(file);
+          const location = /^\["packages"\]\["([^"]+)"\]$/.exec(at)?.[1];
+          return Boolean(location) && leftBehind(location) && text.endsWith(' -> (absent)');
+        }),
+      );
     },
   },
   {

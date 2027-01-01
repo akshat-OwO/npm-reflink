@@ -3,6 +3,9 @@ use crate::extraneous::is_at_or_below;
 
 mod bundles;
 use bundles::*;
+mod marks;
+pub(super) use marks::project_bundles;
+pub(crate) use marks::{mark_bundles_as_planned, marks_changed_by_left_out};
 mod tree;
 use tree::*;
 
@@ -23,6 +26,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) missing_bundlers: BTreeSet<String>,
     pub(crate) replaced_by_bundles: BTreeSet<String>,
     pub(crate) skipped_after_unpacking: BTreeMap<String, SkippedBundler>,
+    pub(crate) project_bundles: BTreeMap<String, BTreeSet<String>>,
     pub(super) shadowed: BTreeSet<String>,
     pub(super) unsaved: Option<UnsavedChange>,
 }

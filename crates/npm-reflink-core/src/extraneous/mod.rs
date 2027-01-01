@@ -11,15 +11,14 @@ use std::{
 
 pub(crate) use top_entry::raw::json_tokens_eq;
 
-use self::json_scan::{Member, object_members, skip_ws};
+use self::json_scan::Member;
 pub(crate) use self::{
-    lockfile_edit::{
-        SavedHeader, edit_lockfile_bins, edit_lockfile_entries, has_lines_as_by_npm,
-        name_from_folder, root_header_rewrite,
-    },
+    json_scan::{object_members, scan_string, skip_ws},
+    lockfile_edit::{SavedHeader, edit_lockfile_bins, edit_lockfile_entries, name_from_folder},
     top_entry::{
-        BinDir, BinDirStep, TopEntry, bins_every_npm_finds, commands_in_bin_dir, js_truthy,
-        top_entry_from_disk, top_entry_unchanged, workspace_declares_bin,
+        BinDir, BinDirStep, TopEntry, bins_every_npm_finds, bins_of_an_empty_bin_field,
+        commands_in_bin_dir, js_truthy, top_entry_from_disk, top_entry_unchanged,
+        workspace_declares_bin,
     },
 };
 use crate::{

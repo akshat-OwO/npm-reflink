@@ -317,7 +317,12 @@ pub(in crate::eligibility) fn flatten_config_in<S: ReasonSink>(
         } else {
             (false, false)
         };
-    let config_warnings = collect_config_warnings_in(sink, config, cli, &layers)?;
+    let mut config_warnings = if resolved_by_npm {
+        Vec::new()
+    } else {
+        sink.check(deprecated_config_warnings(config, cli), Vec::new)?
+    };
+    config_warnings.extend(collect_config_warnings_in(sink, config, cli, &layers)?);
 
     let allow_directory = resolve_optional_value_in(sink, &layers, "allow-directory", |l| {
         l.allow_directory.as_ref()

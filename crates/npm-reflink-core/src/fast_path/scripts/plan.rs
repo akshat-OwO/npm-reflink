@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     bin_links::plan_bin_links,
-    eligibility::{Plan, PlannedNodeKind},
+    eligibility::{NpmConfig, Plan, PlannedNodeKind},
     fast_path::{
         BUNDLED_MISMATCH_REASON, LIFECYCLE_API_UNAVAILABLE_REASON,
         bundled::verify::verify_bundled_store_entries,
@@ -39,7 +39,7 @@ pub(crate) fn resolve_plan_scripts(
     store: &Store,
     policy: &Policy,
     npm_major: u32,
-    npm_records_libc: &dyn Fn() -> bool,
+    config: &NpmConfig,
     fallback_on_lifecycle_api: bool,
 ) -> Result<ScriptPlanOutcome, FastPathError> {
     let mut dep_runs: Vec<NodeScriptInfo<'_>> = Vec::new();
@@ -67,7 +67,7 @@ pub(crate) fn resolve_plan_scripts(
         lockfile_raw,
         &entry_by_path,
         &mut mutable_paths,
-        npm_records_libc,
+        config,
     ) {
         return Ok(ScriptPlanOutcome::BundleMismatch(reason));
     }

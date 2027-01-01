@@ -245,7 +245,7 @@ A Git Memo hit skips Git and `prepare`. It replays npm 11+ `gitignore-fallback` 
 - The key covers the commit, whether npm used the host's tarball or a clone, the npm and Node versions, the platform, `NODE_ENV`, `ignore-scripts`, and the config the inner `npm install` resolves.
 - For GitHub, GitLab, and Bitbucket, a hit still makes one tarball request, to learn which source npm would use.
 
-A dependency can name its repository in any form npm knows: `github:owner/repo`, `https://github.com/owner/repo`, `git+ssh://`, `git@github.com:owner/repo`, or the same for GitLab, Bitbucket and gists. The lockfile must list the same repository at a full commit. A `#semver:` range must accept the locked version. An `https://` dependency stays with npm when npm would write another URL for it to the lockfile. On npm 10 and 11 that includes entries that start with `git+https://`, which become `git+ssh://`.
+A dependency can name its repository in any form npm knows: `github:owner/repo`, `https://github.com/owner/repo`, `git+ssh://`, `git@github.com:owner/repo`, or the same for GitLab, Bitbucket and gists. The lockfile must list the same repository at a full commit. A `#semver:` range must accept the locked version. npm 10 and 11 save a `git+https://` entry as `git+ssh://` and npm 12 keeps it. The Fast-Path installs from and saves the same URL. An `https://` dependency stays with npm when its entry carries a login.
 
 If Arborist resolves first, npm fetches during resolution. The hook uses npm's loaded config to look up every Git dependency it needs to place. On a miss it prepares the package with npm's own code while other packages download, as in ADR 0005. If install scripts require npm, the hook hands over before it prepares or requests anything.
 

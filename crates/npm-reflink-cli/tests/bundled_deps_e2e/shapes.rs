@@ -23,8 +23,21 @@ fn unusual_bundles_take_the_fast_path_and_match_npm() {
         package(
             "tools",
             "1.0.0",
-            json!({ "dependencies": { "tool": "1.0.0" }, "bundleDependencies": ["tool"] }),
-            &[("tool", "1.0.0"), ("bit", "1.0.0")],
+            json!({
+                "dependencies": { "tool": "1.0.0", "emptied": "1.0.0" },
+                "bundleDependencies": ["tool", "emptied"],
+            }),
+            &[("tool", "1.0.0"), ("bit", "1.0.0"), ("emptied", "1.0.0")],
+        ),
+        package(
+            "emptied",
+            "1.0.0",
+            json!({
+                "bin": {},
+                "directories": { "bin": "tools" },
+                TOOL_JS: "#!/usr/bin/env node\n",
+            }),
+            &[],
         ),
         package(
             "tool",

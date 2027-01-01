@@ -95,7 +95,7 @@ fn commands_of_the_project_are_linked_after_every_script_that_can_create_them() 
             &store,
             &policy,
             11,
-            &|| true,
+            &config,
             false,
         )
         .unwrap() else {

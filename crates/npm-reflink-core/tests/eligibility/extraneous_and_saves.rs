@@ -32,7 +32,7 @@ fn write_extraneous_project(dir: &Path, extra_npmrc: &str) {
         },
         "requires": true, "version": "1.0.0"
     });
-    let text = format!("{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    let text = npm_lockfile_text(&lock);
     fs::write(dir.join("package-lock.json"), text).unwrap();
 }
 
@@ -493,7 +493,14 @@ fn unnormalized_bin_plans_fresh_vs_noop_saves_and_falls_back_on_unmodeled_shapes
     let make_dir = |bin_json: &str, root_extra: &str| {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("package.json"), format!(r#"{{"name":"bin-app","version":"1.0.0"{root_extra},"dependencies":{{"vitest":"1.0.0"}}}}"#)).unwrap();
-        fs::write(dir.path().join("package-lock.json"), format!("{{\n  \"name\": \"bin-app\",\n  \"version\": \"1.0.0\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {{\n    \"\": {{\n      \"name\": \"bin-app\",\n      \"version\": \"1.0.0\",\n      \"dependencies\": {{\n        \"vitest\": \"1.0.0\"\n      }}\n    }},\n    \"node_modules/vitest\": {{\n      \"version\": \"1.0.0\",\n      \"resolved\": \"https://registry.npmjs.org/vitest/-/vitest-1.0.0.tgz\",\n      \"integrity\": \"{ZERO_SRI}\",\n      \"bin\": {bin_json}\n    }}\n  }}\n}}\n")).unwrap();
+        let lock = json!({
+            "name": "bin-app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": {
+                "": {"name": "bin-app", "version": "1.0.0", "dependencies": {"vitest": "1.0.0"}},
+                "node_modules/vitest": reg_entry_extra("vitest", "1.0.0", json!({"bin": j(bin_json)})),
+            },
+        });
+        write_json(&dir.path().join("package-lock.json"), &lock);
         dir
     };
     let eval = |d: &Path, args: &[&str]| eval_dir_rt(d, args, darwin(), &empty_env(), Some(&rt));
@@ -577,31 +584,49 @@ fn plan_deprecations_match_the_raw_lockfile_on_hoisted_and_linked_plans() {
     fn from_raw(plan: &Plan, raw: &str) -> Vec<Deprecation> {
         let lock: Value = serde_json::from_str(raw).unwrap();
         let pkgs = lock["packages"].as_object().unwrap();
-        plan.nodes
+        let undeclared = plan
+            .linked
             .iter()
-            .filter(|n| {
-                matches!(
-                    n.kind,
-                    PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-                ) && !n.in_bundle
-            })
-            .filter_map(|n| {
-                let entry = pkgs.get(plan.source_lockfile_path(&n.path))?;
+            .flat_map(|linked| linked.workspaces.iter().rev())
+            .filter(|(_, workspace)| !workspace.declared_at_root)
+            .map(|(folder, _)| folder.as_str());
+        let links = plan.nodes.iter().rev().filter_map(|n| match &n.kind {
+            PlannedNodeKind::Link { link_target } if !plan.is_linked() => {
+                Some(link_target.as_str())
+            }
+            _ => None,
+        });
+        let packages = plan.nodes.iter().filter_map(|n| match &n.kind {
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } if !n.in_bundle => {
+                Some(plan.source_lockfile_path(&n.path))
+            }
+            _ => None,
+        });
+        undeclared
+            .chain(links)
+            .chain(packages)
+            .filter_map(|loc| {
+                let entry = pkgs.get(loc)?;
                 let msg = match entry.get("deprecated")? {
                     Value::String(message) if !message.is_empty() => message,
                     Value::Bool(true) => "true",
                     _ => return None,
                 };
-                let id = n.version.as_ref().map_or_else(
+                let id = entry.get("version").and_then(Value::as_str).map_or_else(
                     || "undefined".to_owned(),
                     |v| {
                         let name = entry.get("name").and_then(Value::as_str);
-                        format!("{}@{v}", name.unwrap_or(&n.name))
+                        let folder = match loc.rsplit_once("node_modules/") {
+                            Some((_, package)) => package,
+                            None => loc.rsplit('/').next().unwrap(),
+                        };
+                        format!("{}@{v}", name.unwrap_or(folder))
                     },
                 );
                 Some(Deprecation {
                     id,
                     message: msg.to_owned(),
+                    bundle_depth: None,
                 })
             })
             .collect()

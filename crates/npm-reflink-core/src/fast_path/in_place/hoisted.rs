@@ -9,6 +9,7 @@ use crate::{
     bin_links::{PlannedBinLink, relative_posix_path},
     eligibility::{Plan, PlannedNodeKind},
     fast_path::{
+        deprecations::plan_deprecations,
         existing_tree_reason,
         in_place::{
             CreatedDirs, IN_PLACE_OLD_MARKER, IN_PLACE_STAGE, IN_PLACE_TMP_MARKER, InPlace,
@@ -24,7 +25,7 @@ use crate::{
             begin_publication, create_dir_symlink, publish_hidden_lockfile_in, relink_bins_in,
             transaction::{PublishTransaction, StagedRoot, StagingGuard},
         },
-        result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations},
+        result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
         store_access::{touch_file_now, touch_store_entries},
     },
     fault,

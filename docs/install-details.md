@@ -113,7 +113,6 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 - The folder is outside the project and has commands (`bin`) or install scripts, or the lockfile lists packages inside it.
 - The folder is outside the project and is reached through a symlink.
 - npm would save another `name` for the folder in the lockfile. It saves the package's name only when it differs from the folder's.
-- The folder's package is `deprecated`, so npm prints a warning.
 - The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
 - The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.
 - A dependency asks for another folder or for a version the folder doesn't have.
@@ -154,7 +153,11 @@ Arborist learns the full contents of a bundle only after extraction. The Fast-Pa
 
 If a lockfile marks a nested package `inBundle` but its enclosing package declares no `bundleDependencies`, npm handles the install. It can request the nested package from the registry even when the tarball contains a copy.
 
-The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ.
+The commands of a bundled package can come from the files in its `directories.bin` folder. npm before 11.6.1 finds them in another way than later versions. The Fast-Path reads the folder both ways and hands the install to npm if the results differ. When the package also has a `bin` without any command in it, such as `{}`, npm before 11.6.1 still reads the folder and later versions don't. The Fast-Path does what your npm version does.
+
+A lockfile can list a package in a bundle that the tarball never shipped. npm leaves such a package out and keeps its lockfile entry. A repeated `npm install` then changes nothing, so the Fast-Path finishes without npm after it has reread the installed manifests. It hands the install to npm when a folder or a bundled `package.json` changed since the last install, or when something else is missing.
+
+npm decides again which packages a bundle holds after it has left out skipped optional packages. An `inBundle` mark can therefore differ between `package-lock.json` and the Hidden Lockfile. The Fast-Path computes the marks of the Hidden Lockfile the same way.
 
 Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
 
@@ -189,7 +192,9 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 - npm moves duplicate dependencies to `optionalDependencies`, wraps a funding string in `{"url": …}`, uses the `type` of a license object and drops empty fields.
 - Before 11.11.0 npm omits `libc` even inside bundles.
 - Building a package with `binding.gyp` and no install script sets `hasInstallScript`.
-- The root name comes from `package.json` or, if absent, the directory name.
+- The root name comes from `package.json` or, if absent, the directory name. The version at the top comes from `package.json` too, and stays as it is when `package.json` has none. `npm ci` and `--no-save` copy the old name and version to the Hidden Lockfile.
+- Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Only npm's collation knows where a key that isn't plain ASCII belongs, such as the folder name `packages/é`. Both lockfiles keep such a key where the source lockfile has it. If the file has such a key and other keys anywhere in it are out of order, another tool may have sorted it, so `npm install` leaves the file to npm.
+- Git URLs of known hosts are rewritten. npm 10 and 11 save `git+ssh://` unless the URL has a login. npm 12 keeps `git+https://`. An install that reads a Hidden Lockfile treats the forms as equal.
 
 ### Dependency flags
 

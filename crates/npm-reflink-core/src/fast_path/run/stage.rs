@@ -144,7 +144,7 @@ pub(super) fn resolve_scripts(
             store,
             &ctx.policy,
             ctx.npm_major,
-            &|| ctx.config.records_libc(),
+            &ctx.config,
             opts.fallback_on_root_scripts,
         )?;
         let reason = match outcome {
@@ -228,7 +228,7 @@ pub(super) fn runs_scripts_whatever_the_probe_finds(
         store,
         &ctx.policy,
         ctx.npm_major,
-        &|| ctx.config.records_libc(),
+        &ctx.config,
         ctx.opts.fallback_on_root_scripts,
     )?;
     Ok(matches!(outcome, ScriptPlanOutcome::Ready(resolved) if resolved.runs_scripts()))
