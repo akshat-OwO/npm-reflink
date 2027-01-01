@@ -252,16 +252,19 @@ async function tryPostResolve(x, r, arb, options) {
   const hasNoBundlers = Object.values(bundlers).every((found) => found.length === 0);
   const readsTree = !fresh && !linked && !foretold && hasNoBundlers;
   const readInstalledTree = async () => {
-    const context = { options: opts, facts, arboristLib };
-    const { why, installedTree } = await postResolveInstalledTree(arb, tree, context);
-    facts.installedTree = installedTree;
-    return why;
+    try {
+      if (!hasInstalledPackages(fs, path.join(arb.path, 'node_modules'))) {
+        return undefined;
+      }
+      const context = { options: opts, facts, arboristLib };
+      const { why, installedTree } = await postResolveInstalledTree(arb, tree, context);
+      facts.installedTree = installedTree;
+      return why;
+    } catch (err) {
+      return `npm can't load the installed tree: ${err && err.message}`;
+    }
   };
-  const npmReadsFolders =
-    readsTree &&
-    lacksCurrentHiddenLockfile(hiddenText) &&
-    hasInstalledPackages(fs, path.join(arb.path, 'node_modules'));
-  if (npmReadsFolders) {
+  if (readsTree && lacksCurrentHiddenLockfile(hiddenText)) {
     const why = await readInstalledTree();
     if (why) {
       return declineAfterAudit(why);

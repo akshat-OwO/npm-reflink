@@ -52,12 +52,7 @@ function replacedWithScripts(tree, actual, { options, facts, arboristLib }) {
 
 async function postResolveInstalledTree(arb, tree, context) {
   const readAtMs = Date.now();
-  let actual;
-  try {
-    actual = await arb.loadActual({ ignoreMissing: true });
-  } catch (err) {
-    return { why: `npm can't load the installed tree: ${err && err.message}` };
-  }
+  const actual = await arb.loadActual({ ignoreMissing: true });
   const { meta } = actual;
   if (!meta || meta.hiddenLockfile || actual.isLink || actual.children.size === 0) {
     return {};

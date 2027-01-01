@@ -397,3 +397,58 @@ fn npm_install_keeps_a_package_that_shares_one_of_several_hashes() {
         assert_eq!(built.exists(), is_kept, "{name}");
     }
 }
+
+#[test]
+fn npm_install_continues_when_node_modules_disappears_while_npm_resolves() {
+    const REMOVE_AFTER_FIRST_CHECK: &str = r"
+const fs = require('node:fs');
+const { lstatSync } = fs;
+fs.lstatSync = (file, ...rest) => {
+  const found = lstatSync(file, ...rest);
+  if (String(file).endsWith('node_modules') && new Error().stack.includes('tryPostResolve')) {
+    fs.lstatSync = lstatSync;
+    fs.rmSync(file, { recursive: true });
+    console.error('removed node_modules');
+  }
+  return found;
+};
+";
+    if !assert_npm_available() {
+        return;
+    }
+    let f = Fixture::new(basic_packages(), &[]);
+    let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| f.project(kind));
+    let out = f.npm(&hooked, &f.dir("first-cache"), CI).output().unwrap();
+    assert_ok(&out, "plain npm ci");
+    fs::remove_file(hidden_lockfile(&hooked)).unwrap();
+    for project in [&vanilla, &hooked] {
+        edit_json(&project.join("package.json"), |manifest| {
+            manifest["version"] = "1.1.0".into();
+        });
+    }
+    let plain = f.npm(&vanilla, &f.dir("npm-cache"), INSTALL).output();
+    assert_ok(&plain.unwrap(), "plain npm install without node_modules");
+
+    let preload = f.scratch.path().join("remove.cjs");
+    fs::write(&preload, REMOVE_AFTER_FIRST_CHECK).unwrap();
+    let node_options = format!(
+        "--require \"{}\" --require \"{}\"",
+        f.hook.display(),
+        preload.display()
+    );
+    let fast = f
+        .hooked(
+            &hooked,
+            &f.dir("cache"),
+            &f.dir("store"),
+            INSTALL,
+            &[("NODE_OPTIONS", &node_options)],
+        )
+        .output()
+        .unwrap();
+    assert_ok(&fast, "hooked npm install");
+    let log = stderr_str(&fast);
+    assert!(log.contains("removed node_modules"), "{log}");
+    assert!(log.contains("npm can't load the installed tree"), "{log}");
+    assert_same_install(&vanilla, &hooked);
+}
