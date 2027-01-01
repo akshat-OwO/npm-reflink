@@ -11,6 +11,8 @@ mod config_layers;
 #[cfg(test)]
 mod config_props;
 #[cfg(test)]
+mod deprecated_keys;
+#[cfg(test)]
 mod git_edges;
 #[cfg(test)]
 mod known_keys;

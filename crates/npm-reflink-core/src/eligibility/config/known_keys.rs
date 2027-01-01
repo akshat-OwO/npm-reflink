@@ -214,6 +214,7 @@ fn format_unknown_config_warning(
         message: format!(
             "Unknown {source_name} config {key_display}. This will {lifecycle}.{hint}"
         ),
+        deprecated: false,
     }
 }
 

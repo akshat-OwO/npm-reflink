@@ -8,7 +8,7 @@ pub(super) struct Harness {
     pub(super) hook: PathBuf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Strategy {
     Hoisted,
     Linked,

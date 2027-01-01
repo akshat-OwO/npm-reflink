@@ -577,31 +577,49 @@ fn plan_deprecations_match_the_raw_lockfile_on_hoisted_and_linked_plans() {
     fn from_raw(plan: &Plan, raw: &str) -> Vec<Deprecation> {
         let lock: Value = serde_json::from_str(raw).unwrap();
         let pkgs = lock["packages"].as_object().unwrap();
-        plan.nodes
+        let undeclared = plan
+            .linked
             .iter()
-            .filter(|n| {
-                matches!(
-                    n.kind,
-                    PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. }
-                ) && !n.in_bundle
-            })
-            .filter_map(|n| {
-                let entry = pkgs.get(plan.source_lockfile_path(&n.path))?;
+            .flat_map(|linked| linked.workspaces.iter().rev())
+            .filter(|(_, workspace)| !workspace.declared_at_root)
+            .map(|(folder, _)| folder.as_str());
+        let links = plan.nodes.iter().rev().filter_map(|n| match &n.kind {
+            PlannedNodeKind::Link { link_target } if !plan.is_linked() => {
+                Some(link_target.as_str())
+            }
+            _ => None,
+        });
+        let packages = plan.nodes.iter().filter_map(|n| match &n.kind {
+            PlannedNodeKind::Package { .. } | PlannedNodeKind::Git { .. } if !n.in_bundle => {
+                Some(plan.source_lockfile_path(&n.path))
+            }
+            _ => None,
+        });
+        undeclared
+            .chain(links)
+            .chain(packages)
+            .filter_map(|loc| {
+                let entry = pkgs.get(loc)?;
                 let msg = match entry.get("deprecated")? {
                     Value::String(message) if !message.is_empty() => message,
                     Value::Bool(true) => "true",
                     _ => return None,
                 };
-                let id = n.version.as_ref().map_or_else(
+                let id = entry.get("version").and_then(Value::as_str).map_or_else(
                     || "undefined".to_owned(),
                     |v| {
                         let name = entry.get("name").and_then(Value::as_str);
-                        format!("{}@{v}", name.unwrap_or(&n.name))
+                        let folder = match loc.rsplit_once("node_modules/") {
+                            Some((_, package)) => package,
+                            None => loc.rsplit('/').next().unwrap(),
+                        };
+                        format!("{}@{v}", name.unwrap_or(folder))
                     },
                 );
                 Some(Deprecation {
                     id,
                     message: msg.to_owned(),
+                    bundle_depth: None,
                 })
             })
             .collect()

@@ -17,7 +17,7 @@ function whyNpmRunsScripts(h, f) {
   if (gitWarnings.length > 0) {
     return 'Git warnings';
   }
-  if (configWarnings.length > 0) {
+  if (!configWarnings.every(isDeprecatedSetting)) {
     return 'config warnings';
   }
   return hasNpmLifecycleApi(h.fs, h.path, h.npmDir) ? null : 'unknown npm';
@@ -84,6 +84,7 @@ function writeWarningsBeforeScripts(h, f) {
     return;
   }
   const write = () => {
+    writeConfigWarnings(npmDir, f.configWarnings, color);
     writeDevEnginesWarnings(h, f, color);
     writeDependencyWarnings(h, f, color);
     flushStoreRepairs((message) => {
@@ -99,12 +100,31 @@ function writeWarningsBeforeScripts(h, f) {
   } else {
     write();
   }
+  f.writtenConfigWarnings = f.configWarnings;
+  f.configWarnings = [];
   f.reifyWarning = null;
   f.peerWarnings = [];
   f.engineWarnings = [];
   f.devEnginesWarnings = [];
   f.packWarnings = [];
   f.result = { ...f.result, deprecations: [] };
+}
+
+async function withoutRepeating(written, run) {
+  const { emit } = process;
+  process.emit = function npmReflinkWithholdWritten(event, level, title, key, message) {
+    const isWritten =
+      event === 'log' &&
+      level === 'warn' &&
+      title === 'config' &&
+      written.some((w) => w.key === key && w.message === message);
+    return isWritten || emit.apply(this, arguments);
+  };
+  try {
+    return await run();
+  } finally {
+    process.emit = emit;
+  }
 }
 
 async function failWithNpm(h, f, error, { alsoFailed = [], log = [] } = {}) {
@@ -116,7 +136,7 @@ async function failWithNpm(h, f, error, { alsoFailed = [], log = [] } = {}) {
   const api = loadNpmLifecycleApi(path, npmDir);
   const session = openNpmSession(api);
   try {
-    await session.npm.load();
+    await withoutRepeating(f.writtenConfigWarnings || [], () => session.npm.load());
     process.env.npm_command = parsed.command;
     logScriptRuns(api.log, log, f.scriptPlan);
   } catch (loadError) {

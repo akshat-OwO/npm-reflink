@@ -113,7 +113,6 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 - The folder is outside the project and has commands (`bin`) or install scripts, or the lockfile lists packages inside it.
 - The folder is outside the project and is reached through a symlink.
 - npm would save another `name` for the folder in the lockfile. It saves the package's name only when it differs from the folder's.
-- The folder's package is `deprecated`, so npm prints a warning.
 - The folder has `bundleDependencies`, or its `package.json` doesn't match the lockfile.
 - The folder has packages of its own and is reached through a symlink or lies inside `node_modules`.
 - A dependency asks for another folder or for a version the folder doesn't have.

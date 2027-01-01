@@ -172,19 +172,14 @@ fn an_optional_folder_with_install_scripts_falls_back_when_they_would_run() {
 }
 
 #[test]
-fn a_folder_whose_entry_repeats_its_name_or_is_deprecated_is_left_to_npm() {
+fn a_folder_whose_entry_repeats_its_name_is_left_to_npm() {
     let named = json!({"name": "lib", "version": "1.0.0"});
-    let deprecated = json!({"version": "1.0.0", "deprecated": "old"});
-    for entry in [named, deprecated] {
-        let mut manifest = entry.clone();
-        manifest["name"] = json!("lib");
-        let dir = project(json!({"lib": entry}));
-        write_json(&dir.path().join("lib/package.json"), &manifest);
-        for npm in ["10.9.11", "11.21.3", "12.2.3"] {
-            for command in ["ci", "install"] {
-                let decision = eval_with_npm(dir.path(), npm, &[command]);
-                assert!(!decision.is_eligible(), "npm {npm} {command}: {decision:?}");
-            }
+    let dir = project(json!({"lib": named}));
+    write_json(&dir.path().join("lib/package.json"), &named);
+    for npm in ["10.9.11", "11.21.3", "12.2.3"] {
+        for command in ["ci", "install"] {
+            let decision = eval_with_npm(dir.path(), npm, &[command]);
+            assert!(!decision.is_eligible(), "npm {npm} {command}: {decision:?}");
         }
     }
 }

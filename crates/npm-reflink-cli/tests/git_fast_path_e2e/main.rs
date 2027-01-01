@@ -36,3 +36,5 @@ mod recorded_and_prepared;
 mod recovery;
 #[cfg(test)]
 mod support;
+#[cfg(test)]
+mod warning_order;
