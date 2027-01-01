@@ -138,7 +138,7 @@ fn piped_script_in_terminal_receives_ctrl_c() {
     }
     let outlives_terminal = "trap '' HUP";
     let trap_int = "trap 'echo int-caught > \"$GATE/got\"; exit 0' INT; \
-                    touch \"$GATE/ready\"; while :; do sleep 0.05; done";
+                    touch \"$GATE/ready\"; while [ -d \"$GATE\" ]; do sleep 0.05; done";
     let lab = Lab::new(
         &[(
             package(

@@ -61,9 +61,9 @@ pub(in crate::eligibility) fn deprecated_config_warnings(
     }
 
     let config_lib = npm_dir.join("node_modules/@npmcli/config/lib");
-    let source =
+    let definitions_js =
         fs::read_to_string(config_lib.join("definitions/definitions.js")).unwrap_or_default();
-    let definitions = definitions_by_key(&source);
+    let definitions = definitions_by_key(&definitions_js);
     if definitions.is_empty() {
         let known = candidates
             .iter()
@@ -73,6 +73,9 @@ pub(in crate::eligibility) fn deprecated_config_warnings(
     let mut warnings = Vec::new();
     for (source, key) in candidates {
         let Some(definition) = definitions.get(key) else {
+            if DEPRECATED_KEYS.contains(&key) && mentions_key(&definitions_js, key) {
+                return Err(unreadable_deprecation(key));
+            }
             continue;
         };
         match deprecation_text(definition) {
@@ -115,17 +118,23 @@ pub(in crate::eligibility) enum DeprecationText {
     Unreadable,
 }
 
-pub(in crate::eligibility) fn definitions_by_key(source: &str) -> BTreeMap<&str, &str> {
-    ["new Definition('", "define('"]
+pub(in crate::eligibility) fn definitions_by_key(source: &str) -> BTreeMap<String, &str> {
+    ["new Definition(", "define("]
         .into_iter()
         .map(|constructor| {
             let definitions = source.split(constructor).skip(1);
             definitions
-                .filter_map(|definition| definition.split_once('\''))
+                .filter_map(|definition| Some((parse_js_quoted_literal(definition)?, definition)))
                 .collect::<BTreeMap<_, _>>()
         })
         .find(|definitions| !definitions.is_empty())
         .unwrap_or_default()
+}
+
+fn mentions_key(source: &str, key: &str) -> bool {
+    ['\'', '"', '`']
+        .iter()
+        .any(|quote| source.contains(&format!("{quote}{key}{quote}")))
 }
 
 pub(in crate::eligibility) fn deprecation_text(definition: &str) -> DeprecationText {

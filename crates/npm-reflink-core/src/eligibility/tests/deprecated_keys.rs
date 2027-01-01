@@ -136,6 +136,31 @@ fn a_newer_npm_is_asked_about_every_setting() {
 }
 
 #[test]
+fn definitions_written_another_way_keep_their_own_warnings() {
+    let double_quoted = DEFINITIONS
+        .replace("new Definition('only'", "new Definition(\"only\"")
+        .replace("new Definition('fresh'", "new Definition(\"fresh\"");
+    let npm = Npm::new(&double_quoted, LOADER);
+    let only = ("project".to_owned(), "only".to_owned());
+    let files = ["", "", "registry=https://registry.npmjs.org/\nonly=prod\n"];
+    assert_eq!(npm.warnings("13.0.0", files, &[], None).unwrap(), [only]);
+
+    let computed = DEFINITIONS.replace("new Definition('only'", "new Definition(name('only')");
+    let npm = Npm::new(&computed, LOADER);
+    for version in ["12.2.3", "13.0.0"] {
+        let refused = npm.warnings(version, files, &[], None);
+        assert!(refused.is_err(), "npm {version}: {refused:?}");
+        let files = [
+            "",
+            "",
+            "registry=https://registry.npmjs.org/\nshrinkwrap=true\n",
+        ];
+        let warnings = npm.warnings(version, files, &[], None);
+        assert_eq!(warnings.unwrap(), [], "npm {version}");
+    }
+}
+
+#[test]
 fn a_warning_that_cannot_be_read_leaves_the_install_to_npm() {
     let moved = "module.exports = require('./moved.js')";
     let only = ["", "", "only=prod\n"];

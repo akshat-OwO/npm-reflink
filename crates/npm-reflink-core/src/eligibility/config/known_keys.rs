@@ -119,7 +119,7 @@ impl ConfigDefinitions {
     }
 }
 
-fn parse_js_quoted_literal(s: &str) -> Option<String> {
+pub(super) fn parse_js_quoted_literal(s: &str) -> Option<String> {
     let mut chars = s.chars();
     let quote = match chars.next()? {
         '\'' => '\'',
