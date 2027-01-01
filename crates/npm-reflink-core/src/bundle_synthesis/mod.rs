@@ -10,7 +10,7 @@ use std::{
 
 use bundled_flags::{DepFlags, Packages, calc_bundled_flags, edges_out, pruned_shadows};
 use missing::{downloaded_again, missing_from_bundles, uncounted_copies};
-use replaced::{changes_what_replaced_packages_need, replaced_by_bundles};
+use replaced::{beside_replaced_packages, replaced_by_bundles};
 use serde_json::Value;
 
 use crate::{
@@ -135,7 +135,7 @@ pub(crate) fn synthesize_omitted_bundles(
         };
         let synth: BTreeSet<&str> = found.keys().map(String::as_str).collect();
         let bundlers: BTreeSet<&str> = found.values().map(|d| d.bundler.as_str()).collect();
-        if let Some(detail) = changes_what_replaced_packages_need(
+        let beside_replaced = match beside_replaced_packages(
             packages,
             aug_packages,
             &replaced,
@@ -143,10 +143,15 @@ pub(crate) fn synthesize_omitted_bundles(
             &bundlers,
             plan.legacy_peer_deps,
         ) {
-            return fallback(detail);
+            Ok(beside) => beside,
+            Err(detail) => return fallback(detail),
+        };
+        let mut flags = calc_bundled_flags(aug_packages, &synth, &bundlers, plan.legacy_peer_deps);
+        if flags.is_ok() && !beside_replaced.is_empty() {
+            let starts = bundlers.union(&beside_replaced).copied().collect();
+            flags = calc_bundled_flags(aug_packages, &synth, &starts, plan.legacy_peer_deps);
         }
-        let flags = match calc_bundled_flags(aug_packages, &synth, &bundlers, plan.legacy_peer_deps)
-        {
+        let flags = match flags {
             Ok(flags) => flags,
             Err(detail) => return fallback(detail),
         };

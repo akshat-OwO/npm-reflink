@@ -17,6 +17,7 @@ fn unusual_bundles_take_the_fast_path_and_match_npm() {
             "1.0.0",
             json!({ "dependencies": {
                 "tools": "1.0.0", "swaps": "1.0.0", "lacks": "1.0.0", "leaf": "2.0.0", "peer": "2.0.0",
+                "user": "2.0.0",
             } }),
             &[],
         ),
@@ -57,11 +58,18 @@ fn unusual_bundles_take_the_fast_path_and_match_npm() {
             "swaps",
             "1.0.0",
             json!({
-                "dependencies": { "inner": "1.0.0", "leaf": "^1.0.0" },
+                "dependencies": { "inner": "1.0.0", "leaf": "^1.0.0", "user": "1.0.0" },
                 "bundleDependencies": ["inner"],
             }),
             &[("inner", "1.0.0"), ("leaf", "1.0.0")],
         ),
+        package(
+            "user",
+            "1.0.0",
+            json!({ "dependencies": { "leaf": "^1.0.0" } }),
+            &[],
+        ),
+        package("user", "2.0.0", json!({}), &[]),
         package(
             "inner",
             "1.0.0",

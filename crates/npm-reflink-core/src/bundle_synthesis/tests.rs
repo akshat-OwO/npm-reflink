@@ -320,6 +320,25 @@ fn bundles_replace_locked_packages_only_when_nothing_else_changes() {
         "replaces a locked one that `node_modules/host/node_modules/other` needs",
     );
 
+    for (spec, accepted) in [
+        ("1.x || ^1.0.0", true),
+        ("^1.0.1", false),
+        ("latest", false),
+    ] {
+        let beside = lockfile(&json!({
+            inner: { "version": "1.0.2", "dev": true },
+            "node_modules/host/node_modules/other": {
+                "version": "1.0.0", "dev": true, "dependencies": { "inner": spec },
+            },
+        }));
+        let out = run(InstallCommand::Ci, &beside, &entry);
+        assert_eq!(
+            matches!(out, Synthesis::Lockfile { .. }),
+            accepted,
+            "{spec}: {out:?}"
+        );
+    }
+
     let older = lockfile(&json!({
         inner: {
             "version": "0.9.0", "dev": true, "resolved": "https://r/inner-0.9.0.tgz",
@@ -353,6 +372,33 @@ fn bundles_replace_locked_packages_only_when_nothing_else_changes() {
     let packages = synthesized_packages(run(InstallCommand::Ci, &disjoint.to_string(), &entry));
     assert!(packages.contains_key("node_modules/host/node_modules/other"));
     assert!(packages.contains_key(inner));
+}
+
+#[test]
+fn a_replaced_package_gets_its_flags_from_its_neighbours_too() {
+    let tmp = npm_reflink_testing::TempDir::new().unwrap();
+    let entry = bundler_entry(tmp.path());
+    let inner = "node_modules/host/node_modules/inner";
+    let mut lock: Value = serde_json::from_str(&lockfile(&json!({
+        inner: { "version": "1.0.2", "dev": true },
+        "node_modules/host/node_modules/other": {
+            "version": "1.0.0", "dev": true, "dependencies": { "inner": "^1.0.0" },
+        },
+    })))
+    .unwrap();
+    lock["packages"][BUNDLER]["dependencies"] = json!({ "other": "1.0.0", "@s/scoped": "1.0.0" });
+    lock["packages"][BUNDLER]["optionalDependencies"] = json!({ "inner": "1.0.0" });
+    let packages = synthesized_packages(run(InstallCommand::Ci, &lock.to_string(), &entry));
+    assert_eq!(packages[inner].get("optional"), None);
+    assert_eq!(packages[inner]["dev"], true);
+
+    lock["packages"][BUNDLER]["dependencies"] = json!({ "@s/scoped": "1.0.0" });
+    lock["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/host/node_modules/other");
+    let packages = synthesized_packages(run(InstallCommand::Ci, &lock.to_string(), &entry));
+    assert_eq!(packages[inner]["optional"], true);
 }
 
 #[test]

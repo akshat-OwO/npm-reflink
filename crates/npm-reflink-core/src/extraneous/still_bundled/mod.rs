@@ -34,3 +34,6 @@ pub(crate) fn comes_back_with_its_bundler(
                         .contains(location_folder_name(loc))
             })
 }
+
+#[cfg(test)]
+mod tests;

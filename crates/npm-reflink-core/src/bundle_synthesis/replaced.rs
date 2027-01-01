@@ -1,4 +1,5 @@
 use super::*;
+use crate::{eligibility::edge_specs, npm_semver::plainly_satisfies};
 
 pub(super) fn replaced_by_bundles<'a>(
     packages: &'a Packages<'a>,
@@ -47,17 +48,17 @@ fn collision(loc: &str, discovered: &Discovered) -> String {
     )
 }
 
-pub(super) fn changes_what_replaced_packages_need(
+pub(super) fn beside_replaced_packages<'a>(
     locked: &Packages<'_>,
-    augmented: &Packages<'_>,
+    augmented: &'a Packages<'a>,
     replaced: &BTreeSet<&str>,
     synth: &BTreeSet<&str>,
     bundlers: &BTreeSet<&str>,
     legacy_peer_deps: bool,
-) -> Option<String> {
+) -> Result<BTreeSet<&'a str>, String> {
     for loc in replaced {
         let (Some(listed), Some(shipped)) = (locked.get(*loc), augmented.get(*loc)) else {
-            return Some(format!("bundled package `{loc}` has no lockfile entry"));
+            return Err(format!("bundled package `{loc}` has no lockfile entry"));
         };
         let shipped_edges = edges_out(shipped, false, legacy_peer_deps);
         for (name, edge) in edges_out(listed, false, legacy_peer_deps) {
@@ -68,12 +69,13 @@ pub(super) fn changes_what_replaced_packages_need(
                 || shipped_edges.get(name) == Some(&edge)
                     && resolve_raw_dep_location(augmented, loc, name) == Some(to);
             if !still_needed {
-                return Some(format!(
+                return Err(format!(
                     "bundled package `{loc}` replaces a locked one that needs `{to}`"
                 ));
             }
         }
     }
+    let mut beside_replaced = BTreeSet::new();
     for bundler in bundlers {
         let prefix = format!("{bundler}/node_modules/");
         let beside = augmented
@@ -81,16 +83,24 @@ pub(super) fn changes_what_replaced_packages_need(
             .take_while(|(loc, _)| loc.starts_with(&prefix))
             .filter(|(loc, _)| !synth.contains(loc.as_ref()) && !bundlers.contains(loc.as_ref()));
         for (loc, entry) in beside {
-            for name in edges_out(entry, false, legacy_peer_deps).keys() {
-                if let Some(to) = resolve_raw_dep_location(augmented, loc, name)
-                    && replaced.contains(to)
-                {
-                    return Some(format!(
+            for (name, (spec, _)) in edge_specs(entry, false, legacy_peer_deps) {
+                let Some(to) = resolve_raw_dep_location(augmented, loc, name)
+                    .filter(|to| replaced.contains(to))
+                else {
+                    continue;
+                };
+                let shipped = augmented.get(to).filter(|shipped| shipped.name.is_none());
+                let accepts_it = shipped
+                    .and_then(|shipped| shipped.version.as_deref())
+                    .is_some_and(|version| plainly_satisfies(version, spec));
+                if !accepts_it {
+                    return Err(format!(
                         "bundled package `{to}` replaces a locked one that `{loc}` needs"
                     ));
                 }
+                beside_replaced.insert(loc.as_ref());
             }
         }
     }
-    None
+    Ok(beside_replaced)
 }

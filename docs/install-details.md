@@ -173,7 +173,7 @@ A dependency back to the bundler can make npm download other bundled packages ag
 
 A tarball can contain a package that npm installs separately. For a copy outside the bundle, the In-Process Resolver can reuse a fresh registry manifest and a matching Store Entry. Otherwise the hook asks npm for the exact registry version. It checks the Package Store and npm cache before downloading the tarball. The Fast-Path replaces the shipped files in the staging directory before publishing `node_modules`. Arborist reads the original manifests from the parent’s Store Entry for the lockfile and audit.
 
-A tarball can also contain a package that the lockfile lists separately under the bundler, often in another version. npm installs the tarball's copy. In the lockfiles it writes, the entry has `inBundle` and no `resolved` or `integrity`. The Fast-Path does this only if the listed package has no bundle, its dependencies are in the tarball or the copy needs them too, and only the bundler and its bundled packages need it. Otherwise npm can leave packages behind that nothing needs, and npm 12 can fail with `EALLOWREMOTE`, so npm handles the install.
+A tarball can also contain a package that the lockfile lists separately under the bundler, often in another version. npm installs the tarball's copy. In the lockfiles it writes, the entry has `inBundle` and no `resolved` or `integrity`. The Fast-Path does this only if the listed package has no bundle, its dependencies are in the tarball or the copy needs them too, and every other package that needs it accepts the copy's version. Otherwise npm can leave packages behind that nothing needs, and npm 12 can fail with `EALLOWREMOTE`, so npm handles the install.
 
 If a tarball replaces a skipped package with another version, the hook removes the skipped entry and its exclusive dependencies before Arborist saves. If npm would remove an installed package, npm handles the install.
 
@@ -220,6 +220,7 @@ An entry that nothing depends on is extraneous even if the lockfile doesn't mark
 
 - Without a lockfile, from 11.6.3 an unused optional peer can survive one install as `extraneous` in both files. The hook sends the omitted flags separately for platform and `--omit` checks. The next `npm install` removes it.
 - An orphan with no parent entry stays in the project lockfile and never installs.
+- A tarball can bundle a package that nothing depends on, such as `is-unicode-supported` in `@clack/prompts`. npm prunes its entry and finds the package again when it unpacks the tarball, so it stays in `node_modules` and in both lockfiles. The Fast-Path does the same if the bundler is always installed and names the package in `bundleDependencies`, the package has no dependencies, install script or bundle of its own, and nothing is omitted. Other cases go to npm.
 - A needed bundled package stays even if marked extraneous. Before 11.3.0 a skipped package missing from the Hidden Lockfile could cause that label.
 - Versions 11.5.0–11.6.2 prune packages marked both `peer` and `optional` when recalculating flags. A new resolution can keep one until the next install. Other flags reflect the walk before pruning.
 

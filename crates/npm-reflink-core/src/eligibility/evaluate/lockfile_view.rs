@@ -79,8 +79,15 @@ pub(super) fn prune_lockfile<'a>(
                 let unpacks_bundles = !resolved_by_npm
                     && effective.omit.is_empty()
                     && effective.install_strategy != InstallStrategy::Linked;
-                pruned
-                    .retain(|loc| !(unpacks_bundles && comes_back_with_its_bundler(packages, loc)));
+                if unpacks_bundles {
+                    let kept: Vec<&str> = pruned
+                        .iter()
+                        .copied()
+                        .filter(|loc| !pruned.contains(parent_resolve_dir(loc)))
+                        .filter(|loc| comes_back_with_its_bundler(packages, loc))
+                        .collect();
+                    pruned.retain(|loc| !kept.contains(loc));
+                }
                 (pruned, orphans)
             }),
         };

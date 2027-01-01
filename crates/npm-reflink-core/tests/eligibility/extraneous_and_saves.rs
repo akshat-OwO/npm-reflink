@@ -269,6 +269,30 @@ fn a_bundled_package_marked_extraneous_stays_with_its_bundler() {
 }
 
 #[test]
+fn a_bundled_package_nothing_needs_stays_unless_something_is_omitted() {
+    let root = json!({"name": "root", "version": "1.0.0", "dependencies": {"host": "1.0.0"}});
+    let unneeded = "node_modules/host/node_modules/unneeded";
+    let dir = TempDir::new().unwrap();
+    write_json(&dir.path().join("package.json"), &root);
+    let lock = json!({
+        "lockfileVersion": 3, "name": "root", "version": "1.0.0", "requires": true,
+        "packages": {
+            "": root,
+            "node_modules/host": reg_entry_extra("host", "1.0.0", json!({"bundleDependencies": ["unneeded"]})),
+            unneeded: {"version": "1.0.0", "extraneous": true, "inBundle": true},
+        },
+    });
+    for command in ["ci", "install"] {
+        for (args, stays) in [(&[][..], true), (&["--omit=dev"], false)] {
+            write_json(&dir.path().join("package-lock.json"), &lock);
+            let argv: Vec<&str> = [command].into_iter().chain(args.iter().copied()).collect();
+            let planned = planned_paths(&eval_with_npm(dir.path(), "12.2.3", &argv));
+            assert_eq!(planned.iter().any(|loc| loc == unneeded), stays, "{argv:?}");
+        }
+    }
+}
+
+#[test]
 fn ci_extraneous_probe_reads_npm_ci_js_before_the_version() {
     let (_install, rt) = npm_runtime_with_version("11.21.3");
     assert_eq!(rt.ci_prunes_extraneous(), Some(true));
