@@ -30,6 +30,8 @@ pub(super) struct PlanBuilder<'a, 's, S> {
     prefetch: BTreeMap<String, PrefetchSpec>,
     registry_manifests: BTreeMap<String, RegistryManifest>,
     integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    without_sha512: Vec<WithoutSha512>,
+    updates_hoisted_tree: std::cell::OnceCell<bool>,
     edge_names: BTreeMap<String, EdgeName>,
     omitted: BTreeSet<String>,
     link_target_bins: BTreeSet<String>,
@@ -428,6 +430,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             prefetch: built.prefetch,
             registry_manifests: built.registry_manifests,
             integrity_fetches: built.integrity_fetches,
+            without_sha512: built.without_sha512,
             edge_names: built.edge_names,
             omitted: built.omitted,
             omission: &omission,
@@ -478,6 +481,9 @@ mod stage;
 use stage::*;
 
 mod tarball;
+
+mod without_sha512;
+use without_sha512::WithoutSha512;
 
 mod local_tarball;
 pub(crate) use local_tarball::local_tarball_path;

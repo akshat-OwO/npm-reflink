@@ -5,6 +5,7 @@ pub(super) struct BuiltPlanStage {
     pub(super) prefetch: BTreeMap<String, PrefetchSpec>,
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    pub(super) without_sha512: BTreeMap<String, IneligibleReason>,
     pub(super) edge_names: BTreeMap<String, EdgeName>,
     pub(super) omitted: BTreeSet<String>,
     pub(super) link_target_bins: BTreeSet<String>,
@@ -72,6 +73,8 @@ pub(super) fn build_plan_stage<'a>(
         prefetch: BTreeMap::new(),
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
+        without_sha512: Vec::new(),
+        updates_hoisted_tree: std::cell::OnceCell::new(),
         edge_names: BTreeMap::new(),
         omitted: BTreeSet::new(),
         link_target_bins: BTreeSet::new(),
@@ -85,6 +88,7 @@ pub(super) fn build_plan_stage<'a>(
     let (opt_os, opt_cpu, opt_libc) = skip_inputs.host;
     let links = check_links(&context, engine_eval, opt_os, opt_cpu, opt_libc);
     builder.plan_entries(&context, links, engine_eval)?;
+    let without_sha512 = builder.settle_without_sha512(&context)?;
     let PlanBuilder {
         nodes,
         prefetch,
@@ -153,6 +157,7 @@ pub(super) fn build_plan_stage<'a>(
         prefetch,
         registry_manifests,
         integrity_fetches,
+        without_sha512,
         edge_names,
         omitted,
         link_target_bins,

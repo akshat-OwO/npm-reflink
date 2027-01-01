@@ -1,5 +1,6 @@
 use super::{
     local_tarball::{check_local_tarball, local_tarball_path},
+    without_sha512::{FetchOnMiss, WithoutSha512, unplanned_script},
     *,
 };
 use crate::policy::{EdgeName, version_from_tgz};
@@ -40,12 +41,6 @@ pub(super) fn tarball_integrity(
 const NAMED_BY_DEPENDENTS: &str =
     "npm names it for `allowScripts` after the packages that depend on it";
 
-struct FetchOnMiss {
-    source: TarballSource,
-    allow_remote_all: bool,
-    is_root: bool,
-}
-
 impl PlanContext<'_> {
     fn leaves_an_alias_unnamed(
         &self,
@@ -72,39 +67,6 @@ impl PlanContext<'_> {
 }
 
 impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
-    fn miss(
-        &mut self,
-        loc_str: &str,
-        folder_name: &str,
-        entry: &LockfilePackage<'_>,
-        fetch_on_miss: Option<FetchOnMiss>,
-        reason: IneligibleReason,
-    ) -> Result<(), IneligibleReason> {
-        match (fetch_on_miss, self.lookup.fetches_miss()) {
-            (Some(fetch), true) => {
-                self.integrity_fetches.insert(
-                    loc_str.to_owned(),
-                    IntegrityFetch {
-                        name: folder_name.to_owned(),
-                        package_name: entry.name.as_deref().unwrap_or(folder_name).to_owned(),
-                        version: entry.version.as_deref().map(str::to_owned),
-                        source: fetch.source,
-                        integrity: entry
-                            .integrity
-                            .as_deref()
-                            .filter(|raw| !raw.is_empty())
-                            .map(str::to_owned),
-                        allow_remote_all: fetch.allow_remote_all,
-                        is_root: fetch.is_root,
-                        has_install_script: entry.has_install_script,
-                        reason,
-                    },
-                );
-                Ok(())
-            }
-            _ => self.sink.report(reason),
-        }
-    }
     pub(in crate::eligibility) fn derived(
         lockfile: Option<&str>,
         found: FoundIntegrity,
@@ -286,8 +248,10 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
         let is_old_enough = age.is_ok();
         if let Err(why) = age {
             let reason = missing_resolved(loc_str, &release_age_detail(&why));
-            self.miss(loc_str, &folder_name, entry, fetch_on_miss(), reason)?;
+            let fetch = self.fetch_of(&folder_name, entry, fetch_on_miss(), &reason);
+            self.fetch_or_report(loc_str, fetch, reason)?;
         }
+        let mut missed = None;
         let parsed_integrity = match lock_integrity {
             _ if !is_old_enough => None,
             Some(raw_integrity) => match Integrity::parse(raw_integrity) {
@@ -304,17 +268,11 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                         }) {
                             Ok(found) => Some(Self::derived(Some(raw_integrity), found)),
                             Err(detail) => {
-                                self.miss(
-                                    loc_str,
-                                    &folder_name,
-                                    entry,
-                                    fetch_on_miss(),
-                                    IneligibleReason::UnsupportedIntegrity {
-                                        path: loc_str.to_owned(),
-                                        integrity: raw_integrity.to_owned(),
-                                        detail: format!("only `sha1`: {detail}"),
-                                    },
-                                )?;
+                                missed = Some(IneligibleReason::UnsupportedIntegrity {
+                                    path: loc_str.to_owned(),
+                                    integrity: raw_integrity.to_owned(),
+                                    detail: format!("only `sha1`: {detail}"),
+                                });
                                 None
                             }
                         }
@@ -344,32 +302,38 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
                 match found {
                     Ok(found) => Some(Self::derived(None, found)),
                     Err(detail) => {
-                        self.miss(
-                            loc_str,
-                            &folder_name,
-                            entry,
-                            fetch_on_miss(),
-                            IneligibleReason::MissingIntegrity {
-                                path: loc_str.to_owned(),
-                                detail,
-                            },
-                        )?;
+                        missed = Some(IneligibleReason::MissingIntegrity {
+                            path: loc_str.to_owned(),
+                            detail,
+                        });
                         None
                     }
                 }
             }
         };
-        let (false, Ok(resolved), Some((parsed_integrity, derived))) =
-            (blocked, resolved, parsed_integrity)
-        else {
+        let mut without_sha512 = None;
+        if let Some(reason) = missed {
+            let fetch = self.fetch_of(&folder_name, entry, fetch_on_miss(), &reason);
+            if !blocked && resolved.is_ok() && self.updates_hoisted_tree(ctx) {
+                without_sha512 = Some((reason, fetch));
+            } else {
+                self.fetch_or_report(loc_str, fetch, reason)?;
+            }
+        }
+        let bits = match parsed_integrity {
+            Some((sha512, derived)) => Some((sha512.to_sri(), derived)),
+            None => without_sha512.is_some().then(|| {
+                let derived = DerivedIntegrity {
+                    lockfile: lock_integrity.map(str::to_owned),
+                    sha1: None,
+                };
+                (String::new(), Some(derived))
+            }),
+        };
+        let (false, Ok(resolved), Some((integrity, derived))) = (blocked, resolved, bits) else {
             if entry.has_install_script {
-                self.sink.unplanned_script_entry(|| UnplannedScriptEntry {
-                    path: loc_str.to_owned(),
-                    name: folder_name,
-                    version: entry.version.as_deref().map(str::to_owned),
-                    resolved: entry.resolved.as_deref().map(str::to_owned),
-                    in_bundle: entry.in_bundle,
-                });
+                self.sink
+                    .unplanned_script_entry(|| unplanned_script(loc_str, &folder_name, entry));
             }
             return Ok(());
         };
@@ -412,12 +376,12 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             );
         }
 
-        self.nodes.push(PlannedNode {
+        let node = PlannedNode {
             path: loc_str.to_owned(),
             name: folder_name,
             version: entry.version.as_deref().map(str::to_owned),
             kind: PlannedNodeKind::Package {
-                integrity: parsed_integrity.to_sri(),
+                integrity,
                 resolved: resolved.map(str::to_owned),
                 derived,
             },
@@ -430,7 +394,15 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             dev_optional: entry.dev_optional,
             optional_set,
             bins,
-        });
+        };
+        match without_sha512 {
+            Some((reason, fetch)) => self.without_sha512.push(WithoutSha512 {
+                node,
+                reason,
+                fetch,
+            }),
+            None => self.nodes.push(node),
+        }
         Ok(())
     }
 }

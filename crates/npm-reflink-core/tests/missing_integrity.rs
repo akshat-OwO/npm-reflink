@@ -77,6 +77,10 @@ impl Project {
     }
 
     fn evaluate_dirs(&self, dirs: &IntegrityDirs) -> (Eligibility, usize) {
+        self.evaluate_command("ci", dirs)
+    }
+
+    fn evaluate_command(&self, command: &str, dirs: &IntegrityDirs) -> (Eligibility, usize) {
         let runtime = NpmRuntime {
             node_exec_path: "/nonexistent-npm-reflink/bin/node".into(),
             npm_dir: "/nonexistent-npm-reflink/lib/node_modules/npm".into(),
@@ -84,7 +88,7 @@ impl Project {
         };
         let evaluated = evaluate_dir_with_integrity_dirs(
             &self.dir,
-            Some("ci"),
+            Some(command),
             &[],
             Platform::new("darwin", "arm64", None::<String>),
             &BTreeMap::new(),
@@ -305,6 +309,61 @@ fn misses_with_resolved_are_fetched_when_the_run_can_prefetch() {
         Eligibility::Ineligible(IneligibleReason::MissingIntegrity { ref path, .. })
             if path == "node_modules/bare"
     ));
+}
+
+#[test]
+fn an_install_needs_no_sha512_for_what_npm_keeps() {
+    const KEPT: [&str; 4] = ["@scope/pkg", "bare", "old", "plain"];
+    let p = project("");
+    let lock = fs::read_to_string(p.dir.join("package-lock.json")).unwrap();
+    let hidden_lockfile = p.dir.join("node_modules/.package-lock.json");
+    let install = |command: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut hidden: serde_json::Value = serde_json::from_str(&lock).unwrap();
+        hidden["packages"].as_object_mut().unwrap().remove("");
+        edit(&mut hidden["packages"]);
+        fs::write(&hidden_lockfile, hidden.to_string()).unwrap();
+        p.evaluate_command(command, &p.dirs()).0
+    };
+    for name in KEPT {
+        fs::create_dir_all(p.dir.join("node_modules").join(name)).unwrap();
+    }
+
+    let Eligibility::Eligible(plan) = install("install", &|_| {}) else {
+        panic!("expected eligible");
+    };
+    let kept = KEPT.map(|name| format!("node_modules/{name}"));
+    assert!(plan.without_sha512.keys().eq(&kept));
+    assert!(plan.integrity_fetches.is_empty());
+    assert!(matches!(install("ci", &|_| {}), Eligibility::Ineligible(_)));
+
+    let sha1 = Sha1Digest([0; 20]).to_sri();
+    let sha1 = Some(sha1.as_str());
+    for (case, name, field, value) in [
+        ("only the tree has one", "bare", "integrity", sha1),
+        ("only the lockfile has one", "old", "integrity", None),
+        ("another integrity", "old", "integrity", sha1),
+        ("another version", "plain", "version", Some("0.9.0")),
+        (
+            "another URL",
+            "bare",
+            "resolved",
+            Some("https://a.test/b.tgz"),
+        ),
+        ("only the lockfile has a URL", "bare", "resolved", None),
+    ] {
+        let path = format!("node_modules/{name}");
+        let decision = install("install", &|packages| {
+            let entry = packages[path.as_str()].as_object_mut().unwrap();
+            match value {
+                Some(value) => entry.insert(field.to_owned(), value.into()),
+                None => entry.remove(field),
+            };
+        });
+        let Eligibility::Ineligible(reason) = decision else {
+            panic!("{case}: expected ineligible");
+        };
+        assert!(reason.to_string().contains(&path), "{case}: {reason}");
+    }
 }
 
 fn sources_to_fetch(p: &Project) -> Vec<(String, TarballSource)> {

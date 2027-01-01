@@ -110,6 +110,8 @@ pub struct Plan {
     #[serde(skip)]
     pub integrity_fetches: BTreeMap<String, IntegrityFetch>,
     #[serde(skip)]
+    pub without_sha512: BTreeMap<String, IneligibleReason>,
+    #[serde(skip)]
     pub(crate) edge_names: BTreeMap<String, EdgeName>,
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
@@ -490,4 +492,5 @@ impl Plan {
 }
 
 mod node;
+mod without_sha512;
 pub use node::*;

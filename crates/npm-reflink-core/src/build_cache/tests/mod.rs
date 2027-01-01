@@ -302,6 +302,7 @@ fn plan(nodes: Vec<PlannedNode>) -> Plan {
         prefetch: BTreeMap::new(),
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
+        without_sha512: BTreeMap::new(),
         edge_names: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),
@@ -343,10 +344,8 @@ fn packages(
         .iter()
         .map(|(path, deps, peers)| {
             let range = |names: &[&str]| -> BTreeMap<Cow<'static, str>, Cow<'static, str>> {
-                names
-                    .iter()
-                    .map(|n| (Cow::Owned((*n).to_owned()), Cow::Borrowed("*")))
-                    .collect()
+                let any = |n: &&str| ((*n).to_owned().into(), "*".into());
+                names.iter().map(any).collect()
             };
             let pkg = LockfilePackage {
                 dependencies: range(deps).into(),

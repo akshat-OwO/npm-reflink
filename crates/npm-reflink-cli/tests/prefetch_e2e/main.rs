@@ -22,6 +22,8 @@ use support::*;
 #[cfg(test)]
 mod certificates;
 #[cfg(test)]
+mod installed_tree;
+#[cfg(test)]
 mod native_fetch;
 #[cfg(test)]
 mod offered_fetch;

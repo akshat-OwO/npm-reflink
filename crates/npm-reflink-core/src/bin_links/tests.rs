@@ -29,6 +29,7 @@ pub(super) fn make_plan(nodes: Vec<PlannedNode>) -> Plan {
         prefetch: BTreeMap::new(),
         registry_manifests: BTreeMap::new(),
         integrity_fetches: BTreeMap::new(),
+        without_sha512: BTreeMap::new(),
         edge_names: BTreeMap::new(),
         omitted: Default::default(),
         unlisted: Default::default(),

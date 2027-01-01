@@ -233,12 +233,17 @@ pub(super) fn preflight(
     let required_nm_roots = collect_top_nm_roots(&ctx.plan);
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
-        && ((opts.post_resolve() && has_session) || ctx.updates_tree(&required_nm_roots))
+        && ((opts.post_resolve() && has_session)
+            || (!ctx.plan.plans_what_it_fetches() && ctx.updates_tree(&required_nm_roots)))
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())
                 .with_all_reasons(opts, &ctx.owned),
         );
+    }
+    let reads_store_first = ctx.plan_only || !ctx.plan.unpack_skips.unread_bundlers.is_empty();
+    if reads_store_first && let Some(reason) = ctx.plan.without_sha512.values().next() {
+        return ControlFlow::Break(ctx.emit_fallback(&reason.to_string()));
     }
     ControlFlow::Continue(required_nm_roots)
 }
@@ -283,7 +288,7 @@ pub(super) fn noop_or_in_place(
     let mut in_place: Option<InPlace> = None;
 
     let checks_tree = ctx.plan.command == InstallCommand::Install
-        && ctx.plan.integrity_fetches.is_empty()
+        && ctx.plan.plans_what_it_fetches()
         && !ctx.plan_only;
     let mut tree_state = None;
     if checks_tree {
@@ -417,9 +422,10 @@ pub(super) fn noop_or_in_place(
                     }
                     let all_mutable = !ctx.plan.ignore_scripts
                         && root_has_project_scripts(&ctx.manifests.root, &opts.cwd);
-                    ctx.plan
-                        .nodes
-                        .retain(|node| keep.contains(node.path.as_str()));
+                    if let Err(reason) = ctx.plan.stage_only(&keep) {
+                        drop(lock);
+                        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason.to_string())));
+                    }
                     ctx.plan.skipped_parent_dirs.clear();
                     in_place = Some(InPlace {
                         full,
@@ -434,6 +440,11 @@ pub(super) fn noop_or_in_place(
         }
     }
 
+    if in_place.is_none()
+        && let Some(reason) = ctx.plan.without_sha512.values().next()
+    {
+        return Ok(ControlFlow::Break(ctx.emit_fallback(&reason.to_string())));
+    }
     let planned = in_place.as_ref().map_or(&ctx.plan, |update| &update.full);
     if !can_commit_plan_safely(&opts.cwd, planned, &ctx.manifests, required_nm_roots) {
         return Ok(ControlFlow::Break(ctx.emit_fallback(UNSAFE_COMMIT_REASON)));

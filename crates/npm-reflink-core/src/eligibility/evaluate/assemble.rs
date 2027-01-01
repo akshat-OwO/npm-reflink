@@ -30,6 +30,7 @@ pub(super) struct Assembly<'a> {
     pub(super) prefetch: BTreeMap<String, PrefetchSpec>,
     pub(super) registry_manifests: BTreeMap<String, RegistryManifest>,
     pub(super) integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    pub(super) without_sha512: BTreeMap<String, IneligibleReason>,
     pub(super) edge_names: BTreeMap<String, EdgeName>,
     pub(super) omitted: BTreeSet<String>,
     pub(super) omission: &'a Omission<'a>,
@@ -76,6 +77,7 @@ pub(super) fn assemble(
         prefetch,
         registry_manifests,
         integrity_fetches,
+        without_sha512,
         edge_names,
         omitted,
         omission,
@@ -267,6 +269,7 @@ pub(super) fn assemble(
         prefetch,
         registry_manifests,
         integrity_fetches,
+        without_sha512,
         edge_names,
         omitted,
         unlisted: omission

@@ -151,6 +151,8 @@ fn same_bits(
     ideal_resolved: Option<&str>,
     actual_resolved: Option<&str>,
 ) -> bool {
+    let ideal_integrity = ideal_integrity.filter(|raw| !raw.is_empty());
+    let actual_integrity = actual_integrity.filter(|raw| !raw.is_empty());
     if ideal_integrity.is_none() && actual_integrity.is_none() {
         return match (ideal_resolved, actual_resolved) {
             (None, None) => true,
