@@ -5,8 +5,10 @@ use std::{
     time::SystemTime,
 };
 
+use super::is_missing;
 use crate::{
     counters::{self, Counter},
+    eligibility::is_inside_node_modules,
     hidden_lockfile::{HIDDEN_LOCKFILE_REL, MTIME_JITTER},
     lockfile::{Lockfile, LockfilePackage},
 };
@@ -98,16 +100,18 @@ pub(super) fn tree_trust(
         }
     }
     for rel in extra {
-        if !walk.visit(rel) {
+        if !is_missing(cwd, rel) && !walk.visit(rel) {
             return TreeTrust::Broken;
         }
     }
     if !old.iter().all(|(loc, entry)| {
         let on_disk = walk.seen.contains(loc.as_ref());
+        let rereads = !on_disk && !is_inside_node_modules(loc) && is_missing(cwd, loc);
+        walk.newer_linked_folder |= rereads;
         if entry.ideally_inert {
             !on_disk
         } else {
-            on_disk
+            on_disk || rereads
         }
     }) {
         return TreeTrust::Broken;

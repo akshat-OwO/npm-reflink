@@ -93,6 +93,7 @@ pub(super) fn prune_lockfile<'a>(
 
 pub(super) struct FlaggedView<'p> {
     pub(super) unneeded: BTreeSet<&'p str>,
+    pub(super) unlinked_folders: BTreeSet<&'p str>,
     pub(super) recomputed_flags: BTreeMap<String, DepFlags>,
     pub(super) calculated: Option<Vec<DepFlags>>,
 }
@@ -107,7 +108,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     config: &NpmConfig,
     effective: &EffectiveConfig,
     packages: &'p Packages<'a>,
-    workspace_paths: &BTreeSet<String>,
+    workspaces: &Workspaces,
     graph: &LockfileGraph<'_>,
     flag_graph: &LazyFlagGraph<'g, 'p>,
     unpruned: &UnprunedFlags<'_>,
@@ -116,6 +117,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     resolved_by_npm: bool,
     known: KnownPackages<'_>,
 ) -> Result<FlaggedView<'p>, IneligibleReason> {
+    let workspace_paths = &workspaces.on_disk;
     let mut verified = overrides.is_some();
     let crate::overrides::VerifiedOverrides {
         overridden,
@@ -195,7 +197,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
         } = recompute_dep_flags(
             sink,
             packages,
-            workspace_paths,
+            workspaces,
             effective.legacy_peer_deps,
             flag_graph,
             unpruned,
@@ -220,11 +222,42 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
         });
     }
 
+    let unlinked_folders = unlinked_by_npm(sink, config, packages, &unneeded)?;
     Ok(FlaggedView {
         unneeded,
+        unlinked_folders,
         recomputed_flags,
         calculated,
     })
+}
+
+fn unlinked_by_npm<'p>(
+    sink: &mut impl ReasonSink,
+    config: &NpmConfig,
+    packages: &Packages<'_>,
+    unneeded: &BTreeSet<&'p str>,
+) -> Result<BTreeSet<&'p str>, IneligibleReason> {
+    let folders: BTreeSet<&str> = unneeded
+        .iter()
+        .copied()
+        .filter(|loc| !is_inside_node_modules(loc))
+        .collect();
+    if folders.is_empty() {
+        return Ok(folders);
+    }
+    let rule = config.unlinked_folders().unwrap_or(UnlinkedFolders::Kept);
+    let kept: BTreeSet<&str> = folders
+        .into_iter()
+        .filter(|loc| rule.keeps(packages, loc))
+        .collect();
+    if let Some(loc) = kept.first().filter(|_| rule != UnlinkedFolders::Kept) {
+        sink.report(IneligibleReason::ExtraneousPackage {
+            path: (*loc).to_owned(),
+            detail: "its folder is missing, and another folder the lockfile lists contains it"
+                .to_owned(),
+        })?;
+    }
+    Ok(kept)
 }
 
 pub(in crate::eligibility) fn packages_of<'l, 'a>(

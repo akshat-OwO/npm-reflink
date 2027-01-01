@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +29,29 @@ pub struct PublishedTree {
     pub identity: Option<FsIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile: Option<FsIdentity>,
+}
+
+impl PublishedTree {
+    pub(crate) fn of_created(cwd: &Path, folders: &[PathBuf]) -> Vec<Self> {
+        let is_outermost = |folder: &&PathBuf| {
+            folder
+                .parent()
+                .is_none_or(|parent| !folders.iter().any(|other| other == parent))
+        };
+        folders
+            .iter()
+            .filter(is_outermost)
+            .filter_map(|folder| {
+                Some(Self {
+                    path: folder.strip_prefix(cwd).ok()?.to_str()?.to_owned(),
+                    existed: false,
+                    was_non_directory: false,
+                    identity: fs_identity(folder),
+                    lockfile: None,
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -50,6 +50,8 @@ mod local_tarballs;
 #[cfg(test)]
 mod manifests_and_overrides;
 #[cfg(test)]
+mod missing_workspaces;
+#[cfg(test)]
 mod omitted_packages;
 #[cfg(test)]
 mod other_registries;

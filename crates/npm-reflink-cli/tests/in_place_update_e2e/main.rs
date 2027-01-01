@@ -37,6 +37,8 @@ mod links_to_the_root;
 #[cfg(test)]
 mod lockfile_drift;
 #[cfg(test)]
+mod missing_folders;
+#[cfg(test)]
 mod post_resolve;
 #[cfg(test)]
 mod private_files;

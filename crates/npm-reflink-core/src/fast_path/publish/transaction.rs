@@ -10,7 +10,7 @@ use std::{
 use crate::{
     fast_path::{
         DETACH_DELETE_MIN_ENTRIES,
-        in_place::{IN_PLACE_OLD_MARKER, in_place_temp},
+        in_place::{CreatedDirs, IN_PLACE_OLD_MARKER, in_place_temp},
         materialize::root_last,
         materializer::{PackageMaterializer, SwapHandle, SwapHandleKind},
         publish::{
@@ -29,6 +29,7 @@ pub(crate) struct StagingGuard<'a> {
     materializer: &'a dyn PackageMaterializer,
     active: BTreeMap<String, PathBuf>,
     created: Vec<StagedRoot>,
+    parents: CreatedDirs,
 }
 
 impl<'a> StagingGuard<'a> {
@@ -37,7 +38,22 @@ impl<'a> StagingGuard<'a> {
             materializer,
             active: BTreeMap::new(),
             created: Vec::new(),
+            parents: CreatedDirs {
+                dirs: Vec::new(),
+                armed: true,
+            },
         }
+    }
+
+    pub(crate) fn create_parent(&mut self, tree: &Path) -> Result<(), FastPathError> {
+        let umask = self.materializer.umask();
+        tree.parent()
+            .map_or(Ok(()), |parent| self.parents.ensure(parent, umask))
+    }
+
+    pub(crate) fn keep_parents(&mut self) -> Vec<PathBuf> {
+        self.parents.armed = false;
+        std::mem::take(&mut self.parents.dirs)
     }
 
     pub(crate) fn track(&mut self, key: String, path: PathBuf) {

@@ -298,7 +298,7 @@ pub(crate) fn pruned_locations<'a>(
             pruned.insert(loc);
         }
     }
-    check_prunable(packages, &pruned, workspace_paths)?;
+    check_prunable(packages, &pruned, workspace_paths, &BTreeSet::new())?;
     let kept: Vec<&'a str> = pruned
         .iter()
         .copied()
@@ -326,12 +326,15 @@ fn has_unbundled_ancestor_in(
 pub(crate) fn unneeded_locations<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     workspace_paths: &BTreeSet<String>,
+    missing_workspaces: &BTreeSet<String>,
     legacy_peer_deps: bool,
     unneeded: &BTreeSet<&'a str>,
 ) -> Result<BTreeSet<&'a str>, (String, String)> {
     for &loc in unneeded {
         let parent = parent_resolve_dir(loc);
-        let why = if !is_inside_node_modules(loc) {
+        let why = if missing_workspaces.contains(loc) {
+            continue;
+        } else if !is_inside_node_modules(loc) {
             "the entry is outside `node_modules`"
         } else if !parent.is_empty() && !packages.contains_key(parent) {
             "its parent folder has no entry"
@@ -349,7 +352,7 @@ pub(crate) fn unneeded_locations<'a>(
                 .any(|loc| unneeded.contains(loc))
         })
         .collect();
-    check_prunable(packages, &pruned, workspace_paths)?;
+    check_prunable(packages, &pruned, workspace_paths, missing_workspaces)?;
     let mut candidate = String::new();
     for (loc, entry) in packages {
         let loc = loc.as_ref();
@@ -375,10 +378,15 @@ fn check_prunable(
     packages: &BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     pruned: &BTreeSet<&str>,
     workspace_paths: &BTreeSet<String>,
+    missing_workspaces: &BTreeSet<String>,
 ) -> Result<(), (String, String)> {
+    let goes_with_its_folder = |entry| {
+        resolve_link_target(packages, entry)
+            .is_some_and(|target| missing_workspaces.contains(target) && pruned.contains(target))
+    };
     for (loc, entry) in packages {
         let loc = loc.as_ref();
-        if pruned.contains(loc) && entry.link {
+        if pruned.contains(loc) && entry.link && !goes_with_its_folder(entry) {
             return Err((loc.to_owned(), "the entry is a link".to_owned()));
         }
         if pruned.contains(loc) && workspace_paths.contains(loc) {

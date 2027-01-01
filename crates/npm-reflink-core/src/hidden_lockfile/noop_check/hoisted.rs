@@ -14,7 +14,7 @@ use crate::{
     },
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, RootHeader, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
-    reconcile::reread_installed_tree,
+    reconcile::{has_unread_version, lists_unlinked_folder, reread_installed_tree},
 };
 
 pub(super) fn is_hoisted_tree_up_to_date(
@@ -326,6 +326,13 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
     let rereads = newer_workspace || lacks_unshipped || listed_skips.npm_rereads_the_tree();
+    if (rereads || lists_unlinked_folder(plan))
+        && workspace_targets
+            .iter()
+            .any(|(folder, version)| has_unread_version(cwd, folder, *version))
+    {
+        return false;
+    }
     let bundle_licenses = if rereads {
         let Some(licenses) = reread_installed_tree(cwd, hidden_pkgs, plan, &unshipped.locs) else {
             return false;

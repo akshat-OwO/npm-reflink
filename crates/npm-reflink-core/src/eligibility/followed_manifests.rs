@@ -1,6 +1,6 @@
 use super::*;
 
-type Synced = Result<BTreeSet<String>, IneligibleReason>;
+type Synced = Result<Workspaces, IneligibleReason>;
 
 pub(super) fn sync_with_manifests<'a>(
     sink: &mut impl ReasonSink,
@@ -8,22 +8,23 @@ pub(super) fn sync_with_manifests<'a>(
     effective: &EffectiveConfig,
     lockfile: &Lockfile<'a>,
     manifests: &'a ProjectManifests<'a>,
+    cwd: Option<&Path>,
     resolved_by_npm: bool,
-) -> Result<(Option<Lockfile<'a>>, BTreeSet<String>), IneligibleReason> {
-    let mut synced = check(cmd, effective, lockfile, manifests)?;
+) -> Result<(Option<Lockfile<'a>>, Workspaces), IneligibleReason> {
+    let mut synced = check(cmd, effective, lockfile, manifests, cwd)?;
     let is_behind = matches!(synced, Err(IneligibleReason::ManifestOutOfSync { .. }));
     let followed = (is_behind && cmd == InstallCommand::Ci && !resolved_by_npm)
         .then(|| follow_manifests(lockfile, manifests))
         .flatten();
     if let Some(followed) = &followed {
-        synced = check(cmd, effective, followed, manifests)?;
+        synced = check(cmd, effective, followed, manifests, cwd)?;
     }
     let packages = packages_of(followed.as_ref().unwrap_or(lockfile))?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
-    let workspace_paths = sink.check(synced, || {
-        fallback_workspace_paths(packages, root_lock, manifests)
+    let workspaces = sink.check(synced, || {
+        fallback_workspaces(packages, root_lock, manifests, cwd)
     })?;
-    Ok((followed, workspace_paths))
+    Ok((followed, workspaces))
 }
 
 fn check(
@@ -31,23 +32,33 @@ fn check(
     effective: &EffectiveConfig,
     lockfile: &Lockfile<'_>,
     manifests: &ProjectManifests<'_>,
+    cwd: Option<&Path>,
 ) -> Result<Synced, IneligibleReason> {
     let packages = packages_of(lockfile)?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
     Ok(
-        check_manifests_in_sync(cmd, packages, root_lock, manifests).and_then(|paths| {
-            reject_linked_unnamed_workspaces(effective, manifests)?;
-            Ok(paths)
+        check_manifests_in_sync(cmd, packages, root_lock, manifests, cwd).and_then(|workspaces| {
+            reject_linked_workspaces(effective, manifests, &workspaces.missing)?;
+            Ok(workspaces)
         }),
     )
 }
 
-fn reject_linked_unnamed_workspaces(
+fn reject_linked_workspaces(
     effective: &EffectiveConfig,
     manifests: &ProjectManifests<'_>,
+    missing: &BTreeSet<String>,
 ) -> Result<(), IneligibleReason> {
     if effective.install_strategy != InstallStrategy::Linked {
         return Ok(());
+    }
+    if let Some(path) = missing.first() {
+        return Err(IneligibleReason::WorkspaceOutOfSync {
+            detail: format!(
+                "the folder of workspace `{path}` is missing, and `install-strategy=linked` \
+                 installs it differently"
+            ),
+        });
     }
     let unnamed = manifests
         .workspaces

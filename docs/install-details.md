@@ -114,7 +114,7 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 
 `npm-reflink plan` names the condition when a link sends the install to npm:
 
-- The folder is missing, or it has no `package.json` and its lockfile entry isn't empty.
+- The folder is missing or has no `package.json`, except as [described below](#folders-missing-from-the-checkout).
 - The link is optional and npm would run the folder's scripts. When one fails, npm removes the link and continues.
 - The folder is outside the project and has commands (`bin`) or install scripts, or the lockfile lists packages inside it.
 - The folder is outside the project and is reached through a symlink.
@@ -124,6 +124,24 @@ A folder outside the project, such as `file:..`, only gets a link. npm doesn't i
 - A dependency asks for another folder or for a version the folder doesn't have.
 - npm skips the folder's package on this platform or Node version, or the lockfile marks the folder extraneous.
 - `install-strategy=linked`, or an `allow-directory` value that refuses the link.
+
+### Folders missing from the checkout
+
+A lockfile can list workspaces and linked folders that aren't on disk, for example Git submodules that weren't checked out or `../` folders of another repository. npm takes the folder's dependencies from the lockfile, and the Fast-Path does the same:
+
+- **Something depends on the folder.** npm creates the link, which then points at nothing, and installs the folder's packages. Packages that can't be shared with the root go in the folder's own `node_modules`, which creates the folder. When a script fails, npm removes the folders it created. npm skips the folder's commands.
+- **Nothing depends on it.** A missing workspace isn't a workspace to npm. npm leaves out its link and the packages only it needs, and treats its entry like one of a folder nothing links to.
+
+npm can't trust the Hidden Lockfile while a link points at nothing. It makes the link again on every install and reports `changed 1 package` for each. The Fast-Path does too, so these installs aren't up-to-date installs.
+
+npm does the install in these cases:
+
+- The lockfile entry has an install script and scripts can run.
+- A symlink or a file is in the folder's path.
+- The folder exists without a `package.json`, lies outside the project or holds a command from its lockfile entry.
+- npm would save another entry for the folder.
+- `install-strategy=linked`.
+- An existing `node_modules` lacks the link, or has packages of a folder that is no longer needed.
 
 ### Folders nothing links to any more
 

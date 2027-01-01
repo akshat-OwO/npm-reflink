@@ -8,7 +8,7 @@ use std::{
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use super::is_unchanged;
+use super::{is_missing, is_unchanged};
 use crate::{
     counters::{self, Counter},
     eligibility::{Plan, PlannedNodeKind, is_inside_node_modules},
@@ -29,7 +29,7 @@ pub(crate) fn reread_installed_tree(
     plan: &Plan,
     absent: &BTreeSet<&str>,
 ) -> Option<BundleLicenses> {
-    if !only_linked_folders_outside_node_modules(hidden)
+    if !only_linked_folders_outside_node_modules(cwd, hidden, plan)
         || !saved_lockfiles_describe_kept_packages(cwd, hidden, plan)
     {
         return None;
@@ -37,15 +37,23 @@ pub(crate) fn reread_installed_tree(
     read_matching_packages(cwd, hidden, plan, absent)
 }
 
-fn only_linked_folders_outside_node_modules(hidden: &Packages<'_>) -> bool {
+fn only_linked_folders_outside_node_modules(
+    cwd: &Path,
+    hidden: &Packages<'_>,
+    plan: &Plan,
+) -> bool {
     let targets: Vec<&str> = hidden
         .values()
         .filter(|entry| entry.link)
         .filter_map(|entry| entry.resolved.as_deref())
         .collect();
+    let is_entry_only = |loc: &str| {
+        plan.orphaned_extraneous.iter().any(|orphan| orphan == loc) && is_missing(cwd, loc)
+    };
     hidden
         .keys()
-        .all(|loc| is_inside_node_modules(loc) || targets.contains(&loc.as_ref()))
+        .map(AsRef::as_ref)
+        .all(|loc| is_inside_node_modules(loc) || targets.contains(&loc) || is_entry_only(loc))
 }
 
 fn saved_lockfiles_describe_kept_packages(cwd: &Path, hidden: &Packages<'_>, plan: &Plan) -> bool {

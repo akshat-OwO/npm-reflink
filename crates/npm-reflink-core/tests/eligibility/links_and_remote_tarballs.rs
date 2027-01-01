@@ -178,7 +178,10 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
     }
 
     for (contents, expected) in [
-        (None, "its folder has no `package.json`"),
+        (
+            None,
+            "its folder has no `package.json`, and it has commands npm may link",
+        ),
         (Some(b"\xff"), "its folder or `package.json` can't be read"),
     ] {
         let t = setup();
@@ -215,10 +218,6 @@ fn non_workspace_file_links_and_targets_outside_node_modules() {
 
     let t = setup();
     fs::remove_dir_all(t.path().join("vendor/code")).unwrap();
-    assert!(matches!(
-        eval(t.path(), &[]),
-        Eligibility::Ineligible(IneligibleReason::NonWorkspaceLink { .. })
-    ));
     fs::write(t.path().join("vendor/code"), b"not-a-dir").unwrap();
     assert!(matches!(
         eval(t.path(), &[]),

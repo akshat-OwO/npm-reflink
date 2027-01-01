@@ -124,7 +124,13 @@ pub(crate) fn publish_in_place(
     let mut staged_nm_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !plan.nodes.is_empty() {
         for nm_rel in collect_top_nm_roots(plan) {
-            let staged = match create_in_place_staging(materializer, &cwd.join(&nm_rel)) {
+            let live_nm = cwd.join(&nm_rel);
+            let parent_exists = live_nm
+                .parent()
+                .map_or(Ok(()), |parent| created.ensure(parent, umask));
+            let staged = match parent_exists
+                .and_then(|()| create_in_place_staging(materializer, &live_nm))
+            {
                 Ok(staged) => staged,
                 Err(FastPathError::Io { ref source, .. })
                     if is_unwritable_project_error(source) =>
