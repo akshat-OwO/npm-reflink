@@ -111,18 +111,6 @@ fn a_linked_folder_outside_the_project_still_falls_back() {
 }
 
 #[test]
-fn a_linked_folder_without_a_manifest_needs_an_empty_entry() {
-    for (entry, eligible) in [(json!({}), true), (json!({"version": "1.0.0"}), false)] {
-        let dir = project(json!({"lib": entry}));
-        fs::remove_file(dir.path().join("lib/package.json")).unwrap();
-        for command in ["ci", "install"] {
-            let decision = eval_with_npm(dir.path(), "12.2.3", &[command]);
-            assert_eq!(decision.is_eligible(), eligible, "{decision:?}");
-        }
-    }
-}
-
-#[test]
 fn an_optional_folder_with_install_scripts_falls_back_when_they_would_run() {
     let ci = &["ci"][..];
     let ignored = &["ci", "--ignore-scripts"][..];
@@ -338,13 +326,12 @@ fn an_outside_folder_keeps_the_name_npm_saves() {
 
 #[cfg(unix)]
 #[test]
-fn an_outside_folder_behind_a_symlink_or_missing_falls_back() {
+fn an_outside_folder_behind_a_symlink_falls_back() {
     let folder = json!({"name": "lib", "version": "1.0.0"});
     let (dir, cwd) = beside(folder.clone(), folder, json!({}));
     let lib = dir.path().join("lib-dir");
     let real = dir.path().join("real");
     fs::rename(&lib, &real).unwrap();
-    assert!(!eval_with_npm(&cwd, "12.2.3", &["ci"]).is_eligible());
     std::os::unix::fs::symlink(&real, &lib).unwrap();
     assert!(!eval_with_npm(&cwd, "12.2.3", &["ci"]).is_eligible());
 }

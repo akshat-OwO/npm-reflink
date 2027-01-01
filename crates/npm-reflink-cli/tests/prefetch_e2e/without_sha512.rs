@@ -1,4 +1,4 @@
-use super::*;
+use super::{other_registry::allow_remote_tarballs, *};
 
 fn packages_without_sha512() -> Vec<Pkg> {
     let mut packages = basic_packages();
@@ -77,6 +77,122 @@ fn cold_install_fetches_entries_without_a_sha512() {
     assert!(log.contains("fast-path status=done"), "{log}");
     assert!(!log.contains("status=prefetch"), "{log}");
     assert!(tarball_requests(&f.take_requests()).is_empty());
+}
+
+#[cfg(test)]
+fn bin_that_declines_worker_requests(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let wrapper = dir.join("npm-reflink-declines");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = worker ]; then
+  while read -r request; do
+    id="${{request#*\"id\":}}"
+    printf '{{"id":%s,"ok":false,"error":"declined"}}\n' "${{id%%,*}}"
+  done
+  exit 0
+fi
+exec '{}' "$@"
+"#,
+        bin_path().display()
+    );
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[test]
+fn entries_without_a_sha512_are_unpacked_while_others_still_download() {
+    if !assert_npm_available() {
+        return;
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    let packages = vec![
+        Pkg::plain("old-pkg").with_lock_integrity(LockIntegrity::Sha1),
+        Pkg::plain("bare-pkg").with_lock_integrity(LockIntegrity::Absent),
+        Pkg::plain("only-version")
+            .with_lock_integrity(LockIntegrity::Absent)
+            .with_lock_resolved(LockResolved::Absent),
+        Pkg::plain("slow-pkg").with_lock_integrity(LockIntegrity::Sha1),
+    ];
+    let f = Fixture::new(packages, &[]);
+    let (slow, release) = (f.pkg("slow-pkg").tgz.clone(), Arc::clone(&released));
+    let slow_host = LocalTarballRegistry::serve_http(move |_| {
+        move |_: &str, _: &str| {
+            let start = Instant::now();
+            while !release.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some(HttpReply::ok("application/octet-stream", slow.clone()))
+        }
+    });
+    let project_at = |label: &str| {
+        let dir = project_with(&f, label, allow_remote_tarballs());
+        let lockfile = dir.join("package-lock.json");
+        let lock = fs::read_to_string(&lockfile).unwrap();
+        let path = f.pkg("slow-pkg").tarball_path();
+        let moved = lock.replace(&f.registry.url(&path), &slow_host.url(&path));
+        assert_ne!(moved, lock);
+        fs::write(&lockfile, moved).unwrap();
+        dir
+    };
+    let project = project_at("hooked");
+    let store = f.dir("store");
+    let stderr = f.scratch.path().join("stderr");
+    let mut child = f
+        .hooked(&project, &f.dir("cache"), &store, CI, &[])
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mut unpacked = 0;
+    while unpacked < 3 && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+        unpacked = store_entry_dirs(&store).len();
+    }
+    released.store(true, Ordering::Relaxed);
+    let status = child.wait().unwrap();
+    let log = fs::read_to_string(&stderr).unwrap();
+    assert_eq!(unpacked, 3, "{log}");
+    assert!(status.success(), "{log}");
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(store_entry_dirs(&store).len(), 4, "{log}");
+    let hooked_requests = sorted_requests(&f);
+
+    let vanilla = project_at("vanilla");
+    let out = f.npm(&vanilla, &f.dir("vanilla-cache"), CI).output();
+    assert_ok(&out.unwrap(), "vanilla npm ci");
+    assert_eq!(hooked_requests, sorted_requests(&f), "{log}");
+    assert_same_install(&vanilla, &project);
+
+    let declined = project_at("declined");
+    let store = f.dir("other-store");
+    let bin = bin_that_declines_worker_requests(f.scratch.path());
+    let out = f
+        .hooked(
+            &declined,
+            &f.dir("other-cache"),
+            &store,
+            CI,
+            &[("NPM_REFLINK_BIN", bin.to_str().unwrap())],
+        )
+        .output()
+        .unwrap();
+    assert_ok(&out, "npm ci when the worker unpacks nothing");
+    let log = stderr_str(&out);
+    assert_eq!(
+        log.matches("not unpacked yet (declined)").count(),
+        4,
+        "{log}"
+    );
+    assert!(log.contains("fast-path status=done"), "{log}");
+    assert!(!log.contains("hook fallback"), "{log}");
+    assert_eq!(sorted_requests(&f), hooked_requests, "{log}");
+    assert_eq!(store_entry_dirs(&store).len(), 4, "{log}");
+    assert_same_install(&vanilla, &declined);
 }
 
 #[test]

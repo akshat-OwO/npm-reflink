@@ -108,8 +108,16 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let packages = packages_of(lockfile)?;
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
 
-    let (followed_lockfile, workspace_paths) =
-        sync_with_manifests(sink, cmd, &effective, lockfile, manifests, resolved_by_npm)?;
+    let (followed_lockfile, workspaces) = sync_with_manifests(
+        sink,
+        cmd,
+        &effective,
+        lockfile,
+        manifests,
+        cwd,
+        resolved_by_npm,
+    )?;
+    let workspace_paths = &workspaces.on_disk;
     let lockfile = followed_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
 
@@ -130,7 +138,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         packages,
         &lockfile.package_order,
         &manifests.root,
-        &workspace_paths,
+        workspace_paths,
         effective.legacy_peer_deps,
         config.override_runtime(forwards_overrides),
         resolved_by_npm,
@@ -148,25 +156,25 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         root_differs_from_lockfile(
             root_lock,
             manifests,
-            &workspace_paths,
+            &workspaces,
             effective.legacy_peer_deps,
             followed_lockfile.is_some(),
         )
     };
-    let recalculation = FlagRecalculation::new(cmd, config, &root_differs, &workspace_paths, known);
+    let recalculation = FlagRecalculation::new(cmd, config, &root_differs, workspace_paths, known);
 
     let all_packages = packages;
     let PrunedView {
         lockfile: pruned_lockfile,
         mut pruned_set,
-        orphaned_extraneous,
+        mut orphaned_extraneous,
         unread_copies,
     } = prune_lockfile(
         sink,
         config,
         &effective,
         lockfile,
-        &workspace_paths,
+        workspace_paths,
         &recalculation,
         resolved_by_npm,
         cwd.filter(|_| cmd == InstallCommand::Install),
@@ -177,13 +185,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let packages = packages_of(lockfile)?;
     check_unlinked_folders(sink, packages)?;
 
-    let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps)
+    let graph = build_lockfile_graph(packages, workspace_paths, effective.legacy_peer_deps)
         .with_overridden_sources(packages, &sources, effective.allow_directory);
 
     let edge_names = EdgeNames {
         cwd,
         manifests,
-        workspace_paths: &workspace_paths,
+        workspace_paths,
         legacy_peer_deps: effective.legacy_peer_deps,
         key_orders,
     };
@@ -191,16 +199,12 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let built_flag_graph = std::cell::OnceCell::new();
     let flag_graph = || {
         built_flag_graph.get_or_init(|| {
-            FlagGraph::new(
-                packages,
-                &graph.raw_edges,
-                &workspace_paths,
-                &names_in_order,
-            )
+            FlagGraph::new(packages, &graph.raw_edges, workspace_paths, &names_in_order)
         })
     };
     let FlaggedView {
         unneeded,
+        unlinked_folders,
         mut recomputed_flags,
         calculated,
     } = lockfile_view(
@@ -209,7 +213,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         config,
         &effective,
         packages,
-        &workspace_paths,
+        &workspaces,
         &graph,
         &flag_graph,
         &UnprunedFlags::new(all_packages, &pruned_set, &edge_names),
@@ -232,7 +236,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let kept_graph = (!unneeded.is_empty()).then(|| {
         build_lockfile_graph(
             recorded_packages,
-            &workspace_paths,
+            workspace_paths,
             effective.legacy_peer_deps,
         )
         .with_overridden_sources(recorded_packages, &sources, effective.allow_directory)
@@ -245,7 +249,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
                 kept_graph
                     .as_ref()
                     .map_or(&[][..], |graph| &graph.raw_edges),
-                &workspace_paths,
+                workspace_paths,
                 &names_in_order,
             )
         })
@@ -256,17 +260,15 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &kept_flag_graph
     };
     let graph = kept_graph.as_ref().unwrap_or(&graph);
-    pruned_set.extend(&unneeded);
+    pruned_set.extend(unneeded.difference(&unlinked_folders));
+    orphaned_extraneous.extend(unlinked_folders.iter().map(|loc| (*loc).to_owned()));
 
     let opt_os = effective.os.as_deref().unwrap_or(&platform.os);
     let opt_cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
-    let opt_libc = match effective.libc.as_deref() {
-        Some(l) => Some(l),
-        None if opt_os == "linux" => platform.libc.as_deref(),
-        None => None,
-    };
+    let own_libc = platform.libc.as_deref().filter(|_| opt_os == "linux");
+    let opt_libc = effective.libc.as_deref().or(own_libc);
 
-    let optional_sets = OptionalSets::new(graph, &workspace_paths, config);
+    let optional_sets = OptionalSets::new(graph, workspace_paths, config);
     let omitted_root_links = sink.check(
         omitted_root_links(
             &effective,
@@ -280,14 +282,14 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     )?;
     let omission = Omission::new(
         packages,
-        &workspace_paths,
+        workspace_paths,
         &effective.omit,
         &omitted_root_links,
         config,
     );
     let make_skip_inputs = |omission| SkipInputs {
         packages,
-        workspace_paths: &workspace_paths,
+        workspace_paths,
         optional_sets: &optional_sets,
         omission,
         host: (opt_os, opt_cpu, opt_libc),
@@ -309,7 +311,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         sink,
         packages,
         manifests,
-        &workspace_paths,
+        workspace_paths,
         supports_dev_engines,
         &mut engine_eval,
     )?;
@@ -354,12 +356,13 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             .or_insert(DepFlags::NONE);
     }
     let mut recomputed = RecomputedFields::new(recorded_packages, recomputed_flags, loaded, config)
-        .without(&unneeded);
+        .without(&unneeded)
+        .with_unlinked_folders(&unlinked_folders);
     let post_omission = (resolved_by_npm && effective.install_strategy != InstallStrategy::Linked)
         .then(|| {
             omission.after_bundles(
                 packages,
-                &workspace_paths,
+                workspace_paths,
                 &effective.omit,
                 config,
                 &recomputed.flags,
@@ -410,7 +413,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             manifests,
             cwd,
             packages,
-            workspace_paths: &workspace_paths,
+            workspace_paths,
             all_packages,
             pruned_set,
             orphaned_extraneous,
@@ -446,12 +449,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &mut engine_eval,
     )?;
     if audit_requested && !resolved_by_npm {
-        sink.report(IneligibleReason::UnsupportedConfigOption {
-            key: "audit".to_owned(),
-            value: "true".to_owned(),
-            detail: "npm has to install to run the audit this setting asks for".to_owned(),
-            path: None,
-        })?;
+        report_audit(sink)?;
     }
     Ok(plan)
 }

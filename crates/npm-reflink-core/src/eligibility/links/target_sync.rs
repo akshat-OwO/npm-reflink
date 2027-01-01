@@ -4,15 +4,21 @@ const RENAMED_FOLDER: &str = "npm saves another name for its folder in the lockf
 const INSTALL_SCRIPT_MARK: &str = "hasInstallScript";
 
 pub(super) fn real_folder(cwd: &Path, target: &str) -> Option<PathBuf> {
-    let mut folder = fs::canonicalize(cwd).ok()?;
-    for segment in target.split('/') {
-        if segment == ".." {
-            folder.pop();
-        } else {
-            folder.push(segment);
+    Some(without_dots(&fs::canonicalize(cwd).ok()?, target))
+}
+
+pub(super) fn without_dots(base: &Path, relative: &str) -> PathBuf {
+    let mut folder = base.to_path_buf();
+    for segment in relative.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                folder.pop();
+            }
+            _ => folder.push(segment),
         }
     }
-    Some(folder)
+    folder
 }
 
 pub(in crate::eligibility) fn workspaces_without_a_link(ctx: &PlanContext<'_>) -> BTreeSet<String> {

@@ -14,7 +14,7 @@ pub(super) struct GraphFlags<'a> {
 pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
     sink: &mut S,
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
-    workspace_paths: &BTreeSet<String>,
+    workspaces: &Workspaces,
     legacy_peer_deps: bool,
     graph: &LazyFlagGraph<'g, 'a>,
     unpruned: &UnprunedFlags<'_>,
@@ -65,7 +65,13 @@ pub(super) fn recompute_dep_flags<'g, 'a: 'g, S: ReasonSink>(
         }
     }
     if !unneeded.is_empty() {
-        match unneeded_locations(packages, workspace_paths, legacy_peer_deps, &unneeded) {
+        match unneeded_locations(
+            packages,
+            &workspaces.on_disk,
+            &workspaces.missing,
+            legacy_peer_deps,
+            &unneeded,
+        ) {
             Ok(pruned) => unneeded = pruned,
             Err((path, detail)) => {
                 sink.report(IneligibleReason::ExtraneousPackage { path, detail })?;

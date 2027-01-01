@@ -1,9 +1,13 @@
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    eligibility::InstallCommand,
+    eligibility::{InstallCommand, PlannedNode, PlannedNodeKind, rfind_nm_sep},
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
     fault,
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
@@ -26,6 +30,60 @@ pub struct PublishedTree {
     pub identity: Option<FsIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile: Option<FsIdentity>,
+}
+
+impl PublishedTree {
+    pub(crate) fn of_created(cwd: &Path, folders: &[PathBuf]) -> Vec<Self> {
+        let is_outermost = |folder: &&PathBuf| {
+            folder
+                .parent()
+                .is_none_or(|parent| !folders.iter().any(|other| other == parent))
+        };
+        folders
+            .iter()
+            .filter(is_outermost)
+            .filter_map(|folder| {
+                Some(Self {
+                    path: folder.strip_prefix(cwd).ok()?.to_str()?.to_owned(),
+                    existed: false,
+                    was_non_directory: false,
+                    identity: fs_identity(folder),
+                    lockfile: None,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn keep_what_npm_keeps(trees: &mut Vec<Self>, nodes: &[PlannedNode]) {
+        if trees.iter().all(|tree| tree.path == "node_modules") {
+            return;
+        }
+        let outside_root = || {
+            nodes
+                .iter()
+                .filter(|node| !node.path.starts_with("node_modules/"))
+        };
+        let parents: BTreeSet<&str> = outside_root()
+            .filter_map(|node| Some(&node.path[..rfind_nm_sep(&node.path)?]))
+            .collect();
+        let made_for_packages: BTreeSet<&str> = outside_root()
+            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+            .filter(|node| !parents.contains(node.path.as_str()))
+            .filter_map(|node| node.path.split_once("/node_modules/"))
+            .map(|(folder, _)| folder)
+            .collect();
+        let holds_packages: BTreeSet<&Path> = made_for_packages
+            .iter()
+            .flat_map(|folder| Path::new(folder).ancestors())
+            .collect();
+        trees.retain(|tree| {
+            tree.path == "node_modules"
+                || tree.path.strip_suffix("/node_modules").map_or_else(
+                    || holds_packages.contains(Path::new(&tree.path)),
+                    |folder| made_for_packages.contains(folder),
+                )
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

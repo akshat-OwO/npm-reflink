@@ -3,7 +3,7 @@ use std::os::unix::fs::MetadataExt as _;
 use super::{linked_folder_scripts::npmrc_with_recording_shell, *};
 
 const CLI: &str = "#!/usr/bin/env node\n";
-const FOLDER: &str = "packages/ws";
+pub(super) const FOLDER: &str = "packages/ws";
 const PLAIN: &str = "tools/plain";
 
 fn project_with_folders(h: &Harness, name: &str, folder_deps: &Value) -> Files {
@@ -39,7 +39,7 @@ fn project_with_folders(h: &Harness, name: &str, folder_deps: &Value) -> Files {
     )
 }
 
-fn locked(h: &Harness, name: &str, files: Files) -> Files {
+pub(super) fn locked(h: &Harness, name: &str, files: Files) -> Files {
     let dir = h.dir(name);
     write_project(&dir, &files);
     h.npm(&dir, false, &["install", "--package-lock-only"]);
@@ -50,12 +50,12 @@ fn locked(h: &Harness, name: &str, files: Files) -> Files {
 
 type LabeledStep = (&'static str, fn(&Path), &'static str, &'static str);
 
-struct Step<'a> {
-    label: &'a str,
-    files: &'a Files,
-    before: fn(&Path),
-    command: &'a str,
-    path: &'a str,
+pub(super) struct Step<'a> {
+    pub(super) label: &'a str,
+    pub(super) files: &'a Files,
+    pub(super) before: fn(&Path),
+    pub(super) command: &'a str,
+    pub(super) path: &'a str,
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn folders_with_their_own_packages_install_as_with_npm() {
     run_as_npm_does(&h, "steps", &steps);
 }
 
-fn run_as_npm_does(h: &Harness, name: &str, steps: &[Step<'_>]) {
+pub(super) fn run_as_npm_does(h: &Harness, name: &str, steps: &[Step<'_>]) {
     let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| h.dir(&format!("{name}-{side}")));
     for step in steps {
         let label = step.label;
@@ -156,7 +156,7 @@ fn run_as_npm_does(h: &Harness, name: &str, steps: &[Step<'_>]) {
                     .map(|found| found.mode())
             })
         };
-        for file in ["cli.js", "node_modules", "node_modules/shared"] {
+        for file in ["", "cli.js", "node_modules", "node_modules/shared"] {
             let [ours, npm] = mode(file);
             assert_eq!(ours, npm, "{label}: {file}");
         }

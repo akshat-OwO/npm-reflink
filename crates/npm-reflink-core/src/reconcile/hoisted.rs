@@ -6,9 +6,9 @@ use std::{
 };
 
 use super::{
-    TreeTrust, bins_in_place, check_plan_supported, installed_packages, is_same_left_out,
-    is_unchanged, is_unchanged_left_out, left_out_links_exist, read_hidden_lockfile,
-    reread_installed_tree, touches_bundle, tree_trust,
+    LinkedFolders, TreeTrust, bins_in_place, check_plan_supported, installed_packages,
+    is_same_left_out, is_unchanged, is_unchanged_left_out, left_out_links_exist, lexical_normalize,
+    read_hidden_lockfile, reread_installed_tree, touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -204,6 +204,7 @@ pub(crate) fn plan_reconcile_with_licenses(
     }
 
     plan_bin_links(plan).map_err(|err| err.to_string())?;
+    let linked_folders = LinkedFolders::find(cwd, &workspace_targets, plan);
     let mut kept: BTreeSet<&str> = BTreeSet::new();
     for (loc, node) in &desired {
         let Some(entry) = old.get(*loc) else {
@@ -213,6 +214,7 @@ pub(crate) fn plan_reconcile_with_licenses(
         counters::inc(Counter::KeptPkgCheck);
         if is_unchanged(entry, node, plan.mixed_integrity.get(&node.path))
             && bins_in_place(cwd, plan, node)
+            && !linked_folders.npm_relinks(node)
         {
             kept.insert(loc);
         } else {
@@ -229,7 +231,9 @@ pub(crate) fn plan_reconcile_with_licenses(
         }
         if delta.changed.contains(loc) {
             let relink = relink_in_place(cwd, old, node, link_target)?;
-            delta.retired_bins.extend(relink.retired_bins);
+            if !linked_folders.npm_relinks(node) {
+                delta.retired_bins.extend(relink.retired_bins);
+            }
             if relink.rewrite {
                 delta.rewritten.insert(loc.to_owned());
             }
@@ -327,6 +331,11 @@ pub(crate) fn plan_reconcile_with_licenses(
     match tree_trust(cwd, old, deadline) {
         TreeTrust::Trusted => Ok((delta, BTreeMap::new())),
         TreeTrust::NewerLinkedFolder => {
+            if !linked_folders.npm_always_rereads()
+                && desired.values().any(|node| linked_folders.are_unread(node))
+            {
+                return Err("npm links a folder without a `package.json` again".to_owned());
+            }
             let licenses = reread_installed_tree(cwd, old, plan, &BTreeSet::new()).ok_or_else(|| {
                 "a workspace folder is newer than the Hidden Lockfile, and an installed package \
                  differs from it"
@@ -371,6 +380,14 @@ fn changed_bundle<'a>(
         .chain(&delta.removed)
         .map(String::as_str)
         .find(|loc| old_bundles(loc) || new_bundles(loc))
+}
+
+fn points_at_missing(cwd: &Path, link: &str, target: &str) -> bool {
+    let link = cwd.join(link);
+    let (Some(parent), Ok(text)) = (link.parent(), fs::read_link(&link)) else {
+        return false;
+    };
+    lexical_normalize(&parent.join(text)) == lexical_normalize(&cwd.join(target))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -421,6 +438,7 @@ pub(super) fn relink_in_place(
         fs::canonicalize(cwd.join(link_target)),
     ) {
         (Ok(live), Ok(target)) => live == target,
+        (Err(_), Err(_)) => points_at_missing(cwd, loc, link_target),
         _ => false,
     };
     if !is_symlink || !resolves {

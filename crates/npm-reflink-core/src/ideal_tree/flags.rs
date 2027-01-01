@@ -29,6 +29,11 @@ impl DepFlags {
         extraneous: false,
     };
 
+    pub(crate) const EXTRANEOUS: Self = Self {
+        extraneous: true,
+        ..Self::NONE
+    };
+
     pub(crate) fn of_entry(entry: &LockfilePackage<'_>) -> Self {
         Self {
             dev: entry.dev,
@@ -65,10 +70,7 @@ impl DepFlags {
 
     pub(crate) fn written(self) -> Self {
         if self.extraneous {
-            return Self {
-                extraneous: true,
-                ..Self::NONE
-            };
+            return Self::EXTRANEOUS;
         }
         Self {
             dev_optional: self.dev_optional && !self.dev && !self.optional,

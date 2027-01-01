@@ -1,11 +1,24 @@
 use super::*;
 
+#[derive(Debug, Default)]
+pub(super) struct Workspaces {
+    pub(super) on_disk: BTreeSet<String>,
+    pub(super) missing: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct LockedWorkspaces {
+    by_name: BTreeMap<String, String>,
+    missing: BTreeSet<String>,
+}
+
 pub(super) fn check_manifests_in_sync<'a>(
     cmd: InstallCommand,
     packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root_lock: &LockfilePackage<'a>,
     manifests: &ProjectManifests<'_>,
-) -> Result<BTreeSet<String>, IneligibleReason> {
+    cwd: Option<&Path>,
+) -> Result<Workspaces, IneligibleReason> {
     let manifest_patterns = manifests.root.workspaces.iter().flat_map(|w| w.patterns());
     let lock_patterns = root_lock.workspaces.iter().flat_map(|w| w.patterns());
     if let Some(pattern) = manifest_patterns
@@ -29,7 +42,10 @@ pub(super) fn check_manifests_in_sync<'a>(
     }
 
     let disk_ws_by_name = workspace_map_from_manifests(&manifests.workspaces)?;
-    let lock_ws_by_name = workspace_map_from_lockfile(packages, root_lock)?;
+    let LockedWorkspaces {
+        by_name: lock_ws_by_name,
+        missing,
+    } = workspaces_from_lockfile(packages, root_lock, manifests, cwd)?;
 
     if disk_ws_by_name != lock_ws_by_name {
         return Err(IneligibleReason::WorkspaceOutOfSync {
@@ -117,23 +133,34 @@ pub(super) fn check_manifests_in_sync<'a>(
         workspace_paths.insert(ws_rel_path.clone());
     }
 
-    Ok(workspace_paths)
+    Ok(Workspaces {
+        on_disk: workspace_paths,
+        missing,
+    })
 }
 
-pub(super) fn fallback_workspace_paths<'a>(
+pub(super) fn fallback_workspaces<'a>(
     packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root_lock: &LockfilePackage<'a>,
     manifests: &ProjectManifests<'_>,
-) -> BTreeSet<String> {
-    let mut paths: BTreeSet<String> = manifests
+    cwd: Option<&Path>,
+) -> Workspaces {
+    let mut on_disk: BTreeSet<String> = manifests
         .workspaces
         .keys()
         .map(|p| normalize_relpath(p))
         .collect();
-    if let Ok(lock_ws) = workspace_map_from_lockfile(packages, root_lock) {
-        paths.extend(lock_ws.into_values());
-    }
-    paths
+    let LockedWorkspaces { by_name, missing } =
+        workspaces_from_lockfile(packages, root_lock, manifests, cwd).unwrap_or_default();
+    on_disk.extend(by_name.into_values());
+    Workspaces { on_disk, missing }
+}
+
+fn has_no_manifest(cwd: Option<&Path>, folder: &str) -> bool {
+    cwd.is_some_and(|cwd| {
+        fs::symlink_metadata(cwd.join(folder).join("package.json"))
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 pub(super) fn check_name_and_version(
@@ -186,18 +213,20 @@ fn workspace_map_from_manifests(
     Ok(by_name)
 }
 
-fn workspace_map_from_lockfile<'a>(
+fn workspaces_from_lockfile<'a>(
     packages: &BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
     root_lock: &LockfilePackage<'a>,
-) -> Result<BTreeMap<String, String>, IneligibleReason> {
-    let mut by_name = BTreeMap::new();
+    manifests: &ProjectManifests<'_>,
+    cwd: Option<&Path>,
+) -> Result<LockedWorkspaces, IneligibleReason> {
+    let mut locked = LockedWorkspaces::default();
     let Some(ws_field) = &root_lock.workspaces else {
-        return Ok(by_name);
+        return Ok(locked);
     };
     let raw_patterns: Vec<&str> = ws_field.patterns().iter().map(Cow::as_ref).collect();
     let patterns = parse_workspace_patterns(&raw_patterns);
     if patterns.patterns.is_empty() {
-        return Ok(by_name);
+        return Ok(locked);
     }
 
     for (loc, entry) in packages {
@@ -209,6 +238,10 @@ fn workspace_map_from_lockfile<'a>(
         if !matches_workspace_patterns(&patterns, &norm) {
             continue;
         }
+        if !manifests.workspaces.contains_key(&norm) && has_no_manifest(cwd, &norm) {
+            locked.missing.insert(norm);
+            continue;
+        }
         let name = entry
             .name
             .as_deref()
@@ -217,9 +250,9 @@ fn workspace_map_from_lockfile<'a>(
             .ok_or_else(|| IneligibleReason::WorkspaceOutOfSync {
                 detail: format!("cannot determine lockfile workspace name for `{norm}`"),
             })?;
-        by_name.insert(name, norm);
+        locked.by_name.insert(name, norm);
     }
-    Ok(by_name)
+    Ok(locked)
 }
 
 #[allow(

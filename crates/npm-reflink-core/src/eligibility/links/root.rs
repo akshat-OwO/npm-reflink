@@ -90,6 +90,7 @@ pub(super) fn validate_root_link(
     Ok(ValidNonWsLink {
         bins,
         has_manifest_bin: false,
+        has_no_commands_on_disk: false,
     })
 }
 

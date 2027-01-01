@@ -241,6 +241,7 @@ pub(super) fn commit_publication(
 
         fault::point("tree-published");
         let parked = publish_tx.commit(Some(store), opts.defer_delete);
+        let created_folders = staging_guard.keep_parents();
         fault::point("old-trees-discarded");
         deferred_trash = if parked.is_empty() {
             None
@@ -271,6 +272,7 @@ pub(super) fn commit_publication(
                 tree.lockfile = fs_identity(&root_nm_abs.join(HIDDEN_LOCKFILE_NAME));
             }
         }
+        published_trees.extend(PublishedTree::of_created(&opts.cwd, &created_folders));
     }
     ctx.timings.swap = t_swap.elapsed();
     Ok(ControlFlow::Continue(Published {
@@ -360,6 +362,9 @@ pub(super) fn finish(
     result
         .published_trees
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
+    if !result.script_plan.is_empty() {
+        PublishedTree::keep_what_npm_keeps(&mut result.published_trees, &plan.nodes);
+    }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     result.build_candidates = build_candidates;

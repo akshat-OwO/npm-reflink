@@ -439,3 +439,12 @@ pub(super) fn by_depth(nodes: Vec<PlannedNode>) -> Vec<PlannedNode> {
     });
     by_depth.into_iter().map(|(_, node)| node).collect()
 }
+
+pub(super) fn report_audit<S: ReasonSink>(sink: &mut S) -> Result<(), IneligibleReason> {
+    sink.report(IneligibleReason::UnsupportedConfigOption {
+        key: "audit".to_owned(),
+        value: "true".to_owned(),
+        detail: "npm has to install to run the audit this setting asks for".to_owned(),
+        path: None,
+    })
+}
