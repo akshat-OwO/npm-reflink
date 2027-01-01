@@ -17,6 +17,7 @@ fn unusual_bundles_take_the_fast_path_and_match_npm() {
             "1.0.0",
             json!({ "dependencies": {
                 "tools": "1.0.0", "swaps": "1.0.0", "lacks": "1.0.0", "leaf": "2.0.0", "peer": "2.0.0",
+                "user": "2.0.0",
             } }),
             &[],
         ),
@@ -57,11 +58,18 @@ fn unusual_bundles_take_the_fast_path_and_match_npm() {
             "swaps",
             "1.0.0",
             json!({
-                "dependencies": { "inner": "1.0.0", "leaf": "^1.0.0" },
+                "dependencies": { "inner": "1.0.0", "leaf": "^1.0.0", "user": "1.0.0" },
                 "bundleDependencies": ["inner"],
             }),
             &[("inner", "1.0.0"), ("leaf", "1.0.0")],
         ),
+        package(
+            "user",
+            "1.0.0",
+            json!({ "dependencies": { "leaf": "1.x" } }),
+            &[],
+        ),
+        package("user", "2.0.0", json!({}), &[]),
         package(
             "inner",
             "1.0.0",
@@ -115,7 +123,10 @@ fn a_cold_npm_ci_keeps_the_copy_a_tarball_ships_over_the_one_the_lockfile_lists(
         package(
             "outer",
             "1.0.0",
-            json!({ "dependencies": { "swaps": "1.0.0", "user": "1.0.0", "leaf": "2.0.0" } }),
+            json!({ "dependencies": {
+                "swaps": "1.0.0", "user": "1.0.0", "leaf": "2.0.0", "carries": "1.0.0",
+                "reader": "2.0.0",
+            } }),
             &[],
         ),
         package(
@@ -139,6 +150,19 @@ fn a_cold_npm_ci_keeps_the_copy_a_tarball_ships_over_the_one_the_lockfile_lists(
             json!({ "dependencies": { "leaf": "^1.0.0" } }),
             &[],
         ),
+        package(
+            "carries",
+            "1.0.0",
+            json!({ "dependencies": { "reader": "1.0.0" }, "bundleDependencies": ["leaf"] }),
+            &[("leaf", "1.0.0")],
+        ),
+        package(
+            "reader",
+            "1.0.0",
+            json!({ "dependencies": { "leaf": ">=1 <2" } }),
+            &[],
+        ),
+        package("reader", "2.0.0", json!({}), &[]),
         package("leaf", "1.0.0", json!({}), &[]),
         package("leaf", "1.1.0", json!({}), &[]),
         package("leaf", "2.0.0", json!({}), &[]),
@@ -147,6 +171,8 @@ fn a_cold_npm_ci_keeps_the_copy_a_tarball_ships_over_the_one_the_lockfile_lists(
         let packages = packages.as_object_mut().unwrap();
         let listed = packages["node_modules/user/node_modules/leaf"].clone();
         assert_eq!(listed["version"], "1.1.0");
+        assert!(packages.contains_key("node_modules/carries/node_modules/reader"));
+        packages["node_modules/carries/node_modules/leaf"] = listed.clone();
         packages["node_modules/swaps/node_modules/leaf"] = listed;
         packages
             .remove("node_modules/swaps/node_modules/inner")

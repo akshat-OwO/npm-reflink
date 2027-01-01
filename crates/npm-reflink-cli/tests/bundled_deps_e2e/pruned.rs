@@ -503,6 +503,7 @@ pub(super) enum Step {
     RepeatWithMovedField,
     Ci,
     CiFromLockfile(fn(&mut Value)),
+    CiOfOldPackages(fn(&mut Value)),
     Add(&'static str),
     Override(&'static str, &'static str),
     Remove(&'static str),
@@ -551,7 +552,9 @@ pub(super) fn assert_installs_match_npm(
             pkg["dependencies"].as_object_mut().unwrap().remove(*name);
         }
         let (command, fast_path) = match step {
-            Step::Ci | Step::CiFromLockfile(_) => ("ci", "[npm-reflink] fast-path"),
+            Step::Ci | Step::CiFromLockfile(_) | Step::CiOfOldPackages(_) => {
+                ("ci", "[npm-reflink] fast-path")
+            }
             Step::ReinstallAsLocked
             | Step::Repeat
             | Step::RepeatWithWrongFlag
@@ -610,6 +613,7 @@ pub(super) fn assert_installs_match_npm(
                 | Step::LockWithoutContentsOf(_)
                 | Step::LockWithNpmThenOmitDev
                 | Step::CiFromLockfile(_)
+                | Step::CiOfOldPackages(_)
         ) {
             let seed = make_project(&work.path().join("seed"), &registry, &pkg);
             let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
@@ -621,13 +625,18 @@ pub(super) fn assert_installs_match_npm(
             if let Step::LockWithoutContentsOf(package) = step {
                 lockfile = lockfile_without_contents_of(package, &lockfile, &case);
             }
-            if let Step::CiFromLockfile(edit) = step {
+            if let Step::CiFromLockfile(edit) | Step::CiOfOldPackages(edit) = step {
                 let mut edited: Value = serde_json::from_slice(&lockfile).unwrap();
                 edit(&mut edited["packages"]);
                 lockfile = serde_json::to_vec_pretty(&edited).unwrap();
             }
             for project in [&vanilla, &hooked] {
                 fs::write(project.join("package-lock.json"), &lockfile).unwrap();
+                if matches!(step, Step::CiOfOldPackages(_)) {
+                    let npmrc = project.join(".npmrc");
+                    let registry = fs::read_to_string(&npmrc).unwrap();
+                    fs::write(&npmrc, format!("{registry}before=2025-01-01\n")).unwrap();
+                }
             }
         }
         let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
@@ -666,7 +675,9 @@ pub(super) fn assert_installs_match_npm(
             stderr_str(&h_out)
         );
         assert!(
-            !matches!(step, Step::Repeat) || !stderr_str(&h_out).contains("hook fallback:"),
+            !matches!(step, Step::Repeat)
+                || *path == "status=fallback"
+                || !stderr_str(&h_out).contains("hook fallback:"),
             "{case} let npm resolve again: {}",
             stderr_str(&h_out)
         );
