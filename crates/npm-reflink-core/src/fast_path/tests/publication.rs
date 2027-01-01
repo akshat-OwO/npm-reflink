@@ -111,6 +111,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     };
     let run = |location: &str, cwd_rel: &str, events: &[LifecycleEvent]| NodeScriptInfo {
         location: location.to_owned(),
@@ -655,6 +656,7 @@ fn publish_noop_switches_funding_only_when_listed_skips_stay_in_hidden_lockfile(
         recomputed: Default::default(),
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
+        built_with_gyp: Default::default(),
     };
     plan.listed_skips.insert("node_modules/skipped".to_owned());
 
