@@ -1,5 +1,8 @@
 use super::*;
-use crate::{eligibility::edge_specs, npm_semver::plainly_satisfies};
+use crate::{
+    eligibility::edge_specs,
+    npm_semver::{Range, Version, plainly_satisfies},
+};
 
 pub(super) fn replaced_by_bundles<'a>(
     packages: &'a Packages<'a>,
@@ -92,7 +95,7 @@ pub(super) fn beside_replaced_packages<'a>(
                 let shipped = augmented.get(to).filter(|shipped| shipped.name.is_none());
                 let accepts_it = shipped
                     .and_then(|shipped| shipped.version.as_deref())
-                    .is_some_and(|version| plainly_satisfies(version, spec));
+                    .is_some_and(|version| satisfies(version, spec));
                 if !accepts_it {
                     return Err(format!(
                         "bundled package `{to}` replaces a locked one that `{loc}` needs"
@@ -103,4 +106,11 @@ pub(super) fn beside_replaced_packages<'a>(
         }
     }
     Ok(beside_replaced)
+}
+
+fn satisfies(version: &str, spec: &str) -> bool {
+    plainly_satisfies(version, spec)
+        || Range::parse(spec)
+            .zip(Version::parse(version))
+            .is_some_and(|(range, version)| range.test(&version))
 }

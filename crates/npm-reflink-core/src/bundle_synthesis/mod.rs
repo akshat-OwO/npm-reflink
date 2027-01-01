@@ -146,12 +146,8 @@ pub(crate) fn synthesize_omitted_bundles(
             Ok(beside) => beside,
             Err(detail) => return fallback(detail),
         };
-        let mut flags = calc_bundled_flags(aug_packages, &synth, &bundlers, plan.legacy_peer_deps);
-        if flags.is_ok() && !beside_replaced.is_empty() {
-            let starts = bundlers.union(&beside_replaced).copied().collect();
-            flags = calc_bundled_flags(aug_packages, &synth, &starts, plan.legacy_peer_deps);
-        }
-        let flags = match flags {
+        let starts = bundlers.union(&beside_replaced).copied().collect();
+        let flags = match calc_bundled_flags(aug_packages, &synth, &starts, plan.legacy_peer_deps) {
             Ok(flags) => flags,
             Err(detail) => return fallback(detail),
         };

@@ -113,6 +113,14 @@ fn is_listed_as_unpacked(loc: &str, dir: &Path, entry: &RawEntry) -> bool {
         dir,
         step: &|| None,
     };
-    let saved = top_entry_from_disk(package, &manifest, folder.as_deref(), &bin_dir, entry);
+    let built_with_gyp = manifest.needs_gyp_build(dir);
+    let saved = top_entry_from_disk(
+        package,
+        &manifest,
+        folder.as_deref(),
+        &bin_dir,
+        built_with_gyp,
+        entry,
+    );
     saved == TopEntry::Same
 }

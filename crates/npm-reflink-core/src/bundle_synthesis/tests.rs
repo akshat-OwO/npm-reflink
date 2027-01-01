@@ -323,7 +323,10 @@ fn bundles_replace_locked_packages_only_when_nothing_else_changes() {
     );
 
     for (spec, accepted) in [
+        ("1.x", true),
+        (">=1 <2", true),
         ("1.x || ^1.0.0", true),
+        (">1.0.0 <2", false),
         ("^1.0.1", false),
         ("latest", false),
     ] {
@@ -394,7 +397,17 @@ fn a_replaced_package_gets_its_flags_from_its_neighbours_too() {
     assert_eq!(packages[inner].get("optional"), None);
     assert_eq!(packages[inner]["dev"], true);
 
+    let bundler = lock["packages"][BUNDLER].as_object_mut().unwrap();
+    let optional = bundler.remove("optionalDependencies").unwrap();
+    bundler.insert(
+        "bundleDependencies".to_owned(),
+        json!(["inner", "@s/scoped"]),
+    );
+    let packages = synthesized_packages(run(InstallCommand::Ci, &lock.to_string(), &entry));
+    assert_eq!(packages[inner]["dev"], true);
+
     lock["packages"][BUNDLER]["dependencies"] = json!({ "@s/scoped": "1.0.0" });
+    lock["packages"][BUNDLER]["optionalDependencies"] = optional;
     lock["packages"]
         .as_object_mut()
         .unwrap()
