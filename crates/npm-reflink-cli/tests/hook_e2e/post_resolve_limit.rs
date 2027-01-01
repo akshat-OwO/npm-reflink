@@ -255,6 +255,105 @@ process.exitCode = 1;
 });
 "#;
 
+const SECOND_RUN: &str = r#"
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { postResolveDownloads } = require(process.argv[1]);
+
+const sha512 = (name) => `sha512-${Buffer.alloc(64, name).toString('base64')}`;
+const request = (name, fields) => ({
+  name,
+  location: `node_modules/${name}`,
+  resolved: `https://registry.example.test/${name}.tgz`,
+  cacheOnly: true,
+  ...fields,
+});
+const turn = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+const firstRun = (requests) => {
+  const started = [];
+  const unpacked = [];
+  const finish = {};
+  const fetch = (spec) => {
+    const name = spec.split('@')[0];
+    started.push(name);
+    return new Promise((resolve) => {
+      finish[name] = resolve;
+    });
+  };
+  const x = {
+    resolveInflight: new Map(),
+    resolvePrefetched: new Set(),
+    ensureClient: () => ({
+      request: async ({ integrity }) => {
+        unpacked.push(integrity);
+        return { ok: true };
+      },
+    }),
+    pacote: { tarball: { stream: fetch } },
+    getFetcher: (spec) => ({
+      integrity: sha512(spec.split('@')[0]),
+      async tarballStream(handler) {
+        await fetch(spec);
+        const tarball = Object.assign(new EventEmitter(), { resume() {} });
+        const handled = handler(tarball);
+        tarball.emit('end');
+        return handled;
+      },
+    }),
+  };
+  const downloads = postResolveDownloads(x, { options: { maxSockets: 1 } }, new Map(), false);
+  assert.equal(downloads.start(requests), null);
+  return { downloads, started, unpacked, finish };
+};
+
+process.exitCode = 1;
+(async () => {
+  const held = ['held-a', 'held-b'];
+  const names = [...held, 'dropped', 'added'];
+  const [a, b, dropped, added] = names.map((name) => request(name));
+  const first = firstRun([a, b, dropped]);
+  await turn();
+  const leaving = first.downloads.leaveToNpm();
+  held.forEach((name) => first.finish[name]());
+  await leaving;
+  await turn();
+  assert.deepEqual(first.started, held);
+  assert.deepEqual(first.unpacked, [], 'a download left to npm is unpacked');
+  assert.equal(first.downloads.count(), 2, 'a download that never started still counts');
+
+  const again = [a, b, dropped, added];
+  assert.equal(first.downloads.start(again), null);
+  assert.equal(first.downloads.count(), 4, 'a download counts twice');
+  await turn();
+  first.finish.dropped();
+  first.finish.added();
+  assert.equal(await first.downloads.stored(again), null);
+  assert.deepEqual(first.started, names, 'a download started again');
+  assert.deepEqual(first.unpacked, ['dropped', 'added'].map(sha512));
+
+  const inStore = held.map((name) =>
+    request(name, { cacheOnly: false, integrity: sha512(name) }),
+  );
+  const queued = request('queued');
+  const second = firstRun([...inStore, queued]);
+  await turn();
+  await second.downloads.leaveToNpm();
+  assert.equal(second.downloads.start([queued]), null);
+  assert.equal(second.downloads.count(), 3, 'a queued download counts twice');
+  held.forEach((name) => second.finish[name]());
+  await turn();
+  second.finish.queued();
+  assert.equal(await second.downloads.stored([queued]), null);
+  assert.deepEqual(second.started, [...held, 'queued']);
+  assert.ok(second.unpacked.includes(sha512('queued')));
+  process.exitCode = 0;
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
 const HELD_PACKUMENT: &str = r#"
 const assert = require('node:assert/strict');
 const { askOncePerPackument, expectPackuments } = require(process.argv[1]);
@@ -324,6 +423,11 @@ fn an_install_left_to_npm_waits_only_for_downloads_that_started() {
 #[test]
 fn a_tarball_without_a_sha512_is_unpacked_while_others_still_download() {
     run_script(UNPACKED_EARLY);
+}
+
+#[test]
+fn a_second_run_reuses_downloads_and_unpacks_its_own_early() {
+    run_script(SECOND_RUN);
 }
 
 #[test]
