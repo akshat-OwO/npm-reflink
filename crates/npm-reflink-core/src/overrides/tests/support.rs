@@ -76,6 +76,10 @@ pub(super) fn verified_overrides_after(
         runtime,
         resolved_by_npm,
     )
+    .and_then(|verified| match verified.rejected.first() {
+        Some(edge) => Err(edge.reason.clone()),
+        None => Ok(verified),
+    })
 }
 
 pub(super) fn verify_raw_with_mode(

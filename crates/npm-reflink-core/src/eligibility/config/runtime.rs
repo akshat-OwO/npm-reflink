@@ -342,7 +342,7 @@ impl NpmRuntime {
         let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
         if let Ok(edge_js) = fs::read_to_string(arborist_lib.join("edge.js")) {
             if !edge_js.contains("doOverrideSetsConflict") {
-                return OverrideConflictMode::Semantic;
+                return OverrideConflictMode::Unchecked;
             }
             let Ok(override_set_js) = fs::read_to_string(arborist_lib.join("override-set.js"))
             else {
@@ -357,8 +357,9 @@ impl NpmRuntime {
             return OverrideConflictMode::UnsupportedRuntime;
         }
         match self.npm_semver() {
-            Some((major, _, _)) if major <= 10 || major >= 12 => OverrideConflictMode::Semantic,
-            Some((11, minor, _)) if minor < 2 => OverrideConflictMode::Semantic,
+            Some((major, _, _)) if major <= 10 => OverrideConflictMode::Unchecked,
+            Some((11, minor, _)) if minor < 2 => OverrideConflictMode::Unchecked,
+            Some((major, _, _)) if major >= 12 => OverrideConflictMode::Semantic,
             Some((11, 6, 3)) => OverrideConflictMode::UnsupportedRuntime,
             Some((11, minor, patch)) if (minor, patch) >= (6, 4) => OverrideConflictMode::Semantic,
             _ => OverrideConflictMode::Structural,

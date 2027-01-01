@@ -158,7 +158,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let PrunedView {
         lockfile: pruned_lockfile,
         mut pruned_set,
-        left_out,
         orphaned_extraneous,
     } = prune_lockfile(
         sink,
@@ -172,10 +171,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
     let packages = packages_of(lockfile)?;
     check_unlinked_folders(sink, packages)?;
-
-    if effective.legacy_peer_deps {
-        verify_legacy_peer_deps_flags(sink, packages, &workspace_paths)?;
-    }
 
     let graph = build_lockfile_graph(packages, &workspace_paths, effective.legacy_peer_deps)
         .with_overridden_sources(packages, &sources, effective.allow_directory);
@@ -214,7 +209,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         &flag_graph,
         &UnprunedFlags::new(all_packages, &pruned_set, &edge_names),
         &recalculation,
-        &left_out,
         overrides,
         resolved_by_npm,
         known,

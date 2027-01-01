@@ -30,6 +30,7 @@ pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverrideConflictMode {
+    Unchecked,
     Semantic,
     Structural,
     UnsupportedRuntime,
@@ -47,6 +48,12 @@ pub(crate) struct OverrideRuntime {
     pub conflict_mode: OverrideConflictMode,
     pub matches_raw_spec: bool,
     pub workspace_mode: WorkspaceOverrideMode,
+}
+
+impl OverrideRuntime {
+    fn accepts_versions_outside_the_key(self) -> bool {
+        self.matches_raw_spec
+    }
 }
 
 pub(crate) type OverriddenEdges = BTreeSet<(String, String)>;
@@ -67,9 +74,17 @@ pub(crate) struct ResolvedAgainEdge {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RejectedEdge {
+    pub from: String,
+    pub name: String,
+    pub reason: IneligibleReason,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct VerifiedOverrides {
     pub overridden: OverriddenEdges,
+    pub rejected: Vec<RejectedEdge>,
     pub sources: Vec<SourceEdge>,
     pub resolved_again: Vec<ResolvedAgainEdge>,
 }
@@ -169,15 +184,17 @@ pub(crate) fn verify_root_overrides<'a>(
             }
         }
     }
-    check_context_chains(
-        &tree,
-        packages,
-        workspace_paths,
-        &contexts,
-        &multi_member_groups,
-        legacy_peer_deps,
-        semantic_conflicts,
-    )?;
+    if runtime.conflict_mode != OverrideConflictMode::Unchecked {
+        check_context_chains(
+            &tree,
+            packages,
+            workspace_paths,
+            &contexts,
+            &multi_member_groups,
+            legacy_peer_deps,
+            semantic_conflicts,
+        )?;
+    }
     check_overridden_edges(
         &tree,
         packages,
@@ -186,7 +203,7 @@ pub(crate) fn verify_root_overrides<'a>(
         &edges,
         &unverified,
         legacy_peer_deps,
-        runtime.matches_raw_spec,
+        runtime,
         resolved_by_npm,
     )
 }
@@ -221,12 +238,16 @@ fn not_satisfied(
     target: &str,
     entry: &LockfilePackage<'_>,
     spec: &str,
-) -> IneligibleReason {
-    IneligibleReason::OverrideNotSatisfied {
-        path: target.to_owned(),
-        version: entry.version.as_deref().unwrap_or_default().to_owned(),
+) -> RejectedEdge {
+    RejectedEdge {
         from: from.to_owned(),
-        spec: format!("{name}@{spec}"),
+        name: name.to_owned(),
+        reason: IneligibleReason::OverrideNotSatisfied {
+            path: target.to_owned(),
+            version: entry.version.as_deref().unwrap_or_default().to_owned(),
+            from: from.to_owned(),
+            spec: format!("{name}@{spec}"),
+        },
     }
 }
 
