@@ -135,6 +135,50 @@ fn a_rule_that_npm_breaks_through_linked_folders_is_rejected() {
 }
 
 #[test]
+fn a_linked_folder_is_checked_against_the_package_its_own_link_reaches() {
+    let verify = |linked: &str, hoisted: &str| {
+        let packages = format!(
+            r#"{{ "": {{ "dependencies": {{ "b": "1.0.0", "l": "file:outside" }} }},
+                "node_modules/b": {{ "version": "1.0.0", "dependencies": {{ "k": "^1.0.0" }} }},
+                "node_modules/k": {{ "version": "{hoisted}" }},
+                "node_modules/l": {{ "resolved": "outside", "link": true }},
+                "outside": {{ "version": "1.0.0", "dependencies": {{ "k": "^1.0.0" }} }},
+                "outside/node_modules/k": {{ "resolved": "kept", "link": true }},
+                "kept": {{ "name": "k", "version": "{linked}" }} }}"#
+        );
+        let overrides = r#"{ "k": "1.0.0", "b": { "k": ">=1.0.0" } }"#;
+        verify_raw_with_runtime(&packages, overrides, &[], BEFORE_11_2)
+    };
+    assert_eq!(verify("1.0.0", "2.0.0"), Ok(()));
+    assert_eq!(
+        not_satisfied_at(verify("2.0.0", "1.0.0")),
+        ("outside".to_owned(), "k@1.0.0".to_owned())
+    );
+}
+
+#[test]
+fn loading_a_link_matches_the_edge_that_reaches_it_once_more() {
+    let verify = |second: &str, third: &str| {
+        let packages = format!(
+            r#"{{ "": {{ "dependencies": {{ "b": "1.0.0", "m": "file:outside/m" }} }},
+                "node_modules/b": {{ "version": "1.0.0", "dependencies": {{ "m": "^1.0.0" }} }}
+                {NESTED_LINKS} }}"#
+        );
+        let overrides = format!(
+            r#"{{ "b": {{
+                "m@>=3.0.0": "{third}", "m@~2.0.0": "{second}", "m": ">=1.0.0 <2.5.0"
+            }} }}"#
+        );
+        verify_raw_with_runtime(&packages, &overrides, &[], BEFORE_11_2)
+    };
+    assert_eq!(verify("3.0.0", "1.0.0"), Ok(()));
+    assert_eq!(
+        not_satisfied_at(verify(">=1.0.0", "3.0.0")),
+        ("node_modules/b".to_owned(), "m@3.0.0".to_owned())
+    );
+}
+
+#[test]
 fn an_unknown_load_order_leaves_rules_matched_by_another_value_to_npm() {
     let verify = |overrides| {
         verify_shared_host(
