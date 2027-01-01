@@ -278,3 +278,63 @@ fn npm_install_adds_a_package_without_a_sha512_to_an_empty_tree() {
         assert_same_install(&vanilla, &hooked);
     }
 }
+
+#[test]
+fn npm_installs_a_replaced_package_with_scripts_without_a_second_plan() {
+    if !assert_npm_available() {
+        return;
+    }
+    let scripted = Pkg::new(
+        "scripted",
+        &[(
+            "package.json",
+            br#"{"name":"scripted","version":"1.0.0","scripts":{"postinstall":"node -v"}}"#,
+            0o644,
+        )],
+    );
+    let f = Fixture::new(vec![scripted, Pkg::plain("plain")], &[]);
+    let install = ["install", "--no-audit", "--no-fund"];
+    let base = f.project("base");
+    edit_json(&base.join("package-lock.json"), |lock| {
+        lock["packages"]["node_modules/scripted"]["hasInstallScript"] = true.into();
+    });
+    let out = f.npm(&base, &f.dir("base-cache"), CI).output().unwrap();
+    assert_ok(&out, "plain npm ci");
+    fs::remove_file(hidden_lockfile(&base)).unwrap();
+    let store = f.dir("store");
+    for (missing, is_fast) in [("plain", true), ("scripted", false)] {
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| {
+            let project = f.scratch.path().join(format!("{missing}-{kind}/app"));
+            copy_dir_recursive(&base, &project);
+            fs::remove_dir_all(project.join("node_modules").join(missing)).unwrap();
+            edit_json(&project.join("package.json"), |manifest| {
+                manifest["version"] = "1.1.0".into();
+            });
+            project
+        });
+        let plain = f
+            .npm(&vanilla, &f.dir(&format!("{missing}-npm")), &install)
+            .output()
+            .unwrap();
+        assert_ok(&plain, missing);
+        let cache = f.dir(&format!("{missing}-cache"));
+        let fast = f
+            .hooked(&hooked, &cache, &store, &install, &[])
+            .output()
+            .unwrap();
+        assert_ok(&fast, missing);
+        let log = stderr_str(&fast);
+        assert_eq!(
+            log.contains("fast-path status=done"),
+            is_fast,
+            "{missing}: {log}"
+        );
+        assert_eq!(
+            log.contains("npm installs node_modules/scripted, which has scripts"),
+            !is_fast,
+            "{missing}: {log}"
+        );
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{missing}");
+        assert_same_install(&vanilla, &hooked);
+    }
+}

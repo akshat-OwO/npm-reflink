@@ -18,7 +18,12 @@ Suppose `git pull` changes one dependency. If the Hidden Lockfile still describe
 
 Adding or replacing a file in a workspace can make the directory newer than the Hidden Lockfile. For hoisted installs, npm-reflink then rereads the installed manifests. Names and versions must match the Hidden Lockfile, and `package-lock.json` must describe the same packages.
 
-npm ignores a Hidden Lockfile that is missing, older than a package folder, or from before `lockfileVersion` 3, and reads the installed packages from disk instead. When a hoisted tree has one and npm has to resolve it, the hook loads the installed tree with npm's own `loadActual()` and the Fast-Path updates that. npm uses the same loaded tree if the Fast-Path declines. npm handles the update when that tree has links, bundles, extraneous packages or packages with their own shrinkwrap.
+npm ignores a Hidden Lockfile that is missing, older than a package folder, or from before `lockfileVersion` 3, and reads the installed packages from disk instead. When a hoisted tree has one and npm has to resolve it, the hook loads the installed tree with npm's own `loadActual()` and the Fast-Path updates that. npm uses the same loaded tree if the Fast-Path declines. Before each plan, under the project lock, the Fast-Path compares the package folders with that tree. If one was added, removed or is newer than npm's read, npm does the update. npm also does it, without a second plan, when:
+
+- the tree has links, workspaces, bundles, extraneous packages or packages with their own shrinkwrap;
+- an added or replaced package has install scripts and scripts are on.
+
+If `package-lock.json` is up to date, npm doesn't have to resolve, and an unusable Hidden Lockfile still sends the update to npm.
 
 npm handles the update itself in these cases:
 

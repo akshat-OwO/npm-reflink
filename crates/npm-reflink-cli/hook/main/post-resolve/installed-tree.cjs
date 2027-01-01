@@ -8,8 +8,35 @@ function postResolveNeedsInstalledTree(result) {
   return result?.status === 'fallback' && UNUSABLE_HIDDEN_LOCKFILE.has(result.reason);
 }
 
-async function postResolveInstalledTree(arb) {
-  const started = Date.now();
+function npmRunsItsScripts({ package: pkg }) {
+  const { preinstall, install, postinstall } = pkg.scripts || {};
+  return Boolean(pkg.hasInstallScript || preinstall || install || postinstall);
+}
+
+function replacedWithScripts(tree, actual, { options, facts }) {
+  if (options.ignoreScripts) {
+    return undefined;
+  }
+  const skipped = new Set(facts.skipped || facts.unsupported);
+  const installed = new Map(
+    [...actual.inventory.values()].map((node) => [postResolveLocation(node), node]),
+  );
+  return [...tree.inventory.values()].find((node) => {
+    if (node.isProjectRoot || node.isLink || node.isWorkspace || !npmRunsItsScripts(node)) {
+      return false;
+    }
+    const location = postResolveLocation(node);
+    const current = installed.get(location);
+    const isKept =
+      current &&
+      current.version === node.version &&
+      (current.integrity || null) === (node.integrity || null);
+    return !isKept && !skipped.has(location) && !omittedByOptions(node, options);
+  });
+}
+
+async function postResolveInstalledTree(arb, tree, { options, facts }) {
+  const readAtMs = Date.now();
   let actual;
   try {
     actual = await arb.loadActual({ ignoreMissing: true });
@@ -37,6 +64,11 @@ async function postResolveInstalledTree(arb) {
     debugLog(`post-resolve fast-path: npm updates the tree because of ${unusual.location}`);
     return null;
   }
+  const scripted = replacedWithScripts(tree, actual, { options, facts });
+  if (scripted) {
+    debugLog(`post-resolve fast-path: npm installs ${scripted.location}, which has scripts`);
+    return null;
+  }
   const packages = {};
   for (const node of nodes) {
     packages[node.location.replace(/\\/g, '/')] = meta.constructor.metaFromNode(
@@ -47,7 +79,7 @@ async function postResolveInstalledTree(arb) {
   }
   debugLog(
     `post-resolve fast-path: npm loaded ${nodes.length} installed packages in ` +
-      `${Date.now() - started}ms`,
+      `${Date.now() - readAtMs}ms`,
   );
-  return JSON.stringify({ lockfileVersion: 3, packages });
+  return { lockfile: JSON.stringify({ lockfileVersion: 3, packages }), readAtMs };
 }
