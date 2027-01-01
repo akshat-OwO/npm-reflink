@@ -227,35 +227,40 @@ fn git_entries_npm_might_handle_differently_fall_back() {
 }
 
 #[test]
-fn a_repository_page_is_left_to_npm_that_rewrites_its_locked_url() {
+fn a_repository_page_installs_from_the_url_npm_saves() {
     let https = GIT_RESOLVED.replace("git+ssh://git@", "git+https://");
     let page = "https://github.com/example/my-git-pkg";
-    for (npm, resolved, is_kept) in [
-        ("10.9.11", GIT_RESOLVED, true),
-        ("11.21.3", GIT_RESOLVED, true),
-        ("12.2.3", GIT_RESOLVED, true),
-        ("10.9.11", &https, false),
-        ("11.21.3", &https, false),
-        ("12.2.3", &https, true),
-        ("12.2.3", &https.replace(".git#", "#"), false),
-        ("11.21.3", &GIT_RESOLVED.replace(".git#", "#"), false),
-        ("11.21.3", &GIT_RESOLVED.replace("//git@", "//"), false),
+    for (npm, resolved, saved) in [
+        ("10.9.11", GIT_RESOLVED, GIT_RESOLVED),
+        ("11.21.3", GIT_RESOLVED, GIT_RESOLVED),
+        ("12.2.3", GIT_RESOLVED, GIT_RESOLVED),
+        ("10.9.11", &https, GIT_RESOLVED),
+        ("11.21.3", &https, GIT_RESOLVED),
+        ("12.2.3", &https, &https),
+        ("12.2.3", &https.replace(".git#", "#"), &https),
+        ("11.21.3", &GIT_RESOLVED.replace(".git#", "#"), GIT_RESOLVED),
+        (
+            "11.21.3",
+            &GIT_RESOLVED.replace("//git@", "//"),
+            GIT_RESOLVED,
+        ),
     ] {
-        let dir = TempDir::new().unwrap();
-        write_git_project(dir.path(), page, resolved, false);
-        let decision = eval_git(dir.path(), npm, &[("npm_config_allow_git", "all")]);
-        assert_eq!(
-            decision.is_eligible(),
-            is_kept,
-            "{npm} {resolved}: {decision:?}"
-        );
-        if !is_kept {
-            assert!(
-                format!("{decision:?}").contains("npm writes another URL"),
-                "{decision:?}"
-            );
+        for spec in [page, GIT_SPEC] {
+            let dir = TempDir::new().unwrap();
+            write_git_project(dir.path(), spec, resolved, false);
+            let allow = [("npm_config_allow_git", "all")];
+            let decision = eval_git(dir.path(), npm, &allow);
+            assert_eq!(git_node(&decision).0, saved, "{npm} {spec} {resolved}");
         }
     }
+    let dir = TempDir::new().unwrap();
+    let with_login = https.replace("//", "//token@");
+    write_git_project(dir.path(), page, &with_login, false);
+    let decision = eval_git(dir.path(), "11.21.3", &[]);
+    assert!(
+        format!("{decision:?}").contains("npm writes another URL"),
+        "{decision:?}"
+    );
 }
 
 #[test]

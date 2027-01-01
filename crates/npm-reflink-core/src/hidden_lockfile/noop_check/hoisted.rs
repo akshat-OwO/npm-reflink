@@ -8,10 +8,8 @@ use super::{
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     counters::{self, Counter},
-    eligibility::{Plan, PlannedNodeKind, is_project_root, normalize_relpath},
-    hidden_lockfile::{
-        HIDDEN_LOCKFILE_NAME, MTIME_JITTER, format::saved_root, split_nm_dir_and_entry,
-    },
+    eligibility::{Plan, PlannedNodeKind, RecomputedFields, is_project_root, normalize_relpath},
+    hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, RootHeader, split_nm_dir_and_entry},
     lockfile::{Lockfile, ProjectManifests},
     reconcile::reread_installed_tree,
 };
@@ -55,12 +53,13 @@ pub(super) fn is_hoisted_tree_up_to_date(
     let Ok(raw_hidden) = fs::read_to_string(&hidden_path) else {
         return false;
     };
-    let Ok(hidden) = Lockfile::parse(&raw_hidden) else {
+    let Ok(mut hidden) = Lockfile::parse(&raw_hidden) else {
         return false;
     };
     if hidden.lockfile_version != Some(3) {
         return false;
     }
+    let mut stale_entries = hidden.read_git_urls_as_npm(plan.recomputed.npm_major);
     let Some(hidden_pkgs) = hidden.packages.as_ref() else {
         return false;
     };
@@ -69,7 +68,6 @@ pub(super) fn is_hoisted_tree_up_to_date(
     }
 
     let mut workspace_targets: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    let mut stale_entries = false;
     for node in &plan.nodes {
         let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
             return false;
@@ -340,7 +338,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
         entries: HiddenEntries::new(
             &hidden,
             plan,
-            stale_entries || !names_the_saved_root(&hidden, plan, manifests),
+            stale_entries || !names_the_saved_root(&hidden, &plan.recomputed),
         ),
         installed_bundles_differ: !bundle_licenses.is_empty()
             || plan.installed_bundles_differ(hidden_pkgs),
@@ -354,17 +352,9 @@ pub(super) fn is_hoisted_tree_up_to_date(
     true
 }
 
-fn names_the_saved_root(
-    hidden: &Lockfile<'_>,
-    plan: &Plan,
-    manifests: &ProjectManifests<'_>,
-) -> bool {
-    plan.recomputed.agreed_root.as_ref().is_none_or(|locked| {
-        let unsaved = plan.recomputed.unsaved_root.as_ref();
-        let flags = unsaved.map_or(locked.flags, |original| original.flags);
-        let name_and_version = (locked.name.as_deref(), locked.version.as_deref());
-        saved_root(name_and_version, plan, manifests)
-            == (hidden.name.as_deref(), hidden.version.as_deref())
-            && flags == hidden.format.root_flags
-    })
+fn names_the_saved_root(hidden: &Lockfile<'_>, recomputed: &RecomputedFields) -> bool {
+    recomputed
+        .locked_root
+        .as_ref()
+        .is_none_or(|locked| locked.clone().saved(recomputed) == RootHeader::of(hidden))
 }

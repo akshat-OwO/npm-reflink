@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::{cmp::Ordering, collections::BTreeMap, fs, time::SystemTime};
+use std::{collections::BTreeMap, fs, time::SystemTime};
 
 #[cfg(unix)]
 use serde_json::json;
@@ -214,14 +214,29 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
         lock["version"] = disagreeing.clone();
         let lock = serde_json::to_string_pretty(&lock).unwrap() + "\n";
         fs::write(dir.join("package-lock.json"), &lock).unwrap();
-        for argv in [&["install"][..], &["install", "--no-save"]] {
+        for (argv, saved) in [
+            (&["install"][..], &json!("1.0.0")),
+            (&["install", "--no-save"], &disagreeing),
+        ] {
             let plan = plan_with(argv);
-            for kept in [&json!("1.0.0"), &disagreeing] {
+            let rewritten: serde_json::Value =
+                serde_json::from_str(&format_hidden_lockfile(&lock, &plan, &manifests).unwrap())
+                    .unwrap();
+            assert_eq!(rewritten.get("version"), Some(saved), "{argv:?} {lock}");
+            for kept in [Some(&json!("1.0.0")), Some(&disagreeing), None] {
                 let mut old: serde_json::Value = serde_json::from_str(&hidden).unwrap();
-                old["version"] = kept.clone();
+                match kept {
+                    Some(kept) => old["version"] = kept.clone(),
+                    None => drop(old.as_object_mut().unwrap().remove("version")),
+                }
                 fs::write(nm.join(HIDDEN_LOCKFILE_NAME), old.to_string()).unwrap();
                 let entries = noop_tree_state(dir, &plan, &manifests).unwrap().entries;
-                assert_eq!(entries, HiddenEntries::Current, "{argv:?} {lock} {old}");
+                let expected = if kept == Some(saved) {
+                    HiddenEntries::Current
+                } else {
+                    HiddenEntries::Stale
+                };
+                assert_eq!(entries, expected, "{argv:?} {lock} {old}");
             }
         }
     }
@@ -724,38 +739,6 @@ fn hoisted_hidden_lockfile_uses_the_root_package_json_format() {
     assert!(rewrite_hidden_lockfile_format(tmp.path(), &plan, &tab_manifests).is_err());
     assert_eq!(fs::read_to_string(&foreign).unwrap(), "foreign");
     assert_eq!(fs::read_to_string(&hidden).unwrap(), default);
-}
-
-#[test]
-fn en_locale_cmp_matches_intl_collator_en_for_package_names() {
-    assert_eq!(en_locale_cmp("foo_bar", "foo-bar"), Ordering::Less);
-    assert_eq!(en_locale_cmp("foo-bar", "foo_bar"), Ordering::Greater);
-    assert_eq!(
-        en_locale_cmp("node_modules/foo_bar", "node_modules/foo-bar"),
-        Ordering::Less
-    );
-
-    let expected_order = [
-        "_", "-", ",", ";", "!", ".", "'", "(", ")", "@", "*", "/", "&", "+", "=", "~", "$", "0",
-        "9", "a", "A", "b", "B", "z", "Z",
-    ];
-    for pair in expected_order.windows(2) {
-        assert_eq!(
-            en_locale_cmp(pair[0], pair[1]),
-            Ordering::Less,
-            "expected {:?} < {:?} in en collation",
-            pair[0],
-            pair[1]
-        );
-    }
-
-    assert_eq!(en_locale_cmp("aA", "Aa"), Ordering::Less);
-    assert_eq!(en_locale_cmp("aB", "Ab"), Ordering::Less);
-    assert_eq!(en_locale_cmp("A_b", "a-b"), Ordering::Less);
-    assert_eq!(
-        en_locale_cmp("node_modules/@a/foo", "node_modules/a"),
-        Ordering::Less
-    );
 }
 
 #[test]

@@ -533,3 +533,87 @@ fn an_omitted_folder_loses_its_redundant_name_as_with_npm() {
         assert_projects_match(&vanilla, &hooked);
     }
 }
+
+#[test]
+fn deprecated_folders_and_workspaces_warn_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let folder = |name: &str, deprecated: Value| {
+        json!({ "name": name, "version": "1.0.0", "deprecated": deprecated }).to_string()
+    };
+    let workspaces = vec![
+        (
+            "packages/used/package.json".to_owned(),
+            folder("used", json!("first line\nsecond line")),
+        ),
+        (
+            "packages/other/package.json".to_owned(),
+            folder("@demo/other", json!("old")),
+        ),
+    ];
+    let manifest = |more: Value| {
+        let mut manifest = json!({
+            "name": "in-place",
+            "version": "1.0.0",
+            "deprecated": "the project too",
+            "workspaces": ["packages/*"],
+            "dependencies": { "keep": "^1.0.0", "used": "1.0.0" },
+        });
+        for (name, spec) in more.as_object().unwrap() {
+            manifest["dependencies"][name] = spec.clone();
+        }
+        ("package.json".to_owned(), manifest.to_string())
+    };
+    let links = json!({ "lib": format!("file:{PLAIN}"), "self": "file:." });
+    let unnamed = json!({ "deprecated": true }).to_string();
+    let hoisted = [
+        vec![manifest(links), (format!("{PLAIN}/package.json"), unnamed)],
+        workspaces.clone(),
+    ];
+    let linked = [vec![manifest(json!({}))], workspaces];
+
+    let warnings = |out: &Output| {
+        let mut lines: Vec<String> = stderr_str(out)
+            .lines()
+            .filter(|line| line.starts_with("npm warn"))
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let run = |strategy: Strategy, files: Files, steps: &[(&str, &str, usize)]| {
+        let name = format!("{strategy:?}");
+        let files = locked(&h, &format!("{name}-lock"), files);
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| {
+            let dir = h.dir_for(&format!("{name}-{side}"), strategy);
+            write_project(&dir, &files);
+            dir
+        });
+        for (command, path, lines) in steps {
+            let plain = warnings(&h.npm(&vanilla, false, &[command]));
+            let fast = h.npm(&hooked, true, &[command]);
+            let log = stderr_str(&fast);
+            assert!(
+                log.contains(&format!("fast-path status={path}")),
+                "{name} {command}: {log}"
+            );
+            assert_eq!(plain.len(), *lines, "{name} {command}: {plain:?}");
+            assert_eq!(warnings(&fast), plain, "{name} {command}: {log}");
+            assert_projects_match(&vanilla, &hooked);
+        }
+    };
+    run(
+        Strategy::Hoisted,
+        hoisted.concat(),
+        &[("ci", "done", 5), ("install", "noop", 0)],
+    );
+    if active_npm_supports_modern_linked_layout() {
+        run(
+            Strategy::Linked,
+            linked.concat(),
+            &[("ci", "done", 1), ("install", "noop", 1)],
+        );
+    }
+}

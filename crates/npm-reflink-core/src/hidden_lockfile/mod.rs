@@ -1,6 +1,8 @@
 mod format;
 mod noop_check;
 mod rewrite;
+mod root_header;
+mod source_order;
 mod stringify;
 #[cfg(test)]
 mod tests;
@@ -18,28 +20,19 @@ pub(crate) use self::{
     format::format_hidden_lockfile_with_mode,
     noop_check::{HiddenEntries, NoopTree, SkipEntries, noop_tree_state},
     rewrite::keep_listed_skips,
+    source_order::{SourceOrder, decoded_name, has_known_order, has_uncertain_order},
     stringify::{
-        en_locale_cmp, js_array_index, stringify_nice, stringify_nice_nested, sw_entry_cmp,
-        sw_key_cmp,
+        SortKey, en_locale_cmp, js_array_index, stringify_nice, stringify_nice_like,
+        stringify_nice_nested, sw_entry_cmp, sw_key_cmp,
     },
 };
 pub use self::{
     format::{format_hidden_lockfile, hidden_lockfile_format, hidden_lockfile_needs_format},
     noop_check::is_tree_up_to_date,
     rewrite::{HiddenLockfileRewrite, rewrite_hidden_lockfile_format},
+    root_header::RootHeader,
 };
-use crate::{
-    eligibility::{Plan, normalizes_bin_on_materialize, rfind_nm_sep},
-    lockfile::RootFlags,
-};
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
-pub struct RootHeader {
-    pub(crate) name: Option<String>,
-    pub(crate) version: Option<String>,
-    #[serde(flatten)]
-    pub(crate) flags: RootFlags,
-}
+use crate::eligibility::{Plan, normalizes_bin_on_materialize, rfind_nm_sep};
 
 pub const HIDDEN_LOCKFILE_REL: &str = "node_modules/.package-lock.json";
 

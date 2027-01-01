@@ -217,9 +217,7 @@ fn extraneous_packages_of_a_resolved_tree_are_installed_with_the_flags_npm_gave_
     let extraneous: ExtraneousFlags =
         serde_json::from_value(json!({ SPARE: flags(true), ELSEWHERE: flags(false) })).unwrap();
     let dirs = IntegrityDirs {
-        resolved_lockfile: Some(
-            format!("{}\n", serde_json::to_string_pretty(&lock).unwrap()).into(),
-        ),
+        resolved_lockfile: Some(npm_lockfile_text(&lock).into()),
         resolved_extraneous: Some(Arc::new(extraneous)),
         ..IntegrityDirs::default()
     };
@@ -316,9 +314,7 @@ fn in_place_reconcile_counts_new_listed_skips_and_keeps_existing_ideally_inert()
 
     let (_npm, runtime) = npm_runtime_with_version("11.6.1");
     let dirs = IntegrityDirs {
-        resolved_lockfile: Some(
-            format!("{}\n", serde_json::to_string_pretty(&lock).unwrap()).into(),
-        ),
+        resolved_lockfile: Some(npm_lockfile_text(&lock).into()),
         ..IntegrityDirs::default()
     };
     let decision = evaluate_dir_with_integrity_dirs(
@@ -362,13 +358,7 @@ fn in_place_reconcile_counts_new_listed_skips_and_keeps_existing_ideally_inert()
         &hidden_with_bin,
     );
     let dirs_with_bin = IntegrityDirs {
-        resolved_lockfile: Some(
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&lock_with_bin).unwrap()
-            )
-            .into(),
-        ),
+        resolved_lockfile: Some(npm_lockfile_text(&lock_with_bin).into()),
         ..IntegrityDirs::default()
     };
     let Eligibility::Eligible(plan_with_bin) = evaluate_dir_with_integrity_dirs(

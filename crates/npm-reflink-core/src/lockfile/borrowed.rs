@@ -46,6 +46,15 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+pub(super) fn present_cow<'de: 'a, 'a, D>(
+    deserializer: D,
+) -> Result<Option<Option<Cow<'a, str>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    opt_cow(deserializer).map(Some)
+}
+
 pub(super) fn opt_cow<'de: 'a, 'a, D>(deserializer: D) -> Result<Option<Cow<'a, str>>, D::Error>
 where
     D: Deserializer<'de>,

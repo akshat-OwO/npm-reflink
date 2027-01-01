@@ -8,6 +8,8 @@ use serde::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LockfileFormat {
     pub(crate) requires: bool,
+    pub(crate) has_null_name: bool,
+    pub(crate) has_null_version: bool,
     pub(crate) legacy_dependencies: LegacyDependencies,
     pub(crate) root_flags: RootFlags,
 }
@@ -28,16 +30,32 @@ pub(crate) struct RootFlags {
 }
 
 impl RootFlags {
+    pub(crate) const NAMES: [&'static str; 5] =
+        ["dev", "optional", "devOptional", "peer", "extraneous"];
+
+    pub(crate) fn of_json(source: &serde_json::Map<String, serde_json::Value>) -> Self {
+        let is_set = |name| source.get(name) == Some(&serde_json::Value::Bool(true));
+        Self {
+            dev: is_set("dev"),
+            optional: is_set("optional"),
+            dev_optional: is_set("devOptional"),
+            peer: is_set("peer"),
+            extraneous: is_set("extraneous"),
+        }
+    }
+
     pub(crate) fn names(self) -> impl Iterator<Item = &'static str> {
-        [
-            (self.dev, "dev"),
-            (self.optional, "optional"),
-            (self.dev_optional, "devOptional"),
-            (self.peer, "peer"),
-            (self.extraneous, "extraneous"),
-        ]
-        .into_iter()
-        .filter_map(|(is_set, name)| is_set.then_some(name))
+        let set = [
+            self.dev,
+            self.optional,
+            self.dev_optional,
+            self.peer,
+            self.extraneous,
+        ];
+        Self::NAMES
+            .into_iter()
+            .zip(set)
+            .filter_map(|(name, is_set)| is_set.then_some(name))
     }
 }
 

@@ -1,4 +1,5 @@
 mod bundled;
+mod deprecations;
 mod git;
 mod in_place;
 mod isolation;
@@ -28,6 +29,7 @@ pub(crate) use bundled::{
     DiskBundledPkg, extract_shrinkwrap_pkg_meta, is_truthy_meta_value,
     verify::discover_bundled_packages,
 };
+pub use deprecations::{Deprecation, plan_deprecations};
 pub use git::{
     GitKeys, GitNodeKey, GitNodeRequest, GitPrepareRequest, GitProbeRequest, GitSession,
     GitSessionError,
@@ -53,9 +55,7 @@ pub use publish::{
     rollback::{FsIdentity, PublishedTree, RollbackOutcome, rollback_publication},
     set_publication_listener,
 };
-pub use result::{
-    Deprecation, FastPathError, FastPathResult, FastPathStatus, ResultDiff, plan_deprecations,
-};
+pub use result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff};
 pub use run::{
     FileStamp, IfUnchanged, run_fast_path, run_fast_path_with_git_session,
     set_used_entries_listener, take_entries_a_failed_run_used,

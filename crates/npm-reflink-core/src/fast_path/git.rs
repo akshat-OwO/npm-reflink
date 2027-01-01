@@ -13,6 +13,7 @@ use crate::{
     eligibility::{DerivedIntegrity, Plan, PlannedNodeKind},
     fast_path::{
         GIT_CACHE_DISABLED_REASON, GIT_CACHE_ENV, GIT_KEY_REASON, GIT_MISS_REASON,
+        deprecations::bundle_depth,
         options::FastPathOptions,
         result::{FastPathError, FastPathResult},
         scripts::PlannedScript,
@@ -30,6 +31,8 @@ pub struct GitNodeRequest {
     pub name: String,
     pub resolved: String,
     pub has_integrity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_depth: Option<usize>,
     pub root_dependency: bool,
 }
 
@@ -141,6 +144,7 @@ pub(crate) fn resolve_git_nodes(
                             resolved: resolved.clone(),
                             has_integrity: !plan.is_linked()
                                 && integrity.as_deref().is_some_and(|i| !i.is_empty()),
+                            bundle_depth: bundle_depth(plan, node, node.has_bundle_dependencies),
                             root_dependency: *root_dependency,
                         }),
                         _ => None,

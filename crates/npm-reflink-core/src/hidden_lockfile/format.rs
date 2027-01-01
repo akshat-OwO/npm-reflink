@@ -4,12 +4,13 @@ use serde_json::{Map, Value};
 
 use super::rewrite::starts_in_format;
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNodeKind, is_project_root},
+    eligibility::{Plan, PlannedNodeKind, is_project_root},
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, SW_KEY_ORDER, stringify_nice,
+        HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, RootHeader, SW_KEY_ORDER,
+        stringify_nice_like,
     },
     json_format::JsonFormat,
-    lockfile::ProjectManifests,
+    lockfile::{ProjectManifests, RootFlags},
 };
 
 pub fn format_hidden_lockfile(
@@ -72,7 +73,14 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         })?;
 
     if let Some(linked) = plan.linked.as_ref() {
-        return format_linked_hidden_lockfile(source_packages, plan, linked, manifests, bin_mode);
+        return format_linked_hidden_lockfile(
+            lockfile_raw,
+            source_packages,
+            plan,
+            linked,
+            manifests,
+            bin_mode,
+        );
     }
 
     let mut packages = Map::new();
@@ -199,59 +207,29 @@ pub(crate) fn format_hidden_lockfile_with_mode(
 
     packages.remove("");
 
-    let mut root = root_flags(source_obj, plan);
-    if plan.command == InstallCommand::Ci && plan.recomputed.unsaved_root.is_none() {
-        for key in ["name", "version"] {
-            if let Some(value) = source_obj.get(key) {
-                root.insert(key.to_owned(), value.clone());
-            }
-        }
-    } else {
-        let text = |key: &str| source_obj.get(key).and_then(Value::as_str);
-        let (name, version) = saved_root((text("name"), text("version")), plan, manifests);
-        for (key, value) in [("name", name), ("version", version)] {
-            if let Some(value) = value {
-                root.insert(key.to_owned(), Value::String(value.to_owned()));
-            }
-        }
-    }
+    let mut root = match plan.recomputed.unsaved_root {
+        Some(_) => Map::new(),
+        None => root_flags(source_obj),
+    };
+    RootHeader::of_json(source_obj)
+        .saved(&plan.recomputed)
+        .write_to(&mut root);
     root.insert("lockfileVersion".to_owned(), Value::from(3u32));
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
-    stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
-}
-
-type RootNameAndVersion<'t> = (Option<&'t str>, Option<&'t str>);
-
-pub(super) fn saved_root<'t>(
-    (locked_name, locked_version): RootNameAndVersion<'t>,
-    plan: &'t Plan,
-    manifests: &'t ProjectManifests<'_>,
-) -> RootNameAndVersion<'t> {
-    if let Some(original) = &plan.recomputed.unsaved_root {
-        return (original.name.as_deref(), original.version.as_deref());
-    }
-    let name = plan.recomputed.root_name.as_deref();
-    let version = locked_version.or(manifests.root.version.as_deref());
-    (
-        name.or(locked_name).or(manifests.root.name.as_deref()),
-        version.filter(|version| !version.is_empty()),
+    stringify_nice_like(
+        lockfile_raw,
+        &Value::Object(root),
+        SW_KEY_ORDER,
+        &manifests.root_format,
     )
 }
 
-fn root_flags(source: &Map<String, Value>, plan: &Plan) -> Map<String, Value> {
-    const DEP_FLAGS: [&str; 5] = ["dev", "optional", "devOptional", "peer", "extraneous"];
-    if let Some(original) = &plan.recomputed.unsaved_root {
-        return original
-            .flags
-            .names()
-            .map(|name| (name.to_owned(), Value::Bool(true)))
-            .collect();
-    }
+fn root_flags(source: &Map<String, Value>) -> Map<String, Value> {
     source
         .iter()
-        .filter(|(key, _)| DEP_FLAGS.contains(&key.as_str()))
+        .filter(|(key, _)| RootFlags::NAMES.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -322,6 +300,7 @@ const LINKED_STORE_PKG_KEYS: &[&str] = &[
 ];
 
 fn format_linked_hidden_lockfile(
+    lockfile_raw: &str,
     source_packages: &Map<String, Value>,
     plan: &Plan,
     linked: &crate::linked::LinkedPlanMeta,
@@ -406,7 +385,12 @@ fn format_linked_hidden_lockfile(
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
-    stringify_nice(&Value::Object(root), SW_KEY_ORDER, &JsonFormat::default())
+    stringify_nice_like(
+        lockfile_raw,
+        &Value::Object(root),
+        SW_KEY_ORDER,
+        &JsonFormat::default(),
+    )
 }
 
 fn apply_hidden_entry_bin(

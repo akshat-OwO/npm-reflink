@@ -10,7 +10,7 @@ use std::{
 };
 
 use common::*;
-use npm_reflink_testing::TempDir;
+use npm_reflink_testing::{TempDir, npm_json_text, npm_lockfile_text};
 
 #[cfg(test)]
 #[cfg(all(unix, debug_assertions))]
