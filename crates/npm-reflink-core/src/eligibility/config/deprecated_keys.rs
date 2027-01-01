@@ -61,15 +61,21 @@ pub(in crate::eligibility) fn deprecated_config_warnings(
     }
 
     let config_lib = npm_dir.join("node_modules/@npmcli/config/lib");
-    let Ok(definitions) = fs::read_to_string(config_lib.join("definitions/definitions.js")) else {
+    let source =
+        fs::read_to_string(config_lib.join("definitions/definitions.js")).unwrap_or_default();
+    let definitions = definitions_by_key(&source);
+    if definitions.is_empty() {
         let known = candidates
             .iter()
             .find(|(_, key)| DEPRECATED_KEYS.contains(key));
         return known.map_or(Ok(Vec::new()), |(_, key)| Err(unreadable_deprecation(key)));
-    };
+    }
     let mut warnings = Vec::new();
     for (source, key) in candidates {
-        match deprecation_text(&definitions, key) {
+        let Some(definition) = definitions.get(key) else {
+            continue;
+        };
+        match deprecation_text(definition) {
             DeprecationText::None => {}
             DeprecationText::Text(message) => warnings.push(ConfigWarning {
                 source: source.as_str().to_owned(),
@@ -109,19 +115,20 @@ pub(in crate::eligibility) enum DeprecationText {
     Unreadable,
 }
 
-pub(in crate::eligibility) fn deprecation_text(definitions: &str, key: &str) -> DeprecationText {
-    const CONSTRUCTORS: [&str; 2] = ["new Definition('", "define('"];
-    let Some(definition) = CONSTRUCTORS.iter().find_map(|constructor| {
-        let (_, rest) = definitions.split_once(&format!("{constructor}{key}', {{"))?;
-        rest.split(constructor).next()
-    }) else {
-        let is_readable = CONSTRUCTORS.iter().any(|call| definitions.contains(call));
-        return if is_readable {
-            DeprecationText::None
-        } else {
-            DeprecationText::Unreadable
-        };
-    };
+pub(in crate::eligibility) fn definitions_by_key(source: &str) -> BTreeMap<&str, &str> {
+    ["new Definition('", "define('"]
+        .into_iter()
+        .map(|constructor| {
+            let definitions = source.split(constructor).skip(1);
+            definitions
+                .filter_map(|definition| definition.split_once('\''))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .find(|definitions| !definitions.is_empty())
+        .unwrap_or_default()
+}
+
+pub(in crate::eligibility) fn deprecation_text(definition: &str) -> DeprecationText {
     let Some((_, literal)) = definition.split_once("\n    deprecated: ") else {
         return if definition.contains("deprecated:") {
             DeprecationText::Unreadable

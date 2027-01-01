@@ -37,23 +37,22 @@ const ONLY: &str = "Use `--omit=dev` to omit dev\ndependencies.\n        Twice."
 
 #[test]
 fn a_warning_is_read_as_npm_logs_it_or_not_at_all() {
-    let text = |text: &str| DeprecationText::Text(text.to_owned());
+    let text = |text: &str| Some(DeprecationText::Text(text.to_owned()));
     for (key, expected) in [
         ("only", text(ONLY)),
         ("dev", text("Please use --include=dev instead.")),
-        ("key", DeprecationText::Unreadable),
-        ("cert", DeprecationText::Unreadable),
-        ("registry", DeprecationText::None),
-        ("unknown", DeprecationText::None),
+        ("key", Some(DeprecationText::Unreadable)),
+        ("cert", Some(DeprecationText::Unreadable)),
+        ("registry", Some(DeprecationText::None)),
+        ("unknown", None),
     ] {
-        assert_eq!(deprecation_text(DEFINITIONS, key), expected, "{key}");
         let as_npm_10_0 = DEFINITIONS.replace("new Definition(", "define(");
-        assert_eq!(deprecation_text(&as_npm_10_0, key), expected, "{key}");
+        for source in [DEFINITIONS, &as_npm_10_0] {
+            let definitions = definitions_by_key(source);
+            let read = definitions.get(key).map(|found| deprecation_text(found));
+            assert_eq!(read, expected, "{key}");
+        }
     }
-    assert_eq!(
-        deprecation_text("module.exports = require('./moved.js')", "only"),
-        DeprecationText::Unreadable
-    );
 }
 
 struct Npm {
@@ -75,6 +74,7 @@ impl Npm {
         version: &str,
         [global, user, project]: [&str; 3],
         env: &[(&str, &str)],
+        flag: Option<&str>,
     ) -> Result<Vec<(String, String)>, IneligibleReason> {
         let env = env
             .iter()
@@ -90,7 +90,9 @@ impl Npm {
         .with_npm_version(version);
         config.npm_dir = Some(self.dir.path().to_path_buf());
         let mut cli = ConfigLayer::default();
-        cli.note_raw_key("dev");
+        if let Some(flag) = flag {
+            cli.note_raw_key(flag);
+        }
         let warnings = deprecated_config_warnings(&config, &cli)?;
         assert!(warnings.iter().all(|warning| warning.deprecated));
         Ok(warnings
@@ -108,7 +110,7 @@ fn every_source_is_warned_about_in_the_order_npm_loads_it() {
     let named = |source: &str, key: &str| (source.to_owned(), key.to_owned());
     for version in ["10.9.11", "11.21.3", "12.2.3"] {
         assert_eq!(
-            npm.warnings(version, files, &env).unwrap(),
+            npm.warnings(version, files, &env, Some("dev")).unwrap(),
             [
                 named("cli", "dev"),
                 named("env", "only"),
@@ -128,23 +130,33 @@ fn a_newer_npm_is_asked_about_every_setting() {
     let files = ["", "", "fresh=1\n"];
     let fresh = ("project".to_owned(), "fresh".to_owned());
     for (version, warns) in [("12.2.3", false), ("12.2.4", true), ("13.0.0", true)] {
-        let warnings = npm.warnings(version, files, &[]).unwrap();
+        let warnings = npm.warnings(version, files, &[], None).unwrap();
         assert_eq!(warnings.contains(&fresh), warns, "npm {version}");
     }
 }
 
 #[test]
 fn a_warning_that_cannot_be_read_leaves_the_install_to_npm() {
-    let files = ["", "", "only=prod\n"];
     let moved = "module.exports = require('./moved.js')";
-    for (definitions, loader) in [(DEFINITIONS, "log.warn(key)"), (moved, LOADER)] {
-        let refused = Npm::new(definitions, loader).warnings("12.2.3", files, &[]);
+    let only = ["", "", "only=prod\n"];
+    for (definitions, loader, version, files) in [
+        (DEFINITIONS, "log.warn(key)", "12.2.3", only),
+        (moved, LOADER, "12.2.3", only),
+        (moved, LOADER, "13.0.0", only),
+        (DEFINITIONS, LOADER, "13.0.0", ["", "", "key=text\n"]),
+    ] {
+        let refused = Npm::new(definitions, loader).warnings(version, files, &[], None);
         assert!(
             matches!(
                 refused,
                 Err(IneligibleReason::UnsupportedConfigOption { .. })
             ),
-            "{refused:?}"
+            "{version} {files:?}: {refused:?}"
         );
+    }
+    let plain = ["", "", "registry=https://registry.npmjs.org/\nfund=false\n"];
+    for version in ["12.2.3", "13.0.0"] {
+        let warnings = Npm::new(moved, LOADER).warnings(version, plain, &[], None);
+        assert_eq!(warnings.unwrap(), [], "npm {version}");
     }
 }
