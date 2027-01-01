@@ -1,6 +1,6 @@
 use std::os::unix::fs::MetadataExt as _;
 
-use super::*;
+use super::{linked_folder_scripts::npmrc_with_recording_shell, *};
 
 const CLI: &str = "#!/usr/bin/env node\n";
 const FOLDER: &str = "packages/ws";
@@ -627,23 +627,31 @@ fn folders_with_unreviewed_scripts_warn_as_with_npm() {
     let folder = json!({
         "name": "@demo/tool",
         "version": "1.0.0",
-        "scripts": { "postinstall": "node -e 0" },
+        "scripts": { "postinstall": "node -e 0", "prepare": "node -e 1" },
     });
     let links = json!({ "first": "file:tools/dir", "second": "file:tools/dir" });
     let project = |name: &str, section: &str| {
         let manifest = json!({ "name": "in-place", "version": "1.0.0", section: links });
         let files = vec![
+            (".npmrc".to_owned(), npmrc_with_recording_shell(&h)),
             ("package.json".to_owned(), manifest.to_string()),
             ("tools/dir/package.json".to_owned(), folder.to_string()),
+            ("tools/dir/binding.gyp".to_owned(), "{}\n".to_owned()),
         ];
         locked(&h, name, files)
     };
-    for (name, files, args) in [
-        ("linked", project("linked", "dependencies"), vec!["ci"]),
+    for (name, files, args, scripts) in [
+        (
+            "linked",
+            project("linked", "dependencies"),
+            vec!["ci"],
+            "install: node-gyp rebuild; postinstall: node -e 0; prepare: node -e 1",
+        ),
         (
             "omitted",
             project("omitted", "devDependencies"),
             vec!["ci", "--omit=dev"],
+            "postinstall: node -e 0; prepare: node -e 1; install: node-gyp rebuild",
         ),
     ] {
         let [plain, fast] = [("vanilla", false), ("hooked", true)].map(|(side, hook)| {
@@ -658,10 +666,9 @@ fn folders_with_unreviewed_scripts_warn_as_with_npm() {
             scripts_to_review(&plain),
             "{name}"
         );
-        let warns = npm_major_version().is_some_and(|major| major > 10);
         assert_eq!(
-            stderr.contains("dir@1.0.0 (postinstall"),
-            warns,
+            stderr.contains(&format!("dir@1.0.0 ({scripts})")),
+            active_npm_has_script_policy(),
             "{name}: {stderr}"
         );
     }

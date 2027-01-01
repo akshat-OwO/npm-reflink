@@ -135,11 +135,15 @@ pub(crate) fn unreviewed_folders(
     folders
         .into_iter()
         .filter_map(|folder| {
-            let scripts = folder_scripts(cwd, folder);
+            let mut scripts = folder_scripts(cwd, folder);
             if scripts.is_empty() {
                 return None;
             }
-            let manifest = read_pkg_manifest(&cwd.join(folder));
+            let path = cwd.join(folder);
+            let manifest = read_pkg_manifest(&path);
+            if !plan.built_with_gyp.contains(folder) && manifest.needs_gyp_build(&path) {
+                scripts.sort_by_key(|(event, _)| *event == LifecycleEvent::Install);
+            }
             let package = unnamed_folder(folder, manifest.version.as_deref());
             if !policy.is_unreviewed(&package) {
                 return None;

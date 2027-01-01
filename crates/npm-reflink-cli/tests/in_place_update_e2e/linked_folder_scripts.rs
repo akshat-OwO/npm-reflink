@@ -262,7 +262,7 @@ fn a_prepare_script_finds_the_commands_of_the_last_install() {
     assert_eq!(events, "tool ran\ntool ran\n");
 }
 
-fn npmrc_with_recording_shell(h: &Harness) -> String {
+pub(super) fn npmrc_with_recording_shell(h: &Harness) -> String {
     let shell = h.tmp.path().join("recording-shell");
     fs::write(&shell, RECORDING_SHELL).unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
