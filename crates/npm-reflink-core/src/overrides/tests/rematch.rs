@@ -86,37 +86,77 @@ const NESTED_LINKS: &str = r#", "node_modules/l": { "resolved": "outside", "link
     "node_modules/m": { "resolved": "outside/m", "link": true },
     "outside/m": { "version": "1.0.0" }"#;
 
+const LINK_IN_A_FOLDER: &str = r#", "node_modules/l": { "resolved": "outside", "link": true },
+    "outside": { "version": "1.0.0" },
+    "outside/node_modules/k": { "resolved": "kept", "link": true },
+    "kept": { "version": "1.0.0" }"#;
+const LINK_TO_A_PACKAGE: &str =
+    r#", "node_modules/l": { "resolved": "node_modules/leaf", "link": true }"#;
+const LINK_TO_THE_ROOT: &str = r#", "node_modules/l": { "resolved": "", "link": true }"#;
+const LINKS: [&str; 6] = [
+    LINKED,
+    AWAY,
+    NESTED_LINKS,
+    LINK_IN_A_FOLDER,
+    LINK_TO_A_PACKAGE,
+    LINK_TO_THE_ROOT,
+];
+const CHILD_BEFORE_ITS_PARENT: &str = r#", "node_modules/p/node_modules/q": { "version": "1.0.0" },
+    "node_modules/p": { "version": "1.0.0" }"#;
+
 #[test]
-fn links_to_folders_keep_the_load_order_known_unless_they_are_nested() {
-    let another_value = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "1.5.0" } }"#;
-    for linked in [LINKED, AWAY] {
+fn a_rule_that_npm_matches_through_linked_folders_is_accepted() {
+    let fits = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "1.5.0" } }"#;
+    let never_applied = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "3.0.0" } }"#;
+    for linked in LINKS {
         let verify = |order, overrides| verify_shared_host(order, linked, overrides, BEFORE_11_2);
-        assert_eq!(verify(LOADED_THROUGH_A_FIRST, another_value), Ok(()));
-        let rejected = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "3.0.0" } }"#;
-        assert_eq!(
-            not_satisfied_at(verify(LOADED_THROUGH_A_FIRST, rejected)),
-            ("node_modules/b".to_owned(), "d@3.0.0".to_owned())
-        );
+        assert_eq!(verify(LOADED_THROUGH_A_FIRST, fits), Ok(()), "{linked}");
         for order in OTHER_ORDERS {
-            assert_eq!(verify(order, rejected), Ok(()), "{order:?}");
+            assert_eq!(verify(order, never_applied), Ok(()), "{order:?} {linked}");
         }
     }
+}
+
+#[test]
+fn a_rule_that_npm_breaks_through_linked_folders_is_rejected() {
+    let too_high = r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "3.0.0" } }"#;
+    for linked in LINKS {
+        assert_eq!(
+            not_satisfied_at(verify_shared_host(
+                LOADED_THROUGH_A_FIRST,
+                linked,
+                too_high,
+                BEFORE_11_2
+            )),
+            ("node_modules/b".to_owned(), "d@3.0.0".to_owned()),
+            "{linked}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_load_order_leaves_rules_matched_by_another_value_to_npm() {
     let verify = |overrides| {
-        verify_shared_host(LOADED_THROUGH_A_FIRST, NESTED_LINKS, overrides, BEFORE_11_2)
+        verify_shared_host(
+            LOADED_THROUGH_A_FIRST,
+            CHILD_BEFORE_ITS_PARENT,
+            overrides,
+            BEFORE_11_2,
+        )
     };
     assert_eq!(
         verify(r#"{ "a": { "d": ">=1.0.0" }, "c": { "d": "1.5.0" } }"#),
         Ok(())
     );
     assert_unsupported(
-        verify(another_value),
+        verify(r#"{ "a": { "d": ">=1.0.0" }, "c": { "d@>=2.0.0": "1.5.0" } }"#),
         "by the value another override gave it",
     );
 }
 
 #[test]
 fn a_package_with_one_dependent_context_also_matches_its_own_value() {
-    for linked in [LINKED, AWAY, NESTED_LINKS] {
+    for linked in LINKS.into_iter().chain([CHILD_BEFORE_ITS_PARENT]) {
         let verify =
             |overrides| verify_shared_host(LOADED_THROUGH_A_FIRST, linked, overrides, BEFORE_11_2);
         assert_eq!(

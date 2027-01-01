@@ -7,19 +7,12 @@ pub(super) fn folders_npm_loads<'a>(
     let mut folders: BTreeSet<&str> = workspace_paths.iter().map(String::as_str).collect();
     for entry in packages.values().filter(|entry| entry.link) {
         let target = resolve_link_target(packages, entry)?;
-        if target.is_empty() || is_inside_node_modules(target) {
-            return None;
-        }
-        if !is_outside_the_project(target) {
+        if !target.is_empty() && !is_inside_node_modules(target) && !is_outside_the_project(target)
+        {
             folders.insert(target);
         }
     }
-    let is_nested = folders.iter().any(|folder| {
-        folder
-            .match_indices('/')
-            .any(|(at, _)| folders.contains(&folder[..at]))
-    });
-    (!is_nested).then_some(folders)
+    Some(folders)
 }
 
 pub(super) fn is_outside_the_project(loc: &str) -> bool {

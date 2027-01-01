@@ -70,7 +70,7 @@ npm accepts some lockfiles that don't match their overrides, and the Fast-Path i
 - Since npm 11.2, a rule such as `"part@<1.0.3": "1.0.3"` leaves a locked `1.2.0` alone, because that version is outside the rule's range.
 - Before npm 11.2, npm doesn't compare the rules that reach one package. Later versions resolve again when they conflict, and so does npm-reflink.
 
-On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer, and npm compares the range in a rule such as `"part@^2"` with the value an earlier rule gave the dependency. npm-reflink follows the same order through workspaces and linked folders. When one linked folder contains another, it asks npm to resolve the dependencies it can't be sure of.
+On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer, and npm compares the range in a rule such as `"part@^2"` with the value an earlier rule gave the dependency. npm-reflink follows the same order through workspaces and linked folders, including a linked folder inside another.
 
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 

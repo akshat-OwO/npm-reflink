@@ -83,9 +83,6 @@ pub(super) fn npm10_load_contexts<'a>(
         let (loc, entry) = packages.get_key_value(loc)?;
         let loc = loc.as_ref();
         if entry.link {
-            if !loc.starts_with("node_modules/") {
-                return None;
-            }
             links.push(loc);
             continue;
         }
