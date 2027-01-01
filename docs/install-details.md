@@ -43,7 +43,7 @@ npm checks dependencies reachable from the root, including workspaces and linked
 | --- | --- |
 | Missing optional dependency | From 11.6.2. On older npm, also check whether the parent bundles a missing or incompatible dependency or a peer in its own `node_modules`. Read `build-ideal-tree.js` first and use the version only if unavailable. |
 | Peer | A required peer is missing, incompatible, nested inside its dependent or has a range npm-reflink can't check, such as `^019.0.0-rc.1`. Missing optional peers stay absent. |
-| Override | npm-reflink can't check a root override, such as a dist-tag or rules that give one package different versions, or the lockfile doesn't satisfy it. |
+| Override | npm-reflink can't check a root override, such as a dist-tag or rules that give one package different versions, or a package npm checks doesn't satisfy it. |
 | Tag, Git or URL | Only a bundled copy satisfies the request and it lacks `resolved`. npm must check the source again. |
 
 Arborist may install peers, change other packages, warn or fail with `ERESOLVE` before touching the tree. Both commands can return to the Fast-Path after resolution. `npm ci` still clears the tree and preserves the project lockfile.
@@ -64,7 +64,13 @@ npm-reflink compares each overridden dependency with its locked package. It need
 
 When a rule conflicts with a direct dependency, npm reports `EOVERRIDE`. For other rules npm-reflink can't check, Arborist decides whether the lockfile is right.
 
-On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer. npm-reflink follows the same order through workspaces and their links. For links outside workspaces it asks npm to resolve the affected dependencies.
+npm accepts some lockfiles that don't match their overrides, and the Fast-Path installs them as locked:
+
+- npm checks workspaces and linked folders, but not the packages only they need. One of those can keep a version its override doesn't allow.
+- Since npm 11.2, a rule such as `"part@<1.0.3": "1.0.3"` leaves a locked `1.2.0` alone, because that version is outside the rule's range.
+- Before npm 11.2, npm doesn't compare the rules that reach one package. Later versions resolve again when they conflict, and so does npm-reflink.
+
+On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer, and npm compares the range in a rule such as `"part@^2"` with the value an earlier rule gave the dependency. npm-reflink follows the same order through workspaces and linked folders, including a linked folder inside another.
 
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 

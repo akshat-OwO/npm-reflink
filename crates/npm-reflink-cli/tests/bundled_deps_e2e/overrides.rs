@@ -4,6 +4,7 @@ use super::{
 };
 
 const DIRECT: &str = "fast-path status=done";
+const UNCHANGED: &str = "fast-path status=noop";
 const FALLBACK: &str = "npm-reflink] hook fallback: ";
 const AFTER_RESOLVING: &str = "post-resolve fast-path: status=done";
 
@@ -125,4 +126,88 @@ fn overrides_npm_has_to_check_install_after_npm_resolves() {
     let back = pkg(json!({ "part": "1.0.0" })).to_string();
     both.write("package.json", &back);
     both.install(&["install"], AFTER_RESOLVING);
+}
+
+#[test]
+fn a_lockfile_npm_accepts_despite_its_overrides_keeps_the_fast_path() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let both = json!({ "dependencies": { "part": "^1.0.0", "shared": "1.0.0" } });
+    let published = [
+        package("left", "1.0.0", both.clone()),
+        package("right", "1.0.0", both),
+        package(
+            "shared",
+            "1.0.0",
+            json!({ "dependencies": { "leaf": "1.0.0" } }),
+        ),
+        package("leaf", "1.0.0", json!({})),
+        package(
+            "host",
+            "1.0.0",
+            json!({ "dependencies": { "leaf": "^1.0.0" } }),
+        ),
+        package("leaf", "2.0.0", json!({})),
+        package("part", "1.0.0", json!({})),
+        package("part", "1.1.0", json!({})),
+        package("part", "2.0.0", json!({})),
+    ];
+    let checks_conflicts = !npm_is_before([11, 2, 0]);
+
+    let conflicting = json!({ "left": { "part": "1.0.0" }, "right": { "part": "1.1.0" } });
+    let pkg = app(json!({ "left": "1.0.0", "right": "1.0.0" }), conflicting);
+    let installs = SideBySide::new(&published, &pkg);
+    installs.install(&["install"], "");
+    installs.install(&["ci"], if checks_conflicts { "" } else { DIRECT });
+
+    let mut pkg = app(json!({ "left": "1.0.0" }), json!({}));
+    pkg["workspaces"] = json!(["packages/*"]);
+    let installs = SideBySide::new(&published, &pkg);
+    let workspace = json!({
+        "name": "w", "version": "1.0.0", "dependencies": { "host": "1.0.0", "shared": "1.0.0" },
+    });
+    installs.write("packages/w/package.json", &workspace.to_string());
+    installs.install(&["install"], "");
+    pkg["overrides"] = json!({ "host": { "leaf": "2.0.0" } });
+    installs.write("package.json", &pkg.to_string());
+    installs.install(&["ci"], DIRECT);
+
+    pkg["overrides"] = json!({ "part@1.0.0": "2.0.0" });
+    installs.write("package.json", &pkg.to_string());
+    let out = installs.install(&["ci"], if checks_conflicts { DIRECT } else { FALLBACK });
+    assert_eq!(out.status.success(), checks_conflicts);
+}
+
+#[test]
+fn legacy_peer_deps_keeps_the_fast_path_for_a_lockfile_saved_without_it() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let published = [
+        package(
+            "host",
+            "1.0.0",
+            json!({ "peerDependencies": { "lone": "^1.0.0", "shared": "^1.0.0" } }),
+        ),
+        package(
+            "tool",
+            "1.0.0",
+            json!({ "dependencies": { "shared": "^1.0.0" } }),
+        ),
+        package("lone", "1.0.0", json!({})),
+        package("shared", "1.0.0", json!({})),
+    ];
+    let pkg = json!({
+        "name": "app", "version": "1.0.0",
+        "dependencies": { "host": "1.0.0" }, "devDependencies": { "tool": "1.0.0" },
+    });
+    let both = SideBySide::new(&published, &pkg);
+    both.install(&["install"], "");
+    both.write_npmrc("legacy-peer-deps=true\n");
+    both.install(&["ci"], DIRECT);
+    let ci_pruned = !npm_is_before([11, 11, 1]);
+    both.install(&["install"], if ci_pruned { UNCHANGED } else { DIRECT });
+    let saved = fs::read_to_string(both.hooked.join("package-lock.json")).unwrap();
+    assert!(!saved.contains("node_modules/lone"));
 }

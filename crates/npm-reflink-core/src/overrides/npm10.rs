@@ -51,12 +51,7 @@ pub(super) fn npm10_load_contexts<'a>(
     if package_order.len() != packages.len() {
         return None;
     }
-    if workspace_paths
-        .iter()
-        .any(|ws| has_workspace_ancestor(ws, workspace_paths))
-    {
-        return None;
-    }
+    let folders = folders_npm_loads(packages, workspace_paths)?;
     let (root_loc, root_entry) = packages.get_key_value("")?;
     let mut nodes: Vec<LoadedNode<'a>> = Vec::with_capacity(packages.len());
     let mut index: BTreeMap<&'a str, usize> = BTreeMap::new();
@@ -71,7 +66,7 @@ pub(super) fn npm10_load_contexts<'a>(
         root.edges.push(LoadedEdge {
             name,
             raw_spec,
-            ctx: tree.edge_rule(Some(ROOT), name, raw_spec).ok()?,
+            ctx: rule_of_new_edge(tree, Some(ROOT), name, raw_spec)?,
             to: None,
         });
         named.entry(name).or_default().push(0);
@@ -88,15 +83,17 @@ pub(super) fn npm10_load_contexts<'a>(
         let (loc, entry) = packages.get_key_value(loc)?;
         let loc = loc.as_ref();
         if entry.link {
-            let target = resolve_link_target(packages, entry)?;
-            if !loc.starts_with("node_modules/") || !workspace_paths.contains(target) {
-                return None;
-            }
             links.push(loc);
             continue;
         }
-        let fs_child = workspace_paths.contains(loc);
-        if !fs_child && !loc.starts_with("node_modules/") && !in_workspace(loc, workspace_paths) {
+        if is_outside_the_project(loc) {
+            if has_deps(packages, loc, workspace_paths, legacy_peer_deps) {
+                return None;
+            }
+            continue;
+        }
+        let fs_child = folders.contains(loc);
+        if !fs_child && !loc.starts_with("node_modules/") && !is_in_folder(loc, &folders) {
             return None;
         }
         let parent = *index.get(crate::eligibility::parent_resolve_dir(loc))?;
@@ -123,7 +120,7 @@ pub(super) fn npm10_load_contexts<'a>(
         let is_top = crate::eligibility::is_top_node(loc, workspace_paths);
         let mut edges = Vec::new();
         for (dep, (raw_spec, _)) in edge_specs(entry, is_top, legacy_peer_deps) {
-            let edge_ctx = tree.edge_rule(ctx, dep, raw_spec).ok()?;
+            let edge_ctx = rule_of_new_edge(tree, ctx, dep, raw_spec)?;
             let to = loaded_resolve(&index, loc, dep);
             if let (Some(to), Some(_)) = (to, edge_ctx) {
                 nodes[to].ctx = edge_ctx;
@@ -153,10 +150,11 @@ pub(super) fn npm10_load_contexts<'a>(
         npm10_reload_named(tree, &mut nodes, &index, &named, id, name)?;
     }
 
+    let workspaces = workspace_paths.iter().map(String::as_str).collect();
     let mut out = EdgeContexts::new();
     for node in nodes
         .iter()
-        .filter(|node| !in_workspace(node.loc, workspace_paths))
+        .filter(|node| !is_in_folder(node.loc, &workspaces))
     {
         for edge in &node.edges {
             out.insert(
@@ -166,18 +164,6 @@ pub(super) fn npm10_load_contexts<'a>(
         }
     }
     Some(out)
-}
-
-fn has_workspace_ancestor(ws: &str, workspace_paths: &BTreeSet<String>) -> bool {
-    ws.match_indices('/')
-        .any(|(at, _)| workspace_paths.contains(&ws[..at]))
-}
-
-fn in_workspace(loc: &str, workspace_paths: &BTreeSet<String>) -> bool {
-    workspace_paths.contains(loc)
-        || loc.match_indices('/').any(|(at, _)| {
-            loc[at..].starts_with("/node_modules/") && workspace_paths.contains(&loc[..at])
-        })
 }
 
 fn npm10_reload_named(
@@ -207,9 +193,8 @@ fn npm10_reload_named(
         if to == nodes[at].edges[pos].to {
             continue;
         }
-        let ctx = tree
-            .edge_rule(nodes[at].ctx, name, nodes[at].edges[pos].raw_spec)
-            .ok()?;
+        let edge = &nodes[at].edges[pos];
+        let ctx = rule_of_reloaded_edge(tree, nodes[at].ctx, edge.ctx, name, edge.raw_spec)?;
         nodes[at].edges[pos].ctx = ctx;
         nodes[at].edges[pos].to = to;
         if to == Some(id) && ctx.is_some() {

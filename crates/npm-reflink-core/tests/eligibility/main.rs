@@ -30,6 +30,8 @@ mod cli_and_config;
 #[cfg(test)]
 mod dep_flags_and_metadata;
 #[cfg(test)]
+mod edges_npm_checks;
+#[cfg(test)]
 mod engines;
 #[cfg(test)]
 mod extraneous_and_saves;

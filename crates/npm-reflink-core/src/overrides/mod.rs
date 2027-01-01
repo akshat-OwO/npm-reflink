@@ -15,22 +15,27 @@ use crate::{
 
 mod contexts;
 mod edges;
+mod folders;
 mod npm10;
 mod override_tree;
+mod rematch;
 mod spec;
 
 use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
 use edges::{check_context_chains, check_overridden_edges};
+use folders::{folders_npm_loads, is_in_folder, is_outside_the_project};
 use npm10::{
     is_idempotent_under_npm10, npm10_context_is_certain, npm10_load_contexts,
     npm10_toggle_ends_applied,
 };
 use override_tree::{Context, OverrideTree, ROOT, SetId};
+use rematch::{add_contexts_matched_by_other_values, rule_of_new_edge, rule_of_reloaded_edge};
 use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, parse_source_value, resolve_reference};
 pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverrideConflictMode {
+    Unchecked,
     Semantic,
     Structural,
     UnsupportedRuntime,
@@ -48,6 +53,12 @@ pub(crate) struct OverrideRuntime {
     pub conflict_mode: OverrideConflictMode,
     pub matches_raw_spec: bool,
     pub workspace_mode: WorkspaceOverrideMode,
+}
+
+impl OverrideRuntime {
+    fn accepts_versions_outside_the_key(self) -> bool {
+        self.matches_raw_spec
+    }
 }
 
 pub(crate) type OverriddenEdges = BTreeSet<(String, String)>;
@@ -68,9 +79,17 @@ pub(crate) struct ResolvedAgainEdge {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RejectedEdge {
+    pub from: String,
+    pub name: String,
+    pub reason: IneligibleReason,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct VerifiedOverrides {
     pub overridden: OverriddenEdges,
+    pub rejected: Vec<RejectedEdge>,
     pub sources: Vec<SourceEdge>,
     pub resolved_again: Vec<ResolvedAgainEdge>,
 }
@@ -167,18 +186,28 @@ pub(crate) fn verify_root_overrides<'a>(
                         unverified.insert((from, name));
                     }
                 }
+                add_contexts_matched_by_other_values(
+                    &tree,
+                    packages,
+                    workspace_paths,
+                    legacy_peer_deps,
+                    &contexts,
+                    &mut edges,
+                )?;
             }
         }
     }
-    check_context_chains(
-        &tree,
-        packages,
-        workspace_paths,
-        &contexts,
-        &multi_member_groups,
-        legacy_peer_deps,
-        semantic_conflicts,
-    )?;
+    if runtime.conflict_mode != OverrideConflictMode::Unchecked {
+        check_context_chains(
+            &tree,
+            packages,
+            workspace_paths,
+            &contexts,
+            &multi_member_groups,
+            legacy_peer_deps,
+            semantic_conflicts,
+        )?;
+    }
     check_overridden_edges(
         &tree,
         packages,
@@ -187,7 +216,7 @@ pub(crate) fn verify_root_overrides<'a>(
         &edges,
         &unverified,
         legacy_peer_deps,
-        runtime.matches_raw_spec,
+        runtime,
         resolved_by_npm,
     )
 }
@@ -222,12 +251,16 @@ fn not_satisfied(
     target: &str,
     entry: &LockfilePackage<'_>,
     spec: &str,
-) -> IneligibleReason {
-    IneligibleReason::OverrideNotSatisfied {
-        path: target.to_owned(),
-        version: entry.version.as_deref().unwrap_or_default().to_owned(),
+) -> RejectedEdge {
+    RejectedEdge {
         from: from.to_owned(),
-        spec: format!("{name}@{spec}"),
+        name: name.to_owned(),
+        reason: IneligibleReason::OverrideNotSatisfied {
+            path: target.to_owned(),
+            version: entry.version.as_deref().unwrap_or_default().to_owned(),
+            from: from.to_owned(),
+            spec: format!("{name}@{spec}"),
+        },
     }
 }
 
