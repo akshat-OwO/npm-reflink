@@ -7,6 +7,7 @@ mod isolation;
 mod linked_folders;
 mod links_to_the_root;
 mod publication;
+mod rollback;
 #[cfg(unix)]
 mod script_isolation;
 mod script_names;

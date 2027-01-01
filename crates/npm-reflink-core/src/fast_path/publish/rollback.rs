@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    eligibility::{InstallCommand, Plan, PlannedNodeKind, rfind_nm_sep},
+    eligibility::{InstallCommand, PlannedNode, PlannedNodeKind, rfind_nm_sep},
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
     fault,
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
@@ -54,12 +54,12 @@ impl PublishedTree {
             .collect()
     }
 
-    pub(crate) fn keep_what_npm_keeps(trees: &mut Vec<Self>, plan: &Plan) {
+    pub(crate) fn keep_what_npm_keeps(trees: &mut Vec<Self>, nodes: &[PlannedNode]) {
         if trees.iter().all(|tree| tree.path == "node_modules") {
             return;
         }
         let outside_root = || {
-            plan.nodes
+            nodes
                 .iter()
                 .filter(|node| !node.path.starts_with("node_modules/"))
         };
@@ -72,18 +72,17 @@ impl PublishedTree {
             .filter_map(|node| node.path.split_once("/node_modules/"))
             .map(|(folder, _)| folder)
             .collect();
+        let holds_packages: BTreeSet<&Path> = made_for_packages
+            .iter()
+            .flat_map(|folder| Path::new(folder).ancestors())
+            .collect();
         trees.retain(|tree| {
             tree.path == "node_modules"
-                || made_for_packages
-                    .iter()
-                    .any(|folder| Path::new(folder).starts_with(tree.folder()))
+                || tree.path.strip_suffix("/node_modules").map_or_else(
+                    || holds_packages.contains(Path::new(&tree.path)),
+                    |folder| made_for_packages.contains(folder),
+                )
         });
-    }
-
-    fn folder(&self) -> &str {
-        self.path
-            .strip_suffix("/node_modules")
-            .unwrap_or(&self.path)
     }
 }
 

@@ -273,7 +273,6 @@ pub(super) fn commit_publication(
             }
         }
         published_trees.extend(PublishedTree::of_created(&opts.cwd, &created_folders));
-        PublishedTree::keep_what_npm_keeps(&mut published_trees, plan);
     }
     ctx.timings.swap = t_swap.elapsed();
     Ok(ControlFlow::Continue(Published {
@@ -363,6 +362,9 @@ pub(super) fn finish(
     result
         .published_trees
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
+    if !result.script_plan.is_empty() {
+        PublishedTree::keep_what_npm_keeps(&mut result.published_trees, &plan.nodes);
+    }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
     result.build_candidates = build_candidates;
