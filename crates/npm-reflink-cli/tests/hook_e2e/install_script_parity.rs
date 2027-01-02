@@ -196,6 +196,48 @@ fn gypfile_false_matches_npm_for_locked_unlocked_and_folders() {
         &snapshot_tree(&hooked.path().join("node_modules")),
     );
 
+    let [plain_unbuilt, fast_unbuilt] = [(); 2].map(|()| {
+        let dir = TempDir::new().unwrap();
+        write_proj(dir.path());
+        write_json_file(
+            &dir.path().join("package.json"),
+            &serde_json::json!({
+                "name": "unbuilt-fixture",
+                "version": "1.0.0",
+                "dependencies": { "gyp-false-noscripts": "1.0.0" }
+            }),
+        );
+        dir
+    });
+    let v_unbuilt = isolated_npm_cmd(plain_unbuilt.path(), scratch.path(), cache.path())
+        .args(["install", "--no-audit", "--no-fund"])
+        .output()
+        .unwrap();
+    let h_unbuilt = hooked_npm_cmd(
+        fast_unbuilt.path(),
+        scratch.path(),
+        cache.path(),
+        store.path(),
+        &hook_path,
+        true,
+    )
+    .args(["install", "--no-audit", "--no-fund"])
+    .output()
+    .unwrap();
+    let h_stderr = stderr_str(&h_unbuilt);
+    assert!(v_unbuilt.status.success(), "{}", stderr_str(&v_unbuilt));
+    assert!(
+        h_unbuilt.status.success() && h_stderr.contains("fast-path status=done"),
+        "a package npm doesn't build must stay on the Fast-Path: {h_stderr}"
+    );
+    assert_eq!(read_log(plain_unbuilt.path()), Vec::<String>::new());
+    assert_eq!(read_log(fast_unbuilt.path()), Vec::<String>::new());
+    assert_eq!(
+        unreviewed_warning_lines(&h_stderr),
+        unreviewed_warning_lines(&stderr_str(&v_unbuilt)),
+        "unlocked unreviewed warning"
+    );
+
     for (label, native_env, use_shared_store) in
         [("ci-native", "1", true), ("ci-npm-runner", "0", false)]
     {
