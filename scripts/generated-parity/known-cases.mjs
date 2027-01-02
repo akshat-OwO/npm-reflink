@@ -454,26 +454,6 @@ const CASES = [
     ],
   },
   {
-    // npm loads the bundles of `mu_1` and `@two/beta` at once, and the last one decides the `peer` flag of
-    // `mu_1`. Its own bundle has another bundle inside, so npm mostly finishes it last.
-    known: 'peer flag with several bundles',
-    timing: true,
-    npm: [11],
-    versions: ['11.6.1', '11.6.2'],
-    packages: {
-      'lambda.js': { '2.0.0': { peerDependencies: { mu_1: '*' } } },
-      mu_1: { '3.0.0': { dependencies: { '@two/beta': '0.x' }, bundleDependencies: ['@two/beta'], $bundled: { '@two/beta': '0.3.1' } } },
-      '@two/beta': { '0.3.1': { dependencies: { delta: 'latest' }, bundleDependencies: ['delta'] } },
-      epsilon: { '1.1.0': { peerDependencies: { 'lambda.js': '>=0.3.0' } } },
-      delta: { '0.3.0': { optionalDependencies: { epsilon: '~1.1.0' } } },
-    },
-    files: {
-      'package.json': manifest({ workspaces: ['packages/*'] }),
-      'packages/b/package.json': { name: '@one/ws-b', version: '1.0.0', dependencies: { '@two/beta': '^0.3.1', delta: '^0.3.0' } },
-    },
-    steps: [step('ci')],
-  },
-  {
     // Arborist crashes in `_moveBackRetiredUnchanged` with ERR_INVALID_ARG_TYPE ("from" received
     // undefined). npm-reflink completes the install cleanly. Step 1 passes `--audit` so both sides
     // start step 2 from the same `node_modules` without diverging on `bin of a skipped package`.

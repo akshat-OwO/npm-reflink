@@ -225,42 +225,6 @@ test('skips what npm leaves of packages that a bundler in package-lock.json clai
   assert.equal(unexplained({}, { tree: `${file(store)}${script('0755')}` }), 5, 'npm-reflink lacks the link too');
 });
 
-test('skips the peer flag that depends on the bundle npm 11.6.1 finishes last', () => {
-  const bundler = (name) => ({ version: '1.0.0', bundleDependencies: [name], dependencies: { [name]: '1.0.0', c: '1.0.0' } });
-  const packages = {
-    'node_modules/a': bundler('x'),
-    'node_modules/a/node_modules/x': { version: '1.0.0', inBundle: true },
-    'node_modules/b': bundler('y'),
-    'node_modules/b/node_modules/y': { version: '1.0.0', inBundle: true },
-    'node_modules/c': { version: '1.0.0', peerDependencies: { d: '1.0.0' } },
-    'node_modules/d': { version: '1.0.0' },
-  };
-  const installOf = (listed, at, fields) => ({
-    packages: listed,
-    tree: Object.keys(listed).map(file).join(''),
-    hidden: JSON.stringify({ packages: { ...listed, [at]: { ...listed[at], ...fields } } }),
-  });
-  const rule = ['peer flag with several bundles'];
-  const explained = ({ npm = {}, ours = { peer: true }, at = 'node_modules/d', listed = packages, npmVersion = '11.6.1', testCase } = {}) =>
-    known(installOf(listed, at, npm), installOf(listed, at, ours), { npmVersion, testCase })[0];
-  assert.deepEqual(explained(), rule);
-  assert.deepEqual(explained({ npm: { peer: true }, ours: {}, npmVersion: '11.6.2' }), rule);
-  const save = (peer) => ({ ...installOf(packages), packages: { ...packages, 'node_modules/d': { version: '1.0.0', ...peer } } });
-  assert.deepEqual(known({ ...save({ peer: true }), hidden: '{}' }, { ...save(), hidden: '{}' }, { npmVersion: '11.6.1', run: ['install'] })[0], rule);
-
-  for (const npmVersion of ['11.6.0', '11.6.3', '12.0.0']) assert.deepEqual(explained({ npmVersion }), [], npmVersion);
-  assert.deepEqual(explained({ ours: { dev: true } }), [], 'another flag');
-  assert.deepEqual(explained({ ours: { version: '2.0.0' } }), [], 'another version');
-  assert.deepEqual(explained({ at: 'node_modules/c' }), [], 'not a peer dependency');
-  assert.deepEqual(explained({ testCase: { npmrc: { 'install-strategy': 'linked' } } }), [], 'linked installs save before they unpack');
-  const without = (at, field) => ({ ...packages, [at]: { ...packages[at], [field]: undefined } });
-  assert.deepEqual(explained({ listed: without('node_modules/b', 'bundleDependencies') }), [], 'one bundle');
-  assert.deepEqual(explained({ listed: without('node_modules/b', 'dependencies') }), [], 'only one bundle needs it');
-  const { 'node_modules/b': b, 'node_modules/b/node_modules/y': y, ...rest } = packages;
-  const nested = { ...rest, 'node_modules/c/node_modules/b': b, 'node_modules/c/node_modules/b/node_modules/y': y };
-  assert.deepEqual(explained({ listed: nested }), [], 'bundles at different depths');
-});
-
 test('skips npm 10 ENOENT crash loading a skipped optional bundle', () => {
   const packages = {
     'node_modules/zeta': { version: '0.3.1', optional: true, os: ['win32'], bundleDependencies: ['b'] },

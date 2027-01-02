@@ -555,31 +555,6 @@ export const RULES = [
     },
   },
   {
-    // npm 11.6.1 and 11.6.2 walk the tree again after each bundle they loaded, and load those of one depth
-    // at once. The last walk decides `peer`, so it depends on which bundle npm finishes reading last.
-    known: 'peer flag with several bundles',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, npmVersion, testCase }) {
-      if (!['11.6.1', '11.6.2'].includes(npmVersion) || testCase.npmrc?.['install-strategy'] === 'linked') return [];
-      const packages = lockedPackages(plain);
-      const depthOf = (at) => at.split('node_modules/').length;
-      const bundlers = Object.keys(packages).filter((at) => packages[at].bundleDependencies && isInstalled(plain, at));
-      const isPeer = (location) =>
-        Object.keys(packages).some((at) => Object.keys(packages[at].peerDependencies ?? {}).some((name) => resolveFrom(packages, at, name) === location));
-      const loadedAtOnce = (location) => {
-        const depths = bundlers.filter((at) => withDependencies(packages, [at]).has(location)).map(depthOf);
-        return new Set(depths).size < depths.length;
-      };
-      return keysOf(
-        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
-          const location = /^\["packages"\]\["([^"]+)"\]\["peer"\]$/.exec(at)?.[1];
-          if (!packages[location] || !/: (?:true -> \(absent\)|\(absent\) -> true)$/.test(text)) return false;
-          return [plain, reflink].every((run) => isInstalled(run, location)) && isPeer(location) && loadedAtOnce(location);
-        }),
-      );
-    },
-  },
-  {
     // npm 11.6.2 and later forgets the target of a link in the folder of a package it skips, with the
     // packages in the target's folder. They are installed, but neither listed nor counted.
     known: 'target of a link in a skipped package',
