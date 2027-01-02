@@ -21,6 +21,7 @@ ln -s ../mine b && ln -s ../mine/cli.js .bin/mine";
 const MAKE_COMMANDS: &str = "mkdir -p .bin
 ln -sf ../tool/other.js .bin/tool && ln -sf ../@s/real/./cli.js .bin/real
 ln -s ../tool/cli.js .bin/custom && ln -s ../@s/real/cli.js .bin/scoped
+ln -s ../c/tools/run .bin/run
 rm -r @s && mkdir @s";
 const MAKE_FILES_ONCE: &str = "[ -e .ran ] || { mkdir made; touch .ran made/file mine; }";
 const OLD_LINKS: &[(&str, &str)] = &[
@@ -138,7 +139,10 @@ impl Served {
             }
             fs::create_dir_all(dir.join(folder)).unwrap();
             write_json_file(&dir.join(folder).join("package.json"), manifest);
-            fs::write(dir.join(folder).join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+            fs::create_dir(dir.join(folder).join("tools")).unwrap();
+            for command in ["cli.js", "tools/run"] {
+                fs::write(dir.join(folder).join(command), "#!/usr/bin/env node\n").unwrap();
+            }
         }
         for (location, version) in case.packages {
             let (_, name) = location.rsplit_once("node_modules/").unwrap();
@@ -618,16 +622,29 @@ fn cases() -> Vec<Case> {
             change: MAKE_COMMANDS,
             stale_bin: Some("packages/b"),
             root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
-            workspaces: vec![(
-                "packages/b",
-                workspace("b", json!({ "bin": { "b": "cli.js" } })),
-            )],
+            workspaces: vec![
+                (
+                    "packages/b",
+                    workspace("b", json!({ "bin": { "b": "cli.js" } })),
+                ),
+                (
+                    "packages/c",
+                    workspace("c", json!({ "directories": { "bin": "tools" } })),
+                ),
+            ],
             packages: &[
                 ("node_modules/@s/real", "1.0.0"),
                 ("node_modules/changepre", "1.0.0"),
                 ("node_modules/tool", "1.0.0"),
             ],
-            npm_keeps: &[".bin/custom", ".bin/real", ".bin/scoped", ".bin/tool", "b"],
+            npm_keeps: &[
+                ".bin/run",
+                ".bin/custom",
+                ".bin/real",
+                ".bin/scoped",
+                ".bin/tool",
+                "b",
+            ],
             ..Case::default()
         },
     ]

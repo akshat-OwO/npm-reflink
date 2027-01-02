@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::leftovers::{LinkedBins, MadeForPackages, OldEntries, TreeRollback, folder_of_tree};
 use crate::{
+    eligibility::{Plan, PlannedNodeKind},
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
     fault,
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
@@ -43,6 +44,19 @@ pub struct PublishedTree {
 }
 
 impl PublishedTree {
+    pub(crate) fn describe_plan(&mut self, plan: &Plan) {
+        let unlisted = plan.nodes.iter().filter(|node| {
+            plan.unlisted.contains(&node.path) && !matches!(node.kind, PlannedNodeKind::Link { .. })
+        });
+        let dirs = plan.skipped_parent_dirs.iter();
+        self.skipped_parent_dirs = dirs
+            .chain(unlisted.map(|node| &node.path))
+            .cloned()
+            .collect();
+        self.is_linked_install = plan.is_linked();
+        self.link_bins = plan.link_bins_unlike_lockfile();
+    }
+
     pub(crate) fn of_created(cwd: &Path, folders: &[PathBuf]) -> Vec<Self> {
         let is_outermost = |folder: &&PathBuf| {
             folder

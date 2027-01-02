@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    eligibility::rfind_nm_sep,
+    eligibility::{is_project_root, rfind_nm_sep},
     fast_path::{
         in_place::CreatedDirs,
         materializer::PackageMaterializer,
@@ -62,6 +62,8 @@ struct InstalledEntry<'a> {
     resolved: Option<String>,
     #[serde(default)]
     optional: bool,
+    #[serde(default, rename = "ideallyInert")]
+    is_skipped: bool,
     #[serde(default)]
     bin: Option<BinField<'a>>,
 }
@@ -71,6 +73,12 @@ struct InstalledPackage {
     link: bool,
     resolved: Option<String>,
     bins: Option<BTreeMap<String, String>>,
+}
+
+impl InstalledPackage {
+    fn is_to_the_project(&self) -> bool {
+        self.link && self.resolved.as_deref().is_some_and(is_project_root)
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -93,7 +101,8 @@ impl MadeForPackages {
             .into_iter()
             .map(|(location, entry)| {
                 let name = location.rsplit_once("node_modules/").map(|(_, name)| name);
-                let bins = entry.bin.map(|bin| normalize_bin_field(&bin, name));
+                let linked = entry.bin.filter(|_| !entry.is_skipped);
+                let bins = linked.map(|bin| normalize_bin_field(&bin, name));
                 let package = InstalledPackage {
                     link: entry.link,
                     resolved: entry.resolved,
@@ -211,12 +220,12 @@ fn is_entry_name(name: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-pub(super) struct TreeRollback<'a> {
-    pub(super) cwd: &'a Path,
-    pub(super) made: &'a MadeForPackages,
-    pub(super) tree: &'a PublishedTree,
-    pub(super) linked: LinkedBins,
-    pub(super) is_linked_install: bool,
+pub(in crate::fast_path) struct TreeRollback<'a> {
+    pub(in crate::fast_path) cwd: &'a Path,
+    pub(in crate::fast_path) made: &'a MadeForPackages,
+    pub(in crate::fast_path) tree: &'a PublishedTree,
+    pub(in crate::fast_path) linked: LinkedBins,
+    pub(in crate::fast_path) is_linked_install: bool,
 }
 
 impl TreeRollback<'_> {
@@ -281,7 +290,7 @@ impl TreeRollback<'_> {
             && (old.replaced_bins.contains(name) || linked_later.get(name).is_some_and(leads_to))
     }
 
-    fn bins_linked_later(&self) -> BTreeMap<&str, String> {
+    pub(in crate::fast_path) fn bins_linked_later(&self) -> BTreeMap<&str, String> {
         let mut packages: Vec<(bool, &str, &InstalledPackage)> = self
             .made
             .packages_in(&self.tree.path)
@@ -295,6 +304,7 @@ impl TreeRollback<'_> {
                 LinkedBins::Packages => is_after_packages,
                 LinkedBins::Everything => false,
             };
+            let is_later = is_later && !package.is_to_the_project();
             for (bin, target) in self.made.bins_of(package) {
                 links
                     .entry(bin.as_str())

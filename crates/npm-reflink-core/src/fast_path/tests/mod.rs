@@ -8,6 +8,7 @@ mod linked_folders;
 mod links_to_the_root;
 mod publication;
 mod rollback;
+mod rollback_bins;
 #[cfg(unix)]
 mod script_isolation;
 mod script_names;

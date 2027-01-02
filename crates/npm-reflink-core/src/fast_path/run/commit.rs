@@ -401,9 +401,7 @@ pub(super) fn finish(
     if !result.script_plan.is_empty() {
         for tree in &mut result.published_trees {
             if tree.path == "node_modules" {
-                tree.skipped_parent_dirs = plan.skipped_parent_dirs.iter().cloned().collect();
-                tree.is_linked_install = plan.is_linked();
-                tree.link_bins = plan.link_bins_missing_from_lockfile();
+                tree.describe_plan(plan);
             }
         }
     }
