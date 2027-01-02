@@ -80,10 +80,10 @@ impl FlagRecalculation<'_> {
             graph,
             packages,
             skipped_bundlers,
-            &fields.bundle_order,
-            package_order,
+            (&fields.bundle_order, package_order),
             &mut loaded,
             walk,
+            fields.npm_major,
         );
         let mut pairs = loaded.into_iter().zip(planned);
         pairs.any(|(loaded, planned)| !loaded.saves_like(planned))

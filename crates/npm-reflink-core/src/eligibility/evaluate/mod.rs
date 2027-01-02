@@ -6,46 +6,6 @@ use crate::{
 };
 
 pub(super) type Packages<'a> = BTreeMap<Cow<'a, str>, LockfilePackage<'a>>;
-pub(super) struct PlanContext<'a> {
-    pub(super) cmd: InstallCommand,
-    pub(super) effective: &'a EffectiveConfig,
-    pub(super) config: &'a NpmConfig,
-    pub(super) host_checks: HostChecks<'a>,
-    pub(super) packages: &'a Packages<'a>,
-    pub(super) workspace_paths: &'a BTreeSet<String>,
-    pub(super) graph: &'a LockfileGraph<'a>,
-    pub(super) optional_sets: &'a OptionalSets<'a>,
-    pub(super) bundles: BundleIndex<'a>,
-    pub(super) inert: &'a BTreeSet<&'a str>,
-    pub(super) missing_from_bundles: &'a BTreeSet<String>,
-    pub(super) shadowed: &'a BTreeSet<String>,
-    pub(super) unread_bundlers: &'a BTreeSet<String>,
-    pub(super) omission: &'a Omission<'a>,
-    pub(super) manifests: &'a ProjectManifests<'a>,
-    pub(super) cwd: Option<&'a Path>,
-    pub(super) lockfile_raw: Option<&'a str>,
-    pub(super) resolved_by_npm: bool,
-}
-
-pub(super) struct PlanBuilder<'a, 's, S> {
-    pub(super) nodes: Vec<PlannedNode>,
-    prefetch: BTreeMap<String, PrefetchSpec>,
-    registry_manifests: BTreeMap<String, RegistryManifest>,
-    integrity_fetches: BTreeMap<String, IntegrityFetch>,
-    without_sha512: BTreeMap<String, IneligibleReason>,
-    mixed_integrity: BTreeMap<String, String>,
-    updates_hoisted_tree: std::cell::OnceCell<bool>,
-    edge_names: BTreeMap<String, EdgeName>,
-    script_manifests: BTreeMap<String, ScriptManifest>,
-    omitted: BTreeSet<String>,
-    link_target_bins: BTreeSet<String>,
-    workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
-    registry_urls: RegistryUrls<'a>,
-    pub(super) sink: &'s mut S,
-    lookup: &'s mut dyn IntegrityLookup,
-    bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
-    skips_omitted_checks: std::cell::OnceCell<bool>,
-}
 
 #[allow(
     clippy::too_many_arguments,
@@ -164,6 +124,22 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let recalculation = FlagRecalculation::new(cmd, config, &root_differs, workspace_paths, known);
 
     let all_packages = packages;
+    let host = npm_host(&effective, platform);
+    let kept_tree = cwd.filter(|_| cmd == InstallCommand::Install);
+    let mut shrinkwraps = Shrinkwraps::repeating_the_lockfile(
+        &ShrinkwrapInputs {
+            packages,
+            workspace_paths,
+            effective: &effective,
+            config,
+            host,
+            kept_tree,
+            lockfile_raw,
+            resolved_by_npm,
+        },
+        &mut engine_eval,
+        lookup,
+    );
     let PrunedView {
         lockfile: pruned_lockfile,
         mut pruned_set,
@@ -177,8 +153,9 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         workspace_paths,
         &recalculation,
         resolved_by_npm,
-        cwd.filter(|_| cmd == InstallCommand::Install),
+        kept_tree,
         lockfile_raw,
+        &mut shrinkwraps,
         lookup,
     )?;
     let lockfile = pruned_lockfile.as_ref().unwrap_or(lockfile);
@@ -221,6 +198,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         overrides,
         resolved_by_npm,
         known,
+        &mut shrinkwraps,
     )?;
     let kept_lockfile =
         (!unneeded.is_empty()).then(|| without_entries(lockfile, packages, &unneeded));
@@ -263,11 +241,6 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     pruned_set.extend(unneeded.difference(&unlinked_folders));
     orphaned_extraneous.extend(unlinked_folders.iter().map(|loc| (*loc).to_owned()));
 
-    let opt_os = effective.os.as_deref().unwrap_or(&platform.os);
-    let opt_cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
-    let own_libc = platform.libc.as_deref().filter(|_| opt_os == "linux");
-    let opt_libc = effective.libc.as_deref().or(own_libc);
-
     let optional_sets = OptionalSets::new(graph, workspace_paths, config);
     let omitted_root_links = sink.check(
         omitted_root_links(
@@ -292,10 +265,11 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         workspace_paths,
         optional_sets: &optional_sets,
         omission,
-        host: (opt_os, opt_cpu, opt_libc),
+        host,
         known: known.skips,
         effective: &effective,
-        kept_tree: cwd.filter(|_| cmd == InstallCommand::Install),
+        kept_tree,
+        shrinkwraps: &shrinkwraps,
         writer: LockfileWriter::new(cmd, &effective, resolved_by_npm, all_packages),
     };
     let skip_inputs = make_skip_inputs(&omission);
@@ -339,7 +313,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     )?;
     let skipped_bundles = &unpack_skips.skipped_after_unpacking;
     let loads_bundles = effective.install_strategy != InstallStrategy::Linked
-        && (!skipped_bundles.is_empty() || built.has_bundlers);
+        && (!skipped_bundles.is_empty() || built.has_bundlers || !shrinkwraps.is_empty());
     let bundled = loads_bundles.then_some((&built.nodes[..], skipped_bundles, resolved_by_npm));
     let forgets = forgets_in_tree(cmd, config, &skip_inputs, &inert, &built.omitted, bundled);
     let loaded = LoadedBundles::new(
@@ -358,6 +332,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
     let mut recomputed = RecomputedFields::new(recorded_packages, recomputed_flags, loaded, config)
         .without(&unneeded)
         .with_unlinked_folders(&unlinked_folders);
+    shrinkwraps.check_flags(sink, packages, &recomputed.flags)?;
     let post_omission = (resolved_by_npm && effective.install_strategy != InstallStrategy::Linked)
         .then(|| {
             omission.after_bundles(
@@ -399,6 +374,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         recomputed.undepended = undepended_packages(packages, kept);
     }
     unpack_skips.read_bundlers_of(unread_copies);
+    shrinkwraps.read_first(&mut unpack_skips);
     let audit_requested = effective.audit_requested;
     let plan = assemble(
         sink,
@@ -438,6 +414,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             omitted: built.omitted,
             omitted_links: built.omitted_links,
             omission: &omission,
+            shrinkwraps: &shrinkwraps,
             skipped_parent_dirs: built.skipped_parent_dirs,
             skipped_bundlers: built.skipped_bundlers,
             left_out_in_tree: built.left_out_in_tree,
@@ -473,6 +450,10 @@ pub(crate) use unpacking::{
     UnpackSkips, counted_as_bundled, mark_bundles_as_planned, marks_changed_by_left_out,
 };
 
+mod shrinkwraps;
+pub(super) use shrinkwraps::Shrinkwraps;
+use shrinkwraps::*;
+
 mod shipped_copies;
 use shipped_copies::*;
 
@@ -484,6 +465,7 @@ use entry::*;
 
 mod stage;
 use stage::*;
+pub(super) use stage::{PlanBuilder, PlanContext};
 
 mod dependent_names;
 mod tarball;

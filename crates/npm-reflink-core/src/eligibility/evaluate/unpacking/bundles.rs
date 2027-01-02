@@ -71,7 +71,8 @@ fn lists_bundle<'a>(
     };
     let can_be_skipped = entry.optional || entry.dev_optional;
     let lists_contents = (!entry.has_bundle_dependencies() || bundled().next().is_some())
-        && (!entry.has_shrinkwrap || packages_inside(packages, bundler).next().is_some());
+        && (!entry.loads_shrinkwrap(inputs.effective.npm_major)
+            || packages_inside(packages, bundler).next().is_some());
     lists_contents
         && (!can_be_skipped
             || !uses_outer_copy()

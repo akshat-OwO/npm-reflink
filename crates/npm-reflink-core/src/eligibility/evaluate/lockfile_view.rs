@@ -27,6 +27,7 @@ pub(super) fn prune_lockfile<'a>(
     resolved_by_npm: bool,
     kept_tree: Option<&Path>,
     lockfile_raw: Option<&str>,
+    shrinkwraps: &mut Shrinkwraps<'_>,
     lookup: &mut dyn IntegrityLookup,
 ) -> Result<PrunedView<'a>, IneligibleReason> {
     let packages = packages_of(lockfile)?;
@@ -34,7 +35,7 @@ pub(super) fn prune_lockfile<'a>(
     let mut orphaned_extraneous: Vec<String> = Vec::new();
     let mut left_out: BTreeSet<&str> = BTreeSet::new();
     let mut unread_copies = BTreeSet::new();
-    if let Some(first) = first_extraneous(packages) {
+    if let Some(first) = first_extraneous(packages, shrinkwraps) {
         let folder = packages
             .iter()
             .find(|(loc, entry)| is_unlinked_folder(loc, entry))
@@ -99,7 +100,9 @@ pub(super) fn prune_lockfile<'a>(
             Err((path, detail)) => {
                 sink.report(IneligibleReason::ExtraneousPackage { path, detail })?;
             }
-            Ok((pruned, orphans)) => {
+            Ok((mut pruned, mut orphans)) => {
+                shrinkwraps.bring_back(&mut pruned);
+                orphans.retain(|loc| !shrinkwraps.has_below(loc));
                 orphaned_extraneous = orphans.iter().map(|o| (*o).to_owned()).collect();
                 left_out = pruned.union(&orphans).copied().collect();
                 pruned_set = pruned;
@@ -141,6 +144,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
     overrides: Option<crate::overrides::VerifiedOverrides>,
     resolved_by_npm: bool,
     known: KnownPackages<'_>,
+    shrinkwraps: &mut Shrinkwraps<'_>,
 ) -> Result<FlaggedView<'p>, IneligibleReason> {
     let workspace_paths = &workspaces.on_disk;
     let mut verified = overrides.is_some();
@@ -230,6 +234,7 @@ pub(super) fn lockfile_view<'g, 'a: 'p, 'p: 'g>(
         )?;
         unneeded = pruned_optional_peers(config, recalculation, packages, all.as_deref());
         unneeded.extend(extraneous);
+        shrinkwraps.bring_back(&mut unneeded);
         calculated = all;
         recomputed_flags = changed
             .into_iter()

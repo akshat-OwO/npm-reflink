@@ -8,11 +8,21 @@ pub(super) struct SkipInputs<'s, 'a> {
     pub(super) workspace_paths: &'a BTreeSet<String>,
     pub(super) optional_sets: &'s OptionalSets<'a>,
     pub(super) omission: &'s Omission<'a>,
-    pub(super) host: (&'s str, &'s str, Option<&'s str>),
+    pub(super) host: NpmHost<'s>,
     pub(super) known: Option<KnownSkips<'s>>,
     pub(super) effective: &'s EffectiveConfig,
     pub(super) kept_tree: Option<&'s Path>,
     pub(super) writer: LockfileWriter<'a>,
+    pub(super) shrinkwraps: &'s Shrinkwraps<'a>,
+}
+
+pub(super) type NpmHost<'s> = (&'s str, &'s str, Option<&'s str>);
+
+pub(super) fn npm_host<'s>(effective: &'s EffectiveConfig, platform: &'s Platform) -> NpmHost<'s> {
+    let os = effective.os.as_deref().unwrap_or(&platform.os);
+    let cpu = effective.cpu.as_deref().unwrap_or(&platform.cpu);
+    let own_libc = platform.libc.as_deref().filter(|_| os == "linux");
+    (os, cpu, effective.libc.as_deref().or(own_libc))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,6 +58,7 @@ pub(super) fn skipped_packages<'a>(
         effective,
         kept_tree,
         writer,
+        shrinkwraps,
     } = *inputs;
     let (known_skips, known_unsupported) = match known {
         Some(KnownSkips::ByNpm(skips) | KnownSkips::WhileUnpacking(skips)) => (Some(skips), None),
@@ -98,6 +109,7 @@ pub(super) fn skipped_packages<'a>(
             || !entry.optional
             || workspace_paths.contains(loc)
             || (known_skips.is_some() && !entry.in_bundle)
+            || (shrinkwraps.has_below(loc) && !optional_sets.rule().skips_while_unpacking())
         {
             continue;
         }

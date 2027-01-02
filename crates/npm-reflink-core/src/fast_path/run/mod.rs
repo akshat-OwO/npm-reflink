@@ -333,10 +333,9 @@ fn run_passes(
             let reason = IneligibleReason::NestedShrinkwrap { path };
             return Ok(ctx.emit_fallback(&reason.to_string()));
         }
-        let only_bundlers =
-            ctx.reads_bundles && !ctx.plan_only && ctx.updates_tree(&required_nm_roots);
+        let only_bundlers = plan::reads_only_bundlers(&ctx, &required_nm_roots);
         let in_place = if only_bundlers {
-            ctx.plan.nodes.retain(|node| unread.contains(&node.path));
+            ctx.plan.keep_only(&unread);
             None
         } else {
             match plan::noop_or_in_place(&mut ctx, &required_nm_roots, asked.has_session())? {

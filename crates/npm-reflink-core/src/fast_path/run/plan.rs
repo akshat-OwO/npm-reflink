@@ -241,11 +241,19 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
                 .with_all_reasons(opts, &ctx.owned),
         );
     }
-    let reads_store_first = ctx.plan_only || !ctx.plan.unpack_skips.unread_bundlers.is_empty();
+    let skips = &ctx.plan.unpack_skips;
+    let reads_store_first =
+        ctx.plan_only || (!skips.unread_bundlers.is_empty() && !skips.reads_shrinkwraps_first);
     if reads_store_first && let Some(reason) = ctx.plan.without_sha512.values().next() {
         return ControlFlow::Break(ctx.emit_fallback(&reason.to_string()));
     }
     ControlFlow::Continue(required_nm_roots)
+}
+
+pub(super) fn reads_only_bundlers(ctx: &RunCtx<'_>, required_nm_roots: &BTreeSet<String>) -> bool {
+    ctx.reads_bundles
+        && !ctx.plan_only
+        && (ctx.plan.unpack_skips.reads_shrinkwraps_first || ctx.updates_tree(required_nm_roots))
 }
 
 fn npm_creates_no_root_tree(ctx: &RunCtx<'_>) -> bool {

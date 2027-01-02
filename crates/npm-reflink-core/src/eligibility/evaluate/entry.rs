@@ -75,6 +75,7 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             missing_from_bundles,
             shadowed,
             unread_bundlers,
+            shrinkwraps,
             omission,
             cwd,
             manifests,
@@ -272,14 +273,22 @@ impl<'a, S: ReasonSink> PlanBuilder<'a, '_, S> {
             }
 
             let mut blocked = false;
-            if entry.has_shrinkwrap && !(entry.optional && unread_bundlers.contains(loc_str)) {
+            if entry.loads_shrinkwrap(ctx.effective.npm_major)
+                && !shrinkwraps.loads(loc_str)
+                && !(entry.optional && unread_bundlers.contains(loc_str))
+            {
                 self.sink.report(IneligibleReason::NestedShrinkwrap {
                     path: loc_str.to_owned(),
                 })?;
                 blocked = true;
             }
 
-            for reason in ctx.host_checks.rejections(loc_str, entry, engine_eval) {
+            let rejections = if shrinkwraps.skips_host_checks(loc_str) {
+                Vec::new()
+            } else {
+                ctx.host_checks.rejections(loc_str, entry, engine_eval)
+            };
+            for reason in rejections {
                 self.sink.report(reason)?;
                 blocked = true;
             }
