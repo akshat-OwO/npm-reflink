@@ -4,6 +4,8 @@ mod allow_remote;
 #[path = "../common/mod.rs"]
 mod common;
 #[cfg(test)]
+mod failed_requests;
+#[cfg(test)]
 mod missing_packages;
 
 use std::{

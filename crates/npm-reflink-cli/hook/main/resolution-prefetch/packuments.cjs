@@ -63,7 +63,11 @@ function createPrefetchPackuments(ctx, arb, options) {
   function packumentFor(spec) {
     let fetcher;
     try {
-      fetcher = new pacote.RegistryFetcher(spec, { ...fetchOpts, signal: packumentAbort.signal });
+      fetcher = new pacote.RegistryFetcher(spec, {
+        ...fetchOpts,
+        retry: { ...fetchOpts.retry, retries: 0 },
+        signal: packumentAbort.signal,
+      });
     } catch {
       return Promise.resolve(null);
     }

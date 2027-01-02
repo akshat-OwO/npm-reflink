@@ -264,6 +264,7 @@ function attachPrefetchTarballs(p) {
           ...baseOpts,
           resolved: job.resolved,
           ...(allowRemoteAll ? { allowRemote: 'all' } : {}),
+          retry: { ...baseOpts.retry, retries: 0 },
           signal: abort.signal,
         },
         integrity: job.integrity,
