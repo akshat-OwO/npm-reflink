@@ -310,7 +310,7 @@ Before 11.6.2 npm creates parent directories before skipping packages. Empty sco
 
 A package can ship an `npm-shrinkwrap.json`, as `netlify-cli` 13 does. npm 10 and 11 unpack the package first and replace everything below it with the tree from that file. npm 12 ignores the file, installs the entries of `package-lock.json` and drops `hasShrinkwrap` when it saves.
 
-On npm 10 and 11 the Fast-Path compares the shrinkwrap with the entries below the package. It reads the file from the Store Entry of the locked integrity, because npm can replace an installed copy of the same version. If the store lacks that entry, the Fast-Path downloads the package before the others. The comparison covers every field except `dev`, `optional`, `devOptional`, `peer` and `extraneous`, which npm computes again.
+On npm 10 and 11 the Fast-Path compares the shrinkwrap with the entries below the package. It reads the file from the Store Entry of the locked integrity, because npm can replace an installed copy of the same version. If the store lacks that entry and `npm install` finds the package installed, the Fast-Path reads the installed copy, but only finishes if nothing changes. npm handles any other update of such a tree. Without an installed copy, and for `npm ci`, the Fast-Path downloads the package before the others. The comparison covers every field except `dev`, `optional`, `devOptional`, `peer` and `extraneous`, which npm computes again.
 
 npm first prunes the entries that nothing needs, then the shrinkwrap brings them back. They stay installed and marked `extraneous`. From 11.6.2 npm no longer checks their platform, so packages for another system are installed too. The Fast-Path does the same.
 
