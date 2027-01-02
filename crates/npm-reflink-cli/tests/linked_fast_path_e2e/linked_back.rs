@@ -82,10 +82,6 @@ fn a_failed_script_leaves_the_folder_of_a_linked_back_package_as_npm_does() {
         ("a preinstall", Some("2.0.0"), "exit 0"),
         ("a workspace", None, FAIL_IF_ASKED),
     ] {
-        let npm_runs_its_script = dependency.is_some() || npm_is_before([12, 0, 0]);
-        if !npm_runs_its_script {
-            continue;
-        }
         for over_a_tree in [false, true] {
             let case = format!("{case}, over a tree: {over_a_tree}");
             let h = LinkedHarness::new();
@@ -141,9 +137,23 @@ fn a_failed_script_leaves_the_folder_of_a_linked_back_package_as_npm_does() {
                 let npm = h.vanilla_output(vanilla, &args);
                 let ours = h.hooked_output(hooked, &args);
                 let stderr = String::from_utf8_lossy(&ours.stderr);
-                let code = if fails { 3 } else { 0 };
-                assert_eq!(npm.status.code(), Some(code), "{label}");
-                assert_eq!(ours.status.code(), Some(code), "{label}:\n{stderr}");
+                let code = npm.status.code();
+                let npm_runs_the_script = dependency.is_some() || code != Some(0);
+                let fails = fails && npm_runs_the_script;
+                assert_eq!(code, Some(if fails { 3 } else { 0 }), "{label}");
+                assert_eq!(ours.status.code(), code, "{label}:\n{stderr}");
+                let errors_in = |project: &Path, out: &Output| {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    npm_error_lines(&stderr.replace(project.to_str().unwrap(), "<project>"))
+                };
+                let errors = errors_in(vanilla, &npm);
+                assert_eq!(errors_in(hooked, &ours), errors, "{label}");
+                let failed = dependency.map_or("packages/w", |_| "node_modules/back-fails");
+                assert_eq!(
+                    errors.iter().any(|line| line.ends_with(failed)),
+                    fails,
+                    "{label}: {errors:?}"
+                );
                 assert!(
                     command != "ci" || stderr.contains("status=done"),
                     "{label}:\n{stderr}"
