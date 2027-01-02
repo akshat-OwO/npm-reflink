@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) const SHRINKWRAP: &str = "npm-shrinkwrap.json";
+pub(super) const PUBLISHED: &str = "published";
 pub(super) const INDEX_JS: &str = "index.js";
 pub(super) const TOOL_JS: &str = "tools/tool.js";
 const TOOL_NPM_IGNORES: &str = "tools/__proto__";
@@ -47,7 +48,14 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
             }
         }
         if let Some(shrinkwrap) = package.fields.get(SHRINKWRAP) {
-            let shrinkwrap = serde_json::to_vec_pretty(shrinkwrap).unwrap();
+            let mut shrinkwrap = shrinkwrap.clone();
+            for (location, entry) in shrinkwrap["packages"].as_object_mut().unwrap() {
+                let inner = location.rsplit("node_modules/").next().unwrap();
+                if entry["resolved"] == json!(PUBLISHED) {
+                    *entry = locked(&packuments[inner], entry);
+                }
+            }
+            let shrinkwrap = serde_json::to_vec_pretty(&shrinkwrap).unwrap();
             files.push(("npm-shrinkwrap.json".to_owned(), shrinkwrap));
         }
         if let Some(index) = package.fields.get(INDEX_JS) {
@@ -78,6 +86,28 @@ pub(super) fn routes_of(base: &str, published: &[Published]) -> Routes {
         routes.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());
     }
     routes
+}
+
+pub(super) fn locked(packument: &Value, listed: &Value) -> Value {
+    let version = listed["version"].as_str().unwrap();
+    let manifest = &packument["versions"][version];
+    let mut entry = json!({
+        "version": version,
+        "resolved": manifest["dist"]["tarball"],
+        "integrity": manifest["dist"]["integrity"],
+    });
+    let copied = ["license", "dependencies", "optionalDependencies", "os"];
+    for field in copied.map(|field| (field, manifest.get(field))) {
+        if let (name, Some(value)) = field {
+            entry[name] = value.clone();
+        }
+    }
+    for (flag, set) in listed.as_object().unwrap() {
+        if set.is_boolean() {
+            entry[flag] = set.clone();
+        }
+    }
+    entry
 }
 
 fn manifest(package: &Published) -> Value {

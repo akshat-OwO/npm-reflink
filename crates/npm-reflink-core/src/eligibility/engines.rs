@@ -86,10 +86,7 @@ pub(super) fn collect_engine_warnings(
         let Some(entry) = scan.packages.get(loc) else {
             continue;
         };
-        if loc.is_empty()
-            || entry.link
-            || entry.optional
-            || scan.shrinkwraps.skips_host_checks(loc)
+        if loc.is_empty() || entry.link || entry.optional || scan.shrinkwraps.skips_host_checks(loc)
         {
             continue;
         }

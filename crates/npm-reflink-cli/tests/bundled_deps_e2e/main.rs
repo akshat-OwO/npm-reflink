@@ -35,6 +35,8 @@ mod remembered;
 #[cfg(test)]
 mod shapes;
 #[cfg(test)]
+mod shrinkwraps;
+#[cfg(test)]
 mod support;
 #[cfg(test)]
 mod unneeded;

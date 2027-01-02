@@ -164,10 +164,7 @@ fn skips_below(
         && packages_inside(inputs.packages, loc).any(|(_, below)| {
             (below.optional || below.extraneous)
                 && !(check_platform_entry(below, os, cpu, libc)
-                    && matches!(
-                        engine_eval.check(below.engines.as_ref()),
-                        EngineCheck::Pass
-                    ))
+                    && matches!(engine_eval.check(below.engines.as_ref()), EngineCheck::Pass))
         })
 }
 
