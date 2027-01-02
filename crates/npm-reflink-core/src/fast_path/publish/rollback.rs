@@ -1,13 +1,12 @@
 use std::{
-    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
+use super::leftovers::{BinPass, LinkedBins, MadeForPackages, folder_of_tree, withdraw};
 use crate::{
-    eligibility::{InstallCommand, PlannedNode, PlannedNodeKind, rfind_nm_sep},
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
     fault,
     hidden_lockfile::HIDDEN_LOCKFILE_NAME,
@@ -30,6 +29,10 @@ pub struct PublishedTree {
     pub identity: Option<FsIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile: Option<FsIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_parent_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_linked_install: bool,
 }
 
 impl PublishedTree {
@@ -49,40 +52,11 @@ impl PublishedTree {
                     was_non_directory: false,
                     identity: fs_identity(folder),
                     lockfile: None,
+                    skipped_parent_dirs: Vec::new(),
+                    is_linked_install: false,
                 })
             })
             .collect()
-    }
-
-    pub(crate) fn keep_what_npm_keeps(trees: &mut Vec<Self>, nodes: &[PlannedNode]) {
-        if trees.iter().all(|tree| tree.path == "node_modules") {
-            return;
-        }
-        let outside_root = || {
-            nodes
-                .iter()
-                .filter(|node| !node.path.starts_with("node_modules/"))
-        };
-        let parents: BTreeSet<&str> = outside_root()
-            .filter_map(|node| Some(&node.path[..rfind_nm_sep(&node.path)?]))
-            .collect();
-        let made_for_packages: BTreeSet<&str> = outside_root()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
-            .filter(|node| !parents.contains(node.path.as_str()))
-            .filter_map(|node| node.path.split_once("/node_modules/"))
-            .map(|(folder, _)| folder)
-            .collect();
-        let holds_packages: BTreeSet<&Path> = made_for_packages
-            .iter()
-            .flat_map(|folder| Path::new(folder).ancestors())
-            .collect();
-        trees.retain(|tree| {
-            tree.path == "node_modules"
-                || tree.path.strip_suffix("/node_modules").map_or_else(
-                    || holds_packages.contains(Path::new(&tree.path)),
-                    |folder| made_for_packages.contains(folder),
-                )
-        });
     }
 }
 
@@ -119,8 +93,8 @@ pub struct RollbackOutcome {
 
 pub fn rollback_publication(
     cwd: &Path,
-    command: InstallCommand,
     trees: &[PublishedTree],
+    linked_bins: LinkedBins,
     materializer: &dyn PackageMaterializer,
 ) -> Result<RollbackOutcome, FastPathError> {
     let skipped = |reason: &str| RollbackOutcome {
@@ -136,13 +110,17 @@ pub fn rollback_publication(
 
     let root_nm = cwd.join("node_modules");
     let hidden_lockfile = root_nm.join(HIDDEN_LOCKFILE_NAME);
+    let failed = |operation: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |source| FastPathError::Io {
+            operation,
+            path,
+            source,
+        }
+    };
     let _project_lock = materializer
         .acquire_project_lock(&root_nm)
-        .map_err(|source| FastPathError::Io {
-            operation: "acquire_project_lock",
-            path: root_nm.clone(),
-            source,
-        })?;
+        .map_err(failed("acquire_project_lock", &root_nm))?;
 
     if fs_identity(&root_nm) != Some(root_identity)
         || fs_identity(&hidden_lockfile) != Some(lockfile_identity)
@@ -150,16 +128,19 @@ pub fn rollback_publication(
         return Ok(skipped("superseded"));
     }
 
+    let made = fs::read_to_string(&hidden_lockfile)
+        .ok()
+        .and_then(|text| MadeForPackages::read(cwd, &text, &root.skipped_parent_dirs).ok());
     fault::step("rollback-lockfile-removed", || {
         fs::remove_file(&hidden_lockfile)
     })
-    .map_err(|source| FastPathError::Io {
-        operation: "remove_hidden_lockfile",
-        path: hidden_lockfile.clone(),
-        source,
-    })?;
+    .map_err(failed("remove_hidden_lockfile", &hidden_lockfile))?;
 
-    let preserve_dots = command == InstallCommand::Install;
+    let pass = BinPass {
+        cwd,
+        linked: linked_bins,
+        is_linked_install: root.is_linked_install,
+    };
     let ordered = trees
         .iter()
         .filter(|t| t.path != "node_modules")
@@ -169,28 +150,25 @@ pub fn rollback_publication(
         if tree.identity.is_none() || fs_identity(&target) != tree.identity {
             continue;
         }
-        if let Some(handle) = materializer
-            .stage_remove(&target, tree.existed && preserve_dots)
-            .map_err(|source| FastPathError::Io {
-                operation: "stage_remove",
-                path: target.clone(),
-                source,
-            })?
-        {
-            materializer
-                .commit_swap(handle)
-                .map_err(|source| FastPathError::Io {
-                    operation: "commit_swap",
-                    path: target.clone(),
-                    source,
-                })?;
-        }
-        if tree.existed && fs::symlink_metadata(&target).is_err() {
-            fs::create_dir_all(&target).map_err(|source| FastPathError::Io {
-                operation: "create_dir",
-                path: target.clone(),
-                source,
-            })?;
+        match &made {
+            Some(made) if tree.existed || !made.is_in(&tree.path) => {
+                if folder_of_tree(&tree.path).is_some() {
+                    withdraw(&target, made.entries_of(&tree.path), &pass, materializer)?;
+                }
+            }
+            _ => {
+                if let Some(handle) = materializer
+                    .stage_remove(&target, tree.existed)
+                    .map_err(failed("stage_remove", &target))?
+                {
+                    materializer
+                        .commit_swap(handle)
+                        .map_err(failed("commit_swap", &target))?;
+                }
+                if tree.existed && fs::symlink_metadata(&target).is_err() {
+                    fs::create_dir_all(&target).map_err(failed("create_dir", &target))?;
+                }
+            }
         }
     }
     Ok(RollbackOutcome {

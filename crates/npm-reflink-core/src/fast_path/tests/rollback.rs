@@ -1,85 +1,103 @@
-use std::collections::BTreeMap;
+use std::{fs, path::Path};
 
-use crate::{
-    eligibility::{PlannedNode, PlannedNodeKind},
-    fast_path::publish::rollback::PublishedTree,
-};
+use npm_reflink_testing::TempDir;
+use serde_json::{Map, Value, json};
 
-fn node(path: &str, kind: PlannedNodeKind) -> PlannedNode {
-    PlannedNode {
-        path: path.to_owned(),
-        name: path.rsplit('/').next().unwrap().to_owned(),
-        version: Some("1.0.0".to_owned()),
-        kind,
-        mutable: false,
-        in_bundle: false,
-        has_bundle_dependencies: false,
-        optional: false,
-        dev: false,
-        peer: false,
-        dev_optional: false,
-        optional_set: Vec::new(),
-        bins: BTreeMap::new(),
-    }
-}
+use crate::fast_path::publish::leftovers::MadeForPackages;
 
-fn package(path: &str) -> PlannedNode {
-    node(
-        path,
-        PlannedNodeKind::Package {
-            integrity: "sha512-AAAA".to_owned(),
-            resolved: None,
-            derived: None,
-        },
-    )
-}
+const LINK: bool = true;
 
-fn link(path: &str) -> PlannedNode {
-    node(
-        path,
-        PlannedNodeKind::Link {
-            link_target: "shared".to_owned(),
-        },
-    )
-}
-
-fn removed_after_a_failure(trees: &[(&str, bool)], nodes: &[PlannedNode]) -> Vec<String> {
-    let mut trees: Vec<PublishedTree> = trees
+fn read(cwd: &Path, installed: &[(&str, bool)], skipped_parent_dirs: &[&str]) -> MadeForPackages {
+    let packages: Map<String, Value> = installed
         .iter()
-        .map(|(path, existed)| PublishedTree {
-            path: (*path).to_owned(),
-            existed: *existed,
-            was_non_directory: false,
-            identity: None,
-            lockfile: None,
-        })
+        .map(|(location, is_link)| ((*location).to_owned(), json!({ "link": is_link })))
         .collect();
-    PublishedTree::keep_what_npm_keeps(&mut trees, nodes);
-    trees.into_iter().map(|tree| tree.path).collect()
+    let skipped: Vec<String> = skipped_parent_dirs
+        .iter()
+        .map(|dir| (*dir).to_owned())
+        .collect();
+    let text = json!({ "packages": packages }).to_string();
+    MadeForPackages::read(cwd, &text, &skipped).unwrap()
+}
+
+fn on_disk(installed: &[(&str, bool)]) -> TempDir {
+    let project = TempDir::new().unwrap();
+    for (location, _) in installed {
+        fs::create_dir_all(project.path().join(location)).unwrap();
+    }
+    project
+}
+
+fn entries<'a>(made: &'a MadeForPackages, tree: &str) -> Vec<&'a str> {
+    made.entries_of(tree).collect()
 }
 
 #[test]
-fn a_rollback_keeps_folders_that_hold_only_links() {
-    let nodes = [
-        package("node_modules/a"),
-        link("ws/node_modules/shared"),
-        package("ws/sub/node_modules/a"),
-        link("fresh/links/node_modules/shared"),
-        package("made/deep/y/node_modules/a"),
-        link("made/z/node_modules/shared"),
-        package("outer/node_modules/b"),
-        link("outer/node_modules/b/node_modules/shared"),
+fn folders_that_hold_only_links_were_not_made_for_packages() {
+    let installed = [
+        ("node_modules/@s/linked", LINK),
+        ("node_modules/@t/linked", LINK),
+        ("node_modules/@t/real", !LINK),
+        ("node_modules/a", !LINK),
+        ("node_modules/a/node_modules/b", !LINK),
+        ("packages/ws", !LINK),
+        ("ws/node_modules/shared", LINK),
+        ("ws/sub/node_modules/a", !LINK),
+        ("fresh/links/node_modules/shared", LINK),
+        ("made/deep/y/node_modules/a", !LINK),
+        ("made/z/node_modules/shared", LINK),
+        ("outer/node_modules/b", !LINK),
+        ("outer/node_modules/b/node_modules/shared", LINK),
     ];
-    let trees = [
+    let project = on_disk(&installed);
+    let made = read(project.path(), &installed, &[]);
+
+    assert_eq!(entries(&made, "node_modules"), ["@t", "a"]);
+    assert_eq!(entries(&made, "ws/sub/node_modules"), ["a"]);
+    for (path, holds_packages) in [
+        ("node_modules", true),
         ("ws/node_modules", false),
         ("ws/sub/node_modules", true),
         ("fresh", false),
-        ("made", false),
+        ("made", true),
+        ("made/z/node_modules", false),
+        ("mad", false),
         ("outer/node_modules", false),
-        ("node_modules", true),
+        ("packages/ws", false),
+    ] {
+        assert_eq!(made.is_in(path), holds_packages, "{path}");
+    }
+}
+
+#[test]
+fn npm_makes_folders_for_packages_it_skips_while_unpacking() {
+    let installed = [
+        ("node_modules/@s/linked", LINK),
+        ("node_modules/@s/foreign", !LINK),
     ];
-    assert_eq!(
-        removed_after_a_failure(&trees, &nodes),
-        ["ws/sub/node_modules", "made", "node_modules"]
-    );
+    let project = on_disk(&installed[..1]);
+
+    let listed_only = read(project.path(), &installed, &[]);
+    assert!(!listed_only.is_in("node_modules"));
+
+    let scoped = read(project.path(), &installed, &["node_modules/@s"]);
+    assert_eq!(entries(&scoped, "node_modules"), ["@s"]);
+
+    let unscoped = read(project.path(), &installed, &["node_modules"]);
+    assert!(unscoped.is_in("node_modules"));
+}
+
+#[test]
+fn an_edited_hidden_lockfile_names_nothing_outside_the_tree() {
+    let installed = [
+        ("node_modules/../src", !LINK),
+        ("node_modules/./src", !LINK),
+        ("node_modules//src", !LINK),
+        ("node_modules/", !LINK),
+        ("src", !LINK),
+    ];
+    let project = on_disk(&[("node_modules", !LINK), ("src", !LINK)]);
+    fs::create_dir(project.path().join("node_modules/src")).unwrap();
+    let made = read(project.path(), &installed, &[]);
+    assert_eq!(entries(&made, "node_modules"), Vec::<&str>::new());
 }

@@ -445,7 +445,7 @@ fn commands_handle_closed_stdout_and_stderr_cleanly() {
 
     let mut child = sandboxed(
         home,
-        &["rollback-publication", "--cwd", ".", "--command", "bogus"],
+        &["rollback-publication", "--cwd", ".", "--bins", "bogus"],
         false,
     )
     .stdin(Stdio::piped())

@@ -2,8 +2,7 @@ use std::process::ExitCode;
 
 use npm_reflink_core::{
     bin_links::{PlannedBinLink, fix_replaced_bins, relink_bins},
-    eligibility::InstallCommand,
-    fast_path::{PublishedTree, rollback_publication},
+    fast_path::{LinkedBins, PublishedTree, rollback_publication},
 };
 use npm_reflink_fs::Materializer;
 
@@ -13,11 +12,12 @@ use crate::{
 };
 
 pub(crate) fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> ExitCode {
-    let command = match args.command.as_str() {
-        "ci" | "clean-install" => InstallCommand::Ci,
-        "install" | "i" | "add" => InstallCommand::Install,
+    let linked_bins = match args.bins.as_str() {
+        "none" => LinkedBins::Nothing,
+        "packages" => LinkedBins::Packages,
+        "all" => LinkedBins::Everything,
         other => {
-            errln!("npm-reflink rollback-publication: unsupported command `{other}`");
+            errln!("npm-reflink rollback-publication: unknown bins `{other}`");
             return ExitCode::FAILURE;
         }
     };
@@ -28,7 +28,7 @@ pub(crate) fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> Exi
             return ExitCode::FAILURE;
         }
     };
-    match rollback_publication(&args.cwd, command, &trees, &Materializer::new()) {
+    match rollback_publication(&args.cwd, &trees, linked_bins, &Materializer::new()) {
         Ok(outcome) => match serde_json::to_string(&outcome) {
             Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
             Err(err) => {

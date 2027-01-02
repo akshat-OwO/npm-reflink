@@ -54,7 +54,9 @@ pub use prefetch_session::{
 pub use preflight::all_reasons;
 pub(crate) use publish::rollback::fs_identity;
 pub use publish::{
-    PublicationOutcome, publication_outcome,
+    PublicationOutcome,
+    leftovers::LinkedBins,
+    publication_outcome,
     rollback::{FsIdentity, PublishedTree, RollbackOutcome, rollback_publication},
     set_publication_listener,
 };

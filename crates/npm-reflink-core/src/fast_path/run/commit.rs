@@ -166,6 +166,8 @@ pub(super) fn commit_publication(
                     path,
                     identity: None,
                     lockfile: None,
+                    skipped_parent_dirs: Vec::new(),
+                    is_linked_install: false,
                 }
             })
             .collect();
@@ -365,7 +367,12 @@ pub(super) fn finish(
         .published_trees
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
     if !result.script_plan.is_empty() {
-        PublishedTree::keep_what_npm_keeps(&mut result.published_trees, &plan.nodes);
+        for tree in &mut result.published_trees {
+            if tree.path == "node_modules" {
+                tree.skipped_parent_dirs = plan.skipped_parent_dirs.iter().cloned().collect();
+                tree.is_linked_install = plan.is_linked();
+            }
+        }
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);
