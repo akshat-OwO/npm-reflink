@@ -96,6 +96,93 @@ fn a_skipped_package_changes_which_packages_npm_marks_as_bundled() {
     );
 }
 
+#[test]
+fn a_shipped_package_that_joins_the_bundle_gets_new_flags() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let published = [
+        package(
+            "outer",
+            "1.0.0",
+            json!({ "dependencies": { "host": "1.0.0" } }),
+        ),
+        package(
+            "other",
+            "1.0.0",
+            json!({ "optionalDependencies": { "host": "1.0.0" } }),
+        ),
+        Published {
+            bundled: &[("inner", "1.0.0"), ("leaf", "1.0.0")],
+            ..package(
+                "host",
+                "1.0.0",
+                json!({ "dependencies": { "inner": "1.0.0" }, "bundleDependencies": ["inner"] }),
+            )
+        },
+        package(
+            "inner",
+            "1.0.0",
+            json!({
+                "dependencies": { "leaf": "1.0.0" },
+                "peerDependencies": { "outer": "1.0.0" },
+                "peerDependenciesMeta": { "outer": { "optional": true } },
+            }),
+        ),
+        package("leaf", "1.0.0", json!({})),
+    ];
+    assert_installs_match_npm(
+        "a removed package that linked the bundle back to its bundler",
+        &published,
+        &[
+            (Step::Install, "status=done"),
+            (Step::Replace("outer", "other"), "status=done"),
+        ],
+    );
+}
+
+#[test]
+fn a_repeated_install_without_an_unshipped_package_computes_the_bundles_flags_again() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let published = [
+        package(
+            "outer",
+            "1.0.0",
+            json!({ "optionalDependencies": { "host": "1.0.0" } }),
+        ),
+        package(
+            "tool",
+            "1.0.0",
+            json!({ "optionalDependencies": { "host": "1.0.0" } }),
+        ),
+        package("host", "0.3.0", json!({})),
+        Published {
+            bundled: &[("inner", "1.0.0")],
+            ..package(
+                "host",
+                "1.0.0",
+                json!({ "dependencies": { "inner": "1.0.0" }, "bundleDependencies": ["inner"] }),
+            )
+        },
+        package(
+            "inner",
+            "1.0.0",
+            json!({ "optionalDependencies": { "host": "^0.3.0" } }),
+        ),
+    ];
+    assert_installs_match_npm(
+        "a bundled package that needs an older version of its bundler",
+        &published,
+        &[
+            (Step::LockWithNpm, "status=done"),
+            (Step::AddDev("tool"), "fallback"),
+            (Step::Repeat, "status=noop"),
+        ],
+    );
+}
+
 struct Work {
     dir: TempDir,
     hook: PathBuf,

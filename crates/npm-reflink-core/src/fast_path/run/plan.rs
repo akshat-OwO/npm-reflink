@@ -318,11 +318,8 @@ pub(super) fn noop_or_in_place(
             Some(&ctx.lockfile_raw),
         );
         ctx.timings.noop_check = t_noop.elapsed();
-        if let Some(tree) = tree_state
-            .as_ref()
-            .filter(|tree| tree.installed_bundles_differ)
-        {
-            ctx.plan.use_reread_licenses(&tree.bundle_licenses, None);
+        if let Some(tree) = tree_state.as_ref().filter(|tree| tree.may_change_bundles()) {
+            ctx.plan.use_reread_tree(tree);
             ctx.plan
                 .use_installed_bundles(&opts.cwd, &ctx.lockfile_raw, &ctx.manifests, None)
                 .map_err(FastPathError::InstalledBundles)?;

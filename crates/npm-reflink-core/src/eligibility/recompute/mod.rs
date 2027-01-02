@@ -1,6 +1,7 @@
 mod bundled;
 mod installed;
 mod installed_plan;
+mod kept_flags;
 mod recalculation;
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,8 @@ pub(crate) struct RecomputedFields {
     pub(crate) changes_installed_bundles: bool,
     pub(crate) is_in_hidden_lockfile: bool,
     pub(crate) changed_by_loading: BTreeMap<String, DepFlags>,
+    pub(crate) bundled_before_loading: BTreeMap<String, DepFlags>,
+    pub(crate) missing_on_disk: BTreeSet<String>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
     pub(crate) bundle_licenses: crate::reconcile::BundleLicenses,
     pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
