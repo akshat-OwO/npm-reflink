@@ -79,7 +79,7 @@ npm accepts some lockfiles that don't match their overrides, and the Fast-Path i
 
 On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer, and npm compares the range in a rule such as `"part@^2"` with the value an earlier rule gave the dependency. npm-reflink follows the same order through workspaces and linked folders, including a linked folder inside another.
 
-Since npm 11.2, loading order still decides which rules reach a package. While npm loads the lockfile, a dependency points at the copy higher up until its own nested copy loads. The higher copy gets the rules in that moment and passes them on, and the packages below it keep them. npm resolves again when one of those rules isn't satisfied. npm-reflink loads the lockfile in the same steps, so it leaves such a project to npm too.
+Since npm 11.2, loading order still decides which rules reach a package. While npm loads the lockfile, a dependency points at the copy higher up until its own nested copy loads. The higher copy gets the rules in that moment and passes them on, and the packages below it keep them. npm resolves again when one of those rules isn't satisfied. npm-reflink loads the lockfile in the same steps, so it leaves such a project to npm too. The steps follow the lockfile's own order. If a package is listed before the one whose folder it is in, npm attaches it to the nearest folder loaded so far and moves it once its parent loads, without looking at its dependencies again.
 
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 
@@ -241,7 +241,7 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 - Building a package with `binding.gyp` and no install script sets `hasInstallScript`. [Linked folders](#folders-npm-builds-with-node-gyp) have their own rule.
 - `npm install` saves the root's `dev`, `optional`, `devOptional`, `peer` and `extraneous` flags in both lockfiles. With `--no-save` the Hidden Lockfile keeps the flags npm loaded, even when it calculated new ones.
 - The root name comes from `package.json` or, if absent, the directory name. The version at the top comes from `package.json` too, and stays as it is when `package.json` has none. `npm ci` and `--no-save` copy the old name and version to the Hidden Lockfile.
-- Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Keys are sorted with English (`en`) collation, using a byte table for plain ASCII keys and ICU collation whenever a key contains non-ASCII or control characters.
+- Every save writes the whole file in npm's format: key order, indentation, line ends and one final newline. The planner compares the text with that format in one pass. Keys are sorted with English (`en`) collation, using a byte table for plain ASCII keys and ICU collation whenever a key contains non-ASCII or control characters. Two keys can be equal in that collation, such as `é` written as one character or as `e` with an accent. npm leaves those in the order the lockfile had them, and so does the planner.
 - Git URLs of known hosts are rewritten. npm 10 and 11 save `git+ssh://` unless the URL has a login. npm 12 keeps `git+https://`. An install that reads a Hidden Lockfile treats the forms as equal.
 
 ### Dependency flags
