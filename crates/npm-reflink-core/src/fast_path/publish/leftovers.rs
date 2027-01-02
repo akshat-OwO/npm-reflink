@@ -142,32 +142,23 @@ pub(super) fn withdraw<'a>(
         let _ = fs::remove_dir(tree.join(".bin"));
     }
 
-    let mut withdrawn: Option<PathBuf> = None;
-    let mut moved = Ok(());
-    for entry in made_for_packages {
-        let from = tree.join(entry);
-        if fs::symlink_metadata(&from).is_err() {
-            continue;
-        }
-        let aside = match withdrawn.take() {
-            Some(aside) => aside,
-            None => materializer
-                .create_staging(tree)
-                .map_err(failed("create_staging", tree))?,
-        };
-        moved = fault::step("rollback-package-withdrawn", || {
-            fs::rename(&from, aside.join(entry))
-        })
-        .map_err(failed("withdraw_package", &from));
-        withdrawn = Some(aside);
-        if moved.is_err() {
-            break;
-        }
+    let packages: Vec<&str> = made_for_packages
+        .filter(|entry| fs::symlink_metadata(tree.join(entry)).is_ok())
+        .collect();
+    if packages.is_empty() {
+        return Ok(());
     }
-    if let Some(aside) = withdrawn {
-        materializer
-            .abort_staging(&aside)
-            .map_err(failed("remove_withdrawn", &aside))?;
+    let aside = materializer
+        .create_staging(tree)
+        .map_err(failed("create_staging", tree))?;
+    let moved = packages.iter().try_for_each(|entry| {
+        let package = tree.join(entry);
+        fault::step("rollback-package-withdrawn", || {
+            fs::rename(&package, aside.join(entry))
+        })
+        .map_err(failed("withdraw_package", &package))
+    });
+    if materializer.abort_staging(&aside).is_ok() {
         fault::point("rollback-packages-removed");
     }
     moved

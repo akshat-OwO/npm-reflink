@@ -316,6 +316,15 @@ The `npm_package_*` variables come from the manifest npm has loaded, not from th
 
 Concurrency is one less than the CPU count, or one with `--foreground-scripts`. Restored builds use no slot. Optional failures remove the package and cancel its remaining scripts. Required failures stop new work, wait for running scripts and roll back. npm reports the first error. The hook lists any others below it.
 
+The rollback ends with what npm leaves:
+
+- npm removes the folders it made for packages, and a whole `node_modules` that it made for them.
+- Links stay, such as those to workspaces and, with `install-strategy=linked`, into `.store`. So does a `node_modules` that only got links. npm removes a scope folder that also holds a package, with its links.
+- The `.bin` links npm had made by then stay: none during the `preinstall` scripts of dependencies, those of dependencies until workspaces and linked folders have run `prepare`, and all after that.
+- Files that scripts added to `node_modules` stay too, unless npm made the folder they are in for a package.
+
+The rollback changes the published tree in place. It deletes the Hidden Lockfile first, then moves each package out in one step, so a killed rollback leaves only whole packages in a tree the next install doesn't trust. Only the rollback does this work: it finds the packages in the Hidden Lockfile.
+
 ### Root scripts
 
 After saving both lockfiles and before root install scripts, npm runs `predependencies`, `dependencies` and `postdependencies` if the tree changed. Failure here keeps the new tree and returns the script error.
@@ -328,7 +337,7 @@ Some versions count even uninstalled packages as changes on repeated installs:
 
 ## Recovery
 
-A full disk before completion restores the old tree and lets npm report the error. Ctrl-C during downloads leaves the tree untouched. During dependency scripts it rolls back the new tree.
+A full disk before completion restores the old tree and lets npm report the error. Ctrl-C during downloads leaves the tree untouched. During dependency scripts it [rolls back](#scripts) the new tree.
 
 A crash can leave staging directories, old packages or locks. A mixed tree has no trusted Hidden Lockfile. The next install that writes the whole tree cleans up before installation, including `npm install <package>`. Dry runs, global installs, workspace-filtered installs and unreadable configurations leave recovery pending.
 
