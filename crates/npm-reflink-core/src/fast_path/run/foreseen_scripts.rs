@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::RunCtx;
 use crate::{
     eligibility::{EvaluatedDir, InstallCommand, Plan, PlannedNodeKind},
     fast_path::{
@@ -7,6 +8,7 @@ use crate::{
         preflight::effective_npm_major,
         scripts::{
             links::{decide_link_script, linked_events_for_install},
+            plan::queue_linked_workspace_runs,
             script_package_for_node,
         },
     },
@@ -64,4 +66,26 @@ pub(in crate::fast_path) fn a_new_tree_runs_scripts(
             };
             matches!(decision, Decision::Run)
         })
+}
+
+pub(super) fn install_surely_runs_scripts(ctx: &RunCtx<'_>) -> bool {
+    let (cwd, plan, manifests) = (&ctx.opts.cwd, &ctx.plan, &ctx.manifests);
+    if a_new_tree_runs_scripts(cwd, plan, manifests, &ctx.policy, ctx.npm_major) {
+        return true;
+    }
+    let (mut in_packages, mut in_workspaces) = (Vec::new(), Vec::new());
+    let falls_back = plan.linked.as_ref().is_some_and(|linked| {
+        queue_linked_workspace_runs(
+            plan,
+            linked,
+            manifests,
+            cwd,
+            &ctx.policy,
+            ctx.npm_major,
+            &mut in_packages,
+            &mut in_workspaces,
+        )
+        .is_some()
+    });
+    !falls_back && !(in_packages.is_empty() && in_workspaces.is_empty())
 }

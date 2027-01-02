@@ -68,6 +68,10 @@ mod interruptions;
 
 #[cfg(unix)]
 #[cfg(test)]
+mod old_entries;
+
+#[cfg(unix)]
+#[cfg(test)]
 mod script_rollbacks;
 
 use support::*;

@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
-use super::RunCtx;
+use super::{RunCtx, foreseen_scripts::install_surely_runs_scripts, plan::leave_tree_to_npm};
 use crate::{
     bin_links::PlannedBinLink,
     eligibility::InstallCommand,
     fast_path::{
-        INCOMPLETE_FOLDER_REASON, OLD_ENTRIES_REASON, materialize::collect_top_nm_roots,
-        noop::has_existing_tree_to_reconcile, scripts::ResolvedPlanScripts,
+        HOLDS_OLD_ENTRIES, INCOMPLETE_FOLDER_REASON, materialize::collect_top_nm_roots,
+        noop::has_existing_tree_to_reconcile, result::FastPathResult, scripts::ResolvedPlanScripts,
         unpackaged::UnpackagedTrees,
     },
 };
@@ -33,23 +33,34 @@ impl RunCtx<'_> {
             .is_some_and(|trees| trees.holds_bin(bin))
     }
 
-    pub(super) fn leaves_scripts_to_npm(
+    pub(super) fn build_beside_unpackaged(
+        &mut self,
+        required_nm_roots: &BTreeSet<String>,
+        why_not_in_place: String,
+    ) -> Result<(), String> {
+        let trees = self
+            .find_unpackaged(required_nm_roots)
+            .ok_or(why_not_in_place)?;
+        if trees.scripts_need_npm && install_surely_runs_scripts(self) {
+            return Err(HOLDS_OLD_ENTRIES.to_owned());
+        }
+        self.unpackaged = Some(trees);
+        Ok(())
+    }
+
+    pub(super) fn leave_scripts_to_npm(
         &self,
         scripts: &ResolvedPlanScripts,
-    ) -> Option<&'static str> {
-        if !scripts.script_plan.is_empty()
-            && self
-                .unpackaged
-                .as_ref()
-                .is_some_and(|trees| trees.scripts_need_npm)
-        {
-            return Some(OLD_ENTRIES_REASON);
+    ) -> Option<FastPathResult> {
+        let needs_npm = |trees: &UnpackagedTrees| trees.scripts_need_npm;
+        if !scripts.script_plan.is_empty() && self.unpackaged.as_ref().is_some_and(needs_npm) {
+            return Some(leave_tree_to_npm(self, HOLDS_OLD_ENTRIES));
         }
         let lacks_entries = scripts.runs_scripts()
             && self
                 .linked_folders(&collect_top_nm_roots(&self.plan))
                 .lack_planned_entries();
-        lacks_entries.then_some(INCOMPLETE_FOLDER_REASON)
+        lacks_entries.then(|| self.emit_fallback(INCOMPLETE_FOLDER_REASON))
     }
 
     pub(super) fn find_unpackaged(

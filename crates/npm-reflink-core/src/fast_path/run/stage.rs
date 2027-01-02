@@ -175,8 +175,8 @@ pub(super) fn resolve_scripts(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
         ));
     }
-    if let Some(reason) = ctx.leaves_scripts_to_npm(&resolved_scripts) {
-        return Ok(ControlFlow::Break(ctx.emit_fallback(reason)));
+    if let Some(fallback) = ctx.leave_scripts_to_npm(&resolved_scripts) {
+        return Ok(ControlFlow::Break(fallback));
     }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(

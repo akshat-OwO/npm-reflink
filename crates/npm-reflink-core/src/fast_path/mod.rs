@@ -78,8 +78,8 @@ pub(crate) const KEPT_FOLDER_FILES_REASON: &str =
     "existing-tree: a linked folder's node_modules holds files npm keeps";
 pub(crate) const INCOMPLETE_FOLDER_REASON: &str =
     "existing-tree: a linked folder's node_modules lacks packages its scripts can use";
-pub(crate) const OLD_ENTRIES_REASON: &str =
-    "existing-tree: node_modules holds files or links that npm keeps when a script fails";
+pub(crate) const HOLDS_OLD_ENTRIES: &str =
+    "node_modules holds files or links that npm keeps when a script fails";
 pub(crate) const UNPLANNED_TREE_REASON: &str =
     "existing-tree: node_modules isn't the tree this install was planned for";
 pub(crate) const MISSING_BIN_REASON: &str =

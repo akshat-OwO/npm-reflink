@@ -258,7 +258,7 @@ fn npm_creates_no_root_tree(ctx: &RunCtx<'_>) -> bool {
         && std::fs::symlink_metadata(ctx.root_nm_abs()).is_err()
 }
 
-fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
+pub(super) fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     let opts = ctx.opts;
     if opts.debug {
         debug_log(format_args!("[npm-reflink] in-place update: {why}"));
@@ -459,8 +459,7 @@ pub(super) fn noop_or_in_place(
                     });
                 }
                 Err(why) => {
-                    ctx.unpackaged = ctx.find_unpackaged(required_nm_roots);
-                    if ctx.unpackaged.is_none() {
+                    if let Err(why) = ctx.build_beside_unpackaged(required_nm_roots, why) {
                         return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why)));
                     }
                 }
