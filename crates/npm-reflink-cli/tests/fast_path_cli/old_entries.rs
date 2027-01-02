@@ -12,6 +12,7 @@ const DOWNLOADS: &str = "cache-miss";
 enum Runs {
     Nothing,
     Dependency,
+    Shrinkwrapped,
     Workspace,
 }
 
@@ -33,9 +34,12 @@ fn write_project(dir: &Path, linked: bool, old: &str, runs: Runs) {
         }
         entry
     };
-    let mut dep = locked(runs == Runs::Dependency);
+    let mut dep = locked(matches!(runs, Runs::Dependency | Runs::Shrinkwrapped));
     dep["resolved"] = json!("https://registry.npmjs.org/dep/-/dep-1.0.0.tgz");
-    dep["integrity"] = json!(Integrity::from_sha512([7; 64]).to_sri());
+    dep["integrity"] = json!(build_tgz(&[]).1.to_sri());
+    if runs == Runs::Shrinkwrapped {
+        dep["hasShrinkwrap"] = json!(true);
+    }
     fs::create_dir_all(dir.join("packages/w")).unwrap();
     fs::create_dir(dir.join("node_modules")).unwrap();
     write_json_file(&dir.join("package.json"), &root);
@@ -74,9 +78,22 @@ fn only_entries_scripts_could_lose_go_to_npm_and_before_any_download() {
     let npm = fake_npm("11.21.3");
     let node = npm.path().join("bin/node");
     let npm_dir = npm.path().join("lib/node_modules/npm");
+    let arborist = npm_dir.join("node_modules/@npmcli/arborist/lib/arborist");
+    fs::create_dir_all(&arborist).unwrap();
+    for (file, marks_of_linked_support) in [
+        ("reify.js", "#saveLinkedHiddenLockfile"),
+        (
+            "isolated-reifier.js",
+            "isUndeclaredWorkspaceLink peerDependenciesMeta",
+        ),
+        ("rebuild.js", "NODE_PATH"),
+    ] {
+        fs::write(arborist.join(file), marks_of_linked_support).unwrap();
+    }
     for (linked, old, runs, flags, expected) in [
         (false, "file", Runs::Dependency, "", LEFT_TO_NPM),
         (false, "file", Runs::Workspace, "", LEFT_TO_NPM),
+        (false, "file", Runs::Shrinkwrapped, "", LEFT_TO_NPM),
         (true, "link", Runs::Dependency, "", LEFT_TO_NPM),
         (true, "link", Runs::Workspace, "", LEFT_TO_NPM),
         (false, "file", Runs::Nothing, "", DOWNLOADS),
@@ -90,6 +107,7 @@ fn only_entries_scripts_could_lose_go_to_npm_and_before_any_download() {
         ),
         (true, "link", Runs::Workspace, "--ignore-scripts", DOWNLOADS),
         (false, ".file", Runs::Dependency, "", DOWNLOADS),
+        (false, ".file", Runs::Shrinkwrapped, "", DOWNLOADS),
         (false, "link", Runs::Dependency, "", DOWNLOADS),
         (true, "file", Runs::Dependency, "", DOWNLOADS),
         (true, "dep", Runs::Dependency, "", DOWNLOADS),

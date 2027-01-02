@@ -231,7 +231,7 @@ impl IneligibleReason {
                     format!("unsupported bundled dependency: {detail}")
                 }
             }
-            Self::NestedShrinkwrap { .. } => "nested shrinkwrap (not eligible in v1)".to_owned(),
+            Self::NestedShrinkwrap { .. } => "nested shrinkwrap npm has to read".to_owned(),
             Self::ExtraneousPackage { .. } => "extraneous lockfile entry".to_owned(),
             Self::DependencyFlags { .. } => "dependency flags npm recomputes".to_owned(),
             Self::UnnormalizedBin { .. } => "unnormalized `bin` in lockfile entry".to_owned(),

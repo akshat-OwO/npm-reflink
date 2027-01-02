@@ -27,6 +27,17 @@ impl RunCtx<'_> {
         self.updates_tree(required_nm_roots) && self.find_unpackaged(required_nm_roots).is_none()
     }
 
+    pub(super) fn old_entries_need_npm(&self, required_nm_roots: &BTreeSet<String>) -> bool {
+        self.updates_tree(required_nm_roots)
+            && self
+                .find_unpackaged(required_nm_roots)
+                .is_some_and(|trees| self.must_leave_to_npm(&trees))
+    }
+
+    fn must_leave_to_npm(&self, trees: &UnpackagedTrees) -> bool {
+        trees.scripts_need_npm && install_surely_runs_scripts(self)
+    }
+
     pub(super) fn holds_bin(&self, bin: &PlannedBinLink) -> bool {
         self.unpackaged
             .as_ref()
@@ -41,7 +52,7 @@ impl RunCtx<'_> {
         let trees = self
             .find_unpackaged(required_nm_roots)
             .ok_or(why_not_in_place)?;
-        if trees.scripts_need_npm && install_surely_runs_scripts(self) {
+        if self.must_leave_to_npm(&trees) {
             return Err(HOLDS_OLD_ENTRIES.to_owned());
         }
         self.unpackaged = Some(trees);

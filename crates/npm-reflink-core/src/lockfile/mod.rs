@@ -347,7 +347,15 @@ pub struct LockfilePackage<'a> {
     pub deprecated: DeprecatedField<'a>,
 }
 
+pub(crate) fn loads_shrinkwraps(npm_major: Option<u32>) -> bool {
+    npm_major.is_none_or(|major| major < 12)
+}
+
 impl<'a> LockfilePackage<'a> {
+    pub(crate) fn loads_shrinkwrap(&self, npm_major: Option<u32>) -> bool {
+        self.has_shrinkwrap && loads_shrinkwraps(npm_major)
+    }
+
     pub fn normalized_bins(&self, fallback_pkg_name: Option<&str>) -> BTreeMap<String, String> {
         let pkg_name = self.name.as_deref().or(fallback_pkg_name);
         match &self.bin {

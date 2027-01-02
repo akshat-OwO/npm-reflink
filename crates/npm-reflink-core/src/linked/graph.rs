@@ -219,7 +219,7 @@ impl<'a> IsolatedGraph<'a> {
             let Some(entry) = packages.get(loc.as_str()) else {
                 continue;
             };
-            if entry.has_shrinkwrap {
+            if entry.loads_shrinkwrap(hoisted.recomputed.npm_major) {
                 return Err(IneligibleReason::NestedShrinkwrap { path: loc.clone() });
             }
             if entry.link {
