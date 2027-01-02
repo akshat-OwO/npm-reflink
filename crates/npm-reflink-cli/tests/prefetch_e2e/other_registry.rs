@@ -11,7 +11,7 @@ struct Host {
 }
 
 impl Host {
-    fn new(reply: impl Fn(&str) -> Option<HttpReply> + Send + 'static) -> Self {
+    fn new(reply: impl Fn(&str) -> Option<HttpReply> + Send + Sync + 'static) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
         let server = LocalTarballRegistry::serve_http(move |_| {

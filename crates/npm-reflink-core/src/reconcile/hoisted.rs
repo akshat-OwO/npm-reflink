@@ -6,9 +6,10 @@ use std::{
 };
 
 use super::{
-    LinkedFolders, TreeTrust, bins_in_place, check_plan_supported, installed_packages,
-    is_same_left_out, is_unchanged, is_unchanged_left_out, left_out_links_exist, lexical_normalize,
-    read_hidden_lockfile, reread_installed_tree, touches_bundle, tree_trust,
+    LinkedFolders, NOTHING_TO_CHANGE, TREE_DIFFERS, TreeTrust, bins_in_place, check_plan_supported,
+    installed_packages, is_same_left_out, is_unchanged, is_unchanged_left_out,
+    left_out_links_exist, lexical_normalize, read_hidden_lockfile, reread_installed_tree,
+    touches_bundle, tree_trust,
 };
 use crate::{
     bin_links::plan_bin_links,
@@ -326,7 +327,7 @@ pub(crate) fn plan_reconcile_with_licenses(
         && delta.changed_listed_skips.is_empty()
         && delta.removed.is_empty()
     {
-        return Err("nothing to change, but the tree isn't up to date".to_owned());
+        return Err(NOTHING_TO_CHANGE.to_owned());
     }
     match tree_trust(cwd, old, deadline) {
         TreeTrust::Trusted => Ok((delta, BTreeMap::new())),
@@ -343,7 +344,7 @@ pub(crate) fn plan_reconcile_with_licenses(
             })?;
             Ok((delta, licenses))
         }
-        TreeTrust::Broken => Err("node_modules doesn't match its Hidden Lockfile".to_owned()),
+        TreeTrust::Broken => Err(TREE_DIFFERS.to_owned()),
     }
 }
 

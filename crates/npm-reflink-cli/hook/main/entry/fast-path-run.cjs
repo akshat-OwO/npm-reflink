@@ -126,7 +126,16 @@ function attachFastPathRun(h) {
     const sep = args.indexOf('--');
     args.splice(sep === -1 ? args.length : sep, 0, '--resolved-lockfile-stdin');
     const { ifUnchanged, installsIfConfirmed = false, rulesOutLinked = false } = answer;
-    return { args, timeout, cwd, ifUnchanged, installsIfConfirmed, rulesOutLinked };
+    const { readsInstalledTree = false } = answer;
+    return {
+      args,
+      timeout,
+      cwd,
+      ifUnchanged,
+      installsIfConfirmed,
+      rulesOutLinked,
+      readsInstalledTree,
+    };
   };
 
   const reportReasons = (res) => {
