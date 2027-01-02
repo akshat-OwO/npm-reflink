@@ -73,6 +73,93 @@ fn a_package_that_a_skipped_one_links_back_to_gets_a_folder_as_in_npm() {
 }
 
 #[test]
+fn a_failed_script_leaves_the_folder_of_a_linked_back_package_as_npm_does() {
+    if !assert_npm_available() || !active_npm_supports_modern_linked_layout() {
+        return;
+    }
+    for (case, dependency, workspace_script) in [
+        ("a postinstall", Some("1.0.0"), "exit 0"),
+        ("a preinstall", Some("2.0.0"), "exit 0"),
+        ("a workspace", None, FAIL_IF_ASKED),
+    ] {
+        let npm_runs_its_script = dependency.is_some() || npm_is_before([12, 0, 0]);
+        if !npm_runs_its_script {
+            continue;
+        }
+        for over_a_tree in [false, true] {
+            let case = format!("{case}, over a tree: {over_a_tree}");
+            let h = LinkedHarness::new();
+            let projects = ["vanilla", "hooked"].map(|name| h.path(name));
+            let [vanilla, hooked] = &projects;
+            let mut manifest = json!({
+                "name": "linked-back",
+                "version": "1.0.0",
+                "workspaces": ["packages/w"],
+                "allowScripts": { "back-fails": true },
+                "dependencies": {
+                    "back-skipped": "2.0.0",
+                    "back-tool": "2.0.0",
+                    "back-user": "1.0.0",
+                },
+            });
+            if let Some(version) = dependency {
+                manifest["dependencies"]["back-fails"] = json!(version);
+            }
+            for project in &projects {
+                h.write_npmrc_at(project, "install-strategy=linked\n");
+                write_manifest(project, &manifest);
+                fs::create_dir_all(project.join("packages/w")).unwrap();
+                write_manifest(
+                    &project.join("packages/w"),
+                    &json!({
+                        "name": "w",
+                        "version": "1.0.0",
+                        "scripts": { "prepare": workspace_script },
+                    }),
+                );
+                h.vanilla(
+                    project,
+                    &["install", "--package-lock-only", "--no-audit", "--no-fund"],
+                );
+                if over_a_tree {
+                    fs::create_dir_all(project.join("node_modules/.cache")).unwrap();
+                }
+                fs::write(project.join("fails"), "").unwrap();
+            }
+            for (step, command, fails) in [
+                ("npm ci", "ci", true),
+                ("install after a failure", "install", true),
+                ("install that works", "install", false),
+            ] {
+                let label = format!("{case}: {step}");
+                if !fails {
+                    for project in &projects {
+                        fs::remove_file(project.join("fails")).unwrap();
+                    }
+                }
+                let args = [command, "--no-audit", "--no-fund"];
+                let npm = h.vanilla_output(vanilla, &args);
+                let ours = h.hooked_output(hooked, &args);
+                let stderr = String::from_utf8_lossy(&ours.stderr);
+                let code = if fails { 3 } else { 0 };
+                assert_eq!(npm.status.code(), Some(code), "{label}");
+                assert_eq!(ours.status.code(), Some(code), "{label}:\n{stderr}");
+                assert!(
+                    command != "ci" || stderr.contains("status=done"),
+                    "{label}:\n{stderr}"
+                );
+                assert_eq!(
+                    vanilla.join(FOLDER).exists(),
+                    over_a_tree || !fails,
+                    "{label}: npm no longer keeps `{FOLDER}` in a folder that was there"
+                );
+                assert_dir_parity(vanilla, hooked, &label);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_override_that_conflicts_with_a_dependency_fails_before_a_broken_lockfile() {
     if !assert_npm_available() {
         return;

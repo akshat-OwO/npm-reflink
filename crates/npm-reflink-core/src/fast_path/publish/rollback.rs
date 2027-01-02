@@ -37,6 +37,8 @@ pub struct PublishedTree {
     pub is_linked_install: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub link_bins: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_folders: Vec<String>,
     #[serde(default, skip_serializing_if = "OldEntries::is_empty")]
     pub old: OldEntries,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +57,13 @@ impl PublishedTree {
             .collect();
         self.is_linked_install = plan.is_linked();
         self.link_bins = plan.link_bins_unlike_lockfile();
+        self.linked_folders = plan
+            .linked
+            .iter()
+            .flat_map(|linked| linked.folders.keys())
+            .filter(|folder| !plan.nodes.iter().any(|node| node.path == **folder))
+            .cloned()
+            .collect();
     }
 
     pub(crate) fn of_created(cwd: &Path, folders: &[PathBuf]) -> Vec<Self> {
@@ -76,6 +85,7 @@ impl PublishedTree {
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
                     link_bins: BTreeMap::new(),
+                    linked_folders: Vec::new(),
                     old: OldEntries::default(),
                     linked_bins: None,
                 })
@@ -151,9 +161,9 @@ pub fn rollback_publication(
         return Ok(skipped("superseded"));
     }
 
-    let made = fs::read_to_string(&hidden_lockfile).ok().and_then(|text| {
-        MadeForPackages::read(cwd, &text, &root.skipped_parent_dirs, &root.link_bins).ok()
-    });
+    let made = fs::read_to_string(&hidden_lockfile)
+        .ok()
+        .and_then(|text| MadeForPackages::read(cwd, &text, root).ok());
     fault::step("rollback-lockfile-removed", || {
         fs::remove_file(&hidden_lockfile)
     })

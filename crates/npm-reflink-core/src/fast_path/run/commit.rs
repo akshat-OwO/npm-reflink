@@ -175,6 +175,7 @@ pub(super) fn commit_publication(
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
                     link_bins: BTreeMap::new(),
+                    linked_folders: Vec::new(),
                     old: OldEntries::default(),
                     linked_bins: None,
                 }

@@ -236,6 +236,8 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
     ]
 }
 
+pub(super) const FAIL_IF_ASKED: &str = "if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
+
 fn linked_back_packages() -> Vec<LinkedPkg> {
     let package = |name, version, manifest| LinkedPkg {
         name,
@@ -274,6 +276,16 @@ fn linked_back_packages() -> Vec<LinkedPkg> {
             }),
         ),
         package("back-skipped", "2.0.0", json!({})),
+        package(
+            "back-fails",
+            "1.0.0",
+            json!({ "scripts": { "postinstall": FAIL_IF_ASKED } }),
+        ),
+        package(
+            "back-fails",
+            "2.0.0",
+            json!({ "scripts": { "preinstall": FAIL_IF_ASKED } }),
+        ),
     ]
 }
 

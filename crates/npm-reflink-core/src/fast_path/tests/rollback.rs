@@ -1,13 +1,9 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use npm_reflink_testing::TempDir;
 use serde_json::{Map, Value, json};
 
-use crate::fast_path::publish::leftovers::MadeForPackages;
+use crate::fast_path::publish::{leftovers::MadeForPackages, rollback::PublishedTree};
 
 const LINK: bool = true;
 
@@ -20,12 +16,14 @@ fn read(cwd: &Path, installed: &[(&str, bool)], skipped_parent_dirs: &[&str]) ->
             ((*location).to_owned(), entry)
         })
         .collect();
-    let skipped: Vec<String> = skipped_parent_dirs
-        .iter()
-        .map(|dir| (*dir).to_owned())
-        .collect();
+    let tree = json!({
+        "path": "node_modules",
+        "existed": true,
+        "skippedParentDirs": skipped_parent_dirs,
+    });
+    let tree: PublishedTree = serde_json::from_value(tree).unwrap();
     let text = json!({ "packages": packages }).to_string();
-    MadeForPackages::read(cwd, &text, &skipped, &BTreeMap::new()).unwrap()
+    MadeForPackages::read(cwd, &text, &tree).unwrap()
 }
 
 fn on_disk(installed: &[(&str, bool)]) -> TempDir {
