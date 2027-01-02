@@ -77,6 +77,7 @@ pub fn plan_build_candidates(
                 peer: node.peer,
                 dev_optional: node.dev_optional && !node.dev && !node.optional,
                 unlinked_bins: unlinked_bins(plan, node, &direct, &nodes, planned_bins),
+                ignored_gypfile_false: ignores_disk_gypfile_false(plan, root, location),
                 manifest: manifest.clone(),
                 subtree,
             },
@@ -99,6 +100,27 @@ pub fn plan_build_candidates(
         });
     }
     candidates
+}
+
+fn ignores_disk_gypfile_false(plan: &Plan, root: &Path, location: &str) -> bool {
+    if plan.has_gypfile_false(location) {
+        return false;
+    }
+    let dir = root.join(location);
+    if !dir.join("binding.gyp").is_file() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(dir.join("package.json")) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(manifest) = crate::lockfile::Manifest::parse(text) else {
+        return false;
+    };
+    manifest.gypfile == Some(serde_json::Value::Bool(false))
+        && !manifest.has_script("install")
+        && !manifest.has_script("preinstall")
 }
 
 fn linked_bins(location: &str, planned_bins: &[PlannedBinLink]) -> Vec<String> {

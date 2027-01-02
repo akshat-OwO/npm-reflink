@@ -246,7 +246,7 @@ impl<'a> Manifest<'a> {
             && package_dir.join("binding.gyp").is_file()
     }
 
-    fn has_script(&self, event: &str) -> bool {
+    pub(crate) fn has_script(&self, event: &str) -> bool {
         self.scripts.get(event).is_some_and(|cmd| !cmd.is_empty())
     }
 
@@ -273,6 +273,19 @@ impl<'a> Manifest<'a> {
         include_prepare: bool,
     ) -> Vec<(&'static str, String)> {
         self.install_scripts(self.needs_gyp_build(package_dir), include_prepare)
+    }
+
+    pub fn resolve_package_install_scripts(
+        &self,
+        package_dir: &Path,
+        include_prepare: bool,
+        gypfile_false: bool,
+    ) -> Vec<(&'static str, String)> {
+        let built_with_gyp = !gypfile_false
+            && !self.has_script("preinstall")
+            && !self.has_script("install")
+            && package_dir.join("binding.gyp").is_file();
+        self.install_scripts(built_with_gyp, include_prepare)
     }
 
     fn install_scripts(

@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use serde::{
     Deserialize, Deserializer,
@@ -147,6 +150,7 @@ pub(super) fn write(
     let mut packages = Map::new();
     let mut extraneous = ExtraneousFlags::default();
     let mut configs = BTreeMap::new();
+    let mut gypfile_false = BTreeSet::new();
     let mut open_edges = OpenEdges::default();
     packages.insert(String::new(), Value::Object(project.root_entry));
     for id in tree.installed() {
@@ -181,6 +185,9 @@ pub(super) fn write(
         if let Some(config) = &package.config {
             configs.insert(node.location.clone(), config.clone());
         }
+        if package.gypfile_false {
+            gypfile_false.insert(node.location.clone());
+        }
         let mut entry = package.entry.clone();
         if package.name != node.name {
             entry.insert("name".to_owned(), Value::from(&*package.name));
@@ -202,6 +209,7 @@ pub(super) fn write(
         lockfile,
         extraneous,
         configs,
+        gypfile_false,
         open_edges,
         overridden_peers,
         locations_in_npms_order: locations.collect(),

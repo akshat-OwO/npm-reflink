@@ -13,7 +13,7 @@ use crate::{
     fast_path::result::FastPathError,
     lifecycle::ScriptManifest,
     lockfile::{Lockfile, Manifest},
-    policy::{Decision, EdgeName, Policy, ScriptPackage, SkipReason, trusted_display_identity},
+    policy::{Decision, EdgeName, Policy, ScriptPackage, SkipReason},
     store::{Integrity, Store, StoreEntry},
 };
 
@@ -21,6 +21,11 @@ pub(super) mod dependencies;
 pub(super) mod links;
 pub(super) mod plan;
 pub(super) mod rebuild_order;
+pub(super) mod unreviewed;
+
+pub(crate) use unreviewed::{
+    make_unreviewed_entry, push_linked_unreviewed, sort_unreviewed_scripts, unreviewed_in_tree,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -316,6 +321,18 @@ pub(crate) fn read_pkg_install_scripts(
         .collect()
 }
 
+pub(crate) fn read_pkg_install_scripts_for_package(
+    dir: &Path,
+    include_prepare: bool,
+    gypfile_false: bool,
+) -> Vec<(LifecycleEvent, String)> {
+    read_pkg_manifest(dir)
+        .resolve_package_install_scripts(dir, include_prepare, gypfile_false)
+        .into_iter()
+        .filter_map(|(ev, cmd)| LifecycleEvent::from_event_name(ev).map(|e| (e, cmd)))
+        .collect()
+}
+
 fn script_manifest(plan: &Plan, node: &PlannedNode, lockfile_raw: &str) -> Option<ScriptManifest> {
     let location = plan.source_lockfile_path(&node.path);
     let unflagged = || {
@@ -329,78 +346,15 @@ fn script_manifest(plan: &Plan, node: &PlannedNode, lockfile_raw: &str) -> Optio
         .resolved_here
         .as_ref()
         .and_then(|resolved| resolved.configs.get(location));
-    Some(known.or_else(unflagged)?.with_config(config))
+    Some(
+        known
+            .or_else(unflagged)?
+            .with_config(config)
+            .with_gypfile_false(plan.has_gypfile_false(&node.path)),
+    )
 }
 
 pub(crate) const STRICT_ALLOW_SCRIPTS_REASON: &str = "strict-allow-scripts";
-
-pub(crate) fn unreviewed_in_tree<'n>(
-    cwd: &Path,
-    plan: &Plan,
-    nodes: impl IntoIterator<Item = &'n PlannedNode>,
-    policy: &Policy,
-) -> Vec<UnreviewedScript> {
-    if policy.ignore_scripts() || !policy.has_script_policy() {
-        return Vec::new();
-    }
-    let mut unreviewed = Vec::new();
-    for node in nodes {
-        let is_git = matches!(node.kind, PlannedNodeKind::Git { .. });
-        if !is_git && !matches!(node.kind, PlannedNodeKind::Package { .. }) {
-            continue;
-        }
-        let dir = cwd.join(&node.path);
-        let has_binding_gyp = dir.join("binding.gyp").is_file();
-        if !node.mutable && !has_binding_gyp {
-            continue;
-        }
-        let package = script_package_for_node(plan, node);
-        if !policy.is_unreviewed(&package) {
-            continue;
-        }
-        let mut events = if has_binding_gyp {
-            vec![(LifecycleEvent::Install, "node-gyp rebuild".to_owned())]
-        } else {
-            read_pkg_install_scripts(&dir, is_git)
-        };
-        if events.is_empty() {
-            events.push((
-                LifecycleEvent::Install,
-                "(install scripts present)".to_owned(),
-            ));
-        }
-        unreviewed.push(make_unreviewed_entry(&package, &events));
-    }
-    unreviewed
-}
-
-pub(crate) fn make_unreviewed_entry(
-    pkg: &ScriptPackage<'_>,
-    events: &[(LifecycleEvent, String)],
-) -> UnreviewedScript {
-    let (name, version) = trusted_display_identity(pkg);
-    let scripts = events
-        .iter()
-        .map(|(ev, cmd)| {
-            let event = match ev {
-                LifecycleEvent::Preinstall => "preinstall",
-                LifecycleEvent::Prepare => "prepare",
-                LifecycleEvent::Install => "install",
-                LifecycleEvent::Postinstall => "postinstall",
-            };
-            ScriptEventCommand {
-                event: event.to_owned(),
-                cmd: cmd.clone(),
-            }
-        })
-        .collect();
-    UnreviewedScript {
-        location: pkg.path.to_owned(),
-        name,
-        version,
-        scripts,
-    }
-}
 
 const FIRST_NPM_MAJOR_IGNORING_PREPARE: u32 = 11;
 

@@ -206,6 +206,33 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
                 0o755,
             )],
         },
+        LinkedPkg {
+            name: "scripted-leaf",
+            version: "1.0.0",
+            manifest: json!({
+                "scripts": { "postinstall": "echo leaf" }
+            }),
+            files: vec![("index.js", b"module.exports = 'leaf';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "scripted-wrapper",
+            version: "1.0.0",
+            manifest: json!({
+                "dependencies": { "scripted-leaf": "1.0.0" }
+            }),
+            files: vec![("index.js", b"module.exports = 'wrapper';\n", 0o644)],
+        },
+        LinkedPkg {
+            name: "gyp-scripted",
+            version: "1.0.0",
+            manifest: json!({
+                "scripts": { "postinstall": "echo gp" }
+            }),
+            files: vec![
+                ("index.js", b"module.exports = 'gp';\n", 0o644),
+                ("binding.gyp", b"{}\n", 0o644),
+            ],
+        },
     ]
 }
 

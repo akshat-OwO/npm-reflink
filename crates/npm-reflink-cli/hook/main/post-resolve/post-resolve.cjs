@@ -195,6 +195,23 @@ function postResolveLinkBins(tree) {
   return bins;
 }
 
+function postResolveGypfileFalse(tree) {
+  const out = [];
+  for (const node of tree.inventory.values()) {
+    if (
+      node !== tree &&
+      !node.isProjectRoot &&
+      !node.isLink &&
+      !node.isWorkspace &&
+      node.package &&
+      node.package.gypfile === false
+    ) {
+      out.push(postResolveLocation(node));
+    }
+  }
+  return out;
+}
+
 function postResolveTreeFacts(
   tree,
   { linked = false, includeDepOrder = false, actualTree = null, installed = null, ...context },
@@ -210,6 +227,10 @@ function postResolveTreeFacts(
   const facts = linked ? { manifestIntegrity: {}, ...skips } : { ...skips };
   if (Object.keys(linkBins).length > 0) {
     facts.linkBins = linkBins;
+  }
+  const gypfileFalse = postResolveGypfileFalse(tree);
+  if (gypfileFalse.length > 0) {
+    facts.gypfileFalse = gypfileFalse;
   }
   if (!linked && !includeDepOrder) {
     return facts;

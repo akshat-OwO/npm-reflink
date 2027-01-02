@@ -125,6 +125,7 @@ pub(crate) fn revalidate_under_lock(
         && let Some(mut res) = build_noop_or_fallback(
             opts,
             plan,
+            lockfile_raw,
             manifests,
             policy,
             npm_major,

@@ -32,8 +32,7 @@ impl ScriptPackage {
     }
 
     pub(super) fn with_manifest(mut self, manifest: &ScriptManifest) -> Self {
-        self.fields
-            .retain(|name, _| ["scripts", "gypfile"].contains(&name));
+        self.fields.retain(|name, _| name == "scripts");
         for (name, field) in manifest.fields().iter() {
             self.fields.set(name, field.clone());
         }

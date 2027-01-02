@@ -220,6 +220,7 @@ impl BinPhaseSlots {
 }
 
 pub(crate) fn fresh_bin_phases(
+    cwd: &Path,
     plan: &Plan,
     dep_runs: &[NodeScriptInfo<'_>],
     link_runs: &[NodeScriptInfo<'_>],
@@ -256,7 +257,7 @@ pub(crate) fn fresh_bin_phases(
         .iter()
         .filter(|bin| {
             let waits_for_scripts = if bin.in_links_pass(plan) {
-                scripts_precede_links
+                scripts_precede_links || (slots.links > 0 && !bin.target_path(cwd).is_file())
             } else {
                 deps.contains(bin.node_path.as_str())
             };

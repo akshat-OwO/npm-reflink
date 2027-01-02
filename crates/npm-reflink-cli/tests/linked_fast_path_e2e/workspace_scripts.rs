@@ -522,3 +522,136 @@ fn workspaces_without_packages_get_a_tree_only_where_npm_makes_one() {
         assert_dir_parity(&vanilla, &hooked, command);
     }
 }
+
+#[test]
+fn linked_unreviewed_warnings_match_npm_for_aliases_and_transitive_deps() {
+    if !assert_npm_available()
+        || !active_npm_supports_modern_linked_layout()
+        || !active_npm_has_script_policy()
+        || !active_npm_has_lifecycle_api()
+    {
+        return;
+    }
+
+    let warn_lines = |out: &Output| -> Vec<String> {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|line| line.starts_with("npm warn install-scripts"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let h = LinkedHarness::new();
+    #[cfg(unix)]
+    let npmrc_extra = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let shell = h.path("noop-shell.sh");
+        fs::write(&shell, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        format!(
+            "install-strategy=linked\nscript-shell={}\n",
+            shell.display()
+        )
+    };
+    #[cfg(not(unix))]
+    let npmrc_extra = "install-strategy=linked\n".to_owned();
+    let cases = [
+        (
+            "aliases-and-transitive",
+            if cfg!(unix) {
+                json!({
+                    "alias-a": "npm:scripted-leaf@1.0.0",
+                    "alias-b": "npm:scripted-leaf@1.0.0",
+                    "scripted-wrapper": "1.0.0",
+                    "gyp-scripted": "1.0.0"
+                })
+            } else {
+                json!({
+                    "alias-a": "npm:scripted-leaf@1.0.0",
+                    "alias-b": "npm:scripted-leaf@1.0.0",
+                    "scripted-wrapper": "1.0.0"
+                })
+            },
+        ),
+        ("transitive-only", json!({ "scripted-wrapper": "1.0.0" })),
+    ];
+
+    for (case, deps) in cases {
+        for strip_resolved in [false, true] {
+            let tag = format!(
+                "{case}-{}",
+                if strip_resolved {
+                    "no-resolved"
+                } else {
+                    "resolved"
+                }
+            );
+            let template = h.path(&format!("{tag}-template"));
+            h.write_npmrc_at(&template, &npmrc_extra);
+            write_json_file(
+                &template.join("package.json"),
+                &json!({
+                    "name": tag,
+                    "version": "1.0.0",
+                    "dependencies": deps
+                }),
+            );
+            h.vanilla(
+                &template,
+                &[
+                    "install",
+                    "--package-lock-only",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                ],
+            );
+            if strip_resolved {
+                let lock_path = template.join("package-lock.json");
+                let mut lock: Value =
+                    serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+                if let Some(pkgs) = lock["packages"].as_object_mut() {
+                    for entry in pkgs.values_mut() {
+                        if let Some(obj) = entry.as_object_mut()
+                            && obj.get("link") != Some(&json!(true))
+                        {
+                            obj.remove("resolved");
+                        }
+                    }
+                }
+                write_json_file(&lock_path, &lock);
+            }
+
+            let vanilla = h.path(&format!("{tag}-vanilla"));
+            let hooked = h.path(&format!("{tag}-hooked"));
+            copy_dir_recursive(&template, &vanilla);
+            copy_dir_recursive(&template, &hooked);
+            if strip_resolved {
+                let warm = h.path(&format!("{tag}-warm"));
+                copy_dir_recursive(&template, &warm);
+                h.hooked(
+                    &warm,
+                    &["ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+                );
+            }
+
+            for (cmd, expected_path) in [("ci", "done"), ("install", "noop")] {
+                let args = [cmd, "--no-audit", "--no-fund"];
+                let v_out = h.vanilla(&vanilla, &args);
+                let h_out = h.hooked(&hooked, &args);
+                let h_stderr = String::from_utf8_lossy(&h_out.stderr);
+                assert!(
+                    h_stderr.contains(&format!("fast-path status={expected_path}")),
+                    "{tag} {cmd}: expected {expected_path}:\n{h_stderr}"
+                );
+                let v_lines = warn_lines(&v_out);
+                let h_lines = warn_lines(&h_out);
+                assert!(
+                    !v_lines.is_empty(),
+                    "{tag} {cmd}: expected warning from plain npm"
+                );
+                assert_eq!(h_lines, v_lines, "{tag} {cmd}: warning must match npm");
+            }
+        }
+    }
+}

@@ -31,7 +31,10 @@ use crate::{
             transaction::{PublishTransaction, StagingGuard},
         },
         result::{FastPathError, FastPathResult, FastPathStatus, ResultDiff},
-        scripts::{ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, unreviewed_in_tree},
+        scripts::{
+            ResolvedPlanScripts, STRICT_ALLOW_SCRIPTS_REASON, links::unreviewed_folders,
+            sort_unreviewed_scripts, unreviewed_in_tree,
+        },
         store_access::{touch_file_now, touch_store_entries},
     },
     fault,
@@ -66,7 +69,13 @@ pub(super) fn publish_in_place_or_fallback(
         .iter()
         .filter(|node| !changed.contains(&*node.path));
     let mut unreviewed = unreviewed_in_tree(&ctx.opts.cwd, full, kept, &ctx.policy);
-    unreviewed.sort_by(|a, b| full.compare_as_npm_lists(&a.location, &b.location));
+    unreviewed.extend(unreviewed_folders(
+        &ctx.opts.cwd,
+        full,
+        &ctx.manifests,
+        &ctx.policy,
+    ));
+    sort_unreviewed_scripts(&mut unreviewed, full, &ctx.lockfile_raw);
     if !unreviewed.is_empty() {
         if ctx.policy.strict_allow_scripts() {
             return Ok(ctx.emit_fallback(STRICT_ALLOW_SCRIPTS_REASON));

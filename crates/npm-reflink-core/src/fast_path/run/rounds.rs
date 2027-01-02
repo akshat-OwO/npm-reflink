@@ -21,7 +21,10 @@ use crate::{
         prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
         prefetch_session::{self, EarlyStaging},
         result::{FastPathError, FastPathResult, FastPathStatus},
-        scripts::{LifecycleEvent, edge_name, read_pkg_install_scripts, script_package_for_node},
+        scripts::{
+            LifecycleEvent, edge_name, read_pkg_install_scripts_for_package,
+            script_package_for_node,
+        },
         store_access::{
             collect_sha1s, collect_unique_integrities, local_tarballs, open_cacache_bridge,
             store_check_summary,
@@ -88,11 +91,12 @@ fn will_run_scripts(ctx: &RunCtx<'_>, keyed: &GitKeyed, store: &Store) -> bool {
     });
     unknown_integrity_runs
         || ctx.plan.nodes.iter().enumerate().any(|(i, node)| {
+            let gypfile_false = ctx.plan.has_gypfile_false(&node.path);
             let runs_scripts = |integrity: Option<Integrity>| {
                 integrity
                     .and_then(|integrity| store.lookup(&integrity))
                     .is_none_or(|entry| {
-                        read_pkg_install_scripts(entry.path(), false)
+                        read_pkg_install_scripts_for_package(entry.path(), false, gypfile_false)
                             .iter()
                             .any(|(event, _)| *event != LifecycleEvent::Prepare)
                     })

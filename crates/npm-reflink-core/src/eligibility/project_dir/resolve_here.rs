@@ -164,6 +164,7 @@ pub(crate) fn evaluate_resolving_here(
         lockfile: resolved,
         extraneous,
         configs,
+        gypfile_false,
         open_edges,
         overridden_peers,
         locations_in_npms_order,
@@ -271,6 +272,7 @@ pub(crate) fn evaluate_resolving_here(
     plan.resolved_here = Some(Box::new(ResolvedHere {
         extraneous,
         configs,
+        gypfile_false,
         overridden_peers,
         locations_in_npms_order,
     }));
