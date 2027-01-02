@@ -79,6 +79,8 @@ npm accepts some lockfiles that don't match their overrides, and the Fast-Path i
 
 On npm 10 and 11.0–11.1, npm applies nested overrides in lockfile load order. A rule loaded later may miss a dependency or peer, and npm compares the range in a rule such as `"part@^2"` with the value an earlier rule gave the dependency. npm-reflink follows the same order through workspaces and linked folders, including a linked folder inside another.
 
+Since npm 11.2, loading order still decides which rules reach a package. While npm loads the lockfile, a dependency points at the copy higher up until its own nested copy loads. The higher copy gets the rules in that moment and passes them on, and the packages below it keep them. npm resolves again when one of those rules isn't satisfied. npm-reflink loads the lockfile in the same steps, so it leaves such a project to npm too.
+
 A top-level rule for a top-level package always applies to its dependencies. For example, `{ "a": { "b": "2.0.0" } }` applies to `b` if `a` lives directly under `node_modules`.
 
 ### Reusing a plan
