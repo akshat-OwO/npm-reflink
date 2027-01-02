@@ -370,7 +370,7 @@ fn run_passes(
             pass = Pass::Again;
             continue;
         };
-        if ctx.reads_bundles {
+        if ctx.reads_bundles || asked.plans_again_with_bundles(&ctx.plan) {
             if opts.debug {
                 debug_log(format_args!(
                     "[npm-reflink] planning again with the bundles of {}",

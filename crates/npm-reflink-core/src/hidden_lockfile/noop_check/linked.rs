@@ -13,6 +13,7 @@ use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
     eligibility::{Plan, PlannedNodeKind, normalize_relpath},
     hidden_lockfile::{HIDDEN_LOCKFILE_NAME, MTIME_JITTER, split_nm_dir_and_entry},
+    linked::with_parent_packages,
     lockfile::{Lockfile, ProjectManifests},
 };
 
@@ -74,8 +75,16 @@ pub(super) fn is_linked_tree_up_to_date(
         return false;
     }
 
-    let expected_hidden_len =
-        linked.store_containers.len() + plan.nodes.len() + linked.workspaces.len();
+    let replaced_links = plan
+        .nodes
+        .iter()
+        .filter(|node| !linked.folders.is_empty() && linked.folders.contains_key(&node.path))
+        .count();
+    let expected_hidden_len = linked.store_containers.len()
+        + plan.nodes.len()
+        + linked.workspaces.len()
+        + linked.folders.len()
+        - replaced_links;
     if hidden_pkgs.len() != expected_hidden_len {
         return false;
     }
@@ -93,7 +102,19 @@ pub(super) fn is_linked_tree_up_to_date(
         }
     }
 
+    for (folder, meta) in &linked.folders {
+        let listed = hidden_pkgs.get(folder.as_str()).is_some_and(|entry| {
+            !entry.link && entry.version.as_deref() == meta.version.as_deref()
+        });
+        if !listed {
+            return false;
+        }
+    }
+
     for node in &plan.nodes {
+        if linked.folders.contains_key(&node.path) {
+            continue;
+        }
         let Some(entry) = hidden_pkgs.get(node.path.as_str()) else {
             return false;
         };
@@ -211,6 +232,21 @@ fn installed_entries_match(
             .entry(nm_dir.to_owned())
             .or_default()
             .insert(entry_name.to_owned(), expected);
+    }
+
+    for folder in linked.folders.keys() {
+        if !expected_by_nm_dir.contains_key(&format!("{folder}/node_modules")) {
+            continue;
+        }
+        for path in with_parent_packages(folder) {
+            if let Some((nm_dir, entry_name)) = split_nm_dir_and_entry(path) {
+                expected_by_nm_dir
+                    .entry(nm_dir.to_owned())
+                    .or_default()
+                    .entry(entry_name.to_owned())
+                    .or_insert(ExpectedEntry::Dir);
+            }
+        }
     }
 
     for (nm_rel, expected_entries) in &expected_by_nm_dir {

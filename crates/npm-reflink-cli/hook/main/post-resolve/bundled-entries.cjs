@@ -12,6 +12,23 @@ function postResolveBundledNodes(bundler) {
   return nodes;
 }
 
+function postResolveLeftBundle(bundler, installed) {
+  const nodes = [];
+  const pending = [bundler];
+  while (pending.length > 0) {
+    for (const child of pending.pop().children.values()) {
+      const entry = installed[postResolveLocation(child)];
+      if (entry && entry.inBundle) {
+        pending.push(child);
+        if (!child.inBundle) {
+          nodes.push(child);
+        }
+      }
+    }
+  }
+  return nodes;
+}
+
 function installedChildrenByParent(installed) {
   const byParent = new Map();
   if (!isPlainJsonObject(installed)) {

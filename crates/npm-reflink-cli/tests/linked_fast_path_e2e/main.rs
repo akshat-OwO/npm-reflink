@@ -19,6 +19,8 @@ mod fixtures;
 #[cfg(test)]
 mod harness;
 #[cfg(test)]
+mod linked_back;
+#[cfg(test)]
 mod npm_path;
 #[cfg(test)]
 mod parity;

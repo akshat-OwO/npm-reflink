@@ -31,6 +31,10 @@ impl<'a> DeclaredDependencies<'a> {
         }
     }
 
+    pub(super) fn without_dev(self) -> Self {
+        Self { dev: None, ..self }
+    }
+
     pub(super) fn of_entry(
         entry: &'a LockfilePackage<'a>,
         is_top: bool,

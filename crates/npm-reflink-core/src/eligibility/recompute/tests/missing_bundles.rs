@@ -449,6 +449,54 @@ fn earlier_skipped_bundler_keeps_its_unlisted_edge_hidden_for_deeper_walks() {
 }
 
 #[test]
+fn packages_inside_a_skipped_bundler_use_the_copy_it_ships() {
+    let dir = TempDir::new().unwrap();
+    let dir = dir.path();
+    let root = json!({
+        "name": "project",
+        "dependencies": {"target": "1.0.0"},
+        "optionalDependencies": {"unfit": "1.0.0"},
+    });
+    let optional = |name: &str, fields| with_flags(entry(name, fields), &["optional"]);
+    let packages = json!({
+        "": root,
+        "node_modules/target": entry("target", json!({})),
+        "node_modules/unfit": optional("unfit", json!({
+            "os": ["win32"],
+            "dependencies": {"host": "1.0.0"},
+        })),
+        HOST: optional("host", json!({
+            "bundleDependencies": ["target"],
+            "dependencies": {"kid": "1.0.0", "target": "1.0.0"},
+        })),
+        "node_modules/host/node_modules/kid": optional("kid", json!({
+            "peerDependencies": {"target": "1.0.0"},
+        })),
+    });
+    let store = Store::new(dir.join("store"));
+    let integrity: Integrity = packages[HOST]["integrity"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    write(
+        &store.entry_path(&integrity),
+        "node_modules/target/package.json",
+        &json!({"name": "target", "version": "1.0.0"}),
+    );
+    let lock =
+        json!({"name": "project", "lockfileVersion": 3, "requires": true, "packages": packages});
+    write(dir, "package.json", &root);
+    write(dir, "package-lock.json", &lock);
+    let dirs = IntegrityDirs {
+        store_dir: Some(store.root().to_owned()),
+        ..IntegrityDirs::default()
+    };
+    let plan = planned_with(dir, "11.6.1", "ci", &dirs);
+    assert_eq!(plan.recomputed.flags.get("node_modules/target"), None);
+}
+
+#[test]
 fn bundles_load_in_reverse_lockfile_and_diff_order_on_npm_11_6_1() {
     let dir = TempDir::new().unwrap();
     let dir = dir.path();

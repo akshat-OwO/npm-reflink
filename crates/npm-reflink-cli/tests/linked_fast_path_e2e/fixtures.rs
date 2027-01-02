@@ -236,12 +236,56 @@ fn linked_fixture_packages() -> Vec<LinkedPkg> {
     ]
 }
 
+fn linked_back_packages() -> Vec<LinkedPkg> {
+    let package = |name, version, manifest| LinkedPkg {
+        name,
+        version,
+        manifest,
+        files: vec![("cli.js", b"#!/usr/bin/env node\n", 0o644)],
+    };
+    vec![
+        package(
+            "back-user",
+            "1.0.0",
+            json!({ "dependencies": { "back-target": "2.0.0" } }),
+        ),
+        package(
+            "back-target",
+            "1.0.0",
+            json!({ "optionalDependencies": { "back-skipped": "1.0.0" } }),
+        ),
+        package(
+            "back-target",
+            "2.0.0",
+            json!({ "dependencies": { "back-tool": "1.0.0" } }),
+        ),
+        package(
+            "back-tool",
+            "1.0.0",
+            json!({ "dependencies": { "back-target": "1.0.0" }, "bin": { "back-tool": "cli.js" } }),
+        ),
+        package("back-tool", "2.0.0", json!({})),
+        package(
+            "back-skipped",
+            "1.0.0",
+            json!({
+                "os": ["npm-reflink-nowhere"],
+                "dependencies": { "back-target": "2.0.0" },
+            }),
+        ),
+        package("back-skipped", "2.0.0", json!({})),
+    ]
+}
+
 pub(super) fn start_linked_registry() -> LocalTarballRegistry {
     LocalTarballRegistry::start_with(|base| {
         let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut packuments: BTreeMap<&'static str, Value> = BTreeMap::new();
 
-        for pkg in linked_fixture_packages() {
+        for pkg in linked_fixture_packages()
+            .into_iter()
+            .chain(linked_back_packages())
+        {
             let mut manifest = pkg.manifest.clone();
             let obj = manifest.as_object_mut().unwrap();
             obj.insert("name".to_owned(), json!(pkg.name));

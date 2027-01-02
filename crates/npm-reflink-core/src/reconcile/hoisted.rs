@@ -34,6 +34,7 @@ pub struct Reconcile {
     pub removed_uncounted: BTreeSet<String>,
     pub changed_then_removed: BTreeSet<String>,
     pub installed_bundles_differ: bool,
+    pub left_bundles: BTreeSet<String>,
 }
 
 impl Reconcile {
@@ -116,7 +117,7 @@ pub(crate) fn plan_reconcile_with_licenses(
         None => read_hidden_lockfile(cwd)?,
     };
     let mut old = installed_packages(&raw, plan.recomputed.npm_major)?;
-    mark_bundles_as_planned(&mut old, plan);
+    let left_bundles = mark_bundles_as_planned(&mut old, plan);
     let old = &old;
     if npm_tree.is_some()
         && let Some(loc) = old.keys().find(|loc| {
@@ -212,6 +213,11 @@ pub(crate) fn plan_reconcile_with_licenses(
             delta.added.insert((*loc).to_owned());
             continue;
         };
+        if left_bundles.contains(*loc) {
+            delta.added.insert((*loc).to_owned());
+            delta.left_bundles.insert((*loc).to_owned());
+            continue;
+        }
         counters::inc(Counter::KeptPkgCheck);
         if is_unchanged(entry, node, plan.mixed_integrity.get(&node.path))
             && bins_in_place(cwd, plan, node)

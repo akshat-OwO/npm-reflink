@@ -54,14 +54,16 @@ pub(super) fn hidden_entries_match_linked(
     else {
         return false;
     };
-    for node in &plan.nodes {
-        if matches!(node.kind, PlannedNodeKind::Link { .. }) {
-            continue;
-        }
-        let Some(&hidden_slice) = hidden_entries.get(node.path.as_str()) else {
+    let packages = plan
+        .nodes
+        .iter()
+        .filter(|node| !matches!(node.kind, PlannedNodeKind::Link { .. }))
+        .map(|node| node.path.as_str());
+    for path in packages.chain(linked.folders.keys().map(String::as_str)) {
+        let Some(&hidden_slice) = hidden_entries.get(path) else {
             return false;
         };
-        let src_key = plan.source_lockfile_path(&node.path);
+        let src_key = plan.source_lockfile_path(path);
         let Some(&lock_slice) = lock_entries.get(src_key) else {
             return false;
         };
@@ -73,7 +75,7 @@ pub(super) fn hidden_entries_match_linked(
         else {
             return false;
         };
-        let overrides_script = linked.store_install_script.contains_key(&node.path);
+        let overrides_script = linked.store_install_script.contains_key(path);
         for &key in LINKED_STORE_PKG_KEYS {
             if key == "hasInstallScript" && overrides_script {
                 continue;

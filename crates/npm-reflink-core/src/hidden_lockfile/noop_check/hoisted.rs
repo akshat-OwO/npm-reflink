@@ -70,8 +70,10 @@ pub(super) fn is_hoisted_tree_up_to_date(
         return false;
     }
     let mut stale_entries = hidden.read_git_urls_as_npm(plan.recomputed.npm_major);
-    if let Some(hidden_pkgs) = hidden.packages.as_mut() {
-        mark_bundles_as_planned(hidden_pkgs, plan);
+    if let Some(hidden_pkgs) = hidden.packages.as_mut()
+        && !mark_bundles_as_planned(hidden_pkgs, plan).is_empty()
+    {
+        return false;
     }
     let Some(hidden_pkgs) = hidden.packages.as_ref() else {
         return false;

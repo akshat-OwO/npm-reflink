@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) use checked::CheckedEdges;
-pub(crate) use flags::{DepFlags, FlagGraph, FlagWalk, LazyFlagGraph};
+pub(crate) use flags::{DepFlags, FlagGraph, FlagWalk, LazyFlagGraph, NamesAsWritten};
 pub(crate) use left_open::{LeftOpen, OpenEdges};
 
 use crate::{

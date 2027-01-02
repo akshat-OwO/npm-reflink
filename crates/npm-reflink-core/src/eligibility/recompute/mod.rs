@@ -5,11 +5,13 @@ mod kept_flags;
 mod recalculation;
 #[cfg(test)]
 mod tests;
+mod written_order;
 
 use std::cell::OnceCell;
 
 use serde_json::{Map, Value};
 
+use self::written_order::*;
 pub(super) use self::{bundled::*, recalculation::*};
 use super::{evaluate::Packages, *};
 use crate::{
@@ -39,6 +41,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) bundle_order: Vec<String>,
     pub(crate) key_orders: BTreeMap<String, crate::linked::ManifestKeyOrder>,
     pub(crate) forgets_skipped: bool,
+    pub(crate) waits_for_bundles: bool,
     pub(crate) skipped_registry_bundle: bool,
     pub(crate) installed_tree_changes_flags: bool,
     pub(crate) repeats_installed: bool,
@@ -48,6 +51,7 @@ pub(crate) struct RecomputedFields {
     pub(crate) bundled_before_loading: BTreeMap<String, DepFlags>,
     pub(crate) missing_on_disk: BTreeSet<String>,
     pub(crate) installed_bundles: BTreeMap<String, DepFlags>,
+    pub(crate) left_bundles: BTreeSet<String>,
     pub(crate) bundle_licenses: crate::reconcile::BundleLicenses,
     pub(crate) installed_tarballs: BTreeMap<String, TarballFields>,
 }

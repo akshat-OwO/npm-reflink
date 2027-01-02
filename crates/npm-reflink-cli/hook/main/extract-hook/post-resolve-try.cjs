@@ -48,7 +48,12 @@ async function tryPostResolve(x, r, arb, options) {
   }
   const { readsInstalledTree } = x.postResolve;
   const reading = readsInstalledTree ? startReadingInstalledTree(arb) : null;
-  const tree = await arb.buildIdealTree({ ...options, complete: false });
+  let tree;
+  try {
+    tree = await arb.buildIdealTree({ ...options, complete: false });
+  } catch (err) {
+    throw (await overrideErrorOfInstalledRoot(arb, { fs, path, arboristLib })) || err;
+  }
   const rootScripts =
     tree && tree.package && isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : null;
   if (

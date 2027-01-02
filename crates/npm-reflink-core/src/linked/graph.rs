@@ -45,6 +45,7 @@ pub(super) struct IsolatedGraph<'a> {
     pub(super) omitted_link_targets: BTreeMap<&'a str, String>,
     pub(super) inert_ids: BTreeSet<usize>,
     pub(super) walked_inert: BTreeSet<usize>,
+    pub(super) skipped_link_targets: BTreeMap<usize, String>,
     pub(super) edges_out: Vec<Vec<usize>>,
 }
 
@@ -198,6 +199,7 @@ impl<'a> IsolatedGraph<'a> {
             omitted_link_targets: BTreeMap::new(),
             inert_ids: BTreeSet::new(),
             walked_inert: BTreeSet::new(),
+            skipped_link_targets: BTreeMap::new(),
             edges_out: Vec::new(),
         }
     }
@@ -268,6 +270,7 @@ impl<'a> IsolatedGraph<'a> {
 
         let mut inert_ids: BTreeSet<usize> = BTreeSet::new();
         let mut walked_inert: BTreeSet<usize> = BTreeSet::new();
+        let mut skipped_link_targets: BTreeMap<usize, String> = BTreeMap::new();
         for loc in &hoisted.inert {
             let Some(entry) = packages.get(loc.as_str()) else {
                 continue;
@@ -299,14 +302,28 @@ impl<'a> IsolatedGraph<'a> {
             });
             node_id_by_loc.insert(loc.clone(), id);
             inert_ids.insert(id);
-            if !crate::eligibility::should_omit(entry, omit) {
+            let target = entry
+                .link
+                .then_some(entry.resolved.as_deref())
+                .flatten()
+                .map(crate::eligibility::normalize_relpath)
+                .filter(|target| crate::eligibility::is_inside_node_modules(target));
+            let flagged = target
+                .as_deref()
+                .and_then(|target| packages.get(target))
+                .unwrap_or(entry);
+            if !crate::eligibility::should_omit(flagged, omit) {
                 walked_inert.insert(id);
+            }
+            if let Some(target) = target {
+                skipped_link_targets.insert(id, target);
             }
         }
 
         self.omitted_link_targets = omitted_link_targets;
         self.inert_ids = inert_ids;
         self.walked_inert = walked_inert;
+        self.skipped_link_targets = skipped_link_targets;
         Ok(())
     }
 }

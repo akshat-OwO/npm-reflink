@@ -7,7 +7,7 @@ use std::{
 use super::{Pass, RunCtx, stage::runs_scripts_whatever_the_probe_finds};
 use crate::{
     cacache::{CacacheBridge, sha1_content_path},
-    eligibility::{PlannedNodeKind, TarballSource},
+    eligibility::{Plan, PlannedNodeKind, TarballSource},
     fast_path::{
         CACHE_MISS_REASON, GIT_KEY_REASON, GIT_MISS_REASON, GIT_SESSION_REASON,
         POST_RESOLVE_SCRIPTS_REASON,
@@ -55,6 +55,7 @@ pub(super) struct Rounds<'s> {
     prepared: BTreeSet<String>,
     fetched: BTreeSet<Integrity>,
     without_sha512: BTreeSet<String>,
+    has_waited_for_bundles: bool,
 }
 
 impl<'s> Rounds<'s> {
@@ -66,7 +67,13 @@ impl<'s> Rounds<'s> {
             prepared: BTreeSet::new(),
             fetched: BTreeSet::new(),
             without_sha512: BTreeSet::new(),
+            has_waited_for_bundles: false,
         }
+    }
+
+    pub(super) fn plans_again_with_bundles(&mut self, plan: &Plan) -> bool {
+        let waits = plan.recomputed.waits_for_bundles && !plan.is_resolved_here();
+        waits && !std::mem::replace(&mut self.has_waited_for_bundles, true)
     }
 
     pub(super) fn has_session(&self) -> bool {

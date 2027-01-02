@@ -18,7 +18,7 @@ use crate::{
         deprecations::plan_deprecations,
         existing_tree_reason,
         git::build_candidates,
-        in_place::{InPlace, hoisted::publish_in_place},
+        in_place::{InPlace, InPlaceDelta, hoisted::publish_in_place},
         linked_folders::{is_tree_of_linked_folder, nested_trees},
         materialize::collect_top_nm_roots,
         materializer::DeferredTrash,
@@ -54,7 +54,7 @@ pub(super) fn publish_in_place_or_fallback(
     if !resolved_scripts.scripts.is_empty()
         || !resolved_scripts.script_plan.is_empty()
         || !resolved_scripts.unreviewed_scripts.is_empty()
-        || !manifest_bins.is_empty()
+        || (!manifest_bins.is_empty() && matches!(in_place.delta, InPlaceDelta::Linked(_)))
     {
         let why = "a changed package runs scripts or needs its registry manifest";
         if ctx.opts.debug {
@@ -91,6 +91,7 @@ pub(super) fn publish_in_place_or_fallback(
         ctx.materializer,
         in_place,
         &ctx.plan,
+        manifest_bins,
         entries,
         store,
         &ctx.lockfile_raw,

@@ -204,7 +204,7 @@ A lockfile can list a package in a bundle that the tarball never shipped. npm le
 
 npm decides again which packages a bundle holds after it has left out skipped optional packages. An `inBundle` mark can therefore differ between `package-lock.json` and the Hidden Lockfile. The Fast-Path computes the marks of the Hidden Lockfile the same way.
 
-When an install leaves a bundler in place, npm moves the packages that were in its bundle over from the installed tree, with their dependency flags from there. A package that only now becomes part of the bundle, for example because another package was removed, gets its flags from the new tree. The Fast-Path does the same. If a bundled package in the Hidden Lockfile has no folder, npm ignores that lockfile and computes the flags of the installed tree from nothing. The Fast-Path then does so too, without the missing package.
+When an install leaves a bundler in place, npm moves the packages that were in its bundle over from the installed tree, with their dependency flags from there. A package that only now becomes part of the bundle, for example because another package was removed, gets its flags from the new tree. The Fast-Path does the same. When a package was in the bundle and no longer is, npm installs it again from the registry, even if its version stays the same, and so does the Fast-Path. If a bundled package in the Hidden Lockfile has no folder, npm ignores that lockfile and computes the flags of the installed tree from nothing. The Fast-Path then does so too, without the missing package.
 
 Old npm versions wrote fields such as `_resolved` and `_integrity` into the `package.json` files they published in bundles. npm ignores them, and so does the Fast-Path. Root `overrides` don't change what a tarball bundles.
 
@@ -248,6 +248,8 @@ Arborist may plan replacements but keep installed copies when their bundler stay
 
 npm walks the tree to set `dev`, `optional`, `devOptional` and `peer`. Before 11.6.3 traversal order matters. For root, workspace and linked manifests, follow `package.json` order instead of the sorted lockfile.
 
+npm 11.6.1 and 11.6.2 walk the tree again after they unpacked a bundle, and then follow the order in the `package.json` files it ships. The Fast-Path reads those files from the Store Entry when a bundled package has several dependencies and its bundler reaches a peer dependency. If the bundler isn't in the Package Store yet, it plans again after the download. npm reads the bundles of one depth at the same time, and the one it finishes last decides the `peer` flags. That order [can vary](platforms.md#small-differences-from-npm), so the Fast-Path always uses the order in which npm starts them.
+
 `npm install` always recalculates flags. `npm ci` always does so from 11.11.1. Earlier versions do this only when root dependencies differ from the lockfile, for example with a trailing slash in a workspace pattern.
 
 ### New and retained bundles
@@ -282,6 +284,10 @@ The running npm's `optional-set.js` determines which dependencies disappear when
 | Shared by two skipped packages | 11.13.0 |
 
 Arborist sends the skipped set because older lockfiles lack `libc`. Before 11.6.2 it sends just the incompatible packages. npm checks changed or added packages only, so a retained package that just became optional stays. The Fast-Path checks the Hidden Lockfile for that case.
+
+### Skipped packages in a linked install
+
+With `install-strategy=linked`, npm skips an optional package but still looks at the links inside its folder. Such a link can lead back to a package in `.store`, for example when the skipped package and an installed one need each other. npm 11 and later then treat the package's place in a hoisted tree, such as `node_modules/a/node_modules/b`, as a local folder. They create it, link its dependencies and commands in it, list it in the Hidden Lockfile and can repeat the package's deprecation warning. The Fast-Path does the same (`linked/folders.rs`).
 
 ### Older npm and bundles
 

@@ -86,6 +86,7 @@ pub(super) fn plan() -> Plan {
             ),
         ]
         .into(),
+        folders: BTreeMap::new(),
         shared_source_paths: BTreeMap::new(),
         store_integrity: BTreeMap::new(),
         store_install_script: BTreeMap::new(),

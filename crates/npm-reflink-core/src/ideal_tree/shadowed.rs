@@ -1,4 +1,5 @@
 use super::*;
+use crate::extraneous::is_at_or_below;
 
 impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
     pub(crate) fn keep_needed_shadows(&self, bundlers: &[usize], flags: &mut [DepFlags]) {
@@ -56,8 +57,18 @@ impl<'g, 'a: 'g> FlagGraph<'g, 'a> {
         })
     }
 
-    pub(crate) fn remove_edges(&mut self, from: usize, hidden: &[String]) {
-        self.raw_edges.to_mut()[from].retain(|edge| !hidden.iter().any(|name| name == edge.name));
+    pub(crate) fn hide_copies_outside(&mut self, bundler: usize, names: &[String]) {
+        let Self {
+            locs, raw_edges, ..
+        } = self;
+        let is_in_bundler = |loc: &str| is_at_or_below(loc, locs[bundler]);
+        for (from, edges) in raw_edges.to_mut().iter_mut().enumerate() {
+            if is_in_bundler(locs[from]) {
+                edges.retain(|edge| {
+                    is_in_bundler(locs[edge.to]) || !names.iter().any(|name| name == edge.name)
+                });
+            }
+        }
     }
 
     fn first_present(&self, node: usize, is_absent: &[bool]) -> Option<usize> {

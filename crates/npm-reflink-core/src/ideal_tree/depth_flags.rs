@@ -1,5 +1,5 @@
 use super::{
-    flags::{DepFlags, FlagGraph},
+    flags::{DepFlags, FlagGraph, NamesAsWritten},
     *,
 };
 
@@ -36,6 +36,7 @@ impl DepFlags {
 
 pub(super) struct DepthWalk<'w, 'g, 'a> {
     graph: &'w FlagGraph<'g, 'a>,
+    written: &'w NamesAsWritten,
     flags: &'w mut [DepFlags],
     peer_required: Option<Vec<bool>>,
 }
@@ -43,6 +44,7 @@ pub(super) struct DepthWalk<'w, 'g, 'a> {
 impl<'w, 'g, 'a: 'g> DepthWalk<'w, 'g, 'a> {
     pub(super) fn new(
         graph: &'w FlagGraph<'g, 'a>,
+        written: &'w NamesAsWritten,
         flags: &'w mut [DepFlags],
         marks_peers: bool,
     ) -> Self {
@@ -59,6 +61,7 @@ impl<'w, 'g, 'a: 'g> DepthWalk<'w, 'g, 'a> {
         });
         Self {
             graph,
+            written,
             flags,
             peer_required,
         }
@@ -115,13 +118,19 @@ impl<'w, 'g, 'a: 'g> DepthWalk<'w, 'g, 'a> {
         if edges.len() < 2 {
             return edges.to_vec();
         }
-        (self.graph.names_in_order)(self.graph.locs[node], self.graph.entries[node])
+        let locked = (self.graph.names_in_order)(self.graph.locs[node], self.graph.entries[node]);
+        let mut ordered: Vec<RawEdge<'g>> = locked
             .into_iter()
             .filter_map(|name| {
                 let at = edges.binary_search_by_key(&name, |edge| edge.name).ok()?;
                 Some(edges[at])
             })
-            .collect()
+            .collect();
+        if let Some(names) = self.written.get(&node) {
+            let rank = |edge: &RawEdge<'_>| names.iter().position(|name| name == edge.name);
+            ordered.sort_by_key(|edge| rank(edge).unwrap_or(names.len()));
+        }
+        ordered
     }
 
     fn follow(&mut self, node: usize, edge: &RawEdge<'_>) {

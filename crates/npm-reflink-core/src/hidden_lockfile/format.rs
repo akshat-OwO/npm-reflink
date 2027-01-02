@@ -379,6 +379,21 @@ fn format_linked_hidden_lockfile(
         packages.insert(ws_rel.clone(), Value::Object(entry));
     }
 
+    for folder in linked.folders.keys() {
+        let normalizes_bin =
+            matches!(bin_mode, HiddenBinMode::Normalize) || plan.node_constructor_normalizes_bin;
+        let mut entry = copy_source_entry_preserving_or_normalizing_bin(
+            source_packages,
+            folder,
+            normalizes_bin,
+        )?;
+        if let Some(fields) = entry.as_object_mut() {
+            plan.recomputed.apply(folder, fields);
+            fields.retain(|key, _| key == "name" || LINKED_STORE_PKG_KEYS.contains(&key.as_str()));
+        }
+        packages.insert(folder.clone(), entry);
+    }
+
     packages.remove("");
 
     let mut root = Map::new();

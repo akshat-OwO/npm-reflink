@@ -44,16 +44,24 @@ pub fn plan_deprecations(plan: &Plan) -> Vec<Deprecation> {
 }
 
 pub(super) fn repeated_deprecations(plan: &Plan) -> impl Iterator<Item = Deprecation> {
-    plan.linked
+    let workspaces = plan
+        .linked
         .iter()
         .flat_map(|linked| linked.workspaces.iter().rev())
         .filter(|(_, workspace)| !workspace.declared_at_root)
-        .filter_map(|(folder, _)| {
-            Some(Deprecation {
-                bundle_depth: None,
-                ..plan.deprecations.get(folder)?.clone()
-            })
+        .map(|(folder, _)| folder);
+    let linked_folders = plan
+        .linked
+        .iter()
+        .flat_map(|linked| &linked.folders)
+        .filter(|(_, folder)| folder.repeats_deprecation)
+        .map(|(folder, _)| folder);
+    workspaces.chain(linked_folders).filter_map(|folder| {
+        Some(Deprecation {
+            bundle_depth: None,
+            ..plan.deprecations.get(folder)?.clone()
         })
+    })
 }
 
 pub(super) fn bundle_depth(plan: &Plan, node: &PlannedNode, is_bundler: bool) -> Option<usize> {

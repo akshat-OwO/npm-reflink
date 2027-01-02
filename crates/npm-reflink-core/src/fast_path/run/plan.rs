@@ -422,6 +422,7 @@ pub(super) fn noop_or_in_place(
                 }) => {
                     let mut full = ctx.plan.clone();
                     let keep = delta.staged();
+                    full.recomputed.left_bundles = delta.left_bundles();
                     if delta.keeps_bundles(&full, &keep) {
                         full.use_reread_licenses(&licenses, Some(&keep));
                         full.use_installed_bundles(

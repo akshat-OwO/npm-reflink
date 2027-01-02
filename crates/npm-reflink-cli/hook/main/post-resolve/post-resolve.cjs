@@ -139,7 +139,10 @@ function postResolveReadBundles({ bundlers, result, installed }) {
   const computed = (result && result.bundleFlags) || {};
   let changed = false;
   for (const bundler of bundlers) {
-    const children = postResolveBundledNodes(bundler);
+    const children = [
+      ...postResolveBundledNodes(bundler),
+      ...postResolveLeftBundle(bundler, installed),
+    ];
     const before = children.map(postResolveRecorded);
     for (const node of children) {
       const entry = installed[postResolveLocation(node)];
