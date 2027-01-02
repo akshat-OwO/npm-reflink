@@ -9,6 +9,7 @@ export const FAST_PATHS = ['done', 'done-after-resolve', 'noop'];
 const DOCUMENTED = [
   /^existing-tree(?:: |$)/,
   /^bundled-version-rejected: /,
+  /^detached /,
   /^unsupported (?:install-strategy|config) /,
   /^manifest .* is out of sync with lockfile/,
   /^missing lockfile /,

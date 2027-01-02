@@ -87,6 +87,9 @@ function postResolveTreeDecline(arb, tree, { ignoreScripts = false } = {}) {
     if (node.patched || node.packageExtensionsApplied || node.npmExtensionApplied) {
       return `extended ${node.location}`;
     }
+    if (node.parent && node.parent.children && node.parent.children.get(node.name) !== node) {
+      return `detached ${node.location}`;
+    }
   }
   return null;
 }
