@@ -73,6 +73,12 @@ test('skips spurious added count for an unchanged non-bundled child inside a bun
   assert.deepEqual(known(say('added 2 packages, and audited 4 packages'), say('up to date, audited 4 packages'), noop)[0], [], 'exceeds non-bundled children');
   assert.deepEqual(known(say('added 2 packages, and audited 4 packages'), say('added 1 package, and audited 4 packages'), noop)[0], [], 'reflink also added');
   assert.deepEqual(known(say('added 1 package, and audited 4 packages'), say('up to date, audited 4 packages'), { ...noop, status: 'done' })[0], [], 'not noop');
+  const resolved = { ...noop, status: 'done-after-resolve' };
+  const four = say('added 4 packages, changed 1 package, and audited 13 packages');
+  assert.deepEqual(known(four, say('added 3 packages, changed 1 package, and audited 13 packages'), resolved), [rule, 0, false]);
+  assert.deepEqual(known(four, say('added 2 packages, changed 1 package, and audited 13 packages'), resolved)[0], [], 'exceeds non-bundled children');
+  assert.deepEqual(known(four, say('added 3 packages, changed 2 packages, and audited 13 packages'), resolved)[0], [], 'another count differs');
+  assert.deepEqual(known(four, say('added 5 packages, changed 1 package, and audited 13 packages'), resolved)[0], [], 'reflink added more');
   const allBundled = { ...packages, 'node_modules/delta/node_modules/beta': { version: '1.0.0', inBundle: true } };
   assert.deepEqual(
     known({ ...say('added 1 package, and audited 4 packages'), packages: allBundled }, { ...say('up to date, audited 4 packages'), packages: allBundled }, noop)[0],
@@ -248,4 +254,26 @@ test('skips nested package kept under a linked store link when plain npm races i
     [],
     'extra file in an already-installed nested package is not accepted as a lost extraction',
   );
+});
+
+test('accepts an install that npm fails with ENOENT below a store link only when npm-reflink installed the package', () => {
+  const storeRoot = 'node_modules/.store/alpha@2.1.0-key/node_modules/alpha';
+  const link = 'l node_modules/alpha -> .store/alpha@2.1.0-key/node_modules/alpha\n';
+  const fails = (at, syscall = 'chdir') => ({
+    exit: 1,
+    stdout: '',
+    stderr: `npm error code ENOENT\nnpm error syscall ${syscall}\nnpm error path /work/project/${at}\n`,
+  });
+  const nested = 'node_modules/alpha/node_modules/delta';
+  const works = { tree: link + file(`${storeRoot}/node_modules/delta`) };
+  const opts = { status: 'fallback-after-resolve', run: ['install'], testCase: { npmrc: { 'install-strategy': 'linked' } } };
+  const rule = ['package extracted below a store link with linked'];
+  assert.deepEqual(known(fails(nested), works, opts).slice(0, 2), [rule, 0]);
+  assert.deepEqual(known(fails(nested), { tree: link }, opts)[0], [], 'the package is missing');
+  assert.deepEqual(known(fails(nested), { tree: file(`${storeRoot}/node_modules/delta`) }, opts)[0], [], 'no store link');
+  assert.deepEqual(known(fails('node_modules/delta'), works, opts)[0], [], 'not below a store link');
+  assert.deepEqual(known(fails(nested, 'open'), works, opts)[0], [], 'another error');
+  assert.deepEqual(known(fails(nested), { ...works, exit: 1 }, opts)[0], [], 'npm-reflink fails too');
+  assert.deepEqual(known(fails(nested), works, { ...opts, status: 'done' })[0], [], 'npm did not do the install');
+  assert.deepEqual(known(fails(nested), works, { ...opts, testCase: {} })[0], [], 'hoisted');
 });

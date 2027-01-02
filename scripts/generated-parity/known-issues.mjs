@@ -823,6 +823,7 @@ export const RULES = [
       const extra = before.added - after.added;
       const explained =
         sameCounts(before, after, 'removed', 'changed', 'audited') &&
+        (status !== 'noop' || after.added === 0) &&
         extra > 0 &&
         extra <= nonBundled.length;
       return explained ? keysOf(entriesOf(found, 'stdout')) : [];
