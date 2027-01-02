@@ -293,6 +293,15 @@ const stricterCases = {
     );
 }
 
+fn wait_until_exists(file: &Path) {
+    for _ in 0..200 {
+        if file.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
     if !assert_npm_available()
@@ -323,6 +332,8 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
     ]);
     let a_sri = pkg_a_sri.to_sri();
     let b_sri = pkg_b_sri.to_sri();
+    let release = scratch.path().join("release-pkg-a");
+    let held_until = release.clone();
     let registry = LocalTarballRegistry::serve(move |base| {
         let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for prefix in ["", "/npm"] {
@@ -352,6 +363,9 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         }
         move |path: &str, _head: &str| {
             seen.lock().unwrap().push(path.to_owned());
+            if path.ends_with("/pkg-a-1.0.0.tgz") {
+                wait_until_exists(&held_until);
+            }
             routes.get(path).map(|body| RegistryReply {
                 headers: Vec::new(),
                 body: body.clone(),
@@ -359,11 +373,15 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         }
     });
 
-    let extra_npmrc = if npm_major_version().is_some_and(|major| major >= 12) {
-        ""
-    } else {
-        "allow-remote=none\n"
-    };
+    let (extra_npmrc, planned_without_pkg_a) =
+        if npm_major_version().is_some_and(|major| major >= 12) {
+            ("", STAGING_WHILE_DOWNLOADING)
+        } else {
+            (
+                "allow-remote=none\n",
+                "post-resolve fast-path: planning again after",
+            )
+        };
     let npm_args = ["install", "--ignore-scripts", "--no-audit", "--no-fund"];
 
     for (label, prefix) in [("root-mirror", ""), ("subpath-mirror", "/npm")] {
@@ -411,6 +429,7 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
 
         let vanilla = scratch.path().join(format!("{label}-vanilla"));
         setup(&vanilla);
+        fs::write(&release, b"").unwrap();
         let vanilla_out = output_within(
             isolated_npm_cmd(
                 &vanilla,
@@ -422,6 +441,7 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         );
         assert_ok(&vanilla_out, &format!("vanilla {label}"));
         requests.lock().unwrap().clear();
+        fs::remove_file(&release).unwrap();
 
         let hooked = scratch.path().join(format!("{label}-hooked"));
         setup(&hooked);
@@ -438,7 +458,7 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
             .env_remove("NPM_REFLINK_RESOLVE_PREFETCH")
             .env_remove("NPM_REFLINK_RESOLVE_PREFETCH_DRAIN")
             .args(npm_args);
-        let out = output_within(&mut cmd, 60);
+        let out = output_releasing(&mut cmd, 60, Some((planned_without_pkg_a, &release)));
         assert_ok(&out, &format!("hooked {label}"));
         let err = stderr_str(&out);
         let seen_reqs = std::mem::take(&mut *requests.lock().unwrap());

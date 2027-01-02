@@ -158,6 +158,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
     allowed: process.env.NPM_REFLINK_PREFETCH !== '0' && !opts.offline,
     follows: () => fresh && pending.size > 0,
     count: () => pending.size,
+    running: () => [...pending.keys()].filter((key) => resolveInflight.has(key)).length,
     all: () => Promise.all(pending.values()),
     start,
     stored,
@@ -167,9 +168,19 @@ function postResolveDownloads(x, arb, pending, fresh) {
 
 async function runPostResolveDownloading(x, r, input, { downloads, fresh }, git) {
   const asked = new Set();
+  let hasPlannedAgain = false;
   for (;;) {
+    const running = downloads.running();
     const answer = await runPostResolve(x, r, input, downloads, git);
     const round = answer.result;
+    const lacksPackages =
+      round && round.status === 'fallback' && round.reason === 'cache-miss';
+    if (lacksPackages && running > 0 && !hasPlannedAgain) {
+      hasPlannedAgain = true;
+      debugLog(`post-resolve fast-path: planning again after ${running} downloads`);
+      await downloads.all();
+      continue;
+    }
     if (!round || round.status !== 'prefetch') {
       if (!round || round.status === 'fallback') {
         await Promise.all([downloads.leaveToNpm(), git && git.leaveToNpm()]);
