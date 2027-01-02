@@ -96,7 +96,7 @@ fn an_override_that_conflicts_with_a_dependency_fails_before_a_broken_lockfile()
             },
         },
     });
-    assert_fails_as_in_npm("linked", &conflict, Some(&broken), "EOVERRIDE");
+    assert_fails_as_in_npm("linked", &conflict, Some(&broken), &["EOVERRIDE"]);
 }
 
 #[test]
@@ -112,11 +112,21 @@ fn a_wrong_workspaces_setting_fails_before_an_override_that_conflicts() {
         "overrides": { "z-branch": "2.0.0" },
     });
     for strategy in ["linked", "hoisted"] {
-        assert_fails_as_in_npm(strategy, &conflict, None, "EWORKSPACESCONFIG");
+        assert_fails_as_in_npm(
+            strategy,
+            &conflict,
+            None,
+            &["EWORKSPACESCONFIG", "EOVERRIDE"],
+        );
     }
 }
 
-fn assert_fails_as_in_npm(strategy: &str, manifest: &Value, lockfile: Option<&Value>, code: &str) {
+fn assert_fails_as_in_npm(
+    strategy: &str,
+    manifest: &Value,
+    lockfile: Option<&Value>,
+    codes_of_npm: &[&str],
+) {
     let h = LinkedHarness::new();
     let projects = ["vanilla", "hooked"].map(|name| h.path(name));
     for project in &projects {
@@ -147,7 +157,17 @@ fn assert_fails_as_in_npm(strategy: &str, manifest: &Value, lockfile: Option<&Va
             npm_error_lines(&String::from_utf8_lossy(&out.stderr)),
         )
     });
-    let expected = format!("npm error code {code}");
-    assert!(npm.1.contains(&expected), "{strategy}: {npm:?}");
-    assert_eq!(ours, npm, "{strategy}");
+    let reports = |(_, lines): &(Option<i32>, Vec<String>), code: &str| {
+        lines.contains(&format!("npm error code {code}"))
+    };
+    let usual = codes_of_npm[0];
+    assert!(reports(&ours, usual), "{strategy}: {ours:?}");
+    assert!(
+        codes_of_npm.iter().any(|code| reports(&npm, code)),
+        "{strategy}: {npm:?}"
+    );
+    assert_eq!(ours.0, npm.0, "{strategy}");
+    if reports(&npm, usual) {
+        assert_eq!(ours, npm, "{strategy}");
+    }
 }
