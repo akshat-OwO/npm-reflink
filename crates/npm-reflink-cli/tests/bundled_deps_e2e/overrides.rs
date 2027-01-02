@@ -267,6 +267,12 @@ fn a_plain_override_that_detaches_a_workspace_copy_matches_npm() {
         both.vanilla.join("packages/b/node_modules/part").exists(),
     );
 
+    for dir in [&both.vanilla, &both.hooked] {
+        let nested = dir.join("packages/b/node_modules");
+        if nested.exists() {
+            fs::remove_dir_all(&nested).unwrap();
+        }
+    }
     both.write("package-lock.json", &lock_with_copy);
     both.install(&["ci"], expected_ci);
     assert_trees_match_npm(

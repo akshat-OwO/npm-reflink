@@ -169,8 +169,10 @@ fn tarballs_npm_refuses_fail_as_in_npm() {
     assert_ok(&out.unwrap(), "hooked npm ci");
 
     let mut cases = vec![("changed", "", "EINTEGRITY"), ("missing", "", "ENOENT")];
-    if npm_major_version().unwrap_or(0) >= 11 {
+    if active_npm_defines_allow_file() {
         cases.push(("no files", "allow-file=none\n", "EALLOWFILE"));
+    }
+    if active_npm_defines_allow_remote() {
         cases.push(("no urls", "allow-remote=none\n", "EALLOWREMOTE"));
     }
     for (case, npmrc, code) in cases {
