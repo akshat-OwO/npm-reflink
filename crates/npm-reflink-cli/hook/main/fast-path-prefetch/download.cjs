@@ -126,11 +126,16 @@ async function downloadIntoStore({
   return res.ingested;
 }
 
-async function fetchIntoCache(getFetcher, spec, opts) {
+async function fetchIntoCache(getFetcher, spec, opts, sha1 = null) {
   const fetcher = getFetcher(spec, opts);
+  let contents;
   await fetcher.tarballStream(
     (stream) =>
       new Promise((resolve, reject) => {
+        if (sha1) {
+          contents = require('node:crypto').createHash('sha1');
+          stream.on('data', (chunk) => contents.update(chunk));
+        }
         stream.on('end', () => {
           noteTimeline('lastByte');
           resolve();
@@ -139,6 +144,9 @@ async function fetchIntoCache(getFetcher, spec, opts) {
         stream.resume();
       }),
   );
+  if (sha1 && `sha1-${contents.digest('base64')}` !== sha1) {
+    throw new Error("the lockfile's sha1 belongs to other contents");
+  }
   return fetcher.integrity && String(fetcher.integrity);
 }
 

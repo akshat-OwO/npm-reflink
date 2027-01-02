@@ -426,7 +426,7 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
             cacheable.clone(),
             LockIntegrity::OtherSha1,
             None,
-            "prefetch: node_modules/bare-pkg is still missing after fetching it",
+            "prefetch failed (node_modules/bare-pkg: the lockfile's sha1 belongs to other contents)",
         ),
         (
             "a packument npm's cache may not keep",
@@ -485,5 +485,71 @@ fn entries_without_resolved_the_fast_path_cannot_vouch_for_are_left_to_npm() {
                 assert_same_install(&vanilla, &project);
             }
         }
+    }
+}
+
+#[test]
+fn a_sha1_npm_ignores_is_rejected_before_the_other_downloads_finish() {
+    if !assert_npm_available() {
+        return;
+    }
+    let released = Arc::new(AtomicBool::new(true));
+    let mut packages: Vec<Pkg> = (0..30)
+        .map(|n| Pkg::plain(&format!("pkg-{n:02}")))
+        .collect();
+    packages.push(
+        Pkg::plain("wrong-sha1")
+            .with_lock_integrity(LockIntegrity::OtherSha1)
+            .with_lock_resolved(LockResolved::Absent),
+    );
+    let held = Serve::Held(Arc::clone(&released));
+    let cacheable = Serve::With(&[("Cache-Control", "public, max-age=31557600")]);
+    let f = Fixture::new(packages, &[("pkg-00", held), ("wrong-sha1", cacheable)]);
+    let linked = ("linked", "install-strategy=linked\n");
+    let strategies = [("hoisted", "")]
+        .into_iter()
+        .chain(active_npm_supports_modern_linked_layout().then_some(linked));
+    for (case, npmrc) in strategies {
+        let vanilla = project_with(&f, &format!("{case}-vanilla"), npmrc);
+        let plain = f
+            .npm(&vanilla, &f.dir(&format!("{case}-npm")), CI)
+            .output()
+            .unwrap();
+        assert_ok(&plain, case);
+        let expected_requests = tarball_requests(&f.take_requests());
+
+        released.store(false, Ordering::Relaxed);
+        let project = project_with(&f, &format!("{case}-hooked"), npmrc);
+        let [cache, store] = ["cache", "store"].map(|kind| f.dir(&format!("{case}-{kind}")));
+        let few_sockets = [("npm_config_maxsockets", "3")];
+        let started = Instant::now();
+        let mut install = f
+            .hooked(&project, &cache, &store, CI, &few_sockets)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = String::new();
+        for line in BufReader::new(install.stderr.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.contains("hook extract hit") && !released.load(Ordering::Relaxed) {
+                assert!(started.elapsed() < HELD_AT_MOST, "{case}: {log}");
+                assert!(log.contains("hook fallback: prefetch failed"), "{log}");
+                released.store(true, Ordering::Relaxed);
+            }
+            log.push_str(&line);
+            log.push('\n');
+        }
+        assert!(install.wait().unwrap().success(), "{log}");
+        assert!(
+            log.contains("the lockfile's sha1 belongs to other contents"),
+            "{log}"
+        );
+        assert_eq!(
+            tarball_requests(&f.take_requests()),
+            expected_requests,
+            "{log}"
+        );
+        assert_same_install(&vanilla, &project);
     }
 }

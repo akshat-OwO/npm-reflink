@@ -8,6 +8,7 @@ use crate::{
         git::{GitPrepareRequest, GitProbeRequest},
         result::{FastPathResult, FastPathStatus},
     },
+    integrity_lookup::Sha1Digest,
     store::Integrity,
 };
 
@@ -24,6 +25,8 @@ pub struct PrefetchRequest {
     pub packument: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1_npm_ignores: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_remote_all: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -48,6 +51,7 @@ impl PrefetchRequest {
             spec: spec.map(|wanted| format!("{name}@{wanted}")),
             packument: packument.cloned(),
             integrity,
+            sha1_npm_ignores: None,
             allow_remote_all: false,
             is_root: false,
             cache_only: false,
@@ -126,11 +130,17 @@ pub(crate) fn integrity_fetch_requests(plan: &Plan) -> Vec<PrefetchRequest> {
         } else {
             &fetch.name
         };
+        let locked = fetch.integrity.as_deref();
+        let sha1_npm_ignores = locked
+            .filter(|_| linked || by_version)
+            .and_then(Sha1Digest::parse_sri_only)
+            .map(Sha1Digest::to_sri);
         let integrity = fetch.integrity.clone().filter(|_| !linked);
         let request = PrefetchRequest {
             allow_remote_all: fetch.allow_remote_all,
             is_root: fetch.is_root,
             cache_only: true,
+            sha1_npm_ignores,
             ..PrefetchRequest::new(location, name, &fetch.source, integrity)
         };
         if !by_version || asked.insert((request.spec.clone(), request.integrity.clone())) {
@@ -138,6 +148,10 @@ pub(crate) fn integrity_fetch_requests(plan: &Plan) -> Vec<PrefetchRequest> {
         }
     }
     requests
+}
+
+pub(crate) fn ask_first_for_what_may_be_rejected(requests: &mut [PrefetchRequest]) {
+    requests.sort_by_key(|request| request.sha1_npm_ignores.is_none());
 }
 
 pub(crate) fn prefetch_answer(

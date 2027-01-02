@@ -1,6 +1,7 @@
 const heldPackuments = new Map();
 const packumentRequests = new Map();
 const wantedVersions = new Map();
+const runningDownloads = new Map();
 
 function onlyVersions(packument, wanted) {
   const listed = packument && packument.versions;
@@ -78,20 +79,32 @@ function attachPrefetch(h) {
       cacheDir: typeof ctx.opts.cache === 'string' ? ctx.opts.cache : null,
     });
 
-  const fetchIntoStore = async (ctx, worker, req, onDownloaded) => {
+  const fetchIntoStore = (ctx, worker, req, onDownloaded) => {
+    const key = req.resolved || req.spec;
+    const download = downloadRequest(ctx, worker, req, onDownloaded);
+    const finished = download.then(
+      () => runningDownloads.delete(key),
+      () => runningDownloads.delete(key),
+    );
+    runningDownloads.set(key, finished);
+    return download;
+  };
+
+  const downloadRequest = async (ctx, worker, req, onDownloaded) => {
     const spec = req.spec || `${req.name}@${req.resolved}`;
     if (req.cacheOnly) {
       let verified;
       try {
         await askOncePerPackument(ctx, req);
-        verified = await fetchIntoCache(ctx.getFetcher, spec, {
+        const opts = {
           ...ctx.opts,
           resolved: req.resolved,
           integrity: req.integrity || null,
           ...(req.allowRemoteAll ? { allowRemote: 'all' } : {}),
           ...(req.isRoot ? { _isRoot: true } : {}),
           retry: { ...ctx.opts.retry, retries: 0 },
-        });
+        };
+        verified = await fetchIntoCache(ctx.getFetcher, spec, opts, req.sha1NpmIgnores);
       } catch (err) {
         if (err && err.code) {
           throw err;

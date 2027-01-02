@@ -208,9 +208,17 @@ function requestOrigin(url) {
   }
 }
 
-async function settleBounded(items, limit, keyOf, task) {
+async function settleBounded(items, limit, keyOf, task, { stopOnFailure = false } = {}) {
   const outcomes = new Array(items.length);
   const running = [];
+  let stopped = false;
+  let stop;
+  const failure = new Promise((resolve) => {
+    stop = () => {
+      stopped = true;
+      resolve();
+    };
+  });
   const groups = new Map();
   items.forEach((item, i) => {
     const key = keyOf(item);
@@ -225,7 +233,7 @@ async function settleBounded(items, limit, keyOf, task) {
   for (const indices of groups.values()) {
     let next = 0;
     const lane = async () => {
-      while (next < indices.length) {
+      while (next < indices.length && !stopped) {
         const i = indices[next++];
         let release;
         const released = new Promise((resolve) => {
@@ -237,6 +245,9 @@ async function settleBounded(items, limit, keyOf, task) {
           },
           (reason) => {
             outcomes[i] = { status: 'rejected', reason };
+            if (stopOnFailure) {
+              stop();
+            }
           },
         );
         running.push(settled);
@@ -247,8 +258,7 @@ async function settleBounded(items, limit, keyOf, task) {
       lanes.push(lane());
     }
   }
-  await Promise.all(lanes);
-  await Promise.all(running);
+  await Promise.race([Promise.all(lanes).then(() => Promise.all(running)), failure]);
   return outcomes;
 }
 

@@ -4,6 +4,7 @@ use super::*;
 
 const MOVED: &str = "/elsewhere";
 const TOKEN: &str = "fixture-token";
+pub const HELD_AT_MOST: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Pkg {
@@ -252,9 +253,7 @@ impl Fixture {
                     Serve::Corrupt => body.iter().rev().copied().collect(),
                     Serve::Held(released) => {
                         let start = Instant::now();
-                        while !released.load(Ordering::Relaxed)
-                            && start.elapsed() < Duration::from_secs(60)
-                        {
+                        while !released.load(Ordering::Relaxed) && start.elapsed() < HELD_AT_MOST {
                             std::thread::sleep(Duration::from_millis(10));
                         }
                         body.clone()
