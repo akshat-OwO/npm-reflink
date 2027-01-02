@@ -730,6 +730,7 @@ fn publish_noop_switches_funding_only_when_listed_skips_stay_in_hidden_lockfile(
         let tree = crate::hidden_lockfile::NoopTree {
             entries: crate::hidden_lockfile::HiddenEntries::Current,
             reread_at: None,
+            missing_on_disk: BTreeSet::new(),
             bundle_licenses: BTreeMap::new(),
             installed_bundles_differ: false,
             counted_as_added: 0,

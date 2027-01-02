@@ -205,10 +205,13 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
             let is_loaded = loaded.contains(&at);
             bundled_dev_optional |= is_loaded && flags.written().dev_optional;
-            if !is_loaded && !flags.saves_like(before[at]) {
-                fields
-                    .changed_by_loading
-                    .insert(loc.to_string(), before[at]);
+            if !flags.saves_like(before[at]) {
+                let changed = if is_loaded {
+                    &mut fields.bundled_before_loading
+                } else {
+                    &mut fields.changed_by_loading
+                };
+                changed.insert(loc.to_string(), before[at]);
             }
             if loc.is_empty() || entry.link || (flags.extraneous && !is_loaded) {
                 continue;
