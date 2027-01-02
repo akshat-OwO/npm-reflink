@@ -10,8 +10,8 @@ use crate::{
     bin_links::{mark_manifest_bins_executable, plan_bin_links, stage_bin_links},
     cacache::CacacheBridge,
     fast_path::{
-        BUNDLED_MISMATCH_REASON, INCOMPLETE_FOLDER_REASON, NO_ROLLBACK_IDENTITY_REASON,
-        POST_RESOLVE_SCRIPTS_REASON, UNWRITABLE_PROJECT_REASON,
+        BUNDLED_MISMATCH_REASON, NO_ROLLBACK_IDENTITY_REASON, POST_RESOLVE_SCRIPTS_REASON,
+        UNWRITABLE_PROJECT_REASON,
         bundled::{
             BundlePlan, synthesize_omitted_bundles_into_plan, unshipped::leave_out_unshipped,
         },
@@ -19,9 +19,7 @@ use crate::{
         in_place::InPlace,
         is_unwritable_project_error,
         manifest_bins::registry_manifest_bins,
-        materialize::{
-            collect_top_nm_roots, create_skipped_parent_dirs, materialize_plan_nodes, root_first,
-        },
+        materialize::{create_skipped_parent_dirs, materialize_plan_nodes, root_first},
         materializer::DeferredTrash,
         noop::root_has_project_scripts,
         options::{MaterializeTimings, debug_log, ms},
@@ -177,14 +175,8 @@ pub(super) fn resolve_scripts(
             ctx.emit_fallback(NO_ROLLBACK_IDENTITY_REASON),
         ));
     }
-    if resolved_scripts.runs_scripts()
-        && ctx
-            .linked_folders(&collect_top_nm_roots(&ctx.plan))
-            .lack_planned_entries()
-    {
-        return Ok(ControlFlow::Break(
-            ctx.emit_fallback(INCOMPLETE_FOLDER_REASON),
-        ));
+    if let Some(reason) = ctx.leaves_scripts_to_npm(&resolved_scripts) {
+        return Ok(ControlFlow::Break(ctx.emit_fallback(reason)));
     }
     if opts.post_resolve() && resolved_scripts.runs_scripts() {
         return Ok(ControlFlow::Break(

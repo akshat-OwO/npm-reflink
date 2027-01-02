@@ -394,7 +394,7 @@ pub(super) fn finish(
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
     if let Some(trees) = unpackaged {
         for tree in &mut result.published_trees {
-            tree.old = trees.old_entries_of(&opts.cwd, &tree.path);
+            tree.old = trees.old_entries_of(&tree.path);
         }
     }
     if !result.script_plan.is_empty() {

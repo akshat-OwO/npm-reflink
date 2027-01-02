@@ -8,14 +8,17 @@ use serde_json::{Map, Value, json};
 use super::*;
 
 const FAIL_IF_ASKED: &str =
-    "mkdir -p \"$INIT_CWD/node_modules/made\"; if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
+    "mkdir -p \"$INIT_CWD/node_modules/.made\"; if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
 
-const CHANGE_NODE_MODULES: &str = ". \"$INIT_CWD/change.sh\"; exit 3";
+const CHANGE_NODE_MODULES: &str =
+    ". \"$INIT_CWD/change.sh\"; if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
+const BY_NPM: &str = "status=fallback reason=\"existing-tree: node_modules holds files or links that npm keeps when a script fails\"";
 const LINK_TO_THE_OTHER_PROJECT: &str =
     "rm -rf .bin @s && ln -s ../other/.bin .bin && ln -s ../other/@s @s";
 const CHANGE_OLD_LINKS: &str = "rm -rf .bin/gone .bin/real .bin/tool a b c old @gone
 mkdir .bin/tool old && touch .bin/tool/mine old/mine
 ln -s ../mine b && ln -s ../mine/cli.js .bin/mine";
+const MAKE_FILES_ONCE: &str = "[ -e .ran ] || { mkdir made; touch .ran made/file mine; }";
 const OLD_LINKS: &[(&str, &str)] = &[
     (".bin/gone", "../gone/cli.js"),
     (".bin/kept", "../gone/cli.js"),
@@ -217,6 +220,7 @@ struct Case {
     links_before: &'static [(&'static str, &'static str)],
     change: &'static str,
     later_exit_codes: &'static [i32],
+    npm_installs_from: Option<usize>,
     root: Value,
     workspaces: Vec<(&'static str, Value)>,
     missing: Option<&'static str>,
@@ -243,6 +247,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "@s/real": "1", "bad": "1", "tool": "1" } }),
             workspaces: vec![
                 (
@@ -274,6 +279,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "badpre": "1", "tool": "1" } }),
             workspaces: vec![(
                 "packages/w",
@@ -294,6 +300,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({
                 "dependencies": { "tool": "1" },
                 "optionalDependencies": { "@t/foreign": "1" },
@@ -323,6 +330,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({}),
             workspaces: vec![
                 (
@@ -346,6 +354,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "bad": "1" } }),
             workspaces: vec![
                 (
@@ -369,6 +378,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "bad": "1" } }),
             workspaces: vec![
                 (
@@ -407,6 +417,7 @@ fn cases() -> Vec<Case> {
             ],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "@s/real": "1", "bad": "1", "tool": "1" } }),
             workspaces: vec![(
                 "packages/w",
@@ -440,6 +451,7 @@ fn cases() -> Vec<Case> {
             ],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "badpre": "1", "tool": "1" } }),
             workspaces: vec![],
             missing: None,
@@ -454,9 +466,10 @@ fn cases() -> Vec<Case> {
             command: "install",
             linked: true,
             over_a_tree: true,
-            links_before: &[("old", "../packages/gone"), ("tool", "../other")],
+            links_before: &[("tool", "../other")],
             change: "",
             later_exit_codes: &[3, 0],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "bad": "1", "tool": "1" } }),
             workspaces: vec![],
             missing: None,
@@ -464,7 +477,7 @@ fn cases() -> Vec<Case> {
                 ("node_modules/bad", "1.0.0"),
                 ("node_modules/tool", "1.0.0"),
             ],
-            npm_keeps: &["bad", "old", "tool"],
+            npm_keeps: &["bad", "tool"],
         },
         Case {
             label: "a preinstall that links to another project",
@@ -474,6 +487,7 @@ fn cases() -> Vec<Case> {
             links_before: &[],
             change: LINK_TO_THE_OTHER_PROJECT,
             later_exit_codes: &[],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
             workspaces: vec![],
             missing: None,
@@ -492,6 +506,7 @@ fn cases() -> Vec<Case> {
             links_before: OLD_LINKS,
             change: CHANGE_OLD_LINKS,
             later_exit_codes: &[],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
             workspaces: vec![
                 ("packages/a", workspace("a", json!({}))),
@@ -525,6 +540,7 @@ fn cases() -> Vec<Case> {
             links_before: OLD_LINKS,
             change: CHANGE_OLD_LINKS,
             later_exit_codes: &[],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "@s/real": "1", "changepost": "1", "tool": "1" } }),
             workspaces: vec![
                 ("packages/a", workspace("a", json!({}))),
@@ -551,20 +567,18 @@ fn cases() -> Vec<Case> {
             ],
         },
         Case {
-            label: "a linked install whose preinstall changes old links",
+            label: "a linked install whose preinstall changes the links it replaced",
             command: "install",
             linked: true,
             over_a_tree: true,
             links_before: &[
-                (".bin/gone", "../gone/cli.js"),
                 (".bin/real", "../gone/cli.js"),
                 (".bin/tool", "../gone/cli.js"),
-                ("old", "../packages/gone"),
                 ("tool", "../other"),
             ],
-            change: "rm -rf .bin/gone .bin/real .bin/tool tool
-mkdir .bin/gone && touch .bin/gone/mine && ln -s ../mine/cli.js .bin/tool",
+            change: "rm -rf .bin/real .bin/tool tool; ln -s ../mine/cli.js .bin/tool",
             later_exit_codes: &[],
+            npm_installs_from: None,
             root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
             workspaces: vec![],
             missing: None,
@@ -573,7 +587,48 @@ mkdir .bin/gone && touch .bin/gone/mine && ln -s ../mine/cli.js .bin/tool",
                 ("node_modules/changepre", "1.0.0"),
                 ("node_modules/tool", "1.0.0"),
             ],
-            npm_keeps: &[".bin/gone/mine", ".bin/tool", "@s/real", "changepre", "old"],
+            npm_keeps: &[".bin/tool", "@s/real", "changepre"],
+        },
+        Case {
+            label: "a linked install whose preinstall deletes old links",
+            command: "install",
+            linked: true,
+            over_a_tree: true,
+            links_before: &[
+                (".bin/gone", "../gone/cli.js"),
+                ("old", "../packages/gone"),
+                ("stays", "../packages/gone"),
+            ],
+            change: "rm .bin/gone old",
+            later_exit_codes: &[],
+            npm_installs_from: Some(0),
+            root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
+            workspaces: vec![],
+            missing: None,
+            packages: &[
+                ("node_modules/@s/real", "1.0.0"),
+                ("node_modules/changepre", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &["@s/real", "changepre", "stays"],
+        },
+        Case {
+            label: "installs after a postinstall that made files",
+            command: "install",
+            linked: false,
+            over_a_tree: true,
+            links_before: &[],
+            change: MAKE_FILES_ONCE,
+            later_exit_codes: &[3, 0],
+            npm_installs_from: Some(1),
+            root: json!({ "dependencies": { "changepost": "1", "tool": "1" } }),
+            workspaces: vec![],
+            missing: None,
+            packages: &[
+                ("node_modules/changepost", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &["made/file", "mine"],
         },
     ]
 }
@@ -631,7 +686,7 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
         for dir in [&sides.vanilla, &sides.hooked] {
             served.write_project(dir, case);
         }
-        let run = |command: &str, code: i32| {
+        let run = |command: &str, code: i32, by_npm: bool| {
             let plain = isolated_npm_cmd(&sides.vanilla, scratch.path(), &side("vanilla-cache"))
                 .arg(command)
                 .output()
@@ -651,8 +706,9 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
             let (npm_stderr, stderr) = (stderr_str(&plain), stderr_str(&fast));
             assert_eq!(plain.status.code(), Some(code), "{label}: {npm_stderr}");
             assert_eq!(fast.status.code(), Some(code), "{label}: {stderr}");
+            let status = if by_npm { BY_NPM } else { "status=done" };
             assert!(
-                stderr.contains("fast-path status=done"),
+                stderr.contains(&format!("fast-path {status}")),
                 "{label}: {stderr}"
             );
             if !(npm_counts_skipped && case.root.get("optionalDependencies").is_some()) {
@@ -664,7 +720,8 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
         for dir in [&sides.vanilla, &sides.hooked] {
             fs::write(dir.join("fails"), "").unwrap();
         }
-        run(case.command, 3);
+        let by_npm = |index| case.npm_installs_from.is_some_and(|from| index >= from);
+        run(case.command, 3, by_npm(0));
         let kept = snapshot_tree(&sides.vanilla.join("node_modules"));
         for entry in case.npm_keeps {
             assert!(
@@ -674,13 +731,13 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
             );
         }
 
-        for code in case.later_exit_codes {
+        for (earlier, code) in case.later_exit_codes.iter().enumerate() {
             if *code == 0 {
                 for dir in [&sides.vanilla, &sides.hooked] {
                     fs::remove_file(dir.join("fails")).unwrap();
                 }
             }
-            run("install", *code);
+            run("install", *code, by_npm(earlier + 1));
         }
     }
 }

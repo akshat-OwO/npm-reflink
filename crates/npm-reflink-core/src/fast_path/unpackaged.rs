@@ -118,7 +118,7 @@ fn utf8_target(link: &Path) -> io::Result<Option<String>> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UnpackagedTrees {
     trees: BTreeMap<String, Unpackaged>,
-    is_linked: bool,
+    pub(crate) scripts_need_npm: bool,
     pub(crate) kept: BTreeSet<String>,
     pub(crate) changed: BTreeSet<String>,
     pub(crate) removed: BTreeSet<String>,
@@ -152,7 +152,7 @@ impl UnpackagedTrees {
         }
         let mut found = Self {
             trees,
-            is_linked: plan.is_linked(),
+            scripts_need_npm: false,
             kept: BTreeSet::new(),
             changed: BTreeSet::new(),
             removed: BTreeSet::new(),
@@ -167,14 +167,20 @@ impl UnpackagedTrees {
 
     fn keep_what_a_linked_install_keeps(&mut self, plan: &Plan) -> Option<()> {
         let bins = plan_bin_links(plan).ok()?;
-        let planned: BTreeSet<&str> = bins.iter().map(|bin| bin.link_rel_path.as_str()).collect();
+        let planned: BTreeSet<&str> = bins
+            .iter()
+            .map(|bin| bin.link_rel_path.as_str())
+            .chain(plan.nodes.iter().map(|node| node.path.as_str()))
+            .collect();
         for (path, tree) in &mut self.trees {
+            let is_planned = |name: &str| planned.contains(format!("{path}/{name}").as_str());
+            let old_bins = tree.bins.len();
+            tree.bins
+                .retain(|name, _| is_planned(&format!(".bin/{name}")));
+            self.scripts_need_npm |=
+                tree.bins.len() < old_bins || !tree.links.keys().all(|name| is_planned(name));
             tree.scopes.clear();
-            let (kept, replaced) = std::mem::take(&mut tree.bins)
-                .into_iter()
-                .partition(|(name, _)| planned.contains(format!("{path}/.bin/{name}").as_str()));
-            tree.bins = kept;
-            tree.old.replaced_bins = replaced.into_keys().collect();
+            tree.old.replaced_links.clear();
         }
         Some(())
     }
@@ -207,6 +213,7 @@ impl UnpackagedTrees {
                     None => self.removed.insert(location),
                 };
             }
+            self.scripts_need_npm |= !tree.others.is_empty();
             tree.others.clear();
         }
     }
@@ -222,16 +229,11 @@ impl UnpackagedTrees {
             .is_some_and(|target| *target == bin.symlink_target)
     }
 
-    pub(crate) fn old_entries_of(&self, cwd: &Path, path: &str) -> OldEntries {
-        let Some(tree) = self.trees.get(path) else {
-            return OldEntries::default();
-        };
-        let mut old = tree.old.clone();
-        if self.is_linked {
-            let is_gone = |name: &str| fs::symlink_metadata(cwd.join(path).join(name)).is_err();
-            old.replaced_links.retain(|name, _| is_gone(name));
-        }
-        old
+    pub(crate) fn old_entries_of(&self, path: &str) -> OldEntries {
+        self.trees
+            .get(path)
+            .map(|tree| tree.old.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn npm_counts_as_changed(&self, plan: &Plan, for_a_new_tree: bool) -> bool {

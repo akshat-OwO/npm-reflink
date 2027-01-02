@@ -4,7 +4,11 @@ use super::RunCtx;
 use crate::{
     bin_links::PlannedBinLink,
     eligibility::InstallCommand,
-    fast_path::{noop::has_existing_tree_to_reconcile, unpackaged::UnpackagedTrees},
+    fast_path::{
+        INCOMPLETE_FOLDER_REASON, OLD_ENTRIES_REASON, materialize::collect_top_nm_roots,
+        noop::has_existing_tree_to_reconcile, scripts::ResolvedPlanScripts,
+        unpackaged::UnpackagedTrees,
+    },
 };
 
 impl RunCtx<'_> {
@@ -27,6 +31,25 @@ impl RunCtx<'_> {
         self.unpackaged
             .as_ref()
             .is_some_and(|trees| trees.holds_bin(bin))
+    }
+
+    pub(super) fn leaves_scripts_to_npm(
+        &self,
+        scripts: &ResolvedPlanScripts,
+    ) -> Option<&'static str> {
+        if !scripts.script_plan.is_empty()
+            && self
+                .unpackaged
+                .as_ref()
+                .is_some_and(|trees| trees.scripts_need_npm)
+        {
+            return Some(OLD_ENTRIES_REASON);
+        }
+        let lacks_entries = scripts.runs_scripts()
+            && self
+                .linked_folders(&collect_top_nm_roots(&self.plan))
+                .lack_planned_entries();
+        lacks_entries.then_some(INCOMPLETE_FOLDER_REASON)
     }
 
     pub(super) fn find_unpackaged(

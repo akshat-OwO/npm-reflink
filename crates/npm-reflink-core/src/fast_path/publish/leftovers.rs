@@ -183,10 +183,7 @@ impl TreeRollback<'_> {
         let old = &self.tree.old;
         let bin_dir = dir.join(".bin");
         if !is_real_dir(&bin_dir) {
-            if !self.is_linked_install
-                && !old.replaced_bins.is_empty()
-                && fs::symlink_metadata(&bin_dir).is_err()
-            {
+            if !old.replaced_bins.is_empty() && fs::symlink_metadata(&bin_dir).is_err() {
                 CreatedDirs::kept().ensure(&bin_dir, umask)?;
             }
             return Ok(Vec::new());
@@ -221,8 +218,7 @@ impl TreeRollback<'_> {
         let name = name.to_str();
         let target = name.and_then(|name| old.bins.get(name));
         !target.is_some_and(|target| leads_to(&path, target))
-            && (!self.is_linked_install
-                && name.is_some_and(|name| old.replaced_bins.contains(name))
+            && (name.is_some_and(|name| old.replaced_bins.contains(name))
                 || self.is_linked_later(&path))
     }
 
@@ -308,17 +304,12 @@ impl TreeRollback<'_> {
             };
             if fs::symlink_metadata(parent).is_err() {
                 created.ensure(parent, umask)?;
-                if !self.is_linked_install {
-                    deleted_scopes.insert(parent.to_path_buf());
-                }
+                deleted_scopes.insert(parent.to_path_buf());
             }
             if deleted_scopes.contains(parent) || !is_real_dir(parent) || leads_to(&link, target) {
                 continue;
             }
             if fs::symlink_metadata(&link).is_ok() {
-                if self.is_linked_install {
-                    continue;
-                }
                 fault::step("rollback-link-removed", || remove_tree_force(&link))
                     .map_err(failed("remove_link", &link))?;
             }

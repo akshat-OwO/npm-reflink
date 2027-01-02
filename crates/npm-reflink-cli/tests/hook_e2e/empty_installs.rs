@@ -6,7 +6,8 @@ struct Case {
     label: &'static str,
     args: &'static [&'static str],
     npmrc: &'static str,
-    leftover_link: Option<&'static str>,
+    old_links: &'static [&'static str],
+    made_file: Option<&'static str>,
     root: Value,
     locked: Value,
 }
@@ -45,7 +46,8 @@ fn cases() -> Vec<Case> {
             label: "install without dependencies",
             args: &["install"],
             npmrc: "",
-            leftover_link: None,
+            old_links: &[],
+            made_file: None,
             root: nothing(),
             locked: json!({}),
         },
@@ -53,7 +55,8 @@ fn cases() -> Vec<Case> {
             label: "ci without dependencies",
             args: &["ci"],
             npmrc: "",
-            leftover_link: None,
+            old_links: &[],
+            made_file: None,
             root: nothing(),
             locked: json!({}),
         },
@@ -61,7 +64,8 @@ fn cases() -> Vec<Case> {
             label: "ci that omits everything",
             args: &["ci", "--omit=dev"],
             npmrc: "",
-            leftover_link: None,
+            old_links: &[],
+            made_file: None,
             root: with_dev(),
             locked: json!({
                 "node_modules/dev-only": {
@@ -76,23 +80,26 @@ fn cases() -> Vec<Case> {
             label: "ci with its workspace missing",
             args: &["ci"],
             npmrc: "",
-            leftover_link: None,
+            old_links: &[],
+            made_file: None,
             root: with_workspaces(),
             locked: gone(),
         },
         Case {
-            label: "linked install without dependencies",
+            label: "linked install without dependencies over old links",
             args: &["install"],
             npmrc: "install-strategy=linked\n",
-            leftover_link: None,
+            old_links: &["old", ".bin/old"],
+            made_file: None,
             root: nothing(),
             locked: json!({}),
         },
         Case {
-            label: "install that only removes a link",
+            label: "install that only removes a link and a file",
             args: &["install"],
             npmrc: "",
-            leftover_link: Some("old"),
+            old_links: &["old"],
+            made_file: Some("made"),
             root: with_dependencies_script(),
             locked: json!({}),
         },
@@ -102,8 +109,13 @@ fn cases() -> Vec<Case> {
 fn write_project(dir: &Path, case: &Case) {
     fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
     fs::write(dir.join("node_modules/.cache/data"), "mine").unwrap();
-    if let Some(link) = case.leftover_link {
-        std::os::unix::fs::symlink("../elsewhere", dir.join("node_modules").join(link)).unwrap();
+    for link in case.old_links {
+        let link = dir.join("node_modules").join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", link).unwrap();
+    }
+    if let Some(file) = case.made_file {
+        fs::write(dir.join("node_modules").join(file), "mine").unwrap();
     }
     fs::write(
         dir.join(".npmrc"),
@@ -173,7 +185,7 @@ fn an_install_of_nothing_leaves_the_node_modules_npm_leaves() {
         assert_eq!(ran(&hooked), ran(&vanilla), "{label}");
         assert_eq!(
             ran(&vanilla).is_some(),
-            case.leftover_link.is_some(),
+            case.root.get("scripts").is_some(),
             "{label}"
         );
         assert_project_parity(&vanilla, &hooked, &[], label);
