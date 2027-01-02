@@ -50,7 +50,7 @@ function patchArboristBuildIdealTree(x) {
     let session = null;
     if (!this.idealTree) {
       try {
-        deps = deps || loadResolutionDeps(path, npmDir, arboristLib);
+        deps = deps || loadResolutionDeps(fs, path, npmDir, arboristLib);
         session = startResolutionPrefetch(
           {
             fs,

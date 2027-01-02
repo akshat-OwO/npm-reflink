@@ -46,7 +46,7 @@ function attachPrefetchTarballs(p) {
       return;
     }
     node.tarball = true;
-    queueTarball(
+    queueBeforeTree(
       mani.name,
       mani.dist && typeof mani.dist.tarball === 'string' ? mani.dist.tarball : null,
       pickSha512(mani.dist && mani.dist.integrity),
@@ -71,7 +71,14 @@ function attachPrefetchTarballs(p) {
   function registryResolved(job) {
     const registryEdges =
       typeof job.registryEdges === 'function' ? job.registryEdges() : job.registryEdges;
-    return registryExemption(job.name, job.resolved, registryEdges, opts, deps.pickRegistry);
+    return registryExemption(
+      job.name,
+      job.resolved,
+      registryEdges,
+      opts,
+      deps.pickRegistry,
+      deps.rewritesRegistryExemption(),
+    );
   }
 
   const queuedIntegrity = new Set();
@@ -94,6 +101,47 @@ function attachPrefetchTarballs(p) {
     tally.queued += 1;
     queue.push({ name, resolved, integrity, registryEdges });
     pump();
+  }
+
+  const held = new Set();
+
+  function fetchedUrl(resolved) {
+    return rewriteRegistryResolved(resolved, opts) || resolved;
+  }
+
+  function mayBeUrlOverride(name, resolved) {
+    const { names, urls } = p.urlOverrides;
+    if (!opts.allowRemote || opts.allowRemote === 'all' || names.size === 0) {
+      return false;
+    }
+    return names.has(name) || [...urls].some((url) => fetchedUrl(url) === fetchedUrl(resolved));
+  }
+
+  function queueBeforeTree(name, resolved, integrity, registryEdges) {
+    if (integrity && resolved && mayBeUrlOverride(name, resolved)) {
+      held.add(integrity);
+      return;
+    }
+    queueTarball(name, resolved, integrity, registryEdges);
+  }
+
+  function queueHeldTarballs(tree) {
+    if (held.size === 0 || !tree?.inventory) {
+      return;
+    }
+    const nodesByIntegrity = new Map();
+    for (const node of tree.inventory.values()) {
+      const integrity = pickSha512(node.integrity);
+      if (held.has(integrity)) {
+        const nodes = nodesByIntegrity.get(integrity) || [];
+        nodesByIntegrity.set(integrity, [...nodes, node]);
+      }
+    }
+    for (const [integrity, nodes] of nodesByIntegrity) {
+      if (nodes.every((node) => node.isRegistryDependency)) {
+        queueTarball(nodes[0].packageName, nodes[0].resolved, integrity, true);
+      }
+    }
   }
 
   async function queueLockedTarballs(lock) {
@@ -159,7 +207,7 @@ function attachPrefetchTarballs(p) {
       if (nodeModules && fs.existsSync(path.join(root, location, 'package.json'))) {
         continue;
       }
-      queueTarball(name, entry.resolved, integrity, !installs.nonRegistry.has(location));
+      queueBeforeTree(name, entry.resolved, integrity, !installs.nonRegistry.has(location));
     }
   }
 
@@ -201,16 +249,20 @@ function attachPrefetchTarballs(p) {
       } finally {
         looked();
       }
+      const allowRemoteAll = registryResolved(job);
+      const fetchUrl = deps.rewritesRegistryExemption()
+        ? rewriteRegistryResolved(job.resolved, opts) || job.resolved
+        : job.resolved;
       const how = await downloadIntoStore({
         spawn: ctx.spawn,
         bin: ctx.bin,
         pacote,
         worker,
-        spec: `${job.name}@${job.resolved}`,
+        spec: `${job.name}@${fetchUrl}`,
         opts: {
           ...baseOpts,
           resolved: job.resolved,
-          ...(registryResolved(job) ? { allowRemote: 'all' } : {}),
+          ...(allowRemoteAll ? { allowRemote: 'all' } : {}),
           signal: abort.signal,
         },
         integrity: job.integrity,
@@ -254,6 +306,7 @@ function attachPrefetchTarballs(p) {
     considerTarball,
     queueLockedTarballs,
     queueTarball,
+    queueHeldTarballs,
     running,
     queue,
     startTarball,
