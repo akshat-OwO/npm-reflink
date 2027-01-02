@@ -217,11 +217,7 @@ fn walk_order(nodes: &[LoadedNode<'_>], mut at: usize) -> Vec<usize> {
     order
 }
 
-pub(super) fn loaded_resolve(
-    index: &BTreeMap<&str, usize>,
-    from: &str,
-    name: &str,
-) -> Option<usize> {
+fn loaded_resolve(index: &BTreeMap<&str, usize>, from: &str, name: &str) -> Option<usize> {
     let mut cur = from;
     loop {
         let candidate = if cur.is_empty() {

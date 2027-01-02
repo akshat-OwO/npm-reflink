@@ -351,10 +351,13 @@ impl NpmRuntime {
             if !override_set_js.contains("haveConflictingRules") {
                 return OverrideConflictMode::Structural;
             }
-            if edge_guards_target_overrides(&edge_js) {
-                return OverrideConflictMode::Semantic;
+            if !edge_guards_target_overrides(&edge_js) {
+                return OverrideConflictMode::UnsupportedRuntime;
             }
-            return OverrideConflictMode::UnsupportedRuntime;
+            if !override_set_js.contains("findCommonAncestor") {
+                return OverrideConflictMode::SemanticWithoutMerge;
+            }
+            return OverrideConflictMode::Semantic;
         }
         match self.npm_semver() {
             Some((major, _, _)) if major <= 10 => OverrideConflictMode::Unchecked,

@@ -26,7 +26,7 @@ use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
 use edges::{check_context_chains, check_overridden_edges};
 use folders::{folders_npm_loads, is_in_folder, is_outside_the_project};
 use npm10::{
-    is_idempotent_under_npm10, loaded_resolve, npm10_context_is_certain, npm10_load_contexts,
+    is_idempotent_under_npm10, npm10_context_is_certain, npm10_load_contexts,
     npm10_toggle_ends_applied,
 };
 use npm11::npm11_load_contexts;
@@ -39,8 +39,15 @@ pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 pub(crate) enum OverrideConflictMode {
     Unchecked,
     Semantic,
+    SemanticWithoutMerge,
     Structural,
     UnsupportedRuntime,
+}
+
+impl OverrideConflictMode {
+    fn compares_rules(self) -> bool {
+        matches!(self, Self::Semantic | Self::SemanticWithoutMerge)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +134,7 @@ pub(crate) fn verify_root_overrides<'a>(
                 .to_owned(),
         ));
     }
-    let semantic_conflicts = runtime.conflict_mode == OverrideConflictMode::Semantic;
+    let semantic_conflicts = runtime.conflict_mode.compares_rules();
     let inject_empty_workspace_context =
         runtime.workspace_mode == WorkspaceOverrideMode::Conservative;
 
@@ -170,17 +177,13 @@ pub(crate) fn verify_root_overrides<'a>(
             runtime,
         ) {
             for (loc, ctx) in loaded.contexts {
-                if let Some(id) = ctx
-                    && let Some(set) = contexts.get_mut(loc)
-                {
-                    set.insert(Some(id));
+                if let Some(known) = contexts.get_mut(loc) {
+                    known.insert(Some(ctx));
                 }
             }
-            for (key, (_raw_spec, ctx)) in loaded.edges {
-                if let Some(id) = ctx
-                    && let Some((_, set)) = edges.get_mut(&key)
-                {
-                    set.insert(Some(id));
+            for (edge, ctx) in loaded.edges {
+                if let Some((_, known)) = edges.get_mut(&edge) {
+                    known.insert(Some(ctx));
                 }
             }
         }
