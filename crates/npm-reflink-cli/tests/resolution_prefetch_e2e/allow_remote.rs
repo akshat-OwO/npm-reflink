@@ -456,3 +456,94 @@ fn mirror_cold_install_prefetches_registry_npmjs_lockfile_tarballs() {
         assert_project_parity(&vanilla, &hooked, &[], label);
     }
 }
+
+#[test]
+fn a_url_override_is_refused_before_any_request_as_with_npm() {
+    if !assert_npm_available()
+        || !active_npm_defines_allow_remote()
+        || !active_npm_rewrites_for_allow_remote()
+    {
+        return;
+    }
+    let fx = Fixture::new();
+    let shared = tarball_path("shared", "1.1.0");
+    let behind_mirror = format!("https://registry.npmjs.org{shared}");
+    let on_registry = format!("{}{shared}", fx.registry.url(""));
+    let allow =
+        |command: &'static str, remote: &'static str| [command, remote, "--no-audit", "--no-fund"];
+    for (label, overrides, refused) in [
+        ("flat", json!({ "shared@1": behind_mirror }), true),
+        ("direct-url", json!({ "shared@1": on_registry }), true),
+        (
+            "nested",
+            json!({ "app-a": { "shared": behind_mirror } }),
+            true,
+        ),
+        (
+            "with-rules",
+            json!({ "app-a": { "shared": { ".": behind_mirror } } }),
+            true,
+        ),
+        (
+            "unused",
+            json!({ "absent": { "shared": behind_mirror } }),
+            false,
+        ),
+    ] {
+        let locked = fx.project_with(&format!("{label}-locked"), "overrides", &overrides);
+        fx.vanilla(&locked, &allow("install", "--allow-remote=all"));
+        let hooked = fx.project_with(&format!("{label}-hooked"), "overrides", &overrides);
+        fs::copy(
+            locked.join("package-lock.json"),
+            hooked.join("package-lock.json"),
+        )
+        .unwrap();
+        for command in ["ci", "install"] {
+            let args = allow(command, "--allow-remote=none");
+            if command == "install" {
+                for project in [&locked, &hooked] {
+                    fs::remove_file(project.join("package-lock.json")).unwrap();
+                }
+            }
+            let _ = fs::remove_dir_all(locked.join("node_modules"));
+            let _ = fs::remove_dir_all(hooked.join("node_modules"));
+            fx.take_requests();
+            let cache = fx.cache(&format!("{label}-{command}-vanilla"));
+            let vanilla = isolated_npm_cmd(&locked, fx.scratch.path(), &cache)
+                .args(args)
+                .output()
+                .unwrap();
+            let vanilla_asked = fx.take_requests().contains(&shared);
+            assert_eq!(!vanilla.status.success(), refused, "{label} {command}");
+            assert_eq!(!vanilla_asked, refused, "{label} {command}");
+
+            let out = fx
+                .hooked_cmd(
+                    &hooked,
+                    &fx.cache(&format!("{label}-{command}-hooked")),
+                    &args,
+                )
+                .env(
+                    "NPM_REFLINK_DIR",
+                    fx.scratch.path().join(format!("{label}-{command}-store")),
+                )
+                .env("NPM_REFLINK_FAST_PATH", "0")
+                .env("NPM_REFLINK_RESOLVE_PREFETCH_DRAIN", "1")
+                .output()
+                .unwrap();
+            let err = stderr_str(&out);
+            let asked = fx.take_requests().contains(&shared);
+            assert_eq!(
+                out.status.code(),
+                vanilla.status.code(),
+                "{label} {command}: {err}"
+            );
+            assert_eq!(asked, vanilla_asked, "{label} {command}: {err}");
+            assert_eq!(
+                err.contains("EALLOWREMOTE"),
+                refused,
+                "{label} {command}: {err}"
+            );
+        }
+    }
+}

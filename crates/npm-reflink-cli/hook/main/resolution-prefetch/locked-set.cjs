@@ -108,6 +108,58 @@ function rootOverrides(npa, pkg) {
   return out;
 }
 
+function urlOverrides(npa, pkg) {
+  const names = new Set();
+  const urls = new Set();
+  const addSpec = (name, spec) => {
+    try {
+      const parsed = npa.resolve(name, spec);
+      if (parsed.type === 'remote') {
+        names.add(name);
+        urls.add(parsed.fetchSpec);
+      }
+    } catch {
+      names.add(name);
+    }
+  };
+  const addReference = (name, ref) => {
+    const specs = DEP_FIELDS.map((field) => pkg[field]?.[ref]).filter(
+      (spec) => typeof spec === 'string',
+    );
+    if (specs.length === 0) {
+      names.add(name);
+    }
+    for (const spec of specs) {
+      addSpec(name, spec);
+    }
+  };
+  const visit = (rules, parent) => {
+    for (const [key, value] of Object.entries(rules)) {
+      let name = parent;
+      if (key !== '.') {
+        try {
+          name = npa(key).name;
+        } catch {
+          continue;
+        }
+      }
+      if (value && typeof value === 'object') {
+        visit(value, name);
+      } else if (typeof value === 'string' && name) {
+        if (value.startsWith('$')) {
+          addReference(name, value.slice(1));
+        } else {
+          addSpec(name, value);
+        }
+      }
+    }
+  };
+  if (pkg && typeof pkg.overrides === 'object' && pkg.overrides) {
+    visit(pkg.overrides, null);
+  }
+  return { names, urls };
+}
+
 async function readLockedPackages(fs, path, root) {
   for (const file of [
     'npm-shrinkwrap.json',
