@@ -6,6 +6,24 @@ enum LoadingSpec {
 }
 
 impl OverrideTree {
+    pub(in crate::overrides) fn has_nested_rules(&self) -> bool {
+        self.sets[ROOT].children.len() + 1 != self.sets.len()
+    }
+
+    pub(in crate::overrides) fn only_top_rule_while_loading(
+        &self,
+        name: &str,
+        raw_spec: &str,
+    ) -> Option<SetId> {
+        let mut rules = self.sets[ROOT]
+            .children_by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&rule| self.matches_while_loading(rule, raw_spec));
+        rules.next().filter(|_| rules.next().is_none())
+    }
+
     pub(in crate::overrides) fn rule_while_loading(
         &self,
         ctx: Context,
@@ -19,18 +37,18 @@ impl OverrideTree {
             raw_spec => raw_spec,
         };
         rules
-            .find(|&rule| {
-                let Some(key_range) = &self.sets[rule].key_range else {
-                    return true;
-                };
-                match loading_spec(spec) {
-                    LoadingSpec::Range(range) => {
-                        range.is_some_and(|range| range.intersects(key_range))
-                    }
-                    LoadingSpec::AnyVersion => true,
-                }
-            })
+            .find(|&rule| self.matches_while_loading(rule, spec))
             .or(ctx)
+    }
+
+    fn matches_while_loading(&self, rule: SetId, spec: &str) -> bool {
+        let Some(key_range) = &self.sets[rule].key_range else {
+            return true;
+        };
+        match loading_spec(spec) {
+            LoadingSpec::Range(range) => range.is_some_and(|range| range.intersects(key_range)),
+            LoadingSpec::AnyVersion => true,
+        }
     }
 }
 

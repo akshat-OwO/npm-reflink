@@ -118,10 +118,10 @@ impl Plan {
             &graph,
             &packages,
             skipped,
-            &self.recomputed.bundle_order,
-            package_order,
+            (&self.recomputed.bundle_order, package_order),
             &mut flags,
             walk,
+            self.recomputed.npm_major,
         );
         packages
             .keys()

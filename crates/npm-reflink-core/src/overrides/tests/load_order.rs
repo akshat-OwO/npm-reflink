@@ -1,5 +1,5 @@
 use super::*;
-use crate::overrides::npm11::npm11_load_contexts;
+use crate::overrides::npm11::{loading_adds_no_contexts, npm11_load_contexts};
 
 fn load(
     runtime: OverrideRuntime,
@@ -239,4 +239,39 @@ fn a_folder_outside_the_project_adopts_a_package_listed_before_it() {
         r#"{ "f": "1.0.0" }"#,
         &[("../out", ""), ("../out/f", "f"), ("out", "")],
     );
+}
+
+#[test]
+fn only_rules_that_apply_the_same_everywhere_need_no_loading() {
+    let needs_loading = |conflict_mode, overrides: &str| {
+        let lock = r#"{ "lockfileVersion": 3, "packages": {
+            "": { "dependencies": { "a": "1.0.0", "b": "^2.0.0" } },
+            "node_modules/a": { "version": "1.0.0", "dependencies": { "b": "^2.0.0" } },
+            "node_modules/b": { "version": "2.0.0" }
+        } }"#;
+        let lock = Lockfile::parse(lock).unwrap();
+        let packages = lock.packages.as_ref().unwrap();
+        let manifest = format!(r#"{{ "overrides": {overrides} }}"#);
+        let manifest: Manifest<'_> = serde_json::from_str(&manifest).unwrap();
+        let tree = OverrideTree::build(manifest.overrides.as_ref().unwrap(), &manifest)
+            .unwrap()
+            .unwrap();
+        let workspaces = BTreeSet::new();
+        let index = DependencyIndex::new(&tree, packages, &workspaces, false);
+        let found = propagate_contexts(&tree, &index, &workspaces, true, true, false).unwrap();
+        !loading_adds_no_contexts(&tree, &found.edges_with_rules, runtime(conflict_mode))
+    };
+    for (overrides, expected) in [
+        (r#"{ "b": "2.0.0" }"#, false),
+        (r#"{ "a": "1.0.0", "b@2": "2.0.0" }"#, false),
+        (r#"{ "b@1": "1.0.0", "b@2": "2.0.0" }"#, false),
+        (r#"{ "b@1": "1.0.0" }"#, true),
+        (r#"{ "b@2": "2.0.0", "b@^2.0.0": "2.0.0" }"#, true),
+        (r#"{ "a": { "b": "2.0.0" } }"#, true),
+    ] {
+        let mode = OverrideConflictMode::Semantic;
+        assert_eq!(needs_loading(mode, overrides), expected, "{overrides}");
+    }
+    let mode = OverrideConflictMode::Structural;
+    assert!(needs_loading(mode, r#"{ "b": "2.0.0" }"#));
 }

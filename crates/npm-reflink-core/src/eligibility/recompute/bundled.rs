@@ -72,8 +72,9 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
         let Some((nodes, skipped_bundlers, resolved_by_npm)) = self.bundles else {
             return;
         };
-        let (mut bundles, hidden_edges) = skipped_bundles_of(skipped_bundlers, packages);
-        let mut installed = bundles_of(nodes, packages);
+        let npm_major = fields.npm_major;
+        let (mut bundles, hidden_edges) = skipped_bundles_of(skipped_bundlers, packages, npm_major);
+        let mut installed = bundles_of(nodes, packages, npm_major);
         if bundles.is_empty() && installed.is_empty() {
             return;
         }
@@ -205,15 +206,20 @@ impl<'g, 'a> LoadedBundles<'g, 'a> {
             bundles.append(&mut installed);
             load(&bundles)
         };
+        let shrinkwrapped: Vec<String> = bundles
+            .keys()
+            .filter(|bundler| loads_shrinkwrap(packages, bundler, npm_major))
+            .map(|bundler| (*bundler).to_owned())
+            .collect();
         let loaded: BTreeSet<usize> = bundles
             .into_values()
             .flatten()
             .filter_map(|loc| graph.index_of(loc))
             .collect();
         let is_shrinkwrapped = |loc: &str| {
-            skipped_bundlers.keys().any(|bundler| {
-                has_shrinkwrap(packages, bundler) && loc != bundler && is_at_or_below(loc, bundler)
-            })
+            shrinkwrapped
+                .iter()
+                .any(|bundler| loc != bundler && is_at_or_below(loc, bundler))
         };
         let mut bundled_dev_optional = false;
         for (at, ((loc, entry), flags)) in packages.iter().zip(flags).enumerate() {
@@ -265,12 +271,12 @@ pub(super) fn walk_skipped_bundlers<'g, 'a: 'g>(
     graph: &FlagGraph<'g, 'a>,
     packages: &Packages<'_>,
     skipped_bundlers: &BTreeMap<String, SkippedBundler>,
-    bundle_order: &[String],
-    package_order: &[Cow<'_, str>],
+    (bundle_order, package_order): (&[String], &[Cow<'_, str>]),
     flags: &mut [DepFlags],
     walk: FlagWalk,
+    npm_major: Option<u32>,
 ) {
-    let (bundles, hidden_edges) = skipped_bundles_of(skipped_bundlers, packages);
+    let (bundles, hidden_edges) = skipped_bundles_of(skipped_bundlers, packages, npm_major);
     let diff_ranks: BTreeMap<&str, usize> = bundle_order
         .iter()
         .enumerate()
@@ -364,10 +370,10 @@ fn compare_bundle_order(
         })
 }
 
-fn has_shrinkwrap(packages: &Packages<'_>, bundler: &str) -> bool {
+fn loads_shrinkwrap(packages: &Packages<'_>, bundler: &str, npm_major: Option<u32>) -> bool {
     packages
         .get(bundler)
-        .is_some_and(|entry| entry.has_shrinkwrap)
+        .is_some_and(|entry| entry.loads_shrinkwrap(npm_major))
 }
 
 type SkippedBundleMap<'n> = (
@@ -378,6 +384,7 @@ type SkippedBundleMap<'n> = (
 fn skipped_bundles_of<'n>(
     skipped_bundlers: &'n BTreeMap<String, SkippedBundler>,
     packages: &'n Packages<'_>,
+    npm_major: Option<u32>,
 ) -> SkippedBundleMap<'n> {
     let mut bundles = BTreeMap::new();
     let mut hidden_edges = BTreeMap::new();
@@ -386,7 +393,7 @@ fn skipped_bundles_of<'n>(
         if !hidden.is_empty() {
             hidden_edges.insert(bundler.as_str(), hidden);
         }
-        let has_shrinkwrap = has_shrinkwrap(packages, bundler);
+        let has_shrinkwrap = loads_shrinkwrap(packages, bundler, npm_major);
         let listed = packages_inside(packages, bundler)
             .filter(|(loc, entry)| {
                 bundle.unpacks
@@ -435,16 +442,22 @@ fn unlisted_copies(packages: &Packages<'_>, bundler: &str, bundle: &SkippedBundl
 
 fn bundles_of<'n>(
     nodes: &'n [PlannedNode],
-    packages: &Packages<'_>,
+    packages: &'n Packages<'_>,
+    npm_major: Option<u32>,
 ) -> BTreeMap<&'n str, Vec<&'n str>> {
     let mut bundles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for node in nodes {
         if let PlannedNodeKind::Bundled { bundler } = &node.kind {
             bundles.entry(bundler).or_default().push(&node.path);
-        } else if packages
-            .get(node.path.as_str())
-            .is_some_and(|entry| !entry.link && entry.has_bundle_dependencies())
-        {
+            continue;
+        }
+        let Some(entry) = packages.get(node.path.as_str()).filter(|entry| !entry.link) else {
+            continue;
+        };
+        if entry.loads_shrinkwrap(npm_major) {
+            let below = packages_inside(packages, &node.path).map(|(loc, _)| loc);
+            bundles.entry(&node.path).or_default().extend(below);
+        } else if entry.has_bundle_dependencies() {
             bundles.entry(&node.path).or_default();
         }
     }

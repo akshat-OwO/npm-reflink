@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod contexts;
+mod dependencies;
 mod edges;
 mod folders;
 mod npm10;
@@ -22,14 +23,15 @@ mod override_tree;
 mod rematch;
 mod spec;
 
-use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
+use contexts::{EdgeContexts, MultiMemberGroups, PropagatedContexts, propagate_contexts};
+use dependencies::{Dependency, DependencyIndex, has_deps};
 use edges::{check_context_chains, check_overridden_edges};
 use folders::{folders_npm_loads, is_in_folder, is_outside_the_project};
 use npm10::{
     is_idempotent_under_npm10, npm10_context_is_certain, npm10_load_contexts,
     npm10_toggle_ends_applied,
 };
-use npm11::npm11_load_contexts;
+use npm11::{loading_adds_no_contexts, npm11_load_contexts};
 use override_tree::{Context, OverrideTree, ROOT, SetId};
 use rematch::{add_contexts_matched_by_other_values, rule_of_new_edge, rule_of_reloaded_edge};
 use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, parse_source_value, resolve_reference};
@@ -159,34 +161,39 @@ pub(crate) fn verify_root_overrides<'a>(
 
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
     check_root_edges(&tree, root_lock, legacy_peer_deps)?;
-    let (contexts, mut edges, multi_member_groups) = propagate_contexts(
+    let index = DependencyIndex::new(&tree, packages, workspace_paths, legacy_peer_deps);
+    let PropagatedContexts {
+        mut contexts,
+        edges_with_rules: mut edges,
+        multi_member_groups,
+    } = propagate_contexts(
         &tree,
-        packages,
+        &index,
         workspace_paths,
-        legacy_peer_deps,
         semantic_conflicts,
         runtime.matches_raw_spec,
         inject_empty_workspace_context,
     )?;
-    let mut contexts = contexts;
     let mut unverified = BTreeSet::new();
     if runtime.matches_raw_spec {
-        let loaded = npm11_load_contexts(
-            &tree,
-            packages,
-            package_order,
-            workspace_paths,
-            legacy_peer_deps,
-            runtime,
-        )?;
-        for (loc, ctx) in loaded.contexts {
-            if let Some(known) = contexts.get_mut(loc) {
-                known.insert(Some(ctx));
+        if !loading_adds_no_contexts(&tree, &edges, runtime) {
+            let loaded = npm11_load_contexts(
+                &tree,
+                packages,
+                package_order,
+                workspace_paths,
+                legacy_peer_deps,
+                runtime,
+            )?;
+            for (loc, ctx) in loaded.contexts {
+                if let Some(known) = contexts.get_mut(loc) {
+                    known.insert(Some(ctx));
+                }
             }
-        }
-        for (edge, ctx) in loaded.edges {
-            if let Some((_, known)) = edges.get_mut(&edge) {
-                known.insert(Some(ctx));
+            for (edge, ctx) in loaded.edges_with_rules {
+                if let Some((_, known)) = edges.get_mut(&edge) {
+                    known.insert(Some(ctx));
+                }
             }
         }
     } else {

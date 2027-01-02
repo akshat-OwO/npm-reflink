@@ -1,12 +1,13 @@
-use super::*;
+use super::{evaluate::Shrinkwraps, *};
 use crate::extraneous::SavedHeader;
 
 pub(super) fn first_extraneous<'a>(
     packages: &'a BTreeMap<Cow<'a, str>, LockfilePackage<'a>>,
+    shrinkwraps: &Shrinkwraps<'_>,
 ) -> Option<&'a str> {
     packages
         .iter()
-        .find(|(loc, entry)| !loc.is_empty() && entry.extraneous)
+        .find(|(loc, entry)| !loc.is_empty() && entry.extraneous && !shrinkwraps.has_below(loc))
         .map(|(loc, _)| loc.as_ref())
 }
 

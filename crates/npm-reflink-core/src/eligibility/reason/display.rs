@@ -126,7 +126,7 @@ impl fmt::Display for IneligibleReason {
                 }
             }
             Self::NestedShrinkwrap { path } => {
-                write!(f, "nested shrinkwrap at `{path}` is not eligible in v1")
+                write!(f, "npm has to read the nested shrinkwrap at `{path}`")
             }
             Self::ExtraneousPackage { path, detail } => {
                 write!(f, "extraneous lockfile entry at `{path}`: {detail}")

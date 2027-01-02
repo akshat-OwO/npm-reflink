@@ -7,7 +7,22 @@ use loader::Loader;
 
 pub(super) struct Npm11Loaded<'a> {
     pub(super) contexts: Vec<(&'a str, SetId)>,
-    pub(super) edges: Vec<((&'a str, &'a str), SetId)>,
+    pub(super) edges_with_rules: Vec<((&'a str, &'a str), SetId)>,
+}
+
+pub(super) fn loading_adds_no_contexts(
+    tree: &OverrideTree,
+    edges_with_rules: &EdgeContexts<'_>,
+    runtime: OverrideRuntime,
+) -> bool {
+    runtime.conflict_mode != OverrideConflictMode::Structural
+        && !tree.has_nested_rules()
+        && edges_with_rules
+            .iter()
+            .all(|(&(_, name), (raw_spec, known))| {
+                tree.only_top_rule_while_loading(name, raw_spec)
+                    .is_some_and(|rule| known.contains(&Some(rule)))
+            })
 }
 
 pub(super) fn npm11_load_contexts<'a>(
@@ -69,14 +84,17 @@ pub(super) fn npm11_load_contexts<'a>(
         .filter(|node| !node.is_dropped)
         .filter_map(|node| Some((node.loc, node.ctx?)))
         .collect();
-    let edges = loader
+    let edges_with_rules = loader
         .nodes
         .iter()
         .flat_map(|node| node.edges.iter().map(move |edge| (node.loc, edge)))
-        .filter(|(_, edge)| edge.is_attached)
+        .filter(|(_, edge)| edge.is_attached && edge.has_rule)
         .filter_map(|(loc, edge)| Some(((loc, edge.name), edge.ctx?)))
         .collect();
-    Ok(Npm11Loaded { contexts, edges })
+    Ok(Npm11Loaded {
+        contexts,
+        edges_with_rules,
+    })
 }
 
 fn workspace_names<'a>(
@@ -103,7 +121,7 @@ fn edges_in_loading_order<'a>(
     is_top: bool,
     legacy_peer_deps: bool,
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
-    let peers = || named_specs(&entry.peer_dependencies).filter(move |_| !legacy_peer_deps);
+    let peers = || as_written(&entry.peer_dependencies).filter(move |_| !legacy_peer_deps);
     let is_optional_peer = |name: &str| {
         let meta = entry.peer_dependencies_meta.get(name);
         meta.is_some_and(|meta| meta.optional)
@@ -112,15 +130,15 @@ fn edges_in_loading_order<'a>(
         .filter(move |(name, _)| !is_optional_peer(name))
         .chain(peers().filter(move |(name, _)| is_optional_peer(name)))
         .chain(
-            named_specs(&entry.dependencies)
+            as_written(&entry.dependencies)
                 .filter(|(name, _)| !entry.optional_dependencies.contains_key(*name)),
         )
-        .chain(named_specs(&entry.optional_dependencies))
-        .chain(named_specs(&entry.dev_dependencies).filter(move |_| is_top))
+        .chain(as_written(&entry.optional_dependencies))
+        .chain(as_written(&entry.dev_dependencies).filter(move |_| is_top))
 }
 
-fn named_specs<'a>(specs: &'a DependencyMap<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
+fn as_written<'a>(specs: &'a DependencyMap<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
     specs
-        .names_as_written()
-        .filter_map(|name| Some((name, specs.get(name)?.as_ref())))
+        .iter_as_written()
+        .map(|(name, spec)| (name.as_ref(), spec.as_ref()))
 }

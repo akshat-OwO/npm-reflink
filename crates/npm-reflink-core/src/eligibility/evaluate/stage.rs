@@ -1,5 +1,47 @@
 use super::*;
 
+pub(in crate::eligibility) struct PlanContext<'a> {
+    pub(in crate::eligibility) cmd: InstallCommand,
+    pub(in crate::eligibility) effective: &'a EffectiveConfig,
+    pub(in crate::eligibility) config: &'a NpmConfig,
+    pub(in crate::eligibility) host_checks: HostChecks<'a>,
+    pub(in crate::eligibility) packages: &'a Packages<'a>,
+    pub(in crate::eligibility) workspace_paths: &'a BTreeSet<String>,
+    pub(in crate::eligibility) graph: &'a LockfileGraph<'a>,
+    pub(in crate::eligibility) optional_sets: &'a OptionalSets<'a>,
+    pub(in crate::eligibility) bundles: BundleIndex<'a>,
+    pub(in crate::eligibility) inert: &'a BTreeSet<&'a str>,
+    pub(in crate::eligibility) missing_from_bundles: &'a BTreeSet<String>,
+    pub(in crate::eligibility) shadowed: &'a BTreeSet<String>,
+    pub(in crate::eligibility) unread_bundlers: &'a BTreeSet<String>,
+    pub(in crate::eligibility) omission: &'a Omission<'a>,
+    pub(in crate::eligibility) manifests: &'a ProjectManifests<'a>,
+    pub(in crate::eligibility) cwd: Option<&'a Path>,
+    pub(in crate::eligibility) lockfile_raw: Option<&'a str>,
+    pub(in crate::eligibility) resolved_by_npm: bool,
+    pub(in crate::eligibility) shrinkwraps: &'a Shrinkwraps<'a>,
+}
+
+pub(in crate::eligibility) struct PlanBuilder<'a, 's, S> {
+    pub(in crate::eligibility) nodes: Vec<PlannedNode>,
+    pub(in crate::eligibility) prefetch: BTreeMap<String, PrefetchSpec>,
+    pub(in crate::eligibility) registry_manifests: BTreeMap<String, RegistryManifest>,
+    pub(in crate::eligibility) integrity_fetches: BTreeMap<String, IntegrityFetch>,
+    pub(in crate::eligibility) without_sha512: BTreeMap<String, IneligibleReason>,
+    pub(in crate::eligibility) mixed_integrity: BTreeMap<String, String>,
+    pub(in crate::eligibility) updates_hoisted_tree: std::cell::OnceCell<bool>,
+    pub(in crate::eligibility) edge_names: BTreeMap<String, EdgeName>,
+    pub(in crate::eligibility) script_manifests: BTreeMap<String, ScriptManifest>,
+    pub(in crate::eligibility) omitted: BTreeSet<String>,
+    pub(in crate::eligibility) link_target_bins: BTreeSet<String>,
+    pub(in crate::eligibility) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
+    pub(in crate::eligibility) registry_urls: RegistryUrls<'a>,
+    pub(in crate::eligibility) sink: &'s mut S,
+    pub(in crate::eligibility) lookup: &'s mut dyn IntegrityLookup,
+    pub(in crate::eligibility) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
+    pub(in crate::eligibility) skips_omitted_checks: std::cell::OnceCell<bool>,
+}
+
 pub(super) struct BuiltPlanStage {
     pub(super) nodes: Vec<PlannedNode>,
     pub(super) prefetch: BTreeMap<String, PrefetchSpec>,
@@ -72,6 +114,7 @@ pub(super) fn build_plan_stage<'a>(
         cwd,
         lockfile_raw,
         resolved_by_npm,
+        shrinkwraps: skip_inputs.shrinkwraps,
     };
     let mut builder = PlanBuilder {
         nodes: Vec::with_capacity(packages.len()),

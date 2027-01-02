@@ -1,4 +1,4 @@
-use super::*;
+use super::{evaluate::Shrinkwraps, *};
 
 pub(super) struct EngineWarningScan<'s, 'a, 'm> {
     pub(super) order: &'s [Cow<'a, str>],
@@ -6,6 +6,7 @@ pub(super) struct EngineWarningScan<'s, 'a, 'm> {
     pub(super) workspace_paths: &'s BTreeSet<String>,
     pub(super) manifests: &'s ProjectManifests<'m>,
     pub(super) omission: &'s Omission<'a>,
+    pub(super) shrinkwraps: &'s Shrinkwraps<'a>,
     pub(super) root_has_dev_engines: bool,
     pub(super) lockfile_raw: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,
@@ -85,7 +86,8 @@ pub(super) fn collect_engine_warnings(
         let Some(entry) = scan.packages.get(loc) else {
             continue;
         };
-        if loc.is_empty() || entry.link || entry.optional {
+        if loc.is_empty() || entry.link || entry.optional || scan.shrinkwraps.skips_host_checks(loc)
+        {
             continue;
         }
         let disk_manifest;
