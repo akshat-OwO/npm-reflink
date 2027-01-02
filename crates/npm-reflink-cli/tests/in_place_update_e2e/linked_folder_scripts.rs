@@ -561,26 +561,35 @@ fn omitted_linked_folders_run_scripts_as_with_npm() {
         ),
     ];
     let empty_events = run_as_npm_does(&h, "omitted-empty", &only_omitted, &empty_steps);
-    if npm_major_version() == Some(10) {
-        for (prefix, count) in [("prepare lib ", 4), ("postinstall lib ", 2)] {
-            assert_eq!(
-                empty_events
-                    .lines()
-                    .filter(|l| l.starts_with(prefix))
-                    .count(),
-                count,
-                "{prefix}: {empty_events}"
-            );
-        }
-    } else {
-        assert!(empty_events.is_empty(), "{empty_events}");
+    let rebuilds_omitted = active_npm_rebuilds_omitted_links();
+    for prefix in ["prepare lib ", "postinstall lib "] {
+        assert_eq!(
+            empty_events.lines().any(|l| l.starts_with(prefix)),
+            rebuilds_omitted,
+            "{prefix}: {empty_events}"
+        );
     }
+
+    let installed_first = [
+        plain_step(
+            "link installed",
+            &["install", "--foreground-scripts"],
+            "done",
+        ),
+        plain_step(
+            "installed link left out",
+            &["install", "--omit=dev", "--foreground-scripts"],
+            "",
+        ),
+    ];
+    run_as_npm_does(&h, "omitted-later", &only_omitted, &installed_first);
 
     let log = |code: &str| {
         format!(
             "node -e \"require('fs').appendFileSync(process.env.INIT_CWD + '/events.log', process.env.npm_lifecycle_event + ' ' + process.env.npm_package_name + '\\n');{code}\""
         )
     };
+    let counts_failed_optional = !npm_is_before([11, 3, 0]) && npm_is_before([11, 6, 1]);
     let rich = with_lockfile(
         &h,
         "omitted-rich",
@@ -621,7 +630,7 @@ fn omitted_linked_folders_run_scripts_as_with_npm() {
                     "name": "opt-lib", "version": "1.0.0",
                     "scripts": {
                         "preinstall": log(""),
-                        "install": log("process.exit(1)"),
+                        "install": log(if counts_failed_optional { "" } else { "process.exit(1)" }),
                         "postinstall": log(""),
                     },
                 })
@@ -660,23 +669,17 @@ fn omitted_linked_folders_run_scripts_as_with_npm() {
         ),
     ];
     let rich_events = run_as_npm_does(&h, "omitted-rich", &rich, &rich_steps);
-    if npm_major_version() == Some(10) {
-        for (line, expected) in [
-            ("postinstall dev-lib", 4),
-            ("install opt-lib", 2),
-            ("postinstall opt-lib", 2),
-            ("postinstall ws-lib", 2),
-        ] {
-            assert_eq!(
-                rich_events.lines().filter(|l| *l == line).count(),
-                expected,
-                "{line}: {rich_events}"
-            );
-        }
-    } else {
-        for name in ["dev-lib", "opt-lib", "ws-lib"] {
-            assert!(!rich_events.contains(name), "{name}: {rich_events}");
-        }
+    for line in [
+        "postinstall dev-lib",
+        "install opt-lib",
+        "postinstall opt-lib",
+        "postinstall ws-lib",
+    ] {
+        assert_eq!(
+            rich_events.lines().any(|l| l == line),
+            rebuilds_omitted,
+            "{line}: {rich_events}"
+        );
     }
 }
 

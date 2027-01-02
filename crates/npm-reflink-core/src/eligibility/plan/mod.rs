@@ -113,7 +113,7 @@ pub struct Plan {
     #[serde(skip)]
     pub omitted: BTreeSet<String>,
     #[serde(skip)]
-    pub(crate) omitted_links: Vec<PlannedNode>,
+    pub(crate) omitted_links: OmittedLinks,
     #[serde(skip)]
     pub(crate) unlisted: BTreeSet<String>,
     #[serde(skip)]

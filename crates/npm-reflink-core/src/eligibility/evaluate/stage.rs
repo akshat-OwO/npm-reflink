@@ -10,7 +10,7 @@ pub(super) struct BuiltPlanStage {
     pub(super) edge_names: BTreeMap<String, EdgeName>,
     pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
-    pub(super) omitted_links: Vec<PlannedNode>,
+    pub(super) omitted_links: OmittedLinks,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
     pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
@@ -118,10 +118,22 @@ pub(super) fn build_plan_stage<'a>(
     let unpacks_first = std::cell::OnceCell::new();
     let unpacks_before_omitting =
         || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
-    let omitted_links = if !omitted.is_empty() && unpacks_before_omitting() {
-        omitted_links_to_rebuild(&omitted, skip_inputs.omission, inert, packages)
+    let omitted_links = if omitted.is_empty() {
+        OmittedLinks::default()
+    } else if unpacks_before_omitting() {
+        OmittedLinks {
+            nodes: omitted_links_to_rebuild(&omitted, skip_inputs.omission, inert, packages),
+            unless_installed: false,
+        }
+    } else if config.installs_inside_omitted() {
+        let mut nodes = omitted_links_to_rebuild(&omitted, skip_inputs.omission, inert, packages);
+        nodes.retain(is_linked_from_the_project);
+        OmittedLinks {
+            nodes,
+            unless_installed: true,
+        }
     } else {
-        Vec::new()
+        OmittedLinks::default()
     };
     let mut skipped_parent_dirs = skipped_parent_dirs(
         skip_inputs,
@@ -191,6 +203,15 @@ pub(super) fn build_plan_stage<'a>(
         has_bundlers,
         linked_folders,
     })
+}
+
+fn is_linked_from_the_project(link: &PlannedNode) -> bool {
+    let is_at_the_top =
+        link.path.starts_with("node_modules/") && link.path.rfind("node_modules/") == Some(0);
+    let PlannedNodeKind::Link { link_target } = &link.kind else {
+        return false;
+    };
+    is_at_the_top || !link_target.starts_with("../")
 }
 
 fn omitted_links_to_rebuild(

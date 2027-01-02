@@ -109,7 +109,7 @@ pub(crate) fn linked_folders_have_scripts(
 ) -> bool {
     linked_folders(plan, manifests).any(|(_, folder)| !folder_scripts(cwd, folder).is_empty())
         || (!plan.is_linked()
-            && plan.omitted_links.iter().any(|node| {
+            && plan.omitted_links_to_rebuild(cwd).any(|node| {
                 let PlannedNodeKind::Link { link_target } = &node.kind else {
                     return false;
                 };
@@ -130,10 +130,10 @@ pub(crate) fn queue_omitted_link_runs<'a>(
     npm_major: u32,
     link_runs: &mut Vec<NodeScriptInfo<'a>>,
 ) -> Option<String> {
-    if plan.is_linked() || plan.omitted_links.is_empty() {
+    if plan.is_linked() {
         return None;
     }
-    for node in &plan.omitted_links {
+    for node in plan.omitted_links_to_rebuild(cwd) {
         let PlannedNodeKind::Link { link_target } = &node.kind else {
             continue;
         };

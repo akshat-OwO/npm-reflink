@@ -127,7 +127,7 @@ function attachOwnFiles(x) {
     }
     const omitted =
       omit.size > 0 &&
-      (arb.diff.omit
+      (arb.diff.omit && !arb.diff.omitted
         ? typeof link.shouldOmit === 'function' && link.shouldOmit(omit)
         : typeof link.target.shouldOmit === 'function' && link.target.shouldOmit(omit));
     if (omitted) {

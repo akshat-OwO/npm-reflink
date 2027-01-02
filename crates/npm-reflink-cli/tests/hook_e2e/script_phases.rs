@@ -338,6 +338,7 @@ const makeLink = (targetOmitted) => ({
 for (const [label, npmVersion, diff, targetOmitted, expectedNormal, expectedIgnored] of [
   ['npm10-external-target', '10.9.11', {}, false, true, true],
   ['npm10-omitted-target', '10.9.11', {}, true, false, false],
+  ['npm11.6.1-keeps-omitted-links', '11.6.1', { omit: new Set(['dev']), omitted: new Set() }, false, true, false],
   ['npm11-diff-omits', '11.21.3', { omit: new Set(['dev']) }, false, false, false],
 ]) {
   const link = makeLink(targetOmitted);

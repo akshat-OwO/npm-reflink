@@ -533,6 +533,62 @@ fn omitted_linked_folders_plan_scripts_only_before_diff_omits() {
 }
 
 #[test]
+fn npm_11_6_1_rebuilds_an_omitted_link_unless_it_removes_it() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path();
+    let runtime = write_fake_npm(cwd, "11.6.1", true, false);
+    let diff = cwd.join("npm/node_modules/@npmcli/arborist/lib/diff.js");
+    assert!(diff.is_file());
+    fs::write(diff, "if (ideal.shouldOmit?.(omit)) { omitted.add(ideal) }").unwrap();
+    fs::create_dir_all(cwd.join("lib")).unwrap();
+    fs::create_dir_all(cwd.join("node_modules")).unwrap();
+    let root = json!({
+        "name": "demo", "version": "1.0.0", "devDependencies": { "a": "file:lib" },
+    });
+    let lock = json!({
+        "name": "demo", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": root,
+            "lib": { "version": "1.0.0", "dev": true },
+            "node_modules/a": { "resolved": "lib", "link": true, "dev": true },
+        }
+    });
+    fs::write(cwd.join("package.json"), root.to_string()).unwrap();
+    fs::write(cwd.join("package-lock.json"), lock.to_string()).unwrap();
+    fs::write(
+        cwd.join("lib/package.json"),
+        r#"{"name":"lib","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    for (installed, command, rebuilt) in [
+        (false, "ci", 1),
+        (false, "install", 1),
+        (true, "ci", 1),
+        (true, "install", 0),
+    ] {
+        if installed {
+            let _ = symlink("../lib", cwd.join("node_modules/a"));
+        }
+        let Eligibility::Eligible(plan) = evaluate_dir(
+            cwd,
+            &[command.to_owned(), "--omit=dev".to_owned()],
+            Platform::new("linux", "x64", Some("glibc")),
+            &BTreeMap::new(),
+            None,
+            Some(&runtime),
+        ) else {
+            panic!("expected eligible plan");
+        };
+        assert_eq!(
+            plan.omitted_links_to_rebuild(cwd).count(),
+            rebuilt,
+            "{command}, installed: {installed}"
+        );
+    }
+}
+
+#[test]
 fn linked_self_dependent_workspace_queues_scripts_and_gyp_once() {
     let cases: &[SelfDependentCase] = &[
         (

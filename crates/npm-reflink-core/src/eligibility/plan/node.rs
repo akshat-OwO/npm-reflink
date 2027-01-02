@@ -38,6 +38,25 @@ pub(crate) struct WorkspaceLinkBins {
     pub(crate) linked: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OmittedLinks {
+    pub(crate) nodes: Vec<PlannedNode>,
+    pub(crate) unless_installed: bool,
+}
+
+impl Plan {
+    pub(crate) fn omitted_links_to_rebuild<'p>(
+        &'p self,
+        cwd: &Path,
+    ) -> impl Iterator<Item = &'p PlannedNode> {
+        let skips_installed =
+            self.omitted_links.unless_installed && self.command != InstallCommand::Ci;
+        self.omitted_links.nodes.iter().filter(move |link| {
+            !skips_installed || std::fs::symlink_metadata(cwd.join(&link.path)).is_err()
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryManifest {
     pub package_name: String,

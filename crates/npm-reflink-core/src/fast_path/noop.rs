@@ -397,22 +397,26 @@ pub(crate) fn plan_has_linked_prepare(
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
 ) -> bool {
-    plan.nodes.iter().chain(&plan.omitted_links).any(|node| {
-        let PlannedNodeKind::Link { link_target } = &node.kind else {
-            return false;
-        };
-        !plan.is_store_link(&node.path)
-            && linked_prepare_script(cwd, link_target, manifests).is_some()
-    }) || plan.linked.as_ref().is_some_and(|linked| {
-        linked.workspaces.iter().any(|(ws_rel, ws_meta)| {
-            !ws_meta.declared_at_root
-                && linked_prepare_script(cwd, ws_rel, manifests).is_some()
-                && !plan
-                    .nodes
-                    .iter()
-                    .any(|n| n.path == ws_meta.rebuild_link_location)
+    plan.nodes
+        .iter()
+        .chain(plan.omitted_links_to_rebuild(cwd))
+        .any(|node| {
+            let PlannedNodeKind::Link { link_target } = &node.kind else {
+                return false;
+            };
+            !plan.is_store_link(&node.path)
+                && linked_prepare_script(cwd, link_target, manifests).is_some()
         })
-    })
+        || plan.linked.as_ref().is_some_and(|linked| {
+            linked.workspaces.iter().any(|(ws_rel, ws_meta)| {
+                !ws_meta.declared_at_root
+                    && linked_prepare_script(cwd, ws_rel, manifests).is_some()
+                    && !plan
+                        .nodes
+                        .iter()
+                        .any(|n| n.path == ws_meta.rebuild_link_location)
+            })
+        })
 }
 
 pub(crate) fn has_existing_tree_to_reconcile(
