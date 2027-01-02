@@ -1,4 +1,5 @@
 mod left_out;
+mod load_order;
 mod rematch;
 mod sources;
 mod support;

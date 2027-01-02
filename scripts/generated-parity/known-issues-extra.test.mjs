@@ -66,13 +66,28 @@ test('skips spurious added count for an unchanged non-bundled child inside a bun
     'node_modules/delta/node_modules/beta': { version: '1.0.0' },
   };
   const tree = file('node_modules/delta') + file('node_modules/delta/node_modules/alpha') + file('node_modules/delta/node_modules/beta');
-  const noop = { status: 'noop', reason: 'out of sync', run: ['install'], history: [installed, installed] };
+  const before = { packages, tree, hidden: JSON.stringify({ packages }) };
+  const noop = { status: 'noop', reason: 'out of sync', run: ['install'], history: [installed, installed], before };
   const say = (text) => ({ packages, tree, stdout: `\n${text} in 1s\n` });
   const rule = ['added count for an unchanged package inside a bundle'];
   assert.deepEqual(known(say('added 1 package, and audited 4 packages'), say('up to date, audited 4 packages'), noop), [rule, 0, false]);
   assert.deepEqual(known(say('added 2 packages, and audited 4 packages'), say('up to date, audited 4 packages'), noop)[0], [], 'exceeds non-bundled children');
   assert.deepEqual(known(say('added 2 packages, and audited 4 packages'), say('added 1 package, and audited 4 packages'), noop)[0], [], 'reflink also added');
   assert.deepEqual(known(say('added 1 package, and audited 4 packages'), say('up to date, audited 4 packages'), { ...noop, status: 'done' })[0], [], 'not noop');
+  const resolved = { ...noop, status: 'done-after-resolve' };
+  const four = say('added 4 packages, changed 1 package, and audited 13 packages');
+  assert.deepEqual(known(four, say('added 3 packages, changed 1 package, and audited 13 packages'), resolved), [rule, 0, false]);
+  assert.deepEqual(known(four, say('added 2 packages, changed 1 package, and audited 13 packages'), resolved)[0], [], 'exceeds non-bundled children');
+  assert.deepEqual(known(four, say('added 3 packages, changed 2 packages, and audited 13 packages'), resolved)[0], [], 'another count differs');
+  const three = say('added 3 packages, changed 1 package, and audited 13 packages');
+  const counts = (earlier, edits = []) => known(four, three, { ...resolved, before: earlier, history: [installed, { ...installed, edits }] })[0];
+  const beta = 'node_modules/delta/node_modules/beta';
+  const older = { ...packages, [beta]: { version: '0.9.0' } };
+  assert.deepEqual(counts({}), [], 'this step adds the bundler and the child');
+  assert.deepEqual(counts({ ...before, tree: tree.replace(file(beta), '') }), [], 'this step adds the child');
+  assert.deepEqual(counts({ ...before, hidden: JSON.stringify({ packages: older }) }), [], 'this step updates the child');
+  assert.deepEqual(counts(before, [{ remove: 'node_modules' }]), [], 'the edit deletes node_modules');
+  assert.deepEqual(known(four, say('added 5 packages, changed 1 package, and audited 13 packages'), resolved)[0], [], 'reflink added more');
   const allBundled = { ...packages, 'node_modules/delta/node_modules/beta': { version: '1.0.0', inBundle: true } };
   assert.deepEqual(
     known({ ...say('added 1 package, and audited 4 packages'), packages: allBundled }, { ...say('up to date, audited 4 packages'), packages: allBundled }, noop)[0],
@@ -248,4 +263,48 @@ test('skips nested package kept under a linked store link when plain npm races i
     [],
     'extra file in an already-installed nested package is not accepted as a lost extraction',
   );
+});
+
+test('accepts an install that npm fails with ENOENT below a store link only when npm-reflink installed the package', () => {
+  const storeRoot = 'node_modules/.store/alpha@2.1.0-key/node_modules/alpha';
+  const link = 'l node_modules/alpha -> .store/alpha@2.1.0-key/node_modules/alpha\n';
+  const fails = (at, syscall = 'chdir') => ({
+    exit: 1,
+    stdout: '',
+    stderr: `npm error code ENOENT\nnpm error syscall ${syscall}\nnpm error path /work/project/${at}\n`,
+  });
+  const nested = 'node_modules/alpha/node_modules/delta';
+  const works = { tree: link + file(`${storeRoot}/node_modules/delta`) };
+  const opts = { status: 'fallback-after-resolve', run: ['install'], testCase: { npmrc: { 'install-strategy': 'linked' } } };
+  const rule = ['package extracted below a store link with linked'];
+  assert.deepEqual(known(fails(nested), works, opts).slice(0, 2), [rule, 0]);
+  const unrelated = `f unrelated.txt 0644 1 ${HASH} links=1\n`;
+  assert.deepEqual(
+    known({ ...fails(nested), tree: unrelated }, works, opts).slice(0, 2),
+    [rule, 1],
+    'a project file only npm has stays unexplained',
+  );
+  assert.deepEqual(known(fails(nested), { tree: link }, opts)[0], [], 'the package is missing');
+  assert.deepEqual(known(fails(nested), { tree: file(`${storeRoot}/node_modules/delta`) }, opts)[0], [], 'no store link');
+  assert.deepEqual(known(fails('node_modules/delta'), works, opts)[0], [], 'not below a store link');
+  assert.deepEqual(known(fails(nested, 'open'), works, opts)[0], [], 'another error');
+  assert.deepEqual(known(fails(nested), { ...works, exit: 1 }, opts)[0], [], 'npm-reflink fails too');
+  assert.deepEqual(known(fails(nested), works, { ...opts, status: 'done' })[0], [], 'npm did not do the install');
+  assert.deepEqual(known(fails(nested), works, { ...opts, testCase: {} })[0], [], 'hoisted');
+});
+
+test('accepts an inBundle flag only when npm-reflink writes what npm saved in package-lock.json', () => {
+  const at = 'node_modules/a/node_modules/b';
+  const side = (saved, hidden) => ({
+    packages: { [at]: { version: '1.0.0', ...(saved && { inBundle: true }) } },
+    hidden: JSON.stringify({ packages: { [at]: { version: '1.0.0', ...(hidden && { inBundle: true }) } } }),
+  });
+  const resolved = { status: 'done-after-resolve', run: ['install'] };
+  const names = (saved, npm, ours, opts = resolved) => known(side(saved, npm), side(saved, ours), opts)[0];
+  const rule = ['inBundle flag in the Hidden Lockfile'];
+  assert.deepEqual(names(true, false, true), rule, 'npm leaves out the flag it saved');
+  assert.deepEqual(names(false, true, false), rule, 'npm adds a flag it did not save');
+  assert.deepEqual(names(true, true, false), [], 'npm-reflink loses the saved flag');
+  assert.deepEqual(names(false, false, true), [], 'npm-reflink adds a flag npm did not save');
+  assert.deepEqual(names(true, false, true, { ...resolved, status: 'done' }), [], 'npm did not resolve');
 });

@@ -26,6 +26,9 @@ function entriesOf(found, ...kinds) {
     });
 }
 
+// What an install that fails leaves different. Other files of the project aren't npm's to change.
+const INSTALL_EFFECTS = ['exit', 'stdout', 'stderr', 'node_modules', 'bin-links', 'hidden-lockfile', 'package-lock'];
+
 const keysOf = (entries) => entries.map(([key]) => key);
 
 function lockedPackages({ locks }, file = 'package-lock.json') {
@@ -59,6 +62,14 @@ function withDependencies(packages, locations, without = []) {
 }
 
 const isInstalled = ({ tree }, location) => tree.includes(`f ${location}/package.json `);
+
+/** Whether the `previous` step already installed the package `packages` has at a location. */
+function unchangedSince(previous, packages, edits) {
+  const before = lockedPackages(previous, 'node_modules/.package-lock.json');
+  const isDeleted = (at) => edits.some(({ remove }) => remove && `${at}/`.startsWith(`${remove}/`));
+  const isSame = (at) => ['version', 'resolved', 'integrity'].every((field) => before[at][field] === packages[at][field]);
+  return (at) => Boolean(before[at]) && isInstalled(previous, at) && !isDeleted(at) && isSame(at);
+}
 
 /** Locked packages that aren't in `node_modules`. */
 function absentPackages(run) {
@@ -571,8 +582,8 @@ export const RULES = [
     },
   },
   {
-    // npm's two lockfiles disagree about a package whose bundler doesn't list it: only the Hidden
-    // Lockfile has `inBundle`. After npm resolved the tree, npm-reflink's has it in neither.
+    // npm's two lockfiles disagree about `inBundle` on a bundled package: one lockfile sets it and
+    // the other omits it. After npm resolved the tree, npm-reflink matches `package-lock.json` in both.
     known: 'inBundle flag in the Hidden Lockfile',
     explains({ found, plain, path }) {
       if (path.status !== 'done-after-resolve') return [];
@@ -580,7 +591,11 @@ export const RULES = [
       return keysOf(
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
           const location = /^\["packages"\]\["([^"]+)"\]\["inBundle"\]$/.exec(at)?.[1];
-          return packages[location] && !packages[location].inBundle && text.endsWith(': true -> (absent)');
+          if (!packages[location]) return false;
+          return (
+            (!packages[location].inBundle && text.endsWith(': true -> (absent)')) ||
+            (Boolean(packages[location].inBundle) && text.endsWith(': (absent) -> true'))
+          );
         }),
       );
     },
@@ -801,26 +816,28 @@ export const RULES = [
   },
   {
     // When an unchanged bundler also contains a non-bundled package, npm's tree diff can lose the
-    // installed copy of that child and re-extract it, counting it in "added N packages".
+    // installed copy of that child and re-extract or recount it in "added N packages".
     known: 'added count for an unchanged package inside a bundle',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status, reason }, run, history, workDir }) {
-      if (status !== 'noop' || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+    explains({ found, plain, reflink, before: previous, path: { status, reason }, run, history, workDir }) {
+      if (!['noop', 'done-after-resolve'].includes(status) || run[0] !== 'install' || !previous) return [];
       const packages = lockedPackages(plain);
+      const isUnchanged = unchangedSince(previous, packages, history.at(-1).edits);
       const nonBundled = Object.keys(packages).filter((at) => {
         const split = at.lastIndexOf('/node_modules/');
         if (split < 0 || packages[at].inBundle || !isInstalled(plain, at) || !isInstalled(reflink, at)) return false;
         const parent = at.slice(0, split);
-        return Boolean(packages[parent]?.bundleDependencies) && isInstalled(plain, parent);
+        return Boolean(packages[parent]?.bundleDependencies) && isInstalled(plain, parent) && isUnchanged(parent) && isUnchanged(at);
       });
       if (nonBundled.length === 0) return [];
       const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
-      const [before, after] = [reason ? npm : withoutAudit(npm), ours].map(summaryCounts);
+      const [before, after] = [status === 'noop' && !reason ? withoutAudit(npm) : npm, ours].map(summaryCounts);
+      const extra = before.added - after.added;
       const explained =
         sameCounts(before, after, 'removed', 'changed', 'audited') &&
-        after.added === 0 &&
-        before.added > 0 &&
-        before.added <= nonBundled.length;
+        (status !== 'noop' || after.added === 0) &&
+        extra > 0 &&
+        extra <= nonBundled.length;
       return explained ? keysOf(entriesOf(found, 'stdout')) : [];
     },
   },
@@ -919,11 +936,23 @@ export const RULES = [
   {
     // With `linked` on npm 11 and later, Arborist can unpack a nested package beneath a top-level
     // store link concurrently with replacing that link. Waiting for the link avoids deleting
-    // workspaces and keeps the extracted package in `.store`, where plain npm's race wipes it.
+    // workspaces and keeps the extracted package in `.store`, where plain npm's race wipes it or
+    // fails the install with ENOENT for a required dependency.
     known: 'package extracted below a store link with linked',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, npmMajor, path: { status }, testCase }) {
+    explains({ found, plain, reflink, npmMajor, path: { status }, workDir, testCase }) {
       if (npmMajor < 11 || !status.startsWith('fallback') || testCase.npmrc?.['install-strategy'] !== 'linked') return [];
+      if (plain.exit === 1 && reflink.exit === 0) {
+        const stderr = normalizeOutput(plain.stderr, workDir).join('\n');
+        if (!stderr.includes('npm error code ENOENT') || !stderr.includes('npm error syscall chdir')) return [];
+        const match = /^npm error path <work>\/project\/(node_modules\/(?:@[^/\s]+\/)?[^/\s]+)\/node_modules\/((?:@[^/\s]+\/)?[^/\s]+)$/m.exec(stderr);
+        if (!match) return [];
+        const [, linkLoc, nestedPkg] = match;
+        const linkMatch = new RegExp(`^l ${linkLoc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} -> (?:\\.\\.\\/)?(\\.store\\/\\S+)$`, 'm').exec(reflink.tree);
+        if (!linkMatch) return [];
+        const storeRoot = `node_modules/${linkMatch[1]}`;
+        return isInstalled(reflink, `${storeRoot}/node_modules/${nestedPkg}`) ? keysOf(entriesOf(found, ...INSTALL_EFFECTS)) : [];
+      }
       if (plain.exit !== 0 || reflink.exit !== 0) return [];
       const packages = lockedPackages(plain);
       const storeLinks = new Map();

@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod entries_and_root;
+mod tied_keys;
 
 #[cfg(unix)]
 use std::path::PathBuf;

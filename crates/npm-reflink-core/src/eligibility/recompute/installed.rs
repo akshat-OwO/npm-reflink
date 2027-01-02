@@ -239,7 +239,7 @@ impl Plan {
                 }
             }
         }
-        let contents = stringify_nice_like(base, &json, SW_KEY_ORDER, format)
+        let contents = stringify_nice_like(SourceOrder::of(base), &json, SW_KEY_ORDER, format)
             .map_err(|err| err.to_string())?;
         self.noop_lockfile_save = save.saving(contents, lockfile_raw).map(Box::new);
         Ok(())

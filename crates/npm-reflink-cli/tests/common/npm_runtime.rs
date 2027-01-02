@@ -129,6 +129,15 @@ pub fn active_npm_has_script_policy() -> bool {
         .is_some_and(|(_, npm_dir)| npm_dir.join("lib/utils/check-allow-scripts.js").is_file())
 }
 
+pub fn active_npm_defines_allow_file() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(
+            npm_dir.join("node_modules/@npmcli/config/lib/definitions/definitions.js"),
+        )
+        .is_ok_and(|source| source.contains("'allow-file'"))
+    })
+}
+
 pub fn active_npm_defines_allow_remote() -> bool {
     detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
         fs::read_to_string(
@@ -136,6 +145,26 @@ pub fn active_npm_defines_allow_remote() -> bool {
         )
         .is_ok_and(|source| source.contains("'allow-remote'"))
     })
+}
+
+pub fn active_npm_warns_gitignore_fallback() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("node_modules/npm-packlist/lib/index.js"))
+            .is_ok_and(|source| source.contains("'gitignore-fallback'"))
+    })
+}
+
+pub fn active_npm_saves_link_target_name() -> bool {
+    detect_active_npm_runtime().is_some_and(|(_, npm_dir)| {
+        fs::read_to_string(npm_dir.join("node_modules/@npmcli/arborist/lib/shrinkwrap.js"))
+            .is_ok_and(|source| source.contains("nameFromFolder(node.realpath)"))
+    })
+}
+
+pub fn active_npm_ci_prunes_extraneous() -> bool {
+    with_npm_runtime(|r| r.ci_prunes_extraneous())
+        .flatten()
+        .unwrap_or(true)
 }
 
 pub fn active_npm_marks_unneeded_optional_peers_extraneous() -> bool {

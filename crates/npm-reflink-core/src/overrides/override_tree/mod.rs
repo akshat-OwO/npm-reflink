@@ -1,4 +1,5 @@
 use super::*;
+mod loading;
 mod rules;
 
 pub(super) type SetId = usize;
@@ -75,6 +76,10 @@ impl OverrideTree {
         }
         tree.same_name_groups()?;
         Ok(Some(tree))
+    }
+
+    pub(super) fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.sets.iter().map(|set| set.name.as_str())
     }
 
     fn same_name_groups(&mut self) -> Result<(), IneligibleReason> {

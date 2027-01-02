@@ -1,7 +1,11 @@
 use super::*;
 
 impl OverrideTree {
-    fn rules_named<'s>(&'s self, id: SetId, name: &'s str) -> impl Iterator<Item = SetId> + 's {
+    pub(super) fn rules_named<'s>(
+        &'s self,
+        id: SetId,
+        name: &'s str,
+    ) -> impl Iterator<Item = SetId> + 's {
         let mut keys: BTreeSet<&str> = BTreeSet::new();
         let mut cur = Some(id);
         let mut pending: Vec<SetId> = Vec::new();

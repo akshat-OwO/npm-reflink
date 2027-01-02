@@ -351,10 +351,13 @@ impl NpmRuntime {
             if !override_set_js.contains("haveConflictingRules") {
                 return OverrideConflictMode::Structural;
             }
-            if edge_guards_target_overrides(&edge_js) {
-                return OverrideConflictMode::Semantic;
+            if !edge_guards_target_overrides(&edge_js) {
+                return OverrideConflictMode::UnsupportedRuntime;
             }
-            return OverrideConflictMode::UnsupportedRuntime;
+            if !override_set_js.contains("findCommonAncestor") {
+                return OverrideConflictMode::SemanticWithoutMerge;
+            }
+            return OverrideConflictMode::Semantic;
         }
         match self.npm_semver() {
             Some((major, _, _)) if major <= 10 => OverrideConflictMode::Unchecked,
@@ -385,7 +388,7 @@ impl NpmRuntime {
         let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
         if let Ok(link_js) = fs::read_to_string(arborist_lib.join("link.js")) {
             if !link_js.contains("recalculateOutEdgesOverrides") {
-                return WorkspaceOverrideMode::Conservative;
+                return WorkspaceOverrideMode::NotForwarded;
             }
             if link_js.contains("overrideMatchesSubtree") {
                 let Ok(build_ideal_tree_js) =

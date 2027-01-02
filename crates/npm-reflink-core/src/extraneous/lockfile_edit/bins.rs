@@ -98,7 +98,7 @@ pub(super) fn apply_entry_bin_edit(
             )
         })?;
     let formatted_obj = format_bin_object(
-        &raw[bin_member.value_start..bin_member.value_end],
+        SourceOrder::of(&raw[bin_member.value_start..bin_member.value_end]),
         bins,
         member_indent,
         unit,
@@ -206,17 +206,17 @@ fn line_indent(raw: &str, offset: usize) -> Result<&str, String> {
 }
 
 fn format_bin_object(
-    source: &str,
+    source: SourceOrder<'_>,
     bins: &BTreeMap<String, String>,
     member_indent: &str,
     unit: &str,
     nl: &str,
 ) -> Result<String, String> {
-    let entries = bins
+    let mut entries: Vec<_> = bins
         .iter()
         .map(|(name, target)| (SortKey::new(name, false, SW_KEY_ORDER), target))
         .collect();
-    let entries = SourceOrder::of(source, SW_KEY_ORDER).arrange(entries);
+    source.sort_names(&mut entries);
 
     let mut out = String::new();
     out.push('{');
