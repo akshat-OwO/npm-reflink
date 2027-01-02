@@ -432,21 +432,21 @@ const CASES = [
     ],
   },
   {
-    // Removing `a` (which bundled `b`) makes linked npm delete the top-level `node_modules/b` symlink
-    // even though the project still depends on `b`, and leave the skipped bundled `c` in the Hidden Lockfile.
+    // npm saved `.store/@s/a` in package-lock.json and claims `node_modules/b` and `node_modules/@t/c`
+    // for its bundle. It deletes the link of `b`, leaves an empty `@t` folder and lists both.
     known: 'removed bundler drops a required link with linked',
     npm: [12],
     npmrc: { 'install-strategy': 'linked' },
     packages: {
-      a: { '1.0.0': { dependencies: { b: '' }, bundleDependencies: ['b'], $bundled: { b: '2.0.0', c: '1.0.0' } } },
-      b: { '1.0.0': {}, '2.0.0': { optionalDependencies: { c: '1.0.0' }, funding: 'https://example.com/b' } },
-      c: { '1.0.0': { os: ['win32'] } },
+      '@s/a': { '1.0.0': { dependencies: { b: '^1.0.0' }, bundleDependencies: ['b'], $bundled: { b: '1.0.0' } } },
+      b: { '1.0.0': {}, '2.0.0': { optionalDependencies: { '@t/c': '1.0.0' }, bin: { b: 'b.js' }, funding: 'https://example.com/b', $binMode: 0o644 } },
+      '@t/c': { '1.0.0': {} },
     },
-    files: { 'package.json': manifest({ dependencies: { a: '1.0.0', b: '1.0.0' }, optionalDependencies: { c: '1.0.0' } }) },
+    files: { 'package.json': manifest({ dependencies: { '@s/a': '1.0.0', b: '^1.0.0' } }) },
     steps: [
       step('ci'),
-      step('install', set('dependencies', 'b', '2.0.0'), { remove: 'package-lock.json' }),
-      step('install', set('dependencies', 'a', null)),
+      step('install', { remove: 'package-lock.json' }),
+      step('install', set('dependencies', '@s/a', null), set('dependencies', 'b', '2.0.0')),
     ],
   },
   {
@@ -468,6 +468,26 @@ const CASES = [
       step('ci'),
       step('install', set('devDependencies', 'lambda.js', '2.1'), set('optionalDependencies', 'zeta-js', '^0.3.1')),
     ],
+  },
+  {
+    // npm loads the bundles of `mu_1` and `@two/beta` at once, and the last one decides the `peer` flag of
+    // `mu_1`. Its own bundle has another bundle inside, so npm mostly finishes it last.
+    known: 'peer flag with several bundles',
+    timing: true,
+    npm: [11],
+    versions: ['11.6.1', '11.6.2'],
+    packages: {
+      'lambda.js': { '2.0.0': { peerDependencies: { mu_1: '*' } } },
+      mu_1: { '3.0.0': { dependencies: { '@two/beta': '0.x' }, bundleDependencies: ['@two/beta'], $bundled: { '@two/beta': '0.3.1' } } },
+      '@two/beta': { '0.3.1': { dependencies: { delta: 'latest' }, bundleDependencies: ['delta'] } },
+      epsilon: { '1.1.0': { peerDependencies: { 'lambda.js': '>=0.3.0' } } },
+      delta: { '0.3.0': { optionalDependencies: { epsilon: '~1.1.0' } } },
+    },
+    files: {
+      'package.json': manifest({ workspaces: ['packages/*'] }),
+      'packages/b/package.json': { name: '@one/ws-b', version: '1.0.0', dependencies: { '@two/beta': '^0.3.1', delta: '^0.3.0' } },
+    },
+    steps: [step('ci')],
   },
   {
     // Arborist crashes in `_moveBackRetiredUnchanged` with ERR_INVALID_ARG_TYPE ("from" received

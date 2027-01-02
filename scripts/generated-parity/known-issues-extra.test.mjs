@@ -182,6 +182,85 @@ test('skips linked dropped link when a removed bundler also bundled the package'
   );
 });
 
+test('skips what npm leaves of packages that a bundler in package-lock.json claims', () => {
+  const bundler = 'node_modules/.store/@one/kappa@1.0.0-abc/node_modules/@one/kappa';
+  const store = 'node_modules/.store/mu@2.0.0-abc/node_modules/mu';
+  const leaf = { version: '1.0.0', optional: true };
+  const packages = {
+    [bundler]: { version: '1.0.0', extraneous: true, bundleDependencies: ['mu'], dependencies: { mu: '^1.0.0' } },
+    'node_modules/@two/beta': leaf,
+    'node_modules/mu': { version: '2.0.0', bin: { mu: 'bin/mu.js' }, optionalDependencies: { '@two/beta': '1.0.0' } },
+  };
+  const kappa = { '1.0.0': { bundleDependencies: ['mu'], $bundled: { mu: '1.0.0' } } };
+  const opts = {
+    npmMajor: 12,
+    status: 'done-after-resolve',
+    run: ['install'],
+    history: [installed, installed],
+    testCase: { npmrc: { 'install-strategy': 'linked' }, packages: { '@one/kappa': kappa } },
+  };
+  const script = (mode) => `f ${store}/bin/mu.js ${mode} 1 ${HASH} links=1\n`;
+  const plain = {
+    packages,
+    tree: `d node_modules/@two 0755\n${file(store)}${script('0644')}`,
+    hidden: JSON.stringify({ packages: { 'node_modules/@two/beta': { ...leaf, inBundle: true } } }),
+    stdout: '\nadded 2 packages, and audited 2 packages in 1s\n',
+  };
+  const links = 'd node_modules/.bin 0755\nl node_modules/.bin/mu -> ../mu/bin/mu.js\nl node_modules/mu -> .store/mu@2.0.0-abc/node_modules/mu\n';
+  const reflink = {
+    packages,
+    tree: `${links}${file(store)}${script('0755')}`,
+    hidden: JSON.stringify({ packages: {} }),
+    stdout: '\nadded 2 packages, and audited 4 packages in 1s\n',
+  };
+  assert.deepEqual(known(plain, reflink, opts), [['removed bundler drops a required link with linked'], 0, true]);
+  const { [bundler]: _, ...unclaimed } = packages;
+  assert.equal(known({ ...plain, packages: unclaimed }, { ...reflink, packages: unclaimed }, opts)[1], 7, 'no bundler in package-lock.json');
+  const unexplained = (npm, ours) => known({ ...plain, ...npm }, { ...reflink, ...ours }, opts)[1];
+  assert.equal(unexplained({ tree: `${plain.tree}d node_modules/@two/beta 0755\n` }, {}), 2, 'the scope folder holds something');
+  assert.equal(unexplained({ tree: `${plain.tree}d node_modules/@three 0755\n` }, {}), 1, 'another scope folder');
+  assert.equal(unexplained({}, { tree: `${reflink.tree}l node_modules/.bin/other -> ../mu/other.js\n` }), 1, 'a command the package lacks');
+  assert.equal(unexplained({}, { tree: reflink.tree.replace('0755 1', '0777 1') }), 1, 'another mode');
+  assert.equal(unexplained({}, { stdout: reflink.stdout.replace('audited 4', 'audited 5') }), 2, 'another count');
+  assert.equal(unexplained({}, { tree: `${file(store)}${script('0755')}` }), 5, 'npm-reflink lacks the link too');
+});
+
+test('skips the peer flag that depends on the bundle npm 11.6.1 finishes last', () => {
+  const bundler = (name) => ({ version: '1.0.0', bundleDependencies: [name], dependencies: { [name]: '1.0.0', c: '1.0.0' } });
+  const packages = {
+    'node_modules/a': bundler('x'),
+    'node_modules/a/node_modules/x': { version: '1.0.0', inBundle: true },
+    'node_modules/b': bundler('y'),
+    'node_modules/b/node_modules/y': { version: '1.0.0', inBundle: true },
+    'node_modules/c': { version: '1.0.0', peerDependencies: { d: '1.0.0' } },
+    'node_modules/d': { version: '1.0.0' },
+  };
+  const installOf = (listed, at, fields) => ({
+    packages: listed,
+    tree: Object.keys(listed).map(file).join(''),
+    hidden: JSON.stringify({ packages: { ...listed, [at]: { ...listed[at], ...fields } } }),
+  });
+  const rule = ['peer flag with several bundles'];
+  const explained = ({ npm = {}, ours = { peer: true }, at = 'node_modules/d', listed = packages, npmVersion = '11.6.1', testCase } = {}) =>
+    known(installOf(listed, at, npm), installOf(listed, at, ours), { npmVersion, testCase })[0];
+  assert.deepEqual(explained(), rule);
+  assert.deepEqual(explained({ npm: { peer: true }, ours: {}, npmVersion: '11.6.2' }), rule);
+  const save = (peer) => ({ ...installOf(packages), packages: { ...packages, 'node_modules/d': { version: '1.0.0', ...peer } } });
+  assert.deepEqual(known({ ...save({ peer: true }), hidden: '{}' }, { ...save(), hidden: '{}' }, { npmVersion: '11.6.1', run: ['install'] })[0], rule);
+
+  for (const npmVersion of ['11.6.0', '11.6.3', '12.0.0']) assert.deepEqual(explained({ npmVersion }), [], npmVersion);
+  assert.deepEqual(explained({ ours: { dev: true } }), [], 'another flag');
+  assert.deepEqual(explained({ ours: { version: '2.0.0' } }), [], 'another version');
+  assert.deepEqual(explained({ at: 'node_modules/c' }), [], 'not a peer dependency');
+  assert.deepEqual(explained({ testCase: { npmrc: { 'install-strategy': 'linked' } } }), [], 'linked installs save before they unpack');
+  const without = (at, field) => ({ ...packages, [at]: { ...packages[at], [field]: undefined } });
+  assert.deepEqual(explained({ listed: without('node_modules/b', 'bundleDependencies') }), [], 'one bundle');
+  assert.deepEqual(explained({ listed: without('node_modules/b', 'dependencies') }), [], 'only one bundle needs it');
+  const { 'node_modules/b': b, 'node_modules/b/node_modules/y': y, ...rest } = packages;
+  const nested = { ...rest, 'node_modules/c/node_modules/b': b, 'node_modules/c/node_modules/b/node_modules/y': y };
+  assert.deepEqual(explained({ listed: nested }), [], 'bundles at different depths');
+});
+
 test('skips npm 10 ENOENT crash loading a skipped optional bundle', () => {
   const packages = {
     'node_modules/zeta': { version: '0.3.1', optional: true, os: ['win32'], bundleDependencies: ['b'] },

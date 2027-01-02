@@ -459,6 +459,12 @@ test('skips what npm writes about linked packages in the Hidden Lockfile, and no
   const removedRule = ['removed package in the Hidden Lockfile with linked'];
   const keeps = (tree, version = '1.0.0') => [lists({ [at]: { version } }, tree), lists({}, tree)];
   assert.deepEqual(known(...keeps(''), resolved), [removedRule, 0, true]);
+  const scoped = 'node_modules/.store/@s/a@1.0.0-x';
+  const ofScope = { [scoped]: {}, [`${scoped}/node_modules/@s/a`]: { version: '1.0.0' } };
+  const ofBundler = (bundler) => ({ ...resolved, testCase: { ...testCase, packages: { [bundler]: testCase.packages.a } } });
+  assert.deepEqual(known(lists(ofScope), lists({}), ofBundler('@s/a')), [removedRule, 0, true]);
+  const another = { [`${scoped.replace('@s/a@', '@s/c@')}`]: {} };
+  assert.deepEqual(known(lists({ ...ofScope, ...another }), lists(ofScope), ofBundler('@s/a'))[0], [], 'another package of the scope');
   assert.deepEqual(known(...keeps(`d ${at} 0755\n`), resolved)[0], [], 'the package is still there');
   for (const other of [{ history: [installed] }, { testCase: {} }, { npmMajor: 10 }, { version: '2.0.0' }]) assert.deepEqual(known(...keeps('', other.version), { ...resolved, ...other })[0], []);
 });

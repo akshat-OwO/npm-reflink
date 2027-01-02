@@ -555,6 +555,31 @@ export const RULES = [
     },
   },
   {
+    // npm 11.6.1 and 11.6.2 walk the tree again after each bundle they loaded, and load those of one depth
+    // at once. The last walk decides `peer`, so it depends on which bundle npm finishes reading last.
+    known: 'peer flag with several bundles',
+    docs: ACCEPTED,
+    explains({ found, plain, reflink, npmVersion, testCase }) {
+      if (!['11.6.1', '11.6.2'].includes(npmVersion) || testCase.npmrc?.['install-strategy'] === 'linked') return [];
+      const packages = lockedPackages(plain);
+      const depthOf = (at) => at.split('node_modules/').length;
+      const bundlers = Object.keys(packages).filter((at) => packages[at].bundleDependencies && isInstalled(plain, at));
+      const isPeer = (location) =>
+        Object.keys(packages).some((at) => Object.keys(packages[at].peerDependencies ?? {}).some((name) => resolveFrom(packages, at, name) === location));
+      const loadedAtOnce = (location) => {
+        const depths = bundlers.filter((at) => withDependencies(packages, [at]).has(location)).map(depthOf);
+        return new Set(depths).size < depths.length;
+      };
+      return keysOf(
+        entriesOf(found, 'hidden-lockfile', 'package-lock').filter(([, { at, text }]) => {
+          const location = /^\["packages"\]\["([^"]+)"\]\["peer"\]$/.exec(at)?.[1];
+          if (!packages[location] || !/: (?:true -> \(absent\)|\(absent\) -> true)$/.test(text)) return false;
+          return [plain, reflink].every((run) => isInstalled(run, location)) && isPeer(location) && loadedAtOnce(location);
+        }),
+      );
+    },
+  },
+  {
     // npm 11.6.2 and later forgets the target of a link in the folder of a package it skips, with the
     // packages in the target's folder. They are installed, but neither listed nor counted.
     known: 'target of a link in a skipped package',
@@ -636,7 +661,7 @@ export const RULES = [
         entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
           const location = /^\["packages"\]\["(node_modules\/\.store\/[^"]+)"\]$/.exec(at)?.[1];
           if (!location || !text.endsWith(' -> (absent)') || isThere(plain, location) || isThere(reflink, location)) return false;
-          return hadBundle(location.split('/').slice(0, 3).join('/'));
+          return hadBundle(/^node_modules\/\.store\/(?:@[^/]+\/)?[^/]+/.exec(location)[0]);
         }),
       );
     },
@@ -843,7 +868,9 @@ export const RULES = [
   },
   {
     // With `linked`, npm 12 and later can delete the top-level link of a package that a removed
-    // bundler also bundled, and keep an absent bundled entry in the Hidden Lockfile.
+    // bundler also bundled, and keep an absent bundled entry in the Hidden Lockfile. When
+    // package-lock.json still lists the bundler in `.store`, npm takes it for a workspace: it claims
+    // the places of what it bundles for packages that it then never unpacks, with their dependencies.
     known: 'removed bundler drops a required link with linked',
     docs: ACCEPTED,
     explains({ found, plain, reflink, npmMajor, path: { status, reason }, run, history, workDir, testCase }) {
@@ -873,12 +900,32 @@ export const RULES = [
           .filter((names) => [...restoredNames].some((name) => names.has(name)))
           .flatMap((names) => [...names]),
       );
+      const inStore = Object.keys(packages).filter((at) => at.startsWith('node_modules/.store/') && Array.isArray(packages[at].bundleDependencies));
+      const claimed = withDependencies(
+        packages,
+        inStore.flatMap((at) => packages[at].bundleDependencies.map((name) => resolveFrom(packages, at, name)).filter(Boolean)),
+      );
       const hiddenDiffs = entriesOf(found, 'hidden-lockfile').filter(([, { at, text }]) => {
         const location = /^\["packages"\]\["(node_modules\/(?:@[^/]+\/)?[^/]+)"\]$/.exec(at)?.[1];
         return Boolean(location && hidden[location]?.inBundle && text.endsWith(' -> (absent)')) &&
-          associatedBundled.has(packageName(location)) &&
+          (claimed.has(location) || associatedBundled.has(packageName(location))) &&
           !isInstalled(plain, location) && !isInstalled(reflink, location);
       });
+      const commands = linkDiffs
+        .filter(([, { path: at }]) => claimed.has(at))
+        .flatMap(([, { path: at, text }]) => Object.entries(packages[at].bin ?? {}).map(([name, script]) => ({
+          link: `+ l node_modules/.bin/${name} -> ../${at.slice('node_modules/'.length)}/${script}`,
+          file: `node_modules/${text.slice(text.lastIndexOf('.store/'))}/${script}`,
+        })));
+      const binDiffs = entriesOf(found, 'bin-links').filter(
+        ([, { text }]) => commands.some(({ link }) => text === link) || (commands.length > 0 && text.startsWith('+ d node_modules/.bin ')),
+      );
+      const leftDiffs = entriesOf(found, 'node_modules').filter(([, { path: at, text }]) => {
+        if (commands.some(({ file }) => text === `~ ${file}: mode 0644 -> 0755`)) return true;
+        const isEmptyScope = /^- d node_modules\/@[^/]+ /.test(text) && !plain.tree.includes(` ${at}/`);
+        return isEmptyScope && [...claimed].some((location) => location.startsWith(`${at}/`));
+      });
+      const neverUnpacked = Object.keys(hidden).filter((at) => claimed.has(at) && hidden[at].inBundle && !isInstalled(plain, at)).length;
       const fundedRestored = linkDiffs.filter(([, { path: at }]) => Boolean(packages[at]?.funding)).length;
       const FUNDING = /\n\n(\d+) packages? (?:is|are) looking for funding\n  run `npm fund` for details/;
       const [npmRaw, ourRaw] = [plain, reflink].map((side) => outputOf(side, workDir));
@@ -891,8 +938,8 @@ export const RULES = [
       ].map(summaryCounts);
       const explained =
         sameCounts(before, after, 'added', 'removed', 'changed') &&
-        growsBy(before.audited, after.audited, linkDiffs.length);
-      return keysOf([...linkDiffs, ...hiddenDiffs, ...(explained ? entriesOf(found, 'stdout') : [])]);
+        growsBy(before.audited, after.audited, linkDiffs.length + neverUnpacked);
+      return keysOf([...linkDiffs, ...hiddenDiffs, ...binDiffs, ...leftDiffs, ...(explained ? entriesOf(found, 'stdout') : [])]);
     },
   },
   {
