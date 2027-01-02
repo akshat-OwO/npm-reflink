@@ -119,6 +119,7 @@ pub(super) struct BinPass<'a> {
     pub(super) cwd: &'a Path,
     pub(super) linked: LinkedBins,
     pub(super) is_linked_install: bool,
+    pub(super) keeps_bin_dir: bool,
 }
 
 pub(super) fn withdraw<'a>(
@@ -140,7 +141,7 @@ pub(super) fn withdraw<'a>(
         fault::step("rollback-bin-removed", || fs::remove_file(bin))
             .map_err(failed("remove_bin", bin))?;
     }
-    if !bins.is_empty() {
+    if !bins.is_empty() && !pass.keeps_bin_dir {
         let _ = fs::remove_dir(tree.join(".bin"));
     }
 

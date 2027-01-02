@@ -186,7 +186,7 @@ fn digests<'s>(sri: &'s str, algorithm: &str) -> BTreeSet<&'s str> {
         .collect()
 }
 
-pub(super) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {
+pub(crate) fn bins_in_place(cwd: &Path, plan: &Plan, node: &PlannedNode) -> bool {
     let Some((nm_dir, _)) = split_nm_dir_and_entry(&node.path) else {
         return true;
     };

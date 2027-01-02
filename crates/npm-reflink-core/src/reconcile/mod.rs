@@ -12,14 +12,14 @@ use self::{
         TreeTrust, installed_packages, lexical_normalize, read_hidden_lockfile, tree_trust,
     },
     linked_folders::{LinkedFolders, is_missing},
-    unchanged::{bins_in_place, check_plan_supported, is_unchanged, touches_bundle},
+    unchanged::{check_plan_supported, is_unchanged, touches_bundle},
 };
 pub(crate) use self::{
     hoisted::plan_reconcile_with_licenses,
     linked_folders::{has_unread_version, lists_unlinked_folder},
     reread::{BundleLicenses, reread_installed_tree},
     unchanged::{
-        is_same_left_out, is_unchanged_left_out, keeps_package_without_its_bin,
+        bins_in_place, is_same_left_out, is_unchanged_left_out, keeps_package_without_its_bin,
         left_out_links_exist, unchanged_in_tree,
     },
 };

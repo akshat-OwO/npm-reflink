@@ -12,7 +12,7 @@ use super::{
     stage::ManifestBins,
 };
 use crate::{
-    eligibility::PlannedNodeKind,
+    eligibility::{PlannedNode, PlannedNodeKind},
     fast_path::{
         LIFECYCLE_API_UNAVAILABLE_REASON,
         deprecations::plan_deprecations,
@@ -146,6 +146,7 @@ pub(super) fn commit_publication(
             &ctx.policy,
             ctx.npm_major,
             required_nm_roots,
+            ctx.unpackaged.as_ref(),
             materializer,
             store,
             &ctx.timings,
@@ -168,12 +169,16 @@ pub(super) fn commit_publication(
                     lockfile: None,
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
+                    keeps_bin_dir: false,
                     linked_bins: None,
                 }
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
         staging_guard.ensure_roots_unchanged()?;
+        if let Some(trees) = &ctx.unpackaged {
+            trees.carry_over(&opts.cwd, staging_guard, materializer.umask())?;
+        }
         begin_publication(&opts.cwd)?;
 
         for nm_rel in &nested_trees {
@@ -325,14 +330,24 @@ pub(super) fn finish(
         ctx.materializer.umask(),
         &opts.cwd,
     );
-    let counted = plan.nodes.iter().filter(|node| match node.kind {
-        PlannedNodeKind::Bundled { .. } => !node.installed_from_bundle(),
-        PlannedNodeKind::Link { .. } => !plan.is_linked(),
-        _ => {
-            !plan.unlisted.contains(&node.path)
-                && !plan.unpack_skips.missing_bundlers.contains(&node.path)
-        }
-    });
+    let unpackaged = ctx.unpackaged.as_ref();
+    let is_new = |node: &&PlannedNode| {
+        unpackaged.is_none_or(|trees| {
+            !trees.kept.contains(&node.path) && !trees.changed.contains(&node.path)
+        })
+    };
+    let counted = plan
+        .nodes
+        .iter()
+        .filter(is_new)
+        .filter(|node| match node.kind {
+            PlannedNodeKind::Bundled { .. } => !node.installed_from_bundle(),
+            PlannedNodeKind::Link { .. } => !plan.is_linked(),
+            _ => {
+                !plan.unlisted.contains(&node.path)
+                    && !plan.unpack_skips.missing_bundlers.contains(&node.path)
+            }
+        });
     let skipped = plan
         .unpack_skips
         .lists_unsupported
@@ -347,6 +362,8 @@ pub(super) fn finish(
         uncounted: plan.unpack_skips.missing_bundlers.clone(),
         replaced: plan.unpack_skips.replaced_by_bundles.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
+        changed: unpackaged.map_or_else(Vec::new, |trees| trees.changed.iter().cloned().collect()),
+        removed: unpackaged.map_or_else(Vec::new, |trees| trees.removed.iter().cloned().collect()),
         ..ResultDiff::default()
     });
     let added = counted.count() + skipped.map_or(0, |entries| entries.len());
@@ -359,6 +376,10 @@ pub(super) fn finish(
         resolved_scripts.unreviewed_scripts,
     );
     result.bin_phases = resolved_scripts.bin_phases;
+    if let Some(trees) = unpackaged {
+        result.changed = trees.changed.len();
+        result.removed = trees.removed.len();
+    }
     if diff.is_some() {
         result.lockfile_save = None;
     }
@@ -369,6 +390,7 @@ pub(super) fn finish(
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
     if !result.script_plan.is_empty() {
         for tree in &mut result.published_trees {
+            tree.keeps_bin_dir = unpackaged.is_some_and(|trees| trees.keep_bin_dir(&tree.path));
             if tree.path == "node_modules" {
                 tree.skipped_parent_dirs = plan.skipped_parent_dirs.iter().cloned().collect();
                 tree.is_linked_install = plan.is_linked();

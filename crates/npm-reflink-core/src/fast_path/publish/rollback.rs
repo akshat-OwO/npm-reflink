@@ -33,6 +33,8 @@ pub struct PublishedTree {
     pub skipped_parent_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_linked_install: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_bin_dir: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_bins: Option<LinkedBins>,
 }
@@ -56,6 +58,7 @@ impl PublishedTree {
                     lockfile: None,
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
+                    keeps_bin_dir: false,
                     linked_bins: None,
                 })
             })
@@ -138,11 +141,6 @@ pub fn rollback_publication(
     })
     .map_err(failed("remove_hidden_lockfile", &hidden_lockfile))?;
 
-    let pass = BinPass {
-        cwd,
-        linked: root.linked_bins.unwrap_or_default(),
-        is_linked_install: root.is_linked_install,
-    };
     let ordered = trees
         .iter()
         .filter(|t| t.path != "node_modules")
@@ -155,6 +153,12 @@ pub fn rollback_publication(
         match &made {
             Some(made) if tree.existed || !made.is_in(&tree.path) => {
                 if folder_of_tree(&tree.path).is_some() {
+                    let pass = BinPass {
+                        cwd,
+                        linked: root.linked_bins.unwrap_or_default(),
+                        is_linked_install: root.is_linked_install,
+                        keeps_bin_dir: tree.keeps_bin_dir,
+                    };
                     withdraw(&target, made.entries_of(&tree.path), &pass, materializer)?;
                 }
             }

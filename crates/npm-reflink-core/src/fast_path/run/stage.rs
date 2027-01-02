@@ -274,6 +274,7 @@ pub(super) fn publish_empty_plan(
         &ctx.policy,
         ctx.npm_major,
         required_nm_roots,
+        ctx.unpackaged.as_ref(),
         materializer,
         store,
         &ctx.timings,
@@ -449,7 +450,7 @@ pub(super) fn stage_and_materialize<'r>(
         .collect();
     let mut staged_bins = plan_bin_links(plan)?;
     let linked_after_scripts = resolved_scripts.bins_linked_after_scripts(plan);
-    staged_bins.retain(|bin| !linked_after_scripts.contains(bin));
+    staged_bins.retain(|bin| !linked_after_scripts.contains(bin) && !ctx.holds_bin(bin));
     stage_bin_links(
         &opts.cwd,
         staged_bins,

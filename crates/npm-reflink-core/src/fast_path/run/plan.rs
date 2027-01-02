@@ -234,7 +234,7 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
         && !ctx.plan.plans_what_it_fetches()
-        && ctx.updates_tree(&required_nm_roots)
+        && ctx.keeps_packages(&required_nm_roots)
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())
@@ -449,7 +449,12 @@ pub(super) fn noop_or_in_place(
                         _lock: lock,
                     });
                 }
-                Err(why) => return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why))),
+                Err(why) => {
+                    ctx.unpackaged = ctx.find_unpackaged(required_nm_roots);
+                    if ctx.unpackaged.is_none() {
+                        return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why)));
+                    }
+                }
             }
         }
     }

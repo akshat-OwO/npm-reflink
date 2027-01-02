@@ -24,6 +24,7 @@ mod scripts;
 mod store_access;
 #[cfg(test)]
 mod tests;
+mod unpackaged;
 
 pub(crate) use bundled::{
     DiskBundledPkg, extract_shrinkwrap_pkg_meta, is_truthy_meta_value,
@@ -42,7 +43,7 @@ pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle,
 pub use native_fetch::{
     NativeFetch, run_fast_path_offering_native_fetch, run_fast_path_with_native_fetch,
 };
-pub(crate) use noop::dir_has_existing_tree;
+pub(crate) use noop::holds_packages;
 pub use options::{
     FastPathOptions, NpmTree, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in,
 };

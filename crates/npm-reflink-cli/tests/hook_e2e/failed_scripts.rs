@@ -4,6 +4,8 @@ use serde_json::{Map, Value, json};
 
 use super::*;
 
+const FAIL_IF_ASKED: &str = "if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
+
 fn registry_packages() -> Vec<Value> {
     vec![
         json!({ "name": "tool", "version": "1.0.0", "bin": { "tool": "cli.js" } }),
@@ -14,13 +16,13 @@ fn registry_packages() -> Vec<Value> {
             "name": "bad",
             "version": "1.0.0",
             "bin": { "bad": "cli.js" },
-            "scripts": { "postinstall": "exit 3" },
+            "scripts": { "postinstall": FAIL_IF_ASKED },
         }),
         json!({
             "name": "badpre",
             "version": "1.0.0",
             "bin": { "badpre": "cli.js" },
-            "scripts": { "preinstall": "exit 3" },
+            "scripts": { "preinstall": FAIL_IF_ASKED },
         }),
     ]
 }
@@ -79,14 +81,14 @@ impl Served {
             .unwrap()
             .extend(case.root.as_object().unwrap().clone());
         let mut packages = Map::new();
-        packages.insert(String::new(), root.clone());
+        packages.insert(String::new(), as_npm_saves(&root, ""));
         for (folder, manifest) in &case.workspaces {
             let name = manifest["name"].as_str().unwrap();
             packages.insert(
                 format!("node_modules/{name}"),
                 json!({ "resolved": folder, "link": true }),
             );
-            packages.insert((*folder).to_owned(), manifest.clone());
+            packages.insert((*folder).to_owned(), as_npm_saves(manifest, folder));
             if case.missing == Some(*folder) {
                 continue;
             }
@@ -127,6 +129,21 @@ impl Served {
             fs::write(dir.join("node_modules/.cache/data"), "mine").unwrap();
         }
     }
+}
+
+fn as_npm_saves(manifest: &Value, folder: &str) -> Value {
+    let mut entry = manifest.clone();
+    let fields = entry.as_object_mut().unwrap();
+    fields.remove("allowScripts");
+    if let Some(scripts) = fields.remove("scripts")
+        && scripts.get("postinstall").is_some()
+    {
+        fields.insert("hasInstallScript".to_owned(), json!(true));
+    }
+    if folder.rsplit_once('/').map(|(_, base)| base) == manifest["name"].as_str() {
+        fields.remove("name");
+    }
+    entry
 }
 
 fn tarball_route(manifest: &Value) -> String {
@@ -218,7 +235,7 @@ fn cases() -> Vec<Case> {
                     "packages/a",
                     workspace(
                         "a",
-                        json!({ "bin": { "a": "cli.js" }, "scripts": { "prepare": "exit 3" } }),
+                        json!({ "bin": { "a": "cli.js" }, "scripts": { "prepare": FAIL_IF_ASKED } }),
                     ),
                 ),
                 ("packages/b", workspace("@t/b", json!({}))),
@@ -241,7 +258,7 @@ fn cases() -> Vec<Case> {
                     "packages/a",
                     workspace(
                         "a",
-                        json!({ "bin": { "a": "cli.js" }, "scripts": { "postinstall": "exit 3" } }),
+                        json!({ "bin": { "a": "cli.js" }, "scripts": { "postinstall": FAIL_IF_ASKED } }),
                     ),
                 ),
                 ("packages/b", workspace("b", json!({}))),
@@ -302,6 +319,32 @@ fn cases() -> Vec<Case> {
     ]
 }
 
+struct Sides {
+    vanilla: PathBuf,
+    hooked: PathBuf,
+    label: String,
+}
+
+impl Sides {
+    fn assert_same_trees(&self, case: &Case, stderr: &str) {
+        let label = &self.label;
+        let folders = case.workspaces.iter().map(|(folder, _)| *folder);
+        for folder in folders.chain([""]) {
+            let [(npm_has_it, npm), (has_it, ours)] = [&self.vanilla, &self.hooked].map(|dir| {
+                let tree = dir.join(folder).join("node_modules");
+                (tree.exists(), snapshot_tree(&tree))
+            });
+            assert_eq!(has_it, npm_has_it, "{label}: `{folder}`\n{stderr}");
+            assert_trees_match_npm(&npm, &ours);
+        }
+        assert_eq!(
+            find_reflink_leftovers(&self.hooked),
+            Vec::<PathBuf>::new(),
+            "{label}"
+        );
+    }
+}
+
 #[test]
 fn a_failed_script_leaves_the_links_npm_leaves() {
     if !assert_npm_available()
@@ -316,56 +359,59 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
         if case.linked && !active_npm_supports_modern_linked_layout() {
             continue;
         }
-        let label = case.label;
         let side = |name: &str| scratch.path().join(format!("{name}-{index}"));
-        let [vanilla, hooked] = ["vanilla", "hooked"].map(side);
-        for dir in [&vanilla, &hooked] {
+        let sides = Sides {
+            vanilla: side("vanilla"),
+            hooked: side("hooked"),
+            label: case.label.to_owned(),
+        };
+        for dir in [&sides.vanilla, &sides.hooked] {
             served.write_project(dir, case);
         }
-        let plain = isolated_npm_cmd(&vanilla, scratch.path(), &side("vanilla-cache"))
-            .arg(case.command)
+        let run = |command: &str, code: i32| {
+            let plain = isolated_npm_cmd(&sides.vanilla, scratch.path(), &side("vanilla-cache"))
+                .arg(command)
+                .output()
+                .unwrap();
+            let fast = hooked_npm_cmd(
+                &sides.hooked,
+                scratch.path(),
+                &side("hooked-cache"),
+                &side("store"),
+                &hook,
+                true,
+            )
+            .arg(command)
             .output()
             .unwrap();
-        let fast = hooked_npm_cmd(
-            &hooked,
-            scratch.path(),
-            &side("hooked-cache"),
-            &side("store"),
-            &hook,
-            true,
-        )
-        .arg(case.command)
-        .output()
-        .unwrap();
-        let stderr = stderr_str(&fast);
-        assert_eq!(
-            plain.status.code(),
-            Some(3),
-            "{label}: {}",
-            stderr_str(&plain)
-        );
-        assert_eq!(fast.status.code(), Some(3), "{label}: {stderr}");
-        assert!(
-            stderr.contains("fast-path status=done"),
-            "{label}: {stderr}"
-        );
+            let label = format!("{}: {command}", case.label);
+            let (npm_stderr, stderr) = (stderr_str(&plain), stderr_str(&fast));
+            assert_eq!(plain.status.code(), Some(code), "{label}: {npm_stderr}");
+            assert_eq!(fast.status.code(), Some(code), "{label}: {stderr}");
+            assert!(
+                stderr.contains("fast-path status=done"),
+                "{label}: {stderr}"
+            );
+            assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {stderr}");
+            sides.assert_same_trees(case, &stderr);
+        };
 
-        let kept = snapshot_tree(&vanilla.join("node_modules"));
+        for dir in [&sides.vanilla, &sides.hooked] {
+            fs::write(dir.join("fails"), "").unwrap();
+        }
+        run(case.command, 3);
+        let kept = snapshot_tree(&sides.vanilla.join("node_modules"));
         for entry in case.npm_keeps {
-            assert!(kept.contains_key(*entry), "{label}: npm keeps {entry}");
+            assert!(
+                kept.contains_key(*entry),
+                "{}: npm keeps {entry}",
+                case.label
+            );
         }
-        let folders = case.workspaces.iter().map(|(folder, _)| *folder);
-        for folder in folders.chain([""]) {
-            let [npm, ours] = [&vanilla, &hooked].map(|dir| {
-                let tree = dir.join(folder).join("node_modules");
-                tree.exists().then(|| snapshot_tree(&tree))
-            });
-            assert_eq!(ours, npm, "{label}: `{folder}`\n{stderr}");
+
+        for dir in [&sides.vanilla, &sides.hooked] {
+            fs::remove_file(dir.join("fails")).unwrap();
         }
-        assert_eq!(
-            find_reflink_leftovers(&hooked),
-            Vec::<PathBuf>::new(),
-            "{label}"
-        );
+        run("install", 0);
     }
 }

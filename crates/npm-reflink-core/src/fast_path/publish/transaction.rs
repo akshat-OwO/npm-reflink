@@ -79,6 +79,10 @@ impl<'a> StagingGuard<'a> {
         }
     }
 
+    pub(crate) fn staged(&self, key: &str) -> Option<&Path> {
+        self.active.get(key).map(PathBuf::as_path)
+    }
+
     pub(crate) fn take(&mut self, key: &str) -> Option<PathBuf> {
         self.active.remove(key)
     }

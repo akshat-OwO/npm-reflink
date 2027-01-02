@@ -32,6 +32,7 @@ use crate::{
             unreviewed_in_tree,
         },
         store_access::{set_file_modified, touch_file_now},
+        unpackaged::holds_no_package,
     },
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenLockfileRewrite, NoopTree, hidden_lockfile_needs_format,
@@ -436,7 +437,11 @@ pub(crate) fn has_existing_tree_to_reconcile(
             .hold_what_npm_keeps(umask)
 }
 
-pub(crate) fn dir_has_existing_tree(nm_abs: &Path) -> bool {
+pub(crate) fn holds_packages(nm_abs: &Path) -> bool {
+    dir_has_existing_tree(nm_abs) && !holds_no_package(nm_abs)
+}
+
+fn dir_has_existing_tree(nm_abs: &Path) -> bool {
     let meta = match fs::symlink_metadata(nm_abs) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
