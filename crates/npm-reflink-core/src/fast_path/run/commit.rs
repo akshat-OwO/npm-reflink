@@ -170,6 +170,8 @@ pub(super) fn commit_publication(
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
                     keeps_bin_dir: false,
+                    links_before: BTreeMap::new(),
+                    replaced_bins: BTreeSet::new(),
                     linked_bins: None,
                 }
             })
@@ -388,9 +390,15 @@ pub(super) fn finish(
     result
         .published_trees
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
+    if let Some(trees) = unpackaged {
+        for tree in &mut result.published_trees {
+            tree.keeps_bin_dir = trees.keep_bin_dir(&tree.path);
+            tree.links_before = trees.links_of(&tree.path);
+            tree.replaced_bins = trees.replaced_bins_of(&tree.path);
+        }
+    }
     if !result.script_plan.is_empty() {
         for tree in &mut result.published_trees {
-            tree.keeps_bin_dir = unpackaged.is_some_and(|trees| trees.keep_bin_dir(&tree.path));
             if tree.path == "node_modules" {
                 tree.skipped_parent_dirs = plan.skipped_parent_dirs.iter().cloned().collect();
                 tree.is_linked_install = plan.is_linked();

@@ -404,13 +404,17 @@ fn finished(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
     {
         add_skips(ctx, &mut result);
     }
+    let changes_tree = || {
+        let changes =
+            npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status);
+        let trees = ctx.unpackaged.as_ref();
+        trees.map_or(changes, |trees| {
+            trees.npm_counts_as_changed(&ctx.plan, changes)
+        })
+    };
     result.runs_dependencies_scripts = !ctx.plan.ignore_scripts
         && ctx.manifests.root.has_dependencies_scripts()
-        && (npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status)
-            && ctx
-                .unpackaged
-                .as_ref()
-                .is_none_or(|trees| trees.changes_something(&ctx.plan))
+        && (changes_tree()
             || result.status == FastPathStatus::Noop && result.added + result.changed > 0);
     result
 }

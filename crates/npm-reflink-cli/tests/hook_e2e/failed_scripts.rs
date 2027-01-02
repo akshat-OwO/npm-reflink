@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Map, Value, json};
 
@@ -6,6 +9,8 @@ use super::*;
 
 const FAIL_IF_ASKED: &str =
     "mkdir -p \"$INIT_CWD/node_modules/made\"; if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
+
+const LINK_TO_THE_OTHER_PROJECT: &str = "cd \"$INIT_CWD/node_modules\" && rm -rf .bin @s && ln -s ../other/.bin .bin && ln -s ../other/@s @s && exit 3";
 
 fn registry_packages() -> Vec<Value> {
     vec![
@@ -24,6 +29,11 @@ fn registry_packages() -> Vec<Value> {
             "version": "1.0.0",
             "bin": { "badpre": "cli.js" },
             "scripts": { "preinstall": FAIL_IF_ASKED },
+        }),
+        json!({
+            "name": "relink",
+            "version": "1.0.0",
+            "scripts": { "preinstall": LINK_TO_THE_OTHER_PROJECT },
         }),
     ]
 }
@@ -76,7 +86,7 @@ impl Served {
             "name": "failing",
             "version": "1.0.0",
             "workspaces": case.workspaces.iter().map(|(folder, _)| folder).collect::<Vec<_>>(),
-            "allowScripts": { "bad": true, "badpre": true },
+            "allowScripts": { "bad": true, "badpre": true, "relink": true },
         });
         root.as_object_mut()
             .unwrap()
@@ -129,6 +139,27 @@ impl Served {
             fs::create_dir_all(dir.join("node_modules/.cache")).unwrap();
             fs::write(dir.join("node_modules/.cache/data"), "mine").unwrap();
         }
+        write_the_other_project(&dir.join("other"));
+        for (link, target) in case.links_before {
+            let link = dir.join("node_modules").join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target, link).unwrap();
+        }
+    }
+}
+
+fn write_the_other_project(dir: &Path) {
+    fs::create_dir_all(dir.join(".bin")).unwrap();
+    fs::create_dir_all(dir.join("@s/real")).unwrap();
+    write_json_file(
+        &dir.join("package.json"),
+        &json!({ "name": "other", "version": "1.0.0", "bin": { "tool": "cli.js" } }),
+    );
+    for file in ["cli.js", "@s/real/package.json"] {
+        fs::write(dir.join(file), "{}").unwrap();
+    }
+    for bin in ["real", "tool"] {
+        symlink(format!("../{bin}/cli.js"), dir.join(".bin").join(bin)).unwrap();
     }
 }
 
@@ -159,6 +190,8 @@ struct Case {
     command: &'static str,
     linked: bool,
     over_a_tree: bool,
+    links_before: &'static [(&'static str, &'static str)],
+    later_exit_codes: &'static [i32],
     root: Value,
     workspaces: Vec<(&'static str, Value)>,
     missing: Option<&'static str>,
@@ -182,6 +215,8 @@ fn cases() -> Vec<Case> {
             command: "ci",
             linked: false,
             over_a_tree: true,
+            links_before: &[],
+            later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "@s/real": "1", "bad": "1", "tool": "1" } }),
             workspaces: vec![
                 (
@@ -210,6 +245,8 @@ fn cases() -> Vec<Case> {
             command: "install",
             linked: false,
             over_a_tree: true,
+            links_before: &[],
+            later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "badpre": "1", "tool": "1" } }),
             workspaces: vec![(
                 "packages/w",
@@ -227,6 +264,8 @@ fn cases() -> Vec<Case> {
             command: "ci",
             linked: false,
             over_a_tree: true,
+            links_before: &[],
+            later_exit_codes: &[3, 0],
             root: json!({
                 "dependencies": { "tool": "1" },
                 "optionalDependencies": { "@t/foreign": "1" },
@@ -253,6 +292,8 @@ fn cases() -> Vec<Case> {
             command: "ci",
             linked: false,
             over_a_tree: false,
+            links_before: &[],
+            later_exit_codes: &[3, 0],
             root: json!({}),
             workspaces: vec![
                 (
@@ -273,6 +314,8 @@ fn cases() -> Vec<Case> {
             command: "ci",
             linked: false,
             over_a_tree: true,
+            links_before: &[],
+            later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "bad": "1" } }),
             workspaces: vec![
                 (
@@ -293,6 +336,8 @@ fn cases() -> Vec<Case> {
             command: "ci",
             linked: true,
             over_a_tree: true,
+            links_before: &[],
+            later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "bad": "1" } }),
             workspaces: vec![
                 (
@@ -317,6 +362,93 @@ fn cases() -> Vec<Case> {
             ],
             npm_keeps: &[".bin/bad", "bad"],
         },
+        Case {
+            label: "a postinstall over the links of a failed install",
+            command: "install",
+            linked: false,
+            over_a_tree: true,
+            links_before: &[
+                (".bin/gone", "../gone/cli.js"),
+                (".bin/w", "../@s/w/cli.js"),
+                ("@s/w", "../../packages/w"),
+                ("old", "../packages/gone"),
+                ("tool", "../other"),
+            ],
+            later_exit_codes: &[3, 0],
+            root: json!({ "dependencies": { "@s/real": "1", "bad": "1", "tool": "1" } }),
+            workspaces: vec![(
+                "packages/w",
+                workspace("@s/w", json!({ "bin": { "w": "cli.js" } })),
+            )],
+            missing: None,
+            packages: &[
+                ("node_modules/@s/real", "1.0.0"),
+                ("node_modules/bad", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &[
+                ".bin/bad",
+                ".bin/gone",
+                ".bin/real",
+                ".bin/w",
+                "@s/w",
+                "old",
+                "tool",
+            ],
+        },
+        Case {
+            label: "a preinstall over the links of a failed install",
+            command: "install",
+            linked: false,
+            over_a_tree: true,
+            links_before: &[
+                (".bin/gone", "../gone/cli.js"),
+                (".bin/tool", "../tool/cli.js"),
+                ("old", "../packages/gone"),
+            ],
+            later_exit_codes: &[3, 0],
+            root: json!({ "dependencies": { "badpre": "1", "tool": "1" } }),
+            workspaces: vec![],
+            missing: None,
+            packages: &[
+                ("node_modules/badpre", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &[".bin/gone", ".bin/tool", "old"],
+        },
+        Case {
+            label: "a linked install over links",
+            command: "install",
+            linked: true,
+            over_a_tree: true,
+            links_before: &[("old", "../packages/gone"), ("tool", "../other")],
+            later_exit_codes: &[3, 0],
+            root: json!({ "dependencies": { "bad": "1", "tool": "1" } }),
+            workspaces: vec![],
+            missing: None,
+            packages: &[
+                ("node_modules/bad", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &["bad", "old", "tool"],
+        },
+        Case {
+            label: "a preinstall that links to another project",
+            command: "install",
+            linked: false,
+            over_a_tree: true,
+            links_before: &[],
+            later_exit_codes: &[],
+            root: json!({ "dependencies": { "@s/real": "1", "relink": "1", "tool": "1" } }),
+            workspaces: vec![],
+            missing: None,
+            packages: &[
+                ("node_modules/@s/real", "1.0.0"),
+                ("node_modules/relink", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &[".bin"],
+        },
     ]
 }
 
@@ -338,6 +470,9 @@ impl Sides {
             assert_eq!(has_it, npm_has_it, "{label}: `{folder}`\n{stderr}");
             assert_trees_match_npm(&npm, &ours);
         }
+        let [npm, ours] =
+            [&self.vanilla, &self.hooked].map(|dir| snapshot_tree(&dir.join("other")));
+        assert_trees_match_npm(&npm, &ours);
         assert_eq!(
             find_reflink_leftovers(&self.hooked),
             Vec::<PathBuf>::new(),
@@ -413,9 +548,13 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
             );
         }
 
-        for dir in [&sides.vanilla, &sides.hooked] {
-            fs::remove_file(dir.join("fails")).unwrap();
+        for code in case.later_exit_codes {
+            if *code == 0 {
+                for dir in [&sides.vanilla, &sides.hooked] {
+                    fs::remove_file(dir.join("fails")).unwrap();
+                }
+            }
+            run("install", *code);
         }
-        run("install", 0);
     }
 }

@@ -11,6 +11,7 @@ pub(super) enum Start {
     OldTree,
     LargeOldTree,
     DotEntriesOnly,
+    OldLinks,
     Nothing,
 }
 
@@ -20,6 +21,14 @@ pub(super) struct Scenario {
     pub(super) command: &'static str,
     given: &'static str,
 }
+
+pub(super) const OLD_LINKS: [(&str, &str); 5] = [
+    (".bin/gone", "../gone/cli.js"),
+    (".bin/keep", "../elsewhere/cli.js"),
+    ("@added/old", "../../packages/ws"),
+    ("changer", "../packages/ws"),
+    ("old", "../packages/gone"),
+];
 
 pub(super) fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
     fs::create_dir_all(dir).unwrap();
@@ -48,6 +57,13 @@ pub(super) fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
     for file in f.dot_files() {
         fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
         fs::write(dir.join(file), file).unwrap();
+    }
+    if scenario.start == Start::OldLinks {
+        for (link, target) in OLD_LINKS {
+            let link = dir.join("node_modules").join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
     }
     if scenario.start == Start::LargeOldTree {
         for stray in 0..16 {

@@ -10,10 +10,15 @@ use serde::{Deserialize, Serialize};
 use crate::{
     eligibility::rfind_nm_sep,
     fast_path::{
-        materializer::PackageMaterializer, result::FastPathError, scripts::read_pkg_manifest,
+        in_place::CreatedDirs,
+        materializer::PackageMaterializer,
+        publish::{create_dir_symlink, transaction::is_real_dir},
+        result::FastPathError,
+        scripts::read_pkg_manifest,
     },
     fault,
     hidden_lockfile::join_posix,
+    umask::Umask,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +125,8 @@ pub(super) struct BinPass<'a> {
     pub(super) linked: LinkedBins,
     pub(super) is_linked_install: bool,
     pub(super) keeps_bin_dir: bool,
+    pub(super) links_before: &'a BTreeMap<String, String>,
+    pub(super) replaced_bins: &'a BTreeSet<String>,
 }
 
 pub(super) fn withdraw<'a>(
@@ -136,7 +143,7 @@ pub(super) fn withdraw<'a>(
             source,
         }
     };
-    let bins = pass.bins_linked_later(tree);
+    let bins = pass.bins_to_remove(tree);
     for bin in &bins {
         fault::step("rollback-bin-removed", || fs::remove_file(bin))
             .map_err(failed("remove_bin", bin))?;
@@ -168,22 +175,40 @@ pub(super) fn withdraw<'a>(
 }
 
 impl BinPass<'_> {
-    fn bins_linked_later(&self, tree: &Path) -> Vec<PathBuf> {
-        if self.linked == LinkedBins::Everything {
+    fn bins_to_remove(&self, tree: &Path) -> Vec<PathBuf> {
+        let bin_dir = tree.join(".bin");
+        if !is_real_dir(&bin_dir) {
             return Vec::new();
         }
-        fs::read_dir(tree.join(".bin"))
+        fs::read_dir(bin_dir)
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.path())
-            .filter(|bin| {
-                entry_led_to(bin).is_some_and(|entry| {
-                    self.linked == LinkedBins::Nothing
-                        || self.is_linked_after_packages(tree, &entry)
-                })
-            })
+            .filter(|bin| !self.was_there_before(bin))
+            .filter(|bin| self.replaces_a_bin(bin) || self.is_linked_later(tree, bin))
             .collect()
+    }
+
+    fn replaces_a_bin(&self, bin: &Path) -> bool {
+        bin.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| self.replaced_bins.contains(name))
+    }
+
+    fn is_linked_later(&self, tree: &Path, bin: &Path) -> bool {
+        entry_led_to(bin).is_some_and(|entry| match self.linked {
+            LinkedBins::Nothing => true,
+            LinkedBins::Packages => self.is_linked_after_packages(tree, &entry),
+            LinkedBins::Everything => false,
+        })
+    }
+
+    fn was_there_before(&self, bin: &Path) -> bool {
+        bin.file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| self.links_before.get(&format!(".bin/{name}")))
+            .is_some_and(|target| leads_to(bin, target))
     }
 
     fn is_linked_after_packages(&self, tree: &Path, entry: &Path) -> bool {
@@ -212,6 +237,42 @@ impl BinPass<'_> {
             .any(|declared| declared.contains_key(name))
         })
     }
+}
+
+fn leads_to(link: &Path, target: &str) -> bool {
+    fs::read_link(link).is_ok_and(|found| found == Path::new(target))
+}
+
+pub(super) fn restore_links(
+    tree: &Path,
+    links_before: &BTreeMap<String, String>,
+    is_linked_install: bool,
+    umask: Umask,
+) -> Result<(), FastPathError> {
+    for (path, target) in links_before {
+        let link = tree.join(path);
+        let Some(parent) = link.parent() else {
+            continue;
+        };
+        CreatedDirs::kept().ensure(parent, umask)?;
+        if !is_real_dir(parent) || leads_to(&link, target) {
+            continue;
+        }
+        match fs::symlink_metadata(&link) {
+            Ok(found) if !found.is_symlink() || is_linked_install || path.starts_with(".bin/") => {
+                continue;
+            }
+            Ok(_) => fs::remove_file(&link).map_err(|source| FastPathError::Io {
+                operation: "remove_link",
+                path: link.clone(),
+                source,
+            })?,
+            Err(_) => {}
+        }
+        create_dir_symlink(Path::new(target), &link)?;
+        fault::point("rollback-link-restored");
+    }
+    Ok(())
 }
 
 fn entry_led_to(bin: &Path) -> Option<PathBuf> {

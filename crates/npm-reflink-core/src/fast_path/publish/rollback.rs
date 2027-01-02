@@ -1,11 +1,14 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::leftovers::{BinPass, LinkedBins, MadeForPackages, folder_of_tree, withdraw};
+use super::leftovers::{
+    BinPass, LinkedBins, MadeForPackages, folder_of_tree, restore_links, withdraw,
+};
 use crate::{
     fast_path::{materializer::PackageMaterializer, result::FastPathError, scripts::PlannedScript},
     fault,
@@ -35,6 +38,10 @@ pub struct PublishedTree {
     pub is_linked_install: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_bin_dir: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links_before: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replaced_bins: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_bins: Option<LinkedBins>,
 }
@@ -59,6 +66,8 @@ impl PublishedTree {
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
                     keeps_bin_dir: false,
+                    links_before: BTreeMap::new(),
+                    replaced_bins: BTreeSet::new(),
                     linked_bins: None,
                 })
             })
@@ -158,8 +167,12 @@ pub fn rollback_publication(
                         linked: root.linked_bins.unwrap_or_default(),
                         is_linked_install: root.is_linked_install,
                         keeps_bin_dir: tree.keeps_bin_dir,
+                        links_before: &tree.links_before,
+                        replaced_bins: &tree.replaced_bins,
                     };
                     withdraw(&target, made.entries_of(&tree.path), &pass, materializer)?;
+                    let (is_linked, umask) = (root.is_linked_install, materializer.umask());
+                    restore_links(&target, &tree.links_before, is_linked, umask)?;
                 }
             }
             _ => {

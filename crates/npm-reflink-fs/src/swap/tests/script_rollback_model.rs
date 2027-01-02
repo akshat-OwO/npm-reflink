@@ -7,6 +7,7 @@ enum Phase {
     Published,
     Withdrawing,
     AsideFull,
+    Restoring,
     RolledBack,
     Stopped,
     Crashed,
@@ -19,6 +20,7 @@ struct RollbackState {
     has_lockfile: bool,
     in_tree: u8,
     aside: Option<u8>,
+    has_old_links: bool,
     phase: Phase,
 }
 
@@ -30,6 +32,7 @@ enum RollbackAction {
     MoveFails,
     AllMoved,
     DeleteAside,
+    RestoreLinks,
     Crash,
     BeginRecover,
     SweepAside,
@@ -56,6 +59,7 @@ impl Model for ScriptRollbackModel {
             has_lockfile: true,
             in_tree: ALL_PACKAGES,
             aside: None,
+            has_old_links: false,
             phase: Phase::Published,
         }]
     }
@@ -86,6 +90,10 @@ impl Model for ScriptRollbackModel {
             }
             Phase::AsideFull => {
                 actions.push(RollbackAction::DeleteAside);
+                actions.push(RollbackAction::Crash);
+            }
+            Phase::Restoring => {
+                actions.push(RollbackAction::RestoreLinks);
                 actions.push(RollbackAction::Crash);
             }
             Phase::RolledBack if state.has_lockfile => {
@@ -119,6 +127,10 @@ impl Model for ScriptRollbackModel {
             }
             RollbackAction::DeleteAside => {
                 next.aside = None;
+                next.phase = Phase::Restoring;
+            }
+            RollbackAction::RestoreLinks => {
+                next.has_old_links = true;
                 next.phase = Phase::RolledBack;
             }
             RollbackAction::Crash => next.phase = Phase::Crashed,
@@ -147,6 +159,9 @@ impl Model for ScriptRollbackModel {
             }),
             Property::<Self>::always("a_finished_rollback_leaves_no_package", |_, s| {
                 s.phase != Phase::RolledBack || s.in_tree == 0
+            }),
+            Property::<Self>::always("a_finished_rollback_puts_the_old_links_back", |_, s| {
+                s.phase != Phase::RolledBack || s.has_old_links
             }),
             Property::<Self>::sometimes("finishes", |_, s| {
                 s.phase == Phase::RolledBack && !s.has_lockfile
