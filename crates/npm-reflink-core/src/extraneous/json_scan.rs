@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub(crate) struct Member {
     pub(crate) key: String,
     pub(crate) key_start: usize,
@@ -17,20 +19,55 @@ pub(crate) fn skip_ws(b: &[u8], mut i: usize) -> usize {
 
 pub(crate) fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
     let mut j = i + 1;
-    while let Some(&c) = b.get(j) {
-        match c {
-            b'"' => return Ok(j + 1),
-            b'\\' => j += 2,
-            _ => j += 1,
+    while let Some(offset) = memchr::memchr2(b'"', b'\\', b.get(j..).unwrap_or_default()) {
+        j += offset;
+        if b[j] == b'"' {
+            return Ok(j + 1);
         }
+        j += 2;
     }
     Err("unterminated string in the lockfile".to_owned())
+}
+
+fn decode_key(quoted: &[u8]) -> Result<Cow<'_, str>, String> {
+    let text = std::str::from_utf8(quoted)
+        .map_err(|_| "malformed object key in the lockfile".to_owned())?;
+    if quoted.iter().all(|&c| c >= 0x20 && c != b'\\') {
+        return Ok(Cow::Borrowed(&text[1..text.len() - 1]));
+    }
+    serde_json::from_str(text)
+        .map(Cow::Owned)
+        .map_err(|_| "malformed object key in the lockfile".to_owned())
+}
+
+fn skip_object(b: &[u8], i: usize) -> Result<usize, String> {
+    let mut j = skip_ws(b, i + 1);
+    if b.get(j) == Some(&b'}') {
+        return Ok(j + 1);
+    }
+    loop {
+        if b.get(j) != Some(&b'"') {
+            return Err("malformed object key in the lockfile".to_owned());
+        }
+        let key_end = scan_string(b, j)?;
+        decode_key(&b[j..key_end])?;
+        let colon = skip_ws(b, key_end);
+        if b.get(colon) != Some(&b':') {
+            return Err("malformed object in the lockfile".to_owned());
+        }
+        j = skip_ws(b, scan_value(b, skip_ws(b, colon + 1))?);
+        match b.get(j) {
+            Some(b',') => j = skip_ws(b, j + 1),
+            Some(b'}') => return Ok(j + 1),
+            _ => return Err("malformed object in the lockfile".to_owned()),
+        }
+    }
 }
 
 fn scan_value(b: &[u8], i: usize) -> Result<usize, String> {
     match b.get(i) {
         Some(b'"') => scan_string(b, i),
-        Some(b'{') => object_members(b, i).map(|(_, end)| end),
+        Some(b'{') => skip_object(b, i),
         Some(b'[') => {
             let mut j = skip_ws(b, i + 1);
             if b.get(j) == Some(&b']') {
@@ -73,10 +110,7 @@ pub(crate) fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize),
             return Err("malformed object key in the lockfile".to_owned());
         }
         let key_end = scan_string(b, j)?;
-        let key: String = std::str::from_utf8(&b[j..key_end])
-            .ok()
-            .and_then(|k| serde_json::from_str(k).ok())
-            .ok_or("malformed object key in the lockfile")?;
+        let key = decode_key(&b[j..key_end])?.into_owned();
         let colon = skip_ws(b, key_end);
         if b.get(colon) != Some(&b':') {
             return Err("malformed object in the lockfile".to_owned());

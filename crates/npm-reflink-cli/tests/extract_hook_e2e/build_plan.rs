@@ -32,6 +32,7 @@ function tree(spec, where = ROOT) {
       package: {
         name, dependencies: deps(s.deps), peerDependencies: deps(s.peers),
         scripts: s.scripts || {}, bundleDependencies: s.bundleDependencies, bin: s.bin,
+        gypfile: s.gypfile,
       },
       get hasInstallScript() {
         const sc = this.package.scripts;
@@ -89,8 +90,29 @@ const linking = (link, kept) => {
   );
   return { bins: found.bins.map((file) => path.basename(file)), unlinked: found.key.unlinkedBins };
 };
+const gypDecision = (gypPackage, loaded, installed) => {
+  const where = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'gyp-'));
+  const scripts = { postinstall: 'x' };
+  const dir = path.join(where, 'node_modules', gypPackage);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'binding.gyp'), '{}');
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ gypfile: installed, scripts }));
+  const spec = {
+    'node_modules/p': { integrity: sri(1), deps: ['d'], scripts },
+    'node_modules/d': { integrity: sri(2), scripts },
+  };
+  spec[`node_modules/${gypPackage}`].gypfile = loaded;
+  const found = plan(tree(spec, where)).find((c) => c.location === 'node_modules/p');
+  return { subtree: found.key.subtree, events: found.events };
+};
 const out = {
   base: digest(base),
+  gypForced: gypDecision('p', undefined, false),
+  gypDependencySuppressed: gypDecision('d', false, undefined),
+  gypAgreed: ['p', 'd'].flatMap((name) => [
+    gypDecision(name, undefined, undefined).subtree,
+    gypDecision(name, false, false).subtree,
+  ]),
   key: candidate && candidate.key,
   events: candidate && candidate.events,
   candidates: plan(tree(base)).map((c) => c.location),
@@ -179,6 +201,22 @@ process.stdout.write(JSON.stringify(out));
     );
     let base = "bd45670e45bf859d877a1899c1bc509098daaeaf2d1382adddc0ce81bf834004";
     assert_eq!(r["base"], base, "{r}");
+    assert_eq!(
+        r["gypForced"],
+        json!({
+            "subtree": "66e2c0416fb2cffb8dc6168685bb9c2b404dde90aa3e470139a18745cdc44d52",
+            "events": ["install", "postinstall"],
+        }),
+        "npm builds although the installed manifest denies it"
+    );
+    assert_eq!(
+        r["gypDependencySuppressed"]["subtree"],
+        "c93305f71bf05d361a055474efaca7dba39309363a4ca4af011cd943636e9c97",
+        "npm skips a dependency's build that the installed manifest allows"
+    );
+    let agreed = r["gypAgreed"].as_array().unwrap();
+    assert!(agreed.iter().all(|key| *key == agreed[0]), "{r}");
+    assert_ne!(agreed[0], r["gypForced"]["subtree"]);
     assert_eq!(r["candidates"], json!(["node_modules/p"]));
     assert_eq!(r["events"], json!(["install"]));
     let sri1 = format!("sha512-{}", "AQEB".repeat(21) + "AQ==");

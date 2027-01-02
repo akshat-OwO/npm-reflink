@@ -222,7 +222,6 @@ impl BinPhaseSlots {
 pub(crate) fn fresh_bin_phases(
     plan: &Plan,
     dep_runs: &[NodeScriptInfo<'_>],
-    link_runs: &[NodeScriptInfo<'_>],
     slots: BinPhaseSlots,
     planned_bins: &[PlannedBinLink],
 ) -> Vec<BinPhase> {
@@ -248,19 +247,14 @@ pub(crate) fn fresh_bin_phases(
         owners
     }
     let deps = owners(plan, dep_runs, &[LifecycleEvent::Preinstall]);
-    let scripts_precede_links = link_runs
-        .iter()
-        .flat_map(|info| &info.events)
-        .any(|(event, _)| matches!(event, LifecycleEvent::Preinstall | LifecycleEvent::Prepare));
     let bins = planned_bins
         .iter()
         .filter(|bin| {
-            let waits_for_scripts = if bin.in_links_pass(plan) {
-                scripts_precede_links
+            if bin.in_links_pass(plan) || bin.leads_to_the_project() {
+                slots.links > 0
             } else {
                 deps.contains(bin.node_path.as_str())
-            };
-            waits_for_scripts || (slots.links > 0 && bin.leads_to_the_project())
+            }
         })
         .cloned()
         .collect();

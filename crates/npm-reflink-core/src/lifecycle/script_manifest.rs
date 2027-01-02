@@ -47,6 +47,13 @@ impl ScriptManifest {
         self
     }
 
+    pub(crate) fn with_gypfile_false(mut self, gypfile_false: bool) -> Self {
+        if gypfile_false {
+            self.0.insert("gypfile".to_owned(), Value::Bool(false));
+        }
+        self
+    }
+
     pub(crate) fn variables(&self) -> BTreeMap<String, String> {
         package_variables(&self.fields()).into_iter().collect()
     }

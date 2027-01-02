@@ -245,6 +245,51 @@ fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
 }
 
 #[test]
+fn a_lockfile_with_malformed_json_is_rejected_at_every_depth() {
+    let malformed: [(&str, &[u8]); 9] = [
+        ("unknown escape", br#""\x":1"#),
+        ("lone surrogate", br#""\ud800":1"#),
+        ("control character", b"\"a\tb\":1"),
+        ("invalid UTF-8", b"\"\xff\":1"),
+        ("unquoted key", b"a:1"),
+        ("no colon", br#""a" 1"#),
+        ("no value", br#""a":"#),
+        ("trailing comma", br#""a":1,"#),
+        ("unterminated key", br#""a"#),
+    ];
+    for (case, member) in malformed {
+        for (open, close) in [("{", "}"), (r#"{"o":{"#, "}}"), (r#"{"l":[{"#, "}]}")] {
+            let text = [open.as_bytes(), member, close.as_bytes()].concat();
+            assert!(object_members(&text, 0).is_err(), "{case} in {open}");
+        }
+    }
+}
+
+#[test]
+fn lockfile_keys_are_decoded_and_kept_in_order_with_duplicates() {
+    let raw = r#"{"a":1,"\u0061":{"\"}":[{}]},"é":"\\","\u00e9\/":[],"a":null}"#;
+    let (members, end) = object_members(raw.as_bytes(), 0).unwrap();
+    let found: Vec<(&str, &str, &str)> = members
+        .iter()
+        .map(|m| {
+            let quoted = &raw[m.key_start..m.value_start - 1];
+            (m.key.as_str(), quoted, &raw[m.value_start..m.value_end])
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("a", r#""a""#, "1"),
+            ("a", r#""\u0061""#, r#"{"\"}":[{}]}"#),
+            ("é", r#""é""#, r#""\\""#),
+            ("é/", r#""\u00e9\/""#, "[]"),
+            ("a", r#""a""#, "null"),
+        ]
+    );
+    assert_eq!(end, raw.len());
+}
+
+#[test]
 fn prunes_the_legacy_tree_and_drops_emptied_dependencies() {
     let full = serde_json::json!({
         "dependencies": {

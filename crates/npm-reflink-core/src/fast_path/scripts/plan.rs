@@ -18,9 +18,11 @@ use crate::{
                 decide_link_script, folder_events, linked_events_for_install,
                 queue_omitted_link_runs, unreviewed_folders,
             },
-            make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
+            make_unreviewed_entry, npm_runs_ignored_prepare, push_linked_unreviewed,
+            read_pkg_install_scripts, read_pkg_install_scripts_for_package,
             rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
-            script_manifest, script_package_for_node, workspace_events_for_install,
+            script_manifest, script_package_for_node, sort_unreviewed_scripts,
+            workspace_events_for_install,
         },
     },
     hidden_lockfile::join_posix,
@@ -88,17 +90,16 @@ pub(crate) fn resolve_plan_scripts(
                         })?;
                 let entry_dir = entry.path();
                 let has_binding_gyp = entry_dir.join("binding.gyp").is_file();
+                let gypfile_false = plan.has_gypfile_false(&node.path);
                 if !node.mutable {
-                    if !has_binding_gyp {
+                    if !has_binding_gyp || gypfile_false {
                         continue;
                     }
                     gyp.insert(node.path.clone());
                 }
 
-                let listed = read_pkg_install_scripts(
-                    entry_dir,
-                    node.mutable && git_locations.contains(&node.path),
-                );
+                let is_git = node.mutable && git_locations.contains(&node.path);
+                let listed = read_pkg_install_scripts_for_package(entry_dir, is_git, gypfile_false);
                 let events: Vec<(LifecycleEvent, String)> = listed
                     .iter()
                     .filter(|(event, _)| *event != LifecycleEvent::Prepare)
@@ -116,7 +117,16 @@ pub(crate) fn resolve_plan_scripts(
                             }
                             Decision::Skip(_) => {}
                         }
-                        if policy.is_unreviewed(&script_pkg) {
+                        if plan.is_linked() {
+                            push_linked_unreviewed(
+                                plan,
+                                node,
+                                entry_dir,
+                                is_git,
+                                policy,
+                                &mut unreviewed_scripts,
+                            );
+                        } else if policy.is_unreviewed(&script_pkg) {
                             let sentinel = vec![(
                                 LifecycleEvent::Install,
                                 "(install scripts present)".to_owned(),
@@ -131,7 +141,16 @@ pub(crate) fn resolve_plan_scripts(
                     Decision::Fallback(reason) => return Ok(ScriptPlanOutcome::Fallback(reason)),
                     Decision::Run => {
                         mutable_paths.insert(node.path.clone());
-                        if policy.is_unreviewed(&script_pkg) {
+                        if plan.is_linked() {
+                            push_linked_unreviewed(
+                                plan,
+                                node,
+                                entry_dir,
+                                is_git,
+                                policy,
+                                &mut unreviewed_scripts,
+                            );
+                        } else if policy.is_unreviewed(&script_pkg) {
                             unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &listed));
                         }
                         if !events.is_empty() {
@@ -147,7 +166,18 @@ pub(crate) fn resolve_plan_scripts(
                         }
                     }
                     Decision::Skip(SkipReason::Unreviewed) => {
-                        unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &listed));
+                        if plan.is_linked() {
+                            push_linked_unreviewed(
+                                plan,
+                                node,
+                                entry_dir,
+                                is_git,
+                                policy,
+                                &mut unreviewed_scripts,
+                            );
+                        } else {
+                            unreviewed_scripts.push(make_unreviewed_entry(&script_pkg, &listed));
+                        }
                     }
                     Decision::Skip(_) => {}
                 }
@@ -266,8 +296,8 @@ pub(crate) fn resolve_plan_scripts(
     let planned_bins = plan_bin_links(plan)?;
     let (scripts, script_plan, slots) =
         assemble_rebuild_ordered_scripts(plan, &mut dep_runs, &mut link_runs, &planned_bins);
-    let bin_phases = fresh_bin_phases(plan, &dep_runs, &link_runs, slots, &planned_bins);
-    unreviewed_scripts.sort_by(|a, b| plan.compare_as_npm_lists(&a.location, &b.location));
+    let bin_phases = fresh_bin_phases(plan, &dep_runs, slots, &planned_bins);
+    sort_unreviewed_scripts(&mut unreviewed_scripts, plan, lockfile_raw);
 
     Ok(ScriptPlanOutcome::Ready(ResolvedPlanScripts {
         scripts,

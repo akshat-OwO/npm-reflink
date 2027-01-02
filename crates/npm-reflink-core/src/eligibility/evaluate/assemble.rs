@@ -350,6 +350,7 @@ pub(super) fn assemble(
         top_entries,
         workspace_entry_text,
         built_with_gyp,
+        gypfile_false: BTreeSet::new(),
     };
     if plan.install_strategy == InstallStrategy::Linked && config.supports_modern_linked_layout() {
         match crate::linked::build_linked_plan(
