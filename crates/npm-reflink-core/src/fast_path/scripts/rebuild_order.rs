@@ -98,7 +98,7 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
             None => (None, None, false, false, false, false, &[][..]),
         };
         let (optional_remove_paths, optional_remove_uncounted_paths, optional_remove_bins) =
-            if optional {
+            if optional && !info.omitted_link {
                 let paths = if optional_set.is_empty() {
                     vec![info.location.clone()]
                 } else {
@@ -146,6 +146,7 @@ pub(crate) fn assemble_rebuild_ordered_scripts(
             event,
             is_workspace: info.is_workspace,
             links_pass,
+            omitted_link: info.omitted_link,
             resolved,
             resolved_unset: info.node.is_none(),
             integrity,

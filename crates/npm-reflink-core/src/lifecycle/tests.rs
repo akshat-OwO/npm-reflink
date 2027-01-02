@@ -732,3 +732,42 @@ fn spawn_errors_distinguish_missing_and_non_executable_shells() {
         assert_eq!(failure.spawn_errno, Some(expected), "{shell}");
     }
 }
+
+#[test]
+fn failing_optional_omitted_link_keeps_running_later_events() {
+    let mut project = Project::new();
+    let log = project.dir.path().join("events.log");
+    let record = |tag: &str, exit: &str| {
+        format!(
+            "printf '{tag}\\n' >> '{}'{}",
+            log.display(),
+            if exit.is_empty() {
+                String::new()
+            } else {
+                format!("; exit {exit}")
+            }
+        )
+    };
+    project.script(
+        "opt-link",
+        "install",
+        &record("install", "1"),
+        json!({ "optional": true, "omittedLink": true, "isWorkspace": true, "linksPass": true }),
+    );
+    project.script(
+        "opt-link",
+        "postinstall",
+        &record("postinstall", ""),
+        json!({ "optional": true, "omittedLink": true, "isWorkspace": true, "linksPass": true }),
+    );
+    let host = RecordingHost::default();
+    run(&project.job(json!({})), &host).unwrap();
+    assert!(
+        !host
+            .notices()
+            .iter()
+            .any(|n| matches!(n, LifecycleNotice::OptionalFailed { .. })),
+        "omitted optional link failure must not emit OptionalFailed"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "install\npostinstall\n");
+}

@@ -296,6 +296,14 @@ async function finishFastPath(h, f, api, served = null) {
               `optional script failed (${item.location} ${item.event}):` +
                 ` ${scriptErr && scriptErr.message}`,
             );
+            if (item.omittedLink) {
+              log.verbose(
+                'reify',
+                'failed optional dependency',
+                path.resolve(where, item.location),
+              );
+              return;
+            }
             trashFailedOptional(item, where, path, log, {
               locations: trashedLocations,
               uncounted: trashedUncountedLocations,

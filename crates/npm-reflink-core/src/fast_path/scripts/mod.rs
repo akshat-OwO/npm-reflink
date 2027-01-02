@@ -66,6 +66,8 @@ pub struct PlannedScript {
     pub is_workspace: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub links_pass: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omitted_link: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -288,6 +290,7 @@ pub(crate) struct NodeScriptInfo<'a> {
     pub(crate) cwd_rel: String,
     pub(crate) manifest: Option<ScriptManifest>,
     pub(crate) is_workspace: bool,
+    pub(crate) omitted_link: bool,
     pub(crate) events: Vec<(LifecycleEvent, String)>,
 }
 

@@ -15,7 +15,8 @@ use crate::{
             LifecycleEvent, NodeScriptInfo, ResolvedPlanScripts, ScriptPlanOutcome,
             decide_linked_workspace,
             links::{
-                decide_link_script, folder_events, linked_events_for_install, unreviewed_folders,
+                decide_link_script, folder_events, linked_events_for_install,
+                queue_omitted_link_runs, unreviewed_folders,
             },
             make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
             rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
@@ -140,6 +141,7 @@ pub(crate) fn resolve_plan_scripts(
                                 cwd_rel: node.path.clone(),
                                 manifest: script_manifest(plan, node, lockfile_raw),
                                 is_workspace: false,
+                                omitted_link: false,
                                 events,
                             });
                         }
@@ -194,6 +196,7 @@ pub(crate) fn resolve_plan_scripts(
                             cwd_rel: node.path.clone(),
                             manifest: None,
                             is_workspace: false,
+                            omitted_link: false,
                             events,
                         });
                     }
@@ -219,6 +222,7 @@ pub(crate) fn resolve_plan_scripts(
                             cwd_rel: link_target.clone(),
                             manifest: None,
                             is_workspace: true,
+                            omitted_link: false,
                             events,
                         });
                     }
@@ -226,6 +230,12 @@ pub(crate) fn resolve_plan_scripts(
                 }
             }
         }
+    }
+
+    if let Some(reason) =
+        queue_omitted_link_runs(cwd, plan, manifests, policy, npm_major, &mut link_runs)
+    {
+        return Ok(ScriptPlanOutcome::Fallback(reason));
     }
 
     if let Some(linked) = plan.linked.as_ref()
@@ -300,6 +310,7 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
                 cwd_rel: String::new(),
                 manifest: None,
                 is_workspace: true,
+                omitted_link: false,
                 events,
             });
         }
@@ -358,6 +369,7 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
                     cwd_rel: ws_rel.to_owned(),
                     manifest: None,
                     is_workspace: true,
+                    omitted_link: false,
                     events,
                 };
                 if store_link {
@@ -371,10 +383,12 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
         None
     };
 
+    let mut occupied: BTreeSet<&str> = BTreeSet::new();
     for node in &plan.nodes {
         let PlannedNodeKind::Link { link_target } = &node.kind else {
             continue;
         };
+        occupied.insert(node.path.as_str());
         if !events_by_ws.contains_key(link_target.as_str()) {
             continue;
         }
@@ -384,7 +398,10 @@ pub(crate) fn queue_linked_workspace_runs<'a>(
         }
     }
     for (ws_rel, ws_meta) in &linked.workspaces {
-        if ws_meta.declared_at_root || !events_by_ws.contains_key(ws_rel.as_str()) {
+        if ws_meta.declared_at_root
+            || !events_by_ws.contains_key(ws_rel.as_str())
+            || occupied.contains(ws_meta.rebuild_link_location.as_str())
+        {
             continue;
         }
         if let Some(reason) = queue(&ws_meta.rebuild_link_location, ws_rel, false) {

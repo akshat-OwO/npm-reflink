@@ -374,6 +374,9 @@ fn handle_script_outcome<H: LifecycleHost>(
     let script = &runner.job.scripts[index];
     match outcome {
         Err(LifecycleError::Script(failure)) if script.optional => {
+            if script.omitted_link {
+                return Ok(());
+            }
             progress.trash(script);
             runner.tell(&LifecycleNotice::OptionalFailed {
                 script: index,

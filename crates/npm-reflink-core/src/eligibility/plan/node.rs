@@ -1,5 +1,62 @@
 use super::*;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOutPackage {
+    pub version: Option<String>,
+    pub integrity: Option<String>,
+    pub resolved: Option<String>,
+    pub bins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EntryTexts {
+    buf: String,
+    ends: Vec<(usize, usize)>,
+}
+
+impl EntryTexts {
+    pub(in crate::eligibility) fn push(&mut self, loc: &str, text: &str) {
+        self.buf.push_str(loc);
+        let loc_end = self.buf.len();
+        self.buf.push_str(text);
+        self.ends.push((loc_end, self.buf.len()));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut start = 0;
+        self.ends.iter().map(move |&(loc_end, end)| {
+            let item = (&self.buf[start..loc_end], &self.buf[loc_end..end]);
+            start = end;
+            item
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceLinkBins {
+    pub(crate) bins: BTreeMap<String, String>,
+    pub(crate) linked: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OmittedLinks {
+    pub(crate) nodes: Vec<PlannedNode>,
+    pub(crate) unless_installed: bool,
+}
+
+impl Plan {
+    pub(crate) fn omitted_links_to_rebuild<'p>(
+        &'p self,
+        cwd: &Path,
+    ) -> impl Iterator<Item = &'p PlannedNode> {
+        let skips_installed =
+            self.omitted_links.unless_installed && self.command != InstallCommand::Ci;
+        self.omitted_links.nodes.iter().filter(move |link| {
+            !skips_installed || std::fs::symlink_metadata(cwd.join(&link.path)).is_err()
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryManifest {
     pub package_name: String,
