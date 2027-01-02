@@ -12,4 +12,6 @@ mod rollback;
 mod script_isolation;
 mod script_names;
 mod store_entries;
+#[cfg(unix)]
+mod unpackaged;
 mod unshipped;

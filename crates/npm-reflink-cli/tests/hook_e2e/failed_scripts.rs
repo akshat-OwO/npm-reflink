@@ -4,7 +4,8 @@ use serde_json::{Map, Value, json};
 
 use super::*;
 
-const FAIL_IF_ASKED: &str = "if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
+const FAIL_IF_ASKED: &str =
+    "mkdir -p \"$INIT_CWD/node_modules/made\"; if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
 
 fn registry_packages() -> Vec<Value> {
     vec![
@@ -355,6 +356,7 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
     let served = Served::start();
     let scratch = TempDir::new().unwrap();
     let hook = write_isolated_hook(&scratch.path().join("home"));
+    let npm_counts_skipped = !npm_is_before([11, 3, 0]) && npm_is_before([11, 6, 2]);
     for (index, case) in cases().iter().enumerate() {
         if case.linked && !active_npm_supports_modern_linked_layout() {
             continue;
@@ -392,7 +394,9 @@ fn a_failed_script_leaves_the_links_npm_leaves() {
                 stderr.contains("fast-path status=done"),
                 "{label}: {stderr}"
             );
-            assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {stderr}");
+            if !(npm_counts_skipped && case.root.get("optionalDependencies").is_some()) {
+                assert_eq!(npm_summary(&fast), npm_summary(&plain), "{label}: {stderr}");
+            }
             sides.assert_same_trees(case, &stderr);
         };
 

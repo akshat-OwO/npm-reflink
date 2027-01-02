@@ -23,7 +23,14 @@ npm ignores a Hidden Lockfile that is missing, older than a package folder, or f
 - the tree has links, workspaces, bundles, extraneous packages or packages with their own shrinkwrap;
 - an added or replaced package has install scripts and scripts are on.
 
-If `package-lock.json` is up to date, npm doesn't have to resolve, and an unusable Hidden Lockfile still sends the update to npm.
+If `package-lock.json` is up to date, npm doesn't have to resolve, and an unusable Hidden Lockfile still sends the update to npm, unless the tree holds no package.
+
+A `node_modules` without packages and without a Hidden Lockfile is what [a failed script](#scripts) leaves: links, `.bin` and files that scripts made. The Fast-Path builds a new tree beside it, as for an empty folder, and matches what npm does with the rest:
+
+- A link that is right and has its commands isn't counted. One that lacks a command, or points elsewhere, counts as changed.
+- With a hoisted tree, anything else without a dot in front is removed and counted. With `install-strategy=linked`, files and folders stay, and old links go uncounted.
+- `.bin` links of packages that are gone stay with a hoisted tree.
+- npm makes a command executable only when it makes its link. A `.bin` link that is already there keeps the file's mode from the tarball.
 
 npm handles the update itself in these cases:
 
