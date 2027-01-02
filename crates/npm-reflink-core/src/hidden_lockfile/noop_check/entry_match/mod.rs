@@ -89,41 +89,56 @@ pub(super) fn hidden_entries_match_linked(
 }
 
 fn differs_only_in_left_out_lines(hidden: &str, locked: &str) -> bool {
-    let (mut hidden, mut locked) = (hidden.as_bytes(), locked.as_bytes());
-    while hidden != locked {
-        let Some(differs_at) = hidden.iter().zip(locked).position(|(a, b)| a != b) else {
+    let (mut hidden, locked) = (hidden.as_bytes(), locked.as_bytes());
+    let first_nested = memchr::memchr2(b'{', b'[', locked.get(1..).unwrap_or_default())
+        .map_or(locked.len(), |at| at + 1);
+    let mut compared = 0;
+    while hidden != &locked[compared..] {
+        let rest = &locked[compared..];
+        let Some(differs_at) = hidden.iter().zip(rest).position(|(a, b)| a != b) else {
             return false;
         };
-        if (hidden[differs_at], locked[differs_at]) == (b'\n', b',') {
+        if (hidden[differs_at], rest[differs_at]) == (b'\n', b',') {
             hidden = &hidden[differs_at..];
-            locked = &locked[differs_at + 1..];
+            compared += differs_at + 1;
             continue;
         }
-        let Some(line) = memchr::memrchr(b'\n', &locked[..differs_at]) else {
+        let Some(line) = memchr::memrchr(b'\n', &rest[..differs_at]) else {
             return false;
         };
-        let Some(line_len) = memchr::memchr(b'\n', &locked[line + 1..]) else {
+        let Some(line_len) = memchr::memchr(b'\n', &rest[line + 1..]) else {
             return false;
         };
         let next_line = line + 1 + line_len;
-        if !is_left_out_field(&locked[line + 1..next_line]) {
+        if compared + next_line > first_nested || !is_one_left_out_field(&rest[line + 1..next_line])
+        {
             return false;
         }
         hidden = &hidden[line..];
-        locked = &locked[next_line..];
+        compared += next_line;
     }
     true
 }
 
-fn is_left_out_field(line: &[u8]) -> bool {
-    line.trim_ascii_start()
-        .strip_prefix(b"\"")
-        .and_then(|field| field.split(|&byte| byte == b'"').next())
-        .is_some_and(|key| {
-            SINGLE_LINE_FIELDS_LEFT_OUT
-                .iter()
-                .any(|left_out| left_out.as_bytes() == key)
-        })
+fn is_one_left_out_field(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    let Some(field) = line.strip_suffix(b",").unwrap_or(line).strip_prefix(b"\"") else {
+        return false;
+    };
+    SINGLE_LINE_FIELDS_LEFT_OUT.iter().any(|left_out| {
+        field
+            .strip_prefix(left_out.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"\":"))
+            .is_some_and(|value| is_plain_value(value.trim_ascii_start()))
+    })
+}
+
+fn is_plain_value(value: &[u8]) -> bool {
+    matches!(value, b"true" | b"false")
+        || value
+            .strip_prefix(b"\"")
+            .and_then(|text| text.strip_suffix(b"\""))
+            .is_some_and(|text| memchr::memchr2(b'"', b'\\', text).is_none())
 }
 
 fn json_slice_eq(a: &str, b: &str) -> bool {
