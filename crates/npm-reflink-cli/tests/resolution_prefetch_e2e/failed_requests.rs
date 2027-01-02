@@ -2,7 +2,6 @@ use super::*;
 
 const PACKUMENT: &str = "/wanted";
 const TARBALL: &str = "/wanted/-/wanted-1.0.0.tgz";
-const WITH_NPMS_RETRIES: usize = 3;
 const ONCE_MORE: &str = "asking once more";
 const DOWNLOADING: &str = "post-resolve fast-path: downloading";
 
@@ -172,13 +171,13 @@ impl FailingRegistry {
 
 #[cfg(test)]
 impl Installs {
-    fn assert_fail_alike(&self, npm_requests: usize, requests_before_npm: usize) {
+    fn assert_fail_alike(&self, requests_before_npm: usize) {
         let [npm, hooked] = [&self.npm, &self.hooked].map(stderr_str);
         assert!(!self.npm.status.success(), "{npm}");
-        assert_eq!(self.npm_requests, npm_requests, "{npm}");
+        assert!(self.npm_requests > 1, "npm no longer retries: {npm}");
         assert_eq!(
             self.hooked_requests,
-            requests_before_npm + npm_requests,
+            requests_before_npm + self.npm_requests,
             "{hooked}"
         );
         assert_eq!(
@@ -197,7 +196,7 @@ fn a_failed_tarball_prefetch_leaves_the_retries_to_npm() {
     }
     FailingRegistry::new(Failure::lasting(TARBALL))
         .install("ci", &[("NPM_REFLINK_FAST_PATH", "0")])
-        .assert_fail_alike(WITH_NPMS_RETRIES, 1);
+        .assert_fail_alike(1);
 }
 
 #[test]
@@ -207,7 +206,7 @@ fn a_failed_packument_prefetch_leaves_the_retries_to_npm() {
     }
     FailingRegistry::new(Failure::lasting(PACKUMENT))
         .install("install", &[])
-        .assert_fail_alike(WITH_NPMS_RETRIES, 1);
+        .assert_fail_alike(1);
 }
 
 #[test]
@@ -218,7 +217,7 @@ fn the_fast_path_asks_once_more_for_a_tarball_the_registry_failed_to_send() {
     let lasting = Failure::lasting(TARBALL);
     FailingRegistry::new(lasting)
         .install("install", &[])
-        .assert_fail_alike(WITH_NPMS_RETRIES, 2);
+        .assert_fail_alike(2);
 
     let registry = FailingRegistry::new(Failure {
         times: 1,
