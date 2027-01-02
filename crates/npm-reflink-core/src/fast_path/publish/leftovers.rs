@@ -5,7 +5,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     eligibility::rfind_nm_sep,
@@ -16,9 +16,11 @@ use crate::{
     hidden_lockfile::join_posix,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum LinkedBins {
     Nothing,
+    #[default]
     Packages,
     Everything,
 }

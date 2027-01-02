@@ -73,11 +73,17 @@ fn script_rollback(scenario: &Scenario) {
         let mut published = f.install(dir, scenario.command)["publishedTrees"].take();
         for tree in published.as_array_mut().unwrap() {
             if tree["path"] == "node_modules" {
+                tree["linkedBins"] = json!("nothing");
                 tree["skippedParentDirs"] = json!(["node_modules/@skipped"]);
             }
         }
         let mut child = Command::new(bin_path())
-            .args(["rollback-publication", "--bins", "none", "--cwd"])
+            .args([
+                "rollback-publication",
+                "--command",
+                scenario.command,
+                "--cwd",
+            ])
             .arg(dir)
             .env("NPM_REFLINK_TEST_FAULT", fault)
             .stdin(Stdio::piped())

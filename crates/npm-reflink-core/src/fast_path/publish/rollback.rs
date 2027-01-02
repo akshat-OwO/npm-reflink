@@ -33,6 +33,8 @@ pub struct PublishedTree {
     pub skipped_parent_dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_linked_install: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_bins: Option<LinkedBins>,
 }
 
 impl PublishedTree {
@@ -54,6 +56,7 @@ impl PublishedTree {
                     lockfile: None,
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
+                    linked_bins: None,
                 })
             })
             .collect()
@@ -94,7 +97,6 @@ pub struct RollbackOutcome {
 pub fn rollback_publication(
     cwd: &Path,
     trees: &[PublishedTree],
-    linked_bins: LinkedBins,
     materializer: &dyn PackageMaterializer,
 ) -> Result<RollbackOutcome, FastPathError> {
     let skipped = |reason: &str| RollbackOutcome {
@@ -138,7 +140,7 @@ pub fn rollback_publication(
 
     let pass = BinPass {
         cwd,
-        linked: linked_bins,
+        linked: root.linked_bins.unwrap_or_default(),
         is_linked_install: root.is_linked_install,
     };
     let ordered = trees

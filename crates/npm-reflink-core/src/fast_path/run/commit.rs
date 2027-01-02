@@ -168,6 +168,7 @@ pub(super) fn commit_publication(
                     lockfile: None,
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
+                    linked_bins: None,
                 }
             })
             .collect();

@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use npm_reflink_core::{
     bin_links::{PlannedBinLink, fix_replaced_bins, relink_bins},
-    fast_path::{LinkedBins, PublishedTree, rollback_publication},
+    fast_path::{PublishedTree, rollback_publication},
 };
 use npm_reflink_fs::Materializer;
 
@@ -12,15 +12,16 @@ use crate::{
 };
 
 pub(crate) fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> ExitCode {
-    let linked_bins = match args.bins.as_str() {
-        "none" => LinkedBins::Nothing,
-        "packages" => LinkedBins::Packages,
-        "all" => LinkedBins::Everything,
-        other => {
-            errln!("npm-reflink rollback-publication: unknown bins `{other}`");
-            return ExitCode::FAILURE;
-        }
-    };
+    if !matches!(
+        args.command.as_str(),
+        "ci" | "clean-install" | "install" | "i" | "add"
+    ) {
+        errln!(
+            "npm-reflink rollback-publication: unsupported command `{}`",
+            args.command
+        );
+        return ExitCode::FAILURE;
+    }
     let trees: Vec<PublishedTree> = match serde_json::from_reader(std::io::stdin().lock()) {
         Ok(trees) => trees,
         Err(err) => {
@@ -28,7 +29,7 @@ pub(crate) fn run_rollback_publication_cmd(args: RollbackPublicationArgs) -> Exi
             return ExitCode::FAILURE;
         }
     };
-    match rollback_publication(&args.cwd, &trees, linked_bins, &Materializer::new()) {
+    match rollback_publication(&args.cwd, &trees, &Materializer::new()) {
         Ok(outcome) => match serde_json::to_string(&outcome) {
             Ok(json) => print_out(&format!("{json}\n"), ExitCode::SUCCESS),
             Err(err) => {

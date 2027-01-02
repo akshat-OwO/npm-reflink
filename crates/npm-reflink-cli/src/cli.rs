@@ -164,10 +164,9 @@ pub(crate) struct RollbackPublicationArgs {
 
     #[arg(
         long,
-        help = "Which `.bin` links npm had made when the script failed: `none`, those of \
-                `packages`, or `all` with the links of workspaces and linked folders"
+        help = "npm install command that published the trees (`ci` or `install`)"
     )]
-    pub(crate) bins: String,
+    pub(crate) command: String,
 }
 
 #[derive(Debug, Args)]

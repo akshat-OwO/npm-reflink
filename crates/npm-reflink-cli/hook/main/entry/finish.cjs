@@ -87,9 +87,16 @@ function startFinish(
     f.reifyWarning = ['reify', 'Removing non-directory', path.join(cwd, 'node_modules')];
   }
   f.rollbackWhere = cwd;
-  f.linkedBins = 'none';
+  f.linkedBins = 'nothing';
   const rollBack = () =>
-    rollbackPublishedTrees(spawnSync, bin, f.rollbackWhere, publishedTrees, f.linkedBins);
+    rollbackPublishedTrees(
+      spawnSync,
+      bin,
+      f.rollbackWhere,
+      publishedTrees,
+      parsed.command,
+      f.linkedBins,
+    );
 
   const lockfileSave =
     result.lockfileSave &&
