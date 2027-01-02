@@ -9,6 +9,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
   const packuments = { pacote, getFetcher: x.getFetcher, opts };
   const cached = new Set();
   const caching = new Set();
+  const followed = new Set(pending.keys());
   let leftToNpm = false;
 
   const download = async (req, onDownloaded) => {
@@ -69,12 +70,45 @@ function postResolveDownloads(x, arb, pending, fresh) {
     }
   };
 
+  const track = (job) => {
+    const { req, key } = job;
+    job.done = new Promise((resolve) => {
+      job.finish = () => {
+        if (resolveInflight.get(key) === job.done) {
+          resolveInflight.delete(key);
+        }
+        resolve();
+      };
+    });
+    if (!req.cacheOnly) {
+      resolveInflight.set(key, job.done);
+    }
+    return job.done;
+  };
+
+  const followAndAskAgain = (job) => {
+    const { req, key } = job;
+    const settled = pending.get(key).then(() => {
+      if (leftToNpm || resolvePrefetched.has(key) || fastPathFailed.has(key)) {
+        return null;
+      }
+      debugLog(`post-resolve fast-path: ${req.location}: asking once more`);
+      track(job);
+      return run(job, () => {});
+    });
+    pending.set(key, settled);
+  };
+
   const start = (requests) => {
     leftToNpm = false;
     const jobs = [];
     const queued = new Set();
     for (const req of requests) {
       const key = postResolveRequestKey(req);
+      if (followed.delete(key)) {
+        followAndAskAgain({ req, key });
+        continue;
+      }
       if (pending.has(key) || queued.has(key)) {
         continue;
       }
@@ -85,19 +119,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
       jobs.push({ req, key });
     }
     for (const job of jobs) {
-      const { req, key } = job;
-      job.done = new Promise((resolve) => {
-        job.finish = () => {
-          if (resolveInflight.get(key) === job.done) {
-            resolveInflight.delete(key);
-          }
-          resolve();
-        };
-      });
-      pending.set(key, job.done);
-      if (!req.cacheOnly) {
-        resolveInflight.set(key, job.done);
-      }
+      pending.set(job.key, track(job));
     }
     if (jobs.length > 0) {
       debugLog(`post-resolve fast-path: downloading ${jobs.length} missing packages`);

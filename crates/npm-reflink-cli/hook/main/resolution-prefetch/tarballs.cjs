@@ -1,3 +1,13 @@
+const STATUSES_NPM_RETRIES = new Set([408, 420, 429]);
+const BROKEN_CONNECTIONS = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE']);
+
+function isWorthAnotherRequest(err) {
+  if (typeof err?.statusCode === 'number') {
+    return err.statusCode >= 500 || STATUSES_NPM_RETRIES.has(err.statusCode);
+  }
+  return BROKEN_CONNECTIONS.has(err?.code);
+}
+
 function attachPrefetchTarballs(p) {
   const {
     tarballs,
@@ -279,7 +289,9 @@ function attachPrefetchTarballs(p) {
           tally.cancelled += 1;
         } else {
           tally.failed += 1;
-          fastPathFailed.add(job.integrity);
+          if (!isWorthAnotherRequest(err)) {
+            fastPathFailed.add(job.integrity);
+          }
           debugLog(`resolution prefetch: tarball ${job.name}: ${err && (err.code || err.message)}`);
         }
       })

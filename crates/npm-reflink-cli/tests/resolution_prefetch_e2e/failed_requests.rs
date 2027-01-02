@@ -2,14 +2,43 @@ use super::*;
 
 const PACKUMENT: &str = "/wanted";
 const TARBALL: &str = "/wanted/-/wanted-1.0.0.tgz";
-const NPM_REQUESTS: usize = 3;
-const ONE_PREFETCH: usize = 1;
+const WITH_NPMS_RETRIES: usize = 3;
+const ONCE_MORE: &str = "asking once more";
+const DOWNLOADING: &str = "post-resolve fast-path: downloading";
 
 const RETRIES: [(&str, &str); 3] = [
     ("npm_config_fetch_retries", "2"),
     ("npm_config_fetch_retry_mintimeout", "10"),
     ("npm_config_fetch_retry_maxtimeout", "100"),
 ];
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct Failure {
+    path: &'static str,
+    times: usize,
+    reply: fn() -> HttpReply,
+}
+
+#[cfg(test)]
+impl Failure {
+    fn lasting(path: &'static str) -> Self {
+        Self {
+            path,
+            times: usize::MAX,
+            reply: || HttpReply::status("503 Service Unavailable"),
+        }
+    }
+}
+
+#[cfg(test)]
+struct Installs {
+    npm: Output,
+    npm_requests: usize,
+    hooked: Output,
+    hooked_requests: usize,
+    projects: [PathBuf; 2],
+}
 
 #[cfg(test)]
 struct FailingRegistry {
@@ -21,7 +50,7 @@ struct FailingRegistry {
 
 #[cfg(test)]
 impl FailingRegistry {
-    fn new(failing: &'static str) -> Self {
+    fn new(failure: Failure) -> Self {
         let requests = Arc::new(Mutex::new(0));
         let counted = Arc::clone(&requests);
         let manifest = json!({ "name": "wanted", "version": "1.0.0" });
@@ -39,9 +68,12 @@ impl FailingRegistry {
                 "versions": { "1.0.0": published },
             });
             move |path: &str, _head: &str| {
-                if path == failing {
-                    *counted.lock().unwrap() += 1;
-                    return Some(HttpReply::status("503 Service Unavailable"));
+                if path == failure.path {
+                    let mut requests = counted.lock().unwrap();
+                    *requests += 1;
+                    if *requests <= failure.times {
+                        return Some((failure.reply)());
+                    }
                 }
                 match path {
                     PACKUMENT => Some(HttpReply::ok(
@@ -106,24 +138,17 @@ impl FailingRegistry {
         (out, *self.requests.lock().unwrap())
     }
 
-    fn assert_one_request_more_than_npm(&self, command: &str, env: &[(&str, &str)]) {
-        let locked = command == "ci";
+    fn install(&self, command: &str, env: &[(&str, &str)]) -> Installs {
         let scratch = self.scratch.path();
+        let projects = ["vanilla", "hooked"].map(|label| self.project(label, command == "ci"));
         let (npm, npm_requests) = self.run(
-            &mut isolated_npm_cmd(
-                &self.project("vanilla", locked),
-                scratch,
-                &scratch.join("vanilla-cache"),
-            ),
+            &mut isolated_npm_cmd(&projects[0], scratch, &scratch.join("vanilla-cache")),
             command,
         );
-        assert!(!npm.status.success(), "{}", stderr_str(&npm));
-        assert_eq!(npm_requests, NPM_REQUESTS, "{}", stderr_str(&npm));
-
         let hook = write_isolated_hook(&scratch.join("home"));
-        let (hooked, requests) = self.run(
+        let (hooked, hooked_requests) = self.run(
             hooked_npm_cmd(
-                &self.project("hooked", locked),
+                &projects[1],
                 scratch,
                 &scratch.join("hooked-cache"),
                 &scratch.join("store"),
@@ -135,14 +160,33 @@ impl FailingRegistry {
             .envs(env.iter().copied()),
             command,
         );
-        let err = stderr_str(&hooked);
-        assert_eq!(requests, ONE_PREFETCH + NPM_REQUESTS, "{err}");
-        assert_eq!(hooked.status.code(), npm.status.code(), "{err}");
+        Installs {
+            npm,
+            npm_requests,
+            hooked,
+            hooked_requests,
+            projects,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Installs {
+    fn assert_fail_alike(&self, npm_requests: usize, requests_before_npm: usize) {
+        let [npm, hooked] = [&self.npm, &self.hooked].map(stderr_str);
+        assert!(!self.npm.status.success(), "{npm}");
+        assert_eq!(self.npm_requests, npm_requests, "{npm}");
         assert_eq!(
-            npm_error_lines(&err),
-            npm_error_lines(&stderr_str(&npm)),
-            "{err}"
+            self.hooked_requests,
+            requests_before_npm + npm_requests,
+            "{hooked}"
         );
+        assert_eq!(
+            self.hooked.status.code(),
+            self.npm.status.code(),
+            "{hooked}"
+        );
+        assert_eq!(npm_error_lines(&hooked), npm_error_lines(&npm), "{hooked}");
     }
 }
 
@@ -151,8 +195,9 @@ fn a_failed_tarball_prefetch_leaves_the_retries_to_npm() {
     if !assert_npm_available() {
         return;
     }
-    FailingRegistry::new(TARBALL)
-        .assert_one_request_more_than_npm("ci", &[("NPM_REFLINK_FAST_PATH", "0")]);
+    FailingRegistry::new(Failure::lasting(TARBALL))
+        .install("ci", &[("NPM_REFLINK_FAST_PATH", "0")])
+        .assert_fail_alike(WITH_NPMS_RETRIES, 1);
 }
 
 #[test]
@@ -160,5 +205,57 @@ fn a_failed_packument_prefetch_leaves_the_retries_to_npm() {
     if !assert_npm_available() {
         return;
     }
-    FailingRegistry::new(PACKUMENT).assert_one_request_more_than_npm("install", &[]);
+    FailingRegistry::new(Failure::lasting(PACKUMENT))
+        .install("install", &[])
+        .assert_fail_alike(WITH_NPMS_RETRIES, 1);
+}
+
+#[test]
+fn the_fast_path_asks_once_more_for_a_tarball_the_registry_failed_to_send() {
+    if !assert_npm_available() {
+        return;
+    }
+    let lasting = Failure::lasting(TARBALL);
+    FailingRegistry::new(lasting)
+        .install("install", &[])
+        .assert_fail_alike(WITH_NPMS_RETRIES, 2);
+
+    let registry = FailingRegistry::new(Failure {
+        times: 1,
+        ..lasting
+    });
+    let installs = registry.install("install", &[]);
+    let err = stderr_str(&installs.hooked);
+    assert_ok(&installs.npm, "npm after one failed request");
+    assert_ok(&installs.hooked, "npm-reflink after one failed request");
+    assert!(err.contains("post-resolve fast-path: status=done"), "{err}");
+    assert_eq!(installs.hooked_requests, installs.npm_requests, "{err}");
+    let [vanilla, hooked] = &installs.projects;
+    assert_project_parity(vanilla, hooked, &[], "after one failed request");
+}
+
+#[test]
+fn a_tarball_that_is_missing_or_wrong_is_not_requested_again_by_the_fast_path() {
+    if !assert_npm_available() {
+        return;
+    }
+    let missing = || HttpReply::status("404 Not Found");
+    let wrong = || HttpReply::ok("application/octet-stream", b"another tarball".to_vec());
+    for reply in [missing as fn() -> HttpReply, wrong] {
+        let installs = FailingRegistry::new(Failure {
+            reply,
+            ..Failure::lasting(TARBALL)
+        })
+        .install("install", &[]);
+        let err = stderr_str(&installs.hooked);
+        assert!(!err.contains(ONCE_MORE), "{err}");
+        assert!(!err.contains(DOWNLOADING), "{err}");
+        assert!(!installs.npm.status.success());
+        assert_eq!(
+            npm_error_lines(&err),
+            npm_error_lines(&stderr_str(&installs.npm)),
+            "{err}"
+        );
+        assert_eq!(installs.hooked.status.code(), installs.npm.status.code());
+    }
 }
