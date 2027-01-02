@@ -66,7 +66,8 @@ test('skips spurious added count for an unchanged non-bundled child inside a bun
     'node_modules/delta/node_modules/beta': { version: '1.0.0' },
   };
   const tree = file('node_modules/delta') + file('node_modules/delta/node_modules/alpha') + file('node_modules/delta/node_modules/beta');
-  const noop = { status: 'noop', reason: 'out of sync', run: ['install'], history: [installed, installed] };
+  const before = { packages, tree, hidden: JSON.stringify({ packages }) };
+  const noop = { status: 'noop', reason: 'out of sync', run: ['install'], history: [installed, installed], before };
   const say = (text) => ({ packages, tree, stdout: `\n${text} in 1s\n` });
   const rule = ['added count for an unchanged package inside a bundle'];
   assert.deepEqual(known(say('added 1 package, and audited 4 packages'), say('up to date, audited 4 packages'), noop), [rule, 0, false]);
@@ -78,6 +79,14 @@ test('skips spurious added count for an unchanged non-bundled child inside a bun
   assert.deepEqual(known(four, say('added 3 packages, changed 1 package, and audited 13 packages'), resolved), [rule, 0, false]);
   assert.deepEqual(known(four, say('added 2 packages, changed 1 package, and audited 13 packages'), resolved)[0], [], 'exceeds non-bundled children');
   assert.deepEqual(known(four, say('added 3 packages, changed 2 packages, and audited 13 packages'), resolved)[0], [], 'another count differs');
+  const three = say('added 3 packages, changed 1 package, and audited 13 packages');
+  const counts = (earlier, edits = []) => known(four, three, { ...resolved, before: earlier, history: [installed, { ...installed, edits }] })[0];
+  const beta = 'node_modules/delta/node_modules/beta';
+  const older = { ...packages, [beta]: { version: '0.9.0' } };
+  assert.deepEqual(counts({}), [], 'this step adds the bundler and the child');
+  assert.deepEqual(counts({ ...before, tree: tree.replace(file(beta), '') }), [], 'this step adds the child');
+  assert.deepEqual(counts({ ...before, hidden: JSON.stringify({ packages: older }) }), [], 'this step updates the child');
+  assert.deepEqual(counts(before, [{ remove: 'node_modules' }]), [], 'the edit deletes node_modules');
   assert.deepEqual(known(four, say('added 5 packages, changed 1 package, and audited 13 packages'), resolved)[0], [], 'reflink added more');
   const allBundled = { ...packages, 'node_modules/delta/node_modules/beta': { version: '1.0.0', inBundle: true } };
   assert.deepEqual(
@@ -269,6 +278,12 @@ test('accepts an install that npm fails with ENOENT below a store link only when
   const opts = { status: 'fallback-after-resolve', run: ['install'], testCase: { npmrc: { 'install-strategy': 'linked' } } };
   const rule = ['package extracted below a store link with linked'];
   assert.deepEqual(known(fails(nested), works, opts).slice(0, 2), [rule, 0]);
+  const unrelated = `f unrelated.txt 0644 1 ${HASH} links=1\n`;
+  assert.deepEqual(
+    known({ ...fails(nested), tree: unrelated }, works, opts).slice(0, 2),
+    [rule, 1],
+    'a project file only npm has stays unexplained',
+  );
   assert.deepEqual(known(fails(nested), { tree: link }, opts)[0], [], 'the package is missing');
   assert.deepEqual(known(fails(nested), { tree: file(`${storeRoot}/node_modules/delta`) }, opts)[0], [], 'no store link');
   assert.deepEqual(known(fails('node_modules/delta'), works, opts)[0], [], 'not below a store link');

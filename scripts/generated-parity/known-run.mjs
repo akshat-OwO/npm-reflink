@@ -12,13 +12,14 @@ function install({ exit = 0, stdout = '\nadded 1 package in 2s\n', stderr = '', 
   return { exit, stdout, stderr, trace, locks, tree: files.join('') + tree };
 }
 
-export function known(plain, reflink, { npmMajor = 11, npmVersion = `${npmMajor}.99.0`, status = 'done', reason = null, run = ['ci'], packages = {}, testCase = {}, history = [{ edits: [], run, exit: 0 }] } = {}) {
+export function known(plain, reflink, { npmMajor = 11, npmVersion = `${npmMajor}.99.0`, status = 'done', reason = null, run = ['ci'], packages = {}, testCase = {}, before, history = [{ edits: [], run, exit: 0 }] } = {}) {
   const { found } = compareRuns(install(plain), install(reflink), WORK);
   assert.ok(found.size > 0, 'the case has a difference');
   const { unknown, known: names, diverged } = splitKnown({
     found,
     plain: install(plain),
     reflink: install(reflink),
+    before: before && install(before),
     path: { status, reason },
     workDir: WORK,
     npmVersion,

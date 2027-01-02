@@ -26,6 +26,9 @@ function entriesOf(found, ...kinds) {
     });
 }
 
+// What an install that fails leaves different. Other files of the project aren't npm's to change.
+const INSTALL_EFFECTS = ['exit', 'stdout', 'stderr', 'node_modules', 'bin-links', 'hidden-lockfile', 'package-lock'];
+
 const keysOf = (entries) => entries.map(([key]) => key);
 
 function lockedPackages({ locks }, file = 'package-lock.json') {
@@ -59,6 +62,14 @@ function withDependencies(packages, locations, without = []) {
 }
 
 const isInstalled = ({ tree }, location) => tree.includes(`f ${location}/package.json `);
+
+/** Whether the `previous` step already installed the package `packages` has at a location. */
+function unchangedSince(previous, packages, edits) {
+  const before = lockedPackages(previous, 'node_modules/.package-lock.json');
+  const isDeleted = (at) => edits.some(({ remove }) => remove && `${at}/`.startsWith(`${remove}/`));
+  const isSame = (at) => ['version', 'resolved', 'integrity'].every((field) => before[at][field] === packages[at][field]);
+  return (at) => Boolean(before[at]) && isInstalled(previous, at) && !isDeleted(at) && isSame(at);
+}
 
 /** Locked packages that aren't in `node_modules`. */
 function absentPackages(run) {
@@ -808,14 +819,15 @@ export const RULES = [
     // installed copy of that child and re-extract or recount it in "added N packages".
     known: 'added count for an unchanged package inside a bundle',
     docs: ACCEPTED,
-    explains({ found, plain, reflink, path: { status, reason }, run, history, workDir }) {
-      if (!['noop', 'done-after-resolve'].includes(status) || run[0] !== 'install' || !history.slice(0, -1).some(({ exit }) => exit === 0)) return [];
+    explains({ found, plain, reflink, before: previous, path: { status, reason }, run, history, workDir }) {
+      if (!['noop', 'done-after-resolve'].includes(status) || run[0] !== 'install' || !previous) return [];
       const packages = lockedPackages(plain);
+      const isUnchanged = unchangedSince(previous, packages, history.at(-1).edits);
       const nonBundled = Object.keys(packages).filter((at) => {
         const split = at.lastIndexOf('/node_modules/');
         if (split < 0 || packages[at].inBundle || !isInstalled(plain, at) || !isInstalled(reflink, at)) return false;
         const parent = at.slice(0, split);
-        return Boolean(packages[parent]?.bundleDependencies) && isInstalled(plain, parent);
+        return Boolean(packages[parent]?.bundleDependencies) && isInstalled(plain, parent) && isUnchanged(parent) && isUnchanged(at);
       });
       if (nonBundled.length === 0) return [];
       const [npm, ours] = [plain, reflink].map((side) => outputOf(side, workDir));
@@ -939,7 +951,7 @@ export const RULES = [
         const linkMatch = new RegExp(`^l ${linkLoc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} -> (?:\\.\\.\\/)?(\\.store\\/\\S+)$`, 'm').exec(reflink.tree);
         if (!linkMatch) return [];
         const storeRoot = `node_modules/${linkMatch[1]}`;
-        return isInstalled(reflink, `${storeRoot}/node_modules/${nestedPkg}`) ? [...found.keys()] : [];
+        return isInstalled(reflink, `${storeRoot}/node_modules/${nestedPkg}`) ? keysOf(entriesOf(found, ...INSTALL_EFFECTS)) : [];
       }
       if (plain.exit !== 0 || reflink.exit !== 0) return [];
       const packages = lockedPackages(plain);

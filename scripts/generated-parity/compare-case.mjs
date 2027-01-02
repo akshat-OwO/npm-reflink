@@ -161,6 +161,7 @@ export class CaseRunner {
         found,
         plain: plain[index],
         reflink: run,
+        before: plain[index - 1],
         // The repeated run isn't in debug mode and doesn't say which path it took.
         path: installPath(reflink[index].stderr),
         workDir: sandbox.workDir,
