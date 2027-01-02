@@ -16,7 +16,8 @@ use crate::{
         scripts::read_pkg_manifest,
     },
     fault,
-    hidden_lockfile::join_posix,
+    hidden_lockfile::{en_locale_cmp, join_posix},
+    lockfile::{BinField, normalize_bin_field},
     store::remove_tree_force,
     umask::Umask,
 };
@@ -47,16 +48,29 @@ impl OldEntries {
 }
 
 #[derive(Deserialize)]
-struct InstalledPackages {
-    packages: BTreeMap<String, InstalledPackage>,
+#[serde(bound(deserialize = "'de: 'a"))]
+struct InstalledPackages<'a> {
+    packages: BTreeMap<String, InstalledEntry<'a>>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-struct InstalledPackage {
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct InstalledEntry<'a> {
     #[serde(default)]
     link: bool,
     #[serde(default)]
     resolved: Option<String>,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default)]
+    bin: Option<BinField<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InstalledPackage {
+    link: bool,
+    resolved: Option<String>,
+    bins: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -70,13 +84,34 @@ impl MadeForPackages {
         cwd: &Path,
         hidden_lockfile: &str,
         skipped_parent_dirs: &[String],
+        link_bins: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<Self, serde_json::Error> {
-        let installed: InstalledPackages = serde_json::from_str(hidden_lockfile)?;
-        let installed = installed.packages;
+        let installed: InstalledPackages<'_> = serde_json::from_str(hidden_lockfile)?;
+        let mut skipped_if_missing = BTreeSet::new();
+        let installed: BTreeMap<String, InstalledPackage> = installed
+            .packages
+            .into_iter()
+            .map(|(location, entry)| {
+                let name = location.rsplit_once("node_modules/").map(|(_, name)| name);
+                let bins = entry.bin.map(|bin| normalize_bin_field(&bin, name));
+                let package = InstalledPackage {
+                    link: entry.link,
+                    resolved: entry.resolved,
+                    bins: link_bins.get(&location).cloned().or(bins),
+                };
+                if entry.link || entry.optional {
+                    skipped_if_missing.insert(location.clone());
+                }
+                (location, package)
+            })
+            .collect();
         let locations: BTreeMap<&str, bool> = installed
             .iter()
             .map(|(location, package)| (location.as_str(), package.link))
-            .filter(|(location, _)| fs::symlink_metadata(join_posix(cwd, location)).is_ok())
+            .filter(|(location, _)| {
+                !skipped_if_missing.contains(*location)
+                    || fs::symlink_metadata(join_posix(cwd, location)).is_ok()
+            })
             .collect();
         let parents: BTreeSet<&str> = locations
             .keys()
@@ -100,6 +135,28 @@ impl MadeForPackages {
             }
         }
         Ok(Self { folders, installed })
+    }
+
+    fn packages_in(&self, path: &str) -> impl Iterator<Item = (&str, &InstalledPackage)> {
+        let tree = format!("{path}/");
+        self.installed
+            .range(tree.clone()..)
+            .map_while(move |(location, package)| Some((location.strip_prefix(&tree)?, package)))
+            .filter(|(inside, _)| package_name(inside) == Some(inside))
+    }
+
+    fn bins_of<'a>(
+        &'a self,
+        package: &'a InstalledPackage,
+    ) -> impl Iterator<Item = (&'a String, &'a String)> {
+        let target = package.resolved.as_ref().filter(|_| package.link);
+        let of_target = || self.installed.get(target?)?.bins.as_ref();
+        package
+            .bins
+            .as_ref()
+            .or_else(of_target)
+            .into_iter()
+            .flatten()
     }
 
     pub(crate) fn is_in(&self, path: &str) -> bool {
@@ -188,11 +245,12 @@ impl TreeRollback<'_> {
             }
             return Ok(Vec::new());
         }
+        let linked_later = self.bins_linked_later();
         let bins: Vec<PathBuf> = fs::read_dir(&bin_dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|bin| self.is_removed(bin))
+            .filter(|bin| self.is_removed(bin, &linked_later))
             .map(|bin| bin.path())
             .collect();
         for bin in &bins {
@@ -212,29 +270,41 @@ impl TreeRollback<'_> {
             .collect())
     }
 
-    fn is_removed(&self, bin: &fs::DirEntry) -> bool {
+    fn is_removed(&self, bin: &fs::DirEntry, linked_later: &BTreeMap<&str, String>) -> bool {
         let (path, old) = (bin.path(), &self.tree.old);
         let name = bin.file_name();
-        let name = name.to_str();
-        let target = name.and_then(|name| old.bins.get(name));
-        !target.is_some_and(|target| leads_to(&path, target))
-            && (name.is_some_and(|name| old.replaced_bins.contains(name))
-                || self.is_linked_later(&path))
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let leads_to = |target: &String| leads_to(&path, target);
+        !old.bins.get(name).is_some_and(leads_to)
+            && (old.replaced_bins.contains(name) || linked_later.get(name).is_some_and(leads_to))
     }
 
-    fn is_linked_later(&self, bin: &Path) -> bool {
-        let Some(name) = entry_led_to(bin) else {
-            return false;
-        };
-        let location = format!("{}/{name}", self.tree.path);
-        let Some(package) = self.made.installed.get(&location) else {
-            return false;
-        };
-        match self.linked {
-            LinkedBins::Nothing => true,
-            LinkedBins::Packages => self.is_linked_after_packages(&name, package),
-            LinkedBins::Everything => false,
+    fn bins_linked_later(&self) -> BTreeMap<&str, String> {
+        let mut packages: Vec<(bool, &str, &InstalledPackage)> = self
+            .made
+            .packages_in(&self.tree.path)
+            .map(|(name, package)| (self.is_linked_after_packages(name, package), name, package))
+            .collect();
+        packages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| en_locale_cmp(a.1, b.1)));
+        let mut links = BTreeMap::new();
+        for (is_after_packages, name, package) in packages {
+            let is_later = match self.linked {
+                LinkedBins::Nothing => true,
+                LinkedBins::Packages => is_after_packages,
+                LinkedBins::Everything => false,
+            };
+            for (bin, target) in self.made.bins_of(package) {
+                links
+                    .entry(bin.as_str())
+                    .or_insert_with(|| is_later.then(|| format!("../{name}/{target}")));
+            }
         }
+        links
+            .into_iter()
+            .filter_map(|(bin, target)| Some((bin, target?)))
+            .collect()
     }
 
     fn is_linked_after_packages(&self, name: &str, package: &InstalledPackage) -> bool {
@@ -329,7 +399,7 @@ fn failed(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Fas
 }
 
 fn leads_to(link: &Path, target: &str) -> bool {
-    fs::read_link(link).is_ok_and(|found| found == Path::new(target))
+    fs::read_link(link).is_ok_and(|found| found.as_os_str() == target)
 }
 
 fn restore_link(link: &Path, target: &str) -> Result<(), FastPathError> {
@@ -338,10 +408,4 @@ fn restore_link(link: &Path, target: &str) -> Result<(), FastPathError> {
         fault::point("rollback-link-restored");
     }
     Ok(())
-}
-
-fn entry_led_to(bin: &Path) -> Option<String> {
-    let target = fs::read_link(bin).ok()?;
-    let inside = target.strip_prefix("..").ok()?.to_str()?;
-    package_name(inside).map(str::to_owned)
 }

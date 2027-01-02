@@ -173,6 +173,7 @@ pub(super) fn commit_publication(
                     lockfile: None,
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
+                    link_bins: BTreeMap::new(),
                     old: OldEntries::default(),
                     linked_bins: None,
                 }
@@ -402,6 +403,7 @@ pub(super) fn finish(
             if tree.path == "node_modules" {
                 tree.skipped_parent_dirs = plan.skipped_parent_dirs.iter().cloned().collect();
                 tree.is_linked_install = plan.is_linked();
+                tree.link_bins = plan.link_bins_missing_from_lockfile();
             }
         }
     }

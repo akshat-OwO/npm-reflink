@@ -356,7 +356,7 @@ The rollback ends with what npm leaves:
 
 - npm removes the folders it made for packages, and a whole `node_modules` that it made for them.
 - Links stay, such as those to workspaces and, with `install-strategy=linked`, into `.store`. So does a `node_modules` that only got links. npm removes a scope folder that it made for a package, with its links.
-- The `.bin` links npm had made by then stay: none during the `preinstall` scripts of dependencies, those of dependencies until workspaces and linked folders have run `prepare`, and all after that.
+- The `.bin` links npm had made by then stay: none during the `preinstall` scripts of dependencies, those of dependencies until workspaces and linked folders have run `prepare`, and all after that. Links that a script made stay too. The rollback removes only a link with the name and target that npm would have given it later.
 - Of the links that were there before the install, such as those an earlier failed script left, npm puts back the ones it moved aside: those it removed or replaced, and the `.bin` links of what they led to. It does so even if a script put something else there. All others stay as the scripts left them, so a link that a script deleted stays deleted. With `install-strategy=linked`, npm moves nothing aside, and a link it replaced keeps its new target. npm does the install if [old files or links](#updating-an-existing-tree) need more than that.
 - When a script turned `.bin` or a scope folder into a link to another folder, the link stays and the folder it leads to isn't touched.
 - Files that scripts added to `node_modules` stay too, unless npm made the folder they are in for a package.

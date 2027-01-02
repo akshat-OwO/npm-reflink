@@ -221,6 +221,20 @@ impl Plan {
         }
     }
 
+    pub(crate) fn link_bins_missing_from_lockfile(
+        &self,
+    ) -> BTreeMap<String, BTreeMap<String, String>> {
+        if self.workspace_link_bins.is_empty() {
+            return BTreeMap::new();
+        }
+        self.nodes
+            .iter()
+            .map(|node| (node, self.linked_bins(node)))
+            .filter(|(node, linked)| **linked != node.bins)
+            .map(|(node, linked)| (node.path.clone(), linked.clone()))
+            .collect()
+    }
+
     pub(in crate::eligibility) fn link_bins_npm_loaded(
         &mut self,
         loaded: &BTreeMap<String, BTreeMap<String, String>>,

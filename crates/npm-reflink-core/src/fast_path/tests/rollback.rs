@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use npm_reflink_testing::TempDir;
 use serde_json::{Map, Value, json};
@@ -10,14 +14,18 @@ const LINK: bool = true;
 fn read(cwd: &Path, installed: &[(&str, bool)], skipped_parent_dirs: &[&str]) -> MadeForPackages {
     let packages: Map<String, Value> = installed
         .iter()
-        .map(|(location, is_link)| ((*location).to_owned(), json!({ "link": is_link })))
+        .map(|(location, is_link)| {
+            let is_optional = location.ends_with("foreign");
+            let entry = json!({ "link": is_link, "optional": is_optional });
+            ((*location).to_owned(), entry)
+        })
         .collect();
     let skipped: Vec<String> = skipped_parent_dirs
         .iter()
         .map(|dir| (*dir).to_owned())
         .collect();
     let text = json!({ "packages": packages }).to_string();
-    MadeForPackages::read(cwd, &text, &skipped).unwrap()
+    MadeForPackages::read(cwd, &text, &skipped, &BTreeMap::new()).unwrap()
 }
 
 fn on_disk(installed: &[(&str, bool)]) -> TempDir {
@@ -116,4 +124,12 @@ fn an_edited_hidden_lockfile_names_nothing_outside_the_tree() {
     fs::create_dir(project.path().join("node_modules/src")).unwrap();
     let made = read(project.path(), &installed, &[]);
     assert_eq!(entries(&made, "node_modules"), Vec::<&str>::new());
+}
+
+#[test]
+fn a_scope_folder_made_for_a_package_counts_after_a_script_deleted_the_package() {
+    let installed = [("node_modules/@s/real", !LINK)];
+    let project = on_disk(&[("node_modules/@s", !LINK)]);
+    let made = read(project.path(), &installed, &[]);
+    assert_eq!(entries(&made, "node_modules"), ["@s"]);
 }
