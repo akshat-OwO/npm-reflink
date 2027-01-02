@@ -67,7 +67,7 @@ Copy this checklist into the description of a PR that adds tests:
 
 These run inside `cargo test --workspace` (rung 1/2 — zero npm launches) and catch concurrency, parser, and scale regressions cheaply:
 
-- **`stateright` protocol models:** `crates/npm-reflink-fs/src/swap/tests/model.rs` checks `node_modules` directory swap, dot-entry preservation, rollback, and crash recovery; `crates/npm-reflink-core/src/maintenance/repair_model_tests.rs` checks store repair locking, concurrent build-cache taint eviction, and fault handling. Update them whenever you change locking, swap, or repair state transitions.
+- **`stateright` protocol models:** `crates/npm-reflink-fs/src/swap/tests/model.rs` checks `node_modules` directory swap, dot-entry preservation, rollback, and crash recovery; `script_rollback_model.rs` beside it checks the rollback after a failed script; `crates/npm-reflink-core/src/maintenance/repair_model_tests.rs` checks store repair locking, concurrent build-cache taint eviction, and fault handling. Update them whenever you change locking, swap, or repair state transitions.
 - **`proptest` suites:** cover tar/symlink containment (`crates/npm-reflink-core/src/cacache/path_props_tests.rs`), `nopt` argv scanning (`crates/npm-reflink-core/src/nopt/tests.rs`), CLI/config `.npmrc` parsing and interpolation (`crates/npm-reflink-core/src/eligibility/tests/cli_props.rs`, `config_props.rs`), and `umask` algebra (`crates/npm-reflink-core/src/umask/tests.rs`).
 - **5k-package scale test:** `crates/npm-reflink-core/tests/eligibility/scale.rs` exercises lockfile parsing, planning, omit filtering, and Hidden Lockfile formatting at 5,000 packages.
 

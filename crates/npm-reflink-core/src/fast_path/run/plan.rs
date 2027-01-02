@@ -238,7 +238,7 @@ pub(super) fn preflight(ctx: &mut RunCtx<'_>) -> ControlFlow<FastPathResult, BTr
 
     if let Some(fetch) = ctx.plan.integrity_fetches.values().next()
         && !ctx.plan.plans_what_it_fetches()
-        && ctx.updates_tree(&required_nm_roots)
+        && ctx.keeps_packages(&required_nm_roots)
     {
         return ControlFlow::Break(
             ctx.emit_fallback(&fetch.reason.to_string())
@@ -260,7 +260,7 @@ fn npm_creates_no_root_tree(ctx: &RunCtx<'_>) -> bool {
         && std::fs::symlink_metadata(ctx.root_nm_abs()).is_err()
 }
 
-fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
+pub(super) fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     let opts = ctx.opts;
     if opts.debug {
         debug_log(format_args!("[npm-reflink] in-place update: {why}"));
@@ -460,7 +460,11 @@ pub(super) fn noop_or_in_place(
                         _lock: lock,
                     });
                 }
-                Err(why) => return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why))),
+                Err(why) => {
+                    if let Err(why) = ctx.build_beside_unpackaged(required_nm_roots, why) {
+                        return Ok(ControlFlow::Break(leave_tree_to_npm(ctx, &why)));
+                    }
+                }
             }
         }
     }

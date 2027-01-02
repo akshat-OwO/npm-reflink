@@ -159,7 +159,14 @@ function emitUnreviewedScriptsWarning(log, npmMajor, unreviewedScripts) {
   );
 }
 
-function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) {
+function binsLinkedBefore({ event, linksPass }) {
+  if (!linksPass) {
+    return event === 'preinstall' ? 'nothing' : 'packages';
+  }
+  return event === 'preinstall' || event === 'prepare' ? 'packages' : 'everything';
+}
+
+function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command, linkedBins) {
   if (publishedTrees.length === 0) {
     return false;
   }
@@ -167,7 +174,11 @@ function rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, command) 
     incHookCounter('spawn_rollback_publication');
     const res = spawnSync(bin, ['rollback-publication', '--cwd', where, '--command', command], {
       encoding: 'utf8',
-      input: JSON.stringify(publishedTrees),
+      input: JSON.stringify(
+        publishedTrees.map((tree) =>
+          tree.path === 'node_modules' ? { ...tree, linkedBins } : tree,
+        ),
+      ),
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: 120_000,
       windowsHide: true,

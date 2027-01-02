@@ -221,6 +221,23 @@ impl Plan {
         }
     }
 
+    pub(crate) fn link_bins_unlike_lockfile(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let unlike_lockfile = |node: &PlannedNode| match &node.kind {
+            PlannedNodeKind::Link { link_target } => (is_project_root(link_target)
+                || self.top_entries.contains_key(link_target)
+                || self.workspace_link_bins.contains_key(&node.path))
+            .then(|| self.linked_bins(node).clone()),
+            _ => self
+                .skipped_link_targets
+                .contains(&node.path)
+                .then(BTreeMap::new),
+        };
+        self.nodes
+            .iter()
+            .filter_map(|node| Some((node.path.clone(), unlike_lockfile(node)?)))
+            .collect()
+    }
+
     pub(in crate::eligibility) fn link_bins_npm_loaded(
         &mut self,
         loaded: &BTreeMap<String, BTreeMap<String, String>>,

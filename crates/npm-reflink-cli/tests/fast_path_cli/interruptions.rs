@@ -4,25 +4,37 @@ use serde_json::json;
 
 use super::{interrupted_project::*, *};
 
-const KILLED: i32 = 86;
+pub(super) const KILLED: i32 = 86;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Start {
+pub(super) enum Start {
     OldTree,
     LargeOldTree,
     DotEntriesOnly,
+    OldLinks,
+    Nothing,
 }
 
-struct Scenario {
-    label: &'static str,
-    start: Start,
-    command: &'static str,
+pub(super) struct Scenario {
+    pub(super) label: &'static str,
+    pub(super) start: Start,
+    pub(super) command: &'static str,
     given: &'static str,
 }
 
-fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
+pub(super) const OLD_LINKS: [(&str, &str); 6] = [
+    (".bin/gone", "../gone/cli.js"),
+    (".bin/keep", "../elsewhere/cli.js"),
+    ("@added/old", "../../packages/ws"),
+    ("changer", "../packages/ws"),
+    ("old", "../packages/gone"),
+    ("ws", "../packages/gone"),
+];
+
+pub(super) fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
     fs::create_dir_all(dir).unwrap();
-    if scenario.start != Start::DotEntriesOnly {
+    let has_old_tree = matches!(scenario.start, Start::OldTree | Start::LargeOldTree);
+    if has_old_tree {
         f.write_generation(dir, &OLD);
         let home = f.tmp.path();
         let opts = FastPathOptions {
@@ -40,16 +52,26 @@ fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {
         assert_eq!(result.status, FastPathStatus::Done, "{:?}", result.reason);
     }
     f.write_generation(dir, &NEW);
+    if scenario.start == Start::Nothing {
+        return;
+    }
     for file in f.dot_files() {
         fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
         fs::write(dir.join(file), file).unwrap();
+    }
+    if scenario.start == Start::OldLinks {
+        for (link, target) in OLD_LINKS {
+            let link = dir.join("node_modules").join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
     }
     if scenario.start == Start::LargeOldTree {
         for stray in 0..16 {
             fs::create_dir(dir.join(format!("node_modules/stray-{stray}"))).unwrap();
         }
     }
-    if scenario.start != Start::DotEntriesOnly {
+    if has_old_tree {
         let lock_time = SystemTime::now() - Duration::from_secs(1);
         backdate_directories(dir, lock_time - Duration::from_secs(1));
         fs::File::open(dir.join("node_modules/.package-lock.json"))
@@ -112,7 +134,12 @@ const UNTRUSTED: [&str; 4] = [
     "in-place update: node_modules doesn't match its Hidden Lockfile",
 ];
 
-fn check_next_install(f: &Fixture, dir: &Path, scenario: &Scenario, expected: &[Trees]) -> String {
+pub(super) fn check_next_install(
+    f: &Fixture,
+    dir: &Path,
+    scenario: &Scenario,
+    expected: &[Trees],
+) -> String {
     let out = f.run(dir, "install", "");
     let stderr = stderr_str(&out);
     if !out.status.success() {
@@ -164,7 +191,7 @@ fn check_next_ci(f: &Fixture, dir: &Path, expected: &[Trees]) -> String {
 }
 
 impl Scenario {
-    const fn new(
+    pub(super) const fn new(
         label: &'static str,
         start: Start,
         command: &'static str,
@@ -180,10 +207,10 @@ impl Scenario {
 }
 
 const LARGE_CI: Scenario = Scenario::new("ci over a large tree", Start::LargeOldTree, "ci", "");
-const CI: Scenario = Scenario::new("ci", Start::OldTree, "ci", "");
+pub(super) const CI: Scenario = Scenario::new("ci", Start::OldTree, "ci", "");
 const CI_NO_EXCHANGE: Scenario =
     Scenario::new("ci without exchange", Start::OldTree, "ci", "no-exchange");
-const INSTALL: Scenario = Scenario::new("install", Start::DotEntriesOnly, "install", "");
+pub(super) const INSTALL: Scenario = Scenario::new("install", Start::DotEntriesOnly, "install", "");
 const INSTALL_NO_EXCHANGE: Scenario = Scenario::new(
     "install without exchange",
     Start::DotEntriesOnly,
@@ -304,7 +331,7 @@ const STEPS: [&str; 32] = [
     "workspaces-published",
 ];
 
-fn expected_trees(f: &Fixture) -> [Trees; 2] {
+pub(super) fn expected_trees(f: &Fixture) -> [Trees; 2] {
     let fresh = f.tmp.path().join("fresh");
     f.write_generation(&fresh, &NEW);
     assert_eq!(f.install(&fresh, "ci")["status"], "done");
@@ -450,92 +477,6 @@ fn disk_full(f: &Fixture, dir: &Path, scenario: &Scenario, expected: &[Trees], a
         problems.push(format!("then install: {next}"));
     }
     problems.join("; ")
-}
-
-macro_rules! script_rollback_tests {
-    ($($name:ident => $scenario:ident),+ $(,)?) => {
-        $(
-            #[test]
-            fn $name() {
-                script_rollback(&$scenario);
-            }
-        )+
-    };
-}
-
-script_rollback_tests! {
-    script_rollback_ci => CI,
-    script_rollback_ci_without_exchange => CI_NO_EXCHANGE,
-    script_rollback_install => INSTALL,
-    script_rollback_install_without_exchange => INSTALL_NO_EXCHANGE,
-}
-
-fn script_rollback(scenario: &Scenario) {
-    use std::{io::Write as _, process::Stdio};
-
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    let f = Fixture::new();
-    let expected = expected_trees(&f);
-    let roll_back = |dir: &Path, fault: &str| {
-        prepare(&f, dir, scenario);
-        let published = f.install(dir, scenario.command)["publishedTrees"].to_string();
-        let mut child = Command::new(bin_path())
-            .args([
-                "rollback-publication",
-                "--command",
-                scenario.command,
-                "--cwd",
-            ])
-            .arg(dir)
-            .env("NPM_REFLINK_TEST_FAULT", fault)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(published.as_bytes()).unwrap();
-        drop(stdin);
-        child.wait_with_output().unwrap()
-    };
-    let dir = f.tmp.path().join("trace");
-    let out = roll_back(&dir, &format!("trace,{}", scenario.given));
-    assert_ok(&out, scenario.label);
-    assert_eq!(parse_single_json_stdout(&out)["rolledBack"], true);
-    let stderr = stderr_str(&out);
-    let steps: Vec<&str> = stderr
-        .lines()
-        .filter_map(|line| line.strip_prefix("[npm-reflink] test fault: "))
-        .filter_map(|line| line.strip_prefix("done ").or(line.strip_prefix("passed ")))
-        .collect();
-    for step in ["rollback-lockfile-removed@1", "old-tree-removed@1"] {
-        assert!(steps.contains(&step), "{steps:?}");
-    }
-    assert_eq!(
-        steps.iter().collect::<BTreeSet<_>>().len(),
-        steps.len(),
-        "{}: duplicate rollback steps",
-        scenario.label
-    );
-    let mut failures = Vec::new();
-    for (index, at) in steps.iter().enumerate() {
-        for action in ["", "=ENOSPC"] {
-            let fault = format!("{at}{action}");
-            let dir = f.tmp.path().join(format!("rolled-back-{index}{action}"));
-            roll_back(&dir, &format!("{},{fault}", scenario.given));
-            let problems = check_next_install(&f, &dir, scenario, &expected);
-            discard_project(&dir);
-            if !problems.is_empty() {
-                failures.push(format!(
-                    "rollback of {} at {fault}: {problems}",
-                    scenario.label
-                ));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

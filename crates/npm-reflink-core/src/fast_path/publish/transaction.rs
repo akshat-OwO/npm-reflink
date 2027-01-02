@@ -79,6 +79,10 @@ impl<'a> StagingGuard<'a> {
         }
     }
 
+    pub(crate) fn staged(&self, key: &str) -> Option<&Path> {
+        self.active.get(key).map(PathBuf::as_path)
+    }
+
     pub(crate) fn take(&mut self, key: &str) -> Option<PathBuf> {
         self.active.remove(key)
     }
@@ -276,7 +280,7 @@ impl<'a> PublishTransaction<'a> {
     }
 }
 
-fn is_real_dir(path: &Path) -> bool {
+pub(crate) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 

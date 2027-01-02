@@ -49,6 +49,13 @@ mod cross_package_writes;
 mod dependency_scripts;
 
 #[cfg(test)]
+mod empty_installs;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod failed_scripts;
+
+#[cfg(test)]
 mod script_phases;
 
 #[cfg(test)]

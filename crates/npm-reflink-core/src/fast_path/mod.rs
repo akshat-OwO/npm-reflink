@@ -24,6 +24,7 @@ mod scripts;
 mod store_access;
 #[cfg(test)]
 mod tests;
+mod unpackaged;
 
 pub(crate) use bundled::{
     DiskBundledPkg, extract_shrinkwrap_pkg_meta, is_truthy_meta_value,
@@ -42,7 +43,7 @@ pub use materializer::{DeferredTrash, PackageMaterializer, Recovery, SwapHandle,
 pub use native_fetch::{
     NativeFetch, run_fast_path_offering_native_fetch, run_fast_path_with_native_fetch,
 };
-pub(crate) use noop::dir_has_existing_tree;
+pub(crate) use noop::holds_packages;
 pub use options::{
     FastPathOptions, NpmTree, ResolvedLockfile, ResolvedLockfileError, is_debug_enabled_in,
 };
@@ -54,7 +55,9 @@ pub use prefetch_session::{
 pub use preflight::all_reasons;
 pub(crate) use publish::rollback::fs_identity;
 pub use publish::{
-    PublicationOutcome, publication_outcome,
+    PublicationOutcome,
+    leftovers::LinkedBins,
+    publication_outcome,
     rollback::{FsIdentity, PublishedTree, RollbackOutcome, rollback_publication},
     set_publication_listener,
 };
@@ -75,6 +78,8 @@ pub(crate) const KEPT_FOLDER_FILES_REASON: &str =
     "existing-tree: a linked folder's node_modules holds files npm keeps";
 pub(crate) const INCOMPLETE_FOLDER_REASON: &str =
     "existing-tree: a linked folder's node_modules lacks packages its scripts can use";
+pub(crate) const HOLDS_OLD_ENTRIES: &str =
+    "node_modules holds files or links that npm keeps when a script fails";
 pub(crate) const UNPLANNED_TREE_REASON: &str =
     "existing-tree: node_modules isn't the tree this install was planned for";
 pub(crate) const MISSING_BIN_REASON: &str =

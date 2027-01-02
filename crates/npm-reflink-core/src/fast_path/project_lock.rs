@@ -19,6 +19,7 @@ use crate::{
         preflight::{can_commit_plan_safely, post_resolve_noop_declines},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::npm_runs_ignored_prepare,
+        unpackaged::UnpackagedTrees,
     },
     hidden_lockfile::{NoopTree, noop_tree_state},
     policy::Policy,
@@ -94,6 +95,7 @@ pub(crate) fn revalidate_under_lock(
     policy: &Policy,
     npm_major: u32,
     required_nm_roots: &BTreeSet<String>,
+    unpackaged: Option<&UnpackagedTrees>,
     materializer: &dyn PackageMaterializer,
     store: &Store,
     timings: &PhaseTimings,
@@ -203,9 +205,16 @@ pub(crate) fn revalidate_under_lock(
         return Ok(Some(res));
     }
     let umask = materializer.umask();
-    let reason = if is_install
-        && has_existing_tree_to_reconcile(&opts.cwd, plan, manifests, required_nm_roots, umask)
-    {
+    let holds_another_tree = || match unpackaged {
+        Some(planned_for) => {
+            UnpackagedTrees::find(&opts.cwd, plan, manifests, required_nm_roots, umask).as_ref()
+                != Some(planned_for)
+        }
+        None => {
+            has_existing_tree_to_reconcile(&opts.cwd, plan, manifests, required_nm_roots, umask)
+        }
+    };
+    let reason = if is_install && holds_another_tree() {
         if !opts.post_resolve()
             && (!materializer.hardlinks_enabled()
                 || (!plan.ignore_scripts && project_has_any_scripts(&opts.cwd, plan, manifests))

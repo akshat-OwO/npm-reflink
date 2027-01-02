@@ -25,7 +25,7 @@ pub(super) fn is_linked_tree_up_to_date(
     entries: &mut HiddenEntries,
 ) -> bool {
     if plan.nodes.is_empty() && linked.workspaces.is_empty() {
-        return is_empty_tree_up_to_date(cwd, manifests);
+        return is_empty_tree_up_to_date(cwd, manifests, entries);
     }
 
     let root_nm = cwd.join("node_modules");

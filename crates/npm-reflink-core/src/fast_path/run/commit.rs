@@ -12,7 +12,7 @@ use super::{
     stage::ManifestBins,
 };
 use crate::{
-    eligibility::PlannedNodeKind,
+    eligibility::{PlannedNode, PlannedNodeKind},
     fast_path::{
         LIFECYCLE_API_UNAVAILABLE_REASON,
         deprecations::plan_deprecations,
@@ -27,6 +27,7 @@ use crate::{
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, revalidate_under_lock},
         publish::{
             begin_publication,
+            leftovers::OldEntries,
             rollback::{PublishedTree, fs_identity},
             transaction::{PublishTransaction, StagingGuard},
         },
@@ -149,6 +150,7 @@ pub(super) fn commit_publication(
             &ctx.policy,
             ctx.npm_major,
             required_nm_roots,
+            ctx.unpackaged.as_ref(),
             materializer,
             store,
             &ctx.timings,
@@ -169,11 +171,19 @@ pub(super) fn commit_publication(
                     path,
                     identity: None,
                     lockfile: None,
+                    skipped_parent_dirs: Vec::new(),
+                    is_linked_install: false,
+                    link_bins: BTreeMap::new(),
+                    old: OldEntries::default(),
+                    linked_bins: None,
                 }
             })
             .collect();
         let mut publish_tx = PublishTransaction::new(materializer, &opts.cwd);
         staging_guard.ensure_roots_unchanged()?;
+        if let Some(trees) = &ctx.unpackaged {
+            trees.carry_over(&opts.cwd, staging_guard, materializer.umask())?;
+        }
         begin_publication(&opts.cwd)?;
 
         for nm_rel in &nested_trees {
@@ -294,17 +304,19 @@ pub(super) fn finish(
 ) -> FastPathResult {
     let opts = ctx.opts;
     let plan = &ctx.plan;
-    progress::done(progress::StepKind::Link, || {
-        let linked = plan
-            .nodes
-            .iter()
-            .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
-            .count();
-        format!(
-            "Linked {} into node_modules",
-            progress::plural(linked, "package")
-        )
-    });
+    if !plan.nodes.is_empty() {
+        progress::done(progress::StepKind::Link, || {
+            let linked = plan
+                .nodes
+                .iter()
+                .filter(|node| !matches!(node.kind, PlannedNodeKind::Bundled { .. }))
+                .count();
+            format!(
+                "Linked {} into node_modules",
+                progress::plural(linked, "package")
+            )
+        });
+    }
 
     let t_touch = Instant::now();
     touch_store_entries(store, entries);
@@ -323,14 +335,24 @@ pub(super) fn finish(
         ctx.materializer.umask(),
         &opts.cwd,
     );
-    let counted = plan.nodes.iter().filter(|node| match node.kind {
-        PlannedNodeKind::Bundled { .. } => !node.installed_from_bundle(),
-        PlannedNodeKind::Link { .. } => !plan.is_linked(),
-        _ => {
-            !plan.unlisted.contains(&node.path)
-                && !plan.unpack_skips.missing_bundlers.contains(&node.path)
-        }
-    });
+    let unpackaged = ctx.unpackaged.as_ref();
+    let is_new = |node: &&PlannedNode| {
+        unpackaged.is_none_or(|trees| {
+            !trees.kept.contains(&node.path) && !trees.changed.contains(&node.path)
+        })
+    };
+    let counted = plan
+        .nodes
+        .iter()
+        .filter(is_new)
+        .filter(|node| match node.kind {
+            PlannedNodeKind::Bundled { .. } => !node.installed_from_bundle(),
+            PlannedNodeKind::Link { .. } => !plan.is_linked(),
+            _ => {
+                !plan.unlisted.contains(&node.path)
+                    && !plan.unpack_skips.missing_bundlers.contains(&node.path)
+            }
+        });
     let skipped = plan
         .unpack_skips
         .lists_unsupported
@@ -345,6 +367,8 @@ pub(super) fn finish(
         uncounted: plan.unpack_skips.missing_bundlers.clone(),
         replaced: plan.unpack_skips.replaced_by_bundles.clone(),
         gyp: plan.recomputed.gyp.iter().cloned().collect(),
+        changed: unpackaged.map_or_else(Vec::new, |trees| trees.changed.iter().cloned().collect()),
+        removed: unpackaged.map_or_else(Vec::new, |trees| trees.removed.iter().cloned().collect()),
         ..ResultDiff::default()
     });
     let added = counted.count() + skipped.map_or(0, |entries| entries.len());
@@ -357,6 +381,10 @@ pub(super) fn finish(
         resolved_scripts.unreviewed_scripts,
     );
     result.bin_phases = resolved_scripts.bin_phases;
+    if let Some(trees) = unpackaged {
+        result.changed = trees.changed.len();
+        result.removed = trees.removed.len();
+    }
     if diff.is_some() {
         result.lockfile_save = None;
     }
@@ -365,8 +393,17 @@ pub(super) fn finish(
     result
         .published_trees
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
+    if let Some(trees) = unpackaged {
+        for tree in &mut result.published_trees {
+            tree.old = trees.old_entries_of(&tree.path);
+        }
+    }
     if !result.script_plan.is_empty() {
-        PublishedTree::keep_what_npm_keeps(&mut result.published_trees, &plan.nodes);
+        for tree in &mut result.published_trees {
+            if tree.path == "node_modules" {
+                tree.describe_plan(plan);
+            }
+        }
     }
     result.hidden_lockfile_format = Some(hidden_lockfile_format(plan, &ctx.manifests).into_owned());
     result.deprecations = plan_deprecations(plan);

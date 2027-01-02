@@ -87,6 +87,16 @@ function startFinish(
     f.reifyWarning = ['reify', 'Removing non-directory', path.join(cwd, 'node_modules')];
   }
   f.rollbackWhere = cwd;
+  f.linkedBins = 'nothing';
+  const rollBack = () =>
+    rollbackPublishedTrees(
+      spawnSync,
+      bin,
+      f.rollbackWhere,
+      publishedTrees,
+      parsed.command,
+      f.linkedBins,
+    );
 
   const lockfileSave =
     result.lockfileSave &&
@@ -218,8 +228,7 @@ function startFinish(
             if (f.stopScripts) {
               f.stopScripts(signal);
             }
-            const where = f.rollbackWhere;
-            return rollbackPublishedTrees(spawnSync, bin, where, publishedTrees, parsed.command);
+            return rollBack();
           },
           reportInterrupt,
           (signal) => Boolean(f.deferInterrupt && f.deferInterrupt(signal)),
@@ -327,7 +336,8 @@ function startFinish(
       }
     } catch (binErr) {
       disarmInterrupt();
-      rollbackPublishedTrees(spawnSync, bin, buildCache.where, publishedTrees, parsed.command);
+      f.rollbackWhere = buildCache.where;
+      rollBack();
       throw binErr;
     }
     disarmInterrupt();
@@ -359,7 +369,7 @@ function startFinish(
     binPhases,
     disarmInterrupt,
     reportInterrupt,
-    publishedTrees,
+    rollBack,
     scriptPlan,
     added,
     plannedFunding,

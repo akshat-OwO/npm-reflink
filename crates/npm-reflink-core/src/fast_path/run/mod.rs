@@ -17,7 +17,6 @@ use crate::{
         linked_folders::LinkedFolders,
         materializer::PackageMaterializer,
         native_fetch::NativeRun,
-        noop::has_existing_tree_to_reconcile,
         options::{FastPathOptions, PhaseTimings, debug_log},
         prefetch_session::EarlyStaging,
         preflight::effective_npm_major,
@@ -25,6 +24,7 @@ use crate::{
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::dependencies::npm_counts_as_changed,
         store_access::{open_cacache_bridge, open_store},
+        unpackaged::UnpackagedTrees,
     },
     lockfile::ProjectManifests,
     policy::{Policy, ScriptPolicy},
@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod commit;
+mod existing_tree;
 pub(super) mod foreseen_scripts;
 mod plan;
 mod private_files;
@@ -69,6 +70,7 @@ pub(in crate::fast_path) struct RunCtx<'r> {
     pub(super) policy: Policy,
     pub(super) pass: Pass,
     pub(super) reads_bundles: bool,
+    pub(super) unpackaged: Option<UnpackagedTrees>,
 }
 
 pub(super) struct LoadedProject {
@@ -110,6 +112,7 @@ impl<'r> RunCtx<'r> {
             policy,
             pass: Pass::First,
             reads_bundles: false,
+            unpackaged: None,
         }
     }
 }
@@ -128,17 +131,6 @@ impl RunCtx<'_> {
 
     pub(super) fn preserve_dots(&self) -> bool {
         self.plan.command == InstallCommand::Install
-    }
-
-    pub(super) fn updates_tree(&self, required_nm_roots: &BTreeSet<String>) -> bool {
-        self.plan.command == InstallCommand::Install
-            && has_existing_tree_to_reconcile(
-                &self.opts.cwd,
-                &self.plan,
-                &self.manifests,
-                required_nm_roots,
-                self.materializer.umask(),
-            )
     }
 
     pub(super) fn linked_folders<'a>(
@@ -325,7 +317,7 @@ fn run_passes(
             pass,
             resolution
         )?);
-        let required_nm_roots = proceed!(plan::preflight(&mut ctx));
+        let mut required_nm_roots = proceed!(plan::preflight(&mut ctx));
         let unread = proceed!(unread::take_unread(&mut ctx, &unread_before));
         let only_bundlers = unread::reads_only_bundlers(&ctx, &required_nm_roots);
         let in_place = if only_bundlers {
@@ -337,6 +329,9 @@ fn run_passes(
                 ControlFlow::Break(result) => return Ok(finished(&ctx, result)),
             }
         };
+        if let Some(trees) = &ctx.unpackaged {
+            required_nm_roots.extend(trees.paths().cloned());
+        }
         proceed!(unread::trust_installed_shrinkwrap_only_in_noops(&mut ctx));
         let read_for_lockfile = std::mem::take(&mut ctx.plan.unpack_skips.read_for_lockfile);
         if ctx.reads_bundles {
@@ -403,9 +398,17 @@ fn finished(ctx: &RunCtx<'_>, mut result: FastPathResult) -> FastPathResult {
     {
         add_skips(ctx, &mut result);
     }
+    let changes_tree = || {
+        let changes =
+            npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status);
+        let trees = ctx.unpackaged.as_ref();
+        trees.map_or(changes, |trees| {
+            trees.npm_counts_as_changed(&ctx.plan, changes)
+        })
+    };
     result.runs_dependencies_scripts = !ctx.plan.ignore_scripts
         && ctx.manifests.root.has_dependencies_scripts()
-        && (npm_counts_as_changed(&ctx.plan, &ctx.config, &ctx.lockfile_raw, result.status)
+        && (changes_tree()
             || result.status == FastPathStatus::Noop && result.added + result.changed > 0);
     result
 }
@@ -447,14 +450,7 @@ fn install_from_store(
         );
     }
 
-    if ctx.plan.nodes.is_empty()
-        && ctx.plan.skipped_parent_dirs.is_empty()
-        && ctx
-            .plan
-            .linked
-            .as_ref()
-            .is_none_or(|linked| linked.workspaces.is_empty())
-    {
+    if stage::npm_leaves_no_root_tree(ctx) {
         return stage::publish_empty_plan(ctx, store, required_nm_roots, resolved_scripts);
     }
 

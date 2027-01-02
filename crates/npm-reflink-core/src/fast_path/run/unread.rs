@@ -18,9 +18,13 @@ pub(super) fn take_unread(
 }
 
 pub(super) fn reads_only_bundlers(ctx: &RunCtx<'_>, required_nm_roots: &BTreeSet<String>) -> bool {
-    ctx.reads_bundles
-        && !ctx.plan_only
-        && (ctx.plan.unpack_skips.reads_shrinkwraps_first || ctx.updates_tree(required_nm_roots))
+    if !ctx.reads_bundles || ctx.plan_only {
+        return false;
+    }
+    if ctx.plan.unpack_skips.reads_shrinkwraps_first {
+        return !ctx.old_entries_need_npm(required_nm_roots);
+    }
+    ctx.keeps_packages(required_nm_roots)
 }
 
 pub(super) fn trust_installed_shrinkwrap_only_in_noops(
