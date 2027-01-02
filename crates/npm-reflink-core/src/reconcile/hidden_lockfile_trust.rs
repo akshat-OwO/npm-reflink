@@ -5,7 +5,7 @@ use std::{
     time::SystemTime,
 };
 
-use super::is_missing;
+use super::{NO_HIDDEN_LOCKFILE, OLD_HIDDEN_LOCKFILE, is_missing};
 use crate::{
     counters::{self, Counter},
     eligibility::is_inside_node_modules,
@@ -16,8 +16,7 @@ use crate::{
 pub(super) fn read_hidden_lockfile(cwd: &Path) -> Result<(String, SystemTime), String> {
     let path = cwd.join(HIDDEN_LOCKFILE_REL);
     counters::inc(Counter::FsLstat);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|_| "node_modules has no Hidden Lockfile".to_owned())?;
+    let meta = fs::symlink_metadata(&path).map_err(|_| NO_HIDDEN_LOCKFILE.to_owned())?;
     if !meta.file_type().is_file() {
         return Err("node_modules/.package-lock.json is not a file".to_owned());
     }
@@ -37,7 +36,7 @@ pub(super) fn installed_packages(
     let mut hidden =
         Lockfile::parse(raw).map_err(|_| "the Hidden Lockfile can't be parsed".to_owned())?;
     if hidden.lockfile_version.is_none_or(|v| v < 3) {
-        return Err("the Hidden Lockfile is older than lockfileVersion 3".to_owned());
+        return Err(OLD_HIDDEN_LOCKFILE.to_owned());
     }
     hidden.read_git_urls_as_npm(npm_major);
     let packages = hidden

@@ -39,6 +39,10 @@ function installPacoteExtract(x) {
   } = x;
   const extract = function npmReflinkExtract(spec, dest, opts) {
     const resolved = opts && typeof opts === 'object' ? opts.resolved : null;
+    const running = runningDownloads.get(resolved || String(spec));
+    if (running) {
+      return running.then(() => extract.call(this, spec, dest, opts));
+    }
     const failure = takeGitPreparation(failedGitPreparations, resolved);
     if (failure) {
       debugLog(`git prepare already failed, not repeated: ${dest}`);

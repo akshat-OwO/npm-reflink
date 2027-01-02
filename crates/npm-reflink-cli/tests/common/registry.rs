@@ -95,7 +95,7 @@ impl LocalTarballRegistry {
 
     pub fn serve<F>(build: impl FnOnce(&str) -> F) -> Self
     where
-        F: Fn(&str, &str) -> Option<RegistryReply> + Send + 'static,
+        F: Fn(&str, &str) -> Option<RegistryReply> + Send + Sync + 'static,
     {
         Self::serve_http(|base_url| {
             let respond = build(base_url);
@@ -116,7 +116,7 @@ impl LocalTarballRegistry {
 
     pub fn serve_http<F>(build: impl FnOnce(&str) -> F) -> Self
     where
-        F: Fn(&str, &str) -> Option<HttpReply> + Send + 'static,
+        F: Fn(&str, &str) -> Option<HttpReply> + Send + Sync + 'static,
     {
         use std::{
             io::{Read as _, Write as _},
@@ -131,7 +131,7 @@ impl LocalTarballRegistry {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
-        let respond = build(&base_url);
+        let respond = Arc::new(build(&base_url));
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -143,38 +143,41 @@ impl LocalTarballRegistry {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else {
-                    continue;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("");
-                if let Some(reply) = respond(path, &req) {
-                    let ct = reply
-                        .content_type
-                        .map(|c| format!("Content-Type: {c}\r\n"))
-                        .unwrap_or_default();
-                    let extra: String = reply
-                        .headers
-                        .iter()
-                        .map(|(name, value)| format!("{name}: {value}\r\n"))
-                        .collect();
-                    let header = format!(
-                        "HTTP/1.1 {}\r\n{ct}Content-Length: {}\r\n{extra}Connection: close\r\n\r\n",
-                        reply.status,
-                        reply.body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&reply.body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
+                let respond = Arc::clone(&respond);
+                thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n @ 1..) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if let Some(reply) = respond(path, &req) {
+                        let ct = reply
+                            .content_type
+                            .map(|c| format!("Content-Type: {c}\r\n"))
+                            .unwrap_or_default();
+                        let extra: String = reply
+                            .headers
+                            .iter()
+                            .map(|(name, value)| format!("{name}: {value}\r\n"))
+                            .collect();
+                        let header = format!(
+                            "HTTP/1.1 {}\r\n{ct}Content-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                            reply.status,
+                            reply.body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&reply.body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                });
             }
         });
 
