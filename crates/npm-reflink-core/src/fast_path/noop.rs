@@ -24,7 +24,7 @@ use crate::{
             NodeScriptInfo, STRICT_ALLOW_SCRIPTS_REASON,
             links::{
                 decide_link_script, linked_events_for_install, linked_folders_have_scripts,
-                linked_prepare_script, unreviewed_folders,
+                linked_prepare_script, queue_omitted_link_runs, unreviewed_folders,
             },
             npm_runs_ignored_prepare,
             plan::queue_linked_workspace_runs,
@@ -112,6 +112,7 @@ pub(crate) fn build_noop_or_fallback(
                                 cwd_rel: link_target.clone(),
                                 manifest: None,
                                 is_workspace: true,
+                                omitted_link: false,
                                 events,
                             });
                         }
@@ -122,6 +123,20 @@ pub(crate) fn build_noop_or_fallback(
                 | PlannedNodeKind::Git { .. }
                 | PlannedNodeKind::Bundled { .. } => {}
             }
+        }
+        if let Some(reason) = queue_omitted_link_runs(
+            &opts.cwd,
+            plan,
+            manifests,
+            policy,
+            npm_major,
+            &mut link_runs,
+        ) {
+            let elapsed = total_start.elapsed();
+            if opts.debug {
+                timings.emit_debug(FastPathStatus::Fallback, Some(&reason), elapsed);
+            }
+            return Some(FastPathResult::fallback(reason, elapsed));
         }
         if let Some(linked) = plan.linked.as_ref()
             && let Some(reason) = queue_linked_workspace_runs(
@@ -382,7 +397,7 @@ pub(crate) fn plan_has_linked_prepare(
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
 ) -> bool {
-    plan.nodes.iter().any(|node| {
+    plan.nodes.iter().chain(&plan.omitted_links).any(|node| {
         let PlannedNodeKind::Link { link_target } = &node.kind else {
             return false;
         };
@@ -390,7 +405,12 @@ pub(crate) fn plan_has_linked_prepare(
             && linked_prepare_script(cwd, link_target, manifests).is_some()
     }) || plan.linked.as_ref().is_some_and(|linked| {
         linked.workspaces.iter().any(|(ws_rel, ws_meta)| {
-            !ws_meta.declared_at_root && linked_prepare_script(cwd, ws_rel, manifests).is_some()
+            !ws_meta.declared_at_root
+                && linked_prepare_script(cwd, ws_rel, manifests).is_some()
+                && !plan
+                    .nodes
+                    .iter()
+                    .any(|n| n.path == ws_meta.rebuild_link_location)
         })
     })
 }

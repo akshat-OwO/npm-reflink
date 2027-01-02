@@ -436,6 +436,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             edge_names: built.edge_names,
             script_manifests: built.script_manifests,
             omitted: built.omitted,
+            omitted_links: built.omitted_links,
             omission: &omission,
             skipped_parent_dirs: built.skipped_parent_dirs,
             skipped_bundlers: built.skipped_bundlers,

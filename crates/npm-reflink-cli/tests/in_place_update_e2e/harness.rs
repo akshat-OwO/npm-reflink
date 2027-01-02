@@ -305,17 +305,18 @@ pub(super) fn assert_projects_match(vanilla: &Path, hooked: &Path) {
             &snapshot_tree(&hooked.join(tree)),
         );
     }
-    for file in [
-        "package.json",
-        "package-lock.json",
-        "node_modules/.package-lock.json",
-    ] {
+    for file in ["package.json", "package-lock.json"] {
         assert_eq!(
             fs::read_to_string(hooked.join(file)).unwrap(),
             fs::read_to_string(vanilla.join(file)).unwrap(),
             "{file} differs from vanilla npm"
         );
     }
+    assert_eq!(
+        fs::read_to_string(hooked.join("node_modules/.package-lock.json")).ok(),
+        fs::read_to_string(vanilla.join("node_modules/.package-lock.json")).ok(),
+        "node_modules/.package-lock.json differs from vanilla npm"
+    );
 }
 
 pub(super) fn shared_or_read_only(dir: &Path) -> Vec<PathBuf> {

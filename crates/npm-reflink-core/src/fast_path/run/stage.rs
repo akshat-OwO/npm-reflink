@@ -312,8 +312,8 @@ pub(super) fn publish_empty_plan(
         &ctx.plan,
         0,
         elapsed,
-        Vec::new(),
-        Vec::new(),
+        resolved_scripts.scripts,
+        resolved_scripts.script_plan,
         resolved_scripts.unreviewed_scripts,
     );
     result.diff = opts.post_resolve().then(ResultDiff::default);

@@ -84,6 +84,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         edge_names: BTreeMap::new(),
         script_manifests: BTreeMap::new(),
         omitted: Default::default(),
+        omitted_links: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
         skipped_parent_dirs: Default::default(),
@@ -121,6 +122,7 @@ fn noop_relinks_competing_bins_at_their_pass_bin_phase() {
         cwd_rel: cwd_rel.to_owned(),
         manifest: None,
         is_workspace: true,
+        omitted_link: false,
         events: events.iter().map(|ev| (*ev, "true".to_owned())).collect(),
     };
     let all = [
@@ -625,6 +627,7 @@ fn publish_noop_switches_funding_only_when_listed_skips_stay_in_hidden_lockfile(
         edge_names: BTreeMap::new(),
         script_manifests: BTreeMap::new(),
         omitted: Default::default(),
+        omitted_links: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
         skipped_parent_dirs: Default::default(),

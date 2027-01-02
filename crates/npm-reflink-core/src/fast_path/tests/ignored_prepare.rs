@@ -231,6 +231,7 @@ pub(super) fn linked_fixture(
         edge_names: BTreeMap::new(),
         script_manifests: BTreeMap::new(),
         omitted: Default::default(),
+        omitted_links: Default::default(),
         unlisted: Default::default(),
         skipped_link_targets: Default::default(),
         skipped_parent_dirs: Default::default(),

@@ -35,6 +35,7 @@ pub(super) struct Assembly<'a> {
     pub(super) edge_names: BTreeMap<String, EdgeName>,
     pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
+    pub(super) omitted_links: Vec<PlannedNode>,
     pub(super) omission: &'a Omission<'a>,
     pub(super) skipped_parent_dirs: BTreeSet<String>,
     pub(super) skipped_bundlers: BTreeSet<String>,
@@ -85,6 +86,7 @@ pub(super) fn assemble(
         edge_names,
         script_manifests,
         omitted,
+        omitted_links,
         omission,
         skipped_parent_dirs,
         skipped_bundlers,
@@ -292,6 +294,7 @@ pub(super) fn assemble(
         edge_names,
         script_manifests,
         omitted,
+        omitted_links,
         unlisted: omission
             .unlisted
             .iter()

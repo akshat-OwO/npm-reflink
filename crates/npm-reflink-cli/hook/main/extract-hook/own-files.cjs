@@ -121,9 +121,16 @@ function attachOwnFiles(x) {
     if (
       !hasTarget(link) ||
       (filterSet && filterSet.size > 0 && !filterSet.has(link)) ||
-      link.inert ||
-      (omit.size > 0 && typeof link.shouldOmit === 'function' && link.shouldOmit(omit))
+      link.inert
     ) {
+      return false;
+    }
+    const omitted =
+      omit.size > 0 &&
+      (arb.diff.omit
+        ? typeof link.shouldOmit === 'function' && link.shouldOmit(omit)
+        : typeof link.target.shouldOmit === 'function' && link.target.shouldOmit(omit));
+    if (omitted) {
       return false;
     }
     const pkg = link.target.package || {};

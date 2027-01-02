@@ -38,7 +38,7 @@ pub(in crate::fast_path) fn a_new_tree_runs_scripts(
     policy: &Policy,
     npm_major: u32,
 ) -> bool {
-    plan.nodes.iter().any(|node| {
+    plan.nodes.iter().chain(&plan.omitted_links).any(|node| {
         let decision = match &node.kind {
             PlannedNodeKind::Package { .. } if node.mutable => {
                 policy.decide(&script_package_for_node(plan, node))

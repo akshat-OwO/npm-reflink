@@ -10,6 +10,7 @@ pub(super) struct BuiltPlanStage {
     pub(super) edge_names: BTreeMap<String, EdgeName>,
     pub(super) script_manifests: BTreeMap<String, ScriptManifest>,
     pub(super) omitted: BTreeSet<String>,
+    pub(super) omitted_links: Vec<PlannedNode>,
     pub(super) link_target_bins: BTreeSet<String>,
     pub(super) workspace_link_bins: BTreeMap<String, WorkspaceLinkBins>,
     pub(super) bin_dir_step: std::cell::OnceCell<Option<BinDirStep>>,
@@ -117,6 +118,11 @@ pub(super) fn build_plan_stage<'a>(
     let unpacks_first = std::cell::OnceCell::new();
     let unpacks_before_omitting =
         || *unpacks_first.get_or_init(|| config.unpacks_before_omitting());
+    let omitted_links = if !omitted.is_empty() && unpacks_before_omitting() {
+        omitted_links_to_rebuild(&omitted, skip_inputs.omission, inert, packages)
+    } else {
+        Vec::new()
+    };
     let mut skipped_parent_dirs = skipped_parent_dirs(
         skip_inputs,
         &unpacks_before_omitting,
@@ -172,6 +178,7 @@ pub(super) fn build_plan_stage<'a>(
         edge_names,
         script_manifests,
         omitted,
+        omitted_links,
         link_target_bins,
         workspace_link_bins,
         bin_dir_step,
@@ -184,4 +191,54 @@ pub(super) fn build_plan_stage<'a>(
         has_bundlers,
         linked_folders,
     })
+}
+
+fn omitted_links_to_rebuild(
+    omitted: &BTreeSet<String>,
+    omission: &Omission<'_>,
+    inert: &BTreeSet<&str>,
+    packages: &Packages<'_>,
+) -> Vec<PlannedNode> {
+    let mut links = Vec::new();
+    for loc in omitted {
+        let Some(entry) = packages.get(loc.as_str()) else {
+            continue;
+        };
+        if !entry.link || entry.in_bundle {
+            continue;
+        }
+        let Some(target_raw) = entry.resolved.as_deref() else {
+            continue;
+        };
+        let target = normalize_relpath(target_raw);
+        if (is_inside_node_modules(&target) && omission.contains(target.as_str()))
+            || inert.contains(target.as_str())
+        {
+            continue;
+        }
+        let Some(target_entry) = packages.get(target.as_str()) else {
+            continue;
+        };
+        if target_entry.link {
+            continue;
+        }
+        links.push(PlannedNode {
+            path: loc.clone(),
+            name: name_from_folder(loc).unwrap_or_default(),
+            version: target_entry.version.as_deref().map(str::to_owned),
+            kind: PlannedNodeKind::Link {
+                link_target: target,
+            },
+            mutable: false,
+            in_bundle: false,
+            has_bundle_dependencies: false,
+            optional: target_entry.optional,
+            dev: target_entry.dev,
+            peer: target_entry.peer,
+            dev_optional: target_entry.dev_optional,
+            optional_set: Vec::new(),
+            bins: BTreeMap::new(),
+        });
+    }
+    links
 }

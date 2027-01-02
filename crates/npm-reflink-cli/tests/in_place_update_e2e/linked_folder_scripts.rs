@@ -499,3 +499,255 @@ fn workspaces_npm_builds_with_node_gyp_are_those_it_links() {
     let marked = marked_workspaces(&h.tmp.path().join("gyp-workspaces-hooked"));
     assert_eq!(marked, ["prod", "ws"]);
 }
+
+fn plain_step(label: &'static str, command: &'static [&'static str], path: &'static str) -> Step {
+    Step {
+        label,
+        before: |_| {},
+        command,
+        path,
+    }
+}
+
+#[test]
+fn omitted_linked_folders_run_scripts_as_with_npm() {
+    if !assert_npm_available() {
+        return;
+    }
+    let h = Harness::new();
+    let only_omitted = with_lockfile(
+        &h,
+        "omitted-empty",
+        vec![
+            (".npmrc".to_owned(), npmrc_with_recording_shell(&h)),
+            (
+                "package.json".to_owned(),
+                json!({
+                    "name": "omitted-empty", "version": "1.0.0",
+                    "devDependencies": { "lib": "file:lib" },
+                })
+                .to_string(),
+            ),
+            (
+                "lib/package.json".to_owned(),
+                json!({
+                    "name": "lib", "version": "1.0.0",
+                    "scripts": { "prepare": "echo prep", "postinstall": "echo post" },
+                })
+                .to_string(),
+            ),
+        ],
+    );
+    let empty_steps = [
+        plain_step(
+            "empty ci",
+            &["ci", "--omit=dev", "--foreground-scripts"],
+            "done",
+        ),
+        plain_step(
+            "empty install",
+            &["install", "--omit=dev", "--foreground-scripts"],
+            "noop",
+        ),
+        plain_step(
+            "empty ci ignored",
+            &["ci", "--omit=dev", "--ignore-scripts"],
+            "done",
+        ),
+        plain_step(
+            "empty install ignored",
+            &["install", "--omit=dev", "--ignore-scripts"],
+            "noop",
+        ),
+    ];
+    let empty_events = run_as_npm_does(&h, "omitted-empty", &only_omitted, &empty_steps);
+    if npm_major_version() == Some(10) {
+        for (prefix, count) in [("prepare lib ", 4), ("postinstall lib ", 2)] {
+            assert_eq!(
+                empty_events
+                    .lines()
+                    .filter(|l| l.starts_with(prefix))
+                    .count(),
+                count,
+                "{prefix}: {empty_events}"
+            );
+        }
+    } else {
+        assert!(empty_events.is_empty(), "{empty_events}");
+    }
+
+    let log = |code: &str| {
+        format!(
+            "node -e \"require('fs').appendFileSync(process.env.INIT_CWD + '/events.log', process.env.npm_lifecycle_event + ' ' + process.env.npm_package_name + '\\n');{code}\""
+        )
+    };
+    let rich = with_lockfile(
+        &h,
+        "omitted-rich",
+        vec![
+            (
+                "package.json".to_owned(),
+                json!({
+                    "name": "omitted-rich", "version": "1.0.0", "workspaces": ["packages/*"],
+                    "dependencies": { "keep": "^1.0.0" },
+                    "devDependencies": { "a": "file:tools/dev", "b": "file:tools/dev" },
+                    "optionalDependencies": { "opt": "file:tools/opt" },
+                })
+                .to_string(),
+            ),
+            (
+                "packages/ws/package.json".to_owned(),
+                json!({
+                    "name": "ws", "version": "1.0.0",
+                    "devDependencies": { "ws-lib": "file:../../tools/ws-lib" },
+                    "scripts": { "prepare": log(""), "postinstall": log("") },
+                })
+                .to_string(),
+            ),
+            (
+                "tools/dev/package.json".to_owned(),
+                json!({
+                    "name": "dev-lib", "version": "1.0.0",
+                    "scripts": {
+                        "preinstall": log(""), "prepare": log(""),
+                        "install": log(""), "postinstall": log(""),
+                    },
+                })
+                .to_string(),
+            ),
+            (
+                "tools/opt/package.json".to_owned(),
+                json!({
+                    "name": "opt-lib", "version": "1.0.0",
+                    "scripts": {
+                        "preinstall": log(""),
+                        "install": log("process.exit(1)"),
+                        "postinstall": log(""),
+                    },
+                })
+                .to_string(),
+            ),
+            (
+                "tools/ws-lib/package.json".to_owned(),
+                json!({
+                    "name": "ws-lib", "version": "1.0.0",
+                    "scripts": { "postinstall": log("") },
+                })
+                .to_string(),
+            ),
+        ],
+    );
+    let rich_steps = [
+        plain_step(
+            "rich ci",
+            &[
+                "ci",
+                "--omit=dev",
+                "--omit=optional",
+                "--foreground-scripts",
+            ],
+            "done",
+        ),
+        plain_step(
+            "rich install",
+            &[
+                "install",
+                "--omit=dev",
+                "--omit=optional",
+                "--foreground-scripts",
+            ],
+            "noop",
+        ),
+    ];
+    let rich_events = run_as_npm_does(&h, "omitted-rich", &rich, &rich_steps);
+    if npm_major_version() == Some(10) {
+        for (line, expected) in [
+            ("postinstall dev-lib", 4),
+            ("install opt-lib", 2),
+            ("postinstall opt-lib", 2),
+            ("postinstall ws-lib", 2),
+        ] {
+            assert_eq!(
+                rich_events.lines().filter(|l| *l == line).count(),
+                expected,
+                "{line}: {rich_events}"
+            );
+        }
+    } else {
+        for name in ["dev-lib", "opt-lib", "ws-lib"] {
+            assert!(!rich_events.contains(name), "{name}: {rich_events}");
+        }
+    }
+}
+
+#[test]
+fn self_dependent_linked_workspace_runs_scripts_and_gyp_once() {
+    if !assert_npm_available() || !active_npm_supports_modern_linked_layout() {
+        return;
+    }
+    let h = Harness::new();
+    let mut files: Files = vec![
+        (
+            ".npmrc".to_owned(),
+            npmrc_with_recording_shell(&h) + "install-strategy=linked\n",
+        ),
+        (
+            "package.json".to_owned(),
+            json!({
+                "name": "self-linked", "version": "1.0.0", "workspaces": ["packages/*"],
+                "dependencies": { "keep": "^1.0.0" },
+            })
+            .to_string(),
+        ),
+        (
+            "packages/self-script/package.json".to_owned(),
+            json!({
+                "name": "self-script", "version": "1.0.0",
+                "dependencies": { "self-script": "1.0.0" },
+                "scripts": { "prepare": "echo prep", "install": "echo inst" },
+            })
+            .to_string(),
+        ),
+    ];
+    add_gyp_folders(
+        &mut files,
+        [(
+            "packages/self-gyp",
+            json!({
+                "name": "self-gyp", "dependencies": { "self-gyp": "1.0.0" },
+                "scripts": { "test": "echo test" },
+            }),
+        )],
+    );
+    let files = with_lockfile(&h, "self-linked", files);
+    let steps = [
+        plain_step("ci", &["ci", "--foreground-scripts"], "done"),
+        plain_step("install", &["install", "--foreground-scripts"], "noop"),
+        plain_step(
+            "ci allow-all",
+            &[
+                "ci",
+                "--dangerously-allow-all-scripts",
+                "--foreground-scripts",
+            ],
+            "done",
+        ),
+    ];
+    let events = run_as_npm_does(&h, "self-linked", &files, &steps);
+    let expected = if npm_major_version() == Some(11) {
+        3
+    } else {
+        1
+    };
+    for line in [
+        "install self-script echo inst",
+        "install self-gyp node-gyp rebuild",
+    ] {
+        assert_eq!(
+            events.lines().filter(|l| *l == line).count(),
+            expected,
+            "{line}: {events}"
+        );
+    }
+    assert!(!events.contains("prepare self-script"), "{events}");
+}

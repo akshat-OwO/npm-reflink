@@ -319,3 +319,41 @@ main().catch((err) => {
 fn a_command_a_script_replaced_is_made_executable_as_npm_does() {
     run_in_node(BIN_FIXES);
 }
+
+const OMITTED_LINK_ISOLATION: &str = r#"
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { attachOwnFiles } = require(process.argv[1]);
+
+const makeLink = (targetOmitted) => ({
+  isLink: true,
+  shouldOmit: (omit) => omit.has('dev'),
+  target: {
+    path: path.resolve('lib'),
+    package: { scripts: { prepare: 'build', postinstall: 'post' } },
+    shouldOmit: (omit) => targetOmitted && omit.has('dev'),
+  },
+});
+
+for (const [label, npmVersion, diff, targetOmitted, expectedNormal, expectedIgnored] of [
+  ['npm10-external-target', '10.9.11', {}, false, true, true],
+  ['npm10-omitted-target', '10.9.11', {}, true, false, false],
+  ['npm11-diff-omits', '11.21.3', { omit: new Set(['dev']) }, false, false, false],
+]) {
+  const link = makeLink(targetOmitted);
+  const arb = {
+    options: { omit: ['dev'] },
+    diff,
+    idealTree: { inventory: new Map([['node_modules/lib', link]]) },
+  };
+  const x = { path, npmVersion, activeArborist: arb, scriptGate: () => null };
+  attachOwnFiles(x);
+  assert.equal(x.runsLinkScripts(false), expectedNormal, `case ${label} normal`);
+  assert.equal(x.runsLinkScripts(true), expectedIgnored, `case ${label} ignored`);
+}
+"#;
+
+#[test]
+fn omitted_link_isolation_follows_arborist_diff_omission() {
+    run_in_node(OMITTED_LINK_ISOLATION);
+}

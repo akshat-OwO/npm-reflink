@@ -6,9 +6,9 @@ use crate::{
         linked_folder_name,
     },
     fast_path::scripts::{
-        LifecycleEvent, UnreviewedScript, decide_linked_workspace, decide_workspace_script,
-        make_unreviewed_entry, npm_runs_ignored_prepare, read_pkg_install_scripts,
-        read_pkg_manifest, workspace_events_for_install,
+        LifecycleEvent, NodeScriptInfo, UnreviewedScript, decide_linked_workspace,
+        decide_workspace_script, make_unreviewed_entry, npm_runs_ignored_prepare,
+        read_pkg_install_scripts, read_pkg_manifest, workspace_events_for_install,
     },
     lockfile::{Manifest, ProjectManifests, location_folder_name},
     policy::{Decision, EdgeName, Policy, ScriptPackage},
@@ -108,6 +108,57 @@ pub(crate) fn linked_folders_have_scripts(
     manifests: &ProjectManifests<'_>,
 ) -> bool {
     linked_folders(plan, manifests).any(|(_, folder)| !folder_scripts(cwd, folder).is_empty())
+        || (!plan.is_linked()
+            && plan.omitted_links.iter().any(|node| {
+                let PlannedNodeKind::Link { link_target } = &node.kind else {
+                    return false;
+                };
+                linked_project_manifest(manifests, link_target).is_none()
+                    && !folder_scripts(cwd, link_target).is_empty()
+            }))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "omitted link script planning mirrors regular hoisted link script planning"
+)]
+pub(crate) fn queue_omitted_link_runs<'a>(
+    cwd: &Path,
+    plan: &'a Plan,
+    manifests: &ProjectManifests<'_>,
+    policy: &Policy,
+    npm_major: u32,
+    link_runs: &mut Vec<NodeScriptInfo<'a>>,
+) -> Option<String> {
+    if plan.is_linked() || plan.omitted_links.is_empty() {
+        return None;
+    }
+    for node in &plan.omitted_links {
+        let PlannedNodeKind::Link { link_target } = &node.kind else {
+            continue;
+        };
+        let events =
+            linked_events_for_install(cwd, plan, link_target, manifests, policy, npm_major);
+        if events.is_empty() {
+            continue;
+        }
+        match decide_link_script(policy, npm_major, node, link_target, manifests) {
+            Decision::Fallback(reason) => return Some(reason),
+            Decision::Run => {
+                link_runs.push(NodeScriptInfo {
+                    location: node.path.clone(),
+                    node: Some(node),
+                    cwd_rel: link_target.clone(),
+                    manifest: None,
+                    is_workspace: true,
+                    omitted_link: true,
+                    events,
+                });
+            }
+            Decision::Skip(_) => {}
+        }
+    }
+    None
 }
 
 fn omitted_folders<'p>(
