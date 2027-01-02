@@ -1,6 +1,6 @@
-use std::{borrow::Cow, cmp::Ordering, sync::OnceLock};
+use std::{borrow::Cow, cmp::Ordering};
 
-use icu_collator::{Collator, CollatorBorrowed, CollatorPreferences, options::CollatorOptions};
+use icu_collator::{CollatorBorrowed, options::CollatorOptions};
 use serde_json::Value;
 
 use crate::{
@@ -58,14 +58,9 @@ fn is_printable_ascii(byte: u8) -> bool {
 #[cold]
 #[inline(never)]
 fn icu_en_cmp(a: &str, b: &str) -> Ordering {
-    static COLLATOR: OnceLock<Option<CollatorBorrowed<'static>>> = OnceLock::new();
-    let collator = COLLATOR.get_or_init(|| {
-        Collator::try_new(CollatorPreferences::default(), CollatorOptions::default()).ok()
-    });
-    match collator {
-        Some(collator) => collator.compare(a, b),
-        None => a.cmp(b),
-    }
+    const COLLATOR: CollatorBorrowed<'static> =
+        CollatorBorrowed::new_root(CollatorOptions::default());
+    COLLATOR.compare(a, b)
 }
 
 fn without_shared_start<'t>(a: &'t str, b: &'t str) -> (&'t str, &'t str) {
