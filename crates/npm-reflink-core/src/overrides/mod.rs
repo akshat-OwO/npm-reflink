@@ -53,6 +53,7 @@ impl OverrideConflictMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceOverrideMode {
     Forwarded,
+    NotForwarded,
     Conservative,
     UnsupportedRuntime,
 }
@@ -135,8 +136,10 @@ pub(crate) fn verify_root_overrides<'a>(
         ));
     }
     let semantic_conflicts = runtime.conflict_mode.compares_rules();
-    let inject_empty_workspace_context =
-        runtime.workspace_mode == WorkspaceOverrideMode::Conservative;
+    let inject_empty_workspace_context = matches!(
+        runtime.workspace_mode,
+        WorkspaceOverrideMode::NotForwarded | WorkspaceOverrideMode::Conservative
+    );
 
     for path in workspace_paths {
         let name = packages
@@ -168,23 +171,22 @@ pub(crate) fn verify_root_overrides<'a>(
     let mut contexts = contexts;
     let mut unverified = BTreeSet::new();
     if runtime.matches_raw_spec {
-        if let Some(loaded) = npm11_load_contexts(
+        let loaded = npm11_load_contexts(
             &tree,
             packages,
             package_order,
             workspace_paths,
             legacy_peer_deps,
             runtime,
-        ) {
-            for (loc, ctx) in loaded.contexts {
-                if let Some(known) = contexts.get_mut(loc) {
-                    known.insert(Some(ctx));
-                }
+        )?;
+        for (loc, ctx) in loaded.contexts {
+            if let Some(known) = contexts.get_mut(loc) {
+                known.insert(Some(ctx));
             }
-            for (edge, ctx) in loaded.edges {
-                if let Some((_, known)) = edges.get_mut(&edge) {
-                    known.insert(Some(ctx));
-                }
+        }
+        for (edge, ctx) in loaded.edges {
+            if let Some((_, known)) = edges.get_mut(&edge) {
+                known.insert(Some(ctx));
             }
         }
     } else {

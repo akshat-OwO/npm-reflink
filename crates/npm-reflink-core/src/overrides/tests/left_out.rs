@@ -70,6 +70,14 @@ fn an_unneeded_package_in_a_cycle_carries_its_override_on_npm_11() {
         );
     }
 
+    let child_before_its_parent = r#"{
+        "": { "name": "root", "version": "1.0.0", "dependencies": { "f": ">=1.0.0", "z": "1" } },
+        "node_modules/z/node_modules/q": { "version": "1.0.0" },
+        "node_modules/e": { "version": "1.5.0", "dependencies": { "f": "^2.0.0" } },
+        "node_modules/f": { "version": "2.0.0", "dependencies": { "e": "^2.0.0" } },
+        "node_modules/f/node_modules/e": { "version": "2.0.0" },
+        "node_modules/z": { "version": "1.0.0", "dependencies": { "q": "1" } }
+    }"#;
     let without_unneeded = r#"{
         "": { "name": "root", "version": "1.0.0", "dependencies": { "f": ">=1.0.0" } },
         "node_modules/f": { "version": "2.0.0", "dependencies": { "e": "^2.0.0" } },
@@ -80,6 +88,15 @@ fn an_unneeded_package_in_a_cycle_carries_its_override_on_npm_11() {
         matches_raw_spec: true,
         workspace_mode: WorkspaceOverrideMode::Forwarded,
     };
+    assert_eq!(
+        not_satisfied_at(verify_raw_with_runtime(
+            child_before_its_parent,
+            overrides,
+            &[],
+            runtime
+        )),
+        ("node_modules/f".to_owned(), "e@1.5.0".to_owned())
+    );
     assert_eq!(
         verify_raw_with_runtime(without_unneeded, overrides, &[], runtime),
         Ok(())

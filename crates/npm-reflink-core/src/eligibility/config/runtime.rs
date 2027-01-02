@@ -388,7 +388,7 @@ impl NpmRuntime {
         let arborist_lib = self.npm_dir.join("node_modules/@npmcli/arborist/lib");
         if let Ok(link_js) = fs::read_to_string(arborist_lib.join("link.js")) {
             if !link_js.contains("recalculateOutEdgesOverrides") {
-                return WorkspaceOverrideMode::Conservative;
+                return WorkspaceOverrideMode::NotForwarded;
             }
             if link_js.contains("overrideMatchesSubtree") {
                 let Ok(build_ideal_tree_js) =
