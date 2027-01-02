@@ -71,7 +71,14 @@ function attachPrefetchTarballs(p) {
   function registryResolved(job) {
     const registryEdges =
       typeof job.registryEdges === 'function' ? job.registryEdges() : job.registryEdges;
-    return registryExemption(job.name, job.resolved, registryEdges, opts, deps.pickRegistry);
+    return registryExemption(
+      job.name,
+      job.resolved,
+      registryEdges,
+      opts,
+      deps.pickRegistry,
+      deps.rewritesRegistryExemption(),
+    );
   }
 
   const queuedIntegrity = new Set();
@@ -201,16 +208,20 @@ function attachPrefetchTarballs(p) {
       } finally {
         looked();
       }
+      const allowRemoteAll = registryResolved(job);
+      const fetchUrl = deps.rewritesRegistryExemption()
+        ? rewriteRegistryResolved(job.resolved, opts) || job.resolved
+        : job.resolved;
       const how = await downloadIntoStore({
         spawn: ctx.spawn,
         bin: ctx.bin,
         pacote,
         worker,
-        spec: `${job.name}@${job.resolved}`,
+        spec: `${job.name}@${fetchUrl}`,
         opts: {
           ...baseOpts,
           resolved: job.resolved,
-          ...(registryResolved(job) ? { allowRemote: 'all' } : {}),
+          ...(allowRemoteAll ? { allowRemote: 'all' } : {}),
           signal: abort.signal,
         },
         integrity: job.integrity,

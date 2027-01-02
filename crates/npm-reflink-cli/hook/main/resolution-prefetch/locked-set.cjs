@@ -18,7 +18,24 @@ function resolutionPrefetchOff(env = process.env) {
   return null;
 }
 
-function loadResolutionDeps(path, npmDir, arboristLib) {
+function onFirstUse(read) {
+  let value;
+  return () => (value === undefined ? (value = read()) : value);
+}
+
+function exemptsRewrittenUrls(fs, path, arboristLib) {
+  try {
+    const reify = fs.readFileSync(path.join(arboristLib, 'arborist', 'reify.js'), 'utf8');
+    return (
+      reify.includes('new URL(this.#registryResolved(node.resolved))') &&
+      reify.includes('new URL(this.options.replaceRegistryHost)')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function loadResolutionDeps(fs, path, npmDir, arboristLib) {
   const load = (name) => require(require.resolve(name, { paths: [npmDir] }));
   const deps = {
     npa: load('npm-package-arg'),
@@ -28,6 +45,7 @@ function loadResolutionDeps(path, npmDir, arboristLib) {
     mapWorkspaces: load('@npmcli/map-workspaces'),
     pickRegistry: load('npm-registry-fetch').pickRegistry,
     releaseAge: null,
+    rewritesRegistryExemption: onFirstUse(() => exemptsRewrittenUrls(fs, path, arboristLib)),
   };
   try {
     deps.releaseAge = require(path.join(arboristLib, 'release-age-exclude.js'));
@@ -264,21 +282,82 @@ function unrewrittenByRegistryHost(url, opts) {
   return true;
 }
 
-function registryExemption(name, resolved, registryEdges, opts, pickRegistry) {
-  if (!registryEdges) {
+function rewriteRegistryResolved(resolved, opts) {
+  let resolvedUrl;
+  let registryUrl;
+  try {
+    resolvedUrl = new URL(resolved);
+    const rawRegistry = opts.registry || 'https://registry.npmjs.org';
+    registryUrl = new URL(`${rawRegistry.replace(/(?<!\/)\/+$/, '')}/`);
+  } catch {
+    return null;
+  }
+  if (
+    (resolvedUrl.protocol !== 'http:' && resolvedUrl.protocol !== 'https:') ||
+    (registryUrl.protocol !== 'http:' && registryUrl.protocol !== 'https:')
+  ) {
+    return null;
+  }
+  const rrh =
+    !opts.replaceRegistryHost || opts.replaceRegistryHost === 'npmjs'
+      ? 'registry.npmjs.org'
+      : String(opts.replaceRegistryHost);
+  if (rrh === 'never') {
+    return resolved;
+  }
+  const registryPath = registryUrl.pathname.replace(/\/$/, '');
+  let matchUrl = null;
+  try {
+    matchUrl = new URL(rrh);
+  } catch {
+    matchUrl = null;
+  }
+  const matchHost = matchUrl ? matchUrl.hostname : rrh;
+  const matchPath = matchUrl ? matchUrl.pathname.replace(/\/$/, '') : null;
+  const hasPathPrefix = (pathname, prefix) =>
+    pathname === prefix || pathname.startsWith(`${prefix}/`);
+  const hostMatches = rrh === 'always' || matchHost === resolvedUrl.hostname;
+  const pathMatches = !matchPath || hasPathPrefix(resolvedUrl.pathname, matchPath);
+  if (!hostMatches || !pathMatches) {
+    return resolved;
+  }
+  resolvedUrl.protocol = registryUrl.protocol;
+  resolvedUrl.hostname = registryUrl.hostname;
+  resolvedUrl.port = registryUrl.port;
+  if (matchPath) {
+    resolvedUrl.pathname = registryPath + resolvedUrl.pathname.slice(matchPath.length);
+  } else if (registryPath && !hasPathPrefix(resolvedUrl.pathname, registryPath)) {
+    resolvedUrl.pathname = registryPath + resolvedUrl.pathname;
+  }
+  return resolvedUrl.toString();
+}
+
+function registryExemption(name, resolved, registryEdges, opts, pickRegistry, rewrite = true) {
+  if (!registryEdges || !resolved) {
     return false;
   }
-  let url;
-  let registry;
   try {
-    url = new URL(resolved);
-    registry = new URL(pickRegistry(name, opts));
+    const effective = rewrite ? rewriteRegistryResolved(resolved, opts) : resolved;
+    if (!effective) {
+      return false;
+    }
+    const resolvedUrl = new URL(effective);
+    if (resolvedUrl.protocol !== 'http:' && resolvedUrl.protocol !== 'https:') {
+      return false;
+    }
+    if (!rewrite && !unrewrittenByRegistryHost(resolvedUrl, opts)) {
+      return false;
+    }
+    const registry = new URL(pickRegistry(name, opts));
+    if (registry.protocol !== 'http:' && registry.protocol !== 'https:') {
+      return false;
+    }
+    const registryPath = registry.pathname.replace(/\/?$/, '/');
+    return (
+      resolvedUrl.origin === registry.origin &&
+      (registryPath === '/' || resolvedUrl.pathname.startsWith(registryPath))
+    );
   } catch {
     return false;
   }
-  if (!unrewrittenByRegistryHost(url, opts)) {
-    return false;
-  }
-  const prefix = registry.pathname.replace(/\/?$/, '/');
-  return url.origin === registry.origin && (prefix === '/' || url.pathname.startsWith(prefix));
 }
