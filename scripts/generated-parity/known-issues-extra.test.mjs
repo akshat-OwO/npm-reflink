@@ -277,3 +277,19 @@ test('accepts an install that npm fails with ENOENT below a store link only when
   assert.deepEqual(known(fails(nested), works, { ...opts, status: 'done' })[0], [], 'npm did not do the install');
   assert.deepEqual(known(fails(nested), works, { ...opts, testCase: {} })[0], [], 'hoisted');
 });
+
+test('accepts an inBundle flag only when npm-reflink writes what npm saved in package-lock.json', () => {
+  const at = 'node_modules/a/node_modules/b';
+  const side = (saved, hidden) => ({
+    packages: { [at]: { version: '1.0.0', ...(saved && { inBundle: true }) } },
+    hidden: JSON.stringify({ packages: { [at]: { version: '1.0.0', ...(hidden && { inBundle: true }) } } }),
+  });
+  const resolved = { status: 'done-after-resolve', run: ['install'] };
+  const names = (saved, npm, ours, opts = resolved) => known(side(saved, npm), side(saved, ours), opts)[0];
+  const rule = ['inBundle flag in the Hidden Lockfile'];
+  assert.deepEqual(names(true, false, true), rule, 'npm leaves out the flag it saved');
+  assert.deepEqual(names(false, true, false), rule, 'npm adds a flag it did not save');
+  assert.deepEqual(names(true, true, false), [], 'npm-reflink loses the saved flag');
+  assert.deepEqual(names(false, false, true), [], 'npm-reflink adds a flag npm did not save');
+  assert.deepEqual(names(true, false, true, { ...resolved, status: 'done' }), [], 'npm did not resolve');
+});
