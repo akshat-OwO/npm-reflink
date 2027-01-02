@@ -120,20 +120,18 @@ const CASES = [
     steps: [step('install'), step('install', set('dependencies', 'a', null)), step('ci')],
   },
   {
-    // The second install adds `b`, which only the skipped `a` needs. npm does the first one, because it
-    // has to download `c` and the tarball URLs name another registry. npm 11.3.0 to 11.5.2 differs too, but
-    // fails on these URLs here.
+    // The second install adds `b`, which only the skipped `a` needs. Step 1 passes `--audit` so npm
+    // makes `node_modules` first.
     known: 'command only a skipped package needs',
     npm: [11],
-    versions: ['11.6.0', '11.6.1'],
-    publicTarballs: true,
+    versions: ['11.3.0', '11.6.1'],
     packages: {
       a: { '1.0.0': { dependencies: { b: '1.0.0' }, os: ['win32'] } },
       b: { '1.0.0': { bin: { tool: 'b.js' } } },
       c: { '1.0.0': {} },
     },
     files: { 'package.json': manifest({ dependencies: { c: '1.0.0' }, optionalDependencies: { a: '1.0.0' } }) },
-    steps: [step('ci'), step('install')],
+    steps: [step('ci --audit'), step('install')],
   },
   {
     // The skipped `skip` has a link to `b`. npm installs `b` and what is in its folder, but doesn't list them.
@@ -473,10 +471,10 @@ const CASES = [
   },
   {
     // Arborist crashes in `_moveBackRetiredUnchanged` with ERR_INVALID_ARG_TYPE ("from" received
-    // undefined). npm-reflink completes the install cleanly.
+    // undefined). npm-reflink completes the install cleanly. Step 1 passes `--audit` so both sides
+    // start step 2 from the same `node_modules` without diverging on `bin of a skipped package`.
     known: 'npm rollback crash with ERR_INVALID_ARG_TYPE',
     npm: [10],
-    publicTarballs: true,
     packages: {
       'zeta-js': { '1.0.0': { dependencies: { beta: '*', 'lambda.js': '1.0.0' }, bin: { beta: 'bin/beta.js' } } },
       alpha: {
@@ -502,7 +500,7 @@ const CASES = [
     },
     files: { 'package.json': manifest({ dependencies: { 'lambda.js': '3.0.0-beta.1', 'zeta-js': '1.0.0' }, devDependencies: { '@one/alpha': '^2.0.0' } }) },
     steps: [
-      step('ci --omit=peer'),
+      step('ci --omit=peer --audit'),
       step('install --omit=peer', set('devDependencies', '@one/alpha', '2.0.0 || 0.3.0'), set('devDependencies', 'nu', '^2.0.0')),
     ],
   },
