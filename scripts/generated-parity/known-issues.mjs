@@ -804,30 +804,6 @@ export const RULES = [
     },
   },
   {
-    // With `overrides`, `npm ci` can reject a lockfile that npm wrote itself: it misses a package that a
-    // rule names, or one that some version of such a package needs. npm-reflink installs the lockfile.
-    known: 'npm ci rejects its own lockfile',
-    docs: ACCEPTED,
-    explains({ found, plain, reflink, run, path: { status }, history, testCase }) {
-      if (run[0] !== 'ci' || status !== 'done' || plain.exit !== 1 || reflink.exit !== 0) return [];
-      if (!plain.stderr.includes('npm error code EUSAGE') || unsavedEdits(history).length > 0) return [];
-      const complaints = [...plain.stderr.matchAll(/^npm error (?:Missing|Invalid): (.*)$/gm)].map(([, text]) => {
-        const [, name, version] = /^(@?[^@\s]+)@(\S*) from lock file$/.exec(text) ?? [];
-        return { name, version };
-      });
-      const overrides = JSON.stringify(rootManifest(testCase, history).overrides ?? {});
-      const { packages } = testCase;
-      const locked = Object.entries(lockedPackages(reflink)).map(([at, { name = packageName(at), version }]) => ({ name, version }));
-      const explained = new Set(Object.keys(packages).filter((name) => overrides.includes(JSON.stringify(name))));
-      for (const name of explained) {
-        const isIt = (one) => one.name === name && one.version;
-        const versions = complaints.some(isIt) ? complaints.filter(isIt) : locked.filter(isIt);
-        for (const { version } of versions) for (const needed of Object.keys(packages[name]?.[version]?.dependencies ?? {})) explained.add(needed);
-      }
-      return complaints.length > 0 && complaints.every(({ name }) => explained.has(name)) ? [...found.keys()] : [];
-    },
-  },
-  {
     // Until 11.6.1, npm takes its own new lockfile for damaged when it can't tell where a package from
     // a bundle comes from. npm-reflink installs the same tree without the warning.
     known: 'damaged lockfile warning',

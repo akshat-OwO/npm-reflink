@@ -353,22 +353,6 @@ const CASES = [
     steps: [step('install', set('dependencies', 'a', '1.0.0'))],
   },
   {
-    // The override gives `a` below `c` the 1.0.0, whose peer dependency needs a second `c`.
-    known: 'npm ci rejects its own lockfile',
-    npm: [11, 12],
-    packages: {
-      a: { '1.0.0': { peerDependencies: { c: '>=1 || >=0.3.0' } }, '2.0.0': { dependencies: { d: '^1.0.0' } } },
-      b: { '1.0.0': { dependencies: { a: '2.0.0' } }, '2.0.0': {} },
-      c: { '2.0.0': { dependencies: { b: '>=2.0.0' } }, '3.0.0-beta.1': { dependencies: { e: '^1.0.0' } } },
-      d: { '1.0.0': { peerDependencies: { b: '1.0.0' } } },
-      e: { '1.0.0': { dependencies: { a: '^1.0.0' } } },
-    },
-    files: {
-      'package.json': manifest({ devDependencies: { c: '3.0.0-beta.1' }, optionalDependencies: { b: '^1.0.0' }, overrides: { c: { a: '1.0.0' } } }),
-    },
-    steps: [step('ci')],
-  },
-  {
     // `a` bundles `c`, which needs the `a` that bundles it, and `b`, which needs a newer `a`.
     known: 'damaged lockfile warning',
     npm: [10, 11],
