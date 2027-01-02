@@ -18,7 +18,7 @@ use crate::{
     hidden_lockfile::{SW_KEY_ORDER, stringify_nice_like},
     ideal_tree::{DepFlags, FlagWalk},
     json_format::JsonFormat,
-    lockfile::LicenseField,
+    lockfile::{LicenseField, loads_shrinkwraps},
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -244,7 +244,10 @@ impl RecomputedFields {
                     .entry(loc.to_string())
                     .or_insert_with(|| DepFlags::of_entry(entry).written());
             }
-            if needs_normalizing(entry, npm_records_libc) && is_inside_node_modules(loc) {
+            let drops_shrinkwrap = entry.has_shrinkwrap && !entry.loads_shrinkwrap(self.npm_major);
+            if (drops_shrinkwrap || needs_normalizing(entry, npm_records_libc))
+                && is_inside_node_modules(loc)
+            {
                 self.normalized.insert(loc.to_string());
             }
         }
@@ -254,6 +257,9 @@ impl RecomputedFields {
     pub(crate) fn apply(&self, loc: &str, entry: &mut Map<String, Value>) {
         if self.normalized.contains(loc) {
             normalize_entry(entry, self.drops_libc);
+            if !loads_shrinkwraps(self.npm_major) {
+                entry.remove("hasShrinkwrap");
+            }
         }
         if let Some(url) = self.git_urls.get(loc) {
             entry.insert("resolved".to_owned(), Value::String(url.clone()));

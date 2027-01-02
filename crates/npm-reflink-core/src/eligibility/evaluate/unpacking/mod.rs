@@ -21,6 +21,8 @@ pub(crate) struct UnpackSkips {
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) unread_copies: BTreeSet<String>,
     pub(crate) unread_shrinkwrap: Option<String>,
+    pub(crate) installed_shrinkwrap: Option<String>,
+    pub(crate) reads_shrinkwraps_first: bool,
     pub(crate) read_for_lockfile: Vec<PlannedNode>,
     pub(crate) missing_from_bundles: BTreeSet<String>,
     pub(crate) bundle_sources: BTreeMap<String, PathBuf>,
@@ -288,7 +290,9 @@ pub(super) fn skipped_while_unpacking<'a>(
                     .flat_map(|found| found.keys().map(AsRef::as_ref))
                     .find(|loc| is_unlisted(loc))
                     .map(|loc| format!("bundled `{loc}`"));
-                let has_shrinkwrap = recorded.get(loc.as_str())?.has_shrinkwrap;
+                let has_shrinkwrap = recorded
+                    .get(loc.as_str())?
+                    .loads_shrinkwrap(inputs.effective.npm_major);
                 let contents = bundled.or_else(|| {
                     has_shrinkwrap
                         .then(|| shrinkwrapped_packages(loc, dir))?
@@ -336,7 +340,7 @@ pub(super) fn skipped_while_unpacking<'a>(
     };
     let unread_shrinkwrap = unread
         .iter()
-        .find(|loc| inputs.packages[**loc].has_shrinkwrap)
+        .find(|loc| inputs.packages[**loc].loads_shrinkwrap(inputs.effective.npm_major))
         .map(|loc| (*loc).to_owned());
     let skips = UnpackSkips {
         bundled,
@@ -434,7 +438,8 @@ fn bundlers<'s, 'a>(
         let loc = loc.as_ref();
         let is_bundler = !loc.is_empty()
             && !entry.link
-            && (entry.has_bundle_dependencies() || entry.has_shrinkwrap)
+            && (entry.has_bundle_dependencies()
+                || entry.loads_shrinkwrap(inputs.effective.npm_major))
             && !inputs.workspace_paths.contains(loc)
             && !inputs.omission.contains(loc)
             && !in_dependency_bundle(packages, loc);

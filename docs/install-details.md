@@ -7,6 +7,7 @@ Use this reference when debugging a difference between npm and the [Fast-Path In
 - [Links to local folders](#links-to-local-folders)
 - [Projects that depend on themselves](#projects-that-depend-on-themselves)
 - [Bundled packages](#bundled-packages)
+- [Packages with their own shrinkwrap](#packages-with-their-own-shrinkwrap)
 - [Lockfile fields](#lockfile-fields)
 - [Optional packages](#optional-packages)
 - [Scripts](#scripts)
@@ -304,6 +305,23 @@ Before 11.6.2 npm creates parent directories before skipping packages. Empty sco
 ### Explicit omissions
 
 `--omit` drops matching packages and their whole subtree. Dependencies elsewhere stay even if only the omitted package needs them. On a fresh tree npm 11.6.1 installs nested packages except bundles, but leaves them out of the count and Hidden Lockfile. The Fast-Path reads the rule from npm's `diff.js`.
+
+## Packages with their own shrinkwrap
+
+A package can ship an `npm-shrinkwrap.json`, as `netlify-cli` 13 does. npm 10 and 11 unpack the package first and replace everything below it with the tree from that file. npm 12 ignores the file, installs the entries of `package-lock.json` and drops `hasShrinkwrap` when it saves.
+
+On npm 10 and 11 the Fast-Path compares the shrinkwrap with the entries below the package. It reads the file from the Store Entry of the locked integrity, because npm can replace an installed copy of the same version. If the store lacks that entry and `npm install` finds the package installed, the Fast-Path reads the installed copy, but only finishes if nothing changes. npm handles any other update of such a tree. Without an installed copy, and for `npm ci`, the Fast-Path downloads the package before the others. The comparison covers every field except `dev`, `optional`, `devOptional`, `peer` and `extraneous`, which npm computes again.
+
+npm first prunes the entries that nothing needs, then the shrinkwrap brings them back. They stay installed and marked `extraneous`. From 11.6.2 npm no longer checks their platform, so packages for another system are installed too. The Fast-Path does the same.
+
+npm handles the install when:
+
+- the shrinkwrap differs from the lockfile, or has no `packages` section;
+- npm resolves the tree, or `install-strategy` isn't `hoisted`;
+- the package is optional, or is or contains a bundler, a link, another shrinkwrapped package or a source other than a registry tarball;
+- `omit` is set and an entry below the package has a dependency flag;
+- npm is older than 11.6.2 and an optional or unneeded entry doesn't support this system or Node version;
+- npm would change whether an entry is optional.
 
 ## Scripts
 
