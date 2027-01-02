@@ -1,7 +1,7 @@
 use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
 
 use super::{Edit, Member, object_members, prune::removal_edits, skip_ws};
-use crate::hidden_lockfile::{SW_KEY_ORDER, SortKey, sw_entry_cmp};
+use crate::hidden_lockfile::{SW_KEY_ORDER, SortKey, SourceOrder, sw_entry_cmp};
 
 pub(crate) fn edit_lockfile_bins(
     text: &str,
@@ -97,7 +97,13 @@ pub(super) fn apply_entry_bin_edit(
                 entry_member.key
             )
         })?;
-    let formatted_obj = format_bin_object(bins, member_indent, unit, nl)?;
+    let formatted_obj = format_bin_object(
+        SourceOrder::of(&raw[bin_member.value_start..bin_member.value_end]),
+        bins,
+        member_indent,
+        unit,
+        nl,
+    )?;
 
     if b.get(bin_member.value_start) == Some(&b'{') {
         let field_refs: Vec<&Member> = fields.iter().collect();
@@ -200,6 +206,7 @@ fn line_indent(raw: &str, offset: usize) -> Result<&str, String> {
 }
 
 fn format_bin_object(
+    source: SourceOrder<'_>,
     bins: &BTreeMap<String, String>,
     member_indent: &str,
     unit: &str,
@@ -209,7 +216,7 @@ fn format_bin_object(
         .iter()
         .map(|(name, target)| (SortKey::new(name, false, SW_KEY_ORDER), target))
         .collect();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    source.sort_names(&mut entries);
 
     let mut out = String::new();
     out.push('{');

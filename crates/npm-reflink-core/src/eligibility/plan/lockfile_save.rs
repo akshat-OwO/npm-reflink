@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use super::Plan;
 use crate::{
     eligibility::RecomputedFields,
-    hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
+    hidden_lockfile::{SW_KEY_ORDER, SourceOrder, stringify_nice_like},
     json_format::JsonFormat,
     lockfile::ProjectManifests,
 };
@@ -220,5 +220,6 @@ fn edit_compact_lockfile_bins(
             entry.remove("bin");
         }
     }
-    stringify_nice(&value, SW_KEY_ORDER, format).map_err(|err| err.to_string())
+    stringify_nice_like(SourceOrder::of(base), &value, SW_KEY_ORDER, format)
+        .map_err(|err| err.to_string())
 }

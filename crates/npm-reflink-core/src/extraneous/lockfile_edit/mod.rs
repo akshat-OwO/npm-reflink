@@ -16,7 +16,7 @@ use self::{
 };
 use super::{Member, object_members, skip_ws};
 use crate::{
-    hidden_lockfile::{SW_KEY_ORDER, stringify_nice, stringify_nice_nested},
+    hidden_lockfile::{SW_KEY_ORDER, SourceOrder, stringify_nice_like, stringify_nice_nested},
     json_format::JsonFormat,
     lockfile::LockfilePackage,
 };
@@ -133,9 +133,14 @@ pub(crate) fn edit_lockfile_entries(
         }
         matched_entries += 1;
         if matches_format {
-            let text =
-                stringify_nice_nested(&Value::Object(entry.clone()), SW_KEY_ORDER, format, 2)
-                    .map_err(|err| err.to_string())?;
+            let text = stringify_nice_nested(
+                SourceOrder::of(&raw[entry_member.value_start..entry_member.value_end]),
+                &Value::Object(entry.clone()),
+                SW_KEY_ORDER,
+                format,
+                2,
+            )
+            .map_err(|err| err.to_string())?;
             edits.push(Edit {
                 start: entry_member.value_start,
                 end: entry_member.value_end,
@@ -234,5 +239,6 @@ pub(crate) fn edit_lockfile_entries(
             }
         }
     }
-    stringify_nice(&value, SW_KEY_ORDER, format).map_err(|err| err.to_string())
+    stringify_nice_like(SourceOrder::of(raw), &value, SW_KEY_ORDER, format)
+        .map_err(|err| err.to_string())
 }

@@ -2,6 +2,7 @@ mod format;
 mod noop_check;
 mod rewrite;
 mod root_header;
+mod source_order;
 mod stringify;
 #[cfg(test)]
 mod tests;
@@ -19,9 +20,10 @@ pub(crate) use self::{
     format::format_hidden_lockfile_with_mode,
     noop_check::{HiddenEntries, NoopTree, SkipEntries, noop_tree_state},
     rewrite::keep_listed_skips,
+    source_order::SourceOrder,
     stringify::{
-        SortKey, en_locale_cmp, js_array_index, stringify_nice, stringify_nice_nested,
-        sw_entry_cmp, sw_key_cmp,
+        SortKey, en_locale_cmp, js_array_index, stringify_nice, stringify_nice_like,
+        stringify_nice_nested, sw_entry_cmp, sw_key_cmp,
     },
 };
 pub use self::{

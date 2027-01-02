@@ -15,7 +15,7 @@ use super::{evaluate::Packages, *};
 use crate::{
     extraneous::js_truthy,
     fast_path::is_truthy_meta_value,
-    hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
+    hidden_lockfile::{SW_KEY_ORDER, SourceOrder, stringify_nice_like},
     ideal_tree::{DepFlags, FlagWalk},
     json_format::JsonFormat,
     lockfile::LicenseField,
@@ -297,7 +297,8 @@ impl RecomputedFields {
         let mut lock: Value = serde_json::from_str(raw)
             .map_err(|err| format!("the lockfile could not be parsed: {err}"))?;
         self.apply_to_lockfile(&mut lock)?;
-        stringify_nice(&lock, SW_KEY_ORDER, format).map_err(|err| err.to_string())
+        stringify_nice_like(SourceOrder::of(raw), &lock, SW_KEY_ORDER, format)
+            .map_err(|err| err.to_string())
     }
 
     fn apply_to_lockfile(&self, lock: &mut Value) -> Result<(), String> {

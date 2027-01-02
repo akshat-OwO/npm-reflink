@@ -4,7 +4,10 @@ use icu_collator::{CollatorBorrowed, options::CollatorOptions};
 use serde_json::Value;
 
 use crate::{
-    hidden_lockfile::{HiddenLockfileError, SW_KEY_ORDER},
+    hidden_lockfile::{
+        HiddenLockfileError, SW_KEY_ORDER,
+        source_order::{ObjectPath, SourceOrder},
+    },
     js_text::js_number,
     json_format::JsonFormat,
 };
@@ -101,6 +104,15 @@ pub(crate) fn stringify_nice(
     pref_keys: &[&str],
     format: &JsonFormat,
 ) -> Result<String, HiddenLockfileError> {
+    stringify_nice_like(SourceOrder::of(""), value, pref_keys, format)
+}
+
+pub(crate) fn stringify_nice_like(
+    source: SourceOrder<'_>,
+    value: &Value,
+    pref_keys: &[&str],
+    format: &JsonFormat,
+) -> Result<String, HiddenLockfileError> {
     let newline = format.newline();
     let indent = format.indent().replace('\n', newline);
     let mut out = String::with_capacity(4096);
@@ -109,13 +121,15 @@ pub(crate) fn stringify_nice(
         newline,
         pref_keys,
         compact: format.is_compact(),
+        source,
     };
-    write_nice_value(&mut out, value, &style, 0)?;
+    write_nice_value(&mut out, value, &style, None, 0)?;
     out.push_str(newline);
     Ok(out)
 }
 
 pub(crate) fn stringify_nice_nested(
+    source: SourceOrder<'_>,
     value: &Value,
     pref_keys: &[&str],
     format: &JsonFormat,
@@ -129,8 +143,9 @@ pub(crate) fn stringify_nice_nested(
         newline,
         pref_keys,
         compact: format.is_compact(),
+        source,
     };
-    write_nice_value(&mut out, value, &style, depth)?;
+    write_nice_value(&mut out, value, &style, None, depth)?;
     Ok(out)
 }
 
@@ -139,12 +154,14 @@ struct Style<'a> {
     newline: &'a str,
     pref_keys: &'a [&'a str],
     compact: bool,
+    source: SourceOrder<'a>,
 }
 
 fn write_nice_value(
     out: &mut String,
     value: &Value,
     style: &Style<'_>,
+    path: Option<&ObjectPath<'_>>,
     depth: usize,
 ) -> Result<(), HiddenLockfileError> {
     match value {
@@ -164,9 +181,13 @@ fn write_nice_value(
                 return Ok(());
             }
             out.push('[');
+            let inner = Some(&ObjectPath {
+                outer: path,
+                name: "",
+            });
             if style.compact {
                 for (idx, item) in items.iter().enumerate() {
-                    write_nice_value(out, item, style, depth + 1)?;
+                    write_nice_value(out, item, style, inner, depth + 1)?;
                     if idx + 1 < items.len() {
                         out.push(',');
                     }
@@ -178,7 +199,7 @@ fn write_nice_value(
             let child_depth = depth + 1;
             for (idx, item) in items.iter().enumerate() {
                 push_indent(out, style.indent, child_depth);
-                write_nice_value(out, item, style, child_depth)?;
+                write_nice_value(out, item, style, inner, child_depth)?;
                 if idx + 1 < items.len() {
                     out.push(',');
                 }
@@ -197,7 +218,7 @@ fn write_nice_value(
                 .iter()
                 .map(|(k, v)| (SortKey::new(k, v.is_object(), style.pref_keys), v))
                 .collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            style.source.sort(&mut entries, path);
 
             out.push('{');
             if style.compact {
@@ -206,7 +227,11 @@ fn write_nice_value(
                         .map_err(|source| HiddenLockfileError::Serialize { source })?;
                     out.push_str(&key_json);
                     out.push(':');
-                    write_nice_value(out, v, style, depth + 1)?;
+                    let inner = ObjectPath {
+                        outer: path,
+                        name: &key.name,
+                    };
+                    write_nice_value(out, v, style, Some(&inner), depth + 1)?;
                     if idx + 1 < entries.len() {
                         out.push(',');
                     }
@@ -222,7 +247,11 @@ fn write_nice_value(
                     .map_err(|source| HiddenLockfileError::Serialize { source })?;
                 out.push_str(&key_json);
                 out.push_str(": ");
-                write_nice_value(out, v, style, child_depth)?;
+                let inner = ObjectPath {
+                    outer: path,
+                    name: &key.name,
+                };
+                write_nice_value(out, v, style, Some(&inner), child_depth)?;
                 if idx + 1 < entries.len() {
                     out.push(',');
                 }

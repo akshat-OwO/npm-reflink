@@ -7,7 +7,7 @@ use crate::{
     eligibility::{Plan, PlannedNodeKind, is_project_root, marks_changed_by_left_out},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, RootHeader, SW_KEY_ORDER,
-        stringify_nice,
+        SourceOrder, stringify_nice_like,
     },
     json_format::JsonFormat,
     lockfile::ProjectManifests,
@@ -73,7 +73,14 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         })?;
 
     if let Some(linked) = plan.linked.as_ref() {
-        return format_linked_hidden_lockfile(source_packages, plan, linked, manifests, bin_mode);
+        return format_linked_hidden_lockfile(
+            lockfile_raw,
+            source_packages,
+            plan,
+            linked,
+            manifests,
+            bin_mode,
+        );
     }
 
     let mut packages = Map::new();
@@ -220,7 +227,12 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
-    stringify_nice(&Value::Object(root), SW_KEY_ORDER, &manifests.root_format)
+    stringify_nice_like(
+        SourceOrder::of(lockfile_raw),
+        &Value::Object(root),
+        SW_KEY_ORDER,
+        &manifests.root_format,
+    )
 }
 
 fn top_entry_or_source(
@@ -289,6 +301,7 @@ pub(super) const LINKED_STORE_PKG_KEYS: &[&str] = &[
 ];
 
 fn format_linked_hidden_lockfile(
+    lockfile_raw: &str,
     source_packages: &Map<String, Value>,
     plan: &Plan,
     linked: &crate::linked::LinkedPlanMeta,
@@ -373,7 +386,13 @@ fn format_linked_hidden_lockfile(
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
-    stringify_nice(&Value::Object(root), SW_KEY_ORDER, &JsonFormat::default())
+    let source_location = |loc: &str| plan.source_lockfile_path(loc).to_owned();
+    stringify_nice_like(
+        SourceOrder::of(lockfile_raw).with_locations(&source_location),
+        &Value::Object(root),
+        SW_KEY_ORDER,
+        &JsonFormat::default(),
+    )
 }
 
 fn apply_hidden_entry_bin(
