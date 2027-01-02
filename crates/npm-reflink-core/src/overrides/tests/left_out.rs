@@ -43,3 +43,45 @@ fn an_override_needs_no_package_npm_leaves_out() {
         );
     }
 }
+
+#[test]
+fn an_unneeded_package_in_a_cycle_carries_its_override_on_npm_11() {
+    let packages = r#"{
+        "": { "name": "root", "version": "1.0.0", "dependencies": { "f": ">=1.0.0" } },
+        "node_modules/e": { "version": "1.5.0", "dependencies": { "f": "^2.0.0" } },
+        "node_modules/f": { "version": "2.0.0", "dependencies": { "e": "^2.0.0" } },
+        "node_modules/f/node_modules/e": { "version": "2.0.0" }
+    }"#;
+    let overrides = r#"{ "e": { "e": "1.5.0" } }"#;
+    for conflict_mode in [
+        OverrideConflictMode::Structural,
+        OverrideConflictMode::Semantic,
+    ] {
+        let runtime = OverrideRuntime {
+            conflict_mode,
+            matches_raw_spec: true,
+            workspace_mode: WorkspaceOverrideMode::Forwarded,
+        };
+        let result = verify_raw_with_runtime(packages, overrides, &[], runtime);
+        assert_eq!(
+            not_satisfied_at(result),
+            ("node_modules/f".to_owned(), "e@1.5.0".to_owned()),
+            "{conflict_mode:?}"
+        );
+    }
+
+    let without_unneeded = r#"{
+        "": { "name": "root", "version": "1.0.0", "dependencies": { "f": ">=1.0.0" } },
+        "node_modules/f": { "version": "2.0.0", "dependencies": { "e": "^2.0.0" } },
+        "node_modules/f/node_modules/e": { "version": "2.0.0" }
+    }"#;
+    let runtime = OverrideRuntime {
+        conflict_mode: OverrideConflictMode::Semantic,
+        matches_raw_spec: true,
+        workspace_mode: WorkspaceOverrideMode::Forwarded,
+    };
+    assert_eq!(
+        verify_raw_with_runtime(without_unneeded, overrides, &[], runtime),
+        Ok(())
+    );
+}

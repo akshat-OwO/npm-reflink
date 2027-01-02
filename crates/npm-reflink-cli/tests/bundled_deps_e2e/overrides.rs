@@ -284,3 +284,40 @@ fn a_plain_override_that_detaches_a_workspace_copy_matches_npm() {
         both.vanilla.join("packages/b/node_modules/part").exists(),
     );
 }
+
+#[test]
+fn an_unneeded_package_in_a_cycle_resolves_again_as_in_npm() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let published = [
+        package("e", "1.5.0", json!({ "dependencies": { "f": "^2.0.0" } })),
+        package("e", "2.0.0", json!({})),
+        package("f", "2.0.0", json!({ "dependencies": { "e": "^2.0.0" } })),
+    ];
+    let seed = app(json!({ "e": "1.5.0", "f": ">=1.0.0" }), json!({}));
+    let both = SideBySide::new(&published, &seed);
+    both.install(&["install"], "");
+    let raw = fs::read_to_string(both.vanilla.join("package-lock.json")).unwrap();
+    let mut lock: Value = serde_json::from_str(&raw).unwrap();
+    lock["packages"][""]["dependencies"] = json!({ "f": ">=1.0.0" });
+    let packages = lock["packages"].as_object().unwrap();
+    assert!(packages.contains_key("node_modules/e"), "{raw}");
+    assert!(packages.contains_key("node_modules/f"), "{raw}");
+    assert!(
+        packages.contains_key("node_modules/f/node_modules/e"),
+        "{raw}"
+    );
+    let cycle_lock = serde_json::to_string_pretty(&lock).unwrap();
+    let with_override = app(
+        json!({ "f": ">=1.0.0" }),
+        json!({ "e": { "e": "1.5.0" } }),
+    );
+    both.write("package.json", &with_override.to_string());
+    both.write("package-lock.json", &cycle_lock);
+    for dir in [&both.vanilla, &both.hooked] {
+        fs::remove_dir_all(dir.join("node_modules")).unwrap();
+    }
+    both.install(&["install"], FALLBACK);
+    both.install(&["ci"], DIRECT);
+}

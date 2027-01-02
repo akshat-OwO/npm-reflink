@@ -17,6 +17,7 @@ mod contexts;
 mod edges;
 mod folders;
 mod npm10;
+mod npm11;
 mod override_tree;
 mod rematch;
 mod spec;
@@ -25,9 +26,10 @@ use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
 use edges::{check_context_chains, check_overridden_edges};
 use folders::{folders_npm_loads, is_in_folder, is_outside_the_project};
 use npm10::{
-    is_idempotent_under_npm10, npm10_context_is_certain, npm10_load_contexts,
+    is_idempotent_under_npm10, loaded_resolve, npm10_context_is_certain, npm10_load_contexts,
     npm10_toggle_ends_applied,
 };
+use npm11::npm11_load_contexts;
 use override_tree::{Context, OverrideTree, ROOT, SetId};
 use rematch::{add_contexts_matched_by_other_values, rule_of_new_edge, rule_of_reloaded_edge};
 use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, parse_source_value, resolve_reference};
@@ -156,8 +158,33 @@ pub(crate) fn verify_root_overrides<'a>(
         runtime.matches_raw_spec,
         inject_empty_workspace_context,
     )?;
+    let mut contexts = contexts;
     let mut unverified = BTreeSet::new();
-    if !runtime.matches_raw_spec {
+    if runtime.matches_raw_spec {
+        if let Some(loaded) = npm11_load_contexts(
+            &tree,
+            packages,
+            package_order,
+            workspace_paths,
+            legacy_peer_deps,
+            runtime,
+        ) {
+            for (loc, ctx) in loaded.contexts {
+                if let Some(id) = ctx
+                    && let Some(set) = contexts.get_mut(loc)
+                {
+                    set.insert(Some(id));
+                }
+            }
+            for (key, (_raw_spec, ctx)) in loaded.edges {
+                if let Some(id) = ctx
+                    && let Some((_, set)) = edges.get_mut(&key)
+                {
+                    set.insert(Some(id));
+                }
+            }
+        }
+    } else {
         match npm10_load_contexts(
             &tree,
             packages,
