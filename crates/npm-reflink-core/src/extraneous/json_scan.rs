@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub(crate) struct Member {
     pub(crate) key: String,
     pub(crate) key_start: usize,
@@ -27,6 +29,17 @@ pub(crate) fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
     Err("unterminated string in the lockfile".to_owned())
 }
 
+fn decode_key(quoted: &[u8]) -> Result<Cow<'_, str>, String> {
+    let text = std::str::from_utf8(quoted)
+        .map_err(|_| "malformed object key in the lockfile".to_owned())?;
+    if quoted.iter().all(|&c| c >= 0x20 && c != b'\\') {
+        return Ok(Cow::Borrowed(&text[1..text.len() - 1]));
+    }
+    serde_json::from_str(text)
+        .map(Cow::Owned)
+        .map_err(|_| "malformed object key in the lockfile".to_owned())
+}
+
 fn skip_object(b: &[u8], i: usize) -> Result<usize, String> {
     let mut j = skip_ws(b, i + 1);
     if b.get(j) == Some(&b'}') {
@@ -36,7 +49,9 @@ fn skip_object(b: &[u8], i: usize) -> Result<usize, String> {
         if b.get(j) != Some(&b'"') {
             return Err("malformed object key in the lockfile".to_owned());
         }
-        let colon = skip_ws(b, scan_string(b, j)?);
+        let key_end = scan_string(b, j)?;
+        decode_key(&b[j..key_end])?;
+        let colon = skip_ws(b, key_end);
         if b.get(colon) != Some(&b':') {
             return Err("malformed object in the lockfile".to_owned());
         }
@@ -95,18 +110,7 @@ pub(crate) fn object_members(b: &[u8], i: usize) -> Result<(Vec<Member>, usize),
             return Err("malformed object key in the lockfile".to_owned());
         }
         let key_end = scan_string(b, j)?;
-        let raw = &b[j + 1..key_end - 1];
-        let key: String = if memchr::memchr(b'\\', raw).is_none() && !raw.iter().any(|&c| c < 0x20)
-        {
-            std::str::from_utf8(raw)
-                .map(str::to_owned)
-                .map_err(|_| "malformed object key in the lockfile".to_owned())?
-        } else {
-            std::str::from_utf8(&b[j..key_end])
-                .ok()
-                .and_then(|k| serde_json::from_str(k).ok())
-                .ok_or("malformed object key in the lockfile")?
-        };
+        let key = decode_key(&b[j..key_end])?.into_owned();
         let colon = skip_ws(b, key_end);
         if b.get(colon) != Some(&b':') {
             return Err("malformed object in the lockfile".to_owned());
