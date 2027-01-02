@@ -44,6 +44,15 @@ fn gypfile_false_matches_npm_for_locked_unlocked_and_folders() {
         ),
         ("binding.gyp", b"{}\n", 0o644),
     ]);
+    let (registry_tgz, registry_int) = build_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"gyp-false-registry","version":"1.0.0","license":"MIT","scripts":{"postinstall":"echo POST"}}"#,
+            0o644,
+        ),
+        ("binding.gyp", b"{}\n", 0o644),
+    ]);
+    write_cacache_blob(cache.path(), &registry_int, &registry_tgz);
     write_cacache_blob(cache.path(), &post_int, &post_tgz);
     write_cacache_blob(cache.path(), &no_scripts_int, &no_scripts_tgz);
 
@@ -52,6 +61,7 @@ fn gypfile_false_matches_npm_for_locked_unlocked_and_folders() {
         for (name, tgz, integrity, has_post) in [
             ("gyp-false-post", post_tgz, post_int, true),
             ("gyp-false-noscripts", no_scripts_tgz, no_scripts_int, false),
+            ("gyp-false-registry", registry_tgz, registry_int, true),
         ] {
             let tgz_path = format!("/{name}/-/{name}-1.0.0.tgz");
             let mut ver = serde_json::json!({
@@ -121,6 +131,7 @@ fn gypfile_false_matches_npm_for_locked_unlocked_and_folders() {
                 "dependencies": {
                     "gyp-false-post": "1.0.0",
                     "gyp-false-noscripts": "1.0.0",
+                    "gyp-false-registry": "1.0.0",
                     "file-gyp-false": "file:file-gyp-false"
                 }
             }),
@@ -233,6 +244,9 @@ fn gypfile_false_matches_npm_for_locked_unlocked_and_folders() {
                 && h_ran
                     .iter()
                     .any(|l| l == "gyp-false-noscripts:install:node-gyp rebuild")
+                && h_ran
+                    .iter()
+                    .any(|l| l == "gyp-false-registry:install:node-gyp rebuild")
                 && !h_ran.iter().any(|l| l.starts_with("ws-gyp-false:install:"))
                 && !h_ran
                     .iter()
@@ -477,12 +491,12 @@ fn unreviewed_file_folders_match_npms_warning_order() {
 
 #[cfg(unix)]
 #[test]
-fn dependency_script_creating_workspace_and_folder_commands_links_them() {
+fn commands_a_dependency_script_writes_for_workspaces_and_folders_are_linked() {
     use std::os::unix::fs::PermissionsExt as _;
 
     if !assert_npm_available()
         || skip_without_npm_lifecycle_api(
-            "dependency_script_creating_workspace_and_folder_commands_links_them",
+            "commands_a_dependency_script_writes_for_workspaces_and_folders_are_linked",
         )
     {
         return;
@@ -501,7 +515,7 @@ fn dependency_script_creating_workspace_and_folder_commands_links_them() {
         ),
         (
             "make.js",
-            b"const fs = require('node:fs');\nconst path = require('node:path');\nconst root = process.env.INIT_CWD;\nfor (const rel of ['packages/b/cli.js', 'local-c/c.js']) {\n  const file = path.join(root, rel);\n  fs.writeFileSync(file, '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o644 });\n}\n",
+            b"const fs = require('node:fs');\nconst path = require('node:path');\nconst root = process.env.INIT_CWD;\nfor (const rel of ['packages/b/cli.js', 'packages/b/old.js', 'local-c/c.js']) {\n  const file = path.join(root, rel);\n  fs.rmSync(file, { force: true });\n  fs.writeFileSync(file, '#!/usr/bin/env node\\nconsole.log(1);\\n', { mode: 0o644 });\n}\n",
             0o644,
         ),
     ]);
@@ -519,9 +533,10 @@ fn dependency_script_creating_workspace_and_folder_commands_links_them() {
             &serde_json::json!({
                 "name": "b",
                 "version": "1.0.0",
-                "bin": "cli.js"
+                "bin": {"b": "cli.js", "old": "old.js"}
             }),
         );
+        fs::write(dir.join("packages/b/old.js"), "#!/usr/bin/env node\n").unwrap();
         write_json_file(
             &dir.join("local-c/package.json"),
             &serde_json::json!({
@@ -584,7 +599,7 @@ fn dependency_script_creating_workspace_and_folder_commands_links_them() {
                     },
                     "packages/b": {
                         "version": "1.0.0",
-                        "bin": {"b": "cli.js"}
+                        "bin": {"b": "cli.js", "old": "old.js"}
                     }
                 }
             }),
@@ -624,6 +639,7 @@ fn dependency_script_creating_workspace_and_folder_commands_links_them() {
     );
     for (bin_rel, target, file_rel) in [
         ("node_modules/.bin/b", "../b/cli.js", "packages/b/cli.js"),
+        ("node_modules/.bin/old", "../b/old.js", "packages/b/old.js"),
         ("node_modules/.bin/c", "../c/c.js", "local-c/c.js"),
     ] {
         assert_eq!(

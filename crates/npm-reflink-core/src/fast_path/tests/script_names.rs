@@ -492,7 +492,7 @@ fn unreviewed_scripts_follow_lockfile_entry_order() {
 }
 
 #[test]
-fn fresh_bin_phases_defers_only_missing_workspace_commands_after_dep_scripts() {
+fn workspace_commands_are_checked_after_dependency_scripts() {
     use crate::{
         bin_links::plan_bin_links,
         fast_path::scripts::{
@@ -501,8 +501,6 @@ fn fresh_bin_phases_defers_only_missing_workspace_commands_after_dep_scripts() {
         },
     };
 
-    let tmp = npm_reflink_testing::TempDir::new().unwrap();
-    std::fs::create_dir_all(tmp.path().join("packages/b")).unwrap();
     let manifest = json!({
         "name": "app",
         "version": "1.0.0",
@@ -565,33 +563,16 @@ fn fresh_bin_phases_defers_only_missing_workspace_commands_after_dep_scripts() {
     let (_, _, slots) =
         assemble_rebuild_ordered_scripts(&plan, &mut dep_runs, &mut link_runs, &planned_bins);
 
-    let missing = fresh_bin_phases(
-        tmp.path(),
-        &plan,
-        &dep_runs,
-        &link_runs,
-        slots,
-        &planned_bins,
-    );
-    assert_eq!(missing.len(), 1);
-    assert_eq!(missing[0].before, slots.links);
-    assert_eq!(missing[0].links[0].link_rel_path, "node_modules/.bin/b");
+    let phases = fresh_bin_phases(&plan, &dep_runs, slots, &planned_bins);
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0].before, slots.links);
+    assert_eq!(phases[0].links[0].link_rel_path, "node_modules/.bin/b");
 
-    std::fs::write(
-        tmp.path().join("packages/b/cli.js"),
-        "#!/usr/bin/env node\n",
-    )
-    .unwrap();
-    let present = fresh_bin_phases(
-        tmp.path(),
-        &plan,
-        &dep_runs,
-        &link_runs,
-        slots,
-        &planned_bins,
-    );
+    let (_, _, no_scripts) =
+        assemble_rebuild_ordered_scripts(&plan, &mut [], &mut [], &planned_bins);
+    let phases = fresh_bin_phases(&plan, &[], no_scripts, &planned_bins);
     assert!(
-        present.is_empty(),
-        "existing workspace command must not add a post-script relink phase: {present:?}"
+        phases.is_empty(),
+        "an install without dependency scripts must not link twice: {phases:?}"
     );
 }

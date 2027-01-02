@@ -1,5 +1,5 @@
 use super::*;
-use crate::lifecycle::ScriptManifest;
+use crate::{fast_path::read_pkg_manifest, lifecycle::ScriptManifest};
 
 pub fn plan_build_candidates(
     plan: &Plan,
@@ -19,6 +19,7 @@ pub fn plan_build_candidates(
         .map(|script| (script.location.as_str(), script.manifest.as_ref()))
         .collect();
     let runs: BTreeSet<&str> = manifests.keys().copied().collect();
+    let gyp_decisions = gyp_decisions_unlike_the_disk(plan, root, &runs);
     let after_workspace: BTreeSet<&str> = script_plan
         .iter()
         .skip_while(|script| !script.is_workspace)
@@ -48,7 +49,8 @@ pub fn plan_build_candidates(
         else {
             continue;
         };
-        let Some((subtree, direct)) = subtree_digest(plan, location, &nodes, packages, &runs)
+        let Some((subtree, direct)) =
+            subtree_digest(plan, location, &nodes, packages, &runs, &gyp_decisions)
         else {
             continue;
         };
@@ -77,7 +79,6 @@ pub fn plan_build_candidates(
                 peer: node.peer,
                 dev_optional: node.dev_optional && !node.dev && !node.optional,
                 unlinked_bins: unlinked_bins(plan, node, &direct, &nodes, planned_bins),
-                ignored_gypfile_false: ignores_disk_gypfile_false(plan, root, location),
                 manifest: manifest.clone(),
                 subtree,
             },
@@ -102,25 +103,25 @@ pub fn plan_build_candidates(
     candidates
 }
 
-fn ignores_disk_gypfile_false(plan: &Plan, root: &Path, location: &str) -> bool {
-    if plan.has_gypfile_false(location) {
-        return false;
-    }
-    let dir = root.join(location);
-    if !dir.join("binding.gyp").is_file() {
-        return false;
-    }
-    let Ok(bytes) = fs::read(dir.join("package.json")) else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let Ok(manifest) = crate::lockfile::Manifest::parse(text) else {
-        return false;
-    };
-    manifest.gypfile == Some(serde_json::Value::Bool(false))
-        && !manifest.has_script("install")
-        && !manifest.has_script("preinstall")
+fn gyp_decisions_unlike_the_disk<'a>(
+    plan: &Plan,
+    root: &Path,
+    runs: &BTreeSet<&'a str>,
+) -> BTreeMap<&'a str, bool> {
+    runs.iter()
+        .filter_map(|&location| {
+            let dir = root.join(location);
+            if !dir.join("binding.gyp").is_file() {
+                return None;
+            }
+            let installed = read_pkg_manifest(&dir);
+            if installed.has_script("preinstall") || installed.has_script("install") {
+                return None;
+            }
+            let npm_builds = !plan.has_gypfile_false(location);
+            (npm_builds != installed.needs_gyp_build(&dir)).then_some((location, npm_builds))
+        })
+        .collect()
 }
 
 fn linked_bins(location: &str, planned_bins: &[PlannedBinLink]) -> Vec<String> {
@@ -183,6 +184,7 @@ fn subtree_digest<'a>(
     nodes: &BTreeMap<&'a str, &PlannedNode>,
     packages: &'a BTreeMap<Cow<'_, str>, LockfilePackage<'_>>,
     runs: &BTreeSet<&str>,
+    gyp_decisions: &BTreeMap<&str, bool>,
 ) -> Option<(String, DirectDependencies<'a>)> {
     let (&root, _) = nodes.get_key_value(root)?;
     let mut order: Vec<&str> = vec![root];
@@ -242,7 +244,10 @@ fn subtree_digest<'a>(
             };
             edges.push(json!([name, target]));
         }
-        listed.push(json!([content_id, runs.contains(path), edges]));
+        listed.push(match gyp_decisions.get(path) {
+            Some(npm_builds) => json!([content_id, true, edges, npm_builds]),
+            None => json!([content_id, runs.contains(path), edges]),
+        });
     }
     let bytes = serde_json::to_vec(&listed).ok()?;
     Some((hex_lower(&Sha256::digest(&bytes)), direct))

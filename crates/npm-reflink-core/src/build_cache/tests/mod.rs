@@ -55,7 +55,6 @@ fn inputs() -> BuildKeyInputs {
             peer: false,
             dev_optional: false,
             unlinked_bins: Vec::new(),
-            ignored_gypfile_false: false,
             manifest: manifest(
                 json!({"name": "pkg", "version": "1.0.0", "bin": {"pkg": "cli.js"}}),
             ),
@@ -128,9 +127,6 @@ fn every_input_changes_the_key() {
     push("devOptional", &|i| i.package.dev_optional = true);
     push("a command npm doesn't link", &|i| {
         i.package.unlinked_bins = vec![":bin/run.js".to_owned()]
-    });
-    push("ignored gypfile false", &|i| {
-        i.package.ignored_gypfile_false = true
     });
     push("npm", &|i| i.toolchain.npm_version = "11.6.3".to_owned());
     push("node patch", &|i| {

@@ -25,100 +25,65 @@ fn a_build_is_keyed_by_the_variables_its_scripts_read() {
 }
 
 #[test]
-fn a_saved_build_under_the_old_key_is_not_reused_when_locked_ignores_gypfile_false() {
+fn a_build_is_keyed_by_a_gyp_decision_that_differs_from_the_installed_manifest() {
     use npm_reflink_testing::TempDir;
 
-    use crate::lockfile::Lockfile;
-
     let dir = TempDir::new().unwrap();
-    let pkg_dir = dir.path().join("node_modules/pkg");
-    fs::create_dir_all(&pkg_dir).unwrap();
-    fs::write(
-        pkg_dir.join("package.json"),
-        json!({
-            "name": "pkg",
-            "version": "1.0.0",
-            "gypfile": false,
-            "scripts": { "postinstall": "echo post" }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(pkg_dir.join("binding.gyp"), "{}\n").unwrap();
-
-    let locked_plan = plan(vec![node("node_modules/pkg", sri(1))]);
-    let mut unlocked_plan = plan(vec![node("node_modules/pkg", sri(1))]);
-    unlocked_plan
-        .gypfile_false
-        .insert("node_modules/pkg".to_owned());
-
-    let lockfile_raw = json!({
-        "name": "app",
-        "version": "1.0.0",
-        "lockfileVersion": 3,
-        "packages": {
-            "": { "name": "app", "version": "1.0.0" },
-            "node_modules/pkg": {
-                "version": "1.0.0",
-                "integrity": sri(1),
-                "hasInstallScript": true
-            }
+    let keys = |gyp_package: &str, loaded_false: bool, installed: Value| {
+        let gyp_location = format!("node_modules/{gyp_package}");
+        let gyp_dir = dir.path().join(&gyp_location);
+        fs::create_dir_all(&gyp_dir).unwrap();
+        fs::write(gyp_dir.join("binding.gyp"), "{}").unwrap();
+        fs::write(gyp_dir.join("package.json"), installed.to_string()).unwrap();
+        let mut plan = plan(vec![
+            node("node_modules/p", sri(1)),
+            node("node_modules/d", sri(2)),
+        ]);
+        if loaded_false {
+            plan.gypfile_false.insert(gyp_location);
         }
-    })
-    .to_string();
-    let lockfile = Lockfile::parse(&lockfile_raw).unwrap();
-    let packages = lockfile.packages.as_ref().unwrap();
-    let script_plan = vec![PlannedScript {
-        location: "node_modules/pkg".to_owned(),
-        cwd_rel: "node_modules/pkg".to_owned(),
-        bundled_manifest_dir: None,
-        manifest: Some(manifest(json!({ "name": "pkg", "version": "1.0.0" }))),
-        event: LifecycleEvent::Postinstall,
-        is_workspace: false,
-        links_pass: false,
-        omitted_link: false,
-        resolved: None,
-        resolved_unset: false,
-        integrity: Some(sri(1)),
-        optional: false,
-        dev: false,
-        peer: false,
-        dev_optional: false,
-        optional_remove_paths: Vec::new(),
-        optional_remove_uncounted_paths: Vec::new(),
-        optional_remove_bins: Vec::new(),
-        node_path: None,
-    }];
+        let packages = packages(&[
+            ("node_modules/p", &["d"], &[]),
+            ("node_modules/d", &[], &[]),
+        ]);
+        let scripts = [script("node_modules/p"), script("node_modules/d")];
+        let found = plan_build_candidates(&plan, &packages, &scripts, &[], dir.path());
+        fs::remove_dir_all(&gyp_dir).unwrap();
+        let subtree = |location: &str| {
+            let found = found.iter().find(|c| c.location == location).unwrap();
+            found.key.subtree.clone()
+        };
+        (subtree("node_modules/p"), subtree("node_modules/d"))
+    };
+    let silent = json!({ "scripts": { "postinstall": "x" } });
+    let denies = json!({ "gypfile": false, "scripts": { "postinstall": "x" } });
+    let has_install = json!({ "gypfile": false, "scripts": { "install": "x" } });
 
-    let locked = plan_build_candidates(&locked_plan, packages, &script_plan, &[], dir.path());
-    let unlocked = plan_build_candidates(&unlocked_plan, packages, &script_plan, &[], dir.path());
-    assert!(locked[0].key.ignored_gypfile_false);
-    assert!(!unlocked[0].key.ignored_gypfile_false);
+    let ordinary = keys("p", false, silent.clone());
+    assert_eq!(keys("p", true, denies.clone()), ordinary, "both deny");
+    assert_eq!(keys("p", false, has_install), ordinary, "own script");
 
-    let store_dir = TempDir::new().unwrap();
-    let store = Store::new(store_dir.path());
-    let old_key = BuildKeyInputs {
-        package: unlocked[0].key.clone(),
-        ..inputs()
+    let forced = keys("p", false, denies.clone());
+    let suppressed = keys("p", true, silent.clone());
+    assert_ne!(forced.0, ordinary.0, "npm builds although the disk denies");
+    assert_ne!(suppressed.0, ordinary.0, "npm skips what the disk allows");
+    assert_ne!(forced.0, suppressed.0);
+    assert_eq!(
+        forced.0, "66e2c0416fb2cffb8dc6168685bb9c2b404dde90aa3e470139a18745cdc44d52",
+        "the Extract Hook has the same digest"
+    );
+
+    let dependency_forced = keys("d", false, denies);
+    let dependency_suppressed = keys("d", true, silent);
+    assert_eq!(
+        dependency_suppressed.0, "c93305f71bf05d361a055474efaca7dba39309363a4ca4af011cd943636e9c97",
+        "the Extract Hook has the same digest"
+    );
+    for (case, changed) in [
+        ("forced", dependency_forced),
+        ("suppressed", dependency_suppressed),
+    ] {
+        assert_ne!(changed.0, ordinary.0, "dependent of a {case} build");
+        assert_ne!(changed.1, ordinary.1, "{case} build");
     }
-    .prepare()
-    .unwrap();
-    let locked_key = BuildKeyInputs {
-        package: locked[0].key.clone(),
-        ..inputs()
-    }
-    .prepare()
-    .unwrap();
-    let key_secret = secret();
-    let old_id = old_key.entry_integrity(&key_secret);
-    let locked_id = locked_key.entry_integrity(&key_secret);
-    assert_ne!(locked_id, old_id);
-    store
-        .ingest_build(&old_id, |dst| {
-            fs::create_dir_all(dst)?;
-            fs::write(dst.join("package.json"), b"{}")
-        })
-        .unwrap();
-    assert!(store.lookup(&old_id).is_some());
-    assert!(store.lookup(&locked_id).is_none());
 }

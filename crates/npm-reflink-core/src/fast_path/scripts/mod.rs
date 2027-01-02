@@ -271,10 +271,19 @@ pub(crate) struct ResolvedPlanScripts {
 
 impl ResolvedPlanScripts {
     pub(crate) fn bins_linked_after_scripts(&self, plan: &Plan) -> BTreeSet<&PlannedBinLink> {
+        let scripts_create_commands = self.script_plan.iter().any(|script| {
+            script.links_pass
+                && matches!(
+                    script.event,
+                    LifecycleEvent::Preinstall | LifecycleEvent::Prepare
+                )
+        });
         self.bin_phases
             .iter()
             .flat_map(|phase| &phase.links)
-            .filter(|bin| bin.in_links_pass(plan) || bin.leads_to_the_project())
+            .filter(|bin| {
+                bin.leads_to_the_project() || (scripts_create_commands && bin.in_links_pass(plan))
+            })
             .collect()
     }
 

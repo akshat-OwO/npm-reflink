@@ -48,33 +48,37 @@ function planExtractHookBuild(arb, nodes, ctx) {
     let scripts = pkg.scripts || {};
     let diskPkg = null;
     const readDisk = () => {
-      if (diskPkg === null) {
-        try {
-          diskPkg = JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8'));
-        } catch {
-          diskPkg = {};
-        }
+      try {
+        diskPkg ??= JSON.parse(fs.readFileSync(path.join(node.path, 'package.json'), 'utf8'));
+      } catch {
+        diskPkg = {};
       }
-      return diskPkg;
+      return diskPkg || {};
     };
     const any = (s) => ['preinstall', 'install', 'postinstall', 'prepare'].some((ev) => s[ev]);
     if (!any(scripts) && (node.hasInstallScript || oldMeta)) {
       scripts = readDisk().scripts || {};
     }
     const events = BUILD_SCRIPT_EVENTS.filter((ev) => scripts[ev]);
-    let ignoredGypfileFalse = false;
-    if (pkg.gypfile !== false && !scripts.install && !scripts.preinstall) {
+    let gypDecision = null;
+    if (!scripts.install && !scripts.preinstall) {
       try {
         if (fs.statSync(path.join(node.path, 'binding.gyp')).isFile()) {
-          events.push('install');
-          ignoredGypfileFalse = readDisk().gypfile === false;
+          const npmBuilds = pkg.gypfile !== false;
+          if (npmBuilds) {
+            events.push('install');
+          }
+          const { scripts: own = {}, gypfile } = readDisk();
+          if (!own.install && !own.preinstall && npmBuilds !== (gypfile !== false)) {
+            gypDecision = npmBuilds;
+          }
         }
       } catch {
       }
     }
     const info = {
       events: BUILD_SCRIPT_EVENTS.filter((ev) => events.includes(ev)),
-      ignoredGypfileFalse,
+      gypDecision,
     };
     eventsMemo.set(node, info);
     return info;
@@ -214,6 +218,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       return ['bundled', integrity, node.location.slice(prefix.length)];
     },
     runs,
+    gypDecision: (node) => scriptInfo(node).gypDecision,
     depNames(node) {
       const pkg = node.package || {};
       return ['dependencies', 'optionalDependencies', 'peerDependencies'].flatMap((field) =>
@@ -350,7 +355,6 @@ function planExtractHookBuild(arb, nodes, ctx) {
       .slice(1)
       .filter((dep) => isKept(dep) && !direct.some(([, listed]) => listed === dep))
       .map((dep) => toDependency(dep.location, dep));
-    const info = scriptInfo(node);
     candidates.push({
       location: node.location,
       dir: path.resolve(node.path),
@@ -367,7 +371,6 @@ function planExtractHookBuild(arb, nodes, ctx) {
           ...unlinkedBins(node, ''),
           ...sub.direct.flatMap(([name, dep]) => unlinkedBins(dep, name)),
         ].sort(utf8Compare),
-        ...(info.ignoredGypfileFalse ? { ignoredGypfileFalse: true } : {}),
         manifest: scriptManifest(node.package),
         subtree: sub.digest,
         config,
@@ -375,7 +378,7 @@ function planExtractHookBuild(arb, nodes, ctx) {
       nodeModules,
       dependencies: direct.map(([name, dep]) => toDependency(name, dep)),
       keptDependencies,
-      events: info.events,
+      events: scriptEvents(node),
       graph: sub.nodes.map((n) => n.path),
       bins: linkedBins(node).map((target) => path.resolve(node.path, target)),
     });

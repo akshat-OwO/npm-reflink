@@ -296,7 +296,7 @@ pub(crate) fn resolve_plan_scripts(
     let planned_bins = plan_bin_links(plan)?;
     let (scripts, script_plan, slots) =
         assemble_rebuild_ordered_scripts(plan, &mut dep_runs, &mut link_runs, &planned_bins);
-    let bin_phases = fresh_bin_phases(cwd, plan, &dep_runs, &link_runs, slots, &planned_bins);
+    let bin_phases = fresh_bin_phases(plan, &dep_runs, slots, &planned_bins);
     sort_unreviewed_scripts(&mut unreviewed_scripts, plan, lockfile_raw);
 
     Ok(ScriptPlanOutcome::Ready(ResolvedPlanScripts {

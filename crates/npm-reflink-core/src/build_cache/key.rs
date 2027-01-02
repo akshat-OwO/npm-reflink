@@ -64,8 +64,6 @@ pub struct BuildPackageKey {
     pub dev_optional: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked_bins: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ignored_gypfile_false: bool,
     pub manifest: ScriptManifest,
     pub subtree: String,
 }
@@ -144,9 +142,6 @@ impl BuildKeyInputs {
         );
         if !self.package.unlinked_bins.is_empty() {
             fields.insert("unlinkedBins", self.package.unlinked_bins.clone().into());
-        }
-        if self.package.ignored_gypfile_false {
-            fields.insert("ignoredGypfileFalse", true.into());
         }
         let private = json!({
             "config": config,
