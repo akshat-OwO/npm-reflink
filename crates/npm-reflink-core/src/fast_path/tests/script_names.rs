@@ -414,3 +414,165 @@ fn assert_names_and_follows_the_rule(cases: &[AliasCase<'_>]) {
         }
     }
 }
+
+#[test]
+fn unreviewed_scripts_follow_lockfile_entry_order() {
+    use crate::fast_path::scripts::{UnreviewedScript, sort_unreviewed_scripts};
+
+    let plan = planned(
+        "12.2.3",
+        "dep",
+        "^1.0.0",
+        "https://registry.npmjs.org/dep/-/dep-1.0.0.tgz",
+    );
+    let entry = |loc: &str| UnreviewedScript {
+        location: loc.to_owned(),
+        name: loc.to_owned(),
+        version: Some("1.0.0".to_owned()),
+        scripts: Vec::new(),
+    };
+    let mut items = vec![
+        entry("packages/b"),
+        entry("node_modules/dep"),
+        entry("packages/a"),
+        entry("node_modules/a-parent/node_modules/nested"),
+        entry("local-a"),
+    ];
+    sort_unreviewed_scripts(&mut items, &plan, "");
+    let ordered: Vec<&str> = items.iter().map(|i| i.location.as_str()).collect();
+    assert_eq!(
+        ordered,
+        vec![
+            "local-a",
+            "node_modules/a-parent/node_modules/nested",
+            "node_modules/dep",
+            "packages/a",
+            "packages/b",
+        ]
+    );
+
+    let custom_lock = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0"},
+            "packages/b": {"version": "1.0.0"},
+            "node_modules/dep": {"version": "1.0.0"},
+            "local-a": {"version": "1.0.0"}
+        }
+    }"#;
+    let mut custom = vec![
+        entry("local-a"),
+        entry("node_modules/dep"),
+        entry("packages/b"),
+    ];
+    sort_unreviewed_scripts(&mut custom, &plan, custom_lock);
+    let custom_ordered: Vec<&str> = custom.iter().map(|i| i.location.as_str()).collect();
+    assert_eq!(
+        custom_ordered,
+        vec!["packages/b", "node_modules/dep", "local-a"]
+    );
+
+    let compact_and_nested = concat!(
+        r#"{"name":"app","lockfileVersion":2,"dependencies":{"foo":{"version":"1.0.0"}},"packages":{"#,
+        r#""":{"name":"app"},"#,
+        r#""node_modules/holder":{"version":"1.0.0","peerDependenciesMeta":{"foo":{"optional":true}},"funding":{"url":"https://example.test/\"}"}},"#,
+        r#""packages\/b":{"version":"1.0.0"},"#,
+        r#""node_modules/\u0064ep":{"version":"1.0.0"},"#,
+        r#""foo":{"version":"1.0.0"}}}"#,
+    );
+    let mut compact = vec![entry("foo"), entry("node_modules/dep"), entry("packages/b")];
+    sort_unreviewed_scripts(&mut compact, &plan, compact_and_nested);
+    let compact_ordered: Vec<&str> = compact.iter().map(|i| i.location.as_str()).collect();
+    assert_eq!(
+        compact_ordered,
+        vec!["packages/b", "node_modules/dep", "foo"]
+    );
+}
+
+#[test]
+fn workspace_commands_are_checked_after_dependency_scripts() {
+    use crate::{
+        bin_links::plan_bin_links,
+        fast_path::scripts::{
+            LifecycleEvent, NodeScriptInfo,
+            rebuild_order::{assemble_rebuild_ordered_scripts, fresh_bin_phases},
+        },
+    };
+
+    let manifest = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "maker": "1.0.0" }
+    });
+    let packages = json!({
+        "": manifest,
+        "node_modules/b": { "resolved": "packages/b", "link": true },
+        "node_modules/maker": {
+            "version": "1.0.0",
+            "resolved": "https://registry.npmjs.org/maker/-/maker-1.0.0.tgz",
+            "integrity": crate::store::Integrity::from_sha512_bytes([1; 64]).to_sri(),
+            "hasInstallScript": true
+        },
+        "packages/b": { "version": "1.0.0", "bin": { "b": "cli.js" } }
+    });
+    let ws_raw = json!({ "name": "b", "version": "1.0.0", "bin": "cli.js" }).to_string();
+    let lockfile = json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": packages,
+    })
+    .to_string();
+    let root_raw = manifest.to_string();
+    let manifests = ProjectManifests {
+        root: Manifest::parse(&root_raw).unwrap(),
+        workspaces: BTreeMap::from([("packages/b".to_owned(), Manifest::parse(&ws_raw).unwrap())]),
+        ..ProjectManifests::default()
+    };
+    let platform = Platform::new("linux", "x64", None::<String>);
+    let config = NpmConfig::new(platform).with_npm_version("12.2.3");
+    let Eligibility::Eligible(plan) = Eligibility::evaluate(
+        "ci",
+        &[],
+        &config,
+        &Lockfile::parse(&lockfile).unwrap(),
+        &manifests,
+    ) else {
+        panic!("expected eligible plan");
+    };
+    let planned_bins = plan_bin_links(&plan).unwrap();
+    let maker = plan
+        .nodes
+        .iter()
+        .find(|n| n.path == "node_modules/maker")
+        .unwrap();
+    let mut dep_runs = vec![NodeScriptInfo {
+        location: maker.path.clone(),
+        node: Some(maker),
+        cwd_rel: maker.path.clone(),
+        manifest: None,
+        is_workspace: false,
+        omitted_link: false,
+        events: vec![(LifecycleEvent::Postinstall, "node make.js".to_owned())],
+    }];
+    let mut link_runs = Vec::new();
+    let (_, _, slots) =
+        assemble_rebuild_ordered_scripts(&plan, &mut dep_runs, &mut link_runs, &planned_bins);
+
+    let phases = fresh_bin_phases(&plan, &dep_runs, slots, &planned_bins);
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0].before, slots.links);
+    assert_eq!(phases[0].links[0].link_rel_path, "node_modules/.bin/b");
+
+    let (_, _, no_scripts) =
+        assemble_rebuild_ordered_scripts(&plan, &mut [], &mut [], &planned_bins);
+    let phases = fresh_bin_phases(&plan, &[], no_scripts, &planned_bins);
+    assert!(
+        phases.is_empty(),
+        "an install without dependency scripts must not link twice: {phases:?}"
+    );
+}

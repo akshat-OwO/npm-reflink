@@ -188,10 +188,10 @@ function packageForScript(h, item, where) {
   if (!item.manifest) {
     return readLinkedPackage(h, pkgDir);
   }
-  const { scripts, gypfile } = readScriptPackage(fs, path, pkgDir);
+  const { scripts } = readScriptPackage(fs, path, pkgDir);
   const { name, version } = item.manifest;
   const id = name && version ? { _id: `${name}@${version}` } : {};
-  return { ...item.manifest, ...id, scripts, gypfile };
+  return { ...item.manifest, ...id, scripts };
 }
 
 function readScriptPackage(fs, path, pkgDir) {

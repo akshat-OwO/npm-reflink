@@ -263,6 +263,7 @@ pub(super) fn linked_fixture(
         top_entries: BTreeMap::new(),
         workspace_entry_text: Default::default(),
         built_with_gyp: Default::default(),
+        gypfile_false: Default::default(),
     };
 
     (plan, manifests, store, entries)
@@ -383,6 +384,7 @@ fn noop_plans_only_workspace_prepare_under_ignore_scripts_on_npm_10() {
     let res_10 = build_noop_or_fallback(
         &opts_for(tmp.path(), 10),
         &plan,
+        "",
         &manifests,
         &policy_10,
         10,
@@ -400,6 +402,7 @@ fn noop_plans_only_workspace_prepare_under_ignore_scripts_on_npm_10() {
     let res_11 = build_noop_or_fallback(
         &opts_for(tmp.path(), 11),
         &plan,
+        "",
         &manifests,
         &policy_11,
         11,
@@ -538,6 +541,7 @@ fn non_workspace_file_link_prepare_follows_npm_10_rules_everywhere() {
     let res_10 = build_noop_or_fallback(
         &opts_for(tmp.path(), 10),
         &plan,
+        "",
         &manifests,
         &policy_10,
         10,
@@ -556,6 +560,7 @@ fn non_workspace_file_link_prepare_follows_npm_10_rules_everywhere() {
     let res_11 = build_noop_or_fallback(
         &opts_for(tmp.path(), 11),
         &plan,
+        "",
         &manifests,
         &policy_11,
         11,
