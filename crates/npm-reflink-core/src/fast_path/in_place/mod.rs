@@ -27,6 +27,7 @@ use crate::{
 pub(super) mod hoisted;
 pub(super) mod linked;
 pub(super) mod mount;
+pub(super) mod npm_tree;
 
 pub(crate) struct InPlace {
     pub(crate) full: Box<Plan>,

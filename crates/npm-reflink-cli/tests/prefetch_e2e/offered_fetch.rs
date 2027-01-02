@@ -1,6 +1,6 @@
 use super::*;
 
-fn runs_of_the_binary(log: &str) -> u64 {
+pub(super) fn runs_of_the_binary(log: &str) -> u64 {
     log.lines()
         .filter_map(|line| line.strip_prefix("[npm-reflink] counters "))
         .map(|counters| serde_json::from_str::<serde_json::Value>(counters).unwrap())

@@ -19,7 +19,10 @@ use crate::{
         HIDDEN_LOCKFILE_FORMAT_REASON, KEPT_FOLDER_FILES_REASON, MISSING_BIN_REASON,
         POST_RESOLVE_LOCKFILE_SAVE_REASON, POST_RESOLVE_SCRIPTS_REASON, ROOT_PREINSTALL_REASON,
         SHARED_FILES_REASON, UNSAFE_COMMIT_REASON, existing_tree_reason,
-        in_place::{InPlace, PlannedUpdate, check_kept_commands, plan_in_place},
+        in_place::{
+            InPlace, PlannedUpdate, check_kept_commands, npm_tree::can_update_the_tree_npm_reads,
+            plan_in_place,
+        },
         materialize::collect_top_nm_roots,
         materializer::PackageMaterializer,
         noop::{
@@ -268,7 +271,11 @@ fn leave_tree_to_npm(ctx: &RunCtx<'_>, why: &str) -> FastPathResult {
     {
         let _ = give_own_files_before_scripts(ctx);
     }
-    ctx.emit_fallback(&existing_tree_reason(why))
+    let mut result = ctx.emit_fallback(&existing_tree_reason(why));
+    result.reads_installed_tree = !opts.post_resolve()
+        && can_update_the_tree_npm_reads(&opts.cwd, &ctx.plan, &ctx.manifests, &ctx.policy, why);
+    result.post_resolve = result.reads_installed_tree;
+    result
 }
 
 fn npm_changes_unchanged_tree(ctx: &RunCtx<'_>, tree: &NoopTree) -> Option<&'static str> {
