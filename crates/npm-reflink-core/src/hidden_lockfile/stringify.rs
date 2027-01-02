@@ -99,6 +99,7 @@ pub(crate) fn stringify_nice_like(
         indent: &indent,
         newline,
         pref_keys,
+        compact: format.is_compact(),
     };
     let order = SourceOrder::of(source, pref_keys);
     write_nice_value(&mut out, value, &style, Some(&order), 0)?;
@@ -120,6 +121,7 @@ pub(crate) fn stringify_nice_nested(
         indent: &indent,
         newline,
         pref_keys,
+        compact: format.is_compact(),
     };
     let order = SourceOrder::of(source, pref_keys);
     write_nice_value(&mut out, value, &style, Some(&order), depth)?;
@@ -130,6 +132,7 @@ struct Style<'a> {
     indent: &'a str,
     newline: &'a str,
     pref_keys: &'a [&'a str],
+    compact: bool,
 }
 
 fn write_nice_value(
@@ -156,6 +159,16 @@ fn write_nice_value(
                 return Ok(());
             }
             out.push('[');
+            if style.compact {
+                for (idx, item) in items.iter().enumerate() {
+                    write_nice_value(out, item, style, None, depth + 1)?;
+                    if idx + 1 < items.len() {
+                        out.push(',');
+                    }
+                }
+                out.push(']');
+                return Ok(());
+            }
             out.push_str(style.newline);
             let child_depth = depth + 1;
             for (idx, item) in items.iter().enumerate() {
@@ -185,6 +198,21 @@ fn write_nice_value(
             }
 
             out.push('{');
+            if style.compact {
+                for (idx, (key, v)) in entries.iter().enumerate() {
+                    let key_json = serde_json::to_string(&key.name)
+                        .map_err(|source| HiddenLockfileError::Serialize { source })?;
+                    out.push_str(&key_json);
+                    out.push(':');
+                    let inner = order.and_then(|order| order.inner(&key.name));
+                    write_nice_value(out, v, style, inner, depth + 1)?;
+                    if idx + 1 < entries.len() {
+                        out.push(',');
+                    }
+                }
+                out.push('}');
+                return Ok(());
+            }
             out.push_str(style.newline);
             let child_depth = depth + 1;
             for (idx, (key, v)) in entries.iter().enumerate() {

@@ -140,6 +140,7 @@ pub(super) fn with_dep_flags<'a>(
         ),
         package_order: lockfile.package_order.clone(),
         top_entry_text: lockfile.top_entry_text.clone(),
+        extra_root_fields: lockfile.extra_root_fields.clone(),
         format: lockfile.format,
     }
 }

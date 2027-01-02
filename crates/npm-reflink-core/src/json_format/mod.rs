@@ -38,6 +38,17 @@ impl JsonFormat {
         format
     }
 
+    pub fn compact() -> Self {
+        Self {
+            indent: String::new(),
+            newline: String::new(),
+        }
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.indent.is_empty() && self.newline.is_empty()
+    }
+
     pub fn indent(&self) -> &str {
         &self.indent
     }

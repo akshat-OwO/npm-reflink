@@ -14,6 +14,7 @@ function startResolutionPrefetch(ctx, arb, options) {
     deps,
     queueLockedTarballs,
     queueTarball,
+    queueHeldTarballs,
     walk,
     resolveEdge,
     packumentAbort,
@@ -46,6 +47,7 @@ function startResolutionPrefetch(ctx, arb, options) {
     }
     if (pkg && typeof pkg === 'object') {
       p.overrides = rootOverrides(deps.npa, pkg);
+      p.urlOverrides = urlOverrides(deps.npa, pkg);
       const lock = await readLockedPackages(fs, path, root);
       p.locked = lock ? lock.packages : null;
       await queueLockedTarballs(lock);
@@ -135,6 +137,7 @@ function startResolutionPrefetch(ctx, arb, options) {
       return;
     }
     queueBelowSkipped(tree);
+    queueHeldTarballs(tree);
     p.settled = true;
     packumentAbort.abort();
     const needed = new Set();

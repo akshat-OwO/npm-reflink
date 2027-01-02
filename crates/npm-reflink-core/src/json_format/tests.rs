@@ -201,3 +201,50 @@ fn an_escaped_lockfile_is_judged_and_saved_like_its_unescaped_twin() {
         }
     }
 }
+
+#[test]
+fn compact_format_matches_and_serializes_one_line_sorted_json() {
+    let compact = JsonFormat::compact();
+    assert!(compact.is_compact());
+    assert!(!JsonFormat::default().is_compact());
+
+    assert!(matches(&compact, "{}"));
+    assert!(matches(
+        &compact,
+        r#"{"name":"a","version":"1.0.0","lockfileVersion":3,"requires":true,"arr":[1,true,null,{},[]],"packages":{"":{},"node_modules/a":{"version":"1.0.0"}}}"#
+    ));
+    assert!(!matches(&compact, "{\n  \"name\": \"a\"\n}\n"));
+    assert!(!matches(&compact, "{\"name\":\"a\"}\n"));
+    assert!(!matches(&compact, "{\"name\": \"a\"}"));
+    assert!(!matches(
+        &compact,
+        "{\"name\":\"a\", \"version\":\"1.0.0\"}"
+    ));
+    assert!(!matches(&compact, "\u{feff}{\"name\":\"a\"}"));
+    assert!(!matches(&compact, "{\"version\":\"1.0.0\",\"name\":\"a\"}"));
+    assert!(!matches(&compact, "{\"a\":{},\"b\":1}"));
+    assert!(!matches(&compact, "{\"arr\":[1, 2]}"));
+    assert!(!matches(&compact, "{\"a\":{ }}"));
+    assert!(!matches(&compact, "{\"a\":[ ]}"));
+    assert!(!matches(&compact, "{\"a\":1,}"));
+
+    let value = serde_json::json!({
+        "packages": {
+            "node_modules/b": { "version": "2.0.0", "engines": { "b": "2", "a": "1" } },
+            "": { "name": "app", "version": "1.0.0" }
+        },
+        "requires": true,
+        "lockfileVersion": 3,
+        "version": "1.0.0",
+        "name": "app",
+        "zzz": 1,
+        "aaa": { "b": 1, "a": 2 }
+    });
+    let written = stringify_nice_like("", &value, SW_KEY_ORDER, &compact).unwrap();
+    assert!(!written.contains('\n'), "{written}");
+    assert!(matches(&compact, &written), "{written}");
+    assert_eq!(
+        written,
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"zzz":1,"packages":{"":{"name":"app","version":"1.0.0"},"node_modules/b":{"version":"2.0.0","engines":{"a":"1","b":"2"}}},"aaa":{"a":2,"b":1}}"#
+    );
+}

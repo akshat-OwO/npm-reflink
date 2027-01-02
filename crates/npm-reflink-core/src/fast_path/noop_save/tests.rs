@@ -24,6 +24,16 @@ fn a_hidden_lockfile_is_current_only_with_the_entries_npm_resolved() {
     }
     let extraneous = saved("p", r#""node_modules/a":{"extraneous":true}"#);
     assert!(!lists_what_npm_resolved(&extraneous, None, &extraneous));
+
+    let with_extra = r#"{"name":"p","version":"1.0.0","zzz":1,"packages":{"":{},"node_modules/a":{"version":"1.0.0"}}}"#;
+    let hidden_without_extra = saved("p", a);
+    let hidden_with_extra = "{\n  \"name\": \"p\",\n  \"version\": \"1.0.0\",\n  \"zzz\": 1,\n  \"packages\": {\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
+    assert!(!lists_what_npm_resolved(
+        &hidden_without_extra,
+        None,
+        with_extra
+    ));
+    assert!(lists_what_npm_resolved(hidden_with_extra, None, with_extra));
 }
 
 #[test]

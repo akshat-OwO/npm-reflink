@@ -150,9 +150,9 @@ pub(super) fn resolve_scripts(
         let reason = match outcome {
             ScriptPlanOutcome::Ready(resolved) => break resolved,
             ScriptPlanOutcome::BundleMismatch(reason) => {
-                let format = &ctx.manifests.root_format;
+                let format = ctx.plan.lockfile_format(&ctx.manifests);
                 if in_place.is_none()
-                    && leave_out_unshipped(&mut ctx.plan, &ctx.lockfile_raw, entries, format)?
+                    && leave_out_unshipped(&mut ctx.plan, &ctx.lockfile_raw, entries, &format)?
                 {
                     continue;
                 }
@@ -167,8 +167,8 @@ pub(super) fn resolve_scripts(
         if let Some(in_place) = in_place.as_mut() {
             in_place.full.recomputed.gyp = gyp.clone();
         }
-        let format = &ctx.manifests.root_format;
-        if let Err(why) = ctx.plan.save_gyp_packages(gyp, &ctx.lockfile_raw, format) {
+        let format = ctx.plan.lockfile_format(&ctx.manifests);
+        if let Err(why) = ctx.plan.save_gyp_packages(gyp, &ctx.lockfile_raw, &format) {
             return Ok(ControlFlow::Break(ctx.emit_fallback(&why)));
         }
     }

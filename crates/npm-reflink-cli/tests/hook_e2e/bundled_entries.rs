@@ -685,3 +685,59 @@ const Node = require(path.join(arboristLib, 'node.js'));
 
     run_with_npm_dir(SCRIPT);
 }
+
+#[test]
+fn post_resolve_declines_only_half_detached_inventory_nodes() {
+    const SCRIPT: &str = r#"
+const assert = require('node:assert/strict');
+const { postResolveTreeDecline } = require(process.argv[1]);
+
+const node = (location, name, parent, extra = {}) => ({
+  location,
+  name,
+  parent,
+  children: new Map(),
+  ...extra,
+});
+const root = node('', 'app', null, {
+  isProjectRoot: true,
+  package: { name: 'app', version: '1.0.0' },
+  meta: { filename: '/p/package-lock.json' },
+});
+const ws = node('packages/a', 'ws-a', null, { isWorkspace: true, fsParent: root });
+const wsLink = node('node_modules/ws-a', 'ws-a', root, { isLink: true, target: ws });
+const hoisted = node('node_modules/part', 'part', root);
+const nested = node('packages/a/node_modules/part', 'part', ws);
+const bundled = node('node_modules/part/node_modules/inner', 'inner', hoisted, { inBundle: true });
+const skipped = node('node_modules/opt', 'opt', root, { inert: true, ideallyInert: true });
+root.children.set('ws-a', wsLink);
+root.children.set('part', hoisted);
+root.children.set('opt', skipped);
+ws.children.set('part', nested);
+hoisted.children.set('inner', bundled);
+root.inventory = new Map(
+  [root, ws, wsLink, hoisted, nested, bundled, skipped].map((n) => [n.location, n]),
+);
+
+assert.equal(postResolveTreeDecline({}, root, { ignoreScripts: true }), null);
+
+ws.children.delete('part');
+assert.equal(
+  postResolveTreeDecline({}, root, { ignoreScripts: true }),
+  'detached packages/a/node_modules/part',
+);
+"#;
+
+    let out = std::process::Command::new("node")
+        .env_remove("NODE_OPTIONS")
+        .args(["-e", SCRIPT])
+        .arg(hook_bundle_path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node script failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

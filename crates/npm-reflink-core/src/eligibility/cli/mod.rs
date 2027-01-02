@@ -198,6 +198,8 @@ pub(super) fn is_known_pre_command_bool_or_eq_flag(arg: &str) -> bool {
             | "--no-production"
             | "--no-save"
             | "--save"
+            | "--format-package-lock"
+            | "--no-format-package-lock"
             | "--no-progress"
             | "--progress"
             | "--foreground-scripts"

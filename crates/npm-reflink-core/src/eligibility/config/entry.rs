@@ -113,6 +113,9 @@ pub(super) fn apply_config_entry(
         "package-lock" => {
             layer.package_lock = Some(parse_bool_value(&value, env));
         }
+        "format-package-lock" => {
+            layer.format_package_lock = Some(parse_bool_value(&value, env));
+        }
         "shrinkwrap" => {
             layer.shrinkwrap = Some(parse_bool_value(&value, env));
         }

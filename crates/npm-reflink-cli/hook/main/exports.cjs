@@ -36,6 +36,7 @@ for (const name of [
   'detachSharedFiles',
   'detachScriptTargets',
   'attachOwnFiles',
+  'rewriteRegistryResolved',
   'registryExemption',
   'linkedStoreIntegrities',
   'createStoreProbe',
