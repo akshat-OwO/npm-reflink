@@ -1,3 +1,4 @@
+mod entry_match;
 mod hoisted;
 mod linked;
 mod listed_skips;
@@ -21,7 +22,7 @@ use crate::{
 };
 
 pub fn is_tree_up_to_date(cwd: &Path, plan: &Plan, manifests: &ProjectManifests<'_>) -> bool {
-    noop_tree_state(cwd, plan, manifests).is_some()
+    noop_tree_state(cwd, plan, manifests, None).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub(crate) fn noop_tree_state(
     cwd: &Path,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
+    lockfile_raw: Option<&str>,
 ) -> Option<NoopTree> {
     let mut tree = NoopTree {
         entries: HiddenEntries::Current,
@@ -76,8 +78,15 @@ pub(crate) fn noop_tree_state(
         missing_on_disk: BTreeSet::new(),
     };
     let up_to_date = match plan.linked.as_ref() {
-        Some(linked) => is_linked_tree_up_to_date(cwd, plan, linked, manifests, &mut tree.entries),
-        None => is_hoisted_tree_up_to_date(cwd, plan, manifests, &mut tree),
+        Some(linked) => is_linked_tree_up_to_date(
+            cwd,
+            plan,
+            linked,
+            manifests,
+            lockfile_raw,
+            &mut tree.entries,
+        ),
+        None => is_hoisted_tree_up_to_date(cwd, plan, manifests, lockfile_raw, &mut tree),
     };
     up_to_date.then_some(tree)
 }

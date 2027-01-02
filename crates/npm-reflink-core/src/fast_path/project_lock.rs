@@ -101,7 +101,7 @@ pub(crate) fn revalidate_under_lock(
 ) -> Result<Option<FastPathResult>, FastPathError> {
     let is_install = plan.command == InstallCommand::Install;
     let noop_tree = is_install
-        .then(|| noop_tree_state(&opts.cwd, plan, manifests))
+        .then(|| noop_tree_state(&opts.cwd, plan, manifests, Some(lockfile_raw)))
         .flatten();
     let mut with_installed_bundles = noop_tree
         .as_ref()

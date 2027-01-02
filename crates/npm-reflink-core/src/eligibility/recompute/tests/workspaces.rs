@@ -133,7 +133,7 @@ fn a_newer_workspace_refreshes_bundled_licenses_in_both_lockfiles() {
             plan.use_installed_bundles(dir, &raw, &manifests, Some(&staged))
                 .unwrap();
         } else {
-            let tree = noop_tree_state(dir, &plan, &manifests).unwrap();
+            let tree = noop_tree_state(dir, &plan, &manifests, Some(&raw)).unwrap();
             assert_eq!(tree.reread_at.is_some(), newer);
             if tree.installed_bundles_differ {
                 plan.use_reread_licenses(&tree.bundle_licenses, None);

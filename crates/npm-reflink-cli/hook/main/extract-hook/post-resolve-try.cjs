@@ -166,8 +166,19 @@ async function tryPostResolve(x, r, arb, options) {
       path,
     });
     if (unsaved) {
-      const { name, version, dev, optional, devOptional, peer, extraneous } = unsaved;
-      facts.unsavedRoot = { name, version, dev, optional, devOptional, peer, extraneous };
+      const root = {};
+      for (const [k, v] of Object.entries(unsaved)) {
+        if (
+          v !== undefined &&
+          k !== 'packages' &&
+          k !== 'dependencies' &&
+          k !== 'lockfileVersion' &&
+          k !== 'requires'
+        ) {
+          root[k] = v;
+        }
+      }
+      facts.unsavedRoot = root;
     }
     let normalizeBin = null;
     if (!linked && opts.binLinks !== false) {

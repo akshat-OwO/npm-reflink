@@ -204,7 +204,8 @@ pub(crate) fn synthesize_omitted_bundles_into_plan(
             "{BUNDLED_MISMATCH_REASON}: the lockfile can't be marked as npm does"
         )));
     };
-    if let Err(why) = plan.save_with_bundles(&to_save, &manifests.root_format) {
+    let format = plan.lockfile_format(manifests);
+    if let Err(why) = plan.save_with_bundles(&to_save, &format) {
         return Ok(BundlePlan::Fallback(format!(
             "{BUNDLED_MISMATCH_REASON}: {why}"
         )));

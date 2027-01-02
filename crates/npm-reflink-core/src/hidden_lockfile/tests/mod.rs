@@ -1,4 +1,7 @@
 #[cfg(unix)]
+mod entries_and_root;
+
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::{collections::BTreeMap, fs, time::SystemTime};
 
@@ -104,7 +107,7 @@ fn noop_check_sees_newer_nested_packages_and_missing_bin_links() {
     assert!(is_tree_up_to_date(tmp.path(), &plan, &manifests));
 
     let entries = || {
-        noop_tree_state(tmp.path(), &plan, &manifests)
+        noop_tree_state(tmp.path(), &plan, &manifests, Some(lock_raw))
             .unwrap()
             .entries
     };
@@ -195,7 +198,9 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
     let hidden = format_hidden_lockfile(&lock_raw, &plan, &manifests).unwrap();
     let entries_with = |hidden: &str| {
         fs::write(nm.join(HIDDEN_LOCKFILE_NAME), hidden).unwrap();
-        noop_tree_state(dir, &plan, &manifests).unwrap().entries
+        noop_tree_state(dir, &plan, &manifests, Some(&lock_raw))
+            .unwrap()
+            .entries
     };
 
     assert_eq!(entries_with(&hidden), HiddenEntries::Current);
@@ -230,7 +235,9 @@ fn noop_check_reads_the_flags_of_a_link_from_its_target() {
                     None => drop(old.as_object_mut().unwrap().remove("version")),
                 }
                 fs::write(nm.join(HIDDEN_LOCKFILE_NAME), old.to_string()).unwrap();
-                let entries = noop_tree_state(dir, &plan, &manifests).unwrap().entries;
+                let entries = noop_tree_state(dir, &plan, &manifests, Some(&lock))
+                    .unwrap()
+                    .entries;
                 let expected = if kept == Some(saved) {
                     HiddenEntries::Current
                 } else {
@@ -565,7 +572,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             "{label}"
         );
         if case.up_to_date {
-            let tree = noop_tree_state(tmp.path(), &plan, &manifests).unwrap();
+            let tree = noop_tree_state(tmp.path(), &plan, &manifests, Some(&lock_raw)).unwrap();
             let rereads = case.listed.get(SPARE) == Some(&skipped[SPARE])
                 || case.listed.get(BUNDLED) == Some(&skipped[BUNDLED]);
             let counted = (tree.counted_as_added, tree.counted_as_changed);
@@ -585,7 +592,7 @@ fn noop_check_accepts_the_skipped_packages_npm_lists() {
             let without_command = |command: &str| {
                 fs::remove_file(nm.join(".bin").join(command)).unwrap();
                 fs::write(&hidden_path, lockfile.to_string()).unwrap();
-                noop_tree_state(tmp.path(), &plan, &manifests)
+                noop_tree_state(tmp.path(), &plan, &manifests, Some(&lock_raw))
             };
             let changed = without_command("tool-aix")
                 .map(|tree| (tree.counted_as_changed, Vec::from_iter(tree.bin_dirs)));

@@ -10,7 +10,7 @@ use crate::{
         stringify_nice_like,
     },
     json_format::JsonFormat,
-    lockfile::{ProjectManifests, RootFlags},
+    lockfile::ProjectManifests,
 };
 
 pub fn format_hidden_lockfile(
@@ -219,10 +219,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         }
     }
 
-    let mut root = match plan.recomputed.unsaved_root {
-        Some(_) => Map::new(),
-        None => root_flags(source_obj),
-    };
+    let mut root = Map::new();
     RootHeader::of_json(source_obj)
         .saved(&plan.recomputed)
         .write_to(&mut root);
@@ -236,14 +233,6 @@ pub(crate) fn format_hidden_lockfile_with_mode(
         SW_KEY_ORDER,
         &manifests.root_format,
     )
-}
-
-fn root_flags(source: &Map<String, Value>) -> Map<String, Value> {
-    source
-        .iter()
-        .filter(|(key, _)| RootFlags::NAMES.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 fn top_entry_or_source(
@@ -291,7 +280,7 @@ pub fn hidden_lockfile_needs_format(
     }
 }
 
-const LINKED_STORE_PKG_KEYS: &[&str] = &[
+pub(super) const LINKED_STORE_PKG_KEYS: &[&str] = &[
     "version",
     "resolved",
     "dependencies",

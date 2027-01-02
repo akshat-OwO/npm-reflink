@@ -11,6 +11,7 @@ function attachPrefetchWalk(p) {
   } = p;
   p.locked = null;
   p.overrides = new Map();
+  p.urlOverrides = { names: new Set(), urls: new Set() };
   p.workspaceNames = new Set();
   const updateAll = opts.update === true || Boolean(opts.update && opts.update.all);
   const updateNames = new Set(

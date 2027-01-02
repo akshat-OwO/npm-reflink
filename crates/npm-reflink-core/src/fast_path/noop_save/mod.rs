@@ -113,14 +113,73 @@ pub(super) fn hidden_lockfile_is_older(cwd: &Path, than: SystemTime) -> bool {
         .is_ok_and(|mtime| mtime < than)
 }
 
-#[derive(Deserialize)]
 struct SavedTree<'a> {
-    #[serde(borrow)]
     name: Option<&'a RawValue>,
-    #[serde(borrow)]
     version: Option<&'a RawValue>,
-    #[serde(borrow)]
     packages: BTreeMap<String, &'a RawValue>,
+    extra: BTreeMap<String, &'a RawValue>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for SavedTree<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use std::fmt;
+
+        use serde::de::{MapAccess, Visitor};
+
+        struct SavedTreeVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for SavedTreeVisitor<'a> {
+            type Value = SavedTree<'a>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a lockfile JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut tree = SavedTree {
+                    name: None,
+                    version: None,
+                    packages: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                };
+                let mut has_packages = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => tree.name = Some(map.next_value()?),
+                        "version" => tree.version = Some(map.next_value()?),
+                        "packages" => {
+                            tree.packages = map.next_value()?;
+                            has_packages = true;
+                        }
+                        "lockfileVersion" | "requires" | "dependencies" => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                        _ => {
+                            tree.extra.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                if !has_packages {
+                    return Err(serde::de::Error::missing_field("packages"));
+                }
+                Ok(tree)
+            }
+        }
+
+        deserializer.deserialize_map(SavedTreeVisitor(std::marker::PhantomData))
+    }
+}
+
+fn extra_root_entries_match(
+    hidden: &BTreeMap<String, &RawValue>,
+    resolved: &BTreeMap<String, &RawValue>,
+) -> bool {
+    hidden.len() == resolved.len()
+        && hidden.iter().all(|(k, v)| {
+            resolved
+                .get(k)
+                .is_some_and(|other| crate::extraneous::json_tokens_eq(v.get(), other.get()))
+        })
 }
 
 fn lists_what_npm_resolved(hidden: &str, package_lock: Option<&str>, resolved: &str) -> bool {
@@ -134,11 +193,12 @@ fn lists_what_npm_resolved(hidden: &str, package_lock: Option<&str>, resolved: &
     let text = |value: Option<&RawValue>| value.map(|raw| raw.get().to_owned());
     text(hidden.name) == text(resolved.name)
         && text(hidden.version) == text(resolved.version)
+        && extra_root_entries_match(&hidden.extra, &resolved.extra)
         && hidden.packages.iter().all(|(location, entry)| {
             resolved
                 .packages
                 .get(location)
-                .is_some_and(|other| other.get() == entry.get())
+                .is_some_and(|other| crate::extraneous::json_tokens_eq(other.get(), entry.get()))
                 && !entry.get().contains("\"extraneous\"")
         })
 }

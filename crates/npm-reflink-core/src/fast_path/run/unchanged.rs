@@ -143,7 +143,7 @@ pub(super) fn answer_if_unchanged(
     };
     let skips = NpmSkips::planned_as(&ctx)?;
     let folders = package_folders(cwd, &ctx.plan)?;
-    let tree = noop_tree_state(cwd, &ctx.plan, &ctx.manifests)?;
+    let tree = noop_tree_state(cwd, &ctx.plan, &ctx.manifests, Some(&ctx.lockfile_raw))?;
     if tree.installed_bundles_differ {
         return None;
     }

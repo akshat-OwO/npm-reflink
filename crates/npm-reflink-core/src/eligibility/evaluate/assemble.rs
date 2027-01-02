@@ -123,9 +123,10 @@ pub(super) fn assemble(
     pruned_set.retain(|loc| !unpack_skips.reads_back(loc));
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
+    let lockfile_format = effective.lockfile_format(&manifests.root_format);
     let mismatch = lockfile_raw
         .filter(|_| saves_lockfile)
-        .and_then(|raw| manifests.root_format.mismatch(raw));
+        .and_then(|raw| lockfile_format.mismatch(raw));
     let needs_format = mismatch.is_some();
     let bin_dir_step = || *bin_dir_step.get_or_init(|| config.top_bin_dir_step());
     let mut top_folders = cwd.map(|cwd| TopFolders {
@@ -195,7 +196,7 @@ pub(super) fn assemble(
     let save_inputs = || SaveInputs {
         raw: lockfile_raw,
         cwd,
-        manifests,
+        lockfile_format: &lockfile_format,
         needs_format,
         recomputes,
         lockfile_version,
@@ -329,6 +330,7 @@ pub(super) fn assemble(
         config_warnings: effective.config_warnings,
         lockfile_save: saves.fresh,
         saves_lockfile: saves_lockfile && !resolved_by_npm && effective.save == Some(true),
+        format_package_lock: effective.format_package_lock,
         noop_lockfile_save: saves.noop,
         resolved_here: None,
         has_unnormalized_bins,

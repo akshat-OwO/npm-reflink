@@ -304,7 +304,12 @@ pub(super) fn noop_or_in_place(
         .is_some_and(|resolved| resolved.installed_tree.is_some());
     if checks_tree && !npm_read_tree {
         let t_noop = Instant::now();
-        tree_state = noop_tree_state(&opts.cwd, &ctx.plan, &ctx.manifests);
+        tree_state = noop_tree_state(
+            &opts.cwd,
+            &ctx.plan,
+            &ctx.manifests,
+            Some(&ctx.lockfile_raw),
+        );
         ctx.timings.noop_check = t_noop.elapsed();
         if let Some(tree) = tree_state.as_ref().filter(|tree| tree.may_change_bundles()) {
             ctx.plan.use_reread_tree(tree);
@@ -313,8 +318,9 @@ pub(super) fn noop_or_in_place(
                 .map_err(FastPathError::InstalledBundles)?;
         }
     }
+    let lockfile_format = ctx.plan.lockfile_format(&ctx.manifests);
     ctx.plan
-        .write_lockfile_saves(&ctx.lockfile_raw, &ctx.manifests.root_format);
+        .write_lockfile_saves(&ctx.lockfile_raw, &lockfile_format);
     if checks_tree {
         if let Some(tree) = tree_state
             && let Some(mut res) = build_noop_or_fallback(
