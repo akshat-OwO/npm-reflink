@@ -62,7 +62,8 @@ pub(crate) use links::{linked_folder_name, resolve_relpath_from};
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
     LockfileGraph, MissingDependency, RawEdge, build_lockfile_graph, edge_specs, is_top_node,
-    parent_resolve_dir, resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
+    parent_resolve_dir, resolve_dep_location, resolve_link_target, resolve_link_target_index,
+    resolve_raw_dep_location,
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{

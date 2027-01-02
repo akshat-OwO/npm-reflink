@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::*;
 
@@ -39,9 +39,17 @@ pub(super) struct LoadedEdge<'a> {
     pub(super) raw_spec: &'a str,
     pub(super) ctx: Context,
     pub(super) is_attached: bool,
+    pub(super) has_rule: bool,
+    name_id: usize,
     to: Option<usize>,
-    has_rule: bool,
     listed_in: Option<usize>,
+}
+
+#[derive(Default)]
+struct KnownName {
+    has_rule: bool,
+    edges: Vec<(usize, usize)>,
+    placements: Vec<(usize, usize)>,
 }
 
 enum Step {
@@ -52,19 +60,18 @@ enum Step {
     ListIn { from: usize, pos: usize, to: usize },
 }
 
-pub(super) struct Loader<'a, 't> {
+pub(super) struct Loader<'a: 't, 't> {
     tree: &'t OverrideTree,
     workspace_paths: &'t BTreeSet<String>,
     runtime: OverrideRuntime,
-    rule_names: HashSet<&'t str>,
     pub(super) nodes: Vec<LoadedNode<'a>>,
     index: HashMap<&'a str, usize>,
-    named: HashMap<&'a str, Vec<(usize, usize)>>,
+    name_ids: HashMap<&'t str, usize>,
+    names: Vec<KnownName>,
     tops: Vec<usize>,
     has_orphans: bool,
     has_adopted: bool,
-    placing: &'a str,
-    candidate: String,
+    placing: Option<usize>,
     steps: Vec<Step>,
     fuel: usize,
 }
@@ -76,22 +83,26 @@ impl<'a, 't> Loader<'a, 't> {
         runtime: OverrideRuntime,
         package_count: usize,
     ) -> Self {
-        Self {
+        let mut loader = Self {
             tree,
             workspace_paths,
             runtime,
-            rule_names: tree.sets.iter().map(|set| set.name.as_str()).collect(),
             nodes: Vec::with_capacity(package_count),
             index: HashMap::with_capacity(package_count),
-            named: HashMap::with_capacity(package_count),
+            name_ids: HashMap::with_capacity(package_count),
+            names: Vec::with_capacity(package_count),
             tops: Vec::new(),
             has_orphans: false,
             has_adopted: false,
-            placing: "",
-            candidate: String::with_capacity(128),
+            placing: None,
             steps: Vec::new(),
             fuel: package_count.saturating_mul(64).saturating_add(4096),
+        };
+        for name in tree.rule_names() {
+            let name_id = loader.name_id(name);
+            loader.names[name_id].has_rule = true;
         }
+        loader
     }
 
     pub(super) fn id_of(&self, loc: &str) -> Option<usize> {
@@ -111,11 +122,12 @@ impl<'a, 't> Loader<'a, 't> {
         name: &'a str,
         raw_spec: &'a str,
     ) -> Result<(), IneligibleReason> {
+        let name_id = self.name_id(name);
         let edges = &self.nodes[from].edges;
         let pos = edges.len();
         let replaced = edges
             .iter()
-            .position(|edge| edge.name == name && edge.is_attached);
+            .position(|edge| edge.name_id == name_id && edge.is_attached);
         if let Some(replaced) = replaced {
             self.detach_edge(from, replaced)?;
         }
@@ -124,46 +136,47 @@ impl<'a, 't> Loader<'a, 't> {
             raw_spec,
             ctx: None,
             is_attached: true,
-            has_rule: self.rule_names.contains(name),
+            has_rule: self.names[name_id].has_rule,
+            name_id,
             to: None,
             listed_in: None,
         });
-        self.named.entry(name).or_default().push((from, pos));
+        self.names[name_id].edges.push((from, pos));
         self.attach_edge(from, pos)
     }
 
     pub(super) fn reload_edges_named(
         &mut self,
         placed: usize,
-        name: &'a str,
+        name_id: usize,
         parent: usize,
     ) -> Result<(), IneligibleReason> {
-        let Some(edges) = self.named.get(name) else {
-            return Ok(());
-        };
-        let mut reloaded: Vec<(VisitingOrder, usize, usize)> = edges
+        let must_be_missing = parent == ROOT_NODE && !self.has_adopted;
+        let mut reloaded: Vec<(usize, usize)> = self.names[name_id]
+            .edges
             .iter()
-            .filter(|&&(from, pos)| {
-                if parent == ROOT_NODE && !self.has_adopted {
-                    return self.nodes[from].edges[pos].to.is_none();
-                }
-                self.is_within(from, parent)
-            })
-            .map(|&(from, pos)| (self.visiting_order(from), from, pos))
-            .collect();
-        reloaded.sort_unstable();
-        self.placing = name;
-        for (_, from, pos) in reloaded {
-            let (is_attached, to) = {
+            .copied()
+            .filter(|&(from, pos)| {
                 let edge = &self.nodes[from].edges[pos];
-                (edge.is_attached, edge.to)
-            };
-            if is_attached && (to == Some(placed) || self.resolve(from, name) != to) {
+                if !edge.is_attached || (must_be_missing && edge.to.is_some()) {
+                    return false;
+                }
+                let to = self.resolve(from, name_id);
+                to != edge.to && (to == Some(placed) || self.is_within(from, parent))
+            })
+            .collect();
+        if reloaded.len() > 1 {
+            reloaded.sort_by_cached_key(|&(from, pos)| (self.visiting_order(from), from, pos));
+        }
+        self.placing = Some(name_id);
+        for (from, pos) in reloaded {
+            let to = self.nodes[from].edges[pos].to;
+            if to == Some(placed) || self.resolve(from, name_id) != to {
                 self.reload_edge(from, pos, true)?;
                 self.run_steps()?;
             }
         }
-        self.placing = "";
+        self.placing = None;
         Ok(())
     }
 
@@ -224,23 +237,26 @@ impl<'a, 't> Loader<'a, 't> {
         order
     }
 
-    fn resolve(&mut self, from: usize, name: &str) -> Option<usize> {
+    fn resolve(&self, from: usize, name_id: usize) -> Option<usize> {
+        let placements = &self.names[name_id].placements;
+        if placements.is_empty() {
+            return None;
+        }
         let mut at = Some(from);
         while let Some(id) = at {
-            let node = &self.nodes[id];
-            self.candidate.clear();
-            if !node.loc.is_empty() {
-                self.candidate.push_str(node.loc);
-                self.candidate.push('/');
+            if let Ok(found) = placements.binary_search_by_key(&id, |&(parent, _)| parent) {
+                return Some(placements[found].1);
             }
-            self.candidate.push_str("node_modules/");
-            self.candidate.push_str(name);
-            if let Some(&found) = self.index.get(self.candidate.as_str()) {
-                return Some(found);
-            }
-            at = node.parent;
+            at = self.nodes[id].parent;
         }
         None
+    }
+
+    fn name_id(&mut self, name: &'t str) -> usize {
+        *self.name_ids.entry(name).or_insert_with(|| {
+            self.names.push(KnownName::default());
+            self.names.len() - 1
+        })
     }
 
     fn run_steps(&mut self) -> Result<(), IneligibleReason> {
@@ -252,7 +268,7 @@ impl<'a, 't> Loader<'a, 't> {
                     };
                     let (is_attached, may_move) = (
                         edge.is_attached,
-                        edge.name == self.placing || self.has_adopted,
+                        Some(edge.name_id) == self.placing || self.has_adopted,
                     );
                     self.steps.push(Step::EdgesOut { id, next: next + 1 });
                     if !is_attached {
@@ -305,13 +321,13 @@ impl<'a, 't> Loader<'a, 't> {
     ) -> Result<(), IneligibleReason> {
         let node = &self.nodes[from];
         let edge = &node.edges[pos];
-        let (name, old_to) = (edge.name, edge.to);
+        let (name_id, old_to) = (edge.name_id, edge.to);
         let ctx = self.edge_context(node.ctx, edge);
         self.nodes[from].edges[pos].ctx = ctx;
         if !may_move {
             return Ok(());
         }
-        let to = self.resolve(from, name);
+        let to = self.resolve(from, name_id);
         if to == old_to {
             return Ok(());
         }

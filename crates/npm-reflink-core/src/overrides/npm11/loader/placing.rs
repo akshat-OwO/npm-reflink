@@ -29,6 +29,7 @@ impl<'a> Loader<'a, '_> {
             link_target,
             ..LoadedNode::new(loc)
         });
+        let placed_as = child.map(|(parent, name)| (parent, self.add_placement(parent, name, id)));
         if child.is_none() {
             self.has_orphans |= is_inside_node_modules(loc);
             self.tops.push(id);
@@ -36,8 +37,8 @@ impl<'a> Loader<'a, '_> {
         if link_target.is_some() {
             self.adopt_tops(id)?;
         }
-        if let Some((parent, name)) = child {
-            self.reload_edges_named(id, name, parent)?;
+        if let Some((parent, name_id)) = placed_as {
+            self.reload_edges_named(id, name_id, parent)?;
         }
         if link_target.is_none() {
             self.adopt_tops(id)?;
@@ -89,6 +90,9 @@ impl<'a> Loader<'a, '_> {
             let node = &mut self.nodes[top];
             node.parent = Some(id);
             node.is_child = is_child;
+            if let Some((_, name)) = child_location(node.loc).filter(|_| is_child) {
+                self.add_placement(id, name, top);
+            }
             self.has_adopted = true;
         }
         let nodes = &self.nodes;
@@ -99,6 +103,24 @@ impl<'a> Loader<'a, '_> {
             .try_for_each(|top| self.drop_folder(top))
     }
 
+    fn add_placement(&mut self, parent: usize, name: &'a str, id: usize) -> usize {
+        let name_id = self.name_id(name);
+        let placements = &mut self.names[name_id].placements;
+        let at = placements.partition_point(|&placed| placed < (parent, id));
+        placements.insert(at, (parent, id));
+        name_id
+    }
+
+    fn remove_placement(&mut self, id: usize) {
+        let Some((_, name)) = child_location(self.nodes[id].loc) else {
+            return;
+        };
+        let name_id = self.name_id(name);
+        self.names[name_id]
+            .placements
+            .retain(|&(_, placed)| placed != id);
+    }
+
     fn drop_folder(&mut self, folder: usize) -> Result<(), IneligibleReason> {
         let inside: Vec<usize> = (0..self.nodes.len())
             .filter(|&id| self.is_within(id, folder))
@@ -106,6 +128,7 @@ impl<'a> Loader<'a, '_> {
         for id in inside {
             self.index.remove(self.nodes[id].loc);
             self.nodes[id].is_dropped = true;
+            self.remove_placement(id);
             for pos in 0..self.nodes[id].edges.len() {
                 self.detach_edge(id, pos)?;
             }

@@ -78,6 +78,10 @@ impl OverrideTree {
         Ok(Some(tree))
     }
 
+    pub(super) fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.sets.iter().map(|set| set.name.as_str())
+    }
+
     fn same_name_groups(&mut self) -> Result<(), IneligibleReason> {
         let mut groups = Vec::new();
         let mut group_of = vec![None; self.sets.len()];

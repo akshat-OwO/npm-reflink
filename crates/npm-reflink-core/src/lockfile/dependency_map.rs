@@ -15,12 +15,16 @@ pub struct DependencyMap<'a> {
     unsorted_names: Option<Box<[Cow<'a, str>]>>,
 }
 
-impl DependencyMap<'_> {
+impl<'a> DependencyMap<'a> {
     pub(crate) fn is_written_empty(&self) -> bool {
         self.entries.is_empty() && self.unsorted_names.is_some()
     }
 
     pub(crate) fn names_as_written(&self) -> impl Iterator<Item = &str> {
+        self.iter_as_written().map(|(name, _)| name.as_ref())
+    }
+
+    pub(crate) fn iter_as_written(&self) -> impl Iterator<Item = (&Cow<'a, str>, &Cow<'a, str>)> {
         let sorted = match self.unsorted_names {
             Some(_) => 0,
             None => self.entries.len(),
@@ -28,8 +32,8 @@ impl DependencyMap<'_> {
         self.unsorted_names
             .iter()
             .flatten()
-            .chain(self.entries.keys().take(sorted))
-            .map(AsRef::as_ref)
+            .filter_map(|name| self.entries.get_key_value(name))
+            .chain(self.entries.iter().take(sorted))
     }
 
     pub(super) fn into_owned(self) -> DependencyMap<'static> {

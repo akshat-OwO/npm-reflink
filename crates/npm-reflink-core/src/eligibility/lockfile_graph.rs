@@ -162,7 +162,10 @@ fn by_location<'a, T>(locs: &[&'a str], lists: Vec<Vec<T>>) -> BTreeMap<&'a str,
         .collect()
 }
 
-fn resolve_link_target_index(locs: &[&str], entry: &LockfilePackage<'_>) -> Option<usize> {
+pub(crate) fn resolve_link_target_index(
+    locs: &[&str],
+    entry: &LockfilePackage<'_>,
+) -> Option<usize> {
     if !entry.link {
         return None;
     }
