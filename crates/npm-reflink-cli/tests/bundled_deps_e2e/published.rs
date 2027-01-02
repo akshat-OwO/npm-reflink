@@ -96,7 +96,13 @@ pub(super) fn locked(packument: &Value, listed: &Value) -> Value {
         "resolved": manifest["dist"]["tarball"],
         "integrity": manifest["dist"]["integrity"],
     });
-    let copied = ["license", "dependencies", "optionalDependencies", "os"];
+    let copied = [
+        "license",
+        "dependencies",
+        "optionalDependencies",
+        "bin",
+        "os",
+    ];
     for field in copied.map(|field| (field, manifest.get(field))) {
         if let (name, Some(value)) = field {
             entry[name] = value.clone();

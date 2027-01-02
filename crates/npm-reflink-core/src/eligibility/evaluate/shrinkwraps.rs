@@ -18,7 +18,6 @@ pub(super) struct ShrinkwrapInputs<'s, 'a> {
     pub(super) effective: &'s EffectiveConfig,
     pub(super) config: &'s NpmConfig,
     pub(super) host: NpmHost<'s>,
-    pub(super) kept_tree: Option<&'s Path>,
     pub(super) lockfile_raw: Option<&'s str>,
     pub(super) resolved_by_npm: bool,
 }
@@ -174,22 +173,11 @@ fn shipped(
     loc: &str,
     entry: &LockfilePackage<'_>,
 ) -> Shipped {
-    let installed = inputs
-        .kept_tree
-        .map(|cwd| cwd.join(loc))
-        .filter(|dir| is_installed_as_listed(dir, entry));
-    let dir = match installed {
-        Some(dir) => dir,
-        None => {
-            let Some(integrity) = tarball::tarball_integrity(entry, loc, inputs.effective, lookup)
-            else {
-                return Shipped::Unknown;
-            };
-            match lookup.store_entry(&integrity) {
-                Some(dir) => dir,
-                None => return Shipped::Unread,
-            }
-        }
+    let Some(integrity) = tarball::tarball_integrity(entry, loc, inputs.effective, lookup) else {
+        return Shipped::Unknown;
+    };
+    let Some(dir) = lookup.store_entry(&integrity) else {
+        return Shipped::Unread;
     };
     fs::read_to_string(dir.join("npm-shrinkwrap.json")).map_or(Shipped::Unknown, Shipped::Text)
 }

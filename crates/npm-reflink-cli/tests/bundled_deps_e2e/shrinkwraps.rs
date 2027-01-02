@@ -1,6 +1,8 @@
 use super::*;
 
 const SHRUNK: &str = "node_modules/shrunk";
+const TARBALL: &str = "/shrunk/-/shrunk-1.0.0.tgz";
+const REPLACEMENT: &str = "/shrunk/-/replacement.tgz";
 
 #[derive(Clone, Copy, Debug)]
 enum Run {
@@ -8,6 +10,8 @@ enum Run {
     Install,
     Reinstall,
     InstallWithLeaf(&'static str),
+    InstallReplacement,
+    InstallWithoutBin,
 }
 
 fn contents(leaf: &str, rest: &Value) -> Value {
@@ -26,6 +30,10 @@ fn contents(leaf: &str, rest: &Value) -> Value {
     contents
 }
 
+fn only_leaf(version: &str) -> Value {
+    json!({ "node_modules/leaf": { "version": version, "resolved": PUBLISHED } })
+}
+
 fn published(shipped: &Value) -> Vec<Published> {
     let package = |name, version, fields| Published {
         name,
@@ -33,7 +41,11 @@ fn published(shipped: &Value) -> Vec<Published> {
         fields,
         bundled: &[],
     };
-    let dependencies = json!({ "branch": "1.0.0", "leaf": "^1.0.0" });
+    let mut dependencies = json!({ "leaf": "^1.0.0" });
+    if shipped.get("node_modules/branch").is_some() {
+        dependencies["branch"] = json!("1.0.0");
+    }
+    let leaf = || json!({ "bin": { "leaf": INDEX_JS }, INDEX_JS: "#!/usr/bin/env node\n" });
     let mut packages = shipped.clone();
     packages[""] = json!({
         "name": "shrunk",
@@ -49,9 +61,9 @@ fn published(shipped: &Value) -> Vec<Published> {
         "packages": packages,
     });
     vec![
-        package("leaf", "1.0.0", json!({})),
-        package("leaf", "1.1.0", json!({})),
-        package("leaf", "2.0.0", json!({})),
+        package("leaf", "1.0.0", leaf()),
+        package("leaf", "1.1.0", leaf()),
+        package("leaf", "2.0.0", leaf()),
         package(
             "branch",
             "1.0.0",
@@ -66,14 +78,27 @@ fn published(shipped: &Value) -> Vec<Published> {
         package(
             "shrunk",
             "1.0.0",
-            json!({ "dependencies": dependencies, SHRINKWRAP: shrinkwrap }),
+            json!({
+                "dependencies": dependencies,
+                "bin": { "shrunk": INDEX_JS },
+                INDEX_JS: "#!/usr/bin/env node\n",
+                SHRINKWRAP: shrinkwrap,
+            }),
         ),
     ]
 }
 
+fn replacement(base: &str) -> Routes {
+    routes_of(base, &published(&only_leaf("1.1.0")))
+}
+
 fn assert_runs_match_npm(case: &str, listed: &Value, shipped: &Value, runs: &[(Run, &str)]) {
     let published = published(shipped);
-    let registry = start_registry(&published);
+    let registry = LocalTarballRegistry::start_with(|base| {
+        let mut routes = routes_of(base, &published);
+        routes.insert(REPLACEMENT.to_owned(), replacement(base)[TARBALL].clone());
+        routes
+    });
     let routes = routes_of(&registry.url(""), &published);
     let entry = |name: &str, listed: &Value| {
         let packument = serde_json::from_slice(&routes[&format!("/{name}")]).unwrap();
@@ -128,6 +153,38 @@ fn assert_runs_match_npm(case: &str, listed: &Value, shipped: &Value, runs: &[(R
         if matches!(run, Run::Reinstall) {
             for project in [&vanilla, &hooked] {
                 npm_reflink_testing::remove_tree(&project.join("node_modules")).unwrap();
+            }
+        }
+        if matches!(run, Run::InstallReplacement | Run::InstallWithoutBin) {
+            for project in [&vanilla, &hooked] {
+                fs::remove_file(project.join(SHRUNK).join("node_modules/.bin/leaf")).unwrap();
+            }
+        }
+        if matches!(run, Run::InstallReplacement) {
+            let replaced = &replacement(&registry.url(""))["/shrunk"];
+            let replaced: Value = serde_json::from_slice(replaced).unwrap();
+            let dist = &replaced["versions"]["1.0.0"]["dist"];
+            lockfile["packages"][SHRUNK]["resolved"] = json!(registry.url(REPLACEMENT));
+            lockfile["packages"][SHRUNK]["integrity"] = dist["integrity"].clone();
+            save("package-lock.json", &lockfile);
+        }
+        if matches!(run, Run::InstallWithoutBin) {
+            let location = "node_modules/leaf";
+            let leaf = entry("leaf", &json!({ "version": "1.1.0" }));
+            lockfile["packages"][format!("{SHRUNK}/{location}")] = leaf.clone();
+            save("package-lock.json", &lockfile);
+            for project in [&vanilla, &hooked] {
+                fs::remove_file(project.join("node_modules/.bin/shrunk")).unwrap();
+                let folder = project.join(SHRUNK);
+                let changed_at = fs::metadata(&folder).unwrap().modified().unwrap();
+                let installed = folder.join(SHRINKWRAP);
+                let mut edited: Value =
+                    serde_json::from_slice(&fs::read(&installed).unwrap()).unwrap();
+                edited["packages"][location] = leaf.clone();
+                fs::remove_file(&installed).unwrap();
+                fs::write(&installed, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+                let folder = fs::File::open(&folder).unwrap();
+                folder.set_modified(changed_at).unwrap();
             }
         }
         if let Run::InstallWithLeaf(version) = run {
@@ -242,4 +299,32 @@ fn packages_whose_shrinkwrap_differs_are_left_to_npm() {
         &contents("1.1.0", &fits),
         &[(Run::Ci(&[]), expected), (Run::Ci(&[]), expected)],
     );
+}
+
+fn assert_replacement_matches_npm(case: &str, replaces: Run) {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let listed = only_leaf("1.0.0");
+    let replaced = if npm_is_before([12, 0, 0]) {
+        "fallback"
+    } else {
+        "done"
+    };
+    assert_runs_match_npm(
+        case,
+        &listed,
+        &listed,
+        &[(Run::Install, "done"), (replaces, replaced)],
+    );
+}
+
+#[test]
+fn a_new_tarball_of_the_same_version_is_read_for_its_shrinkwrap() {
+    assert_replacement_matches_npm("the integrity changed", Run::InstallReplacement);
+}
+
+#[test]
+fn a_package_replaced_for_a_missing_bin_is_read_from_its_tarball() {
+    assert_replacement_matches_npm("a missing bin", Run::InstallWithoutBin);
 }
