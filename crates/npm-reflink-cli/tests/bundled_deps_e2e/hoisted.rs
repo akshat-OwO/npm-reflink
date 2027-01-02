@@ -482,3 +482,281 @@ fn lockfile_omitting_bundled_packages_matches_vanilla_npm() {
         }
     }
 }
+
+#[test]
+fn non_ascii_workspace_keys_and_bundled_entries_follow_en_collation() {
+    if !assert_npm_available() {
+        return;
+    }
+    let registry = start_registry(&[
+        Published {
+            name: "inner",
+            version: "1.0.0",
+            fields: json!({}),
+            bundled: &[],
+        },
+        Published {
+            name: "host",
+            version: "1.0.0",
+            fields: json!({
+                "dependencies": { "inner": "1.0.0" },
+                "bundleDependencies": ["inner"],
+            }),
+            bundled: &[("inner", "1.0.0")],
+        },
+        Published {
+            name: "host",
+            version: "2.0.0",
+            fields: json!({}),
+            bundled: &[],
+        },
+    ]);
+    let work = TempDir::new().unwrap();
+    let scratch = work.path().join("scratch");
+    let home = work.path().join("home");
+    let store = work.path().join("store");
+    let vanilla_cache = work.path().join("vanilla-cache");
+    let hooked_cache = work.path().join("hooked-cache");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let hook = write_isolated_hook(&home);
+
+    let root_pkg = json!({
+        "name": "non-ascii-keys",
+        "version": "1.0.0",
+        "workspaces": ["packages/*"],
+        "dependencies": { "host": "2.0.0" },
+    });
+    let ws_e_path = "packages/\u{e9}";
+    let ws_z_path = "packages/z";
+    let setup_workspaces = |dir: &Path| {
+        for (rel, manifest) in [
+            (
+                ws_e_path,
+                json!({
+                    "name": "ws-e",
+                    "version": "1.0.0",
+                    "dependencies": { "host": "1.0.0" },
+                }),
+            ),
+            (
+                ws_z_path,
+                json!({
+                    "name": "ws-z",
+                    "version": "1.0.0",
+                }),
+            ),
+        ] {
+            let folder = dir.join(rel);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("package.json"),
+                format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()),
+            )
+            .unwrap();
+        }
+    };
+
+    let seed = make_project(&work.path().join("seed"), &registry, &root_pkg);
+    setup_workspaces(&seed);
+    let seed_out = isolated_npm_cmd(&seed, &scratch, &vanilla_cache)
+        .args(["install", "--ignore-scripts"])
+        .output()
+        .unwrap();
+    assert_ok(&seed_out, "seed non-ascii workspaces");
+    let by_npm = fs::read_to_string(seed.join("package-lock.json")).unwrap();
+    let nested_inner = format!("{ws_e_path}/node_modules/host/node_modules/inner");
+    assert!(
+        by_npm.contains(&format!("\"{nested_inner}\"")),
+        "expected bundled child under {ws_e_path}:\n{by_npm}"
+    );
+    assert!(
+        by_npm.find(&format!("\"{ws_e_path}\": {{")).unwrap()
+            < by_npm.find(&format!("\"{ws_z_path}\": {{")).unwrap(),
+        "expected npm to place {ws_e_path} before {ws_z_path}:\n{by_npm}"
+    );
+
+    let codepoint_sorted = {
+        let parsed: Value = serde_json::from_str(&by_npm).unwrap();
+        format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap())
+    };
+    assert!(
+        codepoint_sorted
+            .find(&format!("\"{ws_z_path}\": {{"))
+            .unwrap()
+            < codepoint_sorted
+                .find(&format!("\"{ws_e_path}\": {{"))
+                .unwrap(),
+        "expected codepoint sort to place {ws_z_path} before {ws_e_path}"
+    );
+
+    let moved_only_non_ascii = move_json_member_after(&by_npm, ws_e_path, ws_z_path);
+    assert!(
+        moved_only_non_ascii
+            .find(&format!("\"{ws_z_path}\": {{"))
+            .unwrap()
+            < moved_only_non_ascii
+                .find(&format!("\"{ws_e_path}\": {{"))
+                .unwrap(),
+        "expected moved lockfile to place {ws_z_path} before {ws_e_path}"
+    );
+
+    let without_bundled_inner = remove_json_member(&by_npm, &nested_inner);
+    assert!(
+        !without_bundled_inner.contains(&format!("\"{nested_inner}\"")),
+        "expected bundled child removed"
+    );
+
+    let vanilla = make_project(&work.path().join("vanilla"), &registry, &root_pkg);
+    let hooked = make_project(&work.path().join("hooked"), &registry, &root_pkg);
+    setup_workspaces(&vanilla);
+    setup_workspaces(&hooked);
+
+    let run_case = |label: &str,
+                    lockfile: Option<&str>,
+                    clear_nm: bool,
+                    args: &[&str],
+                    expected_status: &str| {
+        for dir in [&vanilla, &hooked] {
+            if let Some(text) = lockfile {
+                fs::write(dir.join("package-lock.json"), text).unwrap();
+            }
+            if clear_nm {
+                for nm in [
+                    dir.join("node_modules"),
+                    dir.join(ws_e_path).join("node_modules"),
+                    dir.join(ws_z_path).join("node_modules"),
+                ] {
+                    let _ = fs::remove_dir_all(nm);
+                }
+            }
+        }
+        let v_out = isolated_npm_cmd(&vanilla, &scratch, &vanilla_cache)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&v_out, &format!("vanilla {label}"));
+        let h_out = hooked_npm_cmd(&hooked, &scratch, &hooked_cache, &store, &hook, true)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&h_out, &format!("hooked {label}"));
+        let h_err = stderr_str(&h_out);
+        assert!(
+            h_err.contains(&format!("fast-path status={expected_status}")),
+            "{label}: expected fast-path status={expected_status}:\n{h_err}"
+        );
+        assert_eq!(npm_summary(&h_out), npm_summary(&v_out), "{label}");
+        assert_project_matches(&vanilla, &hooked);
+    };
+
+    run_case(
+        "codepoint-sorted ci",
+        Some(&codepoint_sorted),
+        true,
+        &["ci", "--ignore-scripts"],
+        "done",
+    );
+    run_case(
+        "codepoint-sorted no-save",
+        Some(&codepoint_sorted),
+        true,
+        &["install", "--no-save", "--ignore-scripts"],
+        "done",
+    );
+    run_case(
+        "moved-only ci",
+        Some(&moved_only_non_ascii),
+        true,
+        &["ci", "--ignore-scripts"],
+        "done",
+    );
+    run_case(
+        "moved-only no-save",
+        Some(&moved_only_non_ascii),
+        true,
+        &["install", "--no-save", "--ignore-scripts"],
+        "done",
+    );
+    run_case(
+        "moved-only install cold",
+        Some(&moved_only_non_ascii),
+        true,
+        &["install", "--ignore-scripts"],
+        "done",
+    );
+    run_case(
+        "moved-only install noop",
+        Some(&moved_only_non_ascii),
+        false,
+        &["install", "--ignore-scripts"],
+        "noop",
+    );
+    run_case(
+        "missing bundled child under non-ascii workspace",
+        Some(&without_bundled_inner),
+        true,
+        &["ci", "--ignore-scripts"],
+        "done",
+    );
+}
+
+fn find_member_span(text: &str, key: &str) -> (usize, usize) {
+    let needle = format!("\n    \"{key}\": {{");
+    let start = text.find(&needle).unwrap() + 1;
+    let body_start = start + needle.len() - 2;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in text[body_start..].bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (start, body_start + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed member {key}");
+}
+
+fn move_json_member_after(text: &str, key: &str, anchor: &str) -> String {
+    let (start, end) = find_member_span(text, key);
+    let block = text[start..end].to_owned();
+    let without = if text[end..].starts_with(",\n") {
+        format!("{}{}", &text[..start], &text[end + 2..])
+    } else {
+        panic!("expected comma after {key}");
+    };
+    let (_, anchor_end) = find_member_span(&without, anchor);
+    format!(
+        "{},\n{block}{}",
+        &without[..anchor_end],
+        &without[anchor_end..]
+    )
+}
+
+fn remove_json_member(text: &str, key: &str) -> String {
+    let (start, end) = find_member_span(text, key);
+    if text[end..].starts_with(",\n") {
+        format!("{}{}", &text[..start], &text[end + 2..])
+    } else if text[..start].ends_with(",\n") {
+        format!("{}{}", &text[..start - 2], &text[end..])
+    } else {
+        panic!("unexpected separators around {key}");
+    }
+}

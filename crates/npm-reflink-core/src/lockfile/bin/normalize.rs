@@ -81,7 +81,7 @@ pub fn classify_bin_field(bin: Option<&BinField<'_>>, pkg_name: Option<&str>) ->
                     break;
                 }
                 if let Some(prev) = prev_key
-                    && crate::hidden_lockfile::sw_key_cmp(prev, raw_key) != Ordering::Less
+                    && !is_listed_after(prev, raw_key)
                 {
                     all_already_normalized = false;
                     break;
@@ -110,7 +110,7 @@ pub fn classify_bin_field(bin: Option<&BinField<'_>>, pkg_name: Option<&str>) ->
                     };
                 };
                 if let Some(prev) = prev_raw
-                    && crate::hidden_lockfile::sw_key_cmp(prev, raw_key) != Ordering::Less
+                    && !is_listed_after(prev, raw_key)
                 {
                     raw_sorted = false;
                 }
@@ -302,4 +302,12 @@ fn posix_join_root(rel: &str) -> String {
         }
     }
     stack.join("/")
+}
+
+fn is_listed_after(prev: &str, key: &str) -> bool {
+    match crate::hidden_lockfile::sw_key_cmp(prev, key) {
+        Ordering::Less => true,
+        Ordering::Equal => prev != key,
+        Ordering::Greater => false,
+    }
 }

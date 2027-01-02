@@ -309,11 +309,18 @@ fn a_saved_version_leaves_folder_names_where_npm_sorts_them() {
     assert!(at("    \"packages/z\"") < at("    \"packages/\u{e9}\""));
     fs::write(&lockfile, &sorted_by_another_tool).unwrap();
     for npm in [NPM_10, "11.21.3", NPM_12] {
-        assert!(matches!(
-            eval_with_npm(project.dir.path(), npm, &["install"]),
-            Eligibility::Ineligible(IneligibleReason::LockfileFormatMismatch { .. })
-        ));
-        assert!(project.plan(npm, &["ci"]).lockfile_save.is_none());
+        let plan = project.plan(npm, &["install"]);
+        for save in [&plan.lockfile_save, &plan.noop_lockfile_save] {
+            assert_eq!(save.as_ref().unwrap().contents, by_npm, "{npm}");
+        }
+        let plan = project.plan(npm, &["ci"]);
+        assert!(plan.lockfile_save.is_none());
+        let hidden = format_hidden_lockfile(&sorted_by_another_tool, &plan, &manifests).unwrap();
+        let at = |folder: &str| hidden.find(&format!("\"packages/{folder}\": {{"));
+        assert!(
+            at("\u{e9}").is_some() && at("\u{e9}") < at("z"),
+            "{npm}: {hidden}"
+        );
     }
 }
 

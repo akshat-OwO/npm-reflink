@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     hidden_lockfile::{SW_KEY_ORDER, stringify_nice},
-    json_format::{JsonFormat, TextMismatch},
+    json_format::JsonFormat,
     lockfile::{Lockfile, Manifest},
 };
 
@@ -240,7 +240,7 @@ fn prune(raw: &str, locs: &[&str]) -> Result<String, String> {
         &BTreeMap::new(),
         lock.packages.as_ref().unwrap(),
         &format,
-        format.mismatch(raw).map(|_| V3),
+        (!format.matches_text(raw)).then_some(V3),
     )
 }
 
@@ -360,7 +360,7 @@ fn edit_lockfile_normalizes_reorders_deletes_and_combines_with_pruning() {
         &BTreeMap::new(),
         lock.packages.as_ref().unwrap(),
         &sp2,
-        sp2.mismatch(raw).map(|_| V3),
+        (!sp2.matches_text(raw)).then_some(V3),
     )
     .unwrap();
     let expected = "{\n  \"name\": \"app\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"app\"\n    },\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\",\n      \"bin\": {\n        \"a\": \"cli.mjs\"\n      }\n    },\n    \"node_modules/b\": {\n      \"version\": \"1.0.0\",\n      \"license\": \"MIT\",\n      \"dependencies\": {\n        \"a\": \"1.0.0\"\n      },\n      \"bin\": {\n        \"b\": \"run.js\"\n      },\n      \"engines\": {\n        \"node\": \">=18\"\n      }\n    },\n    \"node_modules/c\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
@@ -386,7 +386,7 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
         },
     });
     let plain = stringify_nice(&lock, SW_KEY_ORDER, &JsonFormat::default()).unwrap();
-    let is_as_by_npm = |text: &str| JsonFormat::detect(text).mismatch(text).is_none();
+    let is_as_by_npm = |text: &str| JsonFormat::detect(text).matches_text(text);
     assert!(is_as_by_npm(&plain), "{plain}");
     assert!(is_as_by_npm(&plain.replace('\n', "\r\n")));
 
@@ -470,16 +470,16 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
         )
     };
     for (first, second, expected) in [
-        ("b", "B", None),
-        ("B", "b", Some(TextMismatch::Rewritable)),
-        ("b-c", "b.c", None),
-        ("b.c", "b-c", Some(TextMismatch::Rewritable)),
-        ("zed", "\u{e9}", None),
-        ("\u{e9}", "zed", None),
+        ("b", "B", true),
+        ("B", "b", false),
+        ("b-c", "b.c", true),
+        ("b.c", "b-c", false),
+        ("zed", "\u{e9}", false),
+        ("\u{e9}", "zed", true),
     ] {
         let text = named(first, second);
         assert_eq!(
-            JsonFormat::default().mismatch(&text),
+            JsonFormat::default().matches_text(&text),
             expected,
             "{first} {second}"
         );
@@ -487,16 +487,11 @@ fn only_a_lockfile_with_the_lines_npm_writes_needs_no_rewrite() {
     let in_another_object =
         named("b", "\u{e9}").replace("\"b.js\"", "\"b.js\",\n        \"a\": \"a.js\"");
     let in_the_same_object = named("zed", "\u{e9}\": \"1\",\n        \"b");
-    let with_other_indent = named("zed", "\u{e9}").replace("  ", "    ");
-    for (text, expected) in [
-        (with_other_indent, TextMismatch::Rewritable),
-        (in_another_object, TextMismatch::OrderAmongUnusualKeys),
-        (in_the_same_object, TextMismatch::OrderAmongUnusualKeys),
-    ] {
+    let with_other_indent = named("\u{e9}", "zed").replace("  ", "    ");
+    for text in [with_other_indent, in_another_object, in_the_same_object] {
         let one_line = text.replace('\n', "");
         for text in [text, one_line] {
-            let mismatch = JsonFormat::default().mismatch(&text);
-            assert_eq!(mismatch, Some(expected), "{text}");
+            assert!(!JsonFormat::default().matches_text(&text), "{text}");
         }
     }
 }

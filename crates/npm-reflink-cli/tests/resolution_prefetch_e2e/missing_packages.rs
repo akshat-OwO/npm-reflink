@@ -481,7 +481,7 @@ fn a_recorded_preparation_is_not_repeated_when_the_worker_dies_during_another() 
         lines
     };
     assert_eq!(warnings(&out), warnings(&npm), "{err}");
-    if npm_major_version().unwrap_or(0) >= 11 {
+    if active_npm_warns_gitignore_fallback() {
         assert!(!warnings(&npm).is_empty());
     }
     assert_eq!(npm_summary(&out), npm_summary(&npm), "{err}");

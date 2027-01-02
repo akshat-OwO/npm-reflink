@@ -93,7 +93,8 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
         _ => false,
     };
 
-    let forwards_overrides = manifests.root.overrides.is_some() && !workspace_paths.is_empty();
+    let forwards_overrides = manifests.root.overrides.is_some()
+        && (!workspace_paths.is_empty() || packages.values().any(|entry| entry.link));
     let verified = crate::overrides::verify_root_overrides(
         packages,
         &lockfile.package_order,

@@ -7,7 +7,7 @@ use crate::{
     eligibility::{Plan, PlannedNodeKind, is_project_root, marks_changed_by_left_out},
     hidden_lockfile::{
         HIDDEN_LOCKFILE_REL, HiddenBinMode, HiddenLockfileError, RootHeader, SW_KEY_ORDER,
-        stringify_nice_like,
+        SourceOrder, stringify_nice_like,
     },
     json_format::JsonFormat,
     lockfile::ProjectManifests,
@@ -228,7 +228,7 @@ pub(crate) fn format_hidden_lockfile_with_mode(
     root.insert("packages".to_owned(), Value::Object(packages));
 
     stringify_nice_like(
-        lockfile_raw,
+        SourceOrder::of(lockfile_raw),
         &Value::Object(root),
         SW_KEY_ORDER,
         &manifests.root_format,
@@ -386,8 +386,9 @@ fn format_linked_hidden_lockfile(
     root.insert("requires".to_owned(), Value::Bool(true));
     root.insert("packages".to_owned(), Value::Object(packages));
 
+    let source_location = |loc: &str| plan.source_lockfile_path(loc).to_owned();
     stringify_nice_like(
-        lockfile_raw,
+        SourceOrder::of(lockfile_raw).with_locations(&source_location),
         &Value::Object(root),
         SW_KEY_ORDER,
         &JsonFormat::default(),

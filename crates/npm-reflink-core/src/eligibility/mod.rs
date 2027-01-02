@@ -53,7 +53,7 @@ use followed_manifests::*;
 pub use funding::FundingCount;
 use funding::*;
 use git::*;
-pub(crate) use git::{git_entry_matches, github_repository, names_git_repository};
+pub(crate) use git::{git_entry_matches, git_spec_range, github_repository, names_git_repository};
 pub(crate) use install_options::should_omit;
 use install_options::*;
 pub use install_options::{Colors, IncludeType, InstallCommand, InstallStrategy, OmitType};
@@ -62,7 +62,8 @@ pub(crate) use links::{linked_folder_name, resolve_relpath_from};
 use lockfile_graph::*;
 pub(crate) use lockfile_graph::{
     LockfileGraph, MissingDependency, RawEdge, build_lockfile_graph, edge_specs, is_top_node,
-    parent_resolve_dir, resolve_dep_location, resolve_link_target, resolve_raw_dep_location,
+    parent_resolve_dir, resolve_dep_location, resolve_link_target, resolve_link_target_index,
+    resolve_raw_dep_location,
 };
 use lockfile_paths::*;
 pub(crate) use lockfile_paths::{

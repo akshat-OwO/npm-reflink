@@ -43,6 +43,9 @@ pub(super) fn locked(h: &Harness, name: &str, files: Files) -> Files {
     let dir = h.dir(name);
     write_project(&dir, &files);
     h.npm(&dir, false, &["install", "--package-lock-only"]);
+    if !active_npm_saves_link_target_name() {
+        h.npm(&dir, false, &["install", "--package-lock-only"]);
+    }
     let lockfile = fs::read_to_string(dir.join("package-lock.json")).unwrap();
     let locked = ("package-lock.json".to_owned(), lockfile);
     files.into_iter().chain([locked]).collect()
@@ -426,7 +429,11 @@ fn a_folder_outside_the_project_stays_as_with_npm() {
     };
     let locked = lay_out("locked");
     let app = locked.join("app");
+    let saves_target_name = active_npm_saves_link_target_name();
     h.npm(&app, false, &["install", "--package-lock-only"]);
+    if !saves_target_name {
+        h.npm(&app, false, &["install", "--package-lock-only"]);
+    }
     let lockfile = fs::read_to_string(app.join("package-lock.json")).unwrap();
     assert!(lockfile.contains("\"..\": {"), "{lockfile}");
     let [vanilla, hooked] = ["vanilla", "hooked"].map(|side| {
@@ -438,6 +445,11 @@ fn a_folder_outside_the_project_stays_as_with_npm() {
         let file = dir.join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "{}").unwrap();
+    };
+    let after_fresh_resolve = if saves_target_name {
+        "done"
+    } else {
+        "fallback"
     };
     let steps: [LabeledStep; 5] = [
         ("fresh", |_| {}, "ci", "done"),
@@ -455,9 +467,9 @@ fn a_folder_outside_the_project_stays_as_with_npm() {
                 fs::remove_file(dir.join("app/package-lock.json")).unwrap();
             },
             "install",
-            "done",
+            after_fresh_resolve,
         ),
-        ("again", |_| {}, "ci", "done"),
+        ("again", |_| {}, "ci", after_fresh_resolve),
     ];
     for with_packages in [false, true] {
         for (label, before, command, path) in &steps {

@@ -2,8 +2,6 @@ mod npm_lines;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::npm_lines::TextMismatch;
-
 const MAX_INDENT_CHARS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

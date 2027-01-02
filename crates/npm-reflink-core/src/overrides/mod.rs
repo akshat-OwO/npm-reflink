@@ -6,28 +6,32 @@ use std::{
 use crate::{
     eligibility::{
         IneligibleReason, UNSURE_ALIAS, alias_target, edge_specs, folder_spec_path,
-        git_entry_matches, is_inside_node_modules, names_git_repository, resolve_dep_location,
-        resolve_link_target, resolve_relpath_from,
+        git_entry_matches, git_spec_range, is_inside_node_modules, names_git_repository,
+        resolve_dep_location, resolve_link_target, resolve_relpath_from,
     },
     lockfile::{LockfilePackage, Manifest, OrderedJson, name_from_folder},
     npm_semver::{MAX_LENGTH, Range, Version, is_js_whitespace},
 };
 
 mod contexts;
+mod dependencies;
 mod edges;
 mod folders;
 mod npm10;
+mod npm11;
 mod override_tree;
 mod rematch;
 mod spec;
 
-use contexts::{EdgeContexts, MultiMemberGroups, has_deps, propagate_contexts};
+use contexts::{EdgeContexts, MultiMemberGroups, PropagatedContexts, propagate_contexts};
+use dependencies::{Dependency, DependencyIndex, has_deps};
 use edges::{check_context_chains, check_overridden_edges};
 use folders::{folders_npm_loads, is_in_folder, is_outside_the_project};
 use npm10::{
     is_idempotent_under_npm10, npm10_context_is_certain, npm10_load_contexts,
     npm10_toggle_ends_applied,
 };
+use npm11::{loading_adds_no_contexts, npm11_load_contexts};
 use override_tree::{Context, OverrideTree, ROOT, SetId};
 use rematch::{add_contexts_matched_by_other_values, rule_of_new_edge, rule_of_reloaded_edge};
 use spec::{DepSpec, dep_valid, parse_dep_spec, parse_key, parse_source_value, resolve_reference};
@@ -37,13 +41,21 @@ pub(crate) use spec::{parse_loose_range, registry_spec_valid};
 pub(crate) enum OverrideConflictMode {
     Unchecked,
     Semantic,
+    SemanticWithoutMerge,
     Structural,
     UnsupportedRuntime,
+}
+
+impl OverrideConflictMode {
+    fn compares_rules(self) -> bool {
+        matches!(self, Self::Semantic | Self::SemanticWithoutMerge)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceOverrideMode {
     Forwarded,
+    NotForwarded,
     Conservative,
     UnsupportedRuntime,
 }
@@ -125,9 +137,11 @@ pub(crate) fn verify_root_overrides<'a>(
                 .to_owned(),
         ));
     }
-    let semantic_conflicts = runtime.conflict_mode == OverrideConflictMode::Semantic;
-    let inject_empty_workspace_context =
-        runtime.workspace_mode == WorkspaceOverrideMode::Conservative;
+    let semantic_conflicts = runtime.conflict_mode.compares_rules();
+    let inject_empty_workspace_context = matches!(
+        runtime.workspace_mode,
+        WorkspaceOverrideMode::NotForwarded | WorkspaceOverrideMode::Conservative
+    );
 
     for path in workspace_paths {
         let name = packages
@@ -147,17 +161,42 @@ pub(crate) fn verify_root_overrides<'a>(
 
     let root_lock = packages.get("").ok_or(IneligibleReason::MissingRootEntry)?;
     check_root_edges(&tree, root_lock, legacy_peer_deps)?;
-    let (contexts, mut edges, multi_member_groups) = propagate_contexts(
+    let index = DependencyIndex::new(&tree, packages, workspace_paths, legacy_peer_deps);
+    let PropagatedContexts {
+        mut contexts,
+        edges_with_rules: mut edges,
+        multi_member_groups,
+    } = propagate_contexts(
         &tree,
-        packages,
+        &index,
         workspace_paths,
-        legacy_peer_deps,
         semantic_conflicts,
         runtime.matches_raw_spec,
         inject_empty_workspace_context,
     )?;
     let mut unverified = BTreeSet::new();
-    if !runtime.matches_raw_spec {
+    if runtime.matches_raw_spec {
+        if !loading_adds_no_contexts(&tree, &edges, runtime) {
+            let loaded = npm11_load_contexts(
+                &tree,
+                packages,
+                package_order,
+                workspace_paths,
+                legacy_peer_deps,
+                runtime,
+            )?;
+            for (loc, ctx) in loaded.contexts {
+                if let Some(known) = contexts.get_mut(loc) {
+                    known.insert(Some(ctx));
+                }
+            }
+            for (edge, ctx) in loaded.edges_with_rules {
+                if let Some((_, known)) = edges.get_mut(&edge) {
+                    known.insert(Some(ctx));
+                }
+            }
+        }
+    } else {
         match npm10_load_contexts(
             &tree,
             packages,

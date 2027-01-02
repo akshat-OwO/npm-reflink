@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::{
     eligibility::Plan,
     hidden_lockfile::{
-        HIDDEN_LOCKFILE_REL, HiddenLockfileError, SW_KEY_ORDER, SkipEntries,
+        HIDDEN_LOCKFILE_REL, HiddenLockfileError, SW_KEY_ORDER, SkipEntries, SourceOrder,
         hidden_lockfile_format, hidden_lockfile_needs_format, is_tree_up_to_date,
         stringify_nice_like,
     },
@@ -44,7 +44,7 @@ pub fn rewrite_hidden_lockfile_format(
             source,
         })?;
     let rendered = stringify_nice_like(
-        &text,
+        SourceOrder::of(&text),
         &value,
         SW_KEY_ORDER,
         &hidden_lockfile_format(plan, manifests),
@@ -90,7 +90,7 @@ pub(crate) fn keep_listed_skips(
         }
     }
     stringify_nice_like(
-        &formatted,
+        SourceOrder::of(&formatted),
         &kept,
         SW_KEY_ORDER,
         &hidden_lockfile_format(plan, manifests),

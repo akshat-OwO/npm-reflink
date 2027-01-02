@@ -1,5 +1,5 @@
 use super::*;
-use crate::{fast_path::Deprecation, hidden_lockfile::RootHeader, json_format::TextMismatch};
+use crate::{fast_path::Deprecation, hidden_lockfile::RootHeader};
 
 pub(super) struct Assembly<'a> {
     pub(super) cmd: InstallCommand,
@@ -129,10 +129,9 @@ pub(super) fn assemble(
     let has_extraneous_prune = !pruned_set.is_empty();
     let saves_lockfile = cmd == InstallCommand::Install && effective.save != Some(false);
     let lockfile_format = effective.lockfile_format(&manifests.root_format);
-    let mismatch = lockfile_raw
+    let needs_format = lockfile_raw
         .filter(|_| saves_lockfile)
-        .and_then(|raw| lockfile_format.mismatch(raw));
-    let needs_format = mismatch.is_some();
+        .is_some_and(|raw| !lockfile_format.matches_text(raw));
     let bin_dir_step = || *bin_dir_step.get_or_init(|| config.top_bin_dir_step());
     let mut top_folders = cwd.map(|cwd| TopFolders {
         cwd,
@@ -183,11 +182,7 @@ pub(super) fn assemble(
             detail: format!("npm doesn't accept `lockfile-version={version}`"),
         })?;
     }
-    let outdated_format = if mismatch == Some(TextMismatch::OrderAmongUnusualKeys) {
-        Some(OutdatedFormat::LeftToNpm(
-            "sorts keys that aren't plain ASCII".to_owned(),
-        ))
-    } else if saves_lockfile && !resolved_by_npm {
+    let outdated_format = if saves_lockfile && !resolved_by_npm {
         outdated_format(
             lockfile,
             lockfile_version,

@@ -86,7 +86,7 @@ fn a_package_nothing_needs_that_npm_reads_differently_is_saved_as_npm_does() {
             }),
         )
     };
-    let keeps_extraneous = npm_major_version() == Some(10);
+    let keeps_extraneous = !active_npm_ci_prunes_extraneous();
     let unshipped = outer(&[("inner", "1.0.0")]);
     let shipped = outer(&[("inner", "1.0.0"), ("unneeded", "1.0.0")]);
     let after_unshipped = if keeps_extraneous {
