@@ -66,6 +66,7 @@ function attachPrefetchFastPath(h) {
         expectPackuments(ctx, worker, requests);
         const progress = prefetchProgress(requests.length);
         const stopListening = listenForInterrupt(answer);
+        let waiting = true;
         const outcomes = await settleBounded(
           requests,
           prefetchLimit(ctx.opts),
@@ -76,9 +77,13 @@ function attachPrefetchFastPath(h) {
             if (following && !req.cacheOnly) {
               session.send({ stored: req.integrity });
             }
-            progress.tick(req.name);
+            if (waiting) {
+              progress.tick(req.name);
+            }
           },
+          { stopOnFailure: true },
         );
+        waiting = false;
         stopListening();
         progress.done();
         debugLog(
@@ -86,7 +91,7 @@ function attachPrefetchFastPath(h) {
             `ms (${streamed} streamed)`,
         );
         logPrefetchTimeline(roundStart, requests.length);
-        const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+        const failed = outcomes.find((outcome) => outcome && outcome.status === 'rejected');
         if (failed) {
           const err = failed.reason;
           return { fallback: `prefetch failed (${err && (err.code || err.message)})` };

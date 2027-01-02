@@ -234,6 +234,7 @@ function attachPrefetchTarballs(p) {
     const task = (async () => {
       let worker;
       try {
+        await runningDownloads.get(job.resolved);
         worker = ctx.ensureClient(opts);
         const found = await worker.request({ op: 'ingest-cached', integrity: job.integrity });
         if (!found || !found.ok) {

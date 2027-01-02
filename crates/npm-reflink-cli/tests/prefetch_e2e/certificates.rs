@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead as _, BufReader},
+    io::BufReader,
     os::unix::fs::PermissionsExt as _,
     process::{Child, Stdio},
 };

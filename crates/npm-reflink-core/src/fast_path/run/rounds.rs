@@ -18,7 +18,10 @@ use crate::{
         native_fetch::{Downloads, NativeRun},
         noop::root_has_project_scripts,
         options::FastPathOptions,
-        prefetch::{PrefetchRequest, integrity_fetch_requests, prefetch_answer, prefetch_requests},
+        prefetch::{
+            PrefetchRequest, ask_first_for_what_may_be_rejected, integrity_fetch_requests,
+            prefetch_answer, prefetch_requests,
+        },
         prefetch_session::{self, EarlyStaging},
         result::{FastPathError, FastPathResult, FastPathStatus},
         scripts::{LifecycleEvent, edge_name, read_pkg_install_scripts, script_package_for_node},
@@ -232,6 +235,7 @@ pub(super) fn ensure_store_entries(
             }
         }
         requests.extend(integrity_fetch_requests(&ctx.plan));
+        ask_first_for_what_may_be_rejected(&mut requests);
         prepare.sort_unstable();
         prepare.dedup();
         if let Some(path) = prepare

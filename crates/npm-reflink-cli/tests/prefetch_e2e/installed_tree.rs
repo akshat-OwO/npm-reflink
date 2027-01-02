@@ -1,5 +1,6 @@
 use super::{
     certificates::npm_errors,
+    offered_fetch::runs_of_the_binary,
     without_sha512::{assert_same_install, sorted_requests},
     *,
 };
@@ -338,6 +339,130 @@ fn npm_installs_a_replaced_package_with_scripts_without_a_second_plan() {
             "{missing}: {log}"
         );
         assert_eq!(npm_summary(&fast), npm_summary(&plain), "{missing}");
+        assert_same_install(&vanilla, &hooked);
+    }
+}
+
+#[test]
+fn npm_install_repairs_a_tree_whose_hidden_lockfile_npm_ignores() {
+    type Prepare = fn(&Path);
+    const WITH_SCRIPTS: &[&str] = &["install", "--no-audit", "--no-fund"];
+    let remove = |project: &Path, name: &str| {
+        fs::remove_dir_all(project.join("node_modules").join(name)).unwrap();
+    };
+    let cases: [(&str, Option<&str>, Option<&str>, Prepare); 8] = [
+        ("missing", Some("sha1"), None, |project| {
+            fs::remove_file(hidden_lockfile(project)).unwrap();
+        }),
+        ("newer-folders", Some("beta-pkg"), None, make_folders_newer),
+        ("only-dependent", Some("alpha-pkg"), None, |project| {
+            fs::remove_file(hidden_lockfile(project)).unwrap();
+        }),
+        ("old", Some("@demo/tool"), None, save_old_hidden_lockfile),
+        ("replaced", None, None, |project| {
+            fs::remove_file(hidden_lockfile(project)).unwrap();
+            edit_json(
+                &project.join("node_modules/alpha-pkg/package.json"),
+                |manifest| manifest["version"] = "0.9.0".into(),
+            );
+        }),
+        (
+            "extraneous",
+            Some("beta-pkg"),
+            Some("npm updates the tree because of node_modules/extra"),
+            |project| {
+                fs::remove_file(hidden_lockfile(project)).unwrap();
+                let extra = project.join("node_modules/extra");
+                fs::create_dir(&extra).unwrap();
+                let manifest = r#"{"name":"extra","version":"1.0.0"}"#;
+                fs::write(extra.join("package.json"), manifest).unwrap();
+            },
+        ),
+        (
+            "kept-inside-replaced",
+            None,
+            Some("npm keeps node_modules/alpha-pkg/node_modules/beta-pkg inside"),
+            |project| {
+                fs::remove_file(hidden_lockfile(project)).unwrap();
+                let alpha = project.join("node_modules/alpha-pkg");
+                edit_json(&alpha.join("package.json"), |manifest| {
+                    manifest["version"] = "0.9.0".into();
+                });
+                fs::create_dir(alpha.join("node_modules")).unwrap();
+                fs::rename(
+                    project.join("node_modules/beta-pkg"),
+                    alpha.join("node_modules/beta-pkg"),
+                )
+                .unwrap();
+                edit_json(&project.join("package-lock.json"), |lock| {
+                    let packages = lock["packages"].as_object_mut().unwrap();
+                    let beta = packages.remove("node_modules/beta-pkg").unwrap();
+                    packages.insert("node_modules/alpha-pkg/node_modules/beta-pkg".into(), beta);
+                });
+            },
+        ),
+        (
+            "scripted",
+            Some("scripted"),
+            Some("existing-tree: "),
+            |project| fs::remove_file(hidden_lockfile(project)).unwrap(),
+        ),
+    ];
+    if !assert_npm_available() {
+        return;
+    }
+    let scripted = Pkg::new(
+        "scripted",
+        &[(
+            "package.json",
+            br#"{"name":"scripted","version":"1.0.0","scripts":{"postinstall":"node -v"}}"#,
+            0o644,
+        )],
+    );
+    let mut packages = basic_packages();
+    packages.extend([with_bin("sha1", LockIntegrity::Sha1), scripted]);
+    let f = Fixture::new(packages, &[]);
+    let base = f.project("base");
+    edit_json(&base.join("package-lock.json"), |lock| {
+        lock["packages"]["node_modules/scripted"]["hasInstallScript"] = true.into();
+    });
+    let out = f.npm(&base, &f.dir("base-cache"), CI).output().unwrap();
+    assert_ok(&out, "plain npm ci");
+    for (case, missing, left_to_npm, prepare) in cases {
+        let [vanilla, hooked] = ["vanilla", "hooked"].map(|kind| {
+            let project = f.scratch.path().join(format!("{case}-{kind}/app"));
+            copy_dir_recursive(&base, &project);
+            if let Some(name) = missing {
+                remove(&project, name);
+            }
+            prepare(&project);
+            project
+        });
+        sorted_requests(&f);
+        let plain = f
+            .npm(&vanilla, &f.dir(&format!("{case}-npm")), WITH_SCRIPTS)
+            .output()
+            .unwrap();
+        assert_ok(&plain, case);
+        let expected_requests = sorted_requests(&f);
+        let [cache, store] = ["cache", "store"].map(|kind| f.dir(&format!("{case}-{kind}")));
+        let counted = [("NPM_REFLINK_COUNTERS", "1")];
+        let fast = f
+            .hooked(&hooked, &cache, &store, WITH_SCRIPTS, &counted)
+            .output()
+            .unwrap();
+        assert_ok(&fast, case);
+        let log = stderr_str(&fast);
+        match left_to_npm {
+            None => assert!(log.contains("fast-path status=done"), "{case}: {log}"),
+            Some(why) => {
+                assert!(!log.contains("fast-path status=done"), "{case}: {log}");
+                assert!(log.contains(why), "{case}: {log}");
+                assert_eq!(runs_of_the_binary(&log), 1, "{case}: {log}");
+            }
+        }
+        assert_eq!(sorted_requests(&f), expected_requests, "{case}: {log}");
+        assert_eq!(npm_summary(&fast), npm_summary(&plain), "{case}");
         assert_same_install(&vanilla, &hooked);
     }
 }

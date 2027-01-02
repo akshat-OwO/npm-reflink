@@ -20,10 +20,10 @@ Adding or replacing a file in a workspace can make the directory newer than the 
 
 npm ignores a Hidden Lockfile that is missing, older than a package folder, or from before `lockfileVersion` 3, and reads the installed packages from disk instead. When a hoisted tree has one and npm has to resolve it, the hook loads the installed tree with npm's own `loadActual()` and the Fast-Path updates that. npm uses the same loaded tree if the Fast-Path declines. Before each plan, under the project lock, the Fast-Path compares the package folders with that tree. It notices a package that was added, removed or replaced after npm read the tree, and any other change that makes a package folder newer, and then npm does the update. Like the comparison with the Hidden Lockfile, it doesn't notice a file that was rewritten in place. npm also does the update, without a second plan, when:
 
-- the tree has links, workspaces, bundles, extraneous packages or packages with their own shrinkwrap;
+- the tree has links, workspaces, bundles, packages with their own shrinkwrap, or extraneous packages that the lockfile doesn't have in that folder;
 - an added or replaced package has install scripts and scripts are on.
 
-If `package-lock.json` is up to date, npm doesn't have to resolve, and an unusable Hidden Lockfile still sends the update to npm, unless the tree holds no package.
+If `package-lock.json` is up to date, npm reads the same tree from disk, and the Fast-Path updates it too. The first run of the binary leaves the install to npm when its plan already shows one of the cases above. Otherwise the hook starts `loadActual()` and the second run plans the update. When the loaded tree shows one of them, npm continues with that tree and there is no second run. npm also does the update if it keeps a package inside the folder of one it replaces.
 
 A `node_modules` without packages and without a Hidden Lockfile is what [a failed script](#scripts) leaves: links, `.bin` and files that scripts made. The Fast-Path builds a new tree beside it, as for an empty folder, and matches what npm does with the rest:
 
