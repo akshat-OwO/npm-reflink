@@ -87,7 +87,7 @@ pub(super) fn outdated_format(
 pub(super) struct SaveInputs<'s> {
     pub(super) raw: Option<&'s str>,
     pub(super) cwd: Option<&'s Path>,
-    pub(super) manifests: &'s ProjectManifests<'s>,
+    pub(super) lockfile_format: &'s crate::json_format::JsonFormat,
     pub(super) needs_format: bool,
     pub(super) recomputes: bool,
     pub(super) lockfile_version: u32,
@@ -241,7 +241,13 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
 
     let need_noop = has_pruned || !always_bin_edits.is_empty() || has_entry_edits || needs_format;
     let need_fresh = has_pruned || !fresh_bin_edits.is_empty() || has_entry_edits || needs_format;
-    let root_format = &inputs.manifests.root_format;
+    let lockfile_format = inputs.lockfile_format;
+    let edit_header = header.or_else(|| {
+        lockfile_format.is_compact().then_some(SavedHeader {
+            version: inputs.lockfile_version,
+            lists_legacy: inputs.lockfile_version < 3,
+        })
+    });
     let converted = inputs.converted();
 
     let noop = if need_noop {
@@ -251,8 +257,8 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             always_bin_edits,
             entry_edits,
             packages,
-            root_format,
-            header,
+            lockfile_format,
+            edit_header,
         ) {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
@@ -282,8 +288,8 @@ pub(super) fn saved_lockfile_pair<S: ReasonSink>(
             fresh_bin_edits,
             entry_edits,
             packages,
-            root_format,
-            header,
+            lockfile_format,
+            edit_header,
         ) {
             Ok(contents) => Some(Box::new(LockfileSave {
                 file: "package-lock.json".to_owned(),
@@ -317,7 +323,7 @@ pub(super) fn save_recomputed(
         saves.fresh.clone_from(&saves.noop);
         return;
     }
-    let format = &inputs.manifests.root_format;
+    let format = inputs.lockfile_format;
     let rewrite = |save: Option<&LockfileSave>| {
         let base = save.map_or(raw, |save| save.contents.as_str());
         let contents = recomputed.rewrite_lockfile(base, format).ok()?;
@@ -362,6 +368,7 @@ pub(super) fn without_entries<'a>(
             .cloned()
             .collect(),
         top_entry_text: lockfile.top_entry_text.clone(),
+        extra_root_fields: lockfile.extra_root_fields.clone(),
         format: lockfile.format,
     }
 }

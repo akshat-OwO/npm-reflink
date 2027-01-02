@@ -97,7 +97,7 @@ pub(crate) fn publish_in_place(
         match full.in_place_lockfile_save(
             lockfile_raw,
             &delta.materialized(),
-            &manifests.root_format,
+            &full.lockfile_format(manifests),
         ) {
             Ok(save) => save,
             Err(why) => {

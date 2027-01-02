@@ -316,7 +316,7 @@ pub(crate) fn publish_noop(
         let Ok(guard) = materializer.acquire_project_lock(&cwd.join("node_modules")) else {
             return Ok(false);
         };
-        if noop_tree_state(cwd, plan, manifests).is_none() {
+        if noop_tree_state(cwd, plan, manifests, Some(lockfile_raw)).is_none() {
             return Ok(false);
         }
         Some(guard)

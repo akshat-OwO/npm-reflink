@@ -39,7 +39,7 @@ pub use self::{
     ordered_json::OrderedJson,
 };
 pub(crate) use self::{
-    format::{LegacyDependencies, LockfileFormat, RootFlags},
+    format::{LegacyDependencies, LockfileFormat},
     manifest::location_folder_name,
     workspaces::{
         matches_workspace_patterns, parse_workspace_patterns, workspace_pattern_supported,
@@ -85,6 +85,9 @@ pub struct Lockfile<'a> {
     pub(crate) top_entry_text: BTreeMap<Cow<'a, str>, &'a str>,
 
     #[serde(skip)]
+    pub(crate) extra_root_fields: BTreeMap<Cow<'a, str>, &'a str>,
+
+    #[serde(skip)]
     pub(crate) format: LockfileFormat,
 }
 
@@ -105,41 +108,76 @@ type PackagesWire<'a> = (
     BTreeMap<Cow<'a, str>, &'a str>,
 );
 
+struct LockfileWire<'a> {
+    name: Option<Option<Cow<'a, str>>>,
+    version: Option<Option<Cow<'a, str>>>,
+    lockfile_version: Option<u32>,
+    packages: Option<PackagesWire<'a>>,
+    requires: bool,
+    dependencies: LegacyDependencies,
+    extra_root_fields: BTreeMap<Cow<'a, str>, &'a str>,
+}
+
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "'de: 'a"))]
-struct LockfileWire<'a> {
-    #[serde(default, deserialize_with = "borrowed::present_cow")]
-    name: Option<Option<Cow<'a, str>>>,
+struct OptCowWire<'a>(#[serde(deserialize_with = "borrowed::opt_cow")] Option<Cow<'a, str>>);
 
-    #[serde(default, deserialize_with = "borrowed::present_cow")]
-    version: Option<Option<Cow<'a, str>>>,
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "'de: 'a"))]
+struct OptPackagesWire<'a>(
+    #[serde(deserialize_with = "borrowed::opt_packages_map")] Option<PackagesWire<'a>>,
+);
 
-    #[serde(default, rename = "lockfileVersion")]
-    lockfile_version: Option<u32>,
+#[derive(Deserialize)]
+struct IsTrueWire(#[serde(deserialize_with = "format::is_true")] bool);
 
-    #[serde(default, deserialize_with = "borrowed::opt_packages_map")]
-    packages: Option<PackagesWire<'a>>,
+impl<'de: 'a, 'a> Deserialize<'de> for LockfileWire<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use std::fmt;
 
-    #[serde(default, deserialize_with = "format::is_true")]
-    requires: bool,
+        use serde::de::{MapAccess, Visitor};
 
-    #[serde(default)]
-    dependencies: LegacyDependencies,
+        struct LockfileVisitor<'a>(std::marker::PhantomData<&'a ()>);
 
-    #[serde(default, deserialize_with = "format::is_true")]
-    dev: bool,
+        impl<'de: 'a, 'a> Visitor<'de> for LockfileVisitor<'a> {
+            type Value = LockfileWire<'a>;
 
-    #[serde(default, deserialize_with = "format::is_true")]
-    optional: bool,
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a lockfile JSON object")
+            }
 
-    #[serde(default, rename = "devOptional", deserialize_with = "format::is_true")]
-    dev_optional: bool,
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut wire = LockfileWire {
+                    name: None,
+                    version: None,
+                    lockfile_version: None,
+                    packages: None,
+                    requires: false,
+                    dependencies: LegacyDependencies::Absent,
+                    extra_root_fields: BTreeMap::new(),
+                };
+                while let Some(borrowed::BorrowedCow(key)) = map.next_key()? {
+                    match key.as_ref() {
+                        "name" => wire.name = Some(map.next_value::<OptCowWire<'a>>()?.0),
+                        "version" => wire.version = Some(map.next_value::<OptCowWire<'a>>()?.0),
+                        "lockfileVersion" => wire.lockfile_version = map.next_value()?,
+                        "packages" => {
+                            wire.packages = map.next_value::<OptPackagesWire<'a>>()?.0;
+                        }
+                        "requires" => wire.requires = map.next_value::<IsTrueWire>()?.0,
+                        "dependencies" => wire.dependencies = map.next_value()?,
+                        _ => {
+                            let raw: &'de serde_json::value::RawValue = map.next_value()?;
+                            wire.extra_root_fields.insert(key, raw.get());
+                        }
+                    }
+                }
+                Ok(wire)
+            }
+        }
 
-    #[serde(default, deserialize_with = "format::is_true")]
-    peer: bool,
-
-    #[serde(default, deserialize_with = "format::is_true")]
-    extraneous: bool,
+        deserializer.deserialize_map(LockfileVisitor(std::marker::PhantomData))
+    }
 }
 
 impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
@@ -154,13 +192,6 @@ impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
                 has_null_name: wire.name == Some(None),
                 has_null_version: wire.version == Some(None),
                 legacy_dependencies: wire.dependencies,
-                root_flags: RootFlags {
-                    dev: wire.dev,
-                    optional: wire.optional,
-                    dev_optional: wire.dev_optional,
-                    peer: wire.peer,
-                    extraneous: wire.extraneous,
-                },
             },
             name: wire.name.flatten(),
             version: wire.version.flatten(),
@@ -168,6 +199,7 @@ impl<'a> From<LockfileWire<'a>> for Lockfile<'a> {
             packages,
             package_order,
             top_entry_text,
+            extra_root_fields: wire.extra_root_fields,
         }
     }
 }

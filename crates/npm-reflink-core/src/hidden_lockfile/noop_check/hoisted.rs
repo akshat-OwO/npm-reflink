@@ -1,9 +1,15 @@
-use std::{collections::BTreeMap, fs, io, path::Path, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use super::{
-    ExpectedEntry, HiddenEntries, NoopTree, has_any_non_dot_entry, integrity_matches,
-    is_empty_dir_in_place, is_empty_tree_up_to_date, listed_skips::ListedSkips, mtime_not_newer,
-    raw_bin_diff_paths_exist, unshipped::Unshipped, verify_nm_dir_entries,
+    ExpectedEntry, HiddenEntries, NoopTree, entry_match::hidden_entries_match_hoisted,
+    has_any_non_dot_entry, integrity_matches, is_empty_dir_in_place, is_empty_tree_up_to_date,
+    listed_skips::ListedSkips, mtime_not_newer, raw_bin_diff_paths_exist, unshipped::Unshipped,
+    verify_nm_dir_entries,
 };
 use crate::{
     bin_links::{plan_bin_links, relative_posix_path},
@@ -21,6 +27,7 @@ pub(super) fn is_hoisted_tree_up_to_date(
     cwd: &Path,
     plan: &Plan,
     manifests: &ProjectManifests<'_>,
+    lockfile_raw: Option<&str>,
     tree: &mut NoopTree,
 ) -> bool {
     if plan.nodes.is_empty() && plan.skipped_parent_dirs.is_empty() {
@@ -255,6 +262,8 @@ pub(super) fn is_hoisted_tree_up_to_date(
     }
     let unshipped = unshipped.unwrap_or_default();
 
+    let mut nested_nm_rel = String::new();
+    let mut nested_nm_abs = PathBuf::new();
     for node in &plan.nodes {
         if matches!(
             node.kind,
@@ -262,10 +271,11 @@ pub(super) fn is_hoisted_tree_up_to_date(
                 | PlannedNodeKind::Git { .. }
                 | PlannedNodeKind::Bundled { .. }
         ) {
-            let pkg_abs = cwd.join(&node.path);
-            let nested_nm_rel = format!("{}/node_modules", node.path);
+            nested_nm_rel.clear();
+            nested_nm_rel.extend([node.path.as_str(), "/node_modules"]);
             if !expected_by_nm_dir.contains_key(&nested_nm_rel) {
-                let nested_nm_abs = pkg_abs.join("node_modules");
+                nested_nm_abs.clear();
+                nested_nm_abs.extend([cwd, Path::new(&nested_nm_rel)]);
                 if fs::symlink_metadata(&nested_nm_abs).is_ok()
                     && has_any_non_dot_entry(&nested_nm_abs).unwrap_or(true)
                 {
@@ -348,12 +358,12 @@ pub(super) fn is_hoisted_tree_up_to_date(
     let counted_as_added = listed_skips.counted_as_added(plan, newer_workspace);
     let (counted_as_changed, bin_dirs) = listed_skips.changed(newer_workspace);
 
+    let entries_stale = stale_entries
+        || !names_the_saved_root(&hidden, &plan.recomputed)
+        || lockfile_raw
+            .is_some_and(|raw| !hidden_entries_match_hoisted(&raw_hidden, raw, plan, hidden_pkgs));
     *tree = NoopTree {
-        entries: HiddenEntries::new(
-            &hidden,
-            plan,
-            stale_entries || !names_the_saved_root(&hidden, &plan.recomputed),
-        ),
+        entries: HiddenEntries::new(&hidden, plan, entries_stale),
         installed_bundles_differ: !bundle_licenses.is_empty()
             || plan.installed_bundles_differ(hidden_pkgs),
         bundle_licenses,

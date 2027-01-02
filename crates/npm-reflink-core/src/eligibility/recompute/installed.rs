@@ -151,7 +151,7 @@ impl Plan {
             let base = save
                 .as_ref()
                 .map_or(lockfile_raw, |save| save.contents.as_str());
-            let contents = installed.rewrite_lockfile(base, &manifests.root_format)?;
+            let contents = installed.rewrite_lockfile(base, &self.lockfile_format(manifests))?;
             self.noop_lockfile_save = save
                 .map_or_else(LockfileSave::of_recomputed, |save| *save)
                 .saving(contents, lockfile_raw)
@@ -171,8 +171,9 @@ impl Plan {
             self.save_planned(lockfile_raw);
         }
         if let Some((removed, unmarked)) = edits {
-            self.write_lockfile_saves(lockfile_raw, &manifests.root_format);
-            self.save_kept_bundle_edits(lockfile_raw, &manifests.root_format, &removed, &unmarked)?;
+            let format = self.lockfile_format(manifests);
+            self.write_lockfile_saves(lockfile_raw, &format);
+            self.save_kept_bundle_edits(lockfile_raw, &format, &removed, &unmarked)?;
         }
         self.recomputed.is_in_hidden_lockfile = updated_in_place.is_none()
             && !self
