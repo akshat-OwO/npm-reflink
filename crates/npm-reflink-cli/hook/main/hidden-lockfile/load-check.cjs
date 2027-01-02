@@ -364,7 +364,10 @@ function readHiddenLockfile(fs, path, rootPath) {
     .catch((err) => (err && err.code === 'ENOENT' ? '' : null));
 }
 
-async function overrideErrorOfInstalledRoot(arb, context) {
+async function overrideErrorOfInstalledRoot(arb, resolveError, context) {
+  if (resolveError && resolveError.code === 'EWORKSPACESCONFIG') {
+    return null;
+  }
   try {
     await loadRootOnlyActualTree(arb, { ...context, cache: {} });
   } catch (err) {

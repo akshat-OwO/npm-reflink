@@ -52,7 +52,7 @@ async function tryPostResolve(x, r, arb, options) {
   try {
     tree = await arb.buildIdealTree({ ...options, complete: false });
   } catch (err) {
-    throw (await overrideErrorOfInstalledRoot(arb, { fs, path, arboristLib })) || err;
+    throw (await overrideErrorOfInstalledRoot(arb, err, { fs, path, arboristLib })) || err;
   }
   const rootScripts =
     tree && tree.package && isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : null;

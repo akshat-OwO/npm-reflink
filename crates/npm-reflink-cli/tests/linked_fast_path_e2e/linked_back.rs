@@ -77,8 +77,12 @@ fn an_override_that_conflicts_with_a_dependency_fails_before_a_broken_lockfile()
     if !assert_npm_available() {
         return;
     }
-    let h = LinkedHarness::new();
-    let projects = ["vanilla", "hooked"].map(|name| h.path(name));
+    let conflict = json!({
+        "name": "linked-conflict",
+        "version": "1.0.0",
+        "dependencies": { "z-branch": "^1.0.0" },
+        "overrides": { "z-branch": "2.0.0" },
+    });
     let broken = json!({
         "name": "linked-conflict",
         "version": "1.0.0",
@@ -92,22 +96,39 @@ fn an_override_that_conflicts_with_a_dependency_fails_before_a_broken_lockfile()
             },
         },
     });
+    assert_fails_as_in_npm("linked", &conflict, Some(&broken), "EOVERRIDE");
+}
+
+#[test]
+fn a_wrong_workspaces_setting_fails_before_an_override_that_conflicts() {
+    if !assert_npm_available() {
+        return;
+    }
+    let conflict = json!({
+        "name": "linked-conflict",
+        "version": "1.0.0",
+        "workspaces": 3,
+        "dependencies": { "z-branch": "^1.0.0" },
+        "overrides": { "z-branch": "2.0.0" },
+    });
+    for strategy in ["linked", "hoisted"] {
+        assert_fails_as_in_npm(strategy, &conflict, None, "EWORKSPACESCONFIG");
+    }
+}
+
+fn assert_fails_as_in_npm(strategy: &str, manifest: &Value, lockfile: Option<&Value>, code: &str) {
+    let h = LinkedHarness::new();
+    let projects = ["vanilla", "hooked"].map(|name| h.path(name));
     for project in &projects {
-        h.write_npmrc_at(project, "install-strategy=linked\n");
-        write_manifest(
-            project,
-            &json!({
-                "name": "linked-conflict",
-                "version": "1.0.0",
-                "dependencies": { "z-branch": "^1.0.0" },
-                "overrides": { "z-branch": "2.0.0" },
-            }),
-        );
-        fs::write(
-            project.join("package-lock.json"),
-            serde_json::to_string_pretty(&broken).unwrap(),
-        )
-        .unwrap();
+        h.write_npmrc_at(project, &format!("install-strategy={strategy}\n"));
+        write_manifest(project, manifest);
+        if let Some(lockfile) = lockfile {
+            fs::write(
+                project.join("package-lock.json"),
+                serde_json::to_string_pretty(lockfile).unwrap(),
+            )
+            .unwrap();
+        }
         fs::create_dir(project.join("node_modules")).unwrap();
         fs::write(
             project.join("node_modules/.package-lock.json"),
@@ -126,9 +147,7 @@ fn an_override_that_conflicts_with_a_dependency_fails_before_a_broken_lockfile()
             npm_error_lines(&String::from_utf8_lossy(&out.stderr)),
         )
     });
-    assert!(
-        npm.1.iter().any(|line| line == "npm error code EOVERRIDE"),
-        "{npm:?}"
-    );
-    assert_eq!(ours, npm);
+    let expected = format!("npm error code {code}");
+    assert!(npm.1.contains(&expected), "{strategy}: {npm:?}");
+    assert_eq!(ours, npm, "{strategy}");
 }
