@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use super::*;
 
 const SHRUNK: &str = "node_modules/shrunk";
@@ -8,6 +13,7 @@ const REPLACEMENT: &str = "/shrunk/-/replacement.tgz";
 enum Run {
     Ci(&'static [&'static str]),
     Install,
+    InstallByNpm,
     Reinstall,
     InstallWithLeaf(&'static str),
     InstallReplacement,
@@ -94,10 +100,16 @@ fn replacement(base: &str) -> Routes {
 
 fn assert_runs_match_npm(case: &str, listed: &Value, shipped: &Value, runs: &[(Run, &str)]) {
     let published = published(shipped);
-    let registry = LocalTarballRegistry::start_with(|base| {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let registry = LocalTarballRegistry::serve(|base| {
         let mut routes = routes_of(base, &published);
         routes.insert(REPLACEMENT.to_owned(), replacement(base)[TARBALL].clone());
-        routes
+        let requests = Arc::clone(&requests);
+        move |path: &str, _head: &str| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            let (headers, body) = (Vec::new(), routes.get(path)?.clone());
+            Some(RegistryReply { headers, body })
+        }
     });
     let routes = routes_of(&registry.url(""), &published);
     let entry = |name: &str, listed: &Value| {
@@ -200,6 +212,15 @@ fn assert_runs_match_npm(case: &str, listed: &Value, shipped: &Value, runs: &[(R
             .output()
             .unwrap();
         assert_ok(&v_out, &case);
+        if matches!(run, Run::InstallByNpm) {
+            let out = isolated_npm_cmd(&hooked, &dir("scratch"), &dir("vanilla-cache"))
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_ok(&out, &case);
+            continue;
+        }
+        let requests_before = requests.load(Ordering::SeqCst);
         let h_out = hooked_npm_cmd(
             &hooked,
             &dir("scratch"),
@@ -217,6 +238,13 @@ fn assert_runs_match_npm(case: &str, listed: &Value, shipped: &Value, runs: &[(R
             "{case}: {}",
             stderr_str(&h_out)
         );
+        if *expected == "noop" {
+            let requested = requests.load(Ordering::SeqCst) - requests_before;
+            assert_eq!(
+                requested, 0,
+                "{case} changes nothing, but asks the registry"
+            );
+        }
         assert_eq!(npm_warnings(&h_out), npm_warnings(&v_out), "{case}");
         assert_saves_match(&case, &vanilla, &hooked);
     }
@@ -327,4 +355,29 @@ fn a_new_tarball_of_the_same_version_is_read_for_its_shrinkwrap() {
 #[test]
 fn a_package_replaced_for_a_missing_bin_is_read_from_its_tarball() {
     assert_replacement_matches_npm("a missing bin", Run::InstallWithoutBin);
+}
+
+#[test]
+fn a_tree_npm_installed_is_up_to_date_without_its_shrinkwrap_in_the_store() {
+    if !assert_npm_available() || !active_npm_has_lifecycle_api() {
+        return;
+    }
+    let listed = only_leaf("1.0.0");
+    assert_runs_match_npm(
+        "npm installed the tree",
+        &listed,
+        &listed,
+        &[(Run::InstallByNpm, ""), (Run::Install, "noop")],
+    );
+    let replaced = if npm_is_before([12, 0, 0]) {
+        "fallback"
+    } else {
+        "done"
+    };
+    assert_runs_match_npm(
+        "npm installed the tree, and its package is replaced",
+        &listed,
+        &listed,
+        &[(Run::InstallByNpm, ""), (Run::InstallReplacement, replaced)],
+    );
 }

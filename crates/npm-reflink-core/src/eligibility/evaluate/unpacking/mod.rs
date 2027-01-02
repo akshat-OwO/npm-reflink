@@ -21,6 +21,7 @@ pub(crate) struct UnpackSkips {
     pub(crate) unread_bundlers: BTreeSet<String>,
     pub(crate) unread_copies: BTreeSet<String>,
     pub(crate) unread_shrinkwrap: Option<String>,
+    pub(crate) installed_shrinkwrap: Option<String>,
     pub(crate) reads_shrinkwraps_first: bool,
     pub(crate) read_for_lockfile: Vec<PlannedNode>,
     pub(crate) missing_from_bundles: BTreeSet<String>,

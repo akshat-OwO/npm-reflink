@@ -9,6 +9,7 @@ pub(in crate::eligibility) struct Shrinkwraps<'a> {
     loaded: BTreeSet<&'a str>,
     below: BTreeSet<&'a str>,
     unread: BTreeSet<&'a str>,
+    installed: BTreeSet<&'a str>,
     brought_back: BTreeSet<String>,
 }
 
@@ -18,12 +19,14 @@ pub(super) struct ShrinkwrapInputs<'s, 'a> {
     pub(super) effective: &'s EffectiveConfig,
     pub(super) config: &'s NpmConfig,
     pub(super) host: NpmHost<'s>,
+    pub(super) kept_tree: Option<&'s Path>,
     pub(super) lockfile_raw: Option<&'s str>,
     pub(super) resolved_by_npm: bool,
 }
 
 enum Shipped {
     Text(String),
+    Installed(String),
     Unread,
     Unknown,
 }
@@ -49,7 +52,10 @@ impl<'a> Shrinkwraps<'a> {
             }
             match shipped(inputs, lookup, loc, entry) {
                 Shipped::Text(text) if repeats_lockfile(inputs, loc, &text) => {}
-                Shipped::Text(_) | Shipped::Unknown => continue,
+                Shipped::Installed(text) if repeats_lockfile(inputs, loc, &text) => {
+                    found.installed.insert(loc);
+                }
+                Shipped::Text(_) | Shipped::Installed(_) | Shipped::Unknown => continue,
                 Shipped::Unread => {
                     found.unread.insert(loc);
                 }
@@ -90,6 +96,7 @@ impl<'a> Shrinkwraps<'a> {
     }
 
     pub(super) fn read_first(&self, skips: &mut UnpackSkips) {
+        skips.installed_shrinkwrap = self.installed.first().map(|loc| (*loc).to_owned());
         let Some(loc) = self.unread.first() else {
             return;
         };
@@ -176,10 +183,17 @@ fn shipped(
     let Some(integrity) = tarball::tarball_integrity(entry, loc, inputs.effective, lookup) else {
         return Shipped::Unknown;
     };
-    let Some(dir) = lookup.store_entry(&integrity) else {
-        return Shipped::Unread;
-    };
-    fs::read_to_string(dir.join("npm-shrinkwrap.json")).map_or(Shipped::Unknown, Shipped::Text)
+    let read = |dir: &Path| fs::read_to_string(dir.join("npm-shrinkwrap.json"));
+    if let Some(dir) = lookup.store_entry(&integrity) {
+        return read(&dir).map_or(Shipped::Unknown, Shipped::Text);
+    }
+    let installed = inputs
+        .kept_tree
+        .map(|cwd| cwd.join(loc))
+        .filter(|dir| is_installed_as_listed(dir, entry));
+    installed.map_or(Shipped::Unread, |dir| {
+        read(&dir).map_or(Shipped::Unknown, Shipped::Installed)
+    })
 }
 
 fn repeats_lockfile(inputs: &ShrinkwrapInputs<'_, '_>, package: &str, text: &str) -> bool {

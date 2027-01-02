@@ -9,7 +9,7 @@ use std::{
 use crate::{
     cacache::{CacacheBridge, UsedEntries},
     counters::{self, Counter},
-    eligibility::{IneligibleReason, InstallCommand, NpmConfig, Plan},
+    eligibility::{InstallCommand, NpmConfig, Plan},
     fast_path::{
         UNWRITABLE_PROJECT_REASON,
         git::GitSession,
@@ -40,6 +40,7 @@ mod resolve_here;
 mod rounds;
 mod stage;
 mod unchanged;
+mod unread;
 
 pub use unchanged::{FileStamp, IfUnchanged};
 
@@ -325,15 +326,8 @@ fn run_passes(
             resolution
         )?);
         let required_nm_roots = proceed!(plan::preflight(&mut ctx));
-        let unread = std::mem::take(&mut ctx.plan.unpack_skips.unread_bundlers);
-        ctx.reads_bundles = !unread.is_empty() && unread != unread_before;
-        if !ctx.reads_bundles
-            && let Some(path) = ctx.plan.unpack_skips.unread_shrinkwrap.take()
-        {
-            let reason = IneligibleReason::NestedShrinkwrap { path };
-            return Ok(ctx.emit_fallback(&reason.to_string()));
-        }
-        let only_bundlers = rounds::reads_only_bundlers(&ctx, &required_nm_roots);
+        let unread = proceed!(unread::take_unread(&mut ctx, &unread_before));
+        let only_bundlers = unread::reads_only_bundlers(&ctx, &required_nm_roots);
         let in_place = if only_bundlers {
             ctx.plan.keep_only(&unread);
             None
@@ -343,6 +337,7 @@ fn run_passes(
                 ControlFlow::Break(result) => return Ok(finished(&ctx, result)),
             }
         };
+        proceed!(unread::trust_installed_shrinkwrap_only_in_noops(&mut ctx));
         let read_for_lockfile = std::mem::take(&mut ctx.plan.unpack_skips.read_for_lockfile);
         if ctx.reads_bundles {
             ctx.plan.nodes.extend(read_for_lockfile);

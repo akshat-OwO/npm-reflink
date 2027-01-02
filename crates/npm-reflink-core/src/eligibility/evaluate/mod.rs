@@ -133,6 +133,7 @@ pub(super) fn evaluate_inner<S: ReasonSink>(
             effective: &effective,
             config,
             host,
+            kept_tree,
             lockfile_raw,
             resolved_by_npm,
         },
