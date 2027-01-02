@@ -195,13 +195,17 @@ function postResolveLinkBins(tree) {
   return bins;
 }
 
+function postResolveSkips(tree, context) {
+  return npmMarksSkipped(tree)
+    ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
+    : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
+}
+
 function postResolveTreeFacts(
   tree,
   { linked = false, includeDepOrder = false, actualTree = null, installed = null, ...context },
 ) {
-  const skips = npmMarksSkipped(tree)
-    ? { skipped: locationsOf(packagesMarkedSkipped(tree)) }
-    : { unsupported: locationsOf(unsupportedPackages(tree, context)) };
+  const skips = postResolveSkips(tree, context);
   const extraneous = postResolveExtraneous(tree);
   if (Object.keys(extraneous).length > 0) {
     skips.extraneous = extraneous;

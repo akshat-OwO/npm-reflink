@@ -46,6 +46,8 @@ async function tryPostResolve(x, r, arb, options) {
   if (installed === null) {
     return decline("Hidden Lockfile needs npm's loader");
   }
+  const { readsInstalledTree } = x.postResolve;
+  const reading = readsInstalledTree ? startReadingInstalledTree(arb) : null;
   const tree = await arb.buildIdealTree({ ...options, complete: false });
   const rootScripts =
     tree && tree.package && isPlainJsonObject(tree.package.scripts) ? tree.package.scripts : null;
@@ -60,6 +62,17 @@ async function tryPostResolve(x, r, arb, options) {
   ) {
     return decline('root preinstall on npm 12+');
   }
+  const readInstalledTree = async (skips) => {
+    try {
+      if (!hasInstalledPackages(fs, path.join(arb.path, 'node_modules'))) {
+        return {};
+      }
+      const context = { options: opts, skips, arboristLib, reading };
+      return await postResolveInstalledTree(arb, tree, context);
+    } catch (err) {
+      return { why: `npm can't load the installed tree: ${err && err.message}` };
+    }
+  };
   const why_ = (why) => ({ why });
   const prepare = async () => {
     const why = postResolveTreeDecline(arb, tree, { ignoreScripts: Boolean(opts.ignoreScripts) });
@@ -67,6 +80,13 @@ async function tryPostResolve(x, r, arb, options) {
       return why_(why);
     }
     const platform = { arboristLib, options: opts, path, ci };
+    let found = {};
+    if (reading) {
+      found = await readInstalledTree(postResolveSkips(tree, platform));
+      if (!found.installedTree) {
+        return why_(found.why || 'npm uses the Hidden Lockfile');
+      }
+    }
     let bundlers = linked
       ? { unloaded: [], loaded: [], fromBundles: [] }
       : postResolveBundlers(tree);
@@ -217,6 +237,7 @@ async function tryPostResolve(x, r, arb, options) {
       normalizeBin,
       pending,
       installsGit,
+      installedTree: found.installedTree,
     };
   };
   let prepared;
@@ -240,8 +261,12 @@ async function tryPostResolve(x, r, arb, options) {
     normalizeBin,
     pending,
     installsGit,
+    installedTree,
   } = prepared;
   let { audit } = prepared;
+  if (installedTree) {
+    facts.installedTree = installedTree;
+  }
   const declineAfterAudit = (why) => {
     if (audit) {
       handOffQuickAudit(require(path.join(arboristLib, 'audit-report.js')), tree, audit);
@@ -261,22 +286,14 @@ async function tryPostResolve(x, r, arb, options) {
       git,
     );
   const hasNoBundlers = Object.values(bundlers).every((found) => found.length === 0);
-  const readsTree = !fresh && !linked && !foretold && hasNoBundlers;
-  const readInstalledTree = async () => {
-    try {
-      if (!hasInstalledPackages(fs, path.join(arb.path, 'node_modules'))) {
-        return undefined;
-      }
-      const context = { options: opts, facts, arboristLib };
-      const { why, installedTree } = await postResolveInstalledTree(arb, tree, context);
-      facts.installedTree = installedTree;
-      return why;
-    } catch (err) {
-      return `npm can't load the installed tree: ${err && err.message}`;
-    }
+  const readsTree = !fresh && !linked && !foretold && !installedTree && hasNoBundlers;
+  const addInstalledTree = async () => {
+    const read = await readInstalledTree(facts);
+    facts.installedTree = read.installedTree;
+    return read.why;
   };
   if (readsTree && lacksCurrentHiddenLockfile(hiddenText)) {
-    const why = await readInstalledTree();
+    const why = await addInstalledTree();
     if (why) {
       return declineAfterAudit(why);
     }
@@ -284,7 +301,7 @@ async function tryPostResolve(x, r, arb, options) {
   let git = startGit();
   let answer = foretold ? { result: foretold } : await run();
   if (readsTree && !facts.installedTree && postResolveNeedsInstalledTree(answer.result)) {
-    const why = await readInstalledTree();
+    const why = await addInstalledTree();
     if (why) {
       return declineAfterAudit(why);
     }
