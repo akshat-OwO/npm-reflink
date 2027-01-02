@@ -10,7 +10,24 @@ use super::*;
 const FAIL_IF_ASKED: &str =
     "mkdir -p \"$INIT_CWD/node_modules/made\"; if [ -e \"$INIT_CWD/fails\" ]; then exit 3; fi";
 
-const LINK_TO_THE_OTHER_PROJECT: &str = "cd \"$INIT_CWD/node_modules\" && rm -rf .bin @s && ln -s ../other/.bin .bin && ln -s ../other/@s @s && exit 3";
+const CHANGE_NODE_MODULES: &str = ". \"$INIT_CWD/change.sh\"; exit 3";
+const LINK_TO_THE_OTHER_PROJECT: &str =
+    "rm -rf .bin @s && ln -s ../other/.bin .bin && ln -s ../other/@s @s";
+const CHANGE_OLD_LINKS: &str = "rm -rf .bin/gone .bin/real .bin/tool a b c old @gone
+mkdir .bin/tool old && touch .bin/tool/mine old/mine
+ln -s ../mine b && ln -s ../mine/cli.js .bin/mine";
+const OLD_LINKS: &[(&str, &str)] = &[
+    (".bin/gone", "../gone/cli.js"),
+    (".bin/kept", "../gone/cli.js"),
+    (".bin/real", "../gone/cli.js"),
+    (".bin/tool", "../gone/cli.js"),
+    ("@gone/old", "../../packages/a"),
+    ("@s/old", "../../packages/a"),
+    ("a", "../packages/a"),
+    ("b", "../packages/b"),
+    ("old", "../packages/a"),
+    ("tool", "../other"),
+];
 
 fn registry_packages() -> Vec<Value> {
     vec![
@@ -31,9 +48,14 @@ fn registry_packages() -> Vec<Value> {
             "scripts": { "preinstall": FAIL_IF_ASKED },
         }),
         json!({
-            "name": "relink",
+            "name": "changepre",
             "version": "1.0.0",
-            "scripts": { "preinstall": LINK_TO_THE_OTHER_PROJECT },
+            "scripts": { "preinstall": CHANGE_NODE_MODULES },
+        }),
+        json!({
+            "name": "changepost",
+            "version": "1.0.0",
+            "scripts": { "postinstall": CHANGE_NODE_MODULES },
         }),
     ]
 }
@@ -86,7 +108,7 @@ impl Served {
             "name": "failing",
             "version": "1.0.0",
             "workspaces": case.workspaces.iter().map(|(folder, _)| folder).collect::<Vec<_>>(),
-            "allowScripts": { "bad": true, "badpre": true, "relink": true },
+            "allowScripts": { "bad": true, "badpre": true, "changepre": true, "changepost": true },
         });
         root.as_object_mut()
             .unwrap()
@@ -140,6 +162,8 @@ impl Served {
             fs::write(dir.join("node_modules/.cache/data"), "mine").unwrap();
         }
         write_the_other_project(&dir.join("other"));
+        let change = format!("cd \"$INIT_CWD/node_modules\"\n{}\n", case.change);
+        fs::write(dir.join("change.sh"), change).unwrap();
         for (link, target) in case.links_before {
             let link = dir.join("node_modules").join(link);
             fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -191,6 +215,7 @@ struct Case {
     linked: bool,
     over_a_tree: bool,
     links_before: &'static [(&'static str, &'static str)],
+    change: &'static str,
     later_exit_codes: &'static [i32],
     root: Value,
     workspaces: Vec<(&'static str, Value)>,
@@ -216,6 +241,7 @@ fn cases() -> Vec<Case> {
             linked: false,
             over_a_tree: true,
             links_before: &[],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "@s/real": "1", "bad": "1", "tool": "1" } }),
             workspaces: vec![
@@ -246,6 +272,7 @@ fn cases() -> Vec<Case> {
             linked: false,
             over_a_tree: true,
             links_before: &[],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "badpre": "1", "tool": "1" } }),
             workspaces: vec![(
@@ -265,6 +292,7 @@ fn cases() -> Vec<Case> {
             linked: false,
             over_a_tree: true,
             links_before: &[],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({
                 "dependencies": { "tool": "1" },
@@ -293,6 +321,7 @@ fn cases() -> Vec<Case> {
             linked: false,
             over_a_tree: false,
             links_before: &[],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({}),
             workspaces: vec![
@@ -315,6 +344,7 @@ fn cases() -> Vec<Case> {
             linked: false,
             over_a_tree: true,
             links_before: &[],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "bad": "1" } }),
             workspaces: vec![
@@ -337,6 +367,7 @@ fn cases() -> Vec<Case> {
             linked: true,
             over_a_tree: true,
             links_before: &[],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "bad": "1" } }),
             workspaces: vec![
@@ -374,6 +405,7 @@ fn cases() -> Vec<Case> {
                 ("old", "../packages/gone"),
                 ("tool", "../other"),
             ],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "@s/real": "1", "bad": "1", "tool": "1" } }),
             workspaces: vec![(
@@ -406,6 +438,7 @@ fn cases() -> Vec<Case> {
                 (".bin/tool", "../tool/cli.js"),
                 ("old", "../packages/gone"),
             ],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "badpre": "1", "tool": "1" } }),
             workspaces: vec![],
@@ -422,6 +455,7 @@ fn cases() -> Vec<Case> {
             linked: true,
             over_a_tree: true,
             links_before: &[("old", "../packages/gone"), ("tool", "../other")],
+            change: "",
             later_exit_codes: &[3, 0],
             root: json!({ "dependencies": { "bad": "1", "tool": "1" } }),
             workspaces: vec![],
@@ -438,16 +472,108 @@ fn cases() -> Vec<Case> {
             linked: false,
             over_a_tree: true,
             links_before: &[],
+            change: LINK_TO_THE_OTHER_PROJECT,
             later_exit_codes: &[],
-            root: json!({ "dependencies": { "@s/real": "1", "relink": "1", "tool": "1" } }),
+            root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
             workspaces: vec![],
             missing: None,
             packages: &[
                 ("node_modules/@s/real", "1.0.0"),
-                ("node_modules/relink", "1.0.0"),
+                ("node_modules/changepre", "1.0.0"),
                 ("node_modules/tool", "1.0.0"),
             ],
             npm_keeps: &[".bin"],
+        },
+        Case {
+            label: "a preinstall that changes old links",
+            command: "install",
+            linked: false,
+            over_a_tree: true,
+            links_before: OLD_LINKS,
+            change: CHANGE_OLD_LINKS,
+            later_exit_codes: &[],
+            root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
+            workspaces: vec![
+                ("packages/a", workspace("a", json!({}))),
+                ("packages/b", workspace("b", json!({}))),
+                (
+                    "packages/c",
+                    workspace("c", json!({ "bin": { "c": "cli.js" } })),
+                ),
+            ],
+            missing: None,
+            packages: &[
+                ("node_modules/@s/real", "1.0.0"),
+                ("node_modules/changepre", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &[
+                ".bin/kept",
+                ".bin/mine",
+                "@gone",
+                "@s/old",
+                "b",
+                "old",
+                "tool",
+            ],
+        },
+        Case {
+            label: "a postinstall that changes old links",
+            command: "install",
+            linked: false,
+            over_a_tree: true,
+            links_before: OLD_LINKS,
+            change: CHANGE_OLD_LINKS,
+            later_exit_codes: &[],
+            root: json!({ "dependencies": { "@s/real": "1", "changepost": "1", "tool": "1" } }),
+            workspaces: vec![
+                ("packages/a", workspace("a", json!({}))),
+                ("packages/b", workspace("b", json!({}))),
+                (
+                    "packages/c",
+                    workspace("c", json!({ "bin": { "c": "cli.js" } })),
+                ),
+            ],
+            missing: None,
+            packages: &[
+                ("node_modules/@s/real", "1.0.0"),
+                ("node_modules/changepost", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &[
+                ".bin/kept",
+                ".bin/mine",
+                "@gone",
+                "@s/old",
+                "b",
+                "old",
+                "tool",
+            ],
+        },
+        Case {
+            label: "a linked install whose preinstall changes old links",
+            command: "install",
+            linked: true,
+            over_a_tree: true,
+            links_before: &[
+                (".bin/gone", "../gone/cli.js"),
+                (".bin/real", "../gone/cli.js"),
+                (".bin/tool", "../gone/cli.js"),
+                ("old", "../packages/gone"),
+                ("tool", "../other"),
+            ],
+            change: "rm -rf .bin/gone .bin/real .bin/tool tool
+mkdir .bin/gone && touch .bin/gone/mine && ln -s ../mine/cli.js .bin/tool",
+            later_exit_codes: &[],
+            root: json!({ "dependencies": { "@s/real": "1", "changepre": "1", "tool": "1" } }),
+            workspaces: vec![],
+            missing: None,
+            packages: &[
+                ("node_modules/@s/real", "1.0.0"),
+                ("node_modules/changepre", "1.0.0"),
+                ("node_modules/tool", "1.0.0"),
+            ],
+            npm_keeps: &[".bin/gone/mine", ".bin/tool", "@s/real", "changepre", "old"],
         },
     ]
 }

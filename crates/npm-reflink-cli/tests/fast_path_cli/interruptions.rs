@@ -22,12 +22,13 @@ pub(super) struct Scenario {
     given: &'static str,
 }
 
-pub(super) const OLD_LINKS: [(&str, &str); 5] = [
+pub(super) const OLD_LINKS: [(&str, &str); 6] = [
     (".bin/gone", "../gone/cli.js"),
     (".bin/keep", "../elsewhere/cli.js"),
     ("@added/old", "../../packages/ws"),
     ("changer", "../packages/ws"),
     ("old", "../packages/gone"),
+    ("ws", "../packages/gone"),
 ];
 
 pub(super) fn prepare(f: &Fixture, dir: &Path, scenario: &Scenario) {

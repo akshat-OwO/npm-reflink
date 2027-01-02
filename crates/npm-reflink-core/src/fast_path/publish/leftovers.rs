@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -12,12 +11,13 @@ use crate::{
     fast_path::{
         in_place::CreatedDirs,
         materializer::PackageMaterializer,
-        publish::{create_dir_symlink, transaction::is_real_dir},
+        publish::{create_dir_symlink, rollback::PublishedTree, transaction::is_real_dir},
         result::FastPathError,
         scripts::read_pkg_manifest,
     },
     fault,
     hidden_lockfile::join_posix,
+    store::remove_tree_force,
     umask::Umask,
 };
 
@@ -30,19 +30,40 @@ pub enum LinkedBins {
     Everything,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OldEntries {
+    pub keeps_bin_dir: bool,
+    pub scopes: BTreeSet<String>,
+    pub bins: BTreeMap<String, String>,
+    pub replaced_bins: BTreeSet<String>,
+    pub replaced_links: BTreeMap<String, String>,
+}
+
+impl OldEntries {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Deserialize)]
 struct InstalledPackages {
     packages: BTreeMap<String, InstalledPackage>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct InstalledPackage {
     #[serde(default)]
     link: bool,
+    #[serde(default)]
+    resolved: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct MadeForPackages(BTreeMap<String, BTreeSet<String>>);
+pub(crate) struct MadeForPackages {
+    folders: BTreeMap<String, BTreeSet<String>>,
+    installed: BTreeMap<String, InstalledPackage>,
+}
 
 impl MadeForPackages {
     pub(crate) fn read(
@@ -51,8 +72,8 @@ impl MadeForPackages {
         skipped_parent_dirs: &[String],
     ) -> Result<Self, serde_json::Error> {
         let installed: InstalledPackages = serde_json::from_str(hidden_lockfile)?;
+        let installed = installed.packages;
         let locations: BTreeMap<&str, bool> = installed
-            .packages
             .iter()
             .map(|(location, package)| (location.as_str(), package.link))
             .filter(|(location, _)| fs::symlink_metadata(join_posix(cwd, location)).is_ok())
@@ -66,38 +87,41 @@ impl MadeForPackages {
             .filter(|(location, is_link)| !**is_link && !parents.contains(*location))
             .map(|(location, _)| (*location).to_owned());
         let skipped = skipped_parent_dirs.iter().map(|dir| format!("{dir}/-"));
-        let mut made = Self::default();
+        let mut folders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for location in packages.chain(skipped) {
             let Some((folder, inside)) = split_at_first_tree(&location) else {
                 continue;
             };
-            let entry = inside.split('/').next().unwrap_or(inside);
-            if is_entry_name(entry) {
-                made.0
+            if let Some(name) = package_name(inside) {
+                folders
                     .entry(folder.to_owned())
                     .or_default()
-                    .insert(entry.to_owned());
+                    .insert(name.to_owned());
             }
         }
-        Ok(made)
+        Ok(Self { folders, installed })
     }
 
     pub(crate) fn is_in(&self, path: &str) -> bool {
         match folder_of_tree(path) {
-            Some(folder) => self.0.contains_key(folder),
+            Some(folder) => self.folders.contains_key(folder),
             None => self
-                .0
+                .folders
                 .keys()
                 .any(|folder| Path::new(folder).starts_with(path)),
         }
     }
 
-    pub(crate) fn entries_of(&self, path: &str) -> impl Iterator<Item = &str> {
+    pub(crate) fn entries_of(&self, path: &str, old_scopes: &BTreeSet<String>) -> BTreeSet<&str> {
         folder_of_tree(path)
-            .and_then(|folder| self.0.get(folder))
+            .and_then(|folder| self.folders.get(folder))
             .into_iter()
             .flatten()
-            .map(String::as_str)
+            .map(|name| match name.split_once('/') {
+                Some((scope, _)) if !old_scopes.contains(scope) => scope,
+                _ => name,
+            })
+            .collect()
     }
 }
 
@@ -115,127 +139,201 @@ fn split_at_first_tree(location: &str) -> Option<(&str, &str)> {
         .or_else(|| location.split_once("/node_modules/"))
 }
 
+fn package_name(inside: &str) -> Option<&str> {
+    let end = inside
+        .match_indices('/')
+        .map(|(at, _)| at)
+        .nth(usize::from(inside.starts_with('@')))
+        .unwrap_or(inside.len());
+    let name = &inside[..end];
+    name.split('/').all(is_entry_name).then_some(name)
+}
+
 fn is_entry_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-pub(super) struct BinPass<'a> {
+pub(super) struct TreeRollback<'a> {
     pub(super) cwd: &'a Path,
+    pub(super) made: &'a MadeForPackages,
+    pub(super) tree: &'a PublishedTree,
     pub(super) linked: LinkedBins,
     pub(super) is_linked_install: bool,
-    pub(super) keeps_bin_dir: bool,
-    pub(super) links_before: &'a BTreeMap<String, String>,
-    pub(super) replaced_bins: &'a BTreeSet<String>,
 }
 
-pub(super) fn withdraw<'a>(
-    tree: &Path,
-    made_for_packages: impl Iterator<Item = &'a str>,
-    pass: &BinPass<'_>,
-    materializer: &dyn PackageMaterializer,
-) -> Result<(), FastPathError> {
-    let failed = |operation: &'static str, path: &Path| {
-        let path = path.to_path_buf();
-        move |source: io::Error| FastPathError::Io {
-            operation,
-            path,
-            source,
+impl TreeRollback<'_> {
+    pub(super) fn run(&self, materializer: &dyn PackageMaterializer) -> Result<(), FastPathError> {
+        let dir = self.cwd.join(&self.tree.path);
+        let umask = materializer.umask();
+        let replaced_bins = self.remove_bins(&dir, umask)?;
+        self.withdraw_packages(&dir, materializer)?;
+        self.restore_links(&dir, umask)?;
+        for (name, target) in replaced_bins {
+            restore_link(&dir.join(".bin").join(name), target)?;
         }
-    };
-    let bins = pass.bins_to_remove(tree);
-    for bin in &bins {
-        fault::step("rollback-bin-removed", || fs::remove_file(bin))
-            .map_err(failed("remove_bin", bin))?;
-    }
-    if !bins.is_empty() && !pass.keeps_bin_dir {
-        let _ = fs::remove_dir(tree.join(".bin"));
+        Ok(())
     }
 
-    let packages: Vec<&str> = made_for_packages
-        .filter(|entry| fs::symlink_metadata(tree.join(entry)).is_ok())
-        .collect();
-    if packages.is_empty() {
-        return Ok(());
-    }
-    let aside = materializer
-        .create_staging(tree)
-        .map_err(failed("create_staging", tree))?;
-    let moved = packages.iter().try_for_each(|entry| {
-        let package = tree.join(entry);
-        fault::step("rollback-package-withdrawn", || {
-            fs::rename(&package, aside.join(entry))
-        })
-        .map_err(failed("withdraw_package", &package))
-    });
-    if materializer.abort_staging(&aside).is_ok() {
-        fault::point("rollback-packages-removed");
-    }
-    moved
-}
-
-impl BinPass<'_> {
-    fn bins_to_remove(&self, tree: &Path) -> Vec<PathBuf> {
-        let bin_dir = tree.join(".bin");
+    fn remove_bins(
+        &self,
+        dir: &Path,
+        umask: Umask,
+    ) -> Result<Vec<(&String, &String)>, FastPathError> {
+        let old = &self.tree.old;
+        let bin_dir = dir.join(".bin");
         if !is_real_dir(&bin_dir) {
-            return Vec::new();
+            if !self.is_linked_install
+                && !old.replaced_bins.is_empty()
+                && fs::symlink_metadata(&bin_dir).is_err()
+            {
+                CreatedDirs::kept().ensure(&bin_dir, umask)?;
+            }
+            return Ok(Vec::new());
         }
-        fs::read_dir(bin_dir)
+        let bins: Vec<PathBuf> = fs::read_dir(&bin_dir)
             .into_iter()
             .flatten()
             .flatten()
-            .map(|entry| entry.path())
-            .filter(|bin| !self.was_there_before(bin))
-            .filter(|bin| self.replaces_a_bin(bin) || self.is_linked_later(tree, bin))
-            .collect()
+            .filter(|bin| self.is_removed(bin))
+            .map(|bin| bin.path())
+            .collect();
+        for bin in &bins {
+            fault::step("rollback-bin-removed", || remove_tree_force(bin))
+                .map_err(failed("remove_bin", bin))?;
+        }
+        if !bins.is_empty() && !old.keeps_bin_dir {
+            let _ = fs::remove_dir(&bin_dir);
+        }
+        let is_replaced = |name: &String| {
+            old.replaced_bins.contains(name) || bins.iter().any(|bin| bin.ends_with(name))
+        };
+        Ok(old
+            .bins
+            .iter()
+            .filter(|(name, _)| is_replaced(name))
+            .collect())
     }
 
-    fn replaces_a_bin(&self, bin: &Path) -> bool {
-        bin.file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| self.replaced_bins.contains(name))
+    fn is_removed(&self, bin: &fs::DirEntry) -> bool {
+        let (path, old) = (bin.path(), &self.tree.old);
+        let name = bin.file_name();
+        let name = name.to_str();
+        let target = name.and_then(|name| old.bins.get(name));
+        !target.is_some_and(|target| leads_to(&path, target))
+            && (!self.is_linked_install
+                && name.is_some_and(|name| old.replaced_bins.contains(name))
+                || self.is_linked_later(&path))
     }
 
-    fn is_linked_later(&self, tree: &Path, bin: &Path) -> bool {
-        entry_led_to(bin).is_some_and(|entry| match self.linked {
-            LinkedBins::Nothing => true,
-            LinkedBins::Packages => self.is_linked_after_packages(tree, &entry),
-            LinkedBins::Everything => false,
-        })
-    }
-
-    fn was_there_before(&self, bin: &Path) -> bool {
-        bin.file_name()
-            .and_then(OsStr::to_str)
-            .and_then(|name| self.links_before.get(&format!(".bin/{name}")))
-            .is_some_and(|target| leads_to(bin, target))
-    }
-
-    fn is_linked_after_packages(&self, tree: &Path, entry: &Path) -> bool {
-        let Ok(target) = fs::read_link(tree.join(entry)) else {
+    fn is_linked_later(&self, bin: &Path) -> bool {
+        let Some(name) = entry_led_to(bin) else {
             return false;
         };
-        if !self.is_linked_install {
-            return true;
+        let location = format!("{}/{name}", self.tree.path);
+        let Some(package) = self.made.installed.get(&location) else {
+            return false;
+        };
+        match self.linked {
+            LinkedBins::Nothing => true,
+            LinkedBins::Packages => self.is_linked_after_packages(&name, package),
+            LinkedBins::Everything => false,
         }
-        let in_store = target
-            .components()
-            .any(|part| part.as_os_str() == OsStr::new(".store"));
-        !in_store && tree.parent() == Some(self.cwd) && !self.is_declared_by_the_project(entry)
     }
 
-    fn is_declared_by_the_project(&self, entry: &Path) -> bool {
+    fn is_linked_after_packages(&self, name: &str, package: &InstalledPackage) -> bool {
+        if !package.link || !self.is_linked_install {
+            return package.link;
+        }
+        let in_store = package
+            .resolved
+            .as_deref()
+            .is_some_and(|target| target.split('/').any(|part| part == ".store"));
+        !in_store && self.tree.path == "node_modules" && !self.is_declared_by_the_project(name)
+    }
+
+    fn is_declared_by_the_project(&self, name: &str) -> bool {
         let manifest = read_pkg_manifest(self.cwd);
-        entry.to_str().is_some_and(|name| {
-            [
-                &manifest.dependencies,
-                &manifest.dev_dependencies,
-                &manifest.optional_dependencies,
-                &manifest.peer_dependencies,
-            ]
+        [
+            &manifest.dependencies,
+            &manifest.dev_dependencies,
+            &manifest.optional_dependencies,
+            &manifest.peer_dependencies,
+        ]
+        .iter()
+        .any(|declared| declared.contains_key(name))
+    }
+
+    fn withdraw_packages(
+        &self,
+        dir: &Path,
+        materializer: &dyn PackageMaterializer,
+    ) -> Result<(), FastPathError> {
+        let packages: Vec<PathBuf> = self
+            .made
+            .entries_of(&self.tree.path, &self.tree.old.scopes)
+            .into_iter()
+            .map(|entry| dir.join(entry))
+            .filter(|package| package.parent().is_some_and(is_real_dir))
+            .filter(|package| fs::symlink_metadata(package).is_ok())
+            .collect();
+        if packages.is_empty() {
+            return Ok(());
+        }
+        let aside = materializer
+            .create_staging(dir)
+            .map_err(failed("create_staging", dir))?;
+        let moved = packages
             .iter()
-            .any(|declared| declared.contains_key(name))
-        })
+            .enumerate()
+            .try_for_each(|(index, package)| {
+                fault::step("rollback-package-withdrawn", || {
+                    fs::rename(package, aside.join(index.to_string()))
+                })
+                .map_err(failed("withdraw_package", package))
+            });
+        if materializer.abort_staging(&aside).is_ok() {
+            fault::point("rollback-packages-removed");
+        }
+        moved
+    }
+
+    fn restore_links(&self, dir: &Path, umask: Umask) -> Result<(), FastPathError> {
+        let mut created = CreatedDirs::kept();
+        let mut deleted_scopes = BTreeSet::new();
+        for (name, target) in &self.tree.old.replaced_links {
+            let link = dir.join(name);
+            let Some(parent) = link.parent() else {
+                continue;
+            };
+            if fs::symlink_metadata(parent).is_err() {
+                created.ensure(parent, umask)?;
+                if !self.is_linked_install {
+                    deleted_scopes.insert(parent.to_path_buf());
+                }
+            }
+            if deleted_scopes.contains(parent) || !is_real_dir(parent) || leads_to(&link, target) {
+                continue;
+            }
+            if fs::symlink_metadata(&link).is_ok() {
+                if self.is_linked_install {
+                    continue;
+                }
+                fault::step("rollback-link-removed", || remove_tree_force(&link))
+                    .map_err(failed("remove_link", &link))?;
+            }
+            restore_link(&link, target)?;
+        }
+        Ok(())
+    }
+}
+
+fn failed(operation: &'static str, path: &Path) -> impl FnOnce(io::Error) -> FastPathError {
+    let path = path.to_path_buf();
+    move |source| FastPathError::Io {
+        operation,
+        path,
+        source,
     }
 }
 
@@ -243,48 +341,16 @@ fn leads_to(link: &Path, target: &str) -> bool {
     fs::read_link(link).is_ok_and(|found| found == Path::new(target))
 }
 
-pub(super) fn restore_links(
-    tree: &Path,
-    links_before: &BTreeMap<String, String>,
-    is_linked_install: bool,
-    umask: Umask,
-) -> Result<(), FastPathError> {
-    for (path, target) in links_before {
-        let link = tree.join(path);
-        let Some(parent) = link.parent() else {
-            continue;
-        };
-        CreatedDirs::kept().ensure(parent, umask)?;
-        if !is_real_dir(parent) || leads_to(&link, target) {
-            continue;
-        }
-        match fs::symlink_metadata(&link) {
-            Ok(found) if !found.is_symlink() || is_linked_install || path.starts_with(".bin/") => {
-                continue;
-            }
-            Ok(_) => fs::remove_file(&link).map_err(|source| FastPathError::Io {
-                operation: "remove_link",
-                path: link.clone(),
-                source,
-            })?,
-            Err(_) => {}
-        }
-        create_dir_symlink(Path::new(target), &link)?;
+fn restore_link(link: &Path, target: &str) -> Result<(), FastPathError> {
+    if fs::symlink_metadata(link).is_err() {
+        create_dir_symlink(Path::new(target), link)?;
         fault::point("rollback-link-restored");
     }
     Ok(())
 }
 
-fn entry_led_to(bin: &Path) -> Option<PathBuf> {
+fn entry_led_to(bin: &Path) -> Option<String> {
     let target = fs::read_link(bin).ok()?;
-    let inside = target.strip_prefix("..").ok()?;
-    let mut components = inside.components();
-    let Some(Component::Normal(first)) = components.next() else {
-        return None;
-    };
-    let mut entry = PathBuf::from(first);
-    if first.as_encoded_bytes().starts_with(b"@") {
-        entry.push(components.next()?);
-    }
-    Some(entry)
+    let inside = target.strip_prefix("..").ok()?.to_str()?;
+    package_name(inside).map(str::to_owned)
 }

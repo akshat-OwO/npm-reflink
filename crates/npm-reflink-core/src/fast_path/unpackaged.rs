@@ -10,7 +10,7 @@ use crate::{
     fast_path::{
         in_place::CreatedDirs,
         linked_folders::{LinkedFolders, is_tree_of_linked_folder, nested_trees},
-        publish::{create_dir_symlink, transaction::StagingGuard},
+        publish::{create_dir_symlink, leftovers::OldEntries, transaction::StagingGuard},
         result::FastPathError,
         scripts::read_pkg_manifest,
     },
@@ -29,8 +29,7 @@ struct Unpackaged {
     others: BTreeSet<String>,
     scopes: BTreeSet<String>,
     bins: BTreeMap<String, String>,
-    replaced_bins: BTreeSet<String>,
-    keeps_bin_dir: bool,
+    old: OldEntries,
 }
 
 impl Unpackaged {
@@ -70,6 +69,9 @@ impl Unpackaged {
                 return Ok(None);
             }
         }
+        tree.old.scopes.clone_from(&tree.scopes);
+        tree.old.bins.clone_from(&tree.bins);
+        tree.old.replaced_links.clone_from(&tree.links);
         Ok(Some(tree))
     }
 
@@ -90,22 +92,8 @@ impl Unpackaged {
         Ok(true)
     }
 
-    fn all_links(&self) -> BTreeMap<String, String> {
-        let bins = self
-            .bins
-            .iter()
-            .map(|(name, target)| (format!(".bin/{name}"), target));
-        let links = self
-            .links
-            .iter()
-            .map(|(name, target)| (name.clone(), target));
-        bins.chain(links)
-            .map(|(path, target)| (path, target.clone()))
-            .collect()
-    }
-
     fn add_bins(&mut self, dir: &Path) -> io::Result<bool> {
-        self.keeps_bin_dir = true;
+        self.old.keeps_bin_dir = true;
         for bin in fs::read_dir(dir)? {
             let bin = bin?;
             let Some(name) = bin.file_name().to_str().map(str::to_owned) else {
@@ -130,7 +118,7 @@ fn utf8_target(link: &Path) -> io::Result<Option<String>> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UnpackagedTrees {
     trees: BTreeMap<String, Unpackaged>,
-    links: BTreeMap<String, BTreeMap<String, String>>,
+    is_linked: bool,
     pub(crate) kept: BTreeSet<String>,
     pub(crate) changed: BTreeSet<String>,
     pub(crate) removed: BTreeSet<String>,
@@ -162,13 +150,9 @@ impl UnpackagedTrees {
         {
             return None;
         }
-        let links = trees
-            .iter()
-            .map(|(path, tree)| (path.clone(), tree.all_links()))
-            .collect();
         let mut found = Self {
             trees,
-            links,
+            is_linked: plan.is_linked(),
             kept: BTreeSet::new(),
             changed: BTreeSet::new(),
             removed: BTreeSet::new(),
@@ -186,8 +170,11 @@ impl UnpackagedTrees {
         let planned: BTreeSet<&str> = bins.iter().map(|bin| bin.link_rel_path.as_str()).collect();
         for (path, tree) in &mut self.trees {
             tree.scopes.clear();
-            tree.bins
-                .retain(|name, _| planned.contains(format!("{path}/.bin/{name}").as_str()));
+            let (kept, replaced) = std::mem::take(&mut tree.bins)
+                .into_iter()
+                .partition(|(name, _)| planned.contains(format!("{path}/.bin/{name}").as_str()));
+            tree.bins = kept;
+            tree.old.replaced_bins = replaced.into_keys().collect();
         }
         Some(())
     }
@@ -207,12 +194,13 @@ impl UnpackagedTrees {
                     is_link_to_its_target(cwd, &installed, node) && bins_in_place(cwd, plan, node)
                 }) {
                     self.kept.insert(location);
+                    tree.old.replaced_links.remove(name);
                     continue;
                 }
                 for bin in read_pkg_manifest(&installed).normalized_bins().keys() {
                     tree.bins.remove(bin);
-                    tree.replaced_bins.insert(bin.clone());
-                    tree.keeps_bin_dir = true;
+                    tree.old.replaced_bins.insert(bin.clone());
+                    tree.old.keeps_bin_dir = true;
                 }
                 match node {
                     Some(_) => self.changed.insert(location),
@@ -227,10 +215,6 @@ impl UnpackagedTrees {
         self.trees.keys()
     }
 
-    pub(crate) fn keep_bin_dir(&self, tree: &str) -> bool {
-        self.trees.get(tree).is_some_and(|tree| tree.keeps_bin_dir)
-    }
-
     pub(crate) fn holds_bin(&self, bin: &PlannedBinLink) -> bool {
         bin.link_rel_path
             .rsplit_once("/.bin/")
@@ -238,13 +222,16 @@ impl UnpackagedTrees {
             .is_some_and(|target| *target == bin.symlink_target)
     }
 
-    pub(crate) fn links_of(&self, tree: &str) -> BTreeMap<String, String> {
-        self.links.get(tree).cloned().unwrap_or_default()
-    }
-
-    pub(crate) fn replaced_bins_of(&self, tree: &str) -> BTreeSet<String> {
-        let tree = self.trees.get(tree);
-        tree.map_or_else(BTreeSet::new, |tree| tree.replaced_bins.clone())
+    pub(crate) fn old_entries_of(&self, cwd: &Path, path: &str) -> OldEntries {
+        let Some(tree) = self.trees.get(path) else {
+            return OldEntries::default();
+        };
+        let mut old = tree.old.clone();
+        if self.is_linked {
+            let is_gone = |name: &str| fs::symlink_metadata(cwd.join(path).join(name)).is_err();
+            old.replaced_links.retain(|name, _| is_gone(name));
+        }
+        old
     }
 
     pub(crate) fn npm_counts_as_changed(&self, plan: &Plan, for_a_new_tree: bool) -> bool {
@@ -266,7 +253,7 @@ impl UnpackagedTrees {
             for scope in &tree.scopes {
                 created.ensure(&staged.join(scope), umask)?;
             }
-            if tree.keeps_bin_dir {
+            if tree.old.keeps_bin_dir {
                 created.ensure(&staged.join(".bin"), umask)?;
             }
             for (name, target) in &tree.bins {

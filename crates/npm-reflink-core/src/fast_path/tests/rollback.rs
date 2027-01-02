@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use npm_reflink_testing::TempDir;
 use serde_json::{Map, Value, json};
@@ -29,7 +29,9 @@ fn on_disk(installed: &[(&str, bool)]) -> TempDir {
 }
 
 fn entries<'a>(made: &'a MadeForPackages, tree: &str) -> Vec<&'a str> {
-    made.entries_of(tree).collect()
+    made.entries_of(tree, &BTreeSet::new())
+        .into_iter()
+        .collect()
 }
 
 #[test]
@@ -67,6 +69,20 @@ fn folders_that_hold_only_links_were_not_made_for_packages() {
     ] {
         assert_eq!(made.is_in(path), holds_packages, "{path}");
     }
+}
+
+#[test]
+fn a_scope_folder_that_was_there_stays() {
+    let installed = [
+        ("node_modules/@s/linked", LINK),
+        ("node_modules/@s/real", !LINK),
+        ("node_modules/@t/real/node_modules/b", !LINK),
+    ];
+    let project = on_disk(&installed);
+    let made = read(project.path(), &installed, &["node_modules/@s"]);
+    let old_scopes = BTreeSet::from(["@s".to_owned()]);
+    let withdrawn = made.entries_of("node_modules", &old_scopes);
+    assert_eq!(withdrawn, BTreeSet::from(["@s/-", "@s/real", "@t"]));
 }
 
 #[test]

@@ -27,6 +27,7 @@ use crate::{
         project_lock::{LockOutcome, acquire_project_lock_or_fallback, revalidate_under_lock},
         publish::{
             begin_publication,
+            leftovers::OldEntries,
             rollback::{PublishedTree, fs_identity},
             transaction::{PublishTransaction, StagingGuard},
         },
@@ -169,9 +170,7 @@ pub(super) fn commit_publication(
                     lockfile: None,
                     skipped_parent_dirs: Vec::new(),
                     is_linked_install: false,
-                    keeps_bin_dir: false,
-                    links_before: BTreeMap::new(),
-                    replaced_bins: BTreeSet::new(),
+                    old: OldEntries::default(),
                     linked_bins: None,
                 }
             })
@@ -392,9 +391,7 @@ pub(super) fn finish(
         .retain(|tree| !tree.existed || !is_tree_of_linked_folder(&tree.path, &ctx.manifests));
     if let Some(trees) = unpackaged {
         for tree in &mut result.published_trees {
-            tree.keeps_bin_dir = trees.keep_bin_dir(&tree.path);
-            tree.links_before = trees.links_of(&tree.path);
-            tree.replaced_bins = trees.replaced_bins_of(&tree.path);
+            tree.old = trees.old_entries_of(&opts.cwd, &tree.path);
         }
     }
     if !result.script_plan.is_empty() {

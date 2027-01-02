@@ -50,12 +50,13 @@ const STEPS_INTO_A_TREE: [&str; 14] = [
     "rollback-package-withdrawn@7",
     "rollback-packages-removed@2",
 ];
-const STEPS_OF_OLD_LINKS: [&str; 5] = [
+const STEPS_OF_OLD_LINKS: [&str; 6] = [
     "rollback-link-restored@1",
-    "parent-dir-created@1",
     "rollback-link-restored@2",
     "rollback-link-restored@3",
+    "rollback-link-removed@1",
     "rollback-link-restored@4",
+    "rollback-link-restored@5",
 ];
 
 fn steps_of_a_script_rollback(start: Start) -> Vec<&'static str> {
