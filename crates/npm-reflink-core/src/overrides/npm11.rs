@@ -365,9 +365,7 @@ pub(super) fn npm11_load_contexts<'a>(
 
     for (loc, entry) in links {
         let target_loc = resolve_link_target(packages, entry)?;
-        let Some(&target_id) = loader.index.get(target_loc) else {
-            return None;
-        };
+        let &target_id = loader.index.get(target_loc)?;
         let parent = *loader
             .index
             .get(crate::eligibility::parent_resolve_dir(loc))?;
