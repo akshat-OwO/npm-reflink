@@ -110,9 +110,8 @@ function attachPrefetch(h) {
           throw err;
         }
         throw new Error(`${req.location}: ${err && err.message}`);
-      } finally {
-        onDownloaded();
       }
+      onDownloaded();
       await unpackFromCache(worker, req.location, verified);
       noteTimeline('lastStored');
       return false;

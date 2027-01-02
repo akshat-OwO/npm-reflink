@@ -505,6 +505,7 @@ fn a_sha1_npm_ignores_is_rejected_before_the_other_downloads_finish() {
     let held = Serve::Held(Arc::clone(&released));
     let cacheable = Serve::With(&[("Cache-Control", "public, max-age=31557600")]);
     let f = Fixture::new(packages, &[("pkg-00", held), ("wrong-sha1", cacheable)]);
+    let held_path = f.pkg("pkg-00").tarball_path();
     let linked = ("linked", "install-strategy=linked\n");
     let strategies = [("hoisted", "")]
         .into_iter()
@@ -530,17 +531,21 @@ fn a_sha1_npm_ignores_is_rejected_before_the_other_downloads_finish() {
             .spawn()
             .unwrap();
         let mut log = String::new();
+        let mut installs_while_held = false;
         for line in BufReader::new(install.stderr.take().unwrap()).lines() {
             let line = line.unwrap();
             if line.contains("hook extract hit") && !released.load(Ordering::Relaxed) {
-                assert!(started.elapsed() < HELD_AT_MOST, "{case}: {log}");
-                assert!(log.contains("hook fallback: prefetch failed"), "{log}");
+                let is_held = f.requests.lock().unwrap().contains(&held_path);
+                installs_while_held = is_held
+                    && started.elapsed() < HELD_AT_MOST
+                    && log.contains("hook fallback: prefetch failed");
                 released.store(true, Ordering::Relaxed);
             }
             log.push_str(&line);
             log.push('\n');
         }
         assert!(install.wait().unwrap().success(), "{log}");
+        assert!(installs_while_held, "{case}: {log}");
         assert!(
             log.contains("the lockfile's sha1 belongs to other contents"),
             "{log}"

@@ -22,7 +22,7 @@ function postResolveDownloads(x, arb, pending, fresh) {
     await askOncePerPackument(packuments, req);
     if (req.cacheOnly) {
       const cacheOpts = { ...requestOpts, integrity: req.integrity || null };
-      const verified = await fetchIntoCache(x.getFetcher, spec, cacheOpts);
+      const verified = await fetchIntoCache(x.getFetcher, spec, cacheOpts, req.sha1NpmIgnores);
       onDownloaded();
       if (!leftToNpm) {
         await unpackFromCache(ensureClient(opts), req.location, verified);

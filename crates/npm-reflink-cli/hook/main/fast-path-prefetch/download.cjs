@@ -100,16 +100,13 @@ async function downloadIntoStore({
         reject(err);
       });
     });
-  try {
-    if (fetcher) {
-      await fetcher.tarballStream(handler);
-    } else {
-      await pacote.tarball.stream(spec, handler, { ...opts, integrity });
-    }
-  } finally {
-    if (onDownloaded) {
-      onDownloaded();
-    }
+  if (fetcher) {
+    await fetcher.tarballStream(handler);
+  } else {
+    await pacote.tarball.stream(spec, handler, { ...opts, integrity });
+  }
+  if (onDownloaded) {
+    onDownloaded();
   }
   const streamed = streaming ? await streaming : null;
   if (

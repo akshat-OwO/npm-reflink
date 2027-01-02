@@ -40,6 +40,7 @@ for (const name of [
   'registryExemption',
   'linkedStoreIntegrities',
   'createStoreProbe',
+  'attachPrefetch',
   'attachPrefetchTarballs',
   'attachPrefetchWalk',
   'installPacoteExtract',
